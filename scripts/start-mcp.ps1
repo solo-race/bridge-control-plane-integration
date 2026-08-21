@@ -20,6 +20,17 @@ if (-not (Test-Path $config.ProjectRoot)) {
     throw "Project root not found: $($config.ProjectRoot)"
 }
 
+$configPath = [IO.Path]::GetFullPath($config.ConfigPath)
+
+if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
+    throw "MCP config not found: $configPath"
+}
+
+# The server reads its repository registry from the environment. Use an
+# absolute path so startup does not depend on the caller's working directory.
+$env:GPT_REPO_CONFIG = $configPath
+$env:PORT = [string]$config.Port
+
 New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
 
 # Remove obsolete PID files; prevent starting multiple sessions
@@ -38,6 +49,7 @@ if (Test-Path $pidFile) {
 Write-Host "Starting MCP..."
 Write-Host "Runtime: $($config.RuntimePath)"
 Write-Host "Arguments: $($config.RuntimeArguments)"
+Write-Host "Config: $env:GPT_REPO_CONFIG"
 Write-Host "Endpoint: $($config.Endpoint)"
 
 $process = Start-Process `

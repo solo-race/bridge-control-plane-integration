@@ -1,7 +1,11 @@
+$projectRoot = 'D:\ChatGPTCodexBridge\gpt-repo-mcp'
+
 @{
     TaskName = 'ChatCodexBridge'
 
-    ProjectRoot = 'D:\ChatGPTCodexBridge\gpt-repo-mcp'
+    ProjectRoot = $projectRoot
+
+    ConfigPath = Join-Path $projectRoot 'config.local.json'
 
     RuntimePath = 'C:\Program Files\nodejs\node.exe'
 
