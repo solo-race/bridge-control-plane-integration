@@ -4,6 +4,7 @@ import { constants } from "node:fs";
 import { spawn } from "node:child_process";
 import process from "node:process";
 import { createConnectorRuntime } from "./connector-runtime.mjs";
+import { resolveNpmDevCommand } from "./platform-command.mjs";
 
 const DEFAULT_CONFIG_PATH = "./config.local.json";
 const DEFAULT_PORT = "8787";
@@ -76,7 +77,8 @@ function startProcesses() {
   globalThis.console.log(`Local MCP URL: ${originUrl}/t/[token]/mcp`);
   globalThis.console.log("Use the printed ChatGPT MCP URL in ChatGPT Developer Mode as a Server URL.");
 
-  const mcp = spawn("npm", ["run", "dev"], {
+  const npmDevCommand = resolveNpmDevCommand();
+  const mcp = spawn(npmDevCommand.command, npmDevCommand.args, {
     env: {
       ...process.env,
       GPT_REPO_CONFIG: configPath,
