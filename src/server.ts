@@ -24,6 +24,7 @@ const configPath = process.env.GPT_REPO_CONFIG ?? process.env.REPO_READER_CONFIG
 const publicPathToken = process.env.GPT_REPO_PUBLIC_PATH_TOKEN ?? process.env.REPO_READER_PUBLIC_PATH_TOKEN;
 const maxSessions = readBoundedInteger("GPT_REPO_MAX_SESSIONS", 100, 1, 1_000);
 const sessionIdleTtlMs = readBoundedInteger("GPT_REPO_SESSION_IDLE_TTL_MS", 30 * 60_000, 1_000, 24 * 60 * 60_000);
+const httpMode = resolveHttpMode(process.env);
 
 const registry = configPath
   ? await RootRegistry.fromFile(configPath)
@@ -126,6 +127,11 @@ app.post(mcpRoutePatterns, async (req: Request, res: Response) => {
     let reservation: SessionReservation<StreamableHTTPServerTransport> | undefined;
     let errorCategory: McpRequestErrorCategory = "internal";
     try {
+      if (httpMode === "stateless") {
+        errorCategory = "server_initialization";
+        await handleStatelessPost(req, res);
+        return;
+      }
       if (typeof sessionId === "string") {
         transport = transports.get(sessionId);
       }
@@ -211,6 +217,10 @@ app.get(mcpRoutePatterns, async (req: Request, res: Response) => {
     try {
       const sessionId = req.headers["mcp-session-id"];
       const transport = typeof sessionId === "string" ? transports.get(sessionId) : undefined;
+      if (httpMode === "stateless") {
+        sendStatelessMethodNotAllowed(res);
+        return;
+      }
       if (!transport) {
         auditMcpRequestError(requestContext, startedAt, "invalid_session", 400);
         res.status(400).send("Invalid or missing MCP session id");
@@ -249,6 +259,10 @@ app.delete(mcpRoutePatterns, async (req: Request, res: Response) => {
     try {
       const sessionId = req.headers["mcp-session-id"];
       const transport = typeof sessionId === "string" ? transports.get(sessionId) : undefined;
+      if (httpMode === "stateless") {
+        sendStatelessMethodNotAllowed(res);
+        return;
+      }
       if (!transport || typeof sessionId !== "string") {
         auditMcpRequestError(requestContext, startedAt, "invalid_session", 400);
         res.status(400).send("Invalid or missing MCP session id");
@@ -288,6 +302,45 @@ async function shutdown(): Promise<void> {
 
 process.once("SIGINT", () => { void shutdown(); });
 process.once("SIGTERM", () => { void shutdown(); });
+
+type HttpMode = "stateful" | "stateless";
+
+function resolveHttpMode(env: NodeJS.ProcessEnv): HttpMode {
+  const raw = env.GPT_REPO_HTTP_MODE?.trim().toLowerCase() || "stateful";
+  if (raw !== "stateful" && raw !== "stateless") {
+    throw new Error("GPT_REPO_HTTP_MODE must be either stateful or stateless.");
+  }
+  return raw;
+}
+
+async function handleStatelessPost(req: Request, res: Response): Promise<void> {
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  const server = createMcpServer(context);
+  let closed = false;
+  const close = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    await Promise.allSettled([transport.close(), server.close()]);
+  };
+  res.once("finish", () => { void close(); });
+  res.once("close", () => { void close(); });
+  try {
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+function sendStatelessMethodNotAllowed(res: Response): void {
+  res.setHeader("Allow", "POST");
+  res.status(405).json({
+    jsonrpc: "2.0",
+    error: { code: -32000, message: "Method not allowed in stateless MCP mode" },
+    id: null
+  });
+}
 
 function readBoundedInteger(name: string, fallback: number, minimum: number, maximum: number): number {
   const raw = process.env[name];

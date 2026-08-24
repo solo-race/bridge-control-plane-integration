@@ -13,6 +13,7 @@ import { IgnoreEngine } from "./ignore-engine.js";
 import { GitService } from "./git-service.js";
 import { NodeRuntimeResolver, type NodeRuntimeResolverOptions, type NodeRuntimeSource } from "./node-runtime-resolver.js";
 import { runProcessWithTail } from "./process-exec.js";
+import { resolveNpmInvocation } from "./npm-invocation.js";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const OUTPUT_TAIL_CHARS = 4_000;
@@ -143,12 +144,18 @@ export class ValidationService {
     const runtime = selectedNode
       ? { name: selectedNode.name, version: selectedNode.version, source: selectedNode.source }
       : undefined;
+    const npmInvocation = npmProfiles.length > 0
+      ? await resolveNpmInvocation({ pathPrefix: selectedNode?.bin_directory })
+      : undefined;
     const plans: CommandPlan[] = npmProfiles.map((candidate) => ({
       profile: candidate,
       script: candidate,
-      executable: "npm",
+      executable: npmInvocation!.executable,
       command: testPaths && candidate === "test" ? `npm run test -- ${testPaths.join(" ")}` : `npm run ${candidate}`,
-      args: testPaths && candidate === "test" ? ["run", candidate, "--", ...testPaths] : ["run", candidate],
+      args: [
+        ...npmInvocation!.args_prefix,
+        ...(testPaths && candidate === "test" ? ["run", candidate, "--", ...testPaths] : ["run", candidate])
+      ],
       ...(selectedNode ? { pathPrefix: selectedNode.bin_directory, runtime } : {})
     }));
     const needsPytest = !("test" in scripts) && (profile === "test" || profile === "all") && await this.hasPythonTestSuite();

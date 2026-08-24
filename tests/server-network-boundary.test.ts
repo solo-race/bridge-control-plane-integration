@@ -79,6 +79,27 @@ describe("server network boundary", () => {
     expect(replacement.sessionId).toEqual(expect.any(String));
   });
 
+  test("stateless mode handles repeated host reinitialization without retaining session capacity", async () => {
+    const server = await startServer({
+      GPT_REPO_HTTP_MODE: "stateless",
+      GPT_REPO_MAX_SESSIONS: "1"
+    });
+    await waitForHealth(server);
+
+    for (let index = 0; index < 3; index += 1) {
+      const initialized = await initializeSession(server.port);
+      expect(initialized.status).toBe(200);
+      expect(initialized.sessionId).toBeNull();
+    }
+
+    const get = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
+      headers: { Accept: "text/event-stream" }
+    });
+    await get.text();
+    expect(get.status).toBe(405);
+    expect(server.output()).not.toContain('"error_category":"session_capacity"');
+  });
+
   test("audits an invalid session with safe category and request correlation", async () => {
     const server = await startServer();
     await waitForHealth(server);

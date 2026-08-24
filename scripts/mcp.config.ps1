@@ -9,7 +9,7 @@ $projectRoot = 'D:\ChatGPTCodexBridge\gpt-repo-mcp'
 
     RuntimePath = 'C:\Program Files\nodejs\node.exe'
 
-    RuntimeArguments = '"D:\ChatGPTCodexBridge\gpt-repo-mcp\dist\server.js" --host 127.0.0.1 --port 8787'
+    RuntimeArguments = '"D:\ChatGPTCodexBridge\gpt-repo-mcp\node_modules\tsx\dist\cli.mjs" "D:\ChatGPTCodexBridge\gpt-repo-mcp\src\server.ts"'
 
     Port = 8787
 
