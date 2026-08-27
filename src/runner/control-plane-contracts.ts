@@ -1,0 +1,273 @@
+import { z } from "zod";
+
+export const REQUIRED_CONTROL_PLANE_TOOLS = [
+  "codex_health_summary",
+  "codex_preflight_project_run",
+  "codex_submit_task",
+  "codex_get_operation_status",
+  "codex_list_pending_interactions",
+  "codex_answer_pending_interaction",
+  "codex_interrupt_turn"
+] as const;
+
+export type ControlPlaneToolName = typeof REQUIRED_CONTROL_PLANE_TOOLS[number];
+
+const BoundedIdSchema = z.string()
+  .min(1)
+  .max(1_024)
+  .refine((value) => !/[\0\r\n]/.test(value), "Control-plane ids must not contain control characters.");
+const NullableIdSchema = BoundedIdSchema.nullable();
+const BoundedTextSchema = z.string().max(20_000);
+const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/i);
+
+const HealthVersionSchema = z.object({
+  serverName: z.literal("codex-control-plane-mcp"),
+  serverVersion: z.string().min(1).max(100),
+  contractVersion: z.literal("1"),
+  toolSurfaceHash: Sha256Schema,
+  guideVersion: z.string().min(1).max(100),
+  guideHash: Sha256Schema,
+  stableTools: z.array(z.string().min(1).max(200)).max(200)
+}).passthrough().superRefine((value, context) => {
+  for (const tool of REQUIRED_CONTROL_PLANE_TOOLS) {
+    if (!value.stableTools.includes(tool)) {
+      context.addIssue({ code: "custom", path: ["stableTools"], message: `Required tool is missing: ${tool}` });
+    }
+  }
+});
+
+export const ControlPlaneHealthResponseSchema = z.object({
+  ok: z.literal(true),
+  overallStatus: z.enum(["healthy", "degraded", "broken"]),
+  version: HealthVersionSchema,
+  nextRecommendedAction: z.string().min(1).max(200),
+  pollRecommended: z.boolean()
+}).passthrough().transform((value) => ({
+  serverName: value.version.serverName,
+  serverVersion: value.version.serverVersion,
+  contractVersion: value.version.contractVersion,
+  toolSurfaceHash: value.version.toolSurfaceHash,
+  guideVersion: value.version.guideVersion,
+  guideHash: value.version.guideHash,
+  stableTools: value.version.stableTools,
+  overallStatus: value.overallStatus,
+  nextRecommendedAction: value.nextRecommendedAction,
+  pollRecommended: value.pollRecommended
+}));
+
+const PreflightCheckSchema = z.object({
+  name: z.string().min(1).max(200),
+  status: z.enum(["ok", "warning", "error", "skipped"]),
+  message: BoundedTextSchema
+}).passthrough();
+
+export const ControlPlanePreflightResponseSchema = z.object({
+  ok: z.boolean(),
+  status: z.enum(["ok", "warning", "error", "ready", "degraded", "failed"]),
+  cwd: z.string().min(1).max(32_768),
+  projectId: BoundedIdSchema,
+  checks: z.array(PreflightCheckSchema).max(100),
+  nextRecommendedAction: z.string().min(1).max(200),
+  pollRecommended: z.boolean()
+}).passthrough().transform((value) => ({
+  ok: value.ok,
+  status: value.status,
+  cwd: value.cwd,
+  projectId: value.projectId,
+  checks: value.checks.map(({ name, status, message }) => ({ name, status, message })),
+  nextRecommendedAction: value.nextRecommendedAction,
+  pollRecommended: value.pollRecommended
+}));
+
+export const ControlPlaneOperationStatusValueSchema = z.enum([
+  "queued",
+  "starting_app_server",
+  "starting_thread",
+  "starting_review",
+  "starting_turn",
+  "accepted",
+  "started",
+  "running",
+  "first_message_received",
+  "waiting_for_approval",
+  "waiting_for_user_input",
+  "completed",
+  "failed",
+  "aborted",
+  "cancelled",
+  "canceled",
+  "interrupted",
+  "orphaned",
+  "unknown_after_app_server_exit"
+]);
+
+const QueueStateSchema = z.object({
+  queueStatus: z.string().min(1).max(100),
+  queuedReason: z.string().max(200).nullable().optional(),
+  workerId: NullableIdSchema.optional()
+}).passthrough().transform(({ queueStatus, queuedReason, workerId }) => ({
+  queueStatus,
+  ...(queuedReason === undefined ? {} : { queuedReason }),
+  ...(workerId === undefined ? {} : { workerId })
+}));
+
+export const ControlPlaneOperationResponseSchema = z.object({
+  ok: z.literal(true),
+  operationId: BoundedIdSchema,
+  clientRequestId: BoundedIdSchema,
+  operationType: z.enum(["start_chat", "send_message", "execute_plan", "steer_turn", "fork_thread"]),
+  status: ControlPlaneOperationStatusValueSchema,
+  phase: z.string().min(1).max(200),
+  projectId: NullableIdSchema,
+  chatId: NullableIdSchema,
+  threadId: NullableIdSchema,
+  turnId: NullableIdSchema,
+  workflowId: NullableIdSchema,
+  queueState: QueueStateSchema.optional(),
+  nextRecommendedAction: z.string().min(1).max(200),
+  recommendedPollAfterSeconds: z.number().int().nonnegative().max(86_400),
+  pollRecommended: z.boolean()
+}).passthrough().transform((value) => ({
+  operationId: value.operationId,
+  clientRequestId: value.clientRequestId,
+  operationType: value.operationType,
+  status: value.status,
+  phase: value.phase,
+  projectId: value.projectId,
+  chatId: value.chatId,
+  threadId: value.threadId,
+  turnId: value.turnId,
+  workflowId: value.workflowId,
+  ...(value.queueState === undefined ? {} : { queueState: value.queueState }),
+  nextRecommendedAction: value.nextRecommendedAction,
+  recommendedPollAfterSeconds: value.recommendedPollAfterSeconds,
+  pollRecommended: value.pollRecommended
+}));
+
+const PendingInteractionQuestionSchema = z.object({
+  id: NullableIdSchema,
+  question: BoundedTextSchema.nullable(),
+  isSecret: z.boolean(),
+  type: z.string().min(1).max(100).optional(),
+  options: z.array(z.string().max(2_000)).max(50).optional()
+}).passthrough().transform(({ id, question, isSecret, type, options }) => ({
+  id,
+  question,
+  isSecret,
+  ...(type === undefined ? {} : { type }),
+  ...(options === undefined ? {} : { options })
+}));
+
+const ScalarApprovalDecisionSchema = z.enum(["accept", "acceptForSession", "decline", "cancel"]);
+const StructuredApprovalDecisionSchema = z.record(
+  z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,99}$/),
+  z.json()
+).refine((value) => Object.keys(value).length === 1, "A structured approval decision must contain one decision key.")
+  .refine((value) => JSON.stringify(value).length <= 20_000, "A structured approval decision is too large.");
+const AvailableApprovalDecisionSchema = z.union([ScalarApprovalDecisionSchema, StructuredApprovalDecisionSchema]);
+
+const PendingInteractionSchema = z.object({
+  interactionId: BoundedIdSchema,
+  method: z.string().min(1).max(200),
+  kind: z.string().min(1).max(100),
+  threadId: NullableIdSchema,
+  turnId: NullableIdSchema,
+  status: z.enum(["pending", "answered", "auto_declined", "expired", "failed", "orphaned_after_app_server_exit"]),
+  terminal: z.boolean(),
+  prompt: BoundedTextSchema,
+  availableDecisions: z.array(AvailableApprovalDecisionSchema).max(50).nullable().optional(),
+  questions: z.array(PendingInteractionQuestionSchema).max(50)
+}).passthrough().transform((value) => ({
+  interactionId: value.interactionId,
+  method: value.method,
+  kind: value.kind,
+  threadId: value.threadId,
+  turnId: value.turnId,
+  status: value.status,
+  terminal: value.terminal,
+  prompt: value.prompt,
+  availableDecisions: value.availableDecisions ?? [],
+  questions: value.questions
+}));
+
+export const ControlPlanePendingInteractionsResponseSchema = z.object({
+  ok: z.literal(true),
+  operationId: NullableIdSchema,
+  workflowId: NullableIdSchema,
+  threadId: NullableIdSchema,
+  turnId: NullableIdSchema,
+  interactions: z.array(PendingInteractionSchema).max(200),
+  returnedCount: z.number().int().nonnegative().max(200)
+}).passthrough().transform((value) => ({
+  operationId: value.operationId,
+  workflowId: value.workflowId,
+  threadId: value.threadId,
+  turnId: value.turnId,
+  interactions: value.interactions,
+  returnedCount: value.returnedCount
+}));
+
+export const ControlPlaneInteractionAnswerSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("approval"),
+    interactionId: BoundedIdSchema,
+    decision: ScalarApprovalDecisionSchema.optional(),
+    decisionPayload: StructuredApprovalDecisionSchema.optional()
+  }).strict().superRefine((value, context) => {
+    if ((value.decision === undefined) === (value.decisionPayload === undefined)) {
+      context.addIssue({ code: "custom", message: "Provide exactly one approval decision." });
+    }
+  }),
+  z.object({
+    kind: z.literal("user_input"),
+    interactionId: BoundedIdSchema,
+    answers: z.record(BoundedIdSchema, z.union([z.string().max(2_000), z.array(z.string().max(2_000)).max(20)]))
+  }).strict(),
+  z.object({
+    kind: z.literal("elicitation"),
+    interactionId: BoundedIdSchema,
+    action: z.enum(["accept", "decline", "cancel"]),
+    content: z.record(z.string().max(200), z.unknown()).optional()
+  }).strict(),
+  z.object({
+    kind: z.literal("permissions"),
+    interactionId: BoundedIdSchema,
+    permissions: z.record(z.string().max(200), z.unknown()),
+    scope: z.enum(["turn", "session"]).default("turn")
+  }).strict()
+]);
+
+export const ControlPlaneCommandAckSchema = z.object({
+  ok: z.literal(true),
+  commandId: BoundedIdSchema,
+  commandType: z.enum(["codex_answer_pending_interaction", "codex_interrupt_turn"]),
+  status: z.enum(["queued", "running", "completed", "failed"]),
+  executionMode: z.literal("client"),
+  nextRecommendedAction: z.string().min(1).max(200),
+  recommendedPollAfterSeconds: z.number().int().nonnegative().max(86_400),
+  pollRecommended: z.boolean()
+}).passthrough().transform((value) => ({
+  commandId: value.commandId,
+  commandType: value.commandType,
+  status: value.status,
+  executionMode: value.executionMode,
+  nextRecommendedAction: value.nextRecommendedAction,
+  recommendedPollAfterSeconds: value.recommendedPollAfterSeconds,
+  pollRecommended: value.pollRecommended
+}));
+
+export const ControlPlaneErrorResponseSchema = z.object({
+  ok: z.literal(false).optional(),
+  error: z.object({
+    code: z.string().min(1).max(200),
+    message: z.string().min(1).max(20_000),
+    retryable: z.boolean().optional()
+  }).passthrough()
+}).passthrough();
+
+export type ControlPlaneHealth = z.infer<typeof ControlPlaneHealthResponseSchema>;
+export type ControlPlanePreflight = z.infer<typeof ControlPlanePreflightResponseSchema>;
+export type ControlPlaneOperation = z.infer<typeof ControlPlaneOperationResponseSchema>;
+export type ControlPlanePendingInteractions = z.infer<typeof ControlPlanePendingInteractionsResponseSchema>;
+export type ControlPlaneInteractionAnswer = z.input<typeof ControlPlaneInteractionAnswerSchema>;
+export type ControlPlaneCommandAck = z.infer<typeof ControlPlaneCommandAckSchema>;

@@ -1,0 +1,255 @@
+import process from "node:process";
+import { appendFileSync } from "node:fs";
+import { setTimeout } from "node:timers";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+
+const scenario = process.env.FAKE_CONTROL_PLANE_SCENARIO || "valid";
+const executionMode = process.env.CODEX_MCP_EXECUTION_MODE;
+const launchLogPath = process.env.FAKE_CONTROL_PLANE_LAUNCH_LOG;
+const operations = new Map();
+let operationSequence = 0;
+
+if (launchLogPath) appendFileSync(launchLogPath, `${process.pid}\n`, "utf8");
+
+const stableTools = [
+  "codex_health_summary",
+  "codex_preflight_project_run",
+  "codex_submit_task",
+  "codex_get_operation_status",
+  "codex_list_pending_interactions",
+  "codex_answer_pending_interaction",
+  "codex_interrupt_turn"
+];
+
+const server = new Server(
+  { name: "fake-codex-control-plane", version: "1.0.0" },
+  { capabilities: { tools: {} } }
+);
+
+server.setRequestHandler(ListToolsRequestSchema, () => ({
+  tools: stableTools.map((name) => ({ name, inputSchema: { type: "object" } }))
+}));
+
+server.setRequestHandler(CallToolRequestSchema, (request) => {
+  const name = request.params.name;
+  const args = request.params.arguments || {};
+  if (executionMode !== "client") {
+    return toolError("INVALID_ARGUMENT", "Tests require forced client execution mode.");
+  }
+  switch (name) {
+    case "codex_health_summary":
+      if (scenario === "malformed-health") return toolSuccess({ ok: true, overallStatus: "healthy" });
+      return toolSuccess(validHealth());
+    case "codex_preflight_project_run":
+      if (scenario === "malformed-preflight") return toolSuccess({ ok: true, status: "ok" });
+      if (args.project_id !== args.cwd || args.workflow_kind !== "write" || args.live_probe !== false) {
+        return toolError("INVALID_ARGUMENT", "Preflight translation was invalid.");
+      }
+      return toolSuccess({
+        ok: true,
+        status: "ok",
+        cwd: args.cwd,
+        projectId: "canonical-project",
+        checks: [{ name: "allowed_root", status: "ok", message: "Allowed." }],
+        nextRecommendedAction: "start_workflow",
+        pollRecommended: false,
+        futurePreflightField: { accepted: true }
+      });
+    case "codex_submit_task":
+      return submit(args);
+    case "codex_get_operation_status":
+      if (args.operation_id === "missing") {
+        return toolError("INVALID_ARGUMENT", "Codex operation was not found.");
+      }
+      if (args.operation_id === "invalid") {
+        return toolError("INVALID_ARGUMENT", "Operation id is invalid.");
+      }
+      if (args.operation_id === "busy") {
+        return toolError("CODEX_STATE_BUSY", "State DB is busy.", true);
+      }
+      if (scenario === "malformed-status") {
+        const operation = [...operations.values()][0] || validOperation("malformed-operation", "gpt-repo:repo:run");
+        const malformed = { ...operation };
+        delete malformed.operationId;
+        return toolSuccess(malformed);
+      }
+      if (scenario === "malformed-status-state") {
+        const operation = [...operations.values()][0] || validOperation("malformed-operation", "gpt-repo:repo:run");
+        const malformed = { ...operation };
+        delete malformed.status;
+        return toolSuccess(malformed);
+      }
+      return toolSuccess(operations.get(args.operation_id) || validOperation(args.operation_id, "gpt-repo:unknown:unknown"));
+    case "codex_list_pending_interactions":
+      return toolSuccess({
+        ok: true,
+        operationId: args.operation_id,
+        workflowId: null,
+        threadId: "thread-1",
+        turnId: "turn-1",
+        interactions: [
+          {
+            interactionId: "interaction-approval",
+            method: "item/commandExecution/requestApproval",
+            kind: "command_approval",
+            threadId: "thread-1",
+            turnId: "turn-1",
+            status: "pending",
+            terminal: false,
+            prompt: "Approve the command?",
+            availableDecisions: [
+              { acceptWithExecpolicyAmendment: { execpolicy_amendment: [] } },
+              "decline"
+            ],
+            questions: [],
+            additiveInteractionField: true
+          },
+          {
+            interactionId: "interaction-input",
+            method: "item/tool/requestUserInput",
+            kind: "user_input",
+            threadId: "thread-1",
+            turnId: "turn-1",
+            status: "pending",
+            terminal: false,
+            prompt: "Choose an option.",
+            availableDecisions: [],
+            questions: [{ id: "q-1", question: "Proceed?", isSecret: false, options: ["yes", "no"] }]
+          }
+        ],
+        returnedCount: 2
+      });
+    case "codex_answer_pending_interaction":
+      if (args.interaction_id === "interaction-approval"
+        && JSON.stringify(args.decision_payload) !== JSON.stringify({
+          acceptWithExecpolicyAmendment: { execpolicy_amendment: ["git status"] }
+        })) {
+        return toolError("INVALID_ARGUMENT", "Structured approval answer was not translated.");
+      }
+      return commandAck(name);
+    case "codex_interrupt_turn":
+      return commandAck(name);
+    default:
+      return toolError("INVALID_ARGUMENT", "Unsupported fake tool.");
+  }
+});
+
+await server.connect(new StdioServerTransport());
+
+if (scenario === "unexpected-exit") {
+  setTimeout(() => process.exit(23), 150);
+}
+
+function validHealth() {
+  return {
+    ok: true,
+    overallStatus: "healthy",
+    version: {
+      serverName: "codex-control-plane-mcp",
+      serverVersion: "0.2.1",
+      contractVersion: "1",
+      toolSurfaceHash: "a".repeat(64),
+      guideVersion: "codex-mcp-agent-guide/v1",
+      guideHash: "b".repeat(64),
+      stableTools,
+      futureVersionField: true
+    },
+    nextRecommendedAction: "none",
+    pollRecommended: false,
+    futureHealthField: true
+  };
+}
+
+function submit(args) {
+  const allowedKeys = new Set([
+    "operation_type",
+    "thread_mode",
+    "client_request_id",
+    "project_id",
+    "cwd",
+    "agent_id",
+    "message"
+  ]);
+  if (Object.keys(args).some((key) => !allowedKeys.has(key))) {
+    return toolError("INVALID_ARGUMENT", "Submit contained unrestricted arguments.");
+  }
+  if (args.operation_type !== "start_chat" || args.thread_mode !== "new_thread") {
+    return toolError("INVALID_ARGUMENT", "Submit operation semantics were invalid.");
+  }
+  if (args.project_id !== args.cwd || typeof args.project_id !== "string") {
+    return toolError("INVALID_ARGUMENT", "Submit project boundary was invalid.");
+  }
+  const identity = String(args.client_request_id || "");
+  const identityMatch = /^gpt-repo:([^:\r\n]+):(\d{4}-\d{2}-\d{2}T\d{6}Z-[a-z0-9][a-z0-9-]{0,79})$/.exec(identity);
+  if (!identityMatch || args.agent_id !== `gpt-repo:${identityMatch[1]}`) {
+    return toolError("INVALID_ARGUMENT", "Submit retry identity was invalid.");
+  }
+  const expectedMessage = `Read and execute .chatgpt/codex-runs/${identityMatch[2]}/PROMPT.md as the authoritative task contract. Do not broaden its authorization or completion contract.`;
+  if (args.message !== expectedMessage) {
+    return toolError("INVALID_ARGUMENT", "Submit message did not reference only the authoritative prompt artifact.");
+  }
+  let operation = [...operations.values()].find((candidate) => candidate.clientRequestId === identity);
+  if (!operation) {
+    operationSequence += 1;
+    operation = validOperation(`operation-${operationSequence}`, identity);
+    operations.set(operation.operationId, operation);
+  }
+  return toolSuccess(operation);
+}
+
+function validOperation(operationId, clientRequestId) {
+  return {
+    ok: true,
+    operationId,
+    clientRequestId,
+    operationType: "start_chat",
+    status: "queued",
+    phase: "queued",
+    projectId: "canonical-project",
+    chatId: null,
+    threadId: null,
+    turnId: null,
+    workflowId: null,
+    queueState: {
+      queueStatus: "queued",
+      queuedReason: "waiting_for_worker",
+      workerId: null,
+      additiveQueueField: true
+    },
+    nextRecommendedAction: "wait_for_worker_slot",
+    recommendedPollAfterSeconds: 2,
+    pollRecommended: true,
+    additiveOperationField: true
+  };
+}
+
+function toolSuccess(payload) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload
+  };
+}
+
+function commandAck(name) {
+  return toolSuccess({
+    ok: true,
+    commandId: `cmd-${name}`,
+    commandType: name,
+    status: "queued",
+    executionMode,
+    nextRecommendedAction: "poll_worker_command",
+    recommendedPollAfterSeconds: 2,
+    pollRecommended: true
+  });
+}
+
+function toolError(code, message, retryable = false) {
+  const payload = { ok: false, error: { code, message, retryable } };
+  return {
+    isError: true,
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload
+  };
+}

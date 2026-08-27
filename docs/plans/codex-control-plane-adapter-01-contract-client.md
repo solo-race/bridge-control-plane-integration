@@ -1,6 +1,6 @@
 # Stage 1 — Adapter contract and MCP client
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

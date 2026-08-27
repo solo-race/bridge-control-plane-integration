@@ -1,0 +1,245 @@
+import { realpath, stat } from "node:fs/promises";
+import { isAbsolute, resolve } from "node:path";
+import { ZodError, type ZodType } from "zod";
+import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
+import { runPaths } from "../delegation/run-store.js";
+import { RepoReaderError } from "../runtime/errors.js";
+import { ControlPlaneClient } from "./control-plane-client.js";
+import {
+  ControlPlaneCommandAckSchema,
+  ControlPlaneHealthResponseSchema,
+  ControlPlaneInteractionAnswerSchema,
+  ControlPlaneOperationResponseSchema,
+  ControlPlanePendingInteractionsResponseSchema,
+  ControlPlanePreflightResponseSchema,
+  type ControlPlaneCommandAck,
+  type ControlPlaneHealth,
+  type ControlPlaneInteractionAnswer,
+  type ControlPlaneOperation,
+  type ControlPlanePendingInteractions,
+  type ControlPlanePreflight,
+  type ControlPlaneToolName
+} from "./control-plane-contracts.js";
+
+export type CodexControlPlaneAdapterOptions = {
+  executablePath: string;
+  repository: {
+    repoId: string;
+    root: string;
+  };
+  callTimeoutMs?: number;
+};
+
+export class CodexControlPlaneAdapter {
+  private readonly client: ControlPlaneClient;
+  private readonly repoId: string;
+  private readonly configuredRoot: string;
+  private approvedRoot: string | undefined;
+
+  constructor(options: CodexControlPlaneAdapterOptions) {
+    this.repoId = validateRepoId(options.repository.repoId);
+    this.configuredRoot = options.repository.root;
+    this.client = new ControlPlaneClient({
+      executablePath: options.executablePath,
+      ...(options.callTimeoutMs === undefined ? {} : { callTimeoutMs: options.callTimeoutMs })
+    });
+  }
+
+  async connect(): Promise<void> {
+    this.approvedRoot ??= await validateApprovedRoot(this.configuredRoot);
+    await this.client.connect();
+  }
+
+  async health(): Promise<ControlPlaneHealth> {
+    return this.callAndParse("codex_health_summary", {}, ControlPlaneHealthResponseSchema);
+  }
+
+  async preflight(): Promise<ControlPlanePreflight> {
+    const root = this.requireApprovedRoot();
+    const response = await this.callAndParse("codex_preflight_project_run", {
+      project_id: root,
+      cwd: root,
+      workflow_kind: "write",
+      live_probe: false
+    }, ControlPlanePreflightResponseSchema);
+    if (!samePath(response.cwd, root)) throw malformedResponse("codex_preflight_project_run", ["cwd"]);
+    return response;
+  }
+
+  async submit(runId: string): Promise<ControlPlaneOperation> {
+    const root = this.requireApprovedRoot();
+    const identity = controlPlaneClientRequestId(this.repoId, runId);
+    const promptPath = runPaths(runId).prompt_path;
+    const message = `Read and execute ${promptPath} as the authoritative task contract. Do not broaden its authorization or completion contract.`;
+    const response = await this.callAndParse("codex_submit_task", {
+      operation_type: "start_chat",
+      thread_mode: "new_thread",
+      client_request_id: identity,
+      project_id: root,
+      cwd: root,
+      agent_id: `gpt-repo:${this.repoId}`,
+      message
+    }, ControlPlaneOperationResponseSchema);
+    if (response.clientRequestId !== identity) throw malformedResponse("codex_submit_task", ["clientRequestId"]);
+    if (response.operationType !== "start_chat") throw malformedResponse("codex_submit_task", ["operationType"]);
+    return response;
+  }
+
+  async getStatus(operationId: string): Promise<ControlPlaneOperation> {
+    const parsedOperationId = parseId(operationId, "operation_id");
+    const response = await this.callAndParse("codex_get_operation_status", {
+      operation_id: parsedOperationId
+    }, ControlPlaneOperationResponseSchema);
+    if (response.operationId !== parsedOperationId) {
+      throw malformedResponse("codex_get_operation_status", ["operationId"]);
+    }
+    return response;
+  }
+
+  async listPendingInteractions(operationId: string): Promise<ControlPlanePendingInteractions> {
+    return this.callAndParse("codex_list_pending_interactions", {
+      operation_id: parseId(operationId, "operation_id"),
+      status: "pending"
+    }, ControlPlanePendingInteractionsResponseSchema);
+  }
+
+  async answerInteraction(input: ControlPlaneInteractionAnswer): Promise<ControlPlaneCommandAck> {
+    const parsed = ControlPlaneInteractionAnswerSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new RepoReaderError(
+        "RUNNER_CONTROL_PLANE_INVALID_REQUEST",
+        "Invalid pending-interaction answer."
+      );
+    }
+    return this.callAndParse(
+      "codex_answer_pending_interaction",
+      interactionAnswerArguments(parsed.data),
+      ControlPlaneCommandAckSchema
+    );
+  }
+
+  async interrupt(operationId: string): Promise<ControlPlaneCommandAck> {
+    return this.callAndParse("codex_interrupt_turn", {
+      operation_id: parseId(operationId, "operation_id")
+    }, ControlPlaneCommandAckSchema);
+  }
+
+  async close(): Promise<void> {
+    await this.client.close();
+  }
+
+  private requireApprovedRoot(): string {
+    if (!this.approvedRoot) {
+      throw new RepoReaderError(
+        "RUNNER_CONTROL_PLANE_CALL_FAILED",
+        "Codex control-plane adapter is not connected.",
+        { retryable: true, diagnostics: { category: "not_connected" } }
+      );
+    }
+    return this.approvedRoot;
+  }
+
+  private async callAndParse<T>(
+    tool: ControlPlaneToolName,
+    args: Record<string, unknown>,
+    schema: ZodType<T>
+  ): Promise<T> {
+    const payload = await this.client.call(tool, args);
+    try {
+      return schema.parse(payload);
+    } catch (error) {
+      if (!(error instanceof ZodError)) throw error;
+      throw malformedResponse(tool, error.issues.slice(0, 10).map((issue) => issue.path.map(String).join(".")));
+    }
+  }
+}
+
+export function controlPlaneClientRequestId(repoId: string, runId: string): string {
+  const validatedRepoId = validateRepoId(repoId);
+  const validatedRunId = parseRunId(runId);
+  return `gpt-repo:${validatedRepoId}:${validatedRunId}`;
+}
+
+async function validateApprovedRoot(root: string): Promise<string> {
+  try {
+    if (!isAbsolute(root)) throw new Error("Repository root must be absolute.");
+    const canonical = await realpath(root);
+    if (!(await stat(canonical)).isDirectory()) throw new Error("Repository root is not a directory.");
+    return canonical;
+  } catch {
+    throw new RepoReaderError(
+      "RUNNER_CONTROL_PLANE_STARTUP_FAILED",
+      "The approved repository root is unavailable.",
+      { diagnostics: { category: "approved_root" } }
+    );
+  }
+}
+
+function validateRepoId(repoId: string): string {
+  if (typeof repoId !== "string" || repoId.length < 1 || repoId.length > 200 || /[\0\r\n]/.test(repoId)) {
+    throw new RepoReaderError("RUNNER_CONTROL_PLANE_INVALID_REQUEST", "Invalid approved repository id.");
+  }
+  return repoId;
+}
+
+function parseId(value: string, field: string): string {
+  if (value.length < 1 || value.length > 1_024 || /[\0\r\n]/.test(value)) {
+    throw new RepoReaderError(
+      "RUNNER_CONTROL_PLANE_INVALID_REQUEST",
+      "Invalid Codex control-plane identity.",
+      { diagnostics: { field } }
+    );
+  }
+  return value;
+}
+
+function parseRunId(runId: string): string {
+  const parsed = AgentRunnerRunIdSchema.safeParse(runId);
+  if (!parsed.success) {
+    throw new RepoReaderError("RUNNER_CONTROL_PLANE_INVALID_REQUEST", "Invalid Delegation run id.");
+  }
+  return parsed.data;
+}
+
+function interactionAnswerArguments(
+  answer: ReturnType<typeof ControlPlaneInteractionAnswerSchema.parse>
+): Record<string, unknown> {
+  switch (answer.kind) {
+    case "approval":
+      return {
+        interaction_id: answer.interactionId,
+        ...(answer.decision === undefined ? {} : { decision: answer.decision }),
+        ...(answer.decisionPayload === undefined ? {} : { decision_payload: answer.decisionPayload })
+      };
+    case "user_input":
+      return { interaction_id: answer.interactionId, answers: answer.answers };
+    case "elicitation":
+      return {
+        interaction_id: answer.interactionId,
+        action: answer.action,
+        ...(answer.content === undefined ? {} : { content: answer.content })
+      };
+    case "permissions":
+      return {
+        interaction_id: answer.interactionId,
+        permissions: answer.permissions,
+        scope: answer.scope
+      };
+  }
+}
+
+function malformedResponse(tool: ControlPlaneToolName, paths: string[]): RepoReaderError {
+  return new RepoReaderError(
+    "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+    "Codex control plane returned a malformed required response.",
+    { diagnostics: { category: "schema", tool, paths } }
+  );
+}
+
+function samePath(left: string, right: string): boolean {
+  const normalizedLeft = resolve(left);
+  const normalizedRight = resolve(right);
+  return process.platform === "win32"
+    ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
+    : normalizedLeft === normalizedRight;
+}
