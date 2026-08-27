@@ -42,6 +42,7 @@ path.
 - `src/tools/handlers/*` contains package-scoped thin adapters from tool input to services; `src/tools/handlers.ts` is a compatibility barrel.
 - `src/tools/handler-support.ts` centralizes input parsing, error envelopes, legacy delegation migration guidance, and HEAD guards shared by handlers.
 - `src/delegation/*` contains the public, repository-owned delegation artifact contracts and safe stores. It does not execute agents or manage external processes.
+- `src/runner/*` contains the optional local queued-delegation consumer and external runtime adapters. It is a separate process boundary and is not part of the public MCP tool handler path.
 - `src/services/*` contains filesystem, git, search, tree, read, write, project, task, decision, and advisory planning logic.
 - `src/policies/*` contains shared limits, excludes, write defaults, and secret patterns.
 - `src/runtime/*` contains context, structured errors, result envelopes, and audit logging.
@@ -141,6 +142,12 @@ Authority remains separated:
 - `repo_git_review` and `repo_ship_review` own current-state and readiness decisions; no planning router sits between them and ChatGPT.
 
 Patchsets, delegation, standalone semantic review, failure diagnosis, code indexing, and granular Git operations remain specialist workflows. They are not inserted into the normal path unless the request requires their distinct capability.
+
+## Queued Delegation Runtime Boundary
+
+Delegation v3 artifacts remain the repository-owned source of truth for task identity, authorization, acceptance criteria, lineage, and review evidence. Queued execution does not move implementation-agent process control into the public MCP server. An optional local runner process consumes eligible queued runs and communicates with an external Codex control plane through a narrow adapter; the external control plane owns Codex operation, thread, turn, queue-slot, and app-server runtime state.
+
+The integration is intentionally asymmetric: GPT Repo MCP defines what work is authorized and later verifies repository evidence, while the external runtime decides only how to execute the authorized Codex turn. Runtime status is normalized back into bounded Delegation lifecycle artifacts. Upstream completion alone is not sufficient for GPT Repo completion; strict `RESULT.json` evidence and the existing review path remain authoritative. The external control-plane implementation is neither vendored nor modified by this repository.
 
 ## Multi-Run Integration Review
 

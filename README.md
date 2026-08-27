@@ -198,6 +198,8 @@ through the whole loop. Specialist tools for transactional patchsets, work
 continuity, or reviewing externally executed agent work are used only when the
 task benefits from them.
 
+Queued external-agent execution is an active development track. The intended design keeps ChatGPT and GPT Repo MCP authoritative for task scope and review while a separate local runner hands approved Delegation v3 work to an external Codex control plane. The public MCP server itself remains free of implementation-agent process ownership; detailed implementation steps live under `docs/plans/`.
+
 You normally do not need to select tools by name. The connector describes each
 tool to ChatGPT, and the server checks every request independently. See
 [Tools and workflows](docs/TOOL_SURFACE.md) when you want to understand the
@@ -253,6 +255,8 @@ See [Product principles](docs/PRODUCT.md), [Architecture](docs/ARCHITECTURE.md),
 [Contributing](CONTRIBUTING.md), [Quality](docs/QUALITY.md), the
 [technical terminology](docs/GLOSSARY.md), and the
 [release checklist](docs/RELEASE_CHECKLIST.md).
+
+The current Codex Control Plane Adapter sequence is documented in `docs/plans/codex-control-plane-adapter-01-contract-client.md` through `docs/plans/codex-control-plane-adapter-09-resource-keys-concurrency.md`.
 
 ## Requirements
 
