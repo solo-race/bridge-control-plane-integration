@@ -1,6 +1,6 @@
 # Stage 2A — Run selection and eligibility
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 
