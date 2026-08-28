@@ -31,10 +31,8 @@ import {
 export const DELEGATION_V3_BASELINE_HEAD = "a".repeat(40);
 export const DELEGATION_V3_BASELINE_FINGERPRINT = "clean";
 
-export type QueuedV3RunOptions = {
-  runner?: "codex_sdk" | "opencode_sdk";
+type V3RunOptions = {
   task_kind?: "technical_infrastructure" | "product_slice" | "product_correction";
-  max_runtime_ms?: number;
   validation?: DelegationTaskV3Input["validation"] | null;
   authorization_scope?: string[];
   forbidden_paths?: string[];
@@ -42,10 +40,46 @@ export type QueuedV3RunOptions = {
   created_at?: string;
 };
 
+export type QueuedV3RunOptions = V3RunOptions & {
+  runner?: "opencode_sdk" | "opencode_server" | "codex_sdk" | "codex_app_server";
+  max_runtime_ms?: number;
+};
+
+export type ManualV3RunOptions = V3RunOptions;
+
 export async function writeQueuedV3Run(
   root: string,
   runId: string,
   options: QueuedV3RunOptions = {}
+): Promise<DelegationRunManifestV3> {
+  return writeV3Run(root, runId, options, {
+    mode: "queued",
+    requested_runner: options.runner ?? "codex_sdk",
+    ...(options.max_runtime_ms === undefined ? {} : { max_runtime_ms: options.max_runtime_ms })
+  });
+}
+
+export async function writeManualV3Run(
+  root: string,
+  runId: string,
+  options: ManualV3RunOptions = {}
+): Promise<DelegationRunManifestV3> {
+  return writeV3Run(root, runId, options, { mode: "manual" });
+}
+
+type V3RunnerInput =
+  | { mode: "manual" }
+  | {
+    mode: "queued";
+    requested_runner: NonNullable<QueuedV3RunOptions["runner"]>;
+    max_runtime_ms?: number;
+  };
+
+async function writeV3Run(
+  root: string,
+  runId: string,
+  options: V3RunOptions,
+  runner: V3RunnerInput
 ): Promise<DelegationRunManifestV3> {
   const kind = options.task_kind ?? "technical_infrastructure";
   const baseInput = kind === "technical_infrastructure"
@@ -61,11 +95,7 @@ export async function writeQueuedV3Run(
       : options.validation
         ? { validation: options.validation }
         : { validation: { profile: "test" as const, test_paths: [] } }),
-    runner: {
-      mode: "queued" as const,
-      requested_runner: options.runner ?? "codex_sdk" as const,
-      ...(options.max_runtime_ms === undefined ? {} : { max_runtime_ms: options.max_runtime_ms })
-    }
+    runner
   } satisfies DelegationTaskV3Input;
   const task = normalizeDelegationTaskV3(input);
   const productBinding = "product_alignment" in task
