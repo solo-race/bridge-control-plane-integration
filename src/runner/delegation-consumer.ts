@@ -16,6 +16,8 @@ import { assertSafeRunDirectory } from "../delegation/safe-artifact.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { RootRegistry } from "../services/root-registry.js";
+import { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
+import type { ControlPlaneOperation } from "./control-plane-contracts.js";
 
 export type DelegationRunSelectionInput = {
   repoId: string;
@@ -38,8 +40,23 @@ export type ClaimedDelegationRun = {
   status: AgentRunnerStatus;
 };
 
+export type SubmittedDelegationRun = {
+  repoId: string;
+  runId: string;
+  root: string;
+  run: DelegationRunRecord;
+  status: AgentRunnerStatus;
+  operation: ControlPlaneOperation;
+};
+
+export type DelegationConsumerControlPlaneOptions = {
+  executablePath: string;
+  callTimeoutMs?: number;
+};
+
 export type DelegationConsumerOptions = {
   registry: RootRegistry;
+  controlPlane?: DelegationConsumerControlPlaneOptions;
 };
 
 const TERMINAL_STATUSES = new Set<AgentRunnerStatus["status"]>([
@@ -58,9 +75,12 @@ type DelegationV3RunRecord = DelegationRunRecord & {
 
 export class DelegationConsumer {
   private readonly registry: RootRegistry;
+  private readonly controlPlane: DelegationConsumerOptions["controlPlane"];
+  private readonly ownedRunKeys = new Set<string>();
 
   constructor(options: DelegationConsumerOptions) {
     this.registry = options.registry;
+    this.controlPlane = options.controlPlane;
   }
 
   async claim(input: DelegationRunSelectionInput): Promise<ClaimedDelegationRun> {
@@ -97,6 +117,7 @@ export class DelegationConsumer {
       event_type: "claimed",
       timestamp
     });
+    this.ownedRunKeys.add(ownershipKey(selected.repoId, selected.runId));
 
     return {
       repoId: selected.repoId,
@@ -105,6 +126,70 @@ export class DelegationConsumer {
       run: selected.run,
       status
     };
+  }
+
+  async submitClaimed(input: DelegationRunSelectionInput): Promise<SubmittedDelegationRun> {
+    if (!this.ownedRunKeys.has(ownershipKey(input.repoId, input.runId))) {
+      throw lockActive("claim_not_owned", "Delegation run was not claimed by this consumer instance.");
+    }
+
+    const selected = await this.select(input);
+    const existingStatus = selected.existingStatus;
+    if (existingStatus === undefined || existingStatus.status !== "claimed") {
+      throw lockActive("existing_active_state", "Delegation run is not in the claimed state.");
+    }
+    const controlPlane = this.controlPlane;
+    if (controlPlane === undefined) {
+      throw new RepoReaderError(
+        "RUNNER_CONTROL_PLANE_INVALID_REQUEST",
+        "Codex control-plane executable is not configured.",
+        { diagnostics: { category: "configuration" } }
+      );
+    }
+
+    const adapter = new CodexControlPlaneAdapter({
+      executablePath: controlPlane.executablePath,
+      repository: { repoId: selected.repoId, root: selected.root },
+      ...(controlPlane.callTimeoutMs === undefined ? {} : { callTimeoutMs: controlPlane.callTimeoutMs })
+    });
+    try {
+      await adapter.connect();
+      const health = await adapter.health();
+      if (health.overallStatus !== "healthy") {
+        throw controlPlaneCallFailed("health", "Codex control plane is not healthy.");
+      }
+
+      const preflight = await adapter.preflight();
+      if (!preflight.ok || !["ok", "ready", "warning"].includes(preflight.status)) {
+        throw controlPlaneCallFailed("preflight", "Codex control-plane repository preflight is not ready.");
+      }
+
+      const operation = await adapter.submit(selected.runId);
+      if (operation.projectId === null || operation.projectId !== preflight.projectId) {
+        throw controlPlaneResponseInvalid("project_identity");
+      }
+
+      const timestamp = new Date().toISOString();
+      const store = new DelegationRunStore(selected.root);
+      const status = await store.writeStatus(buildRunningStatus(existingStatus, timestamp));
+      await store.appendEvent({
+        repo_id: selected.repoId,
+        run_id: selected.runId,
+        event_type: "started",
+        timestamp
+      });
+
+      return {
+        repoId: selected.repoId,
+        runId: selected.runId,
+        root: selected.root,
+        run: selected.run,
+        status,
+        operation
+      };
+    } finally {
+      await adapter.close();
+    }
   }
 
   async select(input: DelegationRunSelectionInput): Promise<EligibleDelegationRun> {
@@ -281,6 +366,35 @@ async function createExclusiveLock(path: string, lock: AgentRunnerLock): Promise
 
 function lockActive(reason: string, message: string): RepoReaderError {
   return new RepoReaderError("RUNNER_LOCK_ACTIVE", message, { diagnostics: { reason } });
+}
+
+function ownershipKey(repoId: string, runId: string): string {
+  return JSON.stringify([repoId, runId]);
+}
+
+function buildRunningStatus(status: AgentRunnerStatus, timestamp: string) {
+  return {
+    ...status,
+    status: "running" as const,
+    revision: status.revision + 1,
+    updated_at: timestamp,
+    completed_at: null
+  };
+}
+
+function controlPlaneCallFailed(category: "health" | "preflight", message: string): RepoReaderError {
+  return new RepoReaderError("RUNNER_CONTROL_PLANE_CALL_FAILED", message, {
+    retryable: true,
+    diagnostics: { category }
+  });
+}
+
+function controlPlaneResponseInvalid(category: "project_identity"): RepoReaderError {
+  return new RepoReaderError(
+    "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+    "Codex control plane returned a project identity that does not match preflight.",
+    { diagnostics: { category } }
+  );
 }
 
 function hasErrorCode(error: unknown, code: string): boolean {

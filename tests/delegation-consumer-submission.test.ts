@@ -1,0 +1,554 @@
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, test } from "vitest";
+import {
+  AgentRunnerEventSchema,
+  AgentRunnerLockSchema,
+  AgentRunnerStatusSchema,
+  type AgentRunnerEvent,
+  type AgentRunnerLock,
+  type AgentRunnerStatus
+} from "../src/delegation/artifact-contracts.js";
+import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
+import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { codexRunPaths } from "../src/services/codex-run-paths.js";
+import { RootRegistry } from "../src/services/root-registry.js";
+import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+
+const fixturePath = fileURLToPath(new URL("./fixtures/fake-control-plane-server.mjs", import.meta.url));
+const consumers: DelegationConsumer[] = [];
+const tempRoots: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(consumers.splice(0).map(async (consumer) => {
+    const closable = consumer as DelegationConsumer & { close?: () => Promise<void> };
+    await closable.close?.();
+  }));
+  await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+describe("DelegationConsumer submitClaimed", () => {
+  test("C1 submits one start_chat new_thread with a stable request identity", async () => {
+    const fixture = await createFixture();
+    const runId = "2026-08-28T130000Z-submit-success";
+    await writeAppServerRun(fixture.root, runId);
+    const consumer = createConsumer(fixture);
+
+    await consumer.claim({ repoId: "fixture", runId });
+    const submitted = await consumer.submitClaimed({ repoId: "fixture", runId });
+
+    expect(submitted).toMatchObject({
+      repoId: "fixture",
+      runId,
+      root: fixture.registry.get("fixture").root,
+      status: { status: "running" },
+      operation: {
+        operationType: "start_chat",
+        clientRequestId: `gpt-repo:fixture:${runId}`,
+        projectId: "canonical-project"
+      }
+    });
+
+    const submitCalls = (await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task");
+    expect(submitCalls).toHaveLength(1);
+    expect(submitCalls[0]!.args).toMatchObject({
+      operation_type: "start_chat",
+      thread_mode: "new_thread",
+      client_request_id: `gpt-repo:fixture:${runId}`
+    });
+  });
+
+  test("C2 transitions claimed to running with one started event", async () => {
+    const fixture = await createFixture();
+    const runId = "2026-08-28T130001Z-submit-lifecycle";
+    const manifest = await writeAppServerRun(fixture.root, runId);
+    const consumer = createConsumer(fixture);
+
+    await consumer.claim({ repoId: "fixture", runId });
+    const claimed = await readStatus(fixture.root, runId);
+    await consumer.submitClaimed({ repoId: "fixture", runId });
+
+    const running = await readStatus(fixture.root, runId);
+    expect(running).toMatchObject({
+      repo_id: "fixture",
+      run_id: runId,
+      runner: "codex_app_server",
+      status: "running",
+      revision: claimed.revision + 1,
+      prompt_path: manifest.prompt_path,
+      result_json_path: manifest.result_json_path,
+      completed_at: null,
+      result_found: false
+    });
+    expect(running.started_at).toBe(claimed.started_at);
+    expect(await readEvents(fixture.root, runId)).toHaveLength(2);
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
+      "claimed",
+      "started"
+    ]);
+  });
+
+  test("C3 sends the canonical root and exact prompt-reference message", async () => {
+    const fixture = await createFixture();
+    const runId = "2026-08-28T130002Z-submit-arguments";
+    await writeAppServerRun(fixture.root, runId);
+    const consumer = createConsumer(fixture);
+
+    await consumer.claim({ repoId: "fixture", runId });
+    await consumer.submitClaimed({ repoId: "fixture", runId });
+
+    const calls = await readCalls(fixture.callLogPath);
+    const preflight = calls.find(({ name }) => name === "codex_preflight_project_run");
+    const submit = calls.find(({ name }) => name === "codex_submit_task");
+    const canonicalRoot = fixture.registry.get("fixture").root;
+    const promptPath = codexRunPaths(runId).promptPath;
+    const prompt = await readFile(join(fixture.root, promptPath), "utf8");
+    const expectedMessage = `Read and execute ${promptPath} as the authoritative task contract. Do not broaden its authorization or completion contract.`;
+
+    expect(calls.map(({ name }) => name)).toEqual([
+      "codex_health_summary",
+      "codex_preflight_project_run",
+      "codex_submit_task"
+    ]);
+    expect(preflight?.args).toEqual({
+      project_id: canonicalRoot,
+      cwd: canonicalRoot,
+      workflow_kind: "write",
+      live_probe: false
+    });
+    expect(submit?.args).toEqual({
+      operation_type: "start_chat",
+      thread_mode: "new_thread",
+      client_request_id: `gpt-repo:fixture:${runId}`,
+      project_id: canonicalRoot,
+      cwd: canonicalRoot,
+      agent_id: "gpt-repo:fixture",
+      message: expectedMessage
+    });
+    expect(expectedMessage).not.toContain(prompt);
+    expect(JSON.stringify(submit?.args)).not.toContain("authorization_scope");
+    expect(JSON.stringify(submit?.args)).not.toContain("config.local.json");
+  });
+
+  test("C4 rejects a claimed run not owned by this consumer before starting the control plane", async () => {
+    const fixture = await createFixture();
+    const runId = "2026-08-28T130003Z-submit-foreign-claim";
+    await writeAppServerRun(fixture.root, runId);
+    const owner = createConsumer(fixture);
+    await owner.claim({ repoId: "fixture", runId });
+    const foreign = createConsumer(fixture);
+
+    await expect(foreign.submitClaimed({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_LOCK_ACTIVE",
+      diagnostics: { reason: "claim_not_owned" }
+    });
+
+    expect(await readLaunches(fixture.launchLogPath)).toEqual([]);
+    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", revision: 1 });
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual(["claimed"]);
+  });
+
+  test("C5 rejects an unclaimed run before starting the control plane", async () => {
+    const fixture = await createFixture();
+    const runId = "2026-08-28T130004Z-submit-unclaimed";
+    await writeAppServerRun(fixture.root, runId);
+    const consumer = createConsumer(fixture);
+
+    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_LOCK_ACTIVE",
+      diagnostics: { reason: "claim_not_owned" }
+    });
+
+    expect(await readLaunches(fixture.launchLogPath)).toEqual([]);
+    expect(await readOptional(join(fixture.root, runPaths(runId).status_path))).toBeUndefined();
+    expect(await readOptional(join(fixture.root, runPaths(runId).events_path))).toBeUndefined();
+  });
+
+  test("C5b rejects a foreign lock before starting the control plane", async () => {
+    const fixture = await createFixture();
+    const runId = "2026-08-28T130005Z-submit-foreign-lock";
+    await writeAppServerRun(fixture.root, runId);
+    const lock = await writeValidLock(fixture.root, runId);
+    const lockPath = join(fixture.root, runPaths(runId).lock_path);
+    const before = await readRequired(lockPath);
+    const consumer = createConsumer(fixture);
+
+    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_LOCK_ACTIVE"
+    });
+
+    expect(await readRequired(lockPath)).toBe(before);
+    expect(await readLock(fixture.root, runId)).toEqual(lock);
+    expect(await readLaunches(fixture.launchLogPath)).toEqual([]);
+    expect(await readOptional(join(fixture.root, runPaths(runId).status_path))).toBeUndefined();
+    expect(await readOptional(join(fixture.root, runPaths(runId).events_path))).toBeUndefined();
+  });
+
+  test("C6 stops on a schema-valid unhealthy health response without submitting", async () => {
+    const fixture = await createFixture("unhealthy-health");
+    const runId = "2026-08-28T130005Z-submit-unhealthy-health";
+    const consumer = await claimRun(fixture, runId);
+
+    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
+      diagnostics: { category: "health" }
+    });
+
+    const calls = await readCalls(fixture.callLogPath);
+    expect(calls.map(({ name }) => name)).toEqual(["codex_health_summary"]);
+    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", revision: 1 });
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual(["claimed"]);
+  });
+
+  test("C7 stops on malformed health without submitting", async () => {
+    const fixture = await createFixture("malformed-health");
+    const runId = "2026-08-28T130006Z-submit-malformed-health";
+    const consumer = await claimRun(fixture, runId);
+
+    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+      diagnostics: { category: "schema", tool: "codex_health_summary" }
+    });
+
+    expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual(["codex_health_summary"]);
+    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", revision: 1 });
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual(["claimed"]);
+  });
+
+  test("C8 stops on a preflight root mismatch without submitting", async () => {
+    const fixture = await createFixture("preflight-root-mismatch");
+    const runId = "2026-08-28T130007Z-submit-preflight-root-mismatch";
+    const consumer = await claimRun(fixture, runId);
+
+    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+      diagnostics: { category: "schema", tool: "codex_preflight_project_run" }
+    });
+
+    expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
+      "codex_health_summary",
+      "codex_preflight_project_run"
+    ]);
+    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", revision: 1 });
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual(["claimed"]);
+  });
+
+  test("C9 stops on a schema-valid preflight that is not ready", async () => {
+    const fixture = await createFixture("preflight-not-ready");
+    const runId = "2026-08-28T130008Z-submit-preflight-not-ready";
+    const consumer = await claimRun(fixture, runId);
+
+    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
+      diagnostics: { category: "preflight" }
+    });
+
+    expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
+      "codex_health_summary",
+      "codex_preflight_project_run"
+    ]);
+    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", revision: 1 });
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual(["claimed"]);
+  });
+
+  test("C10 stops on malformed preflight without submitting", async () => {
+    const fixture = await createFixture("malformed-preflight");
+    const runId = "2026-08-28T130009Z-submit-malformed-preflight";
+    const consumer = await claimRun(fixture, runId);
+
+    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+      diagnostics: { category: "schema", tool: "codex_preflight_project_run" }
+    });
+
+    expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
+      "codex_health_summary",
+      "codex_preflight_project_run"
+    ]);
+    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", revision: 1 });
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual(["claimed"]);
+  });
+
+  test("C11 leaves a claimed run unchanged when submit response is malformed", async () => {
+    const fixture = await createFixture("malformed-submit");
+    const runId = "2026-08-28T130010Z-submit-malformed-submit";
+    const consumer = await claimRun(fixture, runId);
+
+    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID"
+    });
+
+    const calls = await readCalls(fixture.callLogPath);
+    expect(calls.filter(({ name }) => name === "codex_submit_task")).toHaveLength(1);
+    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", revision: 1 });
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual(["claimed"]);
+  });
+
+  test("C12 retries a failed submit with the same request identity and no started event", async () => {
+    const fixture = await createFixture("submit-failure");
+    const runId = "2026-08-28T130011Z-submit-retry";
+    const consumer = await claimRun(fixture, runId);
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(consumer.submitClaimed({ repoId: "fixture", runId })).rejects.toMatchObject({
+        code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
+        retryable: true
+      });
+    }
+
+    const submitCalls = (await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task");
+    expect(submitCalls).toHaveLength(2);
+    expect(submitCalls.map(({ args }) => args.client_request_id)).toEqual([
+      `gpt-repo:fixture:${runId}`,
+      `gpt-repo:fixture:${runId}`
+    ]);
+    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", revision: 1 });
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual(["claimed"]);
+  });
+
+  test("C13 rejects an operation bound to a different project", async () => {
+    const fixture = await createFixture("submit-project-mismatch");
+    const runId = "2026-08-28T130012Z-submit-project-mismatch";
+    const consumer = await claimRun(fixture, runId);
+
+    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+      diagnostics: { category: "project_identity" }
+    });
+
+    expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task")).toHaveLength(1);
+    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", revision: 1 });
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual(["claimed"]);
+  });
+
+  test("C14 keeps control-plane operation identities out of status and events", async () => {
+    const fixture = await createFixture();
+    const runId = "2026-08-28T130013Z-submit-public-identities";
+    const consumer = await claimRun(fixture, runId);
+
+    await consumer.submitClaimed({ repoId: "fixture", runId });
+
+    const status = await readStatus(fixture.root, runId);
+    const events = await readEvents(fixture.root, runId);
+    const serialized = JSON.stringify({ status, events });
+    expect(serialized).not.toContain("operation-");
+    expect(serialized).not.toContain(`gpt-repo:fixture:${runId}`);
+    expect(serialized).not.toContain("canonical-project");
+    expect(serialized).not.toContain("thread-");
+    expect(serialized).not.toContain("turn-");
+    expect(serialized).not.toContain("workflow-");
+  });
+
+  test("C15 preserves task artifacts and performs no polling or interaction calls", async () => {
+    const fixture = await createFixture();
+    const runId = "2026-08-28T130014Z-submit-artifact-integrity";
+    const manifest = await writeAppServerRun(fixture.root, runId);
+    await writeFile(join(fixture.root, manifest.result_json_path), "result fixture bytes\n", "utf8");
+    const before = await snapshotTaskArtifacts(fixture.root, runId);
+    const consumer = createConsumer(fixture);
+
+    await consumer.claim({ repoId: "fixture", runId });
+    await consumer.submitClaimed({ repoId: "fixture", runId });
+
+    const after = await snapshotTaskArtifacts(fixture.root, runId);
+    expect(Buffer.compare(after.prompt, before.prompt)).toBe(0);
+    expect(Buffer.compare(after.manifest, before.manifest)).toBe(0);
+    expect(Buffer.compare(after.resultJson, before.resultJson)).toBe(0);
+
+    const calls = await readCalls(fixture.callLogPath);
+    expect(calls.map(({ name }) => name)).toEqual([
+      "codex_health_summary",
+      "codex_preflight_project_run",
+      "codex_submit_task"
+    ]);
+    expect(calls.some(({ name }) => name === "codex_get_operation_status")).toBe(false);
+    expect(calls.some(({ name }) => name === "codex_list_pending_interactions")).toBe(false);
+    expect(calls.some(({ name }) => name === "codex_answer_pending_interaction")).toBe(false);
+    expect(calls.some(({ name }) => name === "codex_interrupt_turn")).toBe(false);
+  });
+
+  test("C16 rejects a second post-success submission without a second upstream call or event", async () => {
+    const fixture = await createFixture();
+    const runId = "2026-08-28T130015Z-submit-duplicate";
+    const consumer = await claimRun(fixture, runId);
+
+    await consumer.submitClaimed({ repoId: "fixture", runId });
+    const beforeStatus = await readStatus(fixture.root, runId);
+    const beforeEvents = await readEvents(fixture.root, runId);
+    const beforeSubmitCount = (await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task").length;
+
+    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_LOCK_ACTIVE"
+    });
+
+    expect(await readStatus(fixture.root, runId)).toEqual(beforeStatus);
+    expect(await readEvents(fixture.root, runId)).toEqual(beforeEvents);
+    expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task")).toHaveLength(beforeSubmitCount);
+  });
+});
+
+type Fixture = {
+  root: string;
+  registry: RootRegistry;
+  executablePath: string;
+  launchLogPath: string;
+  callLogPath: string;
+};
+
+type CallLogEntry = {
+  name: string;
+  args: Record<string, unknown>;
+};
+
+async function createFixture(scenario = "valid"): Promise<Fixture> {
+  const tempRoot = await mkdtemp(join(tmpdir(), "delegation-consumer-submit-"));
+  tempRoots.push(tempRoot);
+  const root = join(tempRoot, "approved repo");
+  await mkdir(root, { recursive: true });
+  const registry = await RootRegistry.fromConfig({
+    repos: [{ repo_id: "fixture", display_name: "Submission fixture", root }]
+  });
+  const executable = await createFakeExecutable(tempRoot, scenario);
+  return { root, registry, ...executable };
+}
+
+function createConsumer(fixture: Fixture): DelegationConsumer {
+  const consumer = new DelegationConsumer({
+    registry: fixture.registry,
+    controlPlane: {
+      executablePath: fixture.executablePath,
+      callTimeoutMs: 5_000
+    }
+  });
+  consumers.push(consumer);
+  return consumer;
+}
+
+async function writeAppServerRun(
+  root: string,
+  runId: string
+): Promise<Awaited<ReturnType<typeof writeQueuedV3Run>>> {
+  return writeQueuedV3Run(root, runId, { runner: "codex_app_server" });
+}
+
+async function claimRun(fixture: Fixture, runId: string): Promise<DelegationConsumer> {
+  await writeAppServerRun(fixture.root, runId);
+  const consumer = createConsumer(fixture);
+  await consumer.claim({ repoId: "fixture", runId });
+  return consumer;
+}
+
+async function createFakeExecutable(
+  directory: string,
+  scenario: string
+): Promise<{ executablePath: string; launchLogPath: string; callLogPath: string }> {
+  const launchLogPath = join(directory, `fake-control-plane-${scenario}.launches`);
+  const callLogPath = join(directory, `fake-control-plane-${scenario}.calls.jsonl`);
+  if (process.platform === "win32") {
+    const executablePath = join(directory, `fake-control-plane-${scenario}.cmd`);
+    const script = [
+      "@echo off",
+      `set "FAKE_CONTROL_PLANE_SCENARIO=${scenario}"`,
+      `set "FAKE_CONTROL_PLANE_LAUNCH_LOG=${launchLogPath}"`,
+      `set "FAKE_CONTROL_PLANE_CALL_LOG=${callLogPath}"`,
+      `"${process.execPath}" "${fixturePath}"`
+    ].join("\r\n");
+    await writeFile(executablePath, `${script}\r\n`, "utf8");
+    return { executablePath, launchLogPath, callLogPath };
+  }
+
+  const executablePath = join(directory, `fake-control-plane-${scenario}`);
+  const script = [
+    "#!/bin/sh",
+    `FAKE_CONTROL_PLANE_SCENARIO=${shellQuote(scenario)} FAKE_CONTROL_PLANE_LAUNCH_LOG=${shellQuote(launchLogPath)} FAKE_CONTROL_PLANE_CALL_LOG=${shellQuote(callLogPath)} exec ${shellQuote(process.execPath)} ${shellQuote(fixturePath)}`
+  ].join("\n");
+  await writeFile(executablePath, `${script}\n`, "utf8");
+  await chmod(executablePath, 0o755);
+  return { executablePath, launchLogPath, callLogPath };
+}
+
+async function readCalls(path: string): Promise<CallLogEntry[]> {
+  const raw = await readOptional(path);
+  if (raw === undefined) return [];
+  return raw.split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as CallLogEntry);
+}
+
+async function readLaunches(path: string): Promise<string[]> {
+  const raw = await readOptional(path);
+  return raw === undefined ? [] : raw.split(/\r?\n/).filter(Boolean);
+}
+
+async function readStatus(root: string, runId: string): Promise<AgentRunnerStatus> {
+  const status = await new DelegationRunStore(root).readStatus(runId);
+  if (status === undefined) throw new Error(`Missing status for ${runId}.`);
+  return AgentRunnerStatusSchema.parse(status);
+}
+
+async function readEvents(root: string, runId: string): Promise<AgentRunnerEvent[]> {
+  const raw = await readOptional(join(root, runPaths(runId).events_path));
+  if (raw === undefined) return [];
+  return raw.split(/\r?\n/).filter(Boolean).map((line) => AgentRunnerEventSchema.parse(JSON.parse(line)));
+}
+
+async function writeValidLock(root: string, runId: string): Promise<AgentRunnerLock> {
+  const lock = AgentRunnerLockSchema.parse({
+    schema_version: 1,
+    repo_id: "fixture",
+    run_id: runId,
+    owner_id: "foreign-submit-owner",
+    lease_token: "550e8400-e29b-41d4-a716-446655440000",
+    pid: null,
+    hostname: null,
+    acquired_at: "2026-08-28T13:00:00.000Z",
+    updated_at: "2026-08-28T13:00:00.000Z"
+  });
+  await writeFile(
+    join(root, runPaths(runId).lock_path),
+    `${JSON.stringify(lock, null, 2)}\n`,
+    "utf8"
+  );
+  return lock;
+}
+
+async function readLock(root: string, runId: string): Promise<AgentRunnerLock | undefined> {
+  const raw = await readOptional(join(root, runPaths(runId).lock_path));
+  return raw === undefined ? undefined : AgentRunnerLockSchema.parse(JSON.parse(raw));
+}
+
+async function snapshotTaskArtifacts(root: string, runId: string): Promise<{
+  prompt: Buffer;
+  manifest: Buffer;
+  resultJson: Buffer;
+}> {
+  const paths = codexRunPaths(runId);
+  return {
+    prompt: await readFile(join(root, paths.promptPath)),
+    manifest: await readFile(join(root, paths.manifestPath)),
+    resultJson: await readFile(join(root, paths.resultJsonPath))
+  };
+}
+
+async function readOptional(path: string): Promise<string | undefined> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if (isNotFound(error)) return undefined;
+    throw error;
+  }
+}
+
+async function readRequired(path: string): Promise<string> {
+  return readFile(path, "utf8");
+}
+
+function isNotFound(error: unknown): boolean {
+  return error instanceof Error
+    && "code" in error
+    && error.code === "ENOENT";
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", `'"'"'`)}'`;
+}

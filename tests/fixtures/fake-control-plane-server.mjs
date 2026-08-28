@@ -8,6 +8,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 const scenario = process.env.FAKE_CONTROL_PLANE_SCENARIO || "valid";
 const executionMode = process.env.CODEX_MCP_EXECUTION_MODE;
 const launchLogPath = process.env.FAKE_CONTROL_PLANE_LAUNCH_LOG;
+const callLogPath = process.env.FAKE_CONTROL_PLANE_CALL_LOG;
 const operations = new Map();
 let operationSequence = 0;
 
@@ -35,22 +36,41 @@ server.setRequestHandler(ListToolsRequestSchema, () => ({
 server.setRequestHandler(CallToolRequestSchema, (request) => {
   const name = request.params.name;
   const args = request.params.arguments || {};
+  if (callLogPath) appendFileSync(callLogPath, `${JSON.stringify({ name, args })}\n`, "utf8");
   if (executionMode !== "client") {
     return toolError("INVALID_ARGUMENT", "Tests require forced client execution mode.");
   }
   switch (name) {
     case "codex_health_summary":
       if (scenario === "malformed-health") return toolSuccess({ ok: true, overallStatus: "healthy" });
+      if (scenario === "unhealthy-health") {
+        return toolSuccess({
+          ...validHealth(),
+          overallStatus: "degraded",
+          nextRecommendedAction: "inspect_health"
+        });
+      }
       return toolSuccess(validHealth());
     case "codex_preflight_project_run":
       if (scenario === "malformed-preflight") return toolSuccess({ ok: true, status: "ok" });
       if (args.project_id !== args.cwd || args.workflow_kind !== "write" || args.live_probe !== false) {
         return toolError("INVALID_ARGUMENT", "Preflight translation was invalid.");
       }
+      if (scenario === "preflight-not-ready") {
+        return toolSuccess({
+          ok: false,
+          status: "failed",
+          cwd: args.cwd,
+          projectId: "canonical-project",
+          checks: [{ name: "allowed_root", status: "error", message: "Repository is not ready." }],
+          nextRecommendedAction: "repair_repository",
+          pollRecommended: false
+        });
+      }
       return toolSuccess({
         ok: true,
         status: "ok",
-        cwd: args.cwd,
+        cwd: scenario === "preflight-root-mismatch" ? `${args.cwd}/foreign-root` : args.cwd,
         projectId: "canonical-project",
         checks: [{ name: "allowed_root", status: "ok", message: "Allowed." }],
         nextRecommendedAction: "start_workflow",
@@ -190,10 +210,15 @@ function submit(args) {
   if (args.message !== expectedMessage) {
     return toolError("INVALID_ARGUMENT", "Submit message did not reference only the authoritative prompt artifact.");
   }
+  if (scenario === "submit-failure") {
+    return toolError("CODEX_STATE_BUSY", "State DB is busy.", true);
+  }
   let operation = [...operations.values()].find((candidate) => candidate.clientRequestId === identity);
   if (!operation) {
     operationSequence += 1;
     operation = validOperation(`operation-${operationSequence}`, identity);
+    if (scenario === "malformed-submit") delete operation.clientRequestId;
+    if (scenario === "submit-project-mismatch") operation.projectId = "foreign-project";
     operations.set(operation.operationId, operation);
   }
   return toolSuccess(operation);
