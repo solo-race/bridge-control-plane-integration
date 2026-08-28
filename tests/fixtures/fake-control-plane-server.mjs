@@ -111,6 +111,16 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
       if (scenario === "status-operation-type-mismatch") {
         return toolSuccess({ ...operation, operationType: "send_message" });
       }
+      const requestedStatus = operationStatusForScenario(scenario);
+      if (requestedStatus !== undefined) {
+        return toolSuccess({
+          ...operation,
+          status: requestedStatus,
+          phase: requestedStatus,
+          nextRecommendedAction: requestedStatus === "completed" ? "none" : "observe_operation",
+          pollRecommended: requestedStatus !== "completed"
+        });
+      }
       return toolSuccess(operation);
     }
     case "codex_list_pending_interactions":
@@ -252,6 +262,35 @@ function operationFromCallLog(operationId) {
   }
   return validOperation(operationId, clientRequestId);
 }
+
+function operationStatusForScenario(value) {
+  const prefix = "operation-status-";
+  if (!value.startsWith(prefix)) return undefined;
+  const status = value.slice(prefix.length);
+  return OPERATION_STATUSES.has(status) ? status : undefined;
+}
+
+const OPERATION_STATUSES = new Set([
+  "queued",
+  "starting_app_server",
+  "starting_thread",
+  "starting_review",
+  "starting_turn",
+  "accepted",
+  "started",
+  "running",
+  "first_message_received",
+  "waiting_for_approval",
+  "waiting_for_user_input",
+  "completed",
+  "failed",
+  "aborted",
+  "cancelled",
+  "canceled",
+  "interrupted",
+  "orphaned",
+  "unknown_after_app_server_exit"
+]);
 
 function validOperation(operationId, clientRequestId) {
   return {

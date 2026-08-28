@@ -77,6 +77,7 @@ type SubmittedOperationBinding = {
   operationId: string;
   clientRequestId: string;
   projectId: string;
+  completionRecorded: boolean;
 };
 
 export class DelegationConsumer {
@@ -188,7 +189,8 @@ export class DelegationConsumer {
       this.submittedOperationBindings.set(ownershipKey(selected.repoId, selected.runId), {
         operationId: operation.operationId,
         clientRequestId: operation.clientRequestId,
-        projectId: operation.projectId
+        projectId: operation.projectId,
+        completionRecorded: false
       });
 
       return {
@@ -265,6 +267,69 @@ export class DelegationConsumer {
     } finally {
       await adapter.close();
     }
+  }
+
+  async observeAndMapSubmitted(input: DelegationRunSelectionInput): Promise<SubmittedDelegationRun> {
+    const observed = await this.observeSubmitted(input);
+    switch (observed.operation.status) {
+      case "queued":
+      case "starting_app_server":
+      case "starting_thread":
+      case "starting_review":
+      case "starting_turn":
+      case "accepted":
+      case "started":
+      case "running":
+      case "first_message_received":
+        return observed;
+      case "waiting_for_approval":
+      case "waiting_for_user_input":
+        return this.mapObservedLifecycle(observed, "awaiting_input", "input_requested");
+      case "failed":
+      case "aborted":
+      case "interrupted":
+      case "orphaned":
+      case "unknown_after_app_server_exit":
+        return this.mapObservedLifecycle(observed, "failed", "failed");
+      case "cancelled":
+      case "canceled":
+        return this.mapObservedLifecycle(observed, "canceled", "canceled");
+      case "completed": {
+        const binding = this.submittedOperationBindings.get(ownershipKey(observed.repoId, observed.runId))!;
+        if (binding.completionRecorded) {
+          return observed;
+        }
+        const timestamp = new Date().toISOString();
+        const store = new DelegationRunStore(observed.root);
+        await store.appendEvent({
+          repo_id: observed.repoId,
+          run_id: observed.runId,
+          event_type: "adapter_event",
+          timestamp,
+          summary: controlPlaneStateSummary(observed.operation)
+        });
+        binding.completionRecorded = true;
+        return observed;
+      }
+    }
+  }
+
+  private async mapObservedLifecycle(
+    observed: SubmittedDelegationRun,
+    statusValue: "awaiting_input" | "failed" | "canceled",
+    eventType: "input_requested" | "failed" | "canceled"
+  ): Promise<SubmittedDelegationRun> {
+    const timestamp = new Date().toISOString();
+    const store = new DelegationRunStore(observed.root);
+    const status = await store.writeStatus(buildObservedLifecycleStatus(observed.status, statusValue, timestamp));
+    await store.appendEvent({
+      repo_id: observed.repoId,
+      run_id: observed.runId,
+      event_type: eventType,
+      timestamp,
+      summary: controlPlaneStateSummary(observed.operation)
+    });
+    return { ...observed, status };
   }
 
   async select(input: DelegationRunSelectionInput): Promise<EligibleDelegationRun> {
@@ -455,6 +520,24 @@ function buildRunningStatus(status: AgentRunnerStatus, timestamp: string) {
     updated_at: timestamp,
     completed_at: null
   };
+}
+
+function buildObservedLifecycleStatus(
+  status: AgentRunnerStatus,
+  statusValue: "awaiting_input" | "failed" | "canceled",
+  timestamp: string
+) {
+  return {
+    ...status,
+    status: statusValue,
+    revision: status.revision + 1,
+    updated_at: timestamp,
+    completed_at: statusValue === "awaiting_input" ? null : timestamp
+  };
+}
+
+function controlPlaneStateSummary(operation: ControlPlaneOperation): string {
+  return `control_plane_status=${operation.status}`;
 }
 
 function controlPlaneCallFailed(category: "health" | "preflight", message: string): RepoReaderError {
