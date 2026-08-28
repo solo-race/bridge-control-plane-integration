@@ -4,28 +4,30 @@ Status: Planned
 
 ## Goal
 
-Connect one existing queued Delegation v3 run to the Stage 1 adapter so a developer can invoke a runner process for a specific `repo_id` and `run_id` and observe claim → submit → poll → terminal behavior without a repository-wide daemon.
+Connect one existing queued Delegation v3 run to the Stage 1 control-plane adapter through a deliberately narrow single-run consumer. Stage 2 proves the end-to-end execution boundary for one explicitly selected run before restart recovery, interaction bridging, result verification, daemon scanning, or concurrency are introduced.
 
-## Preconditions
+## Architectural boundary
 
-Stage 1 is complete. The selected run exists under `.chatgpt/codex-runs/<run_id>/`, has schema version 3, `runner.mode=queued`, and `requested_runner=codex_app_server`. The external `codex-control-plane-mcp-worker` is operated separately.
+GPT Repo MCP remains authoritative for repository approval, Delegation task identity, authorization, durable artifacts, and later review. The external Codex control plane remains authoritative only for Codex operation and turn execution. Stage 2 must not allow the runner to select an arbitrary repository root, broaden a Delegation authorization scope, replace the authoritative prompt, start or manage the upstream worker, or treat upstream completion as final GPT Repo completion.
 
-## Implementation scope
+The approved repository root must originate from `RootRegistry`; the selected run must be loaded through `DelegationRunStore`; only Delegation v3 queued runs requesting `codex_app_server` are eligible for this deployment.
 
-Create `src/runner/delegation-consumer.ts` and a minimal `src/runner/main.ts` entry path that accepts a bounded repo/run selection from trusted local configuration or CLI arguments defined by this project, not an arbitrary shell command. Reuse `DelegationRunStore` to load and validate the manifest. Reject manual runs, unsupported runner names, mismatched identities, terminal runs, and unsafe artifacts.
+## Stage sequence
 
-For this stage, process only one selected run at a time. Translate the approved repository root to the upstream project reference accepted by `codex_submit_task`. Submit with the stable Stage 1 `client_request_id`, poll until the upstream operation becomes terminal or the configured local runtime bound is reached, and append bounded runner lifecycle events through existing stores.
+Stage 2 is implemented in five ordered slices:
 
-Do not yet implement stale-lock replacement or automatic restart recovery. A simple exclusive claim is sufficient for one-run development, but it must fail closed if another active claim is present.
+1. [Stage 2A — Run selection and eligibility](codex-control-plane-adapter-02a-run-selection-eligibility.md): bind `repo_id` to an approved root, load one run, and reject ineligible or already terminal work without side effects.
+2. [Stage 2B — Exclusive claim and lifecycle initialization](codex-control-plane-adapter-02b-exclusive-claim-lifecycle.md): add a minimal fail-closed single-run claim and initialize bounded runner lifecycle state without restart recovery semantics.
+3. [Stage 2C — Control-plane submission](codex-control-plane-adapter-02c-control-plane-submission.md): connect, health/preflight the approved repository, and submit exactly one claimed run through the Stage 1 adapter with stable request identity.
+4. [Stage 2D — Polling and terminal observation](codex-control-plane-adapter-02d-poll-terminal-observation.md): poll the bound upstream operation and record bounded execution progress or failure without performing Stage 3 result verification.
+5. [Stage 2E — Minimal single-run entrypoint](codex-control-plane-adapter-02e-single-run-entrypoint.md): expose the proven flow through a bounded local entrypoint for one explicit `repo_id` and `run_id`.
 
-## Tests
+Each slice must close before the next begins. Later slices may extend the Stage 2 consumer but must preserve the boundaries established by earlier slices.
 
-Cover unsupported runner rejection, manual-run rejection, repo/run mismatch, one successful fake operation, upstream failure, and terminal-run refusal. Verify that the consumer does not modify task scope or render a replacement prompt.
+## Stage-level acceptance gate
 
-## Acceptance gate
-
-A manually selected queued v3 run can drive exactly one fake upstream Codex operation from submission to a mapped terminal observation while preserving the existing Delegation artifacts and public tool surface.
+A developer can invoke the local runner for one explicitly selected, approved Delegation v3 queued `codex_app_server` run and observe eligibility → exclusive claim → preflight → submit → poll → bounded terminal execution observation. The flow preserves the existing public MCP tool surface and authoritative Delegation artifacts. Upstream successful completion is not yet sufficient to mark the GPT Repo run `completed`; Stage 3 remains responsible for strict `RESULT.json` verification and final terminal state.
 
 ## Non-goals
 
-No multi-repo scanning, no restart recovery guarantee, no user interaction bridging, no final RESULT verification, no validation, no commit, and no worker daemon ownership.
+No repository-wide daemon, no stale-lock replacement or restart guarantee, no pending-interaction round trip, no `RESULT.json` finalization, no automatic validation, no product review, no staging or commit, no upstream worker lifecycle management, no OpenCode execution, and no concurrency optimization.
