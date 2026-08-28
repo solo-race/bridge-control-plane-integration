@@ -1,6 +1,6 @@
 # Stage 2B — Exclusive claim and lifecycle initialization
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 
