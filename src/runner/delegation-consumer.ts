@@ -1,8 +1,18 @@
-import type { AgentRunnerStatus } from "../delegation/artifact-contracts.js";
+import { randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
+import { open } from "node:fs/promises";
+import { hostname } from "node:os";
+import { join } from "node:path";
+import {
+  AgentRunnerLockSchema,
+  type AgentRunnerLock,
+  type AgentRunnerStatus
+} from "../delegation/artifact-contracts.js";
 import {
   DelegationRunStore,
   type DelegationRunRecord
 } from "../delegation/run-store.js";
+import { assertSafeRunDirectory } from "../delegation/safe-artifact.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { RootRegistry } from "../services/root-registry.js";
@@ -18,6 +28,14 @@ export type EligibleDelegationRun = {
   root: string;
   run: DelegationRunRecord;
   existingStatus?: AgentRunnerStatus;
+};
+
+export type ClaimedDelegationRun = {
+  repoId: string;
+  runId: string;
+  root: string;
+  run: DelegationRunRecord;
+  status: AgentRunnerStatus;
 };
 
 export type DelegationConsumerOptions = {
@@ -43,6 +61,50 @@ export class DelegationConsumer {
 
   constructor(options: DelegationConsumerOptions) {
     this.registry = options.registry;
+  }
+
+  async claim(input: DelegationRunSelectionInput): Promise<ClaimedDelegationRun> {
+    const selected = await this.select(input);
+    const existingStatus = selected.existingStatus;
+    if (existingStatus !== undefined && existingStatus.status !== "pending") {
+      throw lockActive(
+        "existing_active_state",
+        "Delegation run already has an active runner state."
+      );
+    }
+
+    const timestamp = new Date().toISOString();
+    const lockHostname = hostname();
+    const lock = AgentRunnerLockSchema.parse({
+      schema_version: 1,
+      repo_id: selected.repoId,
+      run_id: selected.runId,
+      owner_id: `gpt-repo-runner:${process.pid}:${lockHostname}`.slice(0, 128),
+      lease_token: randomUUID(),
+      pid: process.pid,
+      hostname: lockHostname,
+      acquired_at: timestamp,
+      updated_at: timestamp
+    });
+    const store = new DelegationRunStore(selected.root);
+    await assertSafeRunDirectory(selected.root, selected.run.run_dir);
+    await createExclusiveLock(join(selected.root, selected.run.lock_path), lock);
+
+    const status = await store.writeStatus(buildClaimedStatus(selected, existingStatus, timestamp));
+    await store.appendEvent({
+      repo_id: selected.repoId,
+      run_id: selected.runId,
+      event_type: "claimed",
+      timestamp
+    });
+
+    return {
+      repoId: selected.repoId,
+      runId: selected.runId,
+      root: selected.root,
+      run: selected.run,
+      status
+    };
   }
 
   async select(input: DelegationRunSelectionInput): Promise<EligibleDelegationRun> {
@@ -139,4 +201,93 @@ function assertStatusBinding(
 
 function policyBlocked(reason: string, message: string): RepoReaderError {
   return new RepoReaderError("RUNNER_POLICY_BLOCKED", message, { diagnostics: { reason } });
+}
+
+function buildClaimedStatus(
+  selected: EligibleDelegationRun,
+  existingStatus: AgentRunnerStatus | undefined,
+  timestamp: string
+) {
+  const baseStatus = existingStatus ?? {
+    schema_version: 2 as const,
+    manifest_version: 3 as const,
+    review_requirement: selected.run.manifest.schema_version === 3
+      ? selected.run.manifest.review_requirement
+      : "technical_only" as const,
+    repo_id: selected.repoId,
+    run_id: selected.runId,
+    runner: "codex_app_server" as const,
+    status: "pending" as const,
+    revision: 0,
+    started_at: null,
+    updated_at: timestamp,
+    completed_at: null,
+    prompt_path: selected.run.prompt_path,
+    result_json_path: selected.run.result_json_path,
+    result_found: false,
+    head_before: null,
+    head_after: null,
+    worktree_fingerprint_before: null,
+    worktree_fingerprint_after: null,
+    changed_paths: [],
+    validation: { status: "missing" as const, profile: null, artifact_path: null },
+    commit: { attempted: false, allowed: false, status: "skipped" as const, commit_sha: null },
+    warnings: []
+  };
+
+  return {
+    ...baseStatus,
+    schema_version: 2 as const,
+    manifest_version: 3 as const,
+    review_requirement: selected.run.manifest.schema_version === 3
+      ? selected.run.manifest.review_requirement
+      : "technical_only" as const,
+    repo_id: selected.repoId,
+    run_id: selected.runId,
+    runner: "codex_app_server" as const,
+    status: "claimed" as const,
+    revision: existingStatus === undefined ? 1 : existingStatus.revision + 1,
+    started_at: existingStatus?.started_at ?? timestamp,
+    updated_at: timestamp,
+    completed_at: null,
+    prompt_path: selected.run.prompt_path,
+    result_json_path: selected.run.result_json_path
+  };
+}
+
+async function createExclusiveLock(path: string, lock: AgentRunnerLock): Promise<void> {
+  try {
+    const handle = await open(
+      path,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
+      0o600
+    );
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) {
+        throw new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "Runner lock artifact is unsafe.");
+      }
+      await handle.writeFile(`${JSON.stringify(lock)}\n`, "utf8");
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    if (hasErrorCode(error, "EEXIST") || hasErrorCode(error, "ELOOP")) {
+      throw lockActive("existing_lock", "Delegation run is already owned by a runner.");
+    }
+    throw error;
+  }
+}
+
+function lockActive(reason: string, message: string): RepoReaderError {
+  return new RepoReaderError("RUNNER_LOCK_ACTIVE", message, { diagnostics: { reason } });
+}
+
+function hasErrorCode(error: unknown, code: string): boolean {
+  return Boolean(
+    error
+      && typeof error === "object"
+      && "code" in error
+      && (error as { code?: unknown }).code === code
+  );
 }
