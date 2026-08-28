@@ -73,10 +73,17 @@ type DelegationV3RunRecord = DelegationRunRecord & {
   manifest: DelegationRunManifestV3;
 };
 
+type SubmittedOperationBinding = {
+  operationId: string;
+  clientRequestId: string;
+  projectId: string;
+};
+
 export class DelegationConsumer {
   private readonly registry: RootRegistry;
   private readonly controlPlane: DelegationConsumerOptions["controlPlane"];
   private readonly ownedRunKeys = new Set<string>();
+  private readonly submittedOperationBindings = new Map<string, SubmittedOperationBinding>();
 
   constructor(options: DelegationConsumerOptions) {
     this.registry = options.registry;
@@ -178,6 +185,74 @@ export class DelegationConsumer {
         event_type: "started",
         timestamp
       });
+      this.submittedOperationBindings.set(ownershipKey(selected.repoId, selected.runId), {
+        operationId: operation.operationId,
+        clientRequestId: operation.clientRequestId,
+        projectId: operation.projectId
+      });
+
+      return {
+        repoId: selected.repoId,
+        runId: selected.runId,
+        root: selected.root,
+        run: selected.run,
+        status,
+        operation
+      };
+    } finally {
+      await adapter.close();
+    }
+  }
+
+  async observeSubmitted(input: DelegationRunSelectionInput): Promise<SubmittedDelegationRun> {
+    const key = ownershipKey(input.repoId, input.runId);
+    if (!this.ownedRunKeys.has(key)) {
+      throw lockActive("claim_not_owned", "Delegation run was not claimed by this consumer instance.");
+    }
+    const binding = this.submittedOperationBindings.get(key);
+    if (binding === undefined) {
+      throw new RepoReaderError(
+        "RUNNER_CONTROL_PLANE_NOT_FOUND",
+        "No in-memory control-plane operation is bound to the Delegation run.",
+        { diagnostics: { category: "operation_binding" } }
+      );
+    }
+
+    const selected = await this.select(input);
+    const status = selected.existingStatus;
+    if (status === undefined || status.status !== "running") {
+      throw lockActive("existing_active_state", "Delegation run is not in the running state.");
+    }
+    const controlPlane = this.controlPlane;
+    if (controlPlane === undefined) {
+      throw new RepoReaderError(
+        "RUNNER_CONTROL_PLANE_INVALID_REQUEST",
+        "Codex control-plane executable is not configured.",
+        { diagnostics: { category: "configuration" } }
+      );
+    }
+
+    const adapter = new CodexControlPlaneAdapter({
+      executablePath: controlPlane.executablePath,
+      repository: { repoId: selected.repoId, root: selected.root },
+      ...(controlPlane.callTimeoutMs === undefined ? {} : { callTimeoutMs: controlPlane.callTimeoutMs })
+    });
+    try {
+      await adapter.connect();
+      const health = await adapter.health();
+      if (health.overallStatus !== "healthy") {
+        throw controlPlaneCallFailed("health", "Codex control plane is not healthy.");
+      }
+
+      const operation = await adapter.getStatus(binding.operationId);
+      if (
+        operation.clientRequestId !== binding.clientRequestId
+        || operation.operationType !== "start_chat"
+        || operation.projectId === null
+        || operation.projectId !== binding.projectId
+      ) {
+        throw controlPlaneOperationIdentityInvalid();
+      }
 
       return {
         repoId: selected.repoId,
@@ -394,6 +469,14 @@ function controlPlaneResponseInvalid(category: "project_identity"): RepoReaderEr
     "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
     "Codex control plane returned a project identity that does not match preflight.",
     { diagnostics: { category } }
+  );
+}
+
+function controlPlaneOperationIdentityInvalid(): RepoReaderError {
+  return new RepoReaderError(
+    "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+    "Codex control plane returned an operation identity that does not match its bound submission.",
+    { diagnostics: { category: "operation_identity" } }
   );
 }
 

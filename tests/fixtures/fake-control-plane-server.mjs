@@ -1,5 +1,5 @@
 import process from "node:process";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { setTimeout } from "node:timers";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -79,7 +79,7 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
       });
     case "codex_submit_task":
       return submit(args);
-    case "codex_get_operation_status":
+    case "codex_get_operation_status": {
       if (args.operation_id === "missing") {
         return toolError("INVALID_ARGUMENT", "Codex operation was not found.");
       }
@@ -101,7 +101,18 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
         delete malformed.status;
         return toolSuccess(malformed);
       }
-      return toolSuccess(operations.get(args.operation_id) || validOperation(args.operation_id, "gpt-repo:unknown:unknown"));
+      const operation = operations.get(args.operation_id) || operationFromCallLog(args.operation_id);
+      if (scenario === "status-client-request-mismatch") {
+        return toolSuccess({ ...operation, clientRequestId: "gpt-repo:foreign:2026-08-28T140000Z-foreign" });
+      }
+      if (scenario === "status-project-mismatch") {
+        return toolSuccess({ ...operation, projectId: "foreign-project" });
+      }
+      if (scenario === "status-operation-type-mismatch") {
+        return toolSuccess({ ...operation, operationType: "send_message" });
+      }
+      return toolSuccess(operation);
+    }
     case "codex_list_pending_interactions":
       return toolSuccess({
         ok: true,
@@ -222,6 +233,24 @@ function submit(args) {
     operations.set(operation.operationId, operation);
   }
   return toolSuccess(operation);
+}
+
+function operationFromCallLog(operationId) {
+  let clientRequestId = "gpt-repo:unknown:unknown";
+  if (callLogPath) {
+    try {
+      const lines = readFileSync(callLogPath, "utf8").split(/\r?\n/).filter(Boolean);
+      for (const line of lines) {
+        const entry = JSON.parse(line);
+        if (entry.name === "codex_submit_task" && typeof entry.args?.client_request_id === "string") {
+          clientRequestId = entry.args.client_request_id;
+        }
+      }
+    } catch {
+      // The valid fallback remains intentionally bounded when no prior submit was logged.
+    }
+  }
+  return validOperation(operationId, clientRequestId);
 }
 
 function validOperation(operationId, clientRequestId) {
