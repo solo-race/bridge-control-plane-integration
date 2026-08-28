@@ -1,6 +1,6 @@
 # Stage 2C — Control-plane submission
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 
