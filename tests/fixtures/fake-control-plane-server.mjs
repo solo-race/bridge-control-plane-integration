@@ -111,15 +111,9 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
       if (scenario === "status-operation-type-mismatch") {
         return toolSuccess({ ...operation, operationType: "send_message" });
       }
-      const requestedStatus = operationStatusForScenario(scenario);
+      const requestedStatus = configuredOperationStatus(args.operation_id) || operationStatusForScenario(scenario);
       if (requestedStatus !== undefined) {
-        return toolSuccess({
-          ...operation,
-          status: requestedStatus,
-          phase: requestedStatus,
-          nextRecommendedAction: requestedStatus === "completed" ? "none" : "observe_operation",
-          pollRecommended: requestedStatus !== "completed"
-        });
+        return toolSuccess(operationWithStatus(operation, requestedStatus));
       }
       return toolSuccess(operation);
     }
@@ -291,6 +285,47 @@ const OPERATION_STATUSES = new Set([
   "orphaned",
   "unknown_after_app_server_exit"
 ]);
+
+const configuredStatusSequence = parseStatusSequence(process.env.FAKE_CONTROL_PLANE_STATUS_SEQUENCE);
+const statusSequenceIndices = new Map();
+const pollRecommendedOverride = parseBoolean(process.env.FAKE_CONTROL_PLANE_POLL_RECOMMENDED);
+const recommendedPollAfterSecondsOverride = parseInteger(process.env.FAKE_CONTROL_PLANE_RECOMMENDED_POLL_AFTER_SECONDS);
+
+function configuredOperationStatus(operationId) {
+  if (configuredStatusSequence.length === 0) return undefined;
+  const index = statusSequenceIndices.get(operationId) || 0;
+  statusSequenceIndices.set(operationId, index + 1);
+  return configuredStatusSequence[Math.min(index, configuredStatusSequence.length - 1)];
+}
+
+function operationWithStatus(operation, status) {
+  return {
+    ...operation,
+    status,
+    phase: status,
+    nextRecommendedAction: status === "completed" ? "none" : "observe_operation",
+    recommendedPollAfterSeconds: recommendedPollAfterSecondsOverride ?? operation.recommendedPollAfterSeconds,
+    pollRecommended: pollRecommendedOverride ?? status !== "completed"
+  };
+}
+
+function parseStatusSequence(value) {
+  if (!value) return [];
+  const sequence = value.split(",").map((status) => status.trim()).filter(Boolean);
+  return sequence.every((status) => OPERATION_STATUSES.has(status)) ? sequence : [];
+}
+
+function parseBoolean(value) {
+  if (value === "true") return true;
+  if (value === "false") return false;
+  return undefined;
+}
+
+function parseInteger(value) {
+  if (!value || !/^[0-9]+$/.test(value)) return undefined;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed <= 86_400 ? parsed : undefined;
+}
 
 function validOperation(operationId, clientRequestId) {
   return {

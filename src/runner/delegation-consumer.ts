@@ -5,6 +5,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import {
   AgentRunnerLockSchema,
+  DEFAULT_AGENT_RUNNER_MAX_RUNTIME_MS,
   type AgentRunnerLock,
   type AgentRunnerStatus
 } from "../delegation/artifact-contracts.js";
@@ -49,6 +50,19 @@ export type SubmittedDelegationRun = {
   operation: ControlPlaneOperation;
 };
 
+export type DelegationPollStopReason =
+  | "completed_observed"
+  | "awaiting_input"
+  | "failed"
+  | "canceled"
+  | "poll_not_recommended"
+  | "runtime_budget_exhausted";
+
+export type PolledDelegationRun = SubmittedDelegationRun & {
+  stopReason: DelegationPollStopReason;
+  observations: number;
+};
+
 export type DelegationConsumerControlPlaneOptions = {
   executablePath: string;
   callTimeoutMs?: number;
@@ -78,6 +92,18 @@ type SubmittedOperationBinding = {
   clientRequestId: string;
   projectId: string;
   completionRecorded: boolean;
+};
+
+type SubmittedObservationContext = {
+  binding: SubmittedOperationBinding;
+  selected: EligibleDelegationRun;
+  status: AgentRunnerStatus;
+  controlPlane: DelegationConsumerControlPlaneOptions;
+};
+
+type MappedObservation = {
+  observed: SubmittedDelegationRun;
+  stopReason?: Exclude<DelegationPollStopReason, "poll_not_recommended" | "runtime_budget_exhausted">;
 };
 
 export class DelegationConsumer {
@@ -207,6 +233,88 @@ export class DelegationConsumer {
   }
 
   async observeSubmitted(input: DelegationRunSelectionInput): Promise<SubmittedDelegationRun> {
+    const context = await this.resolveSubmittedObservation(input);
+    const adapter = this.createAdapter(context);
+    try {
+      await connectHealthyAdapter(adapter);
+      const operation = await readBoundOperation(adapter, context.binding);
+      return buildSubmittedObservation(context.selected, context.status, operation);
+    } finally {
+      await adapter.close();
+    }
+  }
+
+  async observeAndMapSubmitted(input: DelegationRunSelectionInput): Promise<SubmittedDelegationRun> {
+    const observed = await this.observeSubmitted(input);
+    return (await this.mapObservedOperation(observed)).observed;
+  }
+
+  async pollSubmitted(input: DelegationRunSelectionInput): Promise<PolledDelegationRun> {
+    const pollStartedAt = Date.now();
+    const context = await this.resolveSubmittedObservation(input);
+    const adapter = this.createAdapter(context);
+    let observations = 0;
+    const maxRuntimeMs = context.selected.run.runner.max_runtime_ms ?? DEFAULT_AGENT_RUNNER_MAX_RUNTIME_MS;
+    const startedAt = parseTimestamp(context.status.started_at) ?? pollStartedAt;
+    let status = context.status;
+    let operation: ControlPlaneOperation;
+
+    try {
+      await connectHealthyAdapter(adapter);
+      operation = await readBoundOperation(adapter, context.binding);
+      observations += 1;
+
+      let mapped = await this.mapObservedOperation(
+        buildSubmittedObservation(context.selected, status, operation)
+      );
+      let observed = mapped.observed;
+      status = observed.status;
+
+      if (mapped.stopReason !== undefined) {
+        return { ...observed, stopReason: mapped.stopReason, observations };
+      }
+
+      while (true) {
+        if (!operation.pollRecommended) {
+          return { ...observed, stopReason: "poll_not_recommended", observations };
+        }
+
+        const remainingMs = maxRuntimeMs - Math.max(0, Date.now() - startedAt);
+        if (remainingMs <= 0) {
+          return { ...observed, stopReason: "runtime_budget_exhausted", observations };
+        }
+
+        const delayMs = operation.recommendedPollAfterSeconds * 1_000;
+        if (delayMs >= remainingMs) {
+          return { ...observed, stopReason: "runtime_budget_exhausted", observations };
+        }
+        if (delayMs > 0) {
+          await delay(delayMs);
+        }
+        const remainingAfterDelayMs = maxRuntimeMs - Math.max(0, Date.now() - startedAt);
+        if (remainingAfterDelayMs <= 0) {
+          return { ...observed, stopReason: "runtime_budget_exhausted", observations };
+        }
+
+        operation = await readBoundOperation(adapter, context.binding);
+        observations += 1;
+        mapped = await this.mapObservedOperation(
+          buildSubmittedObservation(context.selected, status, operation)
+        );
+        observed = mapped.observed;
+        status = observed.status;
+        if (mapped.stopReason !== undefined) {
+          return { ...observed, stopReason: mapped.stopReason, observations };
+        }
+      }
+    } finally {
+      await adapter.close();
+    }
+  }
+
+  private async resolveSubmittedObservation(
+    input: DelegationRunSelectionInput
+  ): Promise<SubmittedObservationContext> {
     const key = ownershipKey(input.repoId, input.runId);
     if (!this.ownedRunKeys.has(key)) {
       throw lockActive("claim_not_owned", "Delegation run was not claimed by this consumer instance.");
@@ -234,43 +342,20 @@ export class DelegationConsumer {
       );
     }
 
-    const adapter = new CodexControlPlaneAdapter({
-      executablePath: controlPlane.executablePath,
-      repository: { repoId: selected.repoId, root: selected.root },
-      ...(controlPlane.callTimeoutMs === undefined ? {} : { callTimeoutMs: controlPlane.callTimeoutMs })
-    });
-    try {
-      await adapter.connect();
-      const health = await adapter.health();
-      if (health.overallStatus !== "healthy") {
-        throw controlPlaneCallFailed("health", "Codex control plane is not healthy.");
-      }
-
-      const operation = await adapter.getStatus(binding.operationId);
-      if (
-        operation.clientRequestId !== binding.clientRequestId
-        || operation.operationType !== "start_chat"
-        || operation.projectId === null
-        || operation.projectId !== binding.projectId
-      ) {
-        throw controlPlaneOperationIdentityInvalid();
-      }
-
-      return {
-        repoId: selected.repoId,
-        runId: selected.runId,
-        root: selected.root,
-        run: selected.run,
-        status,
-        operation
-      };
-    } finally {
-      await adapter.close();
-    }
+    return { binding, selected, status, controlPlane };
   }
 
-  async observeAndMapSubmitted(input: DelegationRunSelectionInput): Promise<SubmittedDelegationRun> {
-    const observed = await this.observeSubmitted(input);
+  private createAdapter(context: SubmittedObservationContext): CodexControlPlaneAdapter {
+    return new CodexControlPlaneAdapter({
+      executablePath: context.controlPlane.executablePath,
+      repository: { repoId: context.selected.repoId, root: context.selected.root },
+      ...(context.controlPlane.callTimeoutMs === undefined
+        ? {}
+        : { callTimeoutMs: context.controlPlane.callTimeoutMs })
+    });
+  }
+
+  private async mapObservedOperation(observed: SubmittedDelegationRun): Promise<MappedObservation> {
     switch (observed.operation.status) {
       case "queued":
       case "starting_app_server":
@@ -281,23 +366,32 @@ export class DelegationConsumer {
       case "started":
       case "running":
       case "first_message_received":
-        return observed;
+        return { observed };
       case "waiting_for_approval":
       case "waiting_for_user_input":
-        return this.mapObservedLifecycle(observed, "awaiting_input", "input_requested");
+        return {
+          observed: await this.mapObservedLifecycle(observed, "awaiting_input", "input_requested"),
+          stopReason: "awaiting_input"
+        };
       case "failed":
       case "aborted":
       case "interrupted":
       case "orphaned":
       case "unknown_after_app_server_exit":
-        return this.mapObservedLifecycle(observed, "failed", "failed");
+        return {
+          observed: await this.mapObservedLifecycle(observed, "failed", "failed"),
+          stopReason: "failed"
+        };
       case "cancelled":
       case "canceled":
-        return this.mapObservedLifecycle(observed, "canceled", "canceled");
+        return {
+          observed: await this.mapObservedLifecycle(observed, "canceled", "canceled"),
+          stopReason: "canceled"
+        };
       case "completed": {
         const binding = this.submittedOperationBindings.get(ownershipKey(observed.repoId, observed.runId))!;
         if (binding.completionRecorded) {
-          return observed;
+          return { observed, stopReason: "completed_observed" };
         }
         const timestamp = new Date().toISOString();
         const store = new DelegationRunStore(observed.root);
@@ -309,8 +403,10 @@ export class DelegationConsumer {
           summary: controlPlaneStateSummary(observed.operation)
         });
         binding.completionRecorded = true;
-        return observed;
+        return { observed, stopReason: "completed_observed" };
       }
+      default:
+        throw controlPlaneOperationStatusInvalid();
     }
   }
 
@@ -359,6 +455,56 @@ export class DelegationConsumer {
       ...(existingStatus === undefined ? {} : { existingStatus })
     };
   }
+}
+
+function buildSubmittedObservation(
+  selected: EligibleDelegationRun,
+  status: AgentRunnerStatus,
+  operation: ControlPlaneOperation
+): SubmittedDelegationRun {
+  return {
+    repoId: selected.repoId,
+    runId: selected.runId,
+    root: selected.root,
+    run: selected.run,
+    status,
+    operation
+  };
+}
+
+async function connectHealthyAdapter(adapter: CodexControlPlaneAdapter): Promise<void> {
+  await adapter.connect();
+  const health = await adapter.health();
+  if (health.overallStatus !== "healthy") {
+    throw controlPlaneCallFailed("health", "Codex control plane is not healthy.");
+  }
+}
+
+async function readBoundOperation(
+  adapter: CodexControlPlaneAdapter,
+  binding: SubmittedOperationBinding
+): Promise<ControlPlaneOperation> {
+  const operation = await adapter.getStatus(binding.operationId);
+  if (
+    operation.clientRequestId !== binding.clientRequestId
+    || operation.operationType !== "start_chat"
+    || operation.projectId === null
+    || operation.projectId !== binding.projectId
+  ) {
+    throw controlPlaneOperationIdentityInvalid();
+  }
+  return operation;
+}
+
+function parseTimestamp(value: string | null): number | undefined {
+  if (value === null) return undefined;
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) ? timestamp : undefined;
+}
+
+async function delay(milliseconds: number): Promise<void> {
+  if (milliseconds <= 0) return;
+  await new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
 }
 
 function assertEligibleRun(
@@ -560,6 +706,14 @@ function controlPlaneOperationIdentityInvalid(): RepoReaderError {
     "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
     "Codex control plane returned an operation identity that does not match its bound submission.",
     { diagnostics: { category: "operation_identity" } }
+  );
+}
+
+function controlPlaneOperationStatusInvalid(): RepoReaderError {
+  return new RepoReaderError(
+    "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+    "Codex control plane returned an unsupported operation status.",
+    { diagnostics: { category: "schema", field: "status" } }
   );
 }
 
