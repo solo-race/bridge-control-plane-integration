@@ -1,6 +1,6 @@
 # Stage 3C — Git evidence and terminal runner state
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

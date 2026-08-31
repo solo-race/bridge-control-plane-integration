@@ -1,6 +1,6 @@
 # Stage 3B — Bounded finalization decision
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

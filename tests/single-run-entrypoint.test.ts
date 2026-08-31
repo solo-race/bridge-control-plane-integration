@@ -42,7 +42,9 @@ describe("single-run entrypoint", () => {
       recommendedPollAfterSeconds: 0
     });
     const runId = "2026-08-31T090000Z-entrypoint-success";
-    await prepareRun(fixture, runId, { result: {} });
+    await prepareRun(fixture, runId);
+    await writeFile(fixture.projectPath, "export const app = 2;\n", "utf8");
+    await writeV3Result(fixture.root, runId, { changed_files: ["src/app.ts"] });
     const beforeTask = await readTaskArtifacts(fixture.root, runId);
     const beforeGit = await readGitSnapshot(fixture);
 
@@ -65,8 +67,8 @@ describe("single-run entrypoint", () => {
       head_before: fixture.baseline.head_sha,
       head_after: fixture.baseline.head_sha,
       worktree_fingerprint_before: fixture.baseline.worktree_fingerprint,
-      worktree_fingerprint_after: fixture.baseline.worktree_fingerprint,
-      changed_paths: []
+      worktree_fingerprint_after: beforeGit.fingerprint,
+      changed_paths: ["src/app.ts"]
     });
     expect(status.validation).toEqual({ status: "missing", profile: null, artifact_path: null });
     expect(status.commit).toEqual({ attempted: false, allowed: false, status: "skipped", commit_sha: null });
@@ -81,6 +83,93 @@ describe("single-run entrypoint", () => {
     assertLifecycleHasNoControlPlaneIds(await readLifecycleArtifacts(fixture.root, runId));
     await assertNoFinalizationArtifacts(fixture.root, runId);
     expectGitSnapshotUnchanged(beforeGit, await readGitSnapshot(fixture));
+    const beforeMcp = await readGitSnapshot(fixture);
+    const server = createMcpServer({ registry: fixture.registry });
+    const client = new Client({ name: "single-run-entrypoint-success-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport)
+    ]);
+    let agentRunsResult: {
+      ok: boolean;
+      mode: string;
+      run?: {
+        effective_status: string;
+        manifest_version: number;
+        result_presence: { result_json: boolean; reviewable: boolean; legacy_result_md?: boolean };
+        status?: { status: string; result_found: boolean };
+      };
+      next_tool_payloads?: { repo_codex_review?: { repo_id: string; run_id: string } };
+    };
+    let reviewResult: {
+      result_found: boolean;
+      result_source?: string;
+      technical_readiness: {
+        status: string;
+        checks: { integrity: string; baseline: string; scope: string; change_attribution: string; technical_acceptance: string };
+      };
+      review_attestation: { status: string };
+      codex_result?: { source: string };
+    };
+    try {
+      const agentRuns = await client.callTool({
+        name: "repo_agent_runs",
+        arguments: { repo_id: "fixture", run_id: runId }
+      });
+      expect(agentRuns.isError).toBeUndefined();
+      agentRunsResult = agentRuns.structuredContent as typeof agentRunsResult;
+      expect(agentRunsResult).toMatchObject({
+        ok: true,
+        mode: "detail",
+        run: {
+          effective_status: "completed",
+          manifest_version: 3,
+          result_presence: { result_json: true, reviewable: true },
+          status: { status: "completed", result_found: true }
+        },
+        next_tool_payloads: { repo_codex_review: { repo_id: "fixture", run_id: runId } }
+      });
+      expect(agentRunsResult.run?.result_presence.legacy_result_md).toBeUndefined();
+
+      const review = await client.callTool({
+        name: "repo_codex_review",
+        arguments: { repo_id: "fixture", run_id: runId }
+      });
+      expect(review.isError).toBeUndefined();
+      reviewResult = review.structuredContent as typeof reviewResult;
+      expect(reviewResult).toMatchObject({
+        result_found: true,
+        result_source: "RESULT.json",
+        technical_readiness: {
+          status: "passed",
+          checks: {
+            integrity: "passed",
+            baseline: "passed",
+            scope: "passed",
+            change_attribution: "passed",
+            technical_acceptance: "passed"
+          }
+        },
+        review_attestation: { status: "missing" },
+        codex_result: { source: "RESULT.json" }
+      });
+      expect(reviewResult).not.toHaveProperty("legacy_result_path");
+    } finally {
+      await client.close();
+      await server.close();
+    }
+
+    const afterMcp = await readGitSnapshot(fixture);
+    expectGitSnapshotUnchanged(beforeMcp, afterMcp);
+    expect(await readTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
+    expect(await readOptional(join(fixture.root, runPaths(runId).run_dir, "review.json"))).toBeUndefined();
+    expect(await readOptional(join(fixture.root, runPaths(runId).run_dir, "review-gate.json"))).toBeUndefined();
+    expect(await readOptional(join(fixture.root, ".chatgpt", "validation", "latest.json"))).toBeUndefined();
+    const publicResponses = JSON.stringify({ agentRuns: agentRunsResult, review: reviewResult });
+    expect(publicResponses).not.toContain(fixture.root);
+    expect(publicResponses).not.toMatch(/operation-|thread-|turn-|workflow-/);
     expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
       "codex_health_summary",
       "codex_preflight_project_run",
@@ -462,6 +551,8 @@ describe("single-run entrypoint", () => {
       expect(new Set(names)).toEqual(new Set(toolCatalog.map((tool) => tool.name)));
       expect(names).not.toContain("run_codex_task");
       expect(names).not.toContain("repo_run_codex_task");
+      expect(names).not.toContain("repo_finalize_codex_task");
+      expect(names).not.toContain("repo_run_agent");
     } finally {
       await client.close();
       await server.close();

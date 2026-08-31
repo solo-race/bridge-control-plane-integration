@@ -1,6 +1,6 @@
 # Stage 3A — Authoritative RESULT.json inspection
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 
