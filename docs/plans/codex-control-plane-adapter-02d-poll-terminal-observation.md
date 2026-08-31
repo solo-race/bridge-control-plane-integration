@@ -1,6 +1,6 @@
 # Stage 2D — Polling and terminal observation
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

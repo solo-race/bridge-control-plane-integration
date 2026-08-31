@@ -111,6 +111,15 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
       if (scenario === "status-operation-type-mismatch") {
         return toolSuccess({ ...operation, operationType: "send_message" });
       }
+      const responseVariant = configuredOperationResponseVariant(args.operation_id);
+      if (responseVariant === "client_request_mismatch") {
+        return toolSuccess({ ...operation, clientRequestId: "gpt-repo:foreign:2026-08-28T140000Z-foreign" });
+      }
+      if (responseVariant === "missing_operation_id") {
+        const malformed = { ...operation };
+        delete malformed.operationId;
+        return toolSuccess(malformed);
+      }
       const requestedStatus = configuredOperationStatus(args.operation_id) || operationStatusForScenario(scenario);
       if (requestedStatus !== undefined) {
         return toolSuccess(operationWithStatus(operation, requestedStatus));
@@ -286,8 +295,16 @@ const OPERATION_STATUSES = new Set([
   "unknown_after_app_server_exit"
 ]);
 
+const STATUS_RESPONSE_VARIANTS = new Set([
+  "valid",
+  "client_request_mismatch",
+  "missing_operation_id"
+]);
+
 const configuredStatusSequence = parseStatusSequence(process.env.FAKE_CONTROL_PLANE_STATUS_SEQUENCE);
 const statusSequenceIndices = new Map();
+const configuredStatusResponseSequence = parseStatusResponseSequence(process.env.FAKE_CONTROL_PLANE_STATUS_RESPONSE_SEQUENCE);
+const statusResponseSequenceIndices = new Map();
 const pollRecommendedOverride = parseBoolean(process.env.FAKE_CONTROL_PLANE_POLL_RECOMMENDED);
 const recommendedPollAfterSecondsOverride = parseInteger(process.env.FAKE_CONTROL_PLANE_RECOMMENDED_POLL_AFTER_SECONDS);
 
@@ -296,6 +313,13 @@ function configuredOperationStatus(operationId) {
   const index = statusSequenceIndices.get(operationId) || 0;
   statusSequenceIndices.set(operationId, index + 1);
   return configuredStatusSequence[Math.min(index, configuredStatusSequence.length - 1)];
+}
+
+function configuredOperationResponseVariant(operationId) {
+  if (configuredStatusResponseSequence.length === 0) return undefined;
+  const index = statusResponseSequenceIndices.get(operationId) || 0;
+  statusResponseSequenceIndices.set(operationId, index + 1);
+  return configuredStatusResponseSequence[Math.min(index, configuredStatusResponseSequence.length - 1)];
 }
 
 function operationWithStatus(operation, status) {
@@ -313,6 +337,12 @@ function parseStatusSequence(value) {
   if (!value) return [];
   const sequence = value.split(",").map((status) => status.trim()).filter(Boolean);
   return sequence.every((status) => OPERATION_STATUSES.has(status)) ? sequence : [];
+}
+
+function parseStatusResponseSequence(value) {
+  if (!value) return [];
+  const sequence = value.split(",").map((variant) => variant.trim()).filter(Boolean);
+  return sequence.every((variant) => STATUS_RESPONSE_VARIANTS.has(variant)) ? sequence : [];
 }
 
 function parseBoolean(value) {
