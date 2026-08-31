@@ -4,8 +4,11 @@ import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
 import { type DelegationRunRecord } from "../delegation/run-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { parseDelegationResultV3WithWarnings } from "../services/delegation-v3-normalizer.js";
+import { mapResultInspection, type ResultFinalizationDecision } from "./status-mapper.js";
 
 const MAX_RESULT_BYTES = 128 * 1024;
+const FINALIZATION_WINDOW_MS = 2_000;
+const FINALIZATION_INTERVAL_MS = 100;
 
 export type ResultInspectionStatus = "missing" | "valid" | "invalid";
 export type ResultInspectionInvalidReason = "artifact_invalid" | "result_invalid" | "acceptance_mismatch";
@@ -19,6 +22,8 @@ export type InspectDelegationResultInput = {
   root: string;
   run: DelegationRunRecord;
 };
+
+export type FinalizeDelegationResultInput = InspectDelegationResultInput;
 
 export async function inspectDelegationResult({ root, run }: InspectDelegationResultInput): Promise<ResultInspection> {
   if (run.manifest.schema_version !== 3 || run.manifest.repo_id !== run.repo_id || run.manifest.run_id !== run.run_id) {
@@ -52,7 +57,31 @@ export class ResultFinalizer {
   async inspect(run: DelegationRunRecord): Promise<ResultInspection> {
     return inspectDelegationResult({ root: this.root, run });
   }
+
+  async finalize(run: DelegationRunRecord): Promise<ResultFinalizationDecision> {
+    const deadline = Date.now() + FINALIZATION_WINDOW_MS;
+    let inspection = await this.inspect(run);
+    if (inspection.status !== "missing") return mapResultInspection(inspection);
+
+    while (true) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return mapResultInspection(inspection);
+      await delay(Math.min(FINALIZATION_INTERVAL_MS, remaining));
+
+      if (Date.now() >= deadline) return mapResultInspection(inspection);
+      inspection = await this.inspect(run);
+      if (inspection.status !== "missing") return mapResultInspection(inspection);
+    }
+  }
 }
+
+export async function finalizeDelegationResult(
+  input: FinalizeDelegationResultInput
+): Promise<ResultFinalizationDecision> {
+  return new ResultFinalizer(input.root).finalize(input.run);
+}
+
+export const finalize = finalizeDelegationResult;
 
 function acceptanceAligned(run: DelegationRunRecord, result: DelegationResultV3): boolean {
   if (run.manifest.schema_version !== 3) return false;
@@ -98,4 +127,8 @@ function isKnownResultError(error: unknown): boolean {
   return error instanceof ZodError
     || error instanceof SyntaxError
     || (error instanceof RepoReaderError && error.code === "VALIDATION_ERROR");
+}
+
+function delay(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
