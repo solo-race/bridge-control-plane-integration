@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,18 +13,23 @@ import {
   type AgentRunnerEvent,
   type AgentRunnerStatus
 } from "../src/delegation/artifact-contracts.js";
+import type { DelegationRunManifestV3 } from "../src/contracts/delegation-v3.contract.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { runCodexTaskCli } from "../src/cli/run-codex-task.js";
 import { createMcpServer } from "../src/register.js";
 import { runSingleDelegation } from "../src/runner/single-run-entrypoint.js";
+import { GitService } from "../src/services/git-service.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { toolCatalog } from "../src/tools/catalog.js";
-import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+import {
+  writeQueuedV3Run,
+  writeV3Result,
+  type V3ResultOptions
+} from "./fixtures/delegation-v3-run-fixture.js";
 
 const execFileAsync = promisify(execFile);
 const fixturePath = fileURLToPath(new URL("./fixtures/fake-control-plane-server.mjs", import.meta.url));
 const tempRoots: string[] = [];
-const RESULT_FIXTURE = "RESULT fixture bytes, intentionally not parsed\n";
 
 afterEach(async () => {
   await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
@@ -37,31 +42,45 @@ describe("single-run entrypoint", () => {
       recommendedPollAfterSeconds: 0
     });
     const runId = "2026-08-31T090000Z-entrypoint-success";
-    await prepareRun(fixture, runId);
+    await prepareRun(fixture, runId, { result: {} });
     const beforeTask = await readTaskArtifacts(fixture.root, runId);
+    const beforeGit = await readGitSnapshot(fixture);
 
     const result = await runSingle(fixture, runId);
 
     expect(result).toEqual({
       repoId: "fixture",
       runId,
-      status: "running",
+      status: "completed",
       stopReason: "completed_observed",
       observations: 3,
       upstreamStatus: "completed"
     });
-    expect(await readStatus(fixture.root, runId)).toMatchObject({
-      status: "running",
-      revision: 2,
-      completed_at: null
+    const status = await readStatus(fixture.root, runId);
+    expect(status).toMatchObject({
+      status: "completed",
+      revision: 3,
+      result_found: true,
+      completed_at: expect.any(String),
+      head_before: fixture.baseline.head_sha,
+      head_after: fixture.baseline.head_sha,
+      worktree_fingerprint_before: fixture.baseline.worktree_fingerprint,
+      worktree_fingerprint_after: fixture.baseline.worktree_fingerprint,
+      changed_paths: []
     });
+    expect(status.validation).toEqual({ status: "missing", profile: null, artifact_path: null });
+    expect(status.commit).toEqual({ attempted: false, allowed: false, status: "skipped", commit_sha: null });
     expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
       "claimed",
       "started",
-      "adapter_event"
+      "adapter_event",
+      "result_detected",
+      "completed"
     ]);
     expect(await readTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
     assertLifecycleHasNoControlPlaneIds(await readLifecycleArtifacts(fixture.root, runId));
+    await assertNoFinalizationArtifacts(fixture.root, runId);
+    expectGitSnapshotUnchanged(beforeGit, await readGitSnapshot(fixture));
     expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
       "codex_health_summary",
       "codex_preflight_project_run",
@@ -80,8 +99,9 @@ describe("single-run entrypoint", () => {
       recommendedPollAfterSeconds: 0
     });
     const runId = "2026-08-31T090001Z-cli-success";
-    await prepareRun(fixture, runId);
+    await prepareRun(fixture, runId, { result: {} });
     const beforeTask = await readTaskArtifacts(fixture.root, runId);
+    const beforeGit = await readGitSnapshot(fixture);
 
     const { stdout, stderr } = await execFileAsync(
       process.execPath,
@@ -115,19 +135,26 @@ describe("single-run entrypoint", () => {
     expect(result).toMatchObject({
       repoId: "fixture",
       runId,
-      status: "running",
+      status: "completed",
       stopReason: "completed_observed",
       observations: 3,
       upstreamStatus: "completed"
     });
-    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "running", revision: 2 });
+    const status = await readStatus(fixture.root, runId);
+    expect(status).toMatchObject({ status: "completed", revision: 3, result_found: true });
+    expect(status.validation).toEqual({ status: "missing", profile: null, artifact_path: null });
+    expect(status.commit).toEqual({ attempted: false, allowed: false, status: "skipped", commit_sha: null });
     expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
       "claimed",
       "started",
-      "adapter_event"
+      "adapter_event",
+      "result_detected",
+      "completed"
     ]);
     expect(await readTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
     assertLifecycleHasNoControlPlaneIds(await readLifecycleArtifacts(fixture.root, runId));
+    await assertNoFinalizationArtifacts(fixture.root, runId);
+    expectGitSnapshotUnchanged(beforeGit, await readGitSnapshot(fixture));
     expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_get_operation_status"))
       .toHaveLength(3);
     expect(await readLaunches(fixture.launchLogPath)).toHaveLength(2);
@@ -148,7 +175,7 @@ describe("single-run entrypoint", () => {
   test("rejects an ineligible queued runner before creating lifecycle artifacts", async () => {
     const fixture = await createFixture("valid");
     const runId = "2026-08-31T090003Z-cli-ineligible";
-    await prepareRun(fixture, runId, "codex_sdk");
+    await prepareRun(fixture, runId, { runner: "codex_sdk" });
 
     await expect(runSingle(fixture, runId)).rejects.toMatchObject({
       code: "RUNNER_POLICY_BLOCKED",
@@ -193,8 +220,9 @@ describe("single-run entrypoint", () => {
       recommendedPollAfterSeconds: 0
     });
     const runId = "2026-08-31T090006Z-cli-status-failure";
-    await prepareRun(fixture, runId);
+    await prepareRun(fixture, runId, { result: {} });
     const beforeTask = await readTaskArtifacts(fixture.root, runId);
+    const beforeGit = await readGitSnapshot(fixture);
 
     const stdout: string[] = [];
     const stderr: string[] = [];
@@ -230,6 +258,8 @@ describe("single-run entrypoint", () => {
     ]);
     expect(await readTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
     assertLifecycleHasNoControlPlaneIds(await readLifecycleArtifacts(fixture.root, runId));
+    await assertNoFinalizationArtifacts(fixture.root, runId);
+    expectGitSnapshotUnchanged(beforeGit, await readGitSnapshot(fixture));
     expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
       "codex_health_summary",
       "codex_preflight_project_run",
@@ -239,6 +269,138 @@ describe("single-run entrypoint", () => {
       "codex_get_operation_status"
     ]);
     expect(await readLaunches(fixture.launchLogPath)).toHaveLength(2);
+  });
+
+  test("blocks verification when a completed upstream run has no RESULT artifact", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["queued", "running", "completed"],
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-31T090007Z-cli-missing-result";
+    await prepareRun(fixture, runId);
+    const beforeTask = await readTaskArtifacts(fixture.root, runId);
+    const beforeGit = await readGitSnapshot(fixture);
+
+    const result = await runSingle(fixture, runId);
+
+    expect(result).toEqual({
+      repoId: "fixture",
+      runId,
+      status: "blocked_verification",
+      stopReason: "completed_observed",
+      observations: 3,
+      upstreamStatus: "completed"
+    });
+    const status = await readStatus(fixture.root, runId);
+    expect(status).toMatchObject({
+      status: "blocked_verification",
+      revision: 3,
+      result_found: false,
+      completed_at: expect.any(String),
+      changed_paths: []
+    });
+    expect(status.validation).toEqual({ status: "missing", profile: null, artifact_path: null });
+    expect(status.commit).toEqual({ attempted: false, allowed: false, status: "skipped", commit_sha: null });
+    const eventTypes = (await readEvents(fixture.root, runId)).map(({ event_type }) => event_type);
+    expect(eventTypes).not.toContain("result_detected");
+    expect(eventTypes).not.toContain("completed");
+    expect(await readTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
+    assertLifecycleHasNoControlPlaneIds(await readLifecycleArtifacts(fixture.root, runId));
+    await assertNoFinalizationArtifacts(fixture.root, runId);
+    expectGitSnapshotUnchanged(beforeGit, await readGitSnapshot(fixture));
+  });
+
+  test("blocks verification for an invalid RESULT without claiming completion", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["queued", "running", "completed"],
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-31T090008Z-cli-invalid-result";
+    await prepareRun(fixture, runId, { result: {} });
+    await writeFile(join(fixture.root, runPaths(runId).result_json_path), "{ malformed RESULT\n", "utf8");
+    const beforeTask = await readTaskArtifacts(fixture.root, runId);
+    const beforeGit = await readGitSnapshot(fixture);
+
+    const result = await runSingle(fixture, runId);
+
+    expect(result).toEqual({
+      repoId: "fixture",
+      runId,
+      status: "blocked_verification",
+      stopReason: "completed_observed",
+      observations: 3,
+      upstreamStatus: "completed"
+    });
+    const status = await readStatus(fixture.root, runId);
+    expect(status).toMatchObject({
+      status: "blocked_verification",
+      revision: 3,
+      result_found: true,
+      completed_at: expect.any(String),
+      changed_paths: []
+    });
+    expect(status.validation).toEqual({ status: "missing", profile: null, artifact_path: null });
+    expect(status.commit).toEqual({ attempted: false, allowed: false, status: "skipped", commit_sha: null });
+    const eventTypes = (await readEvents(fixture.root, runId)).map(({ event_type }) => event_type);
+    expect(eventTypes).toContain("result_detected");
+    expect(eventTypes).toContain("adapter_event");
+    expect(eventTypes).not.toContain("completed");
+    expect(await readTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
+    assertLifecycleHasNoControlPlaneIds(await readLifecycleArtifacts(fixture.root, runId));
+    await assertNoFinalizationArtifacts(fixture.root, runId);
+    expectGitSnapshotUnchanged(beforeGit, await readGitSnapshot(fixture));
+  });
+
+  test("maps a valid blocked RESULT to a failed terminal runner state", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["queued", "running", "completed"],
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-31T090009Z-cli-agent-blocked";
+    await prepareRun(fixture, runId, { result: { status: "blocked" } });
+    const beforeTask = await readTaskArtifacts(fixture.root, runId);
+    const beforeGit = await readGitSnapshot(fixture);
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+
+    const code = await runCodexTaskCli(cliArgs(fixture, runId), {
+      cwd: process.cwd(),
+      stdout: (line) => stdout.push(line),
+      stderr: (line) => stderr.push(line)
+    });
+
+    expect(code).toBe(1);
+    expect(stderr).toEqual([]);
+    expect(Buffer.byteLength(stdout.join("\n"), "utf8")).toBeLessThan(4_096);
+    expect(JSON.parse(stdout.join("\n"))).toEqual({
+      repoId: "fixture",
+      runId,
+      status: "failed",
+      stopReason: "completed_observed",
+      observations: 3,
+      upstreamStatus: "completed"
+    });
+    const status = await readStatus(fixture.root, runId);
+    expect(status).toMatchObject({
+      status: "failed",
+      revision: 3,
+      result_found: true,
+      completed_at: expect.any(String),
+      changed_paths: []
+    });
+    expect(status.validation).toEqual({ status: "missing", profile: null, artifact_path: null });
+    expect(status.commit).toEqual({ attempted: false, allowed: false, status: "skipped", commit_sha: null });
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
+      "claimed",
+      "started",
+      "adapter_event",
+      "result_detected",
+      "failed"
+    ]);
+    expect(await readTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
+    assertLifecycleHasNoControlPlaneIds(await readLifecycleArtifacts(fixture.root, runId));
+    await assertNoFinalizationArtifacts(fixture.root, runId);
+    expectGitSnapshotUnchanged(beforeGit, await readGitSnapshot(fixture));
   });
 
   test("rejects forbidden, unknown, and malformed CLI arguments without launching", async () => {
@@ -314,6 +476,20 @@ type Fixture = {
   executablePath: string;
   launchLogPath: string;
   callLogPath: string;
+  baseline: DelegationRunManifestV3["baseline"];
+  projectPath: string;
+};
+
+type PrepareRunOptions = {
+  runner?: "codex_app_server" | "codex_sdk";
+  result?: V3ResultOptions;
+};
+
+type GitSnapshot = {
+  status: Awaited<ReturnType<GitService["status"]>>;
+  fingerprint: string;
+  index: Buffer;
+  project: Buffer;
 };
 
 type FakeExecutableOptions = {
@@ -331,6 +507,24 @@ async function createFixture(scenario = "valid", options: FakeExecutableOptions 
   tempRoots.push(tempRoot);
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });
+  const projectPath = join(root, "src", "app.ts");
+  await mkdir(join(root, "src"), { recursive: true });
+  await writeFile(join(root, ".gitignore"), ".chatgpt/\n", "utf8");
+  await writeFile(projectPath, "export const app = 1;\n", "utf8");
+  await git(root, ["init", "--quiet"]);
+  await git(root, ["config", "user.email", "test@example.com"]);
+  await git(root, ["config", "user.name", "Single-run Test"]);
+  await git(root, ["add", "."]);
+  await git(root, ["commit", "--quiet", "-m", "initial fixture"]);
+  const gitService = new GitService(root);
+  const baselineStatus = await gitService.status();
+  const initialChangedPaths = uniquePaths(baselineStatus.files);
+  const baseline: DelegationRunManifestV3["baseline"] = {
+    head_sha: baselineStatus.head_sha,
+    worktree_fingerprint: await gitService.worktreeFingerprint(),
+    initial_changed_paths: initialChangedPaths,
+    initial_path_states: await gitService.pathStates(initialChangedPaths)
+  };
   const config = {
     repos: [{ repo_id: "fixture", display_name: "Single-run fixture", root }],
     limits: {}
@@ -339,16 +533,20 @@ async function createFixture(scenario = "valid", options: FakeExecutableOptions 
   await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
   const registry = await RootRegistry.fromConfig(config);
   const executable = await createFakeExecutable(tempRoot, scenario, options);
-  return { root, registry, configPath, ...executable };
+  return { root, registry, configPath, baseline, projectPath, ...executable };
 }
 
 async function prepareRun(
   fixture: Fixture,
   runId: string,
-  runner: "codex_app_server" | "codex_sdk" = "codex_app_server"
+  options: PrepareRunOptions = {}
 ): Promise<void> {
-  const manifest = await writeQueuedV3Run(fixture.root, runId, { runner });
-  await writeFile(join(fixture.root, manifest.result_json_path), RESULT_FIXTURE, "utf8");
+  await writeQueuedV3Run(fixture.root, runId, {
+    runner: options.runner ?? "codex_app_server",
+    validation: null,
+    baseline: fixture.baseline
+  });
+  if (options.result !== undefined) await writeV3Result(fixture.root, runId, options.result);
 }
 
 async function runSingle(
@@ -447,12 +645,12 @@ async function readEvents(root: string, runId: string): Promise<AgentRunnerEvent
   return raw.split(/\r?\n/).filter(Boolean).map((line) => AgentRunnerEventSchema.parse(JSON.parse(line)));
 }
 
-async function readTaskArtifacts(root: string, runId: string): Promise<Record<string, Buffer>> {
+async function readTaskArtifacts(root: string, runId: string): Promise<Record<string, Buffer | undefined>> {
   const paths = runPaths(runId);
   return {
     prompt: await readFile(join(root, paths.prompt_path)),
     manifest: await readFile(join(root, paths.manifest_path)),
-    result: await readFile(join(root, paths.result_json_path))
+    result: await readOptionalBuffer(join(root, paths.result_json_path))
   };
 }
 
@@ -483,6 +681,56 @@ async function readOptional(path: string): Promise<string | undefined> {
     if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
     throw error;
   }
+}
+
+async function readOptionalBuffer(path: string): Promise<Buffer | undefined> {
+  try {
+    return await readFile(path);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+async function readGitSnapshot(fixture: Fixture): Promise<GitSnapshot> {
+  const git = new GitService(fixture.root);
+  return {
+    status: await git.status(),
+    fingerprint: await git.worktreeFingerprint(),
+    index: await readFile(join(fixture.root, ".git", "index")),
+    project: await readFile(fixture.projectPath)
+  };
+}
+
+function expectGitSnapshotUnchanged(before: GitSnapshot, after: GitSnapshot): void {
+  expect(after.status).toEqual(before.status);
+  expect(after.fingerprint).toBe(before.fingerprint);
+  expect(after.index).toEqual(before.index);
+  expect(after.project).toEqual(before.project);
+}
+
+async function assertNoFinalizationArtifacts(root: string, runId: string): Promise<void> {
+  const paths = runPaths(runId);
+  const names = await readdir(join(root, paths.run_dir));
+  expect(names).not.toContain("review.json");
+  expect(names).not.toContain("review-gate.json");
+  expect(names).not.toContain("validation.json");
+  expect(names).not.toContain("commit.json");
+}
+
+function uniquePaths(files: Array<{ path: string; original_path?: string }>): string[] {
+  return [...new Set(files.flatMap((file) => [file.original_path, file.path]
+    .filter((path): path is string => Boolean(path))))]
+    .sort((left, right) => left.localeCompare(right));
+}
+
+async function git(root: string, args: string[]): Promise<string> {
+  const result = await execFileAsync("git", args, {
+    cwd: root,
+    env: { PATH: process.env.PATH ?? "" },
+    encoding: "utf8"
+  });
+  return result.stdout;
 }
 
 function assertLifecycleHasNoControlPlaneIds(lifecycle: Record<string, string | undefined>): void {

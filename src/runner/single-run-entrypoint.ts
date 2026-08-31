@@ -5,6 +5,8 @@ import {
   type DelegationPollStopReason
 } from "./delegation-consumer.js";
 import type { ControlPlaneOperation } from "./control-plane-contracts.js";
+import { persistFinalizationDecision } from "./git-evidence-finalizer.js";
+import { ResultFinalizer } from "./result-finalizer.js";
 
 export type SingleRunOptions = {
   configPath: string;
@@ -37,11 +39,22 @@ export async function runSingleDelegation(options: SingleRunOptions): Promise<Si
   await consumer.claim(input);
   await consumer.submitClaimed(input);
   const result = await consumer.pollSubmitted(input);
+  let status = result.status.status;
+
+  if (result.stopReason === "completed_observed") {
+    const decision = await new ResultFinalizer(result.root).finalize(result.run);
+    const finalizedStatus = await persistFinalizationDecision({
+      root: result.root,
+      run: result.run,
+      decision
+    });
+    status = finalizedStatus.status;
+  }
 
   return {
     repoId: result.repoId,
     runId: result.runId,
-    status: result.status.status,
+    status,
     stopReason: result.stopReason,
     observations: result.observations,
     upstreamStatus: result.operation.status
