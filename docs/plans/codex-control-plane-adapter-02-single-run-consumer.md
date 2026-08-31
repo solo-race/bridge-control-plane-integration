@@ -1,6 +1,6 @@
 # Stage 2 — Single-run Delegation consumer
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

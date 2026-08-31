@@ -1,6 +1,6 @@
 # Stage 2E — Minimal single-run entrypoint
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 
