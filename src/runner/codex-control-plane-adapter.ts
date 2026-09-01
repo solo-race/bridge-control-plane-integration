@@ -1,5 +1,5 @@
 import { realpath, stat } from "node:fs/promises";
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute } from "node:path";
 import { ZodError, type ZodType } from "zod";
 import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
 import { runPaths } from "../delegation/run-store.js";
@@ -62,7 +62,6 @@ export class CodexControlPlaneAdapter {
       workflow_kind: "write",
       live_probe: false
     }, ControlPlanePreflightResponseSchema);
-    if (!samePath(response.cwd, root)) throw malformedResponse("codex_preflight_project_run", ["cwd"]);
     return response;
   }
 
@@ -234,12 +233,4 @@ function malformedResponse(tool: ControlPlaneToolName, paths: string[]): RepoRea
     "Codex control plane returned a malformed required response.",
     { diagnostics: { category: "schema", tool, paths } }
   );
-}
-
-function samePath(left: string, right: string): boolean {
-  const normalizedLeft = resolve(left);
-  const normalizedRight = resolve(right);
-  return process.platform === "win32"
-    ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
-    : normalizedLeft === normalizedRight;
 }

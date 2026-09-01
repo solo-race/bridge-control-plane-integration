@@ -81,10 +81,31 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
           pollRecommended: false
         });
       }
+      if (scenario === "preflight-redacted-cwd") {
+        return toolSuccess({
+          ok: true,
+          status: "ok",
+          cwd: "<agent-safe-path-reference>",
+          projectId: "canonical-project",
+          checks: [{ name: "allowed_root", status: "ok", message: "Allowed." }],
+          nextRecommendedAction: "start_workflow",
+          pollRecommended: false
+        });
+      }
+      if (scenario === "preflight-root-mismatch") {
+        return toolSuccess({
+          ok: true,
+          status: "ok",
+          cwd: `${args.cwd}/foreign-root`,
+          projectId: "canonical-project",
+          checks: [{ name: "allowed_root", status: "ok", message: "Allowed." }],
+          nextRecommendedAction: "start_workflow"
+        });
+      }
       return toolSuccess({
         ok: true,
         status: "ok",
-        cwd: scenario === "preflight-root-mismatch" ? `${args.cwd}/foreign-root` : args.cwd,
+        cwd: args.cwd,
         projectId: "canonical-project",
         checks: [{ name: "allowed_root", status: "ok", message: "Allowed." }],
         nextRecommendedAction: "start_workflow",

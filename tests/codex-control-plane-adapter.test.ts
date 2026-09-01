@@ -76,6 +76,34 @@ describe("CodexControlPlaneAdapter", () => {
     expect(preflight).not.toHaveProperty("futurePreflightField");
   });
 
+  it("accepts a redacted public cwd while sending the exact approved root", async () => {
+    const { adapter, root, callLogPath } = await createAdapter("preflight-redacted-cwd");
+    await adapter.connect();
+
+    const preflight = await adapter.preflight();
+    expect(preflight).toMatchObject({
+      ok: true,
+      status: "ok",
+      cwd: "<agent-safe-path-reference>",
+      projectId: "canonical-project",
+      pollRecommended: false
+    });
+
+    const calls = (await readFile(callLogPath, "utf8"))
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line) as { name: string; args: Record<string, unknown> });
+    expect(calls.find(({ name }) => name === "codex_preflight_project_run")).toEqual({
+      name: "codex_preflight_project_run",
+      args: {
+        project_id: root,
+        cwd: root,
+        workflow_kind: "write",
+        live_probe: false
+      }
+    });
+  });
+
   it("rejects malformed preflight responses", async () => {
     const { adapter } = await createAdapter("malformed-preflight");
     await adapter.connect();
@@ -83,6 +111,27 @@ describe("CodexControlPlaneAdapter", () => {
     await expect(adapter.preflight()).rejects.toMatchObject({
       code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID"
     } satisfies Partial<RepoReaderError>);
+  });
+
+  it("rejects unavailable and non-directory approved roots before connecting", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "gpt-repo-control-plane-invalid-root-"));
+    tempPaths.push(tempRoot);
+    const missingRoot = join(tempRoot, "missing");
+    const fileRoot = join(tempRoot, "not-a-directory");
+    await writeFile(fileRoot, "not a directory\n", "utf8");
+
+    for (const root of [missingRoot, fileRoot]) {
+      const adapter = new CodexControlPlaneAdapter({
+        executablePath: join(tempRoot, "unused-executable"),
+        repository: { repoId: "repo-one", root },
+        callTimeoutMs: 5_000
+      });
+      adapters.push(adapter);
+
+      await expect(adapter.connect()).rejects.toMatchObject({
+        code: "RUNNER_CONTROL_PLANE_STARTUP_FAILED"
+      } satisfies Partial<RepoReaderError>);
+    }
   });
 
   it("submits a new-thread operation with deterministic repo/run identity and authoritative prompt path", async () => {
@@ -243,12 +292,13 @@ async function createAdapter(
   root: string;
   executablePath: string;
   launchLogPath: string;
+  callLogPath: string;
 }> {
   const tempRoot = await mkdtemp(join(tmpdir(), "gpt-repo-control-plane-"));
   tempPaths.push(tempRoot);
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });
-  const { executablePath, launchLogPath } = await createFakeExecutable(tempRoot, scenario);
+  const { executablePath, launchLogPath, callLogPath } = await createFakeExecutable(tempRoot, scenario);
   const options = {
     executablePath,
     repository: { repoId, root },
@@ -257,34 +307,36 @@ async function createAdapter(
   } as CodexControlPlaneAdapterOptions;
   const adapter = new CodexControlPlaneAdapter(options);
   adapters.push(adapter);
-  return { adapter, root, executablePath, launchLogPath };
+  return { adapter, root, executablePath, launchLogPath, callLogPath };
 }
 
 async function createFakeExecutable(
   directory: string,
   scenario: string
-): Promise<{ executablePath: string; launchLogPath: string }> {
+): Promise<{ executablePath: string; launchLogPath: string; callLogPath: string }> {
   const launchLogPath = join(directory, `fake-control-plane-${scenario}.launches`);
+  const callLogPath = join(directory, `fake-control-plane-${scenario}.calls.jsonl`);
   if (process.platform === "win32") {
     const path = join(directory, `fake-control-plane-${scenario}.cmd`);
     const script = [
       "@echo off",
       `set "FAKE_CONTROL_PLANE_SCENARIO=${scenario}"`,
       `set "FAKE_CONTROL_PLANE_LAUNCH_LOG=${launchLogPath}"`,
+      `set "FAKE_CONTROL_PLANE_CALL_LOG=${callLogPath}"`,
       `"${process.execPath}" "${fixturePath}"`
     ].join("\r\n");
     await writeFile(path, `${script}\r\n`, "utf8");
-    return { executablePath: path, launchLogPath };
+    return { executablePath: path, launchLogPath, callLogPath };
   }
 
   const path = join(directory, `fake-control-plane-${scenario}`);
   const script = [
     "#!/bin/sh",
-    `FAKE_CONTROL_PLANE_SCENARIO=${shellQuote(scenario)} FAKE_CONTROL_PLANE_LAUNCH_LOG=${shellQuote(launchLogPath)} exec ${shellQuote(process.execPath)} ${shellQuote(fixturePath)}`
+    `FAKE_CONTROL_PLANE_SCENARIO=${shellQuote(scenario)} FAKE_CONTROL_PLANE_LAUNCH_LOG=${shellQuote(launchLogPath)} FAKE_CONTROL_PLANE_CALL_LOG=${shellQuote(callLogPath)} exec ${shellQuote(process.execPath)} ${shellQuote(fixturePath)}`
   ].join("\n");
   await writeFile(path, `${script}\n`, "utf8");
   await chmod(path, 0o755);
-  return { executablePath: path, launchLogPath };
+  return { executablePath: path, launchLogPath, callLogPath };
 }
 
 function shellQuote(value: string): string {
