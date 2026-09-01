@@ -1,13 +1,18 @@
 import { hostname } from "node:os";
 import {
+  AgentRunnerAttemptSchema,
   DEFAULT_AGENT_RUNNER_MAX_RUNTIME_MS,
+  type AgentRunnerAttempt,
+  type AgentRunnerControlPlaneState,
   type AgentRunnerStatus
 } from "../delegation/artifact-contracts.js";
+import { DelegationAttemptStore } from "../delegation/attempt-store.js";
+import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import {
   DelegationRunStore,
   type DelegationRunRecord
 } from "../delegation/run-store.js";
-import { RunnerLockStore } from "../delegation/runner-lock-store.js";
+import { RunnerLockStore, type RunnerLockOwnership } from "../delegation/runner-lock-store.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { RootRegistry } from "../services/root-registry.js";
@@ -104,6 +109,7 @@ export class DelegationConsumer {
   private readonly registry: RootRegistry;
   private readonly controlPlane: DelegationConsumerOptions["controlPlane"];
   private readonly ownedRunKeys = new Set<string>();
+  private readonly ownedRunLeases = new Map<string, RunnerLockOwnership>();
   private readonly submittedOperationBindings = new Map<string, SubmittedOperationBinding>();
 
   constructor(options: DelegationConsumerOptions) {
@@ -124,7 +130,7 @@ export class DelegationConsumer {
     const timestamp = new Date().toISOString();
     const lockHostname = hostname();
     const store = new DelegationRunStore(selected.root);
-    await new RunnerLockStore(selected.root).acquire({
+    const lease = await new RunnerLockStore(selected.root).acquire({
       repo_id: selected.repoId,
       run_id: selected.runId,
       owner_id: `gpt-repo-runner:${process.pid}:${lockHostname}`.slice(0, 128),
@@ -139,7 +145,7 @@ export class DelegationConsumer {
       event_type: "claimed",
       timestamp
     });
-    this.ownedRunKeys.add(ownershipKey(selected.repoId, selected.runId));
+    this.rememberLease(lease);
 
     return {
       repoId: selected.repoId,
@@ -160,6 +166,201 @@ export class DelegationConsumer {
     if (existingStatus === undefined || existingStatus.status !== "claimed") {
       throw lockActive("existing_active_state", "Delegation run is not in the claimed state.");
     }
+    await this.ensureRecoveryLease(selected);
+    return this.reconcileOwnedSubmission(selected, existingStatus, true);
+  }
+
+  /**
+   * Reconcile a claimed or running run after a consumer restart. This is an
+   * explicit bounded recovery API; the single-run entrypoint remains on its
+   * original claim -> submit -> poll path until the later integration stage.
+   */
+  async reconcileSubmission(input: DelegationRunSelectionInput): Promise<SubmittedDelegationRun> {
+    const selected = await this.select(input);
+    const existingStatus = selected.existingStatus;
+    if (existingStatus === undefined || existingStatus.status === "pending") {
+      throw lockActive(
+        "recovery_requires_claim",
+        "Delegation submission reconciliation requires an existing claimed or active runner state."
+      );
+    }
+    if (!["claimed", "running", "awaiting_input"].includes(existingStatus.status)) {
+      throw policyBlocked("terminal_status", "Delegation run is not eligible for submission reconciliation.");
+    }
+
+    await this.ensureRecoveryLease(selected);
+    return this.reconcileOwnedSubmission(selected, existingStatus, existingStatus.status !== "awaiting_input");
+  }
+
+  private async reconcileOwnedSubmission(
+    selected: EligibleDelegationRun,
+    status: AgentRunnerStatus,
+    allowSubmit: boolean
+  ): Promise<SubmittedDelegationRun> {
+    const controlPlane = this.requireControlPlane();
+    const stateStore = new ControlPlaneStateStore(selected.root);
+    const attemptStore = new DelegationAttemptStore(selected.root);
+    let state = await stateStore.read(selected.repoId, selected.runId);
+    const attempt = await attemptStore.read(selected.repoId, selected.runId);
+    if (attempt !== undefined) {
+      assertStartAttempt(attempt, selected.repoId, selected.runId);
+    }
+    if (attempt?.state === "settled" && (state === undefined || state.operation_id === null)) {
+      throw inconsistentStartAttempt();
+    }
+
+    if (status.status === "awaiting_input" && (state === undefined || state.operation_id === null)) {
+      throw controlPlaneBindingMissing();
+    }
+    if (state?.operation_id === null && !allowSubmit) {
+      throw controlPlaneBindingMissing();
+    }
+
+    // Establish the durable run identity before opening the external control
+    // plane. This leaves a validated checkpoint even if health/preflight or
+    // the subsequent submit call fails.
+    if (state === undefined && allowSubmit) {
+      state = await stateStore.create({
+        repo_id: selected.repoId,
+        run_id: selected.runId
+      });
+    }
+
+    const adapter = this.createAdapterFor(selected, controlPlane);
+    try {
+      await connectHealthyAdapter(adapter);
+
+      if (state?.operation_id !== null && state !== undefined) {
+        let expectedProjectId = state.project_id;
+        if (expectedProjectId === null) {
+          const preflight = await readReadyPreflight(adapter);
+          expectedProjectId = preflight.projectId;
+        }
+
+        const binding = bindingFromState(state, expectedProjectId);
+        const operation = await readBoundOperation(adapter, binding);
+        state = await updateControlPlaneState(stateStore, state, {
+          ...(state.project_id === null ? { project_id: operation.projectId } : {}),
+          last_external_status: operation.status
+        });
+        await attemptStore.settleStart(
+          selected.repoId,
+          selected.runId,
+          status.started_at ?? undefined
+        );
+        this.rememberBinding(selected.repoId, selected.runId, state);
+        return this.convergeLocalSubmission(selected, status, operation);
+      }
+
+      if (!allowSubmit) {
+        throw controlPlaneBindingMissing();
+      }
+
+      const preflight = await readReadyPreflight(adapter);
+      if (state === undefined) {
+        throw controlPlaneBindingMissing();
+      }
+      if (state.project_id !== null && state.project_id !== preflight.projectId) {
+        throw controlPlaneResponseInvalid("project_identity");
+      }
+      if (state.project_id === null) {
+        state = await updateControlPlaneState(stateStore, state, {
+          project_id: preflight.projectId
+        });
+      }
+      await attemptStore.beginStart(
+        selected.repoId,
+        selected.runId,
+        status.started_at ?? undefined
+      );
+
+      const operation = await adapter.submit(selected.runId);
+      assertSubmittedOperation(operation, selected.repoId, selected.runId, preflight.projectId);
+
+      state = await updateControlPlaneState(stateStore, state, {
+        operation_id: operation.operationId,
+        project_id: operation.projectId,
+        last_external_status: operation.status
+      });
+      await attemptStore.settleStart(
+        selected.repoId,
+        selected.runId,
+        status.started_at ?? undefined
+      );
+      this.rememberBinding(selected.repoId, selected.runId, state);
+      return this.convergeLocalSubmission(selected, status, operation);
+    } finally {
+      await adapter.close();
+    }
+  }
+
+  private async convergeLocalSubmission(
+    selected: EligibleDelegationRun,
+    status: AgentRunnerStatus,
+    operation: ControlPlaneOperation
+  ): Promise<SubmittedDelegationRun> {
+    const store = new DelegationRunStore(selected.root);
+    let nextStatus = status;
+    if (status.status === "claimed") {
+      nextStatus = await store.writeStatus(buildRunningStatus(status, new Date().toISOString()));
+    }
+    if (nextStatus.status === "running") {
+      await store.appendEventIfAbsent({
+        repo_id: selected.repoId,
+        run_id: selected.runId,
+        event_type: "started"
+      });
+    }
+    return buildSubmittedObservation(selected, nextStatus, operation);
+  }
+
+  private async ensureRecoveryLease(selected: EligibleDelegationRun): Promise<void> {
+    const key = ownershipKey(selected.repoId, selected.runId);
+    const existing = this.ownedRunLeases.get(key);
+    const store = new RunnerLockStore(selected.root);
+    if (existing !== undefined) {
+      const current = await store.read(selected.repoId, selected.runId);
+      if (
+        current === undefined
+        || current.repo_id !== existing.repo_id
+        || current.run_id !== existing.run_id
+        || current.owner_id !== existing.owner_id
+        || current.lease_token !== existing.lease_token
+        || store.isStale(current)
+      ) {
+        throw lockLost("recovery", "Runner lease is no longer owned by this consumer.");
+      }
+      return;
+    }
+
+    const lockHostname = hostname();
+    const lease = await store.acquire({
+      repo_id: selected.repoId,
+      run_id: selected.runId,
+      owner_id: `gpt-repo-runner:${process.pid}:${lockHostname}`.slice(0, 128),
+      pid: process.pid,
+      hostname: lockHostname
+    });
+    this.rememberLease(lease);
+  }
+
+  private rememberLease(lease: RunnerLockOwnership): void {
+    const key = ownershipKey(lease.repo_id, lease.run_id);
+    this.ownedRunKeys.add(key);
+    this.ownedRunLeases.set(key, lease);
+  }
+
+  private rememberBinding(repoId: string, runId: string, state: AgentRunnerControlPlaneState): void {
+    const binding = bindingFromState(state);
+    const key = ownershipKey(repoId, runId);
+    const previous = this.submittedOperationBindings.get(key);
+    this.submittedOperationBindings.set(key, {
+      ...binding,
+      completionRecorded: previous?.completionRecorded ?? false
+    });
+  }
+
+  private requireControlPlane(): DelegationConsumerControlPlaneOptions {
     const controlPlane = this.controlPlane;
     if (controlPlane === undefined) {
       throw new RepoReaderError(
@@ -168,56 +369,7 @@ export class DelegationConsumer {
         { diagnostics: { category: "configuration" } }
       );
     }
-
-    const adapter = new CodexControlPlaneAdapter({
-      executablePath: controlPlane.executablePath,
-      repository: { repoId: selected.repoId, root: selected.root },
-      ...(controlPlane.callTimeoutMs === undefined ? {} : { callTimeoutMs: controlPlane.callTimeoutMs })
-    });
-    try {
-      await adapter.connect();
-      const health = await adapter.health();
-      if (health.overallStatus === "broken") {
-        throw controlPlaneCallFailed("health", "Codex control plane is not healthy.");
-      }
-
-      const preflight = await adapter.preflight();
-      if (!preflight.ok || !["ok", "ready", "warning"].includes(preflight.status)) {
-        throw controlPlaneCallFailed("preflight", "Codex control-plane repository preflight is not ready.");
-      }
-
-      const operation = await adapter.submit(selected.runId);
-      if (operation.projectId === null || operation.projectId !== preflight.projectId) {
-        throw controlPlaneResponseInvalid("project_identity");
-      }
-
-      const timestamp = new Date().toISOString();
-      const store = new DelegationRunStore(selected.root);
-      const status = await store.writeStatus(buildRunningStatus(existingStatus, timestamp));
-      await store.appendEvent({
-        repo_id: selected.repoId,
-        run_id: selected.runId,
-        event_type: "started",
-        timestamp
-      });
-      this.submittedOperationBindings.set(ownershipKey(selected.repoId, selected.runId), {
-        operationId: operation.operationId,
-        clientRequestId: operation.clientRequestId,
-        projectId: operation.projectId,
-        completionRecorded: false
-      });
-
-      return {
-        repoId: selected.repoId,
-        runId: selected.runId,
-        root: selected.root,
-        run: selected.run,
-        status,
-        operation
-      };
-    } finally {
-      await adapter.close();
-    }
+    return controlPlane;
   }
 
   async observeSubmitted(input: DelegationRunSelectionInput): Promise<SubmittedDelegationRun> {
@@ -307,18 +459,18 @@ export class DelegationConsumer {
     if (!this.ownedRunKeys.has(key)) {
       throw lockActive("claim_not_owned", "Delegation run was not claimed by this consumer instance.");
     }
-    const binding = this.submittedOperationBindings.get(key);
-    if (binding === undefined) {
-      throw new RepoReaderError(
-        "RUNNER_CONTROL_PLANE_NOT_FOUND",
-        "No in-memory control-plane operation is bound to the Delegation run.",
-        { diagnostics: { category: "operation_binding" } }
-      );
-    }
 
     const selected = await this.select(input);
+    const persisted = await new ControlPlaneStateStore(selected.root).read(selected.repoId, selected.runId);
+    const binding = persisted === undefined || persisted.operation_id === null
+      ? this.submittedOperationBindings.get(key)
+      : bindingFromState(persisted);
+    if (binding === undefined) {
+      throw controlPlaneBindingMissing();
+    }
+
     const status = selected.existingStatus;
-    if (status === undefined || status.status !== "running") {
+    if (status === undefined || !["running", "awaiting_input"].includes(status.status)) {
       throw lockActive("existing_active_state", "Delegation run is not in the running state.");
     }
     const controlPlane = this.controlPlane;
@@ -330,16 +482,26 @@ export class DelegationConsumer {
       );
     }
 
+    if (persisted !== undefined && persisted.operation_id !== null) {
+      this.rememberBinding(selected.repoId, selected.runId, persisted);
+    }
     return { binding, selected, status, controlPlane };
   }
 
   private createAdapter(context: SubmittedObservationContext): CodexControlPlaneAdapter {
+    return this.createAdapterFor(context.selected, context.controlPlane);
+  }
+
+  private createAdapterFor(
+    selected: EligibleDelegationRun,
+    controlPlane: DelegationConsumerControlPlaneOptions
+  ): CodexControlPlaneAdapter {
     return new CodexControlPlaneAdapter({
-      executablePath: context.controlPlane.executablePath,
-      repository: { repoId: context.selected.repoId, root: context.selected.root },
-      ...(context.controlPlane.callTimeoutMs === undefined
+      executablePath: controlPlane.executablePath,
+      repository: { repoId: selected.repoId, root: selected.root },
+      ...(controlPlane.callTimeoutMs === undefined
         ? {}
-        : { callTimeoutMs: context.controlPlane.callTimeoutMs })
+        : { callTimeoutMs: controlPlane.callTimeoutMs })
     });
   }
 
@@ -403,8 +565,17 @@ export class DelegationConsumer {
     statusValue: "awaiting_input" | "failed" | "canceled",
     eventType: "input_requested" | "failed" | "canceled"
   ): Promise<SubmittedDelegationRun> {
-    const timestamp = new Date().toISOString();
     const store = new DelegationRunStore(observed.root);
+    if (observed.status.status === statusValue) {
+      await store.appendEvent({
+        repo_id: observed.repoId,
+        run_id: observed.runId,
+        event_type: eventType,
+        summary: controlPlaneStateSummary(observed.operation)
+      });
+      return observed;
+    }
+    const timestamp = new Date().toISOString();
     const status = await store.writeStatus(buildObservedLifecycleStatus(observed.status, statusValue, timestamp));
     await store.appendEvent({
       repo_id: observed.repoId,
@@ -465,6 +636,96 @@ async function connectHealthyAdapter(adapter: CodexControlPlaneAdapter): Promise
   const health = await adapter.health();
   if (health.overallStatus === "broken") {
     throw controlPlaneCallFailed("health", "Codex control plane is not healthy.");
+  }
+}
+
+async function readReadyPreflight(adapter: CodexControlPlaneAdapter) {
+  const preflight = await adapter.preflight();
+  if (!preflight.ok || !["ok", "ready", "warning"].includes(preflight.status)) {
+    throw controlPlaneCallFailed("preflight", "Codex control-plane repository preflight is not ready.");
+  }
+  return preflight;
+}
+
+async function updateControlPlaneState(
+  store: ControlPlaneStateStore,
+  current: AgentRunnerControlPlaneState,
+  patch: {
+    operation_id?: string | null;
+    project_id?: string | null;
+    last_external_status?: ControlPlaneOperation["status"] | null;
+  }
+): Promise<AgentRunnerControlPlaneState> {
+  const operationId = patch.operation_id === undefined ? current.operation_id : patch.operation_id;
+  const projectId = patch.project_id === undefined ? current.project_id : patch.project_id;
+  const lastExternalStatus = patch.last_external_status === undefined
+    ? current.last_external_status
+    : patch.last_external_status;
+  if (
+    operationId === current.operation_id
+    && projectId === current.project_id
+    && lastExternalStatus === current.last_external_status
+  ) {
+    return current;
+  }
+  return store.update({
+    repo_id: current.repo_id,
+    run_id: current.run_id,
+    operation_id: operationId,
+    project_id: projectId,
+    last_external_status: lastExternalStatus
+  });
+}
+
+function bindingFromState(
+  state: AgentRunnerControlPlaneState,
+  projectIdOverride?: string
+): SubmittedOperationBinding {
+  const projectId = state.project_id ?? projectIdOverride;
+  if (state.operation_id === null || projectId === undefined) {
+    throw controlPlaneBindingMissing();
+  }
+  return {
+    operationId: state.operation_id,
+    clientRequestId: state.client_request_id,
+    projectId,
+    completionRecorded: false
+  };
+}
+
+function assertSubmittedOperation(
+  operation: ControlPlaneOperation,
+  repoId: string,
+  runId: string,
+  projectId: string
+): void {
+  if (
+    operation.clientRequestId !== `gpt-repo:${repoId}:${runId}`
+    || operation.operationType !== "start_chat"
+    || operation.operationId.length === 0
+    || operation.projectId === null
+    || operation.projectId !== projectId
+  ) {
+    throw operation.projectId !== projectId || operation.projectId === null
+      ? controlPlaneResponseInvalid("project_identity")
+      : controlPlaneOperationIdentityInvalid();
+  }
+}
+
+function assertStartAttempt(attempt: AgentRunnerAttempt, repoId: string, runId: string): void {
+  const parsed = AgentRunnerAttemptSchema.safeParse(attempt);
+  if (
+    !parsed.success
+    || parsed.data.repo_id !== repoId
+    || parsed.data.run_id !== runId
+    || parsed.data.provider !== "codex_app_server"
+    || parsed.data.operation !== "start"
+    || parsed.data.turn_index !== 0
+  ) {
+    throw new RepoReaderError(
+      "RUNNER_INTERACTION_INVALID",
+      "Runner attempt is not a valid codex start checkpoint."
+    );
   }
 }
 
@@ -616,6 +877,25 @@ function buildClaimedStatus(
 
 function lockActive(reason: string, message: string): RepoReaderError {
   return new RepoReaderError("RUNNER_LOCK_ACTIVE", message, { diagnostics: { reason } });
+}
+
+function lockLost(reason: string, message: string): RepoReaderError {
+  return new RepoReaderError("RUNNER_LOCK_LOST", message, { diagnostics: { reason } });
+}
+
+function controlPlaneBindingMissing(): RepoReaderError {
+  return new RepoReaderError(
+    "RUNNER_CONTROL_PLANE_NOT_FOUND",
+    "No durable control-plane operation is bound to the Delegation run.",
+    { diagnostics: { category: "operation_binding" } }
+  );
+}
+
+function inconsistentStartAttempt(): RepoReaderError {
+  return new RepoReaderError(
+    "RUNNER_INTERACTION_INVALID",
+    "Settled start attempt has no durable control-plane operation binding."
+  );
 }
 
 function ownershipKey(repoId: string, runId: string): string {

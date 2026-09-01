@@ -2,6 +2,7 @@ import { AgentRunnerAttemptSchema, type AgentRunnerAttempt } from "./artifact-co
 import { readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 import { runPaths } from "./run-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { ZodError } from "zod";
 
 const MAX_ATTEMPT_BYTES = 64 * 1024;
 
@@ -11,7 +12,15 @@ export class DelegationAttemptStore {
   async read(repoId: string, runId: string): Promise<AgentRunnerAttempt | undefined> {
     const raw = await readSafeRunArtifact(this.root, attemptPath(runId), MAX_ATTEMPT_BYTES);
     if (raw === undefined) return undefined;
-    const attempt = AgentRunnerAttemptSchema.parse(JSON.parse(raw));
+    let attempt: AgentRunnerAttempt;
+    try {
+      attempt = AgentRunnerAttemptSchema.parse(JSON.parse(raw));
+    } catch (error) {
+      if (error instanceof SyntaxError || error instanceof ZodError) {
+        throw invalidAttempt();
+      }
+      throw error;
+    }
     if (attempt.repo_id !== repoId || attempt.run_id !== runId) throw invalidAttempt();
     return attempt;
   }
@@ -25,6 +34,70 @@ export class DelegationAttemptStore {
     await writeSafeRunJson(this.root, attemptPath(attempt.run_id), attempt);
     return attempt;
   }
+
+  /**
+   * Checkpoint the initial start submission before calling the external
+   * control plane. Repeated calls keep the original start timestamp so the
+   * runtime budget cannot be reset by a retry or process restart.
+   */
+  async beginStart(repoId: string, runId: string, startedAt?: string): Promise<AgentRunnerAttempt> {
+    const current = await this.read(repoId, runId);
+    if (current !== undefined) {
+      assertStartAttempt(current, repoId, runId);
+      if (current.state === "settled") {
+        throw invalidAttempt();
+      }
+      return this.write({
+        ...current,
+        state: "in_flight",
+        started_at: current.started_at
+      });
+    }
+
+    const initialStartedAt = startedAt ?? this.timestamp();
+    return this.write({
+      repo_id: repoId,
+      run_id: runId,
+      provider: "codex_app_server",
+      operation: "start",
+      turn_index: 0,
+      state: "in_flight",
+      started_at: initialStartedAt
+    });
+  }
+
+  /** Settle the initial start checkpoint while preserving its start time. */
+  async settleStart(repoId: string, runId: string, startedAt?: string): Promise<AgentRunnerAttempt> {
+    const current = await this.read(repoId, runId);
+    if (current === undefined) {
+      const initialStartedAt = startedAt ?? this.timestamp();
+      return this.write({
+        repo_id: repoId,
+        run_id: runId,
+        provider: "codex_app_server",
+        operation: "start",
+        turn_index: 0,
+        state: "settled",
+        started_at: initialStartedAt
+      });
+    }
+
+    assertStartAttempt(current, repoId, runId);
+    if (current.state === "settled") return current;
+    return this.write({
+      ...current,
+      state: "settled",
+      started_at: current.started_at
+    });
+  }
+
+  private timestamp(): string {
+    const value = this.now();
+    if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
+      throw invalidAttempt();
+    }
+    return value.toISOString();
+  }
 }
 
 export function attemptPath(runId: string): string {
@@ -33,4 +106,16 @@ export function attemptPath(runId: string): string {
 
 function invalidAttempt(): RepoReaderError {
   return new RepoReaderError("RUNNER_INTERACTION_INVALID", "Runner attempt identity does not match the selected run.");
+}
+
+function assertStartAttempt(attempt: AgentRunnerAttempt, repoId: string, runId: string): void {
+  if (
+    attempt.repo_id !== repoId
+    || attempt.run_id !== runId
+    || attempt.provider !== "codex_app_server"
+    || attempt.operation !== "start"
+    || attempt.turn_index !== 0
+  ) {
+    throw invalidAttempt();
+  }
 }

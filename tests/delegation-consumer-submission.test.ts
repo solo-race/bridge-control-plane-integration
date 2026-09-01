@@ -436,6 +436,7 @@ type Fixture = {
   executablePath: string;
   launchLogPath: string;
   callLogPath: string;
+  idempotencyStatePath: string;
 };
 
 type CallLogEntry = {
@@ -484,9 +485,15 @@ async function claimRun(fixture: Fixture, runId: string): Promise<DelegationCons
 async function createFakeExecutable(
   directory: string,
   scenario: string
-): Promise<{ executablePath: string; launchLogPath: string; callLogPath: string }> {
+): Promise<{
+  executablePath: string;
+  launchLogPath: string;
+  callLogPath: string;
+  idempotencyStatePath: string;
+}> {
   const launchLogPath = join(directory, `fake-control-plane-${scenario}.launches`);
   const callLogPath = join(directory, `fake-control-plane-${scenario}.calls.jsonl`);
+  const idempotencyStatePath = join(directory, `fake-control-plane-${scenario}.idempotency.json`);
   if (process.platform === "win32") {
     const executablePath = join(directory, `fake-control-plane-${scenario}.cmd`);
     const script = [
@@ -494,20 +501,21 @@ async function createFakeExecutable(
       `set "FAKE_CONTROL_PLANE_SCENARIO=${scenario}"`,
       `set "FAKE_CONTROL_PLANE_LAUNCH_LOG=${launchLogPath}"`,
       `set "FAKE_CONTROL_PLANE_CALL_LOG=${callLogPath}"`,
+      `set "FAKE_CONTROL_PLANE_IDEMPOTENCY_STATE=${idempotencyStatePath}"`,
       `"${process.execPath}" "${fixturePath}"`
     ].join("\r\n");
     await writeFile(executablePath, `${script}\r\n`, "utf8");
-    return { executablePath, launchLogPath, callLogPath };
+    return { executablePath, launchLogPath, callLogPath, idempotencyStatePath };
   }
 
   const executablePath = join(directory, `fake-control-plane-${scenario}`);
   const script = [
     "#!/bin/sh",
-    `FAKE_CONTROL_PLANE_SCENARIO=${shellQuote(scenario)} FAKE_CONTROL_PLANE_LAUNCH_LOG=${shellQuote(launchLogPath)} FAKE_CONTROL_PLANE_CALL_LOG=${shellQuote(callLogPath)} exec ${shellQuote(process.execPath)} ${shellQuote(fixturePath)}`
+    `FAKE_CONTROL_PLANE_SCENARIO=${shellQuote(scenario)} FAKE_CONTROL_PLANE_LAUNCH_LOG=${shellQuote(launchLogPath)} FAKE_CONTROL_PLANE_CALL_LOG=${shellQuote(callLogPath)} FAKE_CONTROL_PLANE_IDEMPOTENCY_STATE=${shellQuote(idempotencyStatePath)} exec ${shellQuote(process.execPath)} ${shellQuote(fixturePath)}`
   ].join("\n");
   await writeFile(executablePath, `${script}\n`, "utf8");
   await chmod(executablePath, 0o755);
-  return { executablePath, launchLogPath, callLogPath };
+  return { executablePath, launchLogPath, callLogPath, idempotencyStatePath };
 }
 
 async function readCalls(path: string): Promise<CallLogEntry[]> {

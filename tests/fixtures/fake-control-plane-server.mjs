@@ -1,5 +1,7 @@
 import process from "node:process";
-import { appendFileSync, readFileSync } from "node:fs";
+import { Buffer } from "node:buffer";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { setTimeout } from "node:timers";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -9,8 +11,13 @@ const scenario = process.env.FAKE_CONTROL_PLANE_SCENARIO || "valid";
 const executionMode = process.env.CODEX_MCP_EXECUTION_MODE;
 const launchLogPath = process.env.FAKE_CONTROL_PLANE_LAUNCH_LOG;
 const callLogPath = process.env.FAKE_CONTROL_PLANE_CALL_LOG;
-const operations = new Map();
-let operationSequence = 0;
+const idempotencyStatePath = process.env.FAKE_CONTROL_PLANE_IDEMPOTENCY_STATE;
+const MAX_IDEMPOTENCY_OPERATIONS = 64;
+const MAX_IDEMPOTENCY_STATE_BYTES = 64 * 1024;
+const durableIdempotency = readDurableIdempotencyState(idempotencyStatePath);
+const operations = new Map(durableIdempotency.operations.map((operation) => [operation.operationId, operation]));
+let operationSequence = durableIdempotency.operationSequence;
+let lostAckEmitted = durableIdempotency.lostAckEmitted;
 
 if (launchLogPath) appendFileSync(launchLogPath, `${process.pid}\n`, "utf8");
 
@@ -279,8 +286,73 @@ function submit(args) {
     if (scenario === "malformed-submit") delete operation.clientRequestId;
     if (scenario === "submit-project-mismatch") operation.projectId = "foreign-project";
     operations.set(operation.operationId, operation);
+    writeDurableIdempotencyState();
+  }
+  if (lostAckScenario(scenario) && !lostAckEmitted) {
+    lostAckEmitted = true;
+    writeDurableIdempotencyState();
+    process.exit(23);
   }
   return toolSuccess(operation);
+}
+
+function readDurableIdempotencyState(path) {
+  if (!path || !existsSync(path)) {
+    return { operationSequence: 0, lostAckEmitted: false, operations: [] };
+  }
+  try {
+    const raw = readFileSync(path, "utf8");
+    if (Buffer.byteLength(raw, "utf8") > MAX_IDEMPOTENCY_STATE_BYTES) {
+      throw new Error("Fake control-plane idempotency sidecar exceeded its bounded size.");
+    }
+    const parsed = JSON.parse(raw);
+    if (parsed?.schema_version !== 1 || !Array.isArray(parsed.operations)) {
+      throw new Error("Fake control-plane idempotency sidecar has an invalid schema.");
+    }
+    const operations = parsed.operations.filter((operation) => operation && typeof operation === "object");
+    if (operations.length > MAX_IDEMPOTENCY_OPERATIONS) {
+      throw new Error("Fake control-plane idempotency sidecar exceeded its bounded operation count.");
+    }
+    return {
+      operationSequence: Number.isSafeInteger(parsed.operation_sequence) && parsed.operation_sequence >= 0
+        ? parsed.operation_sequence
+        : 0,
+      lostAckEmitted: parsed.lost_ack_emitted === true,
+      operations
+    };
+  } catch (error) {
+    throw new Error(`Unable to read fake control-plane idempotency sidecar: ${error.message}`);
+  }
+}
+
+function writeDurableIdempotencyState() {
+  if (!idempotencyStatePath) return;
+  const operationsToPersist = [...operations.values()];
+  if (operationsToPersist.length > MAX_IDEMPOTENCY_OPERATIONS) {
+    throw new Error("Fake control-plane idempotency sidecar exceeded its bounded operation count.");
+  }
+  const serialized = `${JSON.stringify({
+    schema_version: 1,
+    operation_sequence: operationSequence,
+    lost_ack_emitted: lostAckEmitted,
+    operations: operationsToPersist
+  }, null, 2)}\n`;
+  if (Buffer.byteLength(serialized, "utf8") > MAX_IDEMPOTENCY_STATE_BYTES) {
+    throw new Error("Fake control-plane idempotency sidecar exceeded its bounded size.");
+  }
+  mkdirSync(dirname(idempotencyStatePath), { recursive: true });
+  const temporaryPath = join(
+    dirname(idempotencyStatePath),
+    `.${basename(idempotencyStatePath)}.${process.pid}.tmp`
+  );
+  writeFileSync(temporaryPath, serialized, "utf8");
+  renameSync(temporaryPath, idempotencyStatePath);
+}
+
+function lostAckScenario(value) {
+  return value === "submit-lost-ack"
+    || value === "submit-lost-ack-after-upstream"
+    || value === "lost-submit-ack";
 }
 
 function operationFromCallLog(operationId) {
