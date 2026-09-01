@@ -189,7 +189,7 @@ export class DelegationConsumer {
     try {
       await adapter.connect();
       const health = await adapter.health();
-      if (health.overallStatus !== "healthy") {
+      if (health.overallStatus === "broken") {
         throw controlPlaneCallFailed("health", "Codex control plane is not healthy.");
       }
 
@@ -475,7 +475,7 @@ function buildSubmittedObservation(
 async function connectHealthyAdapter(adapter: CodexControlPlaneAdapter): Promise<void> {
   await adapter.connect();
   const health = await adapter.health();
-  if (health.overallStatus !== "healthy") {
+  if (health.overallStatus === "broken") {
     throw controlPlaneCallFailed("health", "Codex control plane is not healthy.");
   }
 }

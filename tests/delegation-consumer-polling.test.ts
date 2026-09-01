@@ -74,6 +74,44 @@ describe("DelegationConsumer polling", () => {
     expect((await readLaunches(fixture.launchLogPath)).slice(beforeLaunches.length)).toHaveLength(1);
   });
 
+  test("continues polling when control-plane health is degraded", async () => {
+    const fixture = await createFixture("degraded-health", {
+      statusSequence: ["running", "completed"],
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-28T160010Z-poll-degraded-health";
+    const prepared = await prepareSubmitted(fixture, runId);
+    const beforeCalls = await readCalls(fixture.callLogPath);
+
+    const polled = await pollSubmitted(prepared.consumer, runId);
+
+    expect(polled.stopReason).toBe("completed_observed");
+    expect(polled.observations).toBe(2);
+    expect(polled.status.status).toBe("running");
+    expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2);
+  });
+
+  test("rejects broken health before observing a submitted operation", async () => {
+    const fixture = await createFixture("broken-health-after-submit", {
+      statusSequence: ["running"]
+    });
+    const runId = "2026-08-28T160011Z-poll-broken-health";
+    const prepared = await prepareSubmitted(fixture, runId);
+    const beforeLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
+    const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
+    const beforeCalls = await readCalls(fixture.callLogPath);
+
+    await expect(pollSubmitted(prepared.consumer, runId)).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
+      diagnostics: { category: "health" }
+    });
+
+    const calls = await readCalls(fixture.callLogPath);
+    expect(calls.slice(beforeCalls.length).map(({ name }) => name)).toEqual(["codex_health_summary"]);
+    expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toEqual(beforeLifecycle);
+    expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
+  });
+
   test("maps queued -> waiting_for_user_input to awaiting_input without interactions", async () => {
     const fixture = await createFixture("valid", {
       statusSequence: ["queued", "waiting_for_user_input"],

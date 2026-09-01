@@ -43,11 +43,25 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
   switch (name) {
     case "codex_health_summary":
       if (scenario === "malformed-health") return toolSuccess({ ok: true, overallStatus: "healthy" });
-      if (scenario === "unhealthy-health") {
+      if (scenario === "degraded-health" || scenario === "degraded-preflight-not-ready") {
         return toolSuccess({
           ...validHealth(),
           overallStatus: "degraded",
           nextRecommendedAction: "inspect_health"
+        });
+      }
+      if (scenario === "broken-health") {
+        return toolSuccess({
+          ...validHealth(),
+          overallStatus: "broken",
+          nextRecommendedAction: "repair_health"
+        });
+      }
+      if (scenario === "broken-health-after-submit" && countCalls("codex_health_summary") > 1) {
+        return toolSuccess({
+          ...validHealth(),
+          overallStatus: "broken",
+          nextRecommendedAction: "repair_health"
         });
       }
       return toolSuccess(validHealth());
@@ -56,7 +70,7 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
       if (args.project_id !== args.cwd || args.workflow_kind !== "write" || args.live_probe !== false) {
         return toolError("INVALID_ARGUMENT", "Preflight translation was invalid.");
       }
-      if (scenario === "preflight-not-ready") {
+      if (scenario === "preflight-not-ready" || scenario === "degraded-preflight-not-ready") {
         return toolSuccess({
           ok: false,
           status: "failed",
@@ -264,6 +278,20 @@ function operationFromCallLog(operationId) {
     }
   }
   return validOperation(operationId, clientRequestId);
+}
+
+function countCalls(name) {
+  if (!callLogPath) return 0;
+  try {
+    return readFileSync(callLogPath, "utf8")
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .filter((entry) => entry.name === name)
+      .length;
+  } catch {
+    return 0;
+  }
 }
 
 function operationStatusForScenario(value) {

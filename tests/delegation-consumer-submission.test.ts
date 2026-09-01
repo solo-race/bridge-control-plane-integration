@@ -186,9 +186,33 @@ describe("DelegationConsumer submitClaimed", () => {
     expect(await readOptional(join(fixture.root, runPaths(runId).events_path))).toBeUndefined();
   });
 
-  test("C6 stops on a schema-valid unhealthy health response without submitting", async () => {
-    const fixture = await createFixture("unhealthy-health");
-    const runId = "2026-08-28T130005Z-submit-unhealthy-health";
+  test("C6 allows schema-valid degraded health to reach preflight and submit", async () => {
+    const fixture = await createFixture("degraded-health");
+    const runId = "2026-08-28T130005Z-submit-degraded-health";
+    const consumer = await claimRun(fixture, runId);
+
+    const submitted = await consumer.submitClaimed({ repoId: "fixture", runId });
+
+    expect(submitted.status).toMatchObject({
+      status: "running",
+      revision: 2
+    });
+    const calls = await readCalls(fixture.callLogPath);
+    expect(calls.map(({ name }) => name)).toEqual([
+      "codex_health_summary",
+      "codex_preflight_project_run",
+      "codex_submit_task"
+    ]);
+    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "running", revision: 2 });
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
+      "claimed",
+      "started"
+    ]);
+  });
+
+  test("C6b rejects broken health before preflight or submit", async () => {
+    const fixture = await createFixture("broken-health");
+    const runId = "2026-08-28T130006Z-submit-broken-health";
     const consumer = await claimRun(fixture, runId);
 
     await expect(consumer.submitClaimed({ repoId: "fixture", runId })).rejects.toMatchObject({
@@ -196,8 +220,25 @@ describe("DelegationConsumer submitClaimed", () => {
       diagnostics: { category: "health" }
     });
 
-    const calls = await readCalls(fixture.callLogPath);
-    expect(calls.map(({ name }) => name)).toEqual(["codex_health_summary"]);
+    expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual(["codex_health_summary"]);
+    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", revision: 1 });
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual(["claimed"]);
+  });
+
+  test("C6c allows degraded health but preserves the preflight readiness gate", async () => {
+    const fixture = await createFixture("degraded-preflight-not-ready");
+    const runId = "2026-08-28T130007Z-submit-degraded-preflight";
+    const consumer = await claimRun(fixture, runId);
+
+    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
+      diagnostics: { category: "preflight" }
+    });
+
+    expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
+      "codex_health_summary",
+      "codex_preflight_project_run"
+    ]);
     expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", revision: 1 });
     expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual(["claimed"]);
   });
