@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ControlPlaneOperationStatusValueSchema } from "../runner/control-plane-contracts.js";
 
 export const AGENT_RUNNER_RUNS_DIR = ".chatgpt/codex-runs";
 export const DEFAULT_AGENT_RUNNER_MAX_RUNTIME_MS = 900_000;
@@ -267,6 +268,38 @@ export const AgentRunnerLockSchema = z.object({
   updated_at: z.string().max(64).datetime()
 }).strict();
 
+const BoundedControlPlaneRepositoryIdSchema = z.string()
+  .min(1)
+  .max(200)
+  .refine((value) => !/[\0\r\n]/.test(value), "Control-plane ids must not contain control characters.");
+const BoundedControlPlaneIdentitySchema = z.string()
+  .min(1)
+  .max(1_024)
+  .refine((value) => !/[\0\r\n]/.test(value), "Control-plane ids must not contain control characters.");
+
+export const AgentRunnerControlPlaneStateSchema = z.object({
+  schema_version: z.literal(1),
+  repo_id: BoundedControlPlaneRepositoryIdSchema,
+  run_id: AgentRunnerRunIdSchema,
+  provider: z.literal("codex_app_server"),
+  client_request_id: BoundedControlPlaneIdentitySchema,
+  operation_type: z.literal("start_chat"),
+  operation_id: BoundedControlPlaneIdentitySchema.nullable(),
+  project_id: BoundedControlPlaneIdentitySchema.nullable(),
+  last_external_status: ControlPlaneOperationStatusValueSchema.nullable(),
+  created_at: BoundedIsoTimestampSchema,
+  updated_at: BoundedIsoTimestampSchema
+}).strict().superRefine((value, context) => {
+  const expectedClientRequestId = `gpt-repo:${value.repo_id}:${value.run_id}`;
+  if (value.client_request_id !== expectedClientRequestId) {
+    context.addIssue({
+      code: "custom",
+      path: ["client_request_id"],
+      message: "Control-plane client_request_id does not match the repository and run identity."
+    });
+  }
+});
+
 export type AgentRunnerName = z.infer<typeof AgentRunnerNameSchema>;
 export type AgentRunnerMetadata = z.infer<typeof AgentRunnerMetadataSchema>;
 export type LegacyAgentRunnerStatusV1 = z.infer<typeof LegacyAgentRunnerStatusV1Schema>;
@@ -277,6 +310,7 @@ export type AgentRunnerEvent = z.infer<typeof AgentRunnerEventSchema>;
 export type AgentRunnerEventInput = z.input<typeof AgentRunnerEventSchema>;
 export type AgentRunnerEventType = z.infer<typeof AgentRunnerEventTypeSchema>;
 export type AgentRunnerLock = z.infer<typeof AgentRunnerLockSchema>;
+export type AgentRunnerControlPlaneState = z.infer<typeof AgentRunnerControlPlaneStateSchema>;
 export type AgentTurnOutcome = z.infer<typeof AgentTurnOutcomeSchema>;
 export type AgentTurnQuestion = z.infer<typeof AgentTurnQuestionSchema>;
 export type AgentTurnAnswer = z.infer<typeof AgentTurnAnswerSchema>;

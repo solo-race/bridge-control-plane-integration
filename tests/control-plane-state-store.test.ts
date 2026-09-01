@@ -1,0 +1,523 @@
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, test } from "vitest";
+import {
+  AgentRunnerControlPlaneStateSchema,
+  type AgentRunnerControlPlaneState
+} from "../src/delegation/artifact-contracts.js";
+import {
+  CONTROL_PLANE_UPDATE_MUTEX_STALE_AFTER_MS,
+  ControlPlaneStateStore,
+  controlPlaneUpdateMutexPath
+} from "../src/delegation/control-plane-state-store.js";
+import { runPaths } from "../src/delegation/run-store.js";
+
+const REPO_ID = "fixture";
+const RUN_ID = "2026-09-01T120000Z-control-plane-state";
+const OTHER_RUN_ID = "2026-09-01T120001Z-control-plane-other";
+const INITIAL_TIME = "2026-09-01T12:00:00.000Z";
+const tempRoots: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+describe("ControlPlaneStateStore", () => {
+  test("returns undefined for a missing binding and writes a valid null binding", async () => {
+    const fixture = await createFixture();
+    const clock = fakeClock();
+    const store = createStore(fixture.root, clock);
+
+    await expect(store.read(REPO_ID, RUN_ID)).resolves.toBeUndefined();
+
+    const state = await store.write(baseInput());
+
+    expect(AgentRunnerControlPlaneStateSchema.parse(state)).toEqual(state);
+    expect(state).toMatchObject({
+      schema_version: 1,
+      repo_id: REPO_ID,
+      run_id: RUN_ID,
+      provider: "codex_app_server",
+      client_request_id: `gpt-repo:${REPO_ID}:${RUN_ID}`,
+      operation_type: "start_chat",
+      operation_id: null,
+      project_id: null,
+      last_external_status: null,
+      created_at: INITIAL_TIME,
+      updated_at: INITIAL_TIME
+    });
+    await expect(store.read(REPO_ID, RUN_ID)).resolves.toEqual(state);
+  });
+
+  test("reloads a valid binding through a new store instance with the exact stable request id", async () => {
+    const fixture = await createFixture();
+    const clock = fakeClock();
+    const written = await createStore(fixture.root, clock).write(baseInput());
+    const reloaded = createStore(fixture.root, clock);
+
+    await expect(reloaded.read(REPO_ID, RUN_ID)).resolves.toEqual(written);
+    expect(written.client_request_id).toBe(`gpt-repo:${REPO_ID}:${RUN_ID}`);
+    await expect(reloaded.write({
+      ...baseInput(),
+      client_request_id: `gpt-repo:other:${RUN_ID}`
+    })).rejects.toBeDefined();
+  });
+
+  test("allows null-to-concrete operation identity and an idempotent repeat", async () => {
+    const fixture = await createFixture();
+    const clock = fakeClock();
+    const store = createStore(fixture.root, clock);
+    const initial = await store.write(baseInput());
+    clock.advance(1_000);
+
+    const bound = await store.write({
+      ...baseInput(),
+      operation_id: "operation-a",
+      project_id: "project-a",
+      last_external_status: "queued"
+    });
+    expect(bound).toMatchObject({
+      ...initial,
+      operation_id: "operation-a",
+      project_id: "project-a",
+      last_external_status: "queued",
+      created_at: initial.created_at,
+      updated_at: "2026-09-01T12:00:01.000Z"
+    });
+
+    clock.advance(1_000);
+    const repeated = await store.write({
+      ...baseInput(),
+      operation_id: "operation-a",
+      project_id: "project-a",
+      last_external_status: "running"
+    });
+    expect(repeated).toMatchObject({
+      ...bound,
+      last_external_status: "running",
+      created_at: initial.created_at,
+      updated_at: "2026-09-01T12:00:02.000Z"
+    });
+  });
+
+  test("rejects operation identity changes and concrete-to-null clearing", async () => {
+    const fixture = await createFixture();
+    const clock = fakeClock();
+    const store = createStore(fixture.root, clock);
+    const bound = await store.write({
+      ...baseInput(),
+      operation_id: "operation-a",
+      project_id: "project-a",
+      last_external_status: "running"
+    });
+    const path = statePath(fixture.root, RUN_ID);
+    const before = await readFile(path, "utf8");
+
+    await expect(store.write({
+      ...baseInput(),
+      operation_id: "operation-b",
+      project_id: "project-a",
+      last_external_status: "running"
+    })).rejects.toBeDefined();
+    await expect(store.write({
+      ...baseInput(),
+      operation_id: null,
+      project_id: "project-a",
+      last_external_status: "running"
+    })).rejects.toBeDefined();
+
+    expect(await readFile(path, "utf8")).toBe(before);
+    await expect(store.read(REPO_ID, RUN_ID)).resolves.toEqual(bound);
+  });
+
+  test("applies equivalent monotonic rules to project identity", async () => {
+    const fixture = await createFixture();
+    const clock = fakeClock();
+    const store = createStore(fixture.root, clock);
+    await store.write({ ...baseInput(), project_id: "project-a" });
+
+    await expect(store.write({ ...baseInput(), project_id: "project-a" })).resolves.toMatchObject({
+      project_id: "project-a"
+    });
+    await expect(store.write({ ...baseInput(), project_id: "project-b" })).rejects.toBeDefined();
+    await expect(store.write({ ...baseInput(), project_id: null })).rejects.toBeDefined();
+  });
+
+  test("accepts every supported operation status and rejects unsupported or unbounded values", async () => {
+    const fixture = await createFixture();
+    const clock = fakeClock();
+    const store = createStore(fixture.root, clock);
+    const statuses = [
+      "queued",
+      "starting_app_server",
+      "starting_thread",
+      "starting_review",
+      "starting_turn",
+      "accepted",
+      "started",
+      "running",
+      "first_message_received",
+      "waiting_for_approval",
+      "waiting_for_user_input",
+      "completed",
+      "failed",
+      "aborted",
+      "cancelled",
+      "canceled",
+      "interrupted",
+      "orphaned",
+      "unknown_after_app_server_exit"
+    ] as const;
+
+    for (const status of statuses) {
+      await expect(store.write({ ...baseInput(), last_external_status: status })).resolves.toMatchObject({ last_external_status: status });
+    }
+    await expect(store.write({ ...baseInput(), last_external_status: "not-a-status" as never })).rejects.toBeDefined();
+    await expect(store.write({ ...baseInput(), project_id: "x".repeat(1_025) })).rejects.toBeDefined();
+  });
+
+  test("rejects repository, run, client, provider, and operation identity mismatches", async () => {
+    const fixture = await createFixture();
+    const clock = fakeClock();
+    const store = createStore(fixture.root, clock);
+    await store.write(baseInput());
+
+    await expect(store.read("other-repo", RUN_ID)).rejects.toBeDefined();
+    await expect(store.write({ ...baseInput(), client_request_id: "gpt-repo:fixture:other-run" })).rejects.toBeDefined();
+
+    const path = statePath(fixture.root, RUN_ID);
+    const valid = await readState(path);
+    for (const override of [
+      { repo_id: "other-repo" },
+      { run_id: OTHER_RUN_ID },
+      { provider: "codex_sdk" },
+      { operation_type: "send_message" }
+    ]) {
+      await writeFile(path, JSON.stringify({ ...valid, ...override }), "utf8");
+      await expect(store.read(REPO_ID, RUN_ID)).rejects.toBeDefined();
+    }
+  });
+
+  test("fails closed on malformed and oversized artifacts", async () => {
+    const fixture = await createFixture();
+    const store = createStore(fixture.root, fakeClock());
+    const path = statePath(fixture.root, RUN_ID);
+
+    await writeFile(path, "{ malformed\n", "utf8");
+    await expect(store.read(REPO_ID, RUN_ID)).rejects.toBeDefined();
+
+    await writeFile(path, "x".repeat(200_000), "utf8");
+    await expect(store.read(REPO_ID, RUN_ID)).rejects.toBeDefined();
+  });
+
+  test("fails closed on an unsafe directory and preserves a symlink target where supported", async ({ skip }) => {
+    const fixture = await createFixture();
+    const store = createStore(fixture.root, fakeClock());
+    const path = statePath(fixture.root, RUN_ID);
+
+    await mkdir(path);
+    await expect(store.read(REPO_ID, RUN_ID)).rejects.toBeDefined();
+    await rm(path, { recursive: true, force: true });
+
+    const outsideRoot = await mkdtemp(join(tmpdir(), "control-plane-state-outside-"));
+    tempRoots.push(outsideRoot);
+    const outsidePath = join(outsideRoot, "outside-state.json");
+    const outsideContent = "outside control-plane state\n";
+    await writeFile(outsidePath, outsideContent, "utf8");
+    try {
+      await symlink(outsidePath, path);
+    } catch (error) {
+      if (isSymlinkUnavailable(error)) {
+        skip("Symlink creation is unavailable on this platform.");
+        return;
+      }
+      throw error;
+    }
+
+    await expect(store.read(REPO_ID, RUN_ID)).rejects.toBeDefined();
+    await expect(store.write(baseInput())).rejects.toBeDefined();
+    expect(await readFile(outsidePath, "utf8")).toBe(outsideContent);
+  });
+
+  test("updates atomically while preserving created_at and advancing updated_at", async () => {
+    const fixture = await createFixture();
+    const clock = fakeClock();
+    const store = createStore(fixture.root, clock);
+    const initial = await store.write(baseInput());
+    clock.advance(10_000);
+
+    const updated = await store.write({
+      ...baseInput(),
+      operation_id: "operation-a",
+      project_id: "project-a",
+      last_external_status: "accepted"
+    });
+
+    expect(updated.created_at).toBe(initial.created_at);
+    expect(updated.updated_at).toBe("2026-09-01T12:00:10.000Z");
+    expect(updated.updated_at).not.toBe(initial.updated_at);
+    expect(AgentRunnerControlPlaneStateSchema.parse(JSON.parse(await readFile(statePath(fixture.root, RUN_ID), "utf8")))).toEqual(updated);
+    expect((await readdir(join(fixture.root, runPaths(RUN_ID).run_dir))).some((name) => name.includes(".tmp-") && name.startsWith("runner.control-plane.json"))).toBe(false);
+  });
+
+  test("does not represent prompt, output, secret, or arbitrary metadata fields", () => {
+    const base = completeState();
+    expect(AgentRunnerControlPlaneStateSchema.parse(base)).toEqual(base);
+
+    for (const [field, value] of [
+      ["prompt", "prompt contents"],
+      ["output", "command output"],
+      ["secret", "access-token"],
+      ["environment", { API_KEY: "secret" }],
+      ["metadata", { arbitrary: true }]
+    ] as const) {
+      expect(AgentRunnerControlPlaneStateSchema.safeParse({ ...base, [field]: value }).success).toBe(false);
+    }
+    expect(Object.keys(base).sort()).toEqual([
+      "client_request_id",
+      "created_at",
+      "last_external_status",
+      "operation_id",
+      "operation_type",
+      "project_id",
+      "provider",
+      "repo_id",
+      "run_id",
+      "schema_version",
+      "updated_at"
+    ]);
+  });
+
+  test("a fresh update mutex blocks updates and remains untouched", async () => {
+    const fixture = await createFixture();
+    const clock = fakeClock();
+    const store = createStore(fixture.root, clock);
+    await store.write(baseInput());
+    const path = mutexPath(fixture.root);
+    const marker = updateMutexMarker(INITIAL_TIME);
+    await writeFile(path, `${JSON.stringify(marker)}\n`, "utf8");
+    const before = await readFile(path, "utf8");
+
+    await expect(store.update(REPO_ID, RUN_ID, { operation_id: "operation-a" })).rejects.toBeDefined();
+
+    expect(await readFile(path, "utf8")).toBe(before);
+    await expect(store.read(REPO_ID, RUN_ID)).resolves.toMatchObject({ operation_id: null });
+  });
+
+  test("a stale update mutex is recovered before applying an update", async () => {
+    const fixture = await createFixture();
+    const clock = fakeClock();
+    const store = createStore(fixture.root, clock);
+    await store.write(baseInput());
+    await writeFile(mutexPath(fixture.root), `${JSON.stringify(updateMutexMarker(staleTimestamp()))}\n`, "utf8");
+
+    await expect(store.update(REPO_ID, RUN_ID, { operation_id: "operation-a" })).resolves.toMatchObject({
+      operation_id: "operation-a"
+    });
+    await expect(readFile(mutexPath(fixture.root), "utf8")).rejects.toBeDefined();
+  });
+
+  test("two stores contending after a crashed mutex leave one durable operation binding", async () => {
+    const fixture = await createFixture();
+    const clock = fakeClock();
+    await createStore(fixture.root, clock).write(baseInput());
+    await writeFile(mutexPath(fixture.root), `${JSON.stringify(updateMutexMarker(staleTimestamp()))}\n`, "utf8");
+
+    const results = await Promise.allSettled([
+      createStore(fixture.root, clock).update(REPO_ID, RUN_ID, { operation_id: "operation-a" }),
+      createStore(fixture.root, clock).update(REPO_ID, RUN_ID, { operation_id: "operation-b" })
+    ]);
+    const accepted = results.filter((result): result is PromiseFulfilledResult<AgentRunnerControlPlaneState> => result.status === "fulfilled");
+    expect(accepted).toHaveLength(1);
+    await expect(createStore(fixture.root, clock).read(REPO_ID, RUN_ID)).resolves.toMatchObject({
+      operation_id: accepted[0]!.value.operation_id
+    });
+  });
+
+  test("concurrent conflicting project bindings accept one winner", async () => {
+    const fixture = await createFixture();
+    const clock = fakeClock();
+    await createStore(fixture.root, clock).write(baseInput());
+
+    const results = await Promise.allSettled([
+      createStore(fixture.root, clock).update(REPO_ID, RUN_ID, { project_id: "project-a" }),
+      createStore(fixture.root, clock).update(REPO_ID, RUN_ID, { project_id: "project-b" })
+    ]);
+    const accepted = results.filter((result): result is PromiseFulfilledResult<AgentRunnerControlPlaneState> => result.status === "fulfilled");
+    expect(accepted).toHaveLength(1);
+    await expect(createStore(fixture.root, clock).read(REPO_ID, RUN_ID)).resolves.toMatchObject({
+      project_id: accepted[0]!.value.project_id
+    });
+  });
+
+  test("concurrent identical bindings remain idempotent", async () => {
+    const fixture = await createFixture();
+    const clock = fakeClock();
+    await createStore(fixture.root, clock).write(baseInput());
+
+    const results = await Promise.allSettled([
+      createStore(fixture.root, clock).update(REPO_ID, RUN_ID, { operation_id: "operation-a", project_id: "project-a" }),
+      createStore(fixture.root, clock).update(REPO_ID, RUN_ID, { operation_id: "operation-a", project_id: "project-a" })
+    ]);
+    const accepted = results.filter((result): result is PromiseFulfilledResult<AgentRunnerControlPlaneState> => result.status === "fulfilled");
+    expect(accepted.length).toBeGreaterThanOrEqual(1);
+    expect(new Set(accepted.map((result) => `${result.value.operation_id}:${result.value.project_id}`))).toEqual(new Set(["operation-a:project-a"]));
+    await expect(createStore(fixture.root, clock).read(REPO_ID, RUN_ID)).resolves.toMatchObject({
+      operation_id: "operation-a",
+      project_id: "project-a"
+    });
+  });
+
+  test("a stale writer cannot overwrite a concrete binding established by another store", async () => {
+    const fixture = await createFixture();
+    const clock = fakeClock();
+    const staleWriter = createStore(fixture.root, clock);
+    await staleWriter.write(baseInput());
+    await staleWriter.read(REPO_ID, RUN_ID);
+    await createStore(fixture.root, clock).update(REPO_ID, RUN_ID, { operation_id: "operation-b" });
+
+    await expect(staleWriter.update(REPO_ID, RUN_ID, { operation_id: "operation-a" })).rejects.toBeDefined();
+    await expect(staleWriter.read(REPO_ID, RUN_ID)).resolves.toMatchObject({ operation_id: "operation-b" });
+  });
+
+  test("concurrent status updates preserve the established operation and project identities", async () => {
+    const fixture = await createFixture();
+    const clock = fakeClock();
+    await createStore(fixture.root, clock).write({
+      ...baseInput(),
+      operation_id: "operation-a",
+      project_id: "project-a"
+    });
+
+    const results = await Promise.allSettled([
+      createStore(fixture.root, clock).update(REPO_ID, RUN_ID, {
+        operation_id: "operation-a",
+        project_id: "project-a",
+        last_external_status: "running"
+      }),
+      createStore(fixture.root, clock).update(REPO_ID, RUN_ID, {
+        operation_id: "operation-a",
+        project_id: "project-a",
+        last_external_status: "completed"
+      })
+    ]);
+    expect(results.some((result) => result.status === "fulfilled")).toBe(true);
+    await expect(createStore(fixture.root, clock).read(REPO_ID, RUN_ID)).resolves.toMatchObject({
+      operation_id: "operation-a",
+      project_id: "project-a"
+    });
+  });
+
+  test("fails closed on malformed or unsafe update mutex artifacts", async ({ skip }) => {
+    const fixture = await createFixture();
+    const store = createStore(fixture.root, fakeClock());
+    await store.write(baseInput());
+    const path = mutexPath(fixture.root);
+
+    await writeFile(path, "{ malformed\n", "utf8");
+    await expect(store.update(REPO_ID, RUN_ID, { operation_id: "operation-a" })).rejects.toBeDefined();
+    await rm(path, { force: true });
+
+    await mkdir(path);
+    await expect(store.update(REPO_ID, RUN_ID, { operation_id: "operation-a" })).rejects.toBeDefined();
+    await rm(path, { recursive: true, force: true });
+
+    const outsideRoot = await mkdtemp(join(tmpdir(), "control-plane-mutex-outside-"));
+    tempRoots.push(outsideRoot);
+    const outsidePath = join(outsideRoot, "outside-mutex.json");
+    await writeFile(outsidePath, `${JSON.stringify(updateMutexMarker(INITIAL_TIME))}\n`, "utf8");
+    try {
+      await symlink(outsidePath, path);
+    } catch (error) {
+      if (isSymlinkUnavailable(error)) {
+        skip("Symlink creation is unavailable on this platform.");
+        return;
+      }
+      throw error;
+    }
+    await expect(store.update(REPO_ID, RUN_ID, { operation_id: "operation-a" })).rejects.toBeDefined();
+    expect(await readFile(outsidePath, "utf8")).toContain("owner_id");
+  });
+});
+
+type FakeClock = {
+  now: () => Date;
+  advance: (milliseconds: number) => void;
+};
+
+function fakeClock(initial = INITIAL_TIME): FakeClock {
+  let current = new Date(initial);
+  return {
+    now: () => new Date(current),
+    advance: (milliseconds) => {
+      current = new Date(current.getTime() + milliseconds);
+    }
+  };
+}
+
+function createStore(root: string, clock: FakeClock): ControlPlaneStateStore {
+  return new ControlPlaneStateStore(root, { now: clock.now });
+}
+
+function baseInput(): Omit<AgentRunnerControlPlaneState, "schema_version" | "created_at" | "updated_at"> {
+  return {
+    repo_id: REPO_ID,
+    run_id: RUN_ID,
+    provider: "codex_app_server",
+    client_request_id: `gpt-repo:${REPO_ID}:${RUN_ID}`,
+    operation_type: "start_chat",
+    operation_id: null,
+    project_id: null,
+    last_external_status: null
+  };
+}
+
+function completeState(): AgentRunnerControlPlaneState {
+  return AgentRunnerControlPlaneStateSchema.parse({
+    schema_version: 1,
+    ...baseInput(),
+    created_at: INITIAL_TIME,
+    updated_at: INITIAL_TIME
+  });
+}
+
+function statePath(root: string, runId: string): string {
+  return join(root, runPaths(runId).control_plane_path);
+}
+
+function mutexPath(root: string, runId = RUN_ID): string {
+  return join(root, controlPlaneUpdateMutexPath(runId));
+}
+
+function updateMutexMarker(timestamp: string): Record<string, unknown> {
+  return {
+    schema_version: 1,
+    owner_id: "00000000-0000-4000-8000-000000000001",
+    lease_token: "00000000-0000-4000-8000-000000000002",
+    created_at: timestamp,
+    updated_at: timestamp
+  };
+}
+
+function staleTimestamp(): string {
+  return new Date(Date.parse(INITIAL_TIME) - CONTROL_PLANE_UPDATE_MUTEX_STALE_AFTER_MS - 1).toISOString();
+}
+
+async function createFixture(): Promise<{ root: string }> {
+  const root = await mkdtemp(join(tmpdir(), "control-plane-state-store-"));
+  tempRoots.push(root);
+  await mkdir(join(root, runPaths(RUN_ID).run_dir), { recursive: true });
+  return { root };
+}
+
+async function readState(path: string): Promise<Record<string, unknown>> {
+  return JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
+}
+
+function isSymlinkUnavailable(error: unknown): boolean {
+  return typeof error === "object"
+    && error !== null
+    && "code" in error
+    && (error.code === "EPERM" || error.code === "EACCES" || error.code === "ENOSYS");
+}

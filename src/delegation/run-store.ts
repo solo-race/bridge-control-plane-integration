@@ -39,6 +39,7 @@ export type DelegationRunRecord = {
   status_path: string;
   events_path: string;
   lock_path: string;
+  control_plane_path: string;
 };
 
 export type DelegationRunStoreOptions = {
@@ -134,7 +135,8 @@ export class DelegationRunStore {
       result_json_path: validateManifestArtifactPath(resultJsonPathValue, defaultPaths.result_json_path, "result_json_path"),
       status_path: defaultPaths.status_path,
       events_path: defaultPaths.events_path,
-      lock_path: defaultPaths.lock_path
+      lock_path: defaultPaths.lock_path,
+      control_plane_path: defaultPaths.control_plane_path
     };
   }
 
@@ -267,7 +269,8 @@ export function runPaths(runId: string) {
     manifest_path: `${runDir}/run.json`,
     status_path: `${runDir}/runner.status.json`,
     events_path: `${runDir}/runner.events.jsonl`,
-    lock_path: `${runDir}/runner.lock.json`
+    lock_path: `${runDir}/runner.lock.json`,
+    control_plane_path: `${runDir}/runner.control-plane.json`
   };
 }
 
