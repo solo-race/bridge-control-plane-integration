@@ -198,6 +198,29 @@ describe("DelegationConsumer claim", () => {
     expect(await readOptional(join(fixture.root, runPaths(runId).events_path))).toBeUndefined();
   });
 
+  test("replaces a stale lock through the lease store before writing lifecycle artifacts", async () => {
+    const fixture = await createFixture();
+    const runId = "2026-08-28T120007Z-claim-stale-lock";
+    await writeAppServerRun(fixture.root, runId);
+    const stale = await writeValidLock(fixture.root, runId, "2020-01-01T00:00:00.000Z");
+
+    await new DelegationConsumer({ registry: fixture.registry }).claim({
+      repoId: "fixture",
+      runId
+    });
+
+    const replacement = await readLock(fixture.root, runId);
+    expect(replacement).toBeDefined();
+    expect(replacement!.lease_token).not.toBe(stale.lease_token);
+    expect(replacement).toMatchObject({
+      repo_id: "fixture",
+      run_id: runId,
+      owner_id: expect.any(String)
+    });
+    expect(await new DelegationRunStore(fixture.root).readStatus(runId)).toMatchObject({ status: "claimed" });
+    expect(await readEvents(fixture.root, runId)).toHaveLength(1);
+  });
+
   test("B8 preserves a malformed lock and fails closed without lifecycle artifacts", async () => {
     const fixture = await createFixture();
     const runId = "2026-08-28T120007Z-claim-malformed-lock";
@@ -410,7 +433,7 @@ async function writeStatus(
   });
 }
 
-async function writeValidLock(root: string, runId: string): Promise<AgentRunnerLock> {
+async function writeValidLock(root: string, runId: string, timestamp = new Date().toISOString()): Promise<AgentRunnerLock> {
   const lock = AgentRunnerLockSchema.parse({
     schema_version: 1,
     repo_id: "fixture",
@@ -419,8 +442,8 @@ async function writeValidLock(root: string, runId: string): Promise<AgentRunnerL
     lease_token: "550e8400-e29b-41d4-a716-446655440000",
     pid: null,
     hostname: null,
-    acquired_at: CLAIMED_AT,
-    updated_at: CLAIMED_AT
+    acquired_at: timestamp,
+    updated_at: timestamp
   });
   await writeFile(
     join(root, runPaths(runId).lock_path),

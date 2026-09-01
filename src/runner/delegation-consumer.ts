@@ -1,19 +1,13 @@
-import { randomUUID } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
-import { open } from "node:fs/promises";
 import { hostname } from "node:os";
-import { join } from "node:path";
 import {
-  AgentRunnerLockSchema,
   DEFAULT_AGENT_RUNNER_MAX_RUNTIME_MS,
-  type AgentRunnerLock,
   type AgentRunnerStatus
 } from "../delegation/artifact-contracts.js";
 import {
   DelegationRunStore,
   type DelegationRunRecord
 } from "../delegation/run-store.js";
-import { assertSafeRunDirectory } from "../delegation/safe-artifact.js";
+import { RunnerLockStore } from "../delegation/runner-lock-store.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { RootRegistry } from "../services/root-registry.js";
@@ -129,20 +123,14 @@ export class DelegationConsumer {
 
     const timestamp = new Date().toISOString();
     const lockHostname = hostname();
-    const lock = AgentRunnerLockSchema.parse({
-      schema_version: 1,
+    const store = new DelegationRunStore(selected.root);
+    await new RunnerLockStore(selected.root).acquire({
       repo_id: selected.repoId,
       run_id: selected.runId,
       owner_id: `gpt-repo-runner:${process.pid}:${lockHostname}`.slice(0, 128),
-      lease_token: randomUUID(),
       pid: process.pid,
-      hostname: lockHostname,
-      acquired_at: timestamp,
-      updated_at: timestamp
+      hostname: lockHostname
     });
-    const store = new DelegationRunStore(selected.root);
-    await assertSafeRunDirectory(selected.root, selected.run.run_dir);
-    await createExclusiveLock(join(selected.root, selected.run.lock_path), lock);
 
     const status = await store.writeStatus(buildClaimedStatus(selected, existingStatus, timestamp));
     await store.appendEvent({
@@ -626,30 +614,6 @@ function buildClaimedStatus(
   };
 }
 
-async function createExclusiveLock(path: string, lock: AgentRunnerLock): Promise<void> {
-  try {
-    const handle = await open(
-      path,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
-      0o600
-    );
-    try {
-      const stat = await handle.stat();
-      if (!stat.isFile()) {
-        throw new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "Runner lock artifact is unsafe.");
-      }
-      await handle.writeFile(`${JSON.stringify(lock)}\n`, "utf8");
-    } finally {
-      await handle.close();
-    }
-  } catch (error) {
-    if (hasErrorCode(error, "EEXIST") || hasErrorCode(error, "ELOOP")) {
-      throw lockActive("existing_lock", "Delegation run is already owned by a runner.");
-    }
-    throw error;
-  }
-}
-
 function lockActive(reason: string, message: string): RepoReaderError {
   return new RepoReaderError("RUNNER_LOCK_ACTIVE", message, { diagnostics: { reason } });
 }
@@ -714,14 +678,5 @@ function controlPlaneOperationStatusInvalid(): RepoReaderError {
     "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
     "Codex control plane returned an unsupported operation status.",
     { diagnostics: { category: "schema", field: "status" } }
-  );
-}
-
-function hasErrorCode(error: unknown, code: string): boolean {
-  return Boolean(
-    error
-      && typeof error === "object"
-      && "code" in error
-      && (error as { code?: unknown }).code === code
   );
 }
