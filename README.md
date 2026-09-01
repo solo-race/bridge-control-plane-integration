@@ -256,7 +256,7 @@ See [Product principles](docs/PRODUCT.md), [Architecture](docs/ARCHITECTURE.md),
 [technical terminology](docs/GLOSSARY.md), and the
 [release checklist](docs/RELEASE_CHECKLIST.md).
 
-The current Codex Control Plane Adapter sequence is documented in `docs/plans/codex-control-plane-adapter-01-contract-client.md` through `docs/plans/codex-control-plane-adapter-09-resource-keys-concurrency.md`.
+The current Codex Control Plane Adapter sequence is documented in `docs/plans/codex-control-plane-adapter-01-contract-client.md` through `docs/plans/codex-control-plane-adapter-09-resource-keys-concurrency.md`. Ordered child slices are indexed by their parent plans: [Stage 2 single-run consumer](docs/plans/codex-control-plane-adapter-02-single-run-consumer.md), [Stage 3 result verification](docs/plans/codex-control-plane-adapter-03-result-verification.md), and [Stage 4 restart recovery/idempotency](docs/plans/codex-control-plane-adapter-04-restart-idempotency.md).
 
 ## Requirements
 
