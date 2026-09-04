@@ -28,6 +28,9 @@ export async function runCodexTaskCli(
     if (result.stopReason === "completed_observed") {
       return result.status === "completed" ? 0 : 1;
     }
+    if (result.stopReason === "terminal") {
+      return result.status === "completed" || result.status === "committed" ? 0 : 1;
+    }
     return result.stopReason === "failed" || result.stopReason === "canceled" ? 1 : 0;
   } catch (error) {
     if (error instanceof CliUsageError) {

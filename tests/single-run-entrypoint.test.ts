@@ -6,19 +6,26 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   AgentRunnerEventSchema,
   AgentRunnerLockSchema,
   AgentRunnerStatusSchema,
+  type AgentRunnerControlPlaneState,
   type AgentRunnerEvent,
   type AgentRunnerStatus
 } from "../src/delegation/artifact-contracts.js";
 import type { DelegationRunManifestV3 } from "../src/contracts/delegation-v3.contract.js";
+import {
+  ControlPlaneStateStore,
+  type ControlPlaneStateUpdateInput
+} from "../src/delegation/control-plane-state-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { runCodexTaskCli } from "../src/cli/run-codex-task.js";
 import { createMcpServer } from "../src/register.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { ResultFinalizer } from "../src/runner/result-finalizer.js";
+import { RunnerLockStore } from "../src/delegation/runner-lock-store.js";
 import { runSingleDelegation } from "../src/runner/single-run-entrypoint.js";
 import { GitService } from "../src/services/git-service.js";
 import { RootRegistry } from "../src/services/root-registry.js";
@@ -373,6 +380,204 @@ describe("single-run entrypoint", () => {
     expect(recovered).toMatchObject({ status: "running", stopReason: "poll_not_recommended" });
     expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task")).toHaveLength(1);
     await owner.close();
+  });
+
+  test("re-reads status after lease acquisition instead of reopening a terminal run", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["queued", "running", "completed"],
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-31T090017Z-entrypoint-stale-decision";
+    await prepareRun(fixture, runId, { result: {} });
+    await writeFile(join(fixture.root, runPaths(runId).result_json_path), "{ malformed RESULT\n", "utf8");
+
+    let enteredAcquire!: () => void;
+    let releaseAcquire!: () => void;
+    const acquireEntered = new Promise<void>((resolve) => { enteredAcquire = resolve; });
+    const acquireRelease = new Promise<void>((resolve) => { releaseAcquire = resolve; });
+    let firstAcquire = true;
+    const originalAcquire = RunnerLockStore.prototype.acquire;
+    const acquireSpy = vi.spyOn(RunnerLockStore.prototype, "acquire").mockImplementation(async function (this: RunnerLockStore, input) {
+      if (firstAcquire) {
+        firstAcquire = false;
+        enteredAcquire();
+        await acquireRelease;
+      }
+      return originalAcquire.call(this, input);
+    });
+
+    try {
+      const waiting = runSingle(fixture, runId);
+      await acquireEntered;
+
+      const owner = await runSingle(fixture, runId);
+      const terminalStatus = await readStatus(fixture.root, runId);
+      const terminalEvents = await readEvents(fixture.root, runId);
+      const callsBeforeWaitingResumes = await readCalls(fixture.callLogPath);
+      expect(owner.status).toBe("blocked_verification");
+
+      releaseAcquire();
+      const recovered = await waiting;
+
+      expect(recovered).toMatchObject({
+        status: "blocked_verification",
+        stopReason: "terminal",
+        observations: 0,
+        upstreamStatus: "completed"
+      });
+      expect(await readStatus(fixture.root, runId)).toEqual(terminalStatus);
+      expect(await readEvents(fixture.root, runId)).toEqual(terminalEvents);
+      expect(await readCalls(fixture.callLogPath)).toEqual(callsBeforeWaitingResumes);
+    } finally {
+      releaseAcquire();
+      acquireSpy.mockRestore();
+    }
+  });
+
+  test("recovers after binding persistence interruption with one stable upstream operation", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["running"],
+      pollRecommended: false,
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-31T090018Z-entrypoint-binding-interruption";
+    await prepareRun(fixture, runId);
+    type TestControlPlaneStateStore = {
+      update(this: ControlPlaneStateStore, input: ControlPlaneStateUpdateInput): Promise<AgentRunnerControlPlaneState>;
+    };
+    const stateStorePrototype = ControlPlaneStateStore.prototype as unknown as TestControlPlaneStateStore;
+    const originalUpdate = stateStorePrototype.update;
+    let failBindingWrite = true;
+    const updateSpy = vi.spyOn(stateStorePrototype, "update").mockImplementation(async function (this: ControlPlaneStateStore, input) {
+      if (failBindingWrite && input.operation_id === "operation-1") {
+        failBindingWrite = false;
+        throw new Error("simulated binding persistence interruption");
+      }
+      return originalUpdate.call(this, input);
+    });
+
+    try {
+      await expect(runSingle(fixture, runId)).rejects.toThrow("simulated binding persistence interruption");
+    } finally {
+      updateSpy.mockRestore();
+    }
+
+    const recovered = await runSingle(fixture, runId);
+    const submitCalls = (await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task");
+    expect(recovered).toMatchObject({ status: "running", stopReason: "poll_not_recommended" });
+    expect(submitCalls).toHaveLength(2);
+    expect(submitCalls.map(({ args }) => args.client_request_id)).toEqual([
+      `gpt-repo:fixture:${runId}`,
+      `gpt-repo:fixture:${runId}`
+    ]);
+    expect(await readDurableIdempotencyState(fixture.idempotencyStatePath)).toMatchObject({
+      operation_sequence: 1,
+      operations: [expect.objectContaining({ operationId: "operation-1" })]
+    });
+    expect(await readOptional(join(fixture.root, runPaths(runId).control_plane_path))).toMatch(/operation-1/);
+    expect((await readEvents(fixture.root, runId)).filter(({ event_type }) => event_type === "started")).toHaveLength(1);
+  });
+
+  test("restarts after completion observation before finalization without duplicating completion evidence", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["completed"],
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-31T090019Z-entrypoint-finalization-restart";
+    await prepareRun(fixture, runId, { result: {} });
+    const finalizeSpy = vi.spyOn(ResultFinalizer.prototype, "finalize").mockImplementationOnce(async () => {
+      throw new Error("simulated finalization interruption");
+    });
+
+    await expect(runSingle(fixture, runId)).rejects.toThrow("simulated finalization interruption");
+    finalizeSpy.mockRestore();
+    const afterCrashEvents = await readEvents(fixture.root, runId);
+
+    const recovered = await runSingle(fixture, runId);
+    const finalEvents = await readEvents(fixture.root, runId);
+    const submitCalls = (await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task");
+
+    expect(recovered).toMatchObject({ status: "completed", stopReason: "completed_observed" });
+    expect(submitCalls).toHaveLength(1);
+    expect(afterCrashEvents.filter(({ event_type }) => event_type === "adapter_event")).toHaveLength(1);
+    expect(finalEvents.filter(({ event_type }) => event_type === "adapter_event")).toHaveLength(1);
+    expect(finalEvents.filter(({ event_type }) => event_type === "result_detected")).toHaveLength(1);
+    expect(finalEvents.filter(({ event_type }) => event_type === "completed")).toHaveLength(1);
+  });
+
+  test("repairs one missing terminal event without polling or changing status revision", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["completed"],
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-31T090020Z-entrypoint-terminal-event-repair";
+    await prepareRun(fixture, runId, { result: {} });
+    await runSingle(fixture, runId);
+    const beforeStatus = await readStatus(fixture.root, runId);
+    const events = await readEvents(fixture.root, runId);
+    await writeFile(
+      join(fixture.root, runPaths(runId).events_path),
+      events.filter(({ event_type }) => event_type !== "completed").map((event) => JSON.stringify(event)).join("\n") + "\n",
+      "utf8"
+    );
+    const beforeCalls = await readCalls(fixture.callLogPath);
+
+    const repaired = await runSingle(fixture, runId);
+    const afterRepairEvents = await readEvents(fixture.root, runId);
+    const repeated = await runSingle(fixture, runId);
+
+    expect(repaired).toMatchObject({ status: "completed", stopReason: "terminal", observations: 0 });
+    expect(repeated).toMatchObject({ status: "completed", stopReason: "terminal", observations: 0 });
+    expect(await readStatus(fixture.root, runId)).toEqual(beforeStatus);
+    expect(afterRepairEvents.filter(({ event_type }) => event_type === "completed")).toHaveLength(1);
+    expect(await readEvents(fixture.root, runId)).toEqual(afterRepairEvents);
+    expect(await readCalls(fixture.callLogPath)).toEqual(beforeCalls);
+  });
+
+  test("maps repeated terminal CLI invocations to authoritative exit codes", async () => {
+    const cases = [
+      {
+        name: "completed",
+        scenario: "valid",
+        options: { statusSequence: ["completed"], recommendedPollAfterSeconds: 0 },
+        result: {} as V3ResultOptions,
+        expected: 0
+      },
+      {
+        name: "blocked-verification",
+        scenario: "valid",
+        options: { statusSequence: ["completed"], recommendedPollAfterSeconds: 0 },
+        result: {} as V3ResultOptions,
+        corruptResult: true,
+        expected: 1
+      },
+      {
+        name: "failed",
+        scenario: "operation-status-failed",
+        options: { recommendedPollAfterSeconds: 0 },
+        expected: 1
+      },
+      {
+        name: "canceled",
+        scenario: "operation-status-canceled",
+        options: { recommendedPollAfterSeconds: 0 },
+        expected: 1
+      }
+    ];
+
+    for (const [index, testCase] of cases.entries()) {
+      const fixture = await createFixture(testCase.scenario, testCase.options);
+      const runId = `2026-08-31T09002${index}Z-cli-terminal-${testCase.name}`;
+      await prepareRun(fixture, runId, "result" in testCase ? { result: testCase.result } : {});
+      if ("corruptResult" in testCase && testCase.corruptResult) {
+        await writeFile(join(fixture.root, runPaths(runId).result_json_path), "{ malformed RESULT\n", "utf8");
+      }
+
+      const firstCode = await runCodexTaskCli(cliArgs(fixture, runId), { stdout: () => undefined, stderr: () => undefined });
+      const secondCode = await runCodexTaskCli(cliArgs(fixture, runId), { stdout: () => undefined, stderr: () => undefined });
+      expect(firstCode, `${testCase.name} first invocation`).toBe(testCase.expected);
+      expect(secondCode, `${testCase.name} repeated invocation`).toBe(testCase.expected);
+    }
   });
 
   test("runs the bounded flow through an actual child-process CLI with bounded output", async () => {

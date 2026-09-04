@@ -40,7 +40,7 @@ export async function runSingleDelegation(options: SingleRunOptions): Promise<Si
   const input = { repoId: options.repoId, runId: options.runId };
 
   try {
-    const selected = await consumer.selectForSingleRun(input);
+    const selected = await consumer.selectOwnedForSingleRun(input);
     const existingStatus = selected.existingStatus;
 
     if (existingStatus !== undefined && isTerminalStatus(existingStatus.status)) {
@@ -48,7 +48,6 @@ export async function runSingleDelegation(options: SingleRunOptions): Promise<Si
       // as every other single-run write even though terminal status itself is
       // never reopened.
       const binding = await new ControlPlaneStateStore(selected.root).read(selected.repoId, selected.runId);
-      await consumer.acquireLease(input);
       await repairTerminalEvents(selected.root, selected.run, existingStatus);
       return {
         repoId: selected.repoId,
