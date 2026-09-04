@@ -9,6 +9,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, test } from "vitest";
 import {
   AgentRunnerEventSchema,
+  AgentRunnerLockSchema,
   AgentRunnerStatusSchema,
   type AgentRunnerEvent,
   type AgentRunnerStatus
@@ -17,6 +18,7 @@ import type { DelegationRunManifestV3 } from "../src/contracts/delegation-v3.con
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { runCodexTaskCli } from "../src/cli/run-codex-task.js";
 import { createMcpServer } from "../src/register.js";
+import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { runSingleDelegation } from "../src/runner/single-run-entrypoint.js";
 import { GitService } from "../src/services/git-service.js";
 import { RootRegistry } from "../src/services/root-registry.js";
@@ -180,6 +182,197 @@ describe("single-run entrypoint", () => {
       "codex_get_operation_status"
     ]);
     expect(await readLaunches(fixture.launchLogPath)).toHaveLength(2);
+  });
+
+  test("restarts a bounded running run without resubmitting the bound operation", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["running"],
+      pollRecommended: false,
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-31T090010Z-entrypoint-restart-running";
+    await prepareRun(fixture, runId);
+
+    const first = await runSingle(fixture, runId);
+    const beforeSecondCalls = await readCalls(fixture.callLogPath);
+    const second = await runSingle(fixture, runId);
+
+    expect(first).toMatchObject({
+      status: "running",
+      stopReason: "poll_not_recommended",
+      upstreamStatus: "running"
+    });
+    expect(second).toMatchObject({
+      status: "running",
+      stopReason: "poll_not_recommended",
+      upstreamStatus: "running"
+    });
+    const calls = await readCalls(fixture.callLogPath);
+    expect(calls.filter(({ name }) => name === "codex_submit_task")).toHaveLength(1);
+    expect(calls.slice(beforeSecondCalls.length).map(({ name }) => name)).toEqual([
+      "codex_health_summary",
+      "codex_get_operation_status",
+      "codex_health_summary",
+      "codex_get_operation_status"
+    ]);
+    expect((await readEvents(fixture.root, runId)).filter(({ event_type }) => event_type === "started")).toHaveLength(1);
+    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "running", revision: 2 });
+    expect(await readDurableIdempotencyState(fixture.idempotencyStatePath)).toMatchObject({
+      operation_sequence: 1,
+      operations: [expect.objectContaining({
+        operationId: "operation-1",
+        clientRequestId: `gpt-repo:fixture:${runId}`
+      })]
+    });
+  });
+
+  test("recovers a lost submit acknowledgement through the same single-run entrypoint", async () => {
+    const fixture = await createFixture("submit-lost-ack", {
+      statusSequence: ["completed"],
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-31T090011Z-entrypoint-lost-ack";
+    await prepareRun(fixture, runId, { result: {} });
+
+    await expect(runSingle(fixture, runId)).rejects.toBeDefined();
+    const recovered = await runSingle(fixture, runId);
+    const submitCalls = (await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task");
+
+    expect(recovered).toMatchObject({
+      status: "completed",
+      stopReason: "completed_observed",
+      upstreamStatus: "completed"
+    });
+    expect(submitCalls).toHaveLength(2);
+    expect(submitCalls.map(({ args }) => args.client_request_id)).toEqual([
+      `gpt-repo:fixture:${runId}`,
+      `gpt-repo:fixture:${runId}`
+    ]);
+    expect(await readDurableIdempotencyState(fixture.idempotencyStatePath)).toMatchObject({
+      operation_sequence: 1,
+      operations: [expect.objectContaining({ operationId: "operation-1" })]
+    });
+    expect((await readEvents(fixture.root, runId)).filter(({ event_type }) => event_type === "started")).toHaveLength(1);
+  });
+
+  test("returns a terminal run without resubmitting or rewriting its outcome", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["completed"],
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-31T090012Z-entrypoint-terminal-repeat";
+    await prepareRun(fixture, runId, { result: {} });
+
+    const first = await runSingle(fixture, runId);
+    const beforeStatus = await readStatus(fixture.root, runId);
+    const beforeEvents = await readEvents(fixture.root, runId);
+    const beforeCalls = await readCalls(fixture.callLogPath);
+    const second = await runSingle(fixture, runId);
+
+    expect(first.status).toBe("completed");
+    expect(second).toMatchObject({
+      status: "completed",
+      stopReason: "terminal",
+      observations: 0,
+      upstreamStatus: "completed"
+    });
+    expect(await readStatus(fixture.root, runId)).toEqual(beforeStatus);
+    expect(await readEvents(fixture.root, runId)).toEqual(beforeEvents);
+    expect(await readCalls(fixture.callLogPath)).toEqual(beforeCalls);
+  });
+
+  test("keeps blocked_verification terminal across restart even when RESULT remains invalid", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["queued", "running", "completed"],
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-31T090016Z-entrypoint-blocked-restart";
+    await prepareRun(fixture, runId, { result: {} });
+    await writeFile(join(fixture.root, runPaths(runId).result_json_path), "{ malformed RESULT\n", "utf8");
+
+    const first = await runSingle(fixture, runId);
+    const beforeStatus = await readStatus(fixture.root, runId);
+    const beforeEvents = await readEvents(fixture.root, runId);
+    const beforeCalls = await readCalls(fixture.callLogPath);
+    const second = await runSingle(fixture, runId);
+
+    expect(first.status).toBe("blocked_verification");
+    expect(second).toMatchObject({
+      status: "blocked_verification",
+      stopReason: "terminal",
+      observations: 0,
+      upstreamStatus: "completed"
+    });
+    expect(await readStatus(fixture.root, runId)).toEqual(beforeStatus);
+    expect(await readEvents(fixture.root, runId)).toEqual(beforeEvents);
+    expect(await readCalls(fixture.callLogPath)).toEqual(beforeCalls);
+  });
+
+  test("preserves awaiting_input across clean restart without a second submission", async () => {
+    const fixture = await createFixture("operation-status-waiting_for_user_input");
+    const runId = "2026-08-31T090013Z-entrypoint-awaiting-restart";
+    await prepareRun(fixture, runId);
+
+    const first = await runSingle(fixture, runId);
+    const beforeStatus = await readStatus(fixture.root, runId);
+    const second = await runSingle(fixture, runId);
+    const calls = await readCalls(fixture.callLogPath);
+
+    expect(first).toMatchObject({ status: "awaiting_input", stopReason: "awaiting_input" });
+    expect(second).toMatchObject({
+      status: "awaiting_input",
+      stopReason: "awaiting_input",
+      upstreamStatus: "waiting_for_user_input"
+    });
+    expect(calls.filter(({ name }) => name === "codex_submit_task")).toHaveLength(1);
+    expect(await readStatus(fixture.root, runId)).toEqual(beforeStatus);
+    expect((await readEvents(fixture.root, runId)).filter(({ event_type }) => event_type === "input_requested")).toHaveLength(1);
+  });
+
+  test("does not steal a live lease while selecting a recoverable run", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["running"],
+      pollRecommended: false,
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-31T090014Z-entrypoint-live-lease";
+    await prepareRun(fixture, runId);
+    const owner = new DelegationConsumer({
+      registry: fixture.registry,
+      controlPlane: { executablePath: fixture.executablePath, callTimeoutMs: 5_000 }
+    });
+    await owner.claim({ repoId: "fixture", runId });
+
+    await expect(runSingle(fixture, runId)).rejects.toMatchObject({ code: "RUNNER_LOCK_ACTIVE" });
+    expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task")).toHaveLength(0);
+    await owner.close();
+  });
+
+  test("recovers a stale lease through the same start-or-resume path", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["running"],
+      pollRecommended: false,
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-31T090015Z-entrypoint-stale-lease";
+    await prepareRun(fixture, runId);
+    const owner = new DelegationConsumer({
+      registry: fixture.registry,
+      controlPlane: { executablePath: fixture.executablePath, callTimeoutMs: 5_000 }
+    });
+    await owner.claim({ repoId: "fixture", runId });
+    const lockPath = join(fixture.root, runPaths(runId).lock_path);
+    const stale = AgentRunnerLockSchema.parse({
+      ...JSON.parse(await readFile(lockPath, "utf8")),
+      acquired_at: "2020-01-01T00:00:00.000Z",
+      updated_at: "2020-01-01T00:00:00.000Z"
+    });
+    await writeFile(lockPath, `${JSON.stringify(stale)}\n`, "utf8");
+
+    const recovered = await runSingle(fixture, runId);
+    expect(recovered).toMatchObject({ status: "running", stopReason: "poll_not_recommended" });
+    expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task")).toHaveLength(1);
+    await owner.close();
   });
 
   test("runs the bounded flow through an actual child-process CLI with bounded output", async () => {
@@ -567,6 +760,7 @@ type Fixture = {
   executablePath: string;
   launchLogPath: string;
   callLogPath: string;
+  idempotencyStatePath: string;
   baseline: DelegationRunManifestV3["baseline"];
   projectPath: string;
 };
@@ -585,6 +779,7 @@ type GitSnapshot = {
 
 type FakeExecutableOptions = {
   statusSequence?: string[];
+  pollRecommended?: boolean;
   recommendedPollAfterSeconds?: number;
 };
 
@@ -673,15 +868,20 @@ async function createFakeExecutable(
   directory: string,
   scenario: string,
   options: FakeExecutableOptions
-): Promise<{ executablePath: string; launchLogPath: string; callLogPath: string }> {
+): Promise<{ executablePath: string; launchLogPath: string; callLogPath: string; idempotencyStatePath: string }> {
   const launchLogPath = join(directory, `fake-control-plane-${scenario}.launches`);
   const callLogPath = join(directory, `fake-control-plane-${scenario}.calls.jsonl`);
+  const idempotencyStatePath = join(directory, `fake-control-plane-${scenario}.idempotency.json`);
   const env = [
     `FAKE_CONTROL_PLANE_SCENARIO=${scenario}`,
     `FAKE_CONTROL_PLANE_LAUNCH_LOG=${launchLogPath}`,
     `FAKE_CONTROL_PLANE_CALL_LOG=${callLogPath}`,
+    `FAKE_CONTROL_PLANE_IDEMPOTENCY_STATE=${idempotencyStatePath}`,
     ...(options.statusSequence === undefined ? [] : [
       `FAKE_CONTROL_PLANE_STATUS_SEQUENCE=${options.statusSequence.join(",")}`
+    ]),
+    ...(options.pollRecommended === undefined ? [] : [
+      `FAKE_CONTROL_PLANE_POLL_RECOMMENDED=${String(options.pollRecommended)}`
     ]),
     ...(options.recommendedPollAfterSeconds === undefined ? [] : [
       `FAKE_CONTROL_PLANE_RECOMMENDED_POLL_AFTER_SECONDS=${String(options.recommendedPollAfterSeconds)}`
@@ -699,7 +899,7 @@ async function createFakeExecutable(
       `"${process.execPath}" "${fixturePath}"`
     ].join("\r\n");
     await writeFile(executablePath, `${script}\r\n`, "utf8");
-    return { executablePath, launchLogPath, callLogPath };
+    return { executablePath, launchLogPath, callLogPath, idempotencyStatePath };
   }
 
   const executablePath = join(directory, `fake-control-plane-${scenario}`);
@@ -712,7 +912,7 @@ async function createFakeExecutable(
   ].join("\n");
   await writeFile(executablePath, `${script}\n`, "utf8");
   await chmod(executablePath, 0o755);
-  return { executablePath, launchLogPath, callLogPath };
+  return { executablePath, launchLogPath, callLogPath, idempotencyStatePath };
 }
 
 function shellQuote(value: string): string {
@@ -758,6 +958,10 @@ async function readCalls(path: string): Promise<CallLogEntry[]> {
   const raw = await readOptional(path);
   if (raw === undefined) return [];
   return raw.split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as CallLogEntry);
+}
+
+async function readDurableIdempotencyState(path: string): Promise<Record<string, unknown>> {
+  return JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
 }
 
 async function readLaunches(path: string): Promise<string[]> {

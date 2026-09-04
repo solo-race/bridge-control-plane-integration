@@ -1,6 +1,6 @@
 # Stage 4 — Restart recovery and idempotency
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

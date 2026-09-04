@@ -138,6 +138,11 @@ export class DelegationConsumer {
       hostname: lockHostname
     });
 
+    // Remember ownership before publishing lifecycle artifacts so an
+    // enclosing single-run invocation can release the lease if either write
+    // is interrupted.
+    this.rememberLease(lease);
+
     const status = await store.writeStatus(buildClaimedStatus(selected, existingStatus, timestamp));
     await store.appendEvent({
       repo_id: selected.repoId,
@@ -145,8 +150,6 @@ export class DelegationConsumer {
       event_type: "claimed",
       timestamp
     });
-    this.rememberLease(lease);
-
     return {
       repoId: selected.repoId,
       runId: selected.runId,
@@ -170,11 +173,7 @@ export class DelegationConsumer {
     return this.reconcileOwnedSubmission(selected, existingStatus, true);
   }
 
-  /**
-   * Reconcile a claimed or running run after a consumer restart. This is an
-   * explicit bounded recovery API; the single-run entrypoint remains on its
-   * original claim -> submit -> poll path until the later integration stage.
-   */
+  /** Reconcile a claimed, running, or interaction-waiting run after a consumer restart. */
   async reconcileSubmission(input: DelegationRunSelectionInput): Promise<SubmittedDelegationRun> {
     const selected = await this.select(input);
     const existingStatus = selected.existingStatus;
@@ -190,6 +189,57 @@ export class DelegationConsumer {
 
     await this.ensureRecoveryLease(selected);
     return this.reconcileOwnedSubmission(selected, existingStatus, existingStatus.status !== "awaiting_input");
+  }
+
+  /**
+   * Select the run for the explicit single-run entrypoint while retaining a
+   * terminal status as a bounded no-op decision. The regular select() API
+   * keeps its historical terminal rejection for claim/recovery callers.
+   */
+  async selectForSingleRun(input: DelegationRunSelectionInput): Promise<EligibleDelegationRun> {
+    return this.selectInternal(input, true);
+  }
+
+  /** Refresh the lease owned by this consumer for a selected run. */
+  async refreshOwned(input: DelegationRunSelectionInput): Promise<void> {
+    const selected = await this.selectForSingleRun(input);
+    await this.refreshOwnedLease(selected);
+  }
+
+  /** Acquire the existing Stage 4A lease for a single-run state decision. */
+  async acquireLease(input: DelegationRunSelectionInput): Promise<void> {
+    const selected = await this.selectForSingleRun(input);
+    await this.ensureRecoveryLease(selected);
+  }
+
+  /** Release only the lease owned by this consumer for the selected run. */
+  async releaseOwned(input: DelegationRunSelectionInput): Promise<void> {
+    const key = ownershipKey(input.repoId, input.runId);
+    const lease = this.ownedRunLeases.get(key);
+    if (lease === undefined) return;
+    this.ownedRunLeases.delete(key);
+    this.ownedRunKeys.delete(key);
+    const repository = this.registry.get(input.repoId);
+    await new RunnerLockStore(repository.root).release(lease);
+  }
+
+  /** Release all leases held by this consumer at a bounded invocation end. */
+  async close(): Promise<void> {
+    let firstError: unknown;
+    for (const [key, lease] of [...this.ownedRunLeases.entries()]) {
+      this.ownedRunLeases.delete(key);
+      this.ownedRunKeys.delete(key);
+      try {
+        const repository = this.registry.get(lease.repo_id);
+        await new RunnerLockStore(repository.root).release(lease);
+      } catch (error) {
+        // A stale-owner handoff or another compliant release may have already
+        // replaced this lease. Never attempt cleanup by path and do not mask a
+        // benign ownership-loss condition.
+        if (!isRunnerLockLost(error) && firstError === undefined) firstError = error;
+      }
+    }
+    if (firstError !== undefined) throw firstError;
   }
 
   private async reconcileOwnedSubmission(
@@ -319,17 +369,7 @@ export class DelegationConsumer {
     const existing = this.ownedRunLeases.get(key);
     const store = new RunnerLockStore(selected.root);
     if (existing !== undefined) {
-      const current = await store.read(selected.repoId, selected.runId);
-      if (
-        current === undefined
-        || current.repo_id !== existing.repo_id
-        || current.run_id !== existing.run_id
-        || current.owner_id !== existing.owner_id
-        || current.lease_token !== existing.lease_token
-        || store.isStale(current)
-      ) {
-        throw lockLost("recovery", "Runner lease is no longer owned by this consumer.");
-      }
+      await this.refreshOwnedLease(selected);
       return;
     }
 
@@ -506,6 +546,7 @@ export class DelegationConsumer {
   }
 
   private async mapObservedOperation(observed: SubmittedDelegationRun): Promise<MappedObservation> {
+    await this.cacheExternalStatus(observed);
     switch (observed.operation.status) {
       case "queued":
       case "starting_app_server":
@@ -545,6 +586,17 @@ export class DelegationConsumer {
         }
         const timestamp = new Date().toISOString();
         const store = new DelegationRunStore(observed.root);
+        const completionEvents = (await store.readEvents(observed.runId, observed.repoId)).filter((event) =>
+          event.event_type === "adapter_event"
+          && event.summary === controlPlaneStateSummary(observed.operation)
+        );
+        if (completionEvents.length > 1) {
+          throw lifecycleEvidenceInvalid("Duplicate completed control-plane observations were recorded.");
+        }
+        if (completionEvents.length === 1) {
+          binding.completionRecorded = true;
+          return { observed, stopReason: "completed_observed" };
+        }
         await store.appendEvent({
           repo_id: observed.repoId,
           run_id: observed.runId,
@@ -558,6 +610,17 @@ export class DelegationConsumer {
       default:
         throw controlPlaneOperationStatusInvalid();
     }
+  }
+
+  /** Keep only the bounded upstream observation cache current; local lifecycle
+   * status remains authoritative and is mapped separately below. */
+  private async cacheExternalStatus(observed: SubmittedDelegationRun): Promise<void> {
+    const store = new ControlPlaneStateStore(observed.root);
+    const current = await store.read(observed.repoId, observed.runId);
+    if (current === undefined || current.operation_id !== observed.operation.operationId) return;
+    await updateControlPlaneState(store, current, {
+      last_external_status: observed.operation.status
+    });
   }
 
   private async mapObservedLifecycle(
@@ -588,6 +651,13 @@ export class DelegationConsumer {
   }
 
   async select(input: DelegationRunSelectionInput): Promise<EligibleDelegationRun> {
+    return this.selectInternal(input, false);
+  }
+
+  private async selectInternal(
+    input: DelegationRunSelectionInput,
+    allowTerminal: boolean
+  ): Promise<EligibleDelegationRun> {
     const repository = this.registry.get(input.repoId);
     const root = repository.root;
     const store = new DelegationRunStore(root);
@@ -598,7 +668,7 @@ export class DelegationConsumer {
     const existingStatus = await store.readStatus(input.runId);
     if (existingStatus !== undefined) {
       assertStatusBinding(input, run, existingStatus);
-      if (TERMINAL_STATUSES.has(existingStatus.status)) {
+      if (TERMINAL_STATUSES.has(existingStatus.status) && !allowTerminal) {
         throw policyBlocked(
           "terminal_status",
           "Delegation run cannot be selected because its existing runner status is terminal."
@@ -613,6 +683,16 @@ export class DelegationConsumer {
       run,
       ...(existingStatus === undefined ? {} : { existingStatus })
     };
+  }
+
+  private async refreshOwnedLease(selected: EligibleDelegationRun): Promise<void> {
+    const key = ownershipKey(selected.repoId, selected.runId);
+    const existing = this.ownedRunLeases.get(key);
+    if (existing === undefined) {
+      throw lockActive("claim_not_owned", "Delegation run was not claimed by this consumer instance.");
+    }
+    const refreshed = await new RunnerLockStore(selected.root).refresh(existing);
+    this.rememberLease(refreshed);
   }
 }
 
@@ -879,10 +959,6 @@ function lockActive(reason: string, message: string): RepoReaderError {
   return new RepoReaderError("RUNNER_LOCK_ACTIVE", message, { diagnostics: { reason } });
 }
 
-function lockLost(reason: string, message: string): RepoReaderError {
-  return new RepoReaderError("RUNNER_LOCK_LOST", message, { diagnostics: { reason } });
-}
-
 function controlPlaneBindingMissing(): RepoReaderError {
   return new RepoReaderError(
     "RUNNER_CONTROL_PLANE_NOT_FOUND",
@@ -959,4 +1035,14 @@ function controlPlaneOperationStatusInvalid(): RepoReaderError {
     "Codex control plane returned an unsupported operation status.",
     { diagnostics: { category: "schema", field: "status" } }
   );
+}
+
+function lifecycleEvidenceInvalid(message: string): RepoReaderError {
+  return new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", message, {
+    diagnostics: { category: "lifecycle_evidence" }
+  });
+}
+
+function isRunnerLockLost(error: unknown): boolean {
+  return error instanceof RepoReaderError && error.code === "RUNNER_LOCK_LOST";
 }

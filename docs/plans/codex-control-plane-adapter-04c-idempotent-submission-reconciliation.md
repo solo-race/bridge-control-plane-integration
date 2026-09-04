@@ -1,6 +1,6 @@
 # Stage 4C — Idempotent submission reconciliation
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

@@ -1,6 +1,6 @@
 # Stage 4D — Polling and finalization recovery
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

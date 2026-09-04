@@ -1,6 +1,6 @@
 # Stage 4A — Runner lease store and stale-owner recovery
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

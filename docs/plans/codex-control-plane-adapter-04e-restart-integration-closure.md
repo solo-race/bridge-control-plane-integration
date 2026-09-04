@@ -1,6 +1,6 @@
 # Stage 4E — Restart-aware single-run integration and closure
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

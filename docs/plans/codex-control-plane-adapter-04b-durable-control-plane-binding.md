@@ -1,6 +1,6 @@
 # Stage 4B — Durable control-plane binding
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 
