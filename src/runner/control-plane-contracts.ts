@@ -17,6 +17,7 @@ const BoundedIdSchema = z.string()
   .max(1_024)
   .refine((value) => !/[\0\r\n]/.test(value), "Control-plane ids must not contain control characters.");
 const NullableIdSchema = BoundedIdSchema.nullable();
+const OptionalTurnIdAliasSchema = NullableIdSchema.optional();
 const BoundedTextSchema = z.string().max(20_000);
 const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/i);
 
@@ -121,13 +122,35 @@ export const ControlPlaneOperationResponseSchema = z.object({
   projectId: NullableIdSchema,
   chatId: NullableIdSchema,
   threadId: NullableIdSchema,
-  turnId: NullableIdSchema,
+  turnId: NullableIdSchema.optional(),
+  turn_id: OptionalTurnIdAliasSchema,
   workflowId: NullableIdSchema,
   queueState: QueueStateSchema.optional(),
   nextRecommendedAction: z.string().min(1).max(200),
   recommendedPollAfterSeconds: z.number().int().nonnegative().max(86_400),
   pollRecommended: z.boolean()
-}).passthrough().transform((value) => ({
+}).passthrough().superRefine((value, context) => {
+  const turnIdAlias = value.turn_id;
+  if (value.turnId === undefined && turnIdAlias === undefined) {
+    context.addIssue({
+      code: "custom",
+      path: ["turnId"],
+      message: "A turn identity is required."
+    });
+  }
+  if (
+    typeof turnIdAlias === "string"
+    && value.turnId !== null
+    && value.turnId !== undefined
+    && value.turnId !== turnIdAlias
+  ) {
+    context.addIssue({
+      code: "custom",
+      path: ["turnId"],
+      message: "turnId and turn_id must identify the same turn."
+    });
+  }
+}).transform((value) => ({
   operationId: value.operationId,
   clientRequestId: value.clientRequestId,
   operationType: value.operationType,
@@ -136,7 +159,7 @@ export const ControlPlaneOperationResponseSchema = z.object({
   projectId: value.projectId,
   chatId: value.chatId,
   threadId: value.threadId,
-  turnId: value.turnId,
+  turnId: value.turnId ?? (typeof value.turn_id === "string" ? value.turn_id : null),
   workflowId: value.workflowId,
   ...(value.queueState === undefined ? {} : { queueState: value.queueState }),
   nextRecommendedAction: value.nextRecommendedAction,
@@ -168,21 +191,59 @@ const AvailableApprovalDecisionSchema = z.union([ScalarApprovalDecisionSchema, S
 
 const PendingInteractionSchema = z.object({
   interactionId: BoundedIdSchema,
+  operationId: BoundedIdSchema.optional(),
+  operation_id: BoundedIdSchema.optional(),
   method: z.string().min(1).max(200),
   kind: z.string().min(1).max(100),
   threadId: NullableIdSchema,
-  turnId: NullableIdSchema,
+  turnId: NullableIdSchema.optional(),
+  turn_id: OptionalTurnIdAliasSchema,
   status: z.enum(["pending", "answered", "auto_declined", "expired", "failed", "orphaned_after_app_server_exit"]),
   terminal: z.boolean(),
   prompt: BoundedTextSchema,
   availableDecisions: z.array(AvailableApprovalDecisionSchema).max(50).nullable().optional(),
   questions: z.array(PendingInteractionQuestionSchema).max(50)
-}).passthrough().transform((value) => ({
+}).passthrough().superRefine((value, context) => {
+  if (
+    value.operationId !== undefined
+    && value.operation_id !== undefined
+    && value.operationId !== value.operation_id
+  ) {
+    context.addIssue({
+      code: "custom",
+      path: ["operationId"],
+      message: "operationId and operation_id must identify the same operation."
+    });
+  }
+  const turnIdAlias = value.turn_id;
+  if (value.turnId === undefined && turnIdAlias === undefined) {
+    context.addIssue({
+      code: "custom",
+      path: ["turnId"],
+      message: "A turn identity is required."
+    });
+  }
+  if (
+    typeof turnIdAlias === "string"
+    && value.turnId !== null
+    && value.turnId !== undefined
+    && value.turnId !== turnIdAlias
+  ) {
+    context.addIssue({
+      code: "custom",
+      path: ["turnId"],
+      message: "turnId and turn_id must identify the same turn."
+    });
+  }
+}).transform((value) => ({
   interactionId: value.interactionId,
+  ...(value.operationId === undefined && value.operation_id === undefined
+    ? {}
+    : { operationId: value.operationId ?? value.operation_id }),
   method: value.method,
   kind: value.kind,
   threadId: value.threadId,
-  turnId: value.turnId,
+  turnId: value.turnId ?? (typeof value.turn_id === "string" ? value.turn_id : null),
   status: value.status,
   terminal: value.terminal,
   prompt: value.prompt,
@@ -195,14 +256,47 @@ export const ControlPlanePendingInteractionsResponseSchema = z.object({
   operationId: NullableIdSchema,
   workflowId: NullableIdSchema,
   threadId: NullableIdSchema,
-  turnId: NullableIdSchema,
+  turnId: NullableIdSchema.optional(),
+  turn_id: OptionalTurnIdAliasSchema,
   interactions: z.array(PendingInteractionSchema).max(200),
+  returned_count: z.number().int().nonnegative().max(200).optional(),
   returnedCount: z.number().int().nonnegative().max(200)
-}).passthrough().transform((value) => ({
+}).passthrough().superRefine((value, context) => {
+  const turnIdAlias = value.turn_id;
+  if (value.turnId === undefined && turnIdAlias === undefined) {
+    context.addIssue({
+      code: "custom",
+      path: ["turnId"],
+      message: "A turn identity is required."
+    });
+  }
+  if (
+    typeof turnIdAlias === "string"
+    && value.turnId !== null
+    && value.turnId !== undefined
+    && value.turnId !== turnIdAlias
+  ) {
+    context.addIssue({
+      code: "custom",
+      path: ["turnId"],
+      message: "turnId and turn_id must identify the same turn."
+    });
+  }
+  if (
+    value.returned_count !== undefined
+    && value.returned_count !== value.returnedCount
+  ) {
+    context.addIssue({
+      code: "custom",
+      path: ["returnedCount"],
+      message: "returnedCount and returned_count must identify the same response."
+    });
+  }
+}).transform((value) => ({
   operationId: value.operationId,
   workflowId: value.workflowId,
   threadId: value.threadId,
-  turnId: value.turnId,
+  turnId: value.turnId ?? (typeof value.turn_id === "string" ? value.turn_id : null),
   interactions: value.interactions,
   returnedCount: value.returnedCount
 }));
@@ -269,5 +363,6 @@ export type ControlPlaneHealth = z.infer<typeof ControlPlaneHealthResponseSchema
 export type ControlPlanePreflight = z.infer<typeof ControlPlanePreflightResponseSchema>;
 export type ControlPlaneOperation = z.infer<typeof ControlPlaneOperationResponseSchema>;
 export type ControlPlanePendingInteractions = z.infer<typeof ControlPlanePendingInteractionsResponseSchema>;
+export type ControlPlanePendingInteraction = ControlPlanePendingInteractions["interactions"][number];
 export type ControlPlaneInteractionAnswer = z.input<typeof ControlPlaneInteractionAnswerSchema>;
 export type ControlPlaneCommandAck = z.infer<typeof ControlPlaneCommandAckSchema>;

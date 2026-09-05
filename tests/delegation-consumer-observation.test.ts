@@ -118,6 +118,123 @@ describe("DelegationConsumer observeSubmitted", () => {
     expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_get_operation_status"))
       .toHaveLength(1);
   });
+
+  test("D5 observes only valid pending interactions and strips provider extensions", async () => {
+    const fixture = await createFixture("pending-valid");
+    const runId = "2026-08-28T140006Z-observe-pending";
+    const manifest = await writeAppServerRun(fixture.root, runId);
+    await writeFile(join(fixture.root, manifest.result_json_path), "result fixture bytes\n", "utf8");
+    const consumer = await claimAndSubmit(fixture, runId);
+    const beforeLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
+    const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
+
+    const observed = await consumer.observePendingInteractions({ repoId: "fixture", runId });
+
+    expect(observed).toMatchObject({
+      operationId: "operation-1",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      ignoredUnrelatedCount: 0
+    });
+    expect(observed).not.toHaveProperty("turnIndex");
+    expect(observed.interactions).toHaveLength(2);
+    expect(observed.interactions[0]).toMatchObject({
+      interactionId: "interaction-approval",
+      interactionType: "approval",
+      identity: {
+        operationId: "operation-1",
+        threadId: "thread-1",
+        turnId: "turn-1",
+        interactionId: "interaction-approval"
+      }
+    });
+    expect(observed.interactions[0]).not.toHaveProperty("identity.turnIndex");
+    expect(observed.interactions[0]).not.toHaveProperty("additiveInteractionField");
+    expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toEqual(beforeLifecycle);
+    expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
+    expect((await readCalls(fixture.callLogPath)).slice(-3).map(({ name }) => name)).toEqual([
+      "codex_health_summary",
+      "codex_get_operation_status",
+      "codex_list_pending_interactions"
+    ]);
+  });
+
+  test("D6 filters unrelated pending interactions without mutating the run", async () => {
+    const fixture = await createFixture("pending-unrelated");
+    const runId = "2026-08-28T140007Z-observe-unrelated";
+    const consumer = await claimAndSubmit(fixture, runId);
+    const beforeLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
+
+    const observed = await consumer.observePendingInteractions({ repoId: "fixture", runId });
+
+    expect(observed.interactions.map(({ interactionId }) => interactionId)).toEqual([
+      "interaction-approval",
+      "interaction-input"
+    ]);
+    expect(observed.ignoredUnrelatedCount).toBe(1);
+    expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toEqual(beforeLifecycle);
+  });
+
+  test.each([
+    ["pending-stale-operation", "stale"],
+    ["pending-stale-thread", "stale"],
+    ["pending-stale-turn", "stale"],
+    ["pending-malformed", "malformed"],
+    ["pending-unsupported-type", "malformed"],
+    ["pending-opaque-turn-mismatch", "stale"],
+    ["pending-ambiguous", "ambiguous"]
+  ] as const)("D7 rejects %s pending observations fail-closed", async (scenario, reason) => {
+    const fixture = await createFixture(scenario);
+    const suffix = String(8 + [
+      "pending-stale-operation",
+      "pending-stale-thread",
+      "pending-stale-turn",
+      "pending-malformed",
+      "pending-unsupported-type",
+      "pending-opaque-turn-mismatch",
+      "pending-ambiguous"
+    ].indexOf(scenario)).padStart(2, "0");
+    const runId = `2026-08-28T1400${suffix}Z-observe-rejected`;
+    const consumer = await claimAndSubmit(fixture, runId);
+    const beforeLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
+    const beforeCalls = await readCalls(fixture.callLogPath);
+
+    await expect(consumer.observePendingInteractions({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+      diagnostics: { category: "pending_interaction", reason }
+    });
+
+    expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toEqual(beforeLifecycle);
+    expect((await readCalls(fixture.callLogPath)).slice(beforeCalls.length).map(({ name }) => name)).toEqual([
+      "codex_health_summary",
+      "codex_get_operation_status",
+      "codex_list_pending_interactions"
+    ]);
+  });
+
+  test("D8 observes opaque turn identity after consumer restart", async () => {
+    const fixture = await createFixture("pending-valid");
+    const runId = "2026-08-28T140013Z-observe-restart";
+    const manifest = await writeAppServerRun(fixture.root, runId);
+    await writeFile(join(fixture.root, manifest.result_json_path), "result fixture bytes\n", "utf8");
+    const first = createConsumer(fixture);
+    await first.claim({ repoId: "fixture", runId });
+    await first.submitClaimed({ repoId: "fixture", runId });
+    await first.close();
+    const restarted = createConsumer(fixture);
+    await restarted.reconcileSubmission({ repoId: "fixture", runId });
+    const beforeLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
+    const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
+
+    const observed = await restarted.observePendingInteractions({ repoId: "fixture", runId });
+
+    expect(observed.turnId).toBe("turn-1");
+    expect(observed).not.toHaveProperty("turnIndex");
+    expect(observed.interactions.every(({ identity }) => identity.turnId === "turn-1")).toBe(true);
+    expect(observed.interactions).toHaveLength(2);
+    expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toEqual(beforeLifecycle);
+    expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
+  });
 });
 
 type Fixture = {
@@ -252,7 +369,8 @@ async function snapshotLifecycleArtifacts(root: string, runId: string): Promise<
   return {
     lock: await readOptional(join(root, paths.lock_path)),
     status: await readOptional(join(root, paths.status_path)),
-    events: await readOptional(join(root, paths.events_path))
+    events: await readOptional(join(root, paths.events_path)),
+    controlPlane: await readOptional(join(root, paths.control_plane_path))
   };
 }
 

@@ -18,6 +18,11 @@ import { RepoReaderError } from "../runtime/errors.js";
 import { RootRegistry } from "../services/root-registry.js";
 import { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
 import type { ControlPlaneOperation } from "./control-plane-contracts.js";
+import {
+  validatePendingInteractions,
+  type PendingInteractionRejectionReason,
+  type ValidatedPendingInteraction
+} from "./pending-interaction-observation.js";
 
 export type DelegationRunSelectionInput = {
   repoId: string;
@@ -47,6 +52,14 @@ export type SubmittedDelegationRun = {
   run: DelegationRunRecord;
   status: AgentRunnerStatus;
   operation: ControlPlaneOperation;
+};
+
+export type PendingInteractionsObservation = {
+  operationId: string;
+  threadId?: string;
+  turnId?: string;
+  interactions: ValidatedPendingInteraction[];
+  ignoredUnrelatedCount: number;
 };
 
 export type DelegationPollStopReason =
@@ -487,6 +500,47 @@ export class DelegationConsumer {
       await connectHealthyAdapter(adapter);
       const operation = await readBoundOperation(adapter, context.binding);
       return buildSubmittedObservation(context.selected, context.status, operation);
+    } finally {
+      await adapter.close();
+    }
+  }
+
+  /**
+   * Observe only pending interactions for the operation bound to this run.
+   * Provider extensions are discarded by the validator and this method never
+   * writes runner lifecycle, interaction, or control-plane state.
+   */
+  async observePendingInteractions(input: DelegationRunSelectionInput): Promise<PendingInteractionsObservation> {
+    const context = await this.resolveSubmittedObservation(input);
+    const adapter = this.createAdapter(context);
+    try {
+      await connectHealthyAdapter(adapter);
+      const operation = await readBoundOperation(adapter, context.binding);
+      let pending;
+      try {
+        pending = await adapter.listPendingInteractions(operation.operationId);
+      } catch (error) {
+        if (isMalformedPendingInteractionResponse(error)) {
+          throw pendingInteractionObservationInvalid("malformed");
+        }
+        throw error;
+      }
+
+      const validation = validatePendingInteractions({ operation, pending });
+      const rejection = validation.rejections.find(({ disposition }) => disposition !== "unrelated");
+      if (rejection !== undefined) {
+        throw pendingInteractionObservationInvalid(rejection.disposition);
+      }
+      if (validation.operationId === undefined) {
+        throw pendingInteractionObservationInvalid("malformed");
+      }
+      return {
+        operationId: validation.operationId,
+        ...(validation.threadId === undefined ? {} : { threadId: validation.threadId }),
+        ...(validation.turnId === undefined ? {} : { turnId: validation.turnId }),
+        interactions: validation.valid,
+        ignoredUnrelatedCount: validation.rejections.filter(({ disposition }) => disposition === "unrelated").length
+      };
     } finally {
       await adapter.close();
     }
@@ -1120,6 +1174,21 @@ function controlPlaneOperationIdentityInvalid(): RepoReaderError {
     "Codex control plane returned an operation identity that does not match its bound submission.",
     { diagnostics: { category: "operation_identity" } }
   );
+}
+
+function pendingInteractionObservationInvalid(reason: PendingInteractionRejectionReason): RepoReaderError {
+  return new RepoReaderError(
+    "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+    "Codex control plane returned a pending interaction that cannot be bound to the selected run.",
+    { diagnostics: { category: "pending_interaction", reason } }
+  );
+}
+
+function isMalformedPendingInteractionResponse(error: unknown): boolean {
+  return error instanceof RepoReaderError
+    && error.code === "RUNNER_CONTROL_PLANE_RESPONSE_INVALID"
+    && error.diagnostics.category === "schema"
+    && error.diagnostics.tool === "codex_list_pending_interactions";
 }
 
 function controlPlaneOperationStatusInvalid(): RepoReaderError {

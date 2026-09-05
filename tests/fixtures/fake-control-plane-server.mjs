@@ -169,44 +169,7 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
       return toolSuccess(operation);
     }
     case "codex_list_pending_interactions":
-      return toolSuccess({
-        ok: true,
-        operationId: args.operation_id,
-        workflowId: null,
-        threadId: "thread-1",
-        turnId: "turn-1",
-        interactions: [
-          {
-            interactionId: "interaction-approval",
-            method: "item/commandExecution/requestApproval",
-            kind: "command_approval",
-            threadId: "thread-1",
-            turnId: "turn-1",
-            status: "pending",
-            terminal: false,
-            prompt: "Approve the command?",
-            availableDecisions: [
-              { acceptWithExecpolicyAmendment: { execpolicy_amendment: [] } },
-              "decline"
-            ],
-            questions: [],
-            additiveInteractionField: true
-          },
-          {
-            interactionId: "interaction-input",
-            method: "item/tool/requestUserInput",
-            kind: "user_input",
-            threadId: "thread-1",
-            turnId: "turn-1",
-            status: "pending",
-            terminal: false,
-            prompt: "Choose an option.",
-            availableDecisions: [],
-            questions: [{ id: "q-1", question: "Proceed?", isSecret: false, options: ["yes", "no"] }]
-          }
-        ],
-        returnedCount: 2
-      });
+      return toolSuccess(pendingInteractions(args));
     case "codex_answer_pending_interaction":
       if (args.interaction_id === "interaction-approval"
         && JSON.stringify(args.decision_payload) !== JSON.stringify({
@@ -478,7 +441,88 @@ function parseInteger(value) {
   return Number.isSafeInteger(parsed) && parsed <= 86_400 ? parsed : undefined;
 }
 
+function pendingInteractions(args) {
+  const operation = operations.get(args.operation_id) || operationFromCallLog(args.operation_id);
+  const operationId = scenario === "pending-stale-operation" ? "operation-stale" : args.operation_id;
+  const threadId = scenario === "pending-stale-thread" ? "thread-stale" : operation.threadId || "thread-1";
+  const turnId = scenario === "pending-stale-turn" ? "turn-stale" : operation.turnId || "turn-1";
+  const interactions = [
+    pendingInteraction("interaction-approval", "item/commandExecution/requestApproval", "command_approval", {
+      threadId: "thread-1",
+      turnId: "turn-1"
+    }),
+    pendingInteraction("interaction-input", "item/tool/requestUserInput", "user_input", {
+      threadId: "thread-1",
+      turnId: "turn-1",
+      prompt: "Choose an option.",
+      availableDecisions: [],
+      questions: [{ id: "q-1", question: "Proceed?", isSecret: false, options: ["yes", "no"] }]
+    })
+  ];
+  if (scenario === "pending-unrelated") {
+    interactions.push(pendingInteraction("interaction-foreign", "item/tool/requestUserInput", "user_input", {
+      operationId: "operation-foreign",
+      threadId: "foreign-thread",
+      turnId: "foreign-turn"
+    }));
+  }
+  if (scenario === "pending-ambiguous") {
+    interactions.push(pendingInteraction("interaction-input", "item/tool/requestUserInput", "user_input", {
+      threadId: "thread-1",
+      turnId: "turn-1",
+      prompt: "A conflicting duplicate.",
+      availableDecisions: [],
+      questions: [{ id: "q-1", question: "Different?", isSecret: false, options: ["yes", "no"] }]
+    }));
+  }
+  if (scenario === "pending-malformed") {
+    delete interactions[0].interactionId;
+  }
+  if (scenario === "pending-unsupported-type") {
+    interactions[0].kind = "unsupported_interaction";
+  }
+  if (scenario === "pending-opaque-turn-mismatch") {
+    interactions[0].turnId = "turn-opaque-stale";
+    interactions[0].turn_id = "turn-opaque-stale";
+  }
+  const response = {
+    ok: true,
+    operationId,
+    workflowId: null,
+    threadId,
+    turnId,
+    interactions,
+    returned_count: interactions.length,
+    returnedCount: interactions.length
+  };
+  return response;
+}
+
+function pendingInteraction(interactionId, method, kind, overrides = {}) {
+  return {
+    interaction_id: interactionId,
+    interactionId,
+    ...(overrides.operationId === undefined ? {} : { operationId: overrides.operationId }),
+    method,
+    kind,
+    thread_id: overrides.threadId ?? "thread-1",
+    threadId: overrides.threadId ?? "thread-1",
+    turn_id: overrides.turnId ?? "turn-1",
+    turnId: overrides.turnId ?? "turn-1",
+    status: "pending",
+    terminal: false,
+    prompt: overrides.prompt ?? "Approve the command?",
+    availableDecisions: overrides.availableDecisions ?? [
+      { acceptWithExecpolicyAmendment: { execpolicy_amendment: [] } },
+      "decline"
+    ],
+    questions: overrides.questions ?? [],
+    additiveInteractionField: true
+  };
+}
+
 function validOperation(operationId, clientRequestId) {
+  const pendingBound = scenario.startsWith("pending-");
   return {
     ok: true,
     operationId,
@@ -488,8 +532,8 @@ function validOperation(operationId, clientRequestId) {
     phase: "queued",
     projectId: "canonical-project",
     chatId: null,
-    threadId: null,
-    turnId: null,
+    threadId: pendingBound ? "thread-1" : null,
+    turnId: pendingBound ? "turn-1" : null,
     workflowId: null,
     queueState: {
       queueStatus: "queued",
