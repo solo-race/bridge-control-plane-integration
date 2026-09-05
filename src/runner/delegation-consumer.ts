@@ -3,11 +3,14 @@ import {
   AgentRunnerAttemptSchema,
   DEFAULT_AGENT_RUNNER_MAX_RUNTIME_MS,
   type AgentRunnerAttempt,
+  type AgentRunnerControlPlaneProjection,
   type AgentRunnerControlPlaneState,
+  type AgentRunnerSession,
   type AgentRunnerStatus
 } from "../delegation/artifact-contracts.js";
 import { DelegationAttemptStore } from "../delegation/attempt-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
+import { DelegationInteractionStore } from "../delegation/interaction-store.js";
 import {
   DelegationRunStore,
   type DelegationRunRecord
@@ -16,13 +19,16 @@ import { RunnerLockStore, type RunnerLockOwnership } from "../delegation/runner-
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { RootRegistry } from "../services/root-registry.js";
+import { AgentRunRuntimeReader } from "../services/agent-run-runtime-reader.js";
 import { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
 import type { ControlPlaneOperation } from "./control-plane-contracts.js";
 import {
   validatePendingInteractions,
+  stableInteractionKey,
   type PendingInteractionRejectionReason,
   type ValidatedPendingInteraction
 } from "./pending-interaction-observation.js";
+import { normalizePendingInteractionProjection } from "./question-artifact-projection.js";
 
 export type DelegationRunSelectionInput = {
   repoId: string;
@@ -379,7 +385,7 @@ export class DelegationConsumer {
           status.started_at ?? undefined
         );
         this.rememberBinding(selected.repoId, selected.runId, state);
-        return this.convergeLocalSubmission(selected, status, operation);
+        return this.convergeLocalSubmission(selected, status, operation, adapter);
       }
 
       if (!allowSubmit) {
@@ -418,7 +424,7 @@ export class DelegationConsumer {
         status.started_at ?? undefined
       );
       this.rememberBinding(selected.repoId, selected.runId, state);
-      return this.convergeLocalSubmission(selected, status, operation);
+      return this.convergeLocalSubmission(selected, status, operation, adapter);
     } finally {
       await adapter.close();
     }
@@ -427,8 +433,17 @@ export class DelegationConsumer {
   private async convergeLocalSubmission(
     selected: EligibleDelegationRun,
     status: AgentRunnerStatus,
-    operation: ControlPlaneOperation
+    operation: ControlPlaneOperation,
+    adapter: CodexControlPlaneAdapter
   ): Promise<SubmittedDelegationRun> {
+    const observed = buildSubmittedObservation(selected, status, operation);
+    if (operation.status === "waiting_for_approval") {
+      throw pendingInteractionProjectionInvalid("unsupported_type");
+    }
+    if (operation.status === "waiting_for_user_input") {
+      return await this.projectWaitingForUserInput(observed, adapter);
+    }
+
     const store = new DelegationRunStore(selected.root);
     let nextStatus = status;
     if (status.status === "claimed") {
@@ -516,39 +531,40 @@ export class DelegationConsumer {
     try {
       await connectHealthyAdapter(adapter);
       const operation = await readBoundOperation(adapter, context.binding);
-      let pending;
-      try {
-        pending = await adapter.listPendingInteractions(operation.operationId);
-      } catch (error) {
-        if (isMalformedPendingInteractionResponse(error)) {
-          throw pendingInteractionObservationInvalid("malformed");
-        }
-        throw error;
-      }
+      return await this.readValidatedPendingInteractions(adapter, operation);
+    } finally {
+      await adapter.close();
+    }
+  }
 
-      const validation = validatePendingInteractions({ operation, pending });
-      const rejection = validation.rejections.find(({ disposition }) => disposition !== "unrelated");
-      if (rejection !== undefined) {
-        throw pendingInteractionObservationInvalid(rejection.disposition);
-      }
-      if (validation.operationId === undefined) {
-        throw pendingInteractionObservationInvalid("malformed");
-      }
-      return {
-        operationId: validation.operationId,
-        ...(validation.threadId === undefined ? {} : { threadId: validation.threadId }),
-        ...(validation.turnId === undefined ? {} : { turnId: validation.turnId }),
-        interactions: validation.valid,
-        ignoredUnrelatedCount: validation.rejections.filter(({ disposition }) => disposition === "unrelated").length
-      };
+  async projectPendingInteractions(input: DelegationRunSelectionInput): Promise<SubmittedDelegationRun> {
+    const context = await this.resolveSubmittedObservation(input);
+    const adapter = this.createAdapter(context);
+    try {
+      await connectHealthyAdapter(adapter);
+      const operation = await readBoundOperation(adapter, context.binding);
+      return await this.projectWaitingForUserInput(
+        buildSubmittedObservation(context.selected, context.status, operation),
+        adapter
+      );
     } finally {
       await adapter.close();
     }
   }
 
   async observeAndMapSubmitted(input: DelegationRunSelectionInput): Promise<SubmittedDelegationRun> {
-    const observed = await this.observeSubmitted(input);
-    return (await this.mapObservedOperation(observed)).observed;
+    const context = await this.resolveSubmittedObservation(input);
+    const adapter = this.createAdapter(context);
+    try {
+      await connectHealthyAdapter(adapter);
+      const operation = await readBoundOperation(adapter, context.binding);
+      return (await this.mapObservedOperation(
+        buildSubmittedObservation(context.selected, context.status, operation),
+        adapter
+      )).observed;
+    } finally {
+      await adapter.close();
+    }
   }
 
   async pollSubmitted(input: DelegationRunSelectionInput): Promise<PolledDelegationRun> {
@@ -567,7 +583,8 @@ export class DelegationConsumer {
       observations += 1;
 
       let mapped = await this.mapObservedOperation(
-        buildSubmittedObservation(context.selected, status, operation)
+        buildSubmittedObservation(context.selected, status, operation),
+        adapter
       );
       let observed = mapped.observed;
       status = observed.status;
@@ -601,7 +618,8 @@ export class DelegationConsumer {
         operation = await readBoundOperation(adapter, context.binding);
         observations += 1;
         mapped = await this.mapObservedOperation(
-          buildSubmittedObservation(context.selected, status, operation)
+          buildSubmittedObservation(context.selected, status, operation),
+          adapter
         );
         observed = mapped.observed;
         status = observed.status;
@@ -667,8 +685,237 @@ export class DelegationConsumer {
     });
   }
 
-  private async mapObservedOperation(observed: SubmittedDelegationRun): Promise<MappedObservation> {
-    await this.cacheExternalStatus(observed);
+  private async projectWaitingForUserInput(
+    observed: SubmittedDelegationRun,
+    adapter: CodexControlPlaneAdapter
+  ): Promise<SubmittedDelegationRun> {
+    if (observed.operation.status === "waiting_for_approval") {
+      throw pendingInteractionProjectionInvalid("unsupported_type");
+    }
+    const validation = await this.readValidatedPendingInteractions(adapter, observed.operation);
+    const supported = validation.interactions
+      .filter((interaction) => interaction.interactionType === "user_input")
+      .sort((left, right) => stablePendingInteractionOrder(left, right));
+    const interactionStore = new DelegationInteractionStore(observed.root);
+    const state = await new ControlPlaneStateStore(observed.root).read(observed.repoId, observed.runId);
+    const previous = state?.projection;
+    const existingSession = await interactionStore.readSession(observed.repoId, observed.runId);
+    if (previous !== undefined) {
+      const previousCandidate = supported.find((candidate) =>
+        sameInteractionProjectionBinding(previous, candidate)
+      );
+      if (previousCandidate === undefined) {
+        throw pendingInteractionProjectionInvalid("projection_binding_missing");
+      }
+      return this.projectInteraction(observed, previousCandidate);
+    }
+    if (existingSession !== undefined && existingSession.turn_index > 0) {
+      throw pendingInteractionProjectionInvalid("projection_binding_missing");
+    }
+    if (supported.length === 0) {
+      throw pendingInteractionProjectionInvalid(
+        validation.interactions.length === 0 ? "missing_user_input" : "unsupported_type"
+      );
+    }
+    return this.projectInteraction(observed, supported[0]!);
+  }
+
+  private async readValidatedPendingInteractions(
+    adapter: CodexControlPlaneAdapter,
+    operation: ControlPlaneOperation
+  ): Promise<PendingInteractionsObservation> {
+    let pending;
+    try {
+      pending = await adapter.listPendingInteractions(operation.operationId);
+    } catch (error) {
+      if (isMalformedPendingInteractionResponse(error)) {
+        throw pendingInteractionObservationInvalid("malformed");
+      }
+      throw error;
+    }
+
+    const validation = validatePendingInteractions({ operation, pending });
+    const rejection = validation.rejections.find(({ disposition }) => disposition !== "unrelated");
+    if (rejection !== undefined) {
+      throw pendingInteractionObservationInvalid(rejection.disposition);
+    }
+    if (validation.operationId === undefined) {
+      throw pendingInteractionObservationInvalid("malformed");
+    }
+    return {
+      operationId: validation.operationId,
+      ...(validation.threadId === undefined ? {} : { threadId: validation.threadId }),
+      ...(validation.turnId === undefined ? {} : { turnId: validation.turnId }),
+      interactions: validation.valid,
+      ignoredUnrelatedCount: validation.rejections.filter(({ disposition }) => disposition === "unrelated").length
+    };
+  }
+
+  private async projectInteraction(
+    observed: SubmittedDelegationRun,
+    interaction: ValidatedPendingInteraction
+  ): Promise<SubmittedDelegationRun> {
+    const stateStore = new ControlPlaneStateStore(observed.root);
+    const interactionStore = new DelegationInteractionStore(observed.root);
+    const state = await stateStore.read(observed.repoId, observed.runId);
+    if (state === undefined || state.operation_id === null) {
+      throw pendingInteractionProjectionInvalid("binding_missing");
+    }
+    const previous = state.projection;
+    const sameBinding = previous !== undefined && sameInteractionProjectionBinding(previous, interaction);
+    const existingSession = await interactionStore.readSession(observed.repoId, observed.runId);
+
+    if (previous !== undefined && !sameBinding) {
+      throw pendingInteractionProjectionInvalid("projection_binding_missing");
+    }
+    if (previous === undefined && existingSession !== undefined) {
+      if (existingSession.turn_index > 0) {
+        throw pendingInteractionProjectionInvalid("projection_binding_missing");
+      }
+    }
+
+    const localTurnIndex = sameBinding
+      ? previous!.turn_index
+      : 1;
+
+    const createdAt = sameBinding ? previous!.created_at : new Date().toISOString();
+    const normalized = normalizePendingInteractionProjection({
+      repo_id: observed.repoId,
+      run_id: observed.runId,
+      turn_index: localTurnIndex,
+      created_at: createdAt,
+      interaction
+    });
+    if (sameBinding && !sameProjection(previous!, normalized.projection)) {
+      throw pendingInteractionProjectionInvalid("projection_changed");
+    }
+
+    const persistedQuestion = await interactionStore.readQuestion(
+      observed.repoId,
+      observed.runId,
+      localTurnIndex
+    );
+    if (persistedQuestion !== undefined && JSON.stringify(persistedQuestion.question) !== JSON.stringify(normalized.question)) {
+      throw pendingInteractionProjectionInvalid("question_conflict");
+    }
+    if (previous === undefined && persistedQuestion !== undefined) {
+      throw pendingInteractionProjectionInvalid("projection_binding_missing");
+    }
+    assertProjectionSessionCompatibility(existingSession, normalized.projection);
+    await this.assertProjectedInputEventState(observed, normalized.projection);
+
+    if (!sameBinding) {
+      await this.refreshOwnedLeaseForObservation(observed);
+      await stateStore.update({
+        repo_id: observed.repoId,
+        run_id: observed.runId,
+        projection: normalized.projection
+      });
+    }
+
+    if (persistedQuestion === undefined) {
+      await this.refreshOwnedLeaseForObservation(observed);
+      await interactionStore.writeQuestion({
+        ...normalized.question,
+        created_at: createdAt
+      });
+    }
+
+    await this.ensureProjectionSession(
+      observed,
+      interactionStore,
+      existingSession,
+      normalized.projection
+    );
+
+    let mapped = observed;
+    if (observed.status.status !== "awaiting_input") {
+      await this.refreshOwnedLeaseForObservation(observed);
+      const status = await new DelegationRunStore(observed.root).writeStatus(
+        buildObservedLifecycleStatus(observed.status, "awaiting_input", new Date().toISOString())
+      );
+      mapped = { ...observed, status };
+    }
+    await this.appendProjectedInputEvent(mapped, normalized.projection, createdAt);
+    return mapped;
+  }
+
+  private async ensureProjectionSession(
+    observed: SubmittedDelegationRun,
+    interactionStore: DelegationInteractionStore,
+    existing: AgentRunnerSession | undefined,
+    projection: AgentRunnerControlPlaneProjection
+  ): Promise<AgentRunnerSession> {
+    if (existing !== undefined) {
+      if (existing.turn_index === projection.turn_index) {
+        return existing;
+      }
+    }
+
+    const warnings: string[] = [];
+    const runtime = await new AgentRunRuntimeReader(observed.root).read(
+      observed.run,
+      observed.status,
+      warnings
+    );
+    const input = {
+      repo_id: observed.repoId,
+      run_id: observed.runId,
+      provider: "codex_app_server" as const,
+      thread_id: projection.thread_id,
+      turn_index: projection.turn_index,
+      active_runtime_ms: runtime.active_runtime_ms,
+      last_consumed_reply_turn_index: existing?.last_consumed_reply_turn_index ?? null,
+      created_at: existing?.created_at ?? projection.created_at,
+      ...(existing?.max_runtime_ms === undefined
+        ? observed.run.runner.max_runtime_ms === undefined
+          ? {}
+          : { max_runtime_ms: observed.run.runner.max_runtime_ms }
+        : { max_runtime_ms: existing.max_runtime_ms })
+    };
+    await this.refreshOwnedLeaseForObservation(observed);
+    return interactionStore.writeSession(input);
+  }
+
+  private async appendProjectedInputEvent(
+    observed: SubmittedDelegationRun,
+    projection: AgentRunnerControlPlaneProjection,
+    timestamp: string
+  ): Promise<void> {
+    const summary = `awaiting_input turn ${projection.turn_index}`;
+    const store = new DelegationRunStore(observed.root);
+    const events = await store.readEvents(observed.runId, observed.repoId);
+    const matching = events.filter((event) => event.event_type === "input_requested" && event.summary === summary);
+    if (matching.length > 1) {
+      throw lifecycleEvidenceInvalid("Duplicate input_requested lifecycle evidence was recorded.");
+    }
+    if (matching.length === 1) return;
+    await this.refreshOwnedLeaseForObservation(observed);
+    await store.appendEvent({
+      repo_id: observed.repoId,
+      run_id: observed.runId,
+      event_type: "input_requested",
+      timestamp,
+      summary
+    });
+  }
+
+  private async assertProjectedInputEventState(
+    observed: SubmittedDelegationRun,
+    projection: AgentRunnerControlPlaneProjection
+  ): Promise<void> {
+    const summary = `awaiting_input turn ${projection.turn_index}`;
+    const events = await new DelegationRunStore(observed.root).readEvents(observed.runId, observed.repoId);
+    const matching = events.filter((event) => event.event_type === "input_requested" && event.summary === summary);
+    if (matching.length > 1) {
+      throw lifecycleEvidenceInvalid("Duplicate input_requested lifecycle evidence was recorded.");
+    }
+  }
+
+  private async mapObservedOperation(
+    observed: SubmittedDelegationRun,
+    adapter: CodexControlPlaneAdapter
+  ): Promise<MappedObservation> {
     switch (observed.operation.status) {
       case "queued":
       case "starting_app_server":
@@ -679,29 +926,35 @@ export class DelegationConsumer {
       case "started":
       case "running":
       case "first_message_received":
+        await this.cacheExternalStatus(observed);
         return { observed };
       case "waiting_for_approval":
-      case "waiting_for_user_input":
-        return {
-          observed: await this.mapObservedLifecycle(observed, "awaiting_input", "input_requested"),
-          stopReason: "awaiting_input"
-        };
+        throw pendingInteractionProjectionInvalid("unsupported_type");
+      case "waiting_for_user_input": {
+        const mapped = await this.projectWaitingForUserInput(observed, adapter);
+        await this.refreshOwnedLeaseForObservation(mapped);
+        await this.cacheExternalStatus(mapped);
+        return { observed: mapped, stopReason: "awaiting_input" };
+      }
       case "failed":
       case "aborted":
       case "interrupted":
       case "orphaned":
       case "unknown_after_app_server_exit":
+        await this.cacheExternalStatus(observed);
         return {
           observed: await this.mapObservedLifecycle(observed, "failed", "failed"),
           stopReason: "failed"
         };
       case "cancelled":
       case "canceled":
+        await this.cacheExternalStatus(observed);
         return {
           observed: await this.mapObservedLifecycle(observed, "canceled", "canceled"),
           stopReason: "canceled"
         };
       case "completed": {
+        await this.cacheExternalStatus(observed);
         const binding = this.submittedOperationBindings.get(ownershipKey(observed.repoId, observed.runId))!;
         if (binding.completionRecorded) {
           return { observed, stopReason: "completed_observed" };
@@ -840,6 +1093,15 @@ export class DelegationConsumer {
     }
     const refreshed = await new RunnerLockStore(selected.root).refresh(existing);
     this.rememberLease(refreshed);
+  }
+
+  private async refreshOwnedLeaseForObservation(observed: SubmittedDelegationRun): Promise<void> {
+    await this.refreshOwnedLease({
+      repoId: observed.repoId,
+      runId: observed.runId,
+      root: observed.root,
+      run: observed.run
+    });
   }
 }
 
@@ -1184,11 +1446,67 @@ function pendingInteractionObservationInvalid(reason: PendingInteractionRejectio
   );
 }
 
+function pendingInteractionProjectionInvalid(reason: string): RepoReaderError {
+  return new RepoReaderError(
+    "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+    "Codex user-input interaction cannot be projected into the Delegation interaction artifacts.",
+    { diagnostics: { category: "question_projection", reason } }
+  );
+}
+
 function isMalformedPendingInteractionResponse(error: unknown): boolean {
   return error instanceof RepoReaderError
     && error.code === "RUNNER_CONTROL_PLANE_RESPONSE_INVALID"
     && error.diagnostics.category === "schema"
     && error.diagnostics.tool === "codex_list_pending_interactions";
+}
+
+function stablePendingInteractionOrder(
+  left: ValidatedPendingInteraction,
+  right: ValidatedPendingInteraction
+): number {
+  return stableInteractionKey(left.identity).localeCompare(stableInteractionKey(right.identity));
+}
+
+function sameInteractionProjectionBinding(
+  projection: AgentRunnerControlPlaneProjection,
+  interaction: ValidatedPendingInteraction
+): boolean {
+  return projection.operation_id === interaction.identity.operationId
+    && projection.thread_id === interaction.identity.threadId
+    && projection.turn_id === interaction.identity.turnId
+    && projection.interaction_id === interaction.identity.interactionId
+    && projection.interaction_type === interaction.interactionType;
+}
+
+function sameProjection(
+  left: AgentRunnerControlPlaneProjection,
+  right: AgentRunnerControlPlaneProjection
+): boolean {
+  return left.operation_id === right.operation_id
+    && left.thread_id === right.thread_id
+    && left.turn_id === right.turn_id
+    && left.interaction_id === right.interaction_id
+    && left.interaction_type === right.interaction_type
+    && left.turn_index === right.turn_index
+    && left.created_at === right.created_at
+    && JSON.stringify(left.questions) === JSON.stringify(right.questions);
+}
+
+function assertProjectionSessionCompatibility(
+  session: AgentRunnerSession | undefined,
+  projection: AgentRunnerControlPlaneProjection
+): void {
+  if (session === undefined) return;
+  if (session.provider !== "codex_app_server") {
+    throw pendingInteractionProjectionInvalid("session_binding_conflict");
+  }
+  if (session.turn_index > projection.turn_index) {
+    throw pendingInteractionProjectionInvalid("session_round_conflict");
+  }
+  if (session.turn_index === projection.turn_index && session.thread_id !== projection.thread_id) {
+    throw pendingInteractionProjectionInvalid("session_binding_conflict");
+  }
 }
 
 function controlPlaneOperationStatusInvalid(): RepoReaderError {

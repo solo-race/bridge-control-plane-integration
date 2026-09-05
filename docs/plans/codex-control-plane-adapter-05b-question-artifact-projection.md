@@ -1,6 +1,6 @@
 # Stage 5B — Question artifact projection
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 
@@ -13,7 +13,7 @@ Stage 5A is complete. Start from `src/runner/pending-interaction-observation.ts`
 ## Implementation steps
 
 1. Define the projection of supported user-input observations into `AgentTurnQuestionSchema` inside `AgentInteractionQuestionSchema`. Apply the existing limits of three questions, eight options per question, bounded text, and 32 local interaction rounds. Reject unrepresentable payloads with a bounded diagnostic; do not truncate questions/options or drop required answers. Reject secret-input requests before creating public artifacts.
-2. Allocate a stable local interaction round, starting at one. Multiple interactions can occur in one upstream turn: do not copy upstream `turnIndex` into artifact filenames. Persist the exact operation/thread/turn/interaction identity and local question-id to upstream question-id mapping privately in `runner.control-plane.json`. Define deterministic ordering for multiple pending interactions and expose one supported interaction at a time; do not merge unrelated reply targets.
+2. Allocate a stable local interaction round, starting at one. Multiple interactions can occur in one upstream turn: preserve the upstream opaque `turnId` only in the private binding and never treat it as the local numeric `turn_index` used in artifact filenames. Persist the exact operation/thread/turn/interaction identity and local question-id to upstream question-id mapping privately in `runner.control-plane.json`. Define deterministic ordering for multiple pending interactions and expose one supported interaction at a time; do not merge unrelated reply targets.
 3. Keep public question/reply schemas unchanged unless a demonstrated requirement needs an explicit contract change. Upstream identifiers and source type belong in the private binding, not new fields in the strict public question schema. Reuse the interaction store's existing question SHA-256 for stale-reply binding; do not add a second question fingerprint or reply hash.
 4. Under the Stage 4 run lease, persist the projection intent with a stable creation timestamp, write the question through the store, and then publish session/status/event evidence for `awaiting_input`. Recovery must reuse the same timestamp and content because question writes are exclusive. Advance runtime accounting at the state boundary without implementing Stage 7 timeout policy.
 

@@ -1,0 +1,451 @@
+import { randomUUID } from "node:crypto";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, test } from "vitest";
+import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
+import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
+import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
+import { runPaths } from "../src/delegation/run-store.js";
+import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { normalizePendingInteractionProjection } from "../src/runner/question-artifact-projection.js";
+import { AgentRunsService } from "../src/services/agent-runs-service.js";
+import { PathSandbox } from "../src/services/path-sandbox.js";
+import { RootRegistry } from "../src/services/root-registry.js";
+import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+
+const fixturePath = fileURLToPath(new URL("./fixtures/fake-control-plane-server.mjs", import.meta.url));
+const consumers: DelegationConsumer[] = [];
+const tempRoots: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(consumers.splice(0).map((consumer) => consumer.close()));
+  await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+describe("DelegationConsumer question projection", () => {
+  test("rejects a local turn index above the contract limit at the normalizer boundary", () => {
+    expect(() => normalizePendingInteractionProjection({
+      repo_id: "fixture",
+      run_id: "2026-09-05T100000Z-projection-index-boundary",
+      turn_index: 33,
+      created_at: "2026-09-05T10:00:00.000Z",
+      interaction: {
+        identity: {
+          operationId: "operation-1",
+          threadId: "thread-1",
+          turnId: "opaque-turn-1",
+          interactionId: "interaction-input"
+        },
+        interactionId: "interaction-input",
+        interactionType: "user_input",
+        status: "pending",
+        terminal: false,
+        prompt: "Proceed?",
+        availableDecisions: [],
+        questions: [{
+          id: "upstream-question-1",
+          question: "Proceed?",
+          isSecret: false,
+          options: ["yes", "no"]
+        }]
+      }
+    })).toThrowError(expect.objectContaining({
+      code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+      diagnostics: {
+        category: "question_projection",
+        reason: "invalid_local_turn_index"
+      }
+    }));
+  });
+
+  test("projects a supported user-input interaction into one immutable question", async () => {
+    const fixture = await createFixture("projection-multi-question");
+    const runId = "2026-09-05T100000Z-projection-one";
+    const consumer = await submit(fixture, runId);
+
+    const observed = await consumer.observeAndMapSubmitted({ repoId: "fixture", runId });
+    const interactionStore = new DelegationInteractionStore(fixture.root);
+    const question = await interactionStore.readQuestion("fixture", runId, 1);
+    const session = await interactionStore.readSession("fixture", runId);
+    const state = await readControlPlaneState(fixture.root, runId);
+
+    expect(observed.status.status).toBe("awaiting_input");
+    expect(question?.question).toMatchObject({
+      schema_version: 1,
+      repo_id: "fixture",
+      run_id: runId,
+      turn_index: 1,
+      questions: [
+        { question_id: "q-1", prompt: "One?", options: ["yes", "no"] },
+        { question_id: "q-2", prompt: "Two?", options: ["left", "right"] },
+        { question_id: "q-3", prompt: "Three?", options: ["a", "b", "c"] }
+      ]
+    });
+    expect(session).toMatchObject({ provider: "codex_app_server", thread_id: "thread-1", turn_index: 1 });
+    expect(state?.projection).toMatchObject({
+      operation_id: "operation-1",
+      thread_id: "thread-1",
+      turn_id: "turn-1",
+      interaction_id: "interaction-input",
+      interaction_type: "user_input",
+      turn_index: 1
+    });
+    expect(JSON.stringify(question)).not.toContain("operation-1");
+    expect(JSON.stringify(question)).not.toContain("thread-1");
+    expect(JSON.stringify(question)).not.toContain("turn-1");
+  });
+
+  test("repeated projection preserves question bytes and lifecycle evidence", async () => {
+    const fixture = await createFixture("projection-valid");
+    const runId = "2026-09-05T100001Z-projection-repeat";
+    const consumer = await submit(fixture, runId);
+    await consumer.observeAndMapSubmitted({ repoId: "fixture", runId });
+    const paths = runPaths(runId);
+    const beforeQuestion = await readFile(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json"), "utf8");
+    const beforeEvents = await readFile(join(fixture.root, paths.events_path), "utf8");
+    const beforeStatus = await readFile(join(fixture.root, paths.status_path), "utf8");
+
+    await consumer.observeAndMapSubmitted({ repoId: "fixture", runId });
+
+    expect(await readFile(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json"), "utf8")).toBe(beforeQuestion);
+    expect(await readFile(join(fixture.root, paths.events_path), "utf8")).toBe(beforeEvents);
+    expect(await readFile(join(fixture.root, paths.status_path), "utf8")).toBe(beforeStatus);
+  });
+
+  test("exposes the projected question without private control-plane metadata", async () => {
+    const fixture = await createFixture("projection-valid");
+    const runId = "2026-09-05T100001Z-projection-public";
+    const consumer = await submit(fixture, runId);
+
+    await consumer.observeAndMapSubmitted({ repoId: "fixture", runId });
+
+    const result = await new AgentRunsService(fixture.root, new PathSandbox(fixture.root)).read({
+      repo_id: "fixture",
+      run_id: runId
+    });
+
+    expect(result.run?.interaction).toMatchObject({
+      status: "awaiting_input",
+      turn_index: 1,
+      questions: [{ question_id: "q-1", prompt: "Proceed?", options: ["yes", "no"] }]
+    });
+    expect(JSON.stringify(result)).not.toContain("operation-1");
+    expect(JSON.stringify(result)).not.toContain("thread-1");
+    expect(JSON.stringify(result)).not.toContain("turn-1");
+    expect(JSON.stringify(result)).not.toContain("upstream");
+  });
+
+  test("selects one stable interaction and does not advance from a local reply", async () => {
+    const fixture = await createFixture("projection-two-interactions");
+    const runId = "2026-09-05T100002Z-projection-two";
+    const consumer = await submit(fixture, runId);
+    await consumer.observeAndMapSubmitted({ repoId: "fixture", runId });
+    const interactionStore = new DelegationInteractionStore(fixture.root);
+    const first = await interactionStore.readQuestion("fixture", runId, 1);
+    if (!first) throw new Error("Expected first projected question.");
+    await interactionStore.writeReply({
+      repo_id: "fixture",
+      run_id: runId,
+      turn_index: 1,
+      question_sha256: first.sha256,
+      answers: [{ question_id: "q-1", answer: "a" }]
+    });
+
+    await expect(consumer.projectPendingInteractions({ repoId: "fixture", runId })).resolves.toMatchObject({
+      status: { status: "awaiting_input" }
+    });
+
+    const second = await interactionStore.readQuestion("fixture", runId, 2);
+    const state = await readControlPlaneState(fixture.root, runId);
+    expect(first.question.questions[0]?.prompt).toBe("First?");
+    expect(second).toBeUndefined();
+    expect(state?.projection).toMatchObject({ interaction_id: "interaction-a", turn_id: "turn-1", turn_index: 1 });
+    expect(await readOptional(join(fixture.root, runPaths(runId).run_dir, "interactions", "turn-0002.question.json"))).toBeUndefined();
+  });
+
+  test.each([
+    ["projection-secret", "secret_question"],
+    ["projection-too-many-questions", "question_limit_exceeded"],
+    ["projection-too-many-options", "option_limit_exceeded"],
+    ["projection-long-question", "invalid_question"],
+    ["projection-missing-id", "missing_upstream_question_id"],
+    ["projection-approval", "unsupported_type"]
+  ] as const)("rejects %s before creating public artifacts", async (scenario, reason) => {
+    const fixture = await createFixture(scenario);
+    const runId = `2026-09-05T10000${3 + [
+      "projection-secret",
+      "projection-too-many-questions",
+      "projection-too-many-options",
+      "projection-long-question",
+      "projection-missing-id",
+      "projection-approval"
+    ].indexOf(scenario)}Z-projection-rejected`;
+    const consumer = await submit(fixture, runId);
+    const beforeStatus = await readOptional(join(fixture.root, runPaths(runId).status_path));
+    const beforeEvents = await readOptional(join(fixture.root, runPaths(runId).events_path));
+    const beforeState = await readOptional(join(fixture.root, runPaths(runId).control_plane_path));
+
+    await expect(consumer.observeAndMapSubmitted({ repoId: "fixture", runId })).rejects.toMatchObject({
+      diagnostics: { category: "question_projection", reason }
+    });
+
+    expect(await readOptional(join(fixture.root, runPaths(runId).status_path))).toBe(beforeStatus);
+    expect(await readOptional(join(fixture.root, runPaths(runId).events_path))).toBe(beforeEvents);
+    const afterState = await readOptional(join(fixture.root, runPaths(runId).control_plane_path));
+    expect(afterState).toBe(beforeState);
+    expect(await readOptional(join(fixture.root, runPaths(runId).run_dir, "interactions", "turn-0001.question.json"))).toBeUndefined();
+  });
+
+  test("does not replace an unresolved question when the pending order changes", async () => {
+    const fixture = await createFixture("projection-two-interactions");
+    const runId = "2026-09-05T100010Z-projection-unresolved";
+    const consumer = await submit(fixture, runId);
+    await consumer.observeAndMapSubmitted({ repoId: "fixture", runId });
+
+    await expect(consumer.projectPendingInteractions({ repoId: "fixture", runId })).resolves.toMatchObject({
+      status: { status: "awaiting_input" }
+    });
+    expect(await new DelegationInteractionStore(fixture.root).readQuestion("fixture", runId, 2)).toBeUndefined();
+  });
+
+  test("does not advance past a reply bound to a stale question hash", async () => {
+    const fixture = await createFixture("projection-two-interactions");
+    const runId = "2026-09-05T100014Z-projection-stale-reply";
+    const consumer = await submit(fixture, runId);
+    const interactions = new DelegationInteractionStore(fixture.root);
+    await consumer.observeAndMapSubmitted({ repoId: "fixture", runId });
+    await interactions.writeReply({
+      repo_id: "fixture",
+      run_id: runId,
+      turn_index: 1,
+      question_sha256: "0".repeat(64),
+      answers: [{ question_id: "q-1", answer: "a" }]
+    });
+
+    await expect(consumer.projectPendingInteractions({ repoId: "fixture", runId })).resolves.toMatchObject({
+      status: { status: "awaiting_input" }
+    });
+    expect(await interactions.readQuestion("fixture", runId, 2)).toBeUndefined();
+    const detail = await new AgentRunsService(fixture.root, new PathSandbox(fixture.root)).read({
+      repo_id: "fixture",
+      run_id: runId
+    });
+    expect(detail.run?.interaction).toBeUndefined();
+  });
+
+  test("fails closed instead of advancing from a historical round-limit session", async () => {
+    const fixture = await createFixture("projection-valid");
+    const runId = "2026-09-05T100015Z-projection-round-limit";
+    const consumer = await submit(fixture, runId);
+    const stateStore = new ControlPlaneStateStore(fixture.root);
+    const interactions = new DelegationInteractionStore(fixture.root);
+    const state = await stateStore.read("fixture", runId);
+    if (!state || state.operation_id === null) throw new Error("Expected a bound operation.");
+    const createdAt = "2026-09-05T10:00:15.000Z";
+    const oldProjection = {
+      operation_id: state.operation_id,
+      thread_id: "thread-1",
+      turn_id: "turn-1",
+      interaction_id: "interaction-old",
+      interaction_type: "user_input" as const,
+      turn_index: 32,
+      created_at: createdAt,
+      questions: [{
+        question_id: "q-1",
+        upstream_question_id: "upstream-old",
+        prompt: "Old?",
+        options: ["old"]
+      }]
+    };
+    await interactions.writeQuestion({
+      repo_id: "fixture",
+      run_id: runId,
+      turn_index: 32,
+      questions: [{ question_id: "q-1", prompt: "Old?", options: ["old"] }],
+      created_at: createdAt
+    });
+    const oldQuestion = await interactions.readQuestion("fixture", runId, 32);
+    if (!oldQuestion) throw new Error("Expected the exhausted question artifact.");
+    await interactions.writeReply({
+      repo_id: "fixture",
+      run_id: runId,
+      turn_index: 32,
+      question_sha256: oldQuestion.sha256,
+      answers: [{ question_id: "q-1", answer: "old" }],
+      created_at: createdAt
+    });
+    await interactions.writeSession({
+      repo_id: "fixture",
+      run_id: runId,
+      provider: "codex_app_server",
+      thread_id: "thread-1",
+      turn_index: 32,
+      active_runtime_ms: 0,
+      last_consumed_reply_turn_index: null,
+      created_at: createdAt
+    });
+    await stateStore.update({ repo_id: "fixture", run_id: runId, projection: oldProjection });
+
+    const beforeState = await readFile(join(fixture.root, runPaths(runId).control_plane_path), "utf8");
+    const beforeEvents = await readFile(join(fixture.root, runPaths(runId).events_path), "utf8");
+    const beforeStatus = await readFile(join(fixture.root, runPaths(runId).status_path), "utf8");
+
+    await expect(consumer.projectPendingInteractions({ repoId: "fixture", runId })).rejects.toMatchObject({
+      diagnostics: { category: "question_projection", reason: "projection_binding_missing" }
+    });
+    expect(await readFile(join(fixture.root, runPaths(runId).control_plane_path), "utf8")).toBe(beforeState);
+    expect(await readFile(join(fixture.root, runPaths(runId).events_path), "utf8")).toBe(beforeEvents);
+    expect(await readFile(join(fixture.root, runPaths(runId).status_path), "utf8")).toBe(beforeStatus);
+    expect(await readOptional(join(fixture.root, runPaths(runId).run_dir, "interactions", "turn-0033.question.json"))).toBeUndefined();
+  });
+
+  test("recovers from each projection write boundary without changing question content", async () => {
+    const fixture = await createFixture("projection-valid");
+    const runId = "2026-09-05T100011Z-projection-boundaries";
+    const consumer = await submit(fixture, runId);
+    const paths = runPaths(runId);
+    const questionPath = join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json");
+    const sessionPath = join(fixture.root, paths.run_dir, "runner.session.json");
+    const statusPath = join(fixture.root, paths.status_path);
+    const eventsPath = join(fixture.root, paths.events_path);
+    const statePath = join(fixture.root, paths.control_plane_path);
+    const runningStatus = await readFile(statusPath, "utf8");
+    const runningEvents = await readFile(eventsPath, "utf8");
+
+    await consumer.observeAndMapSubmitted({ repoId: "fixture", runId });
+    const projected = {
+      state: await readFile(statePath, "utf8"),
+      question: await readFile(questionPath, "utf8"),
+      session: await readFile(sessionPath, "utf8"),
+      status: await readFile(statusPath, "utf8"),
+      events: await readFile(eventsPath, "utf8")
+    };
+
+    for (const boundary of ["binding", "question", "session", "event"] as const) {
+      await writeFile(statePath, projected.state, "utf8");
+      await writeFile(statusPath, boundary === "event" ? projected.status : runningStatus, "utf8");
+      await writeFile(eventsPath, runningEvents, "utf8");
+      await writeArtifact(questionPath, boundary === "binding" ? undefined : projected.question);
+      await writeArtifact(sessionPath, boundary === "binding" || boundary === "question" ? undefined : projected.session);
+
+      await consumer.projectPendingInteractions({ repoId: "fixture", runId });
+
+      expect(await readFile(questionPath, "utf8")).toBe(projected.question);
+      expect(JSON.parse(await readFile(statePath, "utf8"))).toMatchObject({
+        projection: { turn_index: 1, interaction_id: "interaction-input" }
+      });
+      expect(JSON.parse(await readFile(statusPath, "utf8"))).toMatchObject({ status: "awaiting_input" });
+      expect((await readFile(eventsPath, "utf8")).split(/\r?\n/).filter(Boolean)).toHaveLength(3);
+    }
+  });
+
+  test("does not write projection artifacts after the run lease is lost", async () => {
+    const fixture = await createFixture("projection-valid");
+    const runId = "2026-09-05T100012Z-projection-lease-loss";
+    const consumer = await submit(fixture, runId);
+    const paths = runPaths(runId);
+    const lockPath = join(fixture.root, paths.lock_path);
+    const before = {
+      state: await readOptional(join(fixture.root, paths.control_plane_path)),
+      status: await readOptional(join(fixture.root, paths.status_path)),
+      events: await readOptional(join(fixture.root, paths.events_path)),
+      question: await readOptional(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json")),
+      session: await readOptional(join(fixture.root, paths.run_dir, "runner.session.json"))
+    };
+    const foreignLock = JSON.parse(await readFile(lockPath, "utf8")) as Record<string, unknown>;
+    foreignLock.owner_id = "foreign-consumer";
+    foreignLock.lease_token = randomUUID();
+    foreignLock.updated_at = new Date().toISOString();
+    await writeFile(lockPath, `${JSON.stringify(foreignLock)}\n`, "utf8");
+
+    await expect(consumer.projectPendingInteractions({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_LOCK_LOST"
+    });
+
+    expect({
+      state: await readOptional(join(fixture.root, paths.control_plane_path)),
+      status: await readOptional(join(fixture.root, paths.status_path)),
+      events: await readOptional(join(fixture.root, paths.events_path)),
+      question: await readOptional(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json")),
+      session: await readOptional(join(fixture.root, paths.run_dir, "runner.session.json"))
+    }).toEqual(before);
+  });
+
+  test("carries settled start runtime into the first projected session", async () => {
+    const fixture = await createFixture("projection-valid");
+    const runId = "2026-09-05T100013Z-projection-runtime";
+    const consumer = await submit(fixture, runId);
+    await new DelegationAttemptStore(fixture.root).write({
+      repo_id: "fixture",
+      run_id: runId,
+      provider: "codex_app_server",
+      operation: "start",
+      turn_index: 0,
+      state: "settled",
+      started_at: "2026-09-05T09:00:00.000Z",
+      updated_at: "2026-09-05T09:15:00.000Z"
+    });
+
+    await consumer.projectPendingInteractions({ repoId: "fixture", runId });
+
+    const session = await new DelegationInteractionStore(fixture.root).readSession("fixture", runId);
+    expect(session?.active_runtime_ms).toBeGreaterThan(0);
+    expect(session?.active_runtime_ms).toBeLessThanOrEqual(900_000);
+  });
+});
+
+async function createFixture(scenario: string): Promise<{
+  root: string;
+  registry: RootRegistry;
+  executablePath: string;
+}> {
+  const tempRoot = await mkdtemp(join(tmpdir(), "delegation-consumer-projection-"));
+  tempRoots.push(tempRoot);
+  const root = join(tempRoot, "approved repo");
+  await mkdir(root, { recursive: true });
+  const registry = await RootRegistry.fromConfig({ repos: [{ repo_id: "fixture", display_name: "Projection fixture", root }] });
+  const executablePath = join(tempRoot, `fake-control-plane-${scenario}.cmd`);
+  const callLogPath = join(tempRoot, `fake-control-plane-${scenario}.calls.jsonl`);
+  const launchLogPath = join(tempRoot, `fake-control-plane-${scenario}.launches`);
+  const script = [
+    "@echo off",
+    `set "FAKE_CONTROL_PLANE_SCENARIO=${scenario}"`,
+    `set "FAKE_CONTROL_PLANE_CALL_LOG=${callLogPath}"`,
+    `set "FAKE_CONTROL_PLANE_LAUNCH_LOG=${launchLogPath}"`,
+    `"${process.execPath}" "${fixturePath}"`
+  ].join("\r\n");
+  await writeFile(executablePath, `${script}\r\n`, "utf8");
+  return { root, registry, executablePath };
+}
+
+async function submit(fixture: { root: string; registry: RootRegistry; executablePath: string }, runId: string): Promise<DelegationConsumer> {
+  await writeQueuedV3Run(fixture.root, runId, { runner: "codex_app_server" });
+  const consumer = new DelegationConsumer({
+    registry: fixture.registry,
+    controlPlane: { executablePath: fixture.executablePath, callTimeoutMs: 5_000 }
+  });
+  consumers.push(consumer);
+  await consumer.claim({ repoId: "fixture", runId });
+  await consumer.submitClaimed({ repoId: "fixture", runId });
+  return consumer;
+}
+
+async function readControlPlaneState(root: string, runId: string) {
+  return new ControlPlaneStateStore(root).read("fixture", runId);
+}
+
+async function readOptional(path: string): Promise<string | undefined> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+async function writeArtifact(path: string, content: string | undefined): Promise<void> {
+  await rm(path, { force: true });
+  if (content !== undefined) await writeFile(path, content, "utf8");
+}

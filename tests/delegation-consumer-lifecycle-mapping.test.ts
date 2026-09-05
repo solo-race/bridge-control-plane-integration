@@ -9,6 +9,7 @@ import {
   type AgentRunnerEvent,
   type AgentRunnerStatus
 } from "../src/delegation/artifact-contracts.js";
+import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
@@ -29,11 +30,6 @@ const ACTIVE_STATUSES = [
   "started",
   "running",
   "first_message_received"
-] as const;
-
-const WAITING_STATUSES = [
-  "waiting_for_approval",
-  "waiting_for_user_input"
 ] as const;
 
 const FAILURE_STATUSES = [
@@ -72,9 +68,9 @@ describe("DelegationConsumer lifecycle mapping", () => {
     expectObservationCalls(await readCalls(fixture.callLogPath), beforeCalls.length);
   });
 
-  test.each(WAITING_STATUSES)("maps upstream %s to awaiting_input once without interaction calls", async (operationStatus) => {
-    const fixture = await createFixture(`operation-status-${operationStatus}`);
-    const runId = runIdFor("waiting", operationStatus);
+  test("projects upstream waiting_for_user_input before publishing awaiting_input", async () => {
+    const fixture = await createFixture("operation-status-waiting_for_user_input");
+    const runId = runIdFor("waiting", "waiting_for_user_input");
     const prepared = await prepareSubmitted(fixture, runId);
     const before = await readStatus(fixture.root, runId);
     const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
@@ -83,18 +79,39 @@ describe("DelegationConsumer lifecycle mapping", () => {
     const observed = await prepared.consumer.observeAndMapSubmitted({ repoId: "fixture", runId });
 
     const after = await readStatus(fixture.root, runId);
-    expect(observed.operation.status).toBe(operationStatus);
+    const question = await new DelegationInteractionStore(fixture.root).readQuestion("fixture", runId, 1);
+    expect(observed.operation.status).toBe("waiting_for_user_input");
     expect(after.status).toBe("awaiting_input");
     expect(after.revision).toBe(before.revision + 1);
     expect(after.completed_at).toBeNull();
     expectPreservedStatusFields(after, before);
+    expect(question?.question.questions).toHaveLength(1);
     expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
       "claimed",
       "started",
       "input_requested"
     ]);
     expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
-    expectObservationCalls(await readCalls(fixture.callLogPath), beforeCalls.length);
+    expect((await readCalls(fixture.callLogPath)).slice(beforeCalls.length).map(({ name }) => name)).toEqual([
+      "codex_health_summary",
+      "codex_get_operation_status",
+      "codex_list_pending_interactions"
+    ]);
+  });
+
+  test("fails closed for upstream approval waits without publishing a question", async () => {
+    const fixture = await createFixture("operation-status-waiting_for_approval");
+    const runId = runIdFor("waiting", "waiting_for_approval");
+    const prepared = await prepareSubmitted(fixture, runId);
+    const beforeLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
+    const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
+
+    await expect(prepared.consumer.observeAndMapSubmitted({ repoId: "fixture", runId })).rejects.toMatchObject({
+      diagnostics: { category: "question_projection", reason: "unsupported_type" }
+    });
+
+    expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toEqual(beforeLifecycle);
+    expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
     expectNoInteractionCalls(await readCalls(fixture.callLogPath));
   });
 

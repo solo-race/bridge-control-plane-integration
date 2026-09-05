@@ -27,7 +27,7 @@ export class DelegationInteractionStore {
 
   async writeSession(input: Omit<AgentRunnerSession, "schema_version" | "updated_at" | "active_runtime_ms"> & { updated_at?: string; active_runtime_ms?: number }): Promise<AgentRunnerSession> {
     await this.assertSafeRunDirectory(input.run_id);
-    await this.assertAbsentOrRegular(sessionPath(input.run_id));
+    await this.assertWritableSessionArtifact(sessionPath(input.run_id));
     const session = AgentRunnerSessionSchema.parse({
       schema_version: 1,
       ...input,
@@ -120,7 +120,7 @@ export class DelegationInteractionStore {
     }
   }
 
-  private async assertAbsentOrRegular(path: string): Promise<void> {
+  private async assertWritableSessionArtifact(path: string): Promise<void> {
     try {
       const stat = await lstat(join(this.root, path));
       if (!stat.isFile() || stat.isSymbolicLink()) throw interactionError("Agent interaction artifact target is unsafe.");

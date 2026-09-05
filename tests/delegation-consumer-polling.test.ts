@@ -141,8 +141,7 @@ describe("DelegationConsumer polling", () => {
       "input_requested"
     ]);
     expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
-    expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2);
-    expectNoInteractionCalls(await readCalls(fixture.callLogPath));
+    expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2, 1);
   });
 
   test("maps starting_thread -> failed with a terminal timestamp", async () => {
@@ -367,12 +366,10 @@ describe("DelegationConsumer polling", () => {
       "input_requested"
     ]);
     expect((await readEvents(fixture.root, runId)).some(({ event_type }) => event_type === "adapter_event")).toBe(false);
-    expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toMatchObject({
-      lock: beforeLifecycle.lock
-    });
+    const afterLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
+    expect(JSON.parse(afterLifecycle.lock!).lease_token).toBe(JSON.parse(beforeLifecycle.lock!).lease_token);
     expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
-    expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2);
-    expectNoInteractionCalls(await readCalls(fixture.callLogPath));
+    expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2, 1);
   });
 
   test("preserves artifact authority for completed and failed observations", async () => {
@@ -564,15 +561,16 @@ async function createFakeExecutable(
   return { executablePath, launchLogPath, callLogPath };
 }
 
-function expectPollCalls(calls: CallLogEntry[], beforeCount: number, statusCount: number): void {
+function expectPollCalls(calls: CallLogEntry[], beforeCount: number, statusCount: number, pendingCount = 0): void {
   const observed = calls.slice(beforeCount);
   expect(observed.map(({ name }) => name)).toEqual([
     "codex_health_summary",
-    ...Array.from({ length: statusCount }, () => "codex_get_operation_status")
+    ...Array.from({ length: statusCount }, () => "codex_get_operation_status"),
+    ...Array.from({ length: pendingCount }, () => "codex_list_pending_interactions")
   ]);
   expect(observed.some(({ name }) => name === "codex_preflight_project_run")).toBe(false);
   expect(observed.some(({ name }) => name === "codex_submit_task")).toBe(false);
-  expectNoInteractionCalls(observed);
+  if (pendingCount === 0) expectNoInteractionCalls(observed);
 }
 
 function expectNoInteractionCalls(calls: CallLogEntry[]): void {

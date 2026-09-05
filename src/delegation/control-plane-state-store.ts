@@ -8,6 +8,7 @@ import {
   AgentRunnerRunIdSchema,
   type AgentRunnerControlPlaneState
 } from "./artifact-contracts.js";
+import type { AgentRunnerControlPlaneProjection } from "./artifact-contracts.js";
 import { assertSafeRunDirectory, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 import { runPaths } from "./run-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
@@ -38,7 +39,7 @@ type ControlPlaneUpdateMutexHandle = {
 
 type ControlPlaneMutableFields = Pick<
   AgentRunnerControlPlaneState,
-  "operation_id" | "project_id" | "last_external_status"
+  "operation_id" | "project_id" | "last_external_status" | "projection"
 >;
 
 export type ControlPlaneStateCreateInput = Partial<ControlPlaneMutableFields> & {
@@ -171,6 +172,7 @@ export class ControlPlaneStateStore {
       operation_id: input.operation_id ?? null,
       project_id: input.project_id ?? null,
       last_external_status: input.last_external_status ?? null,
+      ...(input.projection === undefined ? {} : { projection: input.projection }),
       created_at: createdAt,
       updated_at: updatedAt
     });
@@ -606,17 +608,46 @@ function assertMonotonicBinding(
   if (!isMonotonicNullableBinding(current.project_id, next.project_id)) {
     throw invalidState("Control-plane project_id cannot be cleared or changed.");
   }
+  if (!isMonotonicProjection(current.projection, next.projection)) {
+    throw invalidState("Control-plane projection binding cannot be cleared or changed.");
+  }
 }
 
 function isMonotonicNullableBinding(previous: string | null, next: string | null): boolean {
   return previous === null ? true : next === previous;
 }
 
+function isMonotonicProjection(
+  previous: AgentRunnerControlPlaneProjection | undefined,
+  next: AgentRunnerControlPlaneProjection | undefined
+): boolean {
+  if (previous === undefined) return true;
+  if (next === undefined) return false;
+  if (sameProjection(previous, next)) return true;
+  return next.operation_id === previous.operation_id
+    && next.turn_index > previous.turn_index;
+}
+
+function sameProjection(
+  previous: AgentRunnerControlPlaneProjection,
+  next: AgentRunnerControlPlaneProjection
+): boolean {
+  return previous.operation_id === next.operation_id
+    && previous.thread_id === next.thread_id
+    && previous.turn_id === next.turn_id
+    && previous.interaction_id === next.interaction_id
+    && previous.interaction_type === next.interaction_type
+    && previous.turn_index === next.turn_index
+    && previous.created_at === next.created_at
+    && JSON.stringify(previous.questions) === JSON.stringify(next.questions);
+}
+
 function pickMutableFields(input: ControlPlaneStateUpdateInput): Partial<ControlPlaneMutableFields> {
   return {
     ...(input.operation_id === undefined ? {} : { operation_id: input.operation_id }),
     ...(input.project_id === undefined ? {} : { project_id: input.project_id }),
-    ...(input.last_external_status === undefined ? {} : { last_external_status: input.last_external_status })
+    ...(input.last_external_status === undefined ? {} : { last_external_status: input.last_external_status }),
+    ...(input.projection === undefined ? {} : { projection: input.projection })
   };
 }
 
@@ -634,6 +665,7 @@ const CREATE_FIELDS = new Set([
   "operation_id",
   "project_id",
   "last_external_status",
+  "projection",
   "created_at",
   "updated_at"
 ]);
@@ -648,6 +680,7 @@ const UPDATE_FIELDS = new Set([
   "operation_id",
   "project_id",
   "last_external_status",
+  "projection",
   "created_at",
   "updated_at"
 ]);

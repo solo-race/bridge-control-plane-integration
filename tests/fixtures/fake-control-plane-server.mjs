@@ -351,6 +351,9 @@ function countCalls(name) {
 }
 
 function operationStatusForScenario(value) {
+  if (value === "projection-approval") return "waiting_for_approval";
+  if (value.startsWith("projection-")) return "waiting_for_user_input";
+  if (value.startsWith("approval-")) return "waiting_for_approval";
   const prefix = "operation-status-";
   if (!value.startsWith(prefix)) return undefined;
   const status = value.slice(prefix.length);
@@ -407,8 +410,11 @@ function configuredOperationResponseVariant(operationId) {
 }
 
 function operationWithStatus(operation, status) {
+  const waiting = status === "waiting_for_user_input" || status === "waiting_for_approval";
   return {
     ...operation,
+    threadId: waiting ? operation.threadId || "thread-1" : operation.threadId,
+    turnId: waiting ? operation.turnId || "turn-1" : operation.turnId,
     status,
     phase: status,
     nextRecommendedAction: status === "completed" ? "none" : "observe_operation",
@@ -459,6 +465,69 @@ function pendingInteractions(args) {
       questions: [{ id: "q-1", question: "Proceed?", isSecret: false, options: ["yes", "no"] }]
     })
   ];
+  if (scenario === "projection-two-interactions") {
+    interactions.splice(0, interactions.length,
+      pendingInteraction("interaction-b", "item/tool/requestUserInput", "user_input", {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        prompt: "Second interaction.",
+        availableDecisions: [],
+        questions: [{ id: "upstream-b", question: "Second?", isSecret: false, options: ["b"] }]
+      }),
+      pendingInteraction("interaction-a", "item/tool/requestUserInput", "user_input", {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        prompt: "First interaction.",
+        availableDecisions: [],
+        questions: [{ id: "upstream-a", question: "First?", isSecret: false, options: ["a"] }]
+      })
+    );
+  }
+  if (scenario === "projection-multi-question") {
+    interactions[1].questions = [
+      { id: "upstream-1", question: "One?", isSecret: false, options: ["yes", "no"] },
+      { id: "upstream-2", question: "Two?", isSecret: false, options: ["left", "right"] },
+      { id: "upstream-3", question: "Three?", isSecret: false, options: ["a", "b", "c"] }
+    ];
+  }
+  if (scenario === "projection-secret") {
+    interactions[1].questions = [{ id: "secret", question: "Secret?", isSecret: true, options: [] }];
+  }
+  if (scenario === "projection-too-many-questions") {
+    interactions[1].questions = [1, 2, 3, 4].map((index) => ({
+      id: `upstream-${index}`,
+      question: `Question ${index}?`,
+      isSecret: false,
+      options: []
+    }));
+  }
+  if (scenario === "projection-too-many-options") {
+    interactions[1].questions = [{
+      id: "upstream-options",
+      question: "Pick one.",
+      isSecret: false,
+      options: ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    }];
+  }
+  if (scenario === "projection-long-question") {
+    interactions[1].questions = [{
+      id: "upstream-long",
+      question: "x".repeat(2_001),
+      isSecret: false,
+      options: []
+    }];
+  }
+  if (scenario === "projection-missing-id") {
+    interactions[1].questions = [{ id: null, question: "Missing id?", isSecret: false, options: [] }];
+  }
+  if (scenario === "projection-approval") {
+    interactions.splice(0, interactions.length,
+      pendingInteraction("interaction-approval", "item/commandExecution/requestApproval", "command_approval", {
+        threadId: "thread-1",
+        turnId: "turn-1"
+      })
+    );
+  }
   if (scenario === "pending-unrelated") {
     interactions.push(pendingInteraction("interaction-foreign", "item/tool/requestUserInput", "user_input", {
       operationId: "operation-foreign",
@@ -522,7 +591,10 @@ function pendingInteraction(interactionId, method, kind, overrides = {}) {
 }
 
 function validOperation(operationId, clientRequestId) {
-  const pendingBound = scenario.startsWith("pending-");
+  const pendingBound = scenario.startsWith("pending-")
+    || scenario.startsWith("projection-")
+    || scenario.startsWith("approval-")
+    || scenario === "operation-status-waiting_for_user_input";
   return {
     ok: true,
     operationId,

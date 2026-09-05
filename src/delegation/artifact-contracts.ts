@@ -277,6 +277,30 @@ const BoundedControlPlaneIdentitySchema = z.string()
   .max(1_024)
   .refine((value) => !/[\0\r\n]/.test(value), "Control-plane ids must not contain control characters.");
 
+const AgentRunnerControlPlaneProjectionQuestionSchema = AgentTurnQuestionSchema.extend({
+  upstream_question_id: BoundedControlPlaneIdentitySchema
+}).strict();
+
+export const AgentRunnerControlPlaneProjectionSchema = z.object({
+  operation_id: BoundedControlPlaneIdentitySchema,
+  thread_id: BoundedControlPlaneIdentitySchema,
+  turn_id: BoundedControlPlaneIdentitySchema,
+  interaction_id: BoundedControlPlaneIdentitySchema,
+  interaction_type: z.literal("user_input"),
+  turn_index: z.number().int().min(1).max(32),
+  created_at: BoundedIsoTimestampSchema,
+  questions: z.array(AgentRunnerControlPlaneProjectionQuestionSchema).min(1).max(3)
+}).strict().superRefine((value, context) => {
+  const localIds = value.questions.map(({ question_id }) => question_id);
+  const upstreamIds = value.questions.map(({ upstream_question_id }) => upstream_question_id);
+  if (new Set(localIds).size !== localIds.length) {
+    context.addIssue({ code: "custom", path: ["questions"], message: "Each projected question_id must be unique." });
+  }
+  if (new Set(upstreamIds).size !== upstreamIds.length) {
+    context.addIssue({ code: "custom", path: ["questions"], message: "Each upstream_question_id must be unique." });
+  }
+});
+
 export const AgentRunnerControlPlaneStateSchema = z.object({
   schema_version: z.literal(1),
   repo_id: BoundedControlPlaneRepositoryIdSchema,
@@ -287,6 +311,7 @@ export const AgentRunnerControlPlaneStateSchema = z.object({
   operation_id: BoundedControlPlaneIdentitySchema.nullable(),
   project_id: BoundedControlPlaneIdentitySchema.nullable(),
   last_external_status: ControlPlaneOperationStatusValueSchema.nullable(),
+  projection: AgentRunnerControlPlaneProjectionSchema.optional(),
   created_at: BoundedIsoTimestampSchema,
   updated_at: BoundedIsoTimestampSchema
 }).strict().superRefine((value, context) => {
@@ -296,6 +321,13 @@ export const AgentRunnerControlPlaneStateSchema = z.object({
       code: "custom",
       path: ["client_request_id"],
       message: "Control-plane client_request_id does not match the repository and run identity."
+    });
+  }
+  if (value.projection !== undefined && value.projection.operation_id !== value.operation_id) {
+    context.addIssue({
+      code: "custom",
+      path: ["projection", "operation_id"],
+      message: "Control-plane projection operation_id must match the bound operation."
     });
   }
 });
@@ -310,6 +342,7 @@ export type AgentRunnerEvent = z.infer<typeof AgentRunnerEventSchema>;
 export type AgentRunnerEventInput = z.input<typeof AgentRunnerEventSchema>;
 export type AgentRunnerEventType = z.infer<typeof AgentRunnerEventTypeSchema>;
 export type AgentRunnerLock = z.infer<typeof AgentRunnerLockSchema>;
+export type AgentRunnerControlPlaneProjection = z.infer<typeof AgentRunnerControlPlaneProjectionSchema>;
 export type AgentRunnerControlPlaneState = z.infer<typeof AgentRunnerControlPlaneStateSchema>;
 export type AgentTurnOutcome = z.infer<typeof AgentTurnOutcomeSchema>;
 export type AgentTurnQuestion = z.infer<typeof AgentTurnQuestionSchema>;

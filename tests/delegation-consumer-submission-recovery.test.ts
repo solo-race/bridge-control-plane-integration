@@ -276,7 +276,7 @@ describe("DelegationConsumer submission recovery", () => {
     expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task")).toHaveLength(1);
   });
 
-  test("appends separate input_requested events instead of globally deduplicating lifecycle events", async () => {
+  test("does not duplicate input_requested events during repeated projection", async () => {
     const fixture = await createFixture("operation-status-waiting_for_user_input");
     const runId = "2026-08-28T140027Z-input-events";
     const owner = await submitOnce(fixture, runId);
@@ -286,7 +286,7 @@ describe("DelegationConsumer submission recovery", () => {
 
     expect(first.status.status).toBe("awaiting_input");
     expect(second.status.status).toBe("awaiting_input");
-    expect((await readEvents(fixture.root, runId)).filter(({ event_type }) => event_type === "input_requested")).toHaveLength(2);
+    expect((await readEvents(fixture.root, runId)).filter(({ event_type }) => event_type === "input_requested")).toHaveLength(1);
     expect((await readStatus(fixture.root, runId)).revision).toBe(first.status.revision);
   });
 
