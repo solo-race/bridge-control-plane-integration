@@ -8,6 +8,7 @@ const INTERNAL_RUN_FILES = new Set([
   "runner.lock.json",
   "runner.lock.json.replace",
   "runner.control-plane.json",
+  "runner.answer-delivery.json",
   "review.json",
   "review-gate.json"
 ]);

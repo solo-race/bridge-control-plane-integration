@@ -189,6 +189,8 @@ const StructuredApprovalDecisionSchema = z.record(
   .refine((value) => JSON.stringify(value).length <= 20_000, "A structured approval decision is too large.");
 const AvailableApprovalDecisionSchema = z.union([ScalarApprovalDecisionSchema, StructuredApprovalDecisionSchema]);
 
+const PendingInteractionStatusSchema = z.enum(["pending", "answered", "auto_declined", "expired", "failed", "orphaned_after_app_server_exit"]);
+
 const PendingInteractionSchema = z.object({
   interactionId: BoundedIdSchema,
   operationId: BoundedIdSchema.optional(),
@@ -198,7 +200,7 @@ const PendingInteractionSchema = z.object({
   threadId: NullableIdSchema,
   turnId: NullableIdSchema.optional(),
   turn_id: OptionalTurnIdAliasSchema,
-  status: z.enum(["pending", "answered", "auto_declined", "expired", "failed", "orphaned_after_app_server_exit"]),
+  status: PendingInteractionStatusSchema,
   terminal: z.boolean(),
   prompt: BoundedTextSchema,
   availableDecisions: z.array(AvailableApprovalDecisionSchema).max(50).nullable().optional(),
@@ -301,6 +303,19 @@ export const ControlPlanePendingInteractionsResponseSchema = z.object({
   returnedCount: value.returnedCount
 }));
 
+/**
+ * The answer tool acknowledges by returning the answered interaction itself.
+ * This is deliberately distinct from the worker-command acknowledgement used
+ * by interrupt: an answer response carries no command id or idempotency key.
+ */
+export const ControlPlaneAnswerAcknowledgementSchema = z.object({
+  ok: z.literal(true),
+  answered: z.literal(true),
+  interaction: PendingInteractionSchema,
+  response: z.unknown().optional(),
+  responseRedacted: z.boolean()
+}).passthrough();
+
 export const ControlPlaneInteractionAnswerSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("approval"),
@@ -366,3 +381,5 @@ export type ControlPlanePendingInteractions = z.infer<typeof ControlPlanePending
 export type ControlPlanePendingInteraction = ControlPlanePendingInteractions["interactions"][number];
 export type ControlPlaneInteractionAnswer = z.input<typeof ControlPlaneInteractionAnswerSchema>;
 export type ControlPlaneCommandAck = z.infer<typeof ControlPlaneCommandAckSchema>;
+export type ControlPlaneAnswerAcknowledgement = z.infer<typeof ControlPlaneAnswerAcknowledgementSchema>;
+export type ControlPlaneAnswerResponse = ControlPlaneAnswerAcknowledgement | ControlPlaneCommandAck;

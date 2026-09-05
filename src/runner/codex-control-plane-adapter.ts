@@ -6,6 +6,7 @@ import { runPaths } from "../delegation/run-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { ControlPlaneClient } from "./control-plane-client.js";
 import {
+  ControlPlaneAnswerAcknowledgementSchema,
   ControlPlaneCommandAckSchema,
   ControlPlaneHealthResponseSchema,
   ControlPlaneInteractionAnswerSchema,
@@ -13,6 +14,7 @@ import {
   ControlPlanePendingInteractionsResponseSchema,
   ControlPlanePreflightResponseSchema,
   type ControlPlaneCommandAck,
+  type ControlPlaneAnswerResponse,
   type ControlPlaneHealth,
   type ControlPlaneInteractionAnswer,
   type ControlPlaneOperation,
@@ -95,14 +97,17 @@ export class CodexControlPlaneAdapter {
     return response;
   }
 
-  async listPendingInteractions(operationId: string): Promise<ControlPlanePendingInteractions> {
+  async listPendingInteractions(
+    operationId: string,
+    status: "pending" | "answered" = "pending"
+  ): Promise<ControlPlanePendingInteractions> {
     return this.callAndParse("codex_list_pending_interactions", {
       operation_id: parseId(operationId, "operation_id"),
-      status: "pending"
+      status
     }, ControlPlanePendingInteractionsResponseSchema);
   }
 
-  async answerInteraction(input: ControlPlaneInteractionAnswer): Promise<ControlPlaneCommandAck> {
+  async answerInteraction(input: ControlPlaneInteractionAnswer): Promise<ControlPlaneAnswerResponse> {
     const parsed = ControlPlaneInteractionAnswerSchema.safeParse(input);
     if (!parsed.success) {
       throw new RepoReaderError(
@@ -113,7 +118,7 @@ export class CodexControlPlaneAdapter {
     return this.callAndParse(
       "codex_answer_pending_interaction",
       interactionAnswerArguments(parsed.data),
-      ControlPlaneCommandAckSchema
+      ControlPlaneAnswerAcknowledgementSchema.or(ControlPlaneCommandAckSchema)
     );
   }
 

@@ -35,6 +35,8 @@ describe("IgnoreEngine", () => {
     expect(engine.isSensitiveCandidate(`${run}/runner.lock.json.replace`)).toBe(true);
     expect(engine.isSensitiveCandidate(`${run}/runner.control-plane.json`)).toBe(true);
     expect(engine.isSensitiveCandidate(`${run}/runner.control-plane.json.tmp-123-456-abcdef`)).toBe(true);
+    expect(engine.isSensitiveCandidate(`${run}/runner.answer-delivery.json`)).toBe(true);
+    expect(engine.isSensitiveCandidate(`${run}/runner.answer-delivery.json.tmp-123-456-abcdef`)).toBe(true);
     expect(engine.isSensitiveCandidate(`${run}/runner.session.json.tmp-123-456-abcdef`)).toBe(true);
     expect(engine.isSensitiveCandidate(`${run}/interactions/turn-0001.reply.json`)).toBe(true);
     expect(engine.isSensitiveCandidate(`${run.toUpperCase()}/RUNNER.SESSION.JSON`)).toBe(true);
@@ -47,6 +49,8 @@ describe("IgnoreEngine", () => {
     expect(engine.isSensitiveCandidate(`${run}/RUNNER.CONTROL-PLANE.JSON.TMP-123-456-AbCdEf`)).toBe(true);
     expect(engine.isInternalArtifact(`${run}/runner.control-plane.json`)).toBe(true);
     expect(engine.isInternalArtifact(`${run}/runner.control-plane.json.tmp-123-456-abcdef`)).toBe(true);
+    expect(engine.isInternalArtifact(`${run}/runner.answer-delivery.json`)).toBe(true);
+    expect(engine.isInternalArtifact(`${run}/runner.answer-delivery.json.tmp-123-456-abcdef`)).toBe(true);
     expect(engine.isSensitiveCandidate(`${run}/interactions/turn-0001.question.json`)).toBe(false);
     expect(engine.isSensitiveCandidate(`${run}/PROMPT.md`)).toBe(false);
     expect(engine.isSensitiveCandidate(`${run}/RESULT.json`)).toBe(false);

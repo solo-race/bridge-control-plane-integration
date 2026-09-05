@@ -7,7 +7,10 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
-const scenario = process.env.FAKE_CONTROL_PLANE_SCENARIO || "valid";
+const scenarioFilePath = process.env.FAKE_CONTROL_PLANE_SCENARIO_FILE;
+const scenario = scenarioFilePath && existsSync(scenarioFilePath)
+  ? readFileSync(scenarioFilePath, "utf8").trim() || "valid"
+  : process.env.FAKE_CONTROL_PLANE_SCENARIO || "valid";
 const executionMode = process.env.CODEX_MCP_EXECUTION_MODE;
 const launchLogPath = process.env.FAKE_CONTROL_PLANE_LAUNCH_LOG;
 const callLogPath = process.env.FAKE_CONTROL_PLANE_CALL_LOG;
@@ -16,6 +19,7 @@ const MAX_IDEMPOTENCY_OPERATIONS = 64;
 const MAX_IDEMPOTENCY_STATE_BYTES = 64 * 1024;
 const durableIdempotency = readDurableIdempotencyState(idempotencyStatePath);
 const operations = new Map(durableIdempotency.operations.map((operation) => [operation.operationId, operation]));
+const answeredInteractions = new Map((durableIdempotency.answers || []).map((answer) => [answer.interactionId, answer]));
 let operationSequence = durableIdempotency.operationSequence;
 let lostAckEmitted = durableIdempotency.lostAckEmitted;
 
@@ -171,13 +175,7 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
     case "codex_list_pending_interactions":
       return toolSuccess(pendingInteractions(args));
     case "codex_answer_pending_interaction":
-      if (args.interaction_id === "interaction-approval"
-        && JSON.stringify(args.decision_payload) !== JSON.stringify({
-          acceptWithExecpolicyAmendment: { execpolicy_amendment: ["git status"] }
-        })) {
-        return toolError("INVALID_ARGUMENT", "Structured approval answer was not translated.");
-      }
-      return commandAck(name);
+      return answerPendingInteraction(args);
     case "codex_interrupt_turn":
       return commandAck(name);
     default:
@@ -261,7 +259,7 @@ function submit(args) {
 
 function readDurableIdempotencyState(path) {
   if (!path || !existsSync(path)) {
-    return { operationSequence: 0, lostAckEmitted: false, operations: [] };
+    return { operationSequence: 0, lostAckEmitted: false, operations: [], answers: [] };
   }
   try {
     const raw = readFileSync(path, "utf8");
@@ -281,7 +279,10 @@ function readDurableIdempotencyState(path) {
         ? parsed.operation_sequence
         : 0,
       lostAckEmitted: parsed.lost_ack_emitted === true,
-      operations
+      operations,
+      answers: Array.isArray(parsed.answers)
+        ? parsed.answers.filter((answer) => answer && typeof answer === "object")
+        : []
     };
   } catch (error) {
     throw new Error(`Unable to read fake control-plane idempotency sidecar: ${error.message}`);
@@ -298,7 +299,8 @@ function writeDurableIdempotencyState() {
     schema_version: 1,
     operation_sequence: operationSequence,
     lost_ack_emitted: lostAckEmitted,
-    operations: operationsToPersist
+    operations: operationsToPersist,
+    answers: [...answeredInteractions.values()]
   }, null, 2)}\n`;
   if (Buffer.byteLength(serialized, "utf8") > MAX_IDEMPOTENCY_STATE_BYTES) {
     throw new Error("Fake control-plane idempotency sidecar exceeded its bounded size.");
@@ -354,10 +356,141 @@ function operationStatusForScenario(value) {
   if (value === "projection-approval") return "waiting_for_approval";
   if (value.startsWith("projection-")) return "waiting_for_user_input";
   if (value.startsWith("approval-")) return "waiting_for_approval";
+  if (isAnswerScenario(value)) {
+    if (value === "answer-unsupported" || value === "answer-approval") return "waiting_for_approval";
+    if (answerCompletionScenario(value) && answeredInteractions.size > 0) return "completed";
+    if (value === "answer-next" && answeredInteractions.size > 0) return "waiting_for_user_input";
+    return answeredInteractions.size > 0 ? "running" : "waiting_for_user_input";
+  }
   const prefix = "operation-status-";
   if (!value.startsWith(prefix)) return undefined;
   const status = value.slice(prefix.length);
   return OPERATION_STATUSES.has(status) ? status : undefined;
+}
+
+function answerPendingInteraction(args) {
+  if (!isAnswerScenario(scenario)) {
+    if (args.interaction_id === "interaction-approval"
+      && JSON.stringify(args.decision_payload) !== JSON.stringify({
+        acceptWithExecpolicyAmendment: { execpolicy_amendment: ["git status"] }
+      })) {
+      return toolError("INVALID_ARGUMENT", "Structured approval answer was not translated.");
+    }
+    return commandAck("codex_answer_pending_interaction");
+  }
+
+  const allowedKeys = new Set(["interaction_id", "answers"]);
+  if (Object.keys(args).some((key) => !allowedKeys.has(key))) {
+    return toolError("INVALID_ARGUMENT", "Answer contained unrestricted arguments.");
+  }
+  const interactionId = answerInteractionIdForScenario(scenario);
+  if (args.interaction_id !== interactionId) {
+    return toolError("INVALID_ARGUMENT", "Answer targeted a different interaction.");
+  }
+  if (!args.answers || typeof args.answers !== "object" || Array.isArray(args.answers)) {
+    return toolError("INVALID_ARGUMENT", "User-input answers must be an object.");
+  }
+  if (answeredInteractions.has(interactionId)) {
+    return toolError("PENDING_INTERACTION_UNAVAILABLE", "Pending interaction is no longer answerable.");
+  }
+  const expectedIds = answerQuestionsForScenario(scenario).map(({ id }) => id);
+  const suppliedIds = Object.keys(args.answers).sort();
+  if (JSON.stringify(suppliedIds) !== JSON.stringify([...expectedIds].sort())) {
+    return toolError("INVALID_ARGUMENT", "Answers did not target the current upstream question ids.");
+  }
+
+  // The upstream answer API has no client request id or duplicate-delivery
+  // key. An acknowledgement lost before the upstream side effect remains
+  // intentionally unresolved, so the consumer must not retry it.
+  if (uncertainAnswerScenario(scenario)) {
+    process.exit(23);
+  }
+
+  const response = {
+    answers: Object.fromEntries(Object.entries(args.answers).map(([questionId, value]) => [
+      questionId,
+      { answers: Array.isArray(value) ? value.map(String) : [String(value)] }
+    ]))
+  };
+  const record = {
+    interactionId,
+    operationId: String(args.operation_id || "operation-1"),
+    response
+  };
+  answeredInteractions.set(interactionId, record);
+  writeDurableIdempotencyState();
+
+  if (lostAnswerAckScenario(scenario)) {
+    process.exit(23);
+  }
+
+  return toolSuccess({
+    ok: true,
+    answered: true,
+    interaction: answeredInteraction(interactionId, response),
+    response,
+    responseRedacted: false
+  });
+}
+
+function answeredInteraction(interactionId, response) {
+  const operationId = [...operations.keys()][0] || "operation-1";
+  const interaction = pendingInteraction(
+    interactionId,
+    "item/tool/requestUserInput",
+    "user_input",
+    {
+      operationId,
+      threadId: "thread-1",
+      turnId: "turn-1",
+      prompt: "Proceed?",
+      availableDecisions: [],
+      questions: answerQuestionsForScenario(scenario),
+      status: "answered",
+      terminal: true
+    }
+  );
+  interaction.response = response;
+  interaction.responseRedacted = false;
+  return interaction;
+}
+
+function answerQuestionsForScenario(value) {
+  if (value === "answer-multi") {
+    return [
+      { id: "upstream-q-1", question: "Proceed?", isSecret: false, options: ["yes", "no"] },
+      { id: "upstream-q-2", question: "Which?", isSecret: false, options: ["left", "right"] }
+    ];
+  }
+  return [{ id: "upstream-q-1", question: "Proceed?", isSecret: false, options: ["yes", "no"] }];
+}
+
+function answerCompletionScenario(value) {
+  return value === "answer-completed"
+    || value === "answer-lost-ack-after-upstream-completed";
+}
+
+function answerInteractionIdForScenario(value) {
+  if (value === "answer-unsupported" || value === "answer-approval") return "interaction-approval";
+  if (value === "answer-stale") return "interaction-stale";
+  if (value === "answer-next" && answeredInteractions.has("interaction-input")) return "interaction-next";
+  return "interaction-input";
+}
+
+function isAnswerScenario(value) {
+  return value.startsWith("answer-") || value === "lost-answer-ack";
+}
+
+function lostAnswerAckScenario(value) {
+  return value === "answer-lost-ack-after-upstream"
+    || value === "answer-lost-ack"
+    || value === "lost-answer-ack";
+}
+
+function uncertainAnswerScenario(value) {
+  return value === "answer-uncertain"
+    || value === "answer-lost-ack-before-upstream"
+    || value === "answer-lost-ack-uncertain";
 }
 
 const OPERATION_STATUSES = new Set([
@@ -568,6 +701,58 @@ function pendingInteractions(args) {
     interactions[0].turnId = "turn-opaque-stale";
     interactions[0].turn_id = "turn-opaque-stale";
   }
+  if (isAnswerScenario(scenario)) {
+    if (scenario === "answer-unsupported" || scenario === "answer-approval") {
+      interactions.splice(0, interactions.length,
+        pendingInteraction("interaction-approval", "item/commandExecution/requestApproval", "command_approval", {
+          threadId: "thread-1",
+          turnId: "turn-1"
+        })
+      );
+    } else {
+      interactions.splice(0, interactions.length,
+        pendingInteraction(answerInteractionIdForScenario(scenario), "item/tool/requestUserInput", "user_input", {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          prompt: "Proceed?",
+          availableDecisions: [],
+          questions: answerQuestionsForScenario(scenario)
+        })
+      );
+    }
+
+    const answered = answeredInteractions.get(answerInteractionIdForScenario(scenario));
+    if (args.status === "answered") {
+      interactions.splice(0, interactions.length, ...(answered
+        ? [answeredInteraction(answered.interactionId, answered.response)]
+        : []));
+    } else if (answered) {
+      if (scenario === "answer-next") {
+        interactions.splice(0, interactions.length,
+          pendingInteraction("interaction-next", "item/tool/requestUserInput", "user_input", {
+            threadId: "thread-1",
+            turnId: "turn-1",
+            prompt: "Continue?",
+            availableDecisions: [],
+            questions: [{ id: "upstream-q-2", question: "Continue?", isSecret: false, options: ["yes", "no"] }]
+          })
+        );
+      } else if (answerCompletionScenario(scenario)) {
+        interactions.splice(0, interactions.length);
+      } else {
+        interactions.splice(0, interactions.length);
+      }
+    }
+    if (scenario === "answer-duplicate" && !answered && args.status !== "answered") {
+      interactions.push(pendingInteraction("interaction-input", "item/tool/requestUserInput", "user_input", {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        prompt: "Conflicting duplicate.",
+        availableDecisions: [],
+        questions: answerQuestionsForScenario(scenario)
+      }));
+    }
+  }
   const response = {
     ok: true,
     operationId,
@@ -582,6 +767,7 @@ function pendingInteractions(args) {
 }
 
 function pendingInteraction(interactionId, method, kind, overrides = {}) {
+  const status = overrides.status ?? "pending";
   return {
     interaction_id: interactionId,
     interactionId,
@@ -592,8 +778,8 @@ function pendingInteraction(interactionId, method, kind, overrides = {}) {
     threadId: overrides.threadId ?? "thread-1",
     turn_id: overrides.turnId ?? "turn-1",
     turnId: overrides.turnId ?? "turn-1",
-    status: "pending",
-    terminal: false,
+    status,
+    terminal: overrides.terminal ?? status !== "pending",
     prompt: overrides.prompt ?? "Approve the command?",
     availableDecisions: overrides.availableDecisions ?? [
       { acceptWithExecpolicyAmendment: { execpolicy_amendment: [] } },
@@ -608,6 +794,7 @@ function validOperation(operationId, clientRequestId) {
   const pendingBound = scenario.startsWith("pending-")
     || scenario.startsWith("projection-")
     || scenario.startsWith("approval-")
+    || isAnswerScenario(scenario)
     || scenario === "operation-status-waiting_for_user_input";
   return {
     ok: true,

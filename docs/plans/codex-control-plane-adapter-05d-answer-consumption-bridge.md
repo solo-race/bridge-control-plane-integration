@@ -1,6 +1,6 @@
 # Stage 5D — Answer consumption bridge
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 
