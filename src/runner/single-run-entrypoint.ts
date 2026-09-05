@@ -67,6 +67,33 @@ export async function runSingleDelegation(options: SingleRunOptions): Promise<Si
       submitted = await consumer.reconcileSubmission(input);
     }
 
+    if (submitted.recoveryStopReason === "completed_observed") {
+      const decision = await new ResultFinalizer(submitted.root).finalize(submitted.run);
+      const finalizedStatus = await persistFinalizationDecision({
+        root: submitted.root,
+        run: submitted.run,
+        decision
+      });
+      return {
+        repoId: submitted.repoId,
+        runId: submitted.runId,
+        status: finalizedStatus.status,
+        stopReason: "completed_observed",
+        observations: 1,
+        upstreamStatus: submitted.operation.status
+      };
+    }
+    if (submitted.recoveryStopReason === "failed" || submitted.recoveryStopReason === "canceled") {
+      return {
+        repoId: submitted.repoId,
+        runId: submitted.runId,
+        status: submitted.status.status,
+        stopReason: submitted.recoveryStopReason,
+        observations: 1,
+        upstreamStatus: submitted.operation.status
+      };
+    }
+
     // Interaction-wait state is deliberately bounded here. Stage 5 owns the
     // answer/approval round trip, so do not poll or submit replacement work.
     if (submitted.status.status === "awaiting_input") {

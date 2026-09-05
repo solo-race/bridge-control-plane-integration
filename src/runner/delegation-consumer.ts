@@ -58,6 +58,7 @@ export type SubmittedDelegationRun = {
   run: DelegationRunRecord;
   status: AgentRunnerStatus;
   operation: ControlPlaneOperation;
+  recoveryStopReason?: Exclude<DelegationPollStopReason, "poll_not_recommended" | "runtime_budget_exhausted">;
 };
 
 export type PendingInteractionsObservation = {
@@ -376,8 +377,7 @@ export class DelegationConsumer {
         const binding = bindingFromState(state, expectedProjectId);
         const operation = await readBoundOperation(adapter, binding);
         state = await updateControlPlaneState(stateStore, state, {
-          ...(state.project_id === null ? { project_id: operation.projectId } : {}),
-          last_external_status: operation.status
+          ...(state.project_id === null ? { project_id: operation.projectId } : {})
         });
         await attemptStore.settleStart(
           selected.repoId,
@@ -385,7 +385,15 @@ export class DelegationConsumer {
           status.started_at ?? undefined
         );
         this.rememberBinding(selected.repoId, selected.runId, state);
-        return this.convergeLocalSubmission(selected, status, operation, adapter);
+        const reconciled = await this.convergeLocalSubmission(selected, status, operation, adapter);
+        const latestState = await stateStore.read(selected.repoId, selected.runId);
+        if (latestState !== undefined && latestState.last_external_status !== operation.status) {
+          await this.refreshOwnedLeaseForObservation(reconciled);
+          await updateControlPlaneState(stateStore, latestState, {
+            last_external_status: operation.status
+          });
+        }
+        return reconciled;
       }
 
       if (!allowSubmit) {
@@ -437,6 +445,12 @@ export class DelegationConsumer {
     adapter: CodexControlPlaneAdapter
   ): Promise<SubmittedDelegationRun> {
     const observed = buildSubmittedObservation(selected, status, operation);
+    if (status.status === "awaiting_input") {
+      const mapped = await this.mapObservedOperation(observed, adapter);
+      return mapped.stopReason === undefined
+        ? mapped.observed
+        : { ...mapped.observed, recoveryStopReason: mapped.stopReason };
+    }
     if (operation.status === "waiting_for_approval") {
       throw pendingInteractionProjectionInvalid("unsupported_type");
     }
@@ -704,10 +718,16 @@ export class DelegationConsumer {
       const previousCandidate = supported.find((candidate) =>
         sameInteractionProjectionBinding(previous, candidate)
       );
-      if (previousCandidate === undefined) {
+      if (previousCandidate !== undefined) {
+        return this.projectInteraction(observed, previousCandidate);
+      }
+      const reconciled = observed.status.status === "running"
+        && isAuthoritativeExecutionStatus(state?.last_external_status ?? null)
+        && await this.hasResumeEvidence(observed);
+      if (!reconciled || supported.length === 0) {
         throw pendingInteractionProjectionInvalid("projection_binding_missing");
       }
-      return this.projectInteraction(observed, previousCandidate);
+      return this.projectInteraction(observed, supported[0]!, previous.turn_index + 1);
     }
     if (existingSession !== undefined && existingSession.turn_index > 0) {
       throw pendingInteractionProjectionInvalid("projection_binding_missing");
@@ -753,7 +773,8 @@ export class DelegationConsumer {
 
   private async projectInteraction(
     observed: SubmittedDelegationRun,
-    interaction: ValidatedPendingInteraction
+    interaction: ValidatedPendingInteraction,
+    requestedTurnIndex = 1
   ): Promise<SubmittedDelegationRun> {
     const stateStore = new ControlPlaneStateStore(observed.root);
     const interactionStore = new DelegationInteractionStore(observed.root);
@@ -765,7 +786,10 @@ export class DelegationConsumer {
     const sameBinding = previous !== undefined && sameInteractionProjectionBinding(previous, interaction);
     const existingSession = await interactionStore.readSession(observed.repoId, observed.runId);
 
-    if (previous !== undefined && !sameBinding) {
+    const advancing = previous !== undefined
+      && !sameBinding
+      && requestedTurnIndex === previous.turn_index + 1;
+    if (previous !== undefined && !sameBinding && !advancing) {
       throw pendingInteractionProjectionInvalid("projection_binding_missing");
     }
     if (previous === undefined && existingSession !== undefined) {
@@ -774,9 +798,7 @@ export class DelegationConsumer {
       }
     }
 
-    const localTurnIndex = sameBinding
-      ? previous!.turn_index
-      : 1;
+    const localTurnIndex = sameBinding ? previous!.turn_index : requestedTurnIndex;
 
     const createdAt = sameBinding ? previous!.created_at : new Date().toISOString();
     const normalized = normalizePendingInteractionProjection({
@@ -900,6 +922,11 @@ export class DelegationConsumer {
     });
   }
 
+  private async hasResumeEvidence(observed: SubmittedDelegationRun): Promise<boolean> {
+    const events = await new DelegationRunStore(observed.root).readEvents(observed.runId, observed.repoId);
+    return events.some((event) => event.event_type === "thread_resumed");
+  }
+
   private async assertProjectedInputEventState(
     observed: SubmittedDelegationRun,
     projection: AgentRunnerControlPlaneProjection
@@ -926,6 +953,11 @@ export class DelegationConsumer {
       case "started":
       case "running":
       case "first_message_received":
+        if (observed.status.status === "awaiting_input") {
+          const resumed = await this.mapAwaitingInputToRunning(observed);
+          await this.cacheExternalStatus(resumed);
+          return { observed: resumed };
+        }
         await this.cacheExternalStatus(observed);
         return { observed };
       case "waiting_for_approval":
@@ -941,46 +973,52 @@ export class DelegationConsumer {
       case "interrupted":
       case "orphaned":
       case "unknown_after_app_server_exit":
-        await this.cacheExternalStatus(observed);
-        return {
-          observed: await this.mapObservedLifecycle(observed, "failed", "failed"),
-          stopReason: "failed"
-        };
+        {
+          const mapped = await this.mapObservedLifecycle(observed, "failed", "failed");
+          await this.cacheExternalStatus(mapped);
+          return { observed: mapped, stopReason: "failed" };
+        }
       case "cancelled":
       case "canceled":
-        await this.cacheExternalStatus(observed);
-        return {
-          observed: await this.mapObservedLifecycle(observed, "canceled", "canceled"),
-          stopReason: "canceled"
-        };
+        {
+          const mapped = await this.mapObservedLifecycle(observed, "canceled", "canceled");
+          await this.cacheExternalStatus(mapped);
+          return { observed: mapped, stopReason: "canceled" };
+        }
       case "completed": {
-        await this.cacheExternalStatus(observed);
-        const binding = this.submittedOperationBindings.get(ownershipKey(observed.repoId, observed.runId))!;
+        const recoveringWaiting = observed.status.status === "awaiting_input";
+        const reconciled = recoveringWaiting
+          ? await this.mapAwaitingInputToRunning(observed, false)
+          : observed;
+        if (recoveringWaiting) await this.refreshOwnedLeaseForObservation(reconciled);
+        await this.cacheExternalStatus(reconciled);
+        const binding = this.submittedOperationBindings.get(ownershipKey(reconciled.repoId, reconciled.runId))!;
         if (binding.completionRecorded) {
-          return { observed, stopReason: "completed_observed" };
+          return { observed: reconciled, stopReason: "completed_observed" };
         }
         const timestamp = new Date().toISOString();
-        const store = new DelegationRunStore(observed.root);
-        const completionEvents = (await store.readEvents(observed.runId, observed.repoId)).filter((event) =>
+        const store = new DelegationRunStore(reconciled.root);
+        const completionEvents = (await store.readEvents(reconciled.runId, reconciled.repoId)).filter((event) =>
           event.event_type === "adapter_event"
-          && event.summary === controlPlaneStateSummary(observed.operation)
+          && event.summary === controlPlaneStateSummary(reconciled.operation)
         );
         if (completionEvents.length > 1) {
           throw lifecycleEvidenceInvalid("Duplicate completed control-plane observations were recorded.");
         }
         if (completionEvents.length === 1) {
           binding.completionRecorded = true;
-          return { observed, stopReason: "completed_observed" };
+          return { observed: reconciled, stopReason: "completed_observed" };
         }
+        if (recoveringWaiting) await this.refreshOwnedLeaseForObservation(reconciled);
         await store.appendEvent({
-          repo_id: observed.repoId,
-          run_id: observed.runId,
+          repo_id: reconciled.repoId,
+          run_id: reconciled.runId,
           event_type: "adapter_event",
           timestamp,
-          summary: controlPlaneStateSummary(observed.operation)
+          summary: controlPlaneStateSummary(reconciled.operation)
         });
         binding.completionRecorded = true;
-        return { observed, stopReason: "completed_observed" };
+        return { observed: reconciled, stopReason: "completed_observed" };
       }
       default:
         throw controlPlaneOperationStatusInvalid();
@@ -1005,6 +1043,7 @@ export class DelegationConsumer {
   ): Promise<SubmittedDelegationRun> {
     const store = new DelegationRunStore(observed.root);
     if (observed.status.status === statusValue) {
+      if (observed.status.status === "awaiting_input") await this.refreshOwnedLeaseForObservation(observed);
       await store.appendEvent({
         repo_id: observed.repoId,
         run_id: observed.runId,
@@ -1014,7 +1053,11 @@ export class DelegationConsumer {
       return observed;
     }
     const timestamp = new Date().toISOString();
+    if (observed.status.status === "awaiting_input") await this.refreshOwnedLeaseForObservation(observed);
     const status = await store.writeStatus(buildObservedLifecycleStatus(observed.status, statusValue, timestamp));
+    if (observed.status.status === "awaiting_input") {
+      await this.refreshOwnedLeaseForObservation({ ...observed, status });
+    }
     await store.appendEvent({
       repo_id: observed.repoId,
       run_id: observed.runId,
@@ -1023,6 +1066,30 @@ export class DelegationConsumer {
       summary: controlPlaneStateSummary(observed.operation)
     });
     return { ...observed, status };
+  }
+
+  private async mapAwaitingInputToRunning(
+    observed: SubmittedDelegationRun,
+    appendResumeEvent = true
+  ): Promise<SubmittedDelegationRun> {
+    if (observed.status.status !== "awaiting_input") return observed;
+    const timestamp = new Date().toISOString();
+    await this.refreshOwnedLeaseForObservation(observed);
+    const status = await new DelegationRunStore(observed.root).writeStatus(
+      buildRunningStatus(observed.status, timestamp)
+    );
+    const mapped = { ...observed, status };
+    if (appendResumeEvent) {
+      await this.refreshOwnedLeaseForObservation(mapped);
+      await new DelegationRunStore(observed.root).appendEventIfAbsent({
+        repo_id: observed.repoId,
+        run_id: observed.runId,
+        event_type: "thread_resumed",
+        timestamp,
+        summary: controlPlaneStateSummary(observed.operation)
+      });
+    }
+    return mapped;
   }
 
   async select(input: DelegationRunSelectionInput): Promise<EligibleDelegationRun> {
@@ -1466,6 +1533,23 @@ function stablePendingInteractionOrder(
   right: ValidatedPendingInteraction
 ): number {
   return stableInteractionKey(left.identity).localeCompare(stableInteractionKey(right.identity));
+}
+
+function isAuthoritativeExecutionStatus(status: ControlPlaneOperation["status"] | null): boolean {
+  switch (status) {
+    case "queued":
+    case "starting_app_server":
+    case "starting_thread":
+    case "starting_review":
+    case "starting_turn":
+    case "accepted":
+    case "started":
+    case "running":
+    case "first_message_received":
+      return true;
+    default:
+      return false;
+  }
 }
 
 function sameInteractionProjectionBinding(

@@ -114,6 +114,130 @@ describe("DelegationConsumer question projection", () => {
     expect(await readFile(join(fixture.root, paths.status_path), "utf8")).toBe(beforeStatus);
   });
 
+  test("clean restart reuses the exact projection and question", async () => {
+    const fixture = await createFixture("projection-valid");
+    const runId = "2026-09-05T100001Z-projection-restart";
+    const first = await submit(fixture, runId);
+    await first.observeAndMapSubmitted({ repoId: "fixture", runId });
+    const paths = runPaths(runId);
+    const beforeQuestion = await readFile(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json"), "utf8");
+    const beforeState = await readFile(join(fixture.root, paths.control_plane_path), "utf8");
+    const beforeEvents = await readFile(join(fixture.root, paths.events_path), "utf8");
+    await first.close();
+
+    const restarted = await restartConsumer(fixture);
+    const recovered = await restarted.reconcileSubmission({ repoId: "fixture", runId });
+
+    expect(recovered.status.status).toBe("awaiting_input");
+    expect(await readFile(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json"), "utf8")).toBe(beforeQuestion);
+    expect(await readFile(join(fixture.root, paths.control_plane_path), "utf8")).toBe(beforeState);
+    expect(await readFile(join(fixture.root, paths.events_path), "utf8")).toBe(beforeEvents);
+  });
+
+  test("does not infer consumption when the bound interaction disappears", async () => {
+    const fixture = await createFixture("projection-valid");
+    const runId = "2026-09-05T100001Z-projection-disappeared";
+    const first = await submit(fixture, runId);
+    await first.observeAndMapSubmitted({ repoId: "fixture", runId });
+    const paths = runPaths(runId);
+    const before = {
+      state: await readFile(join(fixture.root, paths.control_plane_path), "utf8"),
+      question: await readFile(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json"), "utf8"),
+      session: await readFile(join(fixture.root, paths.run_dir, "runner.session.json"), "utf8"),
+      status: await readFile(join(fixture.root, paths.status_path), "utf8"),
+      events: await readFile(join(fixture.root, paths.events_path), "utf8")
+    };
+    await first.close();
+    await setScenario(fixture.executablePath, "projection-pending-empty");
+
+    const restarted = await restartConsumer(fixture);
+    await expect(restarted.reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
+      diagnostics: { category: "question_projection", reason: "projection_binding_missing" }
+    });
+    expect({
+      state: await readFile(join(fixture.root, paths.control_plane_path), "utf8"),
+      question: await readFile(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json"), "utf8"),
+      session: await readFile(join(fixture.root, paths.run_dir, "runner.session.json"), "utf8"),
+      status: await readFile(join(fixture.root, paths.status_path), "utf8"),
+      events: await readFile(join(fixture.root, paths.events_path), "utf8")
+    }).toEqual(before);
+  });
+
+  test("does not replace the unresolved projection when a different interaction appears", async () => {
+    const fixture = await createFixture("projection-valid");
+    const runId = "2026-09-05T100001Z-projection-changed";
+    const first = await submit(fixture, runId);
+    await first.observeAndMapSubmitted({ repoId: "fixture", runId });
+    const paths = runPaths(runId);
+    const beforeQuestion = await readFile(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json"), "utf8");
+    await first.close();
+    await setScenario(fixture.executablePath, "projection-different-interaction");
+
+    const restarted = await restartConsumer(fixture);
+    await expect(restarted.reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
+      diagnostics: { category: "question_projection", reason: "projection_binding_missing" }
+    });
+    expect(await readFile(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json"), "utf8")).toBe(beforeQuestion);
+    expect(await readOptional(join(fixture.root, paths.run_dir, "interactions", "turn-0002.question.json"))).toBeUndefined();
+  });
+
+  test("maps authoritative upstream resumption without consuming the local reply", async () => {
+    const fixture = await createFixture("projection-valid");
+    const runId = "2026-09-05T100001Z-projection-resumed";
+    const first = await submit(fixture, runId);
+    await first.observeAndMapSubmitted({ repoId: "fixture", runId });
+    const paths = runPaths(runId);
+    const firstQuestion = await readFile(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json"), "utf8");
+    await first.close();
+    await setScenario(fixture.executablePath, "operation-status-running");
+
+    const restarted = await restartConsumer(fixture);
+    const recovered = await restarted.reconcileSubmission({ repoId: "fixture", runId });
+
+    expect(recovered.status.status).toBe("running");
+    expect((await readEvents(fixture.root, runId)).filter(({ event_type }) => event_type === "thread_resumed")).toHaveLength(1);
+    expect(await new DelegationInteractionStore(fixture.root).readReply("fixture", runId, 1)).toBeUndefined();
+
+    await setScenario(fixture.executablePath, "projection-different-interaction");
+    const next = await restarted.reconcileSubmission({ repoId: "fixture", runId });
+
+    expect(next.status.status).toBe("awaiting_input");
+    expect(JSON.parse(await readFile(join(fixture.root, paths.control_plane_path), "utf8"))).toMatchObject({
+      projection: { interaction_id: "interaction-c", turn_index: 2 }
+    });
+    expect(await readFile(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json"), "utf8")).toBe(firstQuestion);
+    expect(await readOptional(join(fixture.root, paths.run_dir, "interactions", "turn-0002.question.json"))).toBeDefined();
+  });
+
+  test("preserves durable waiting artifacts when observation is temporarily unavailable", async () => {
+    const fixture = await createFixture("projection-valid");
+    const runId = "2026-09-05T100001Z-projection-unavailable";
+    const first = await submit(fixture, runId);
+    await first.observeAndMapSubmitted({ repoId: "fixture", runId });
+    const paths = runPaths(runId);
+    const before = {
+      state: await readFile(join(fixture.root, paths.control_plane_path), "utf8"),
+      question: await readFile(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json"), "utf8"),
+      session: await readFile(join(fixture.root, paths.run_dir, "runner.session.json"), "utf8"),
+      status: await readFile(join(fixture.root, paths.status_path), "utf8"),
+      events: await readFile(join(fixture.root, paths.events_path), "utf8")
+    };
+    await first.close();
+    await setScenario(fixture.executablePath, "broken-health");
+
+    const restarted = await restartConsumer(fixture);
+    await expect(restarted.reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED"
+    });
+    expect({
+      state: await readFile(join(fixture.root, paths.control_plane_path), "utf8"),
+      question: await readFile(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json"), "utf8"),
+      session: await readFile(join(fixture.root, paths.run_dir, "runner.session.json"), "utf8"),
+      status: await readFile(join(fixture.root, paths.status_path), "utf8"),
+      events: await readFile(join(fixture.root, paths.events_path), "utf8")
+    }).toEqual(before);
+  });
+
   test("exposes the projected question without private control-plane metadata", async () => {
     const fixture = await createFixture("projection-valid");
     const runId = "2026-09-05T100001Z-projection-public";
@@ -304,7 +428,7 @@ describe("DelegationConsumer question projection", () => {
   test("recovers from each projection write boundary without changing question content", async () => {
     const fixture = await createFixture("projection-valid");
     const runId = "2026-09-05T100011Z-projection-boundaries";
-    const consumer = await submit(fixture, runId);
+    let consumer = await submit(fixture, runId);
     const paths = runPaths(runId);
     const questionPath = join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json");
     const sessionPath = join(fixture.root, paths.run_dir, "runner.session.json");
@@ -330,7 +454,9 @@ describe("DelegationConsumer question projection", () => {
       await writeArtifact(questionPath, boundary === "binding" ? undefined : projected.question);
       await writeArtifact(sessionPath, boundary === "binding" || boundary === "question" ? undefined : projected.session);
 
-      await consumer.projectPendingInteractions({ repoId: "fixture", runId });
+      await consumer.close();
+      consumer = await restartConsumer(fixture);
+      await consumer.reconcileSubmission({ repoId: "fixture", runId });
 
       expect(await readFile(questionPath, "utf8")).toBe(projected.question);
       expect(JSON.parse(await readFile(statePath, "utf8"))).toMatchObject({
@@ -430,6 +556,31 @@ async function submit(fixture: { root: string; registry: RootRegistry; executabl
   await consumer.claim({ repoId: "fixture", runId });
   await consumer.submitClaimed({ repoId: "fixture", runId });
   return consumer;
+}
+
+async function restartConsumer(fixture: { registry: RootRegistry; executablePath: string }): Promise<DelegationConsumer> {
+  const consumer = new DelegationConsumer({
+    registry: fixture.registry,
+    controlPlane: { executablePath: fixture.executablePath, callTimeoutMs: 5_000 }
+  });
+  consumers.push(consumer);
+  return consumer;
+}
+
+async function setScenario(executablePath: string, scenario: string): Promise<void> {
+  const script = await readFile(executablePath, "utf8");
+  await writeFile(
+    executablePath,
+    script.replace(/FAKE_CONTROL_PLANE_SCENARIO=[^\r\n"]+/, `FAKE_CONTROL_PLANE_SCENARIO=${scenario}`),
+    "utf8"
+  );
+}
+
+async function readEvents(root: string, runId: string): Promise<Array<{ event_type: string }>> {
+  const raw = await readOptional(join(root, runPaths(runId).events_path));
+  return raw === undefined
+    ? []
+    : raw.split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as { event_type: string });
 }
 
 async function readControlPlaneState(root: string, runId: string) {

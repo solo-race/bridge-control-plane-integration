@@ -483,6 +483,20 @@ function pendingInteractions(args) {
       })
     );
   }
+  if (scenario === "projection-different-interaction") {
+    interactions.splice(0, interactions.length,
+      pendingInteraction("interaction-c", "item/tool/requestUserInput", "user_input", {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        prompt: "Changed interaction.",
+        availableDecisions: [],
+        questions: [{ id: "upstream-c", question: "Changed?", isSecret: false, options: ["c"] }]
+      })
+    );
+  }
+  if (scenario === "projection-pending-empty") {
+    interactions.splice(0, interactions.length);
+  }
   if (scenario === "projection-multi-question") {
     interactions[1].questions = [
       { id: "upstream-1", question: "One?", isSecret: false, options: ["yes", "no"] },

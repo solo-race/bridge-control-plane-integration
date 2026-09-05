@@ -1,6 +1,6 @@
 # Stage 5C — Awaiting-input recovery
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

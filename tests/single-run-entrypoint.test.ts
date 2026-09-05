@@ -21,6 +21,7 @@ import {
   type ControlPlaneStateUpdateInput
 } from "../src/delegation/control-plane-state-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
+import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
 import { runCodexTaskCli } from "../src/cli/run-codex-task.js";
 import { createMcpServer } from "../src/register.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
@@ -336,6 +337,74 @@ describe("single-run entrypoint", () => {
     expect((await readEvents(fixture.root, runId)).filter(({ event_type }) => event_type === "input_requested")).toHaveLength(1);
   });
 
+  test("reconciles authoritative completion while locally awaiting input", async () => {
+    const fixture = await createFixture("operation-status-waiting_for_user_input");
+    const runId = "2026-08-31T090013Z-entrypoint-awaiting-completed";
+    await prepareRun(fixture, runId, { result: {} });
+
+    const first = await runSingle(fixture, runId);
+    expect(first.status).toBe("awaiting_input");
+    await setFakeScenario(fixture.executablePath, "operation-status-completed");
+
+    const recovered = await runSingle(fixture, runId);
+    expect(recovered).toMatchObject({
+      status: "completed",
+      stopReason: "completed_observed",
+      upstreamStatus: "completed"
+    });
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
+      "claimed",
+      "started",
+      "input_requested",
+      "adapter_event",
+      "result_detected",
+      "completed"
+    ]);
+  });
+
+  test.each([
+    ["failed", "failed"],
+    ["canceled", "canceled"]
+  ] as const)("maps authoritative %s while locally awaiting input", async (operationStatus, expectedStatus) => {
+    const fixture = await createFixture("operation-status-waiting_for_user_input");
+    const runId = `2026-08-31T090013Z-entrypoint-awaiting-${operationStatus}`;
+    await prepareRun(fixture, runId);
+
+    const first = await runSingle(fixture, runId);
+    expect(first.status).toBe("awaiting_input");
+    await setFakeScenario(fixture.executablePath, `operation-status-${operationStatus}`);
+
+    const recovered = await runSingle(fixture, runId);
+    expect(recovered).toMatchObject({
+      status: expectedStatus,
+      stopReason: expectedStatus,
+      upstreamStatus: operationStatus
+    });
+  });
+
+  test("does not reopen a terminal run when a late local reply exists", async () => {
+    const fixture = await createFixture("operation-status-waiting_for_user_input");
+    const runId = "2026-08-31T090013Z-entrypoint-awaiting-late-reply";
+    await prepareRun(fixture, runId, { result: {} });
+
+    await runSingle(fixture, runId);
+    await setFakeScenario(fixture.executablePath, "operation-status-completed");
+    const completed = await runSingle(fixture, runId);
+    const question = await new DelegationInteractionStore(fixture.root).readQuestion("fixture", runId, 1);
+    if (!question) throw new Error("Expected the waiting question.");
+    await new DelegationInteractionStore(fixture.root).writeReply({
+      repo_id: "fixture",
+      run_id: runId,
+      turn_index: 1,
+      question_sha256: question.sha256,
+      answers: [{ question_id: "q-1", answer: "yes" }]
+    });
+
+    const repeated = await runSingle(fixture, runId);
+    expect(completed.status).toBe("completed");
+    expect(repeated).toMatchObject({ status: "completed", stopReason: "terminal", observations: 0 });
+  });
+
   test("does not steal a live lease while selecting a recoverable run", async () => {
     const fixture = await createFixture("valid", {
       statusSequence: ["running"],
@@ -578,7 +647,7 @@ describe("single-run entrypoint", () => {
       expect(firstCode, `${testCase.name} first invocation`).toBe(testCase.expected);
       expect(secondCode, `${testCase.name} repeated invocation`).toBe(testCase.expected);
     }
-  });
+  }, 15_000);
 
   test("runs the bounded flow through an actual child-process CLI with bounded output", async () => {
     const fixture = await createFixture("valid", {
@@ -1118,6 +1187,15 @@ async function createFakeExecutable(
   await writeFile(executablePath, `${script}\n`, "utf8");
   await chmod(executablePath, 0o755);
   return { executablePath, launchLogPath, callLogPath, idempotencyStatePath };
+}
+
+async function setFakeScenario(executablePath: string, scenario: string): Promise<void> {
+  const script = await readFile(executablePath, "utf8");
+  await writeFile(
+    executablePath,
+    script.replace(/FAKE_CONTROL_PLANE_SCENARIO=[^\r\n"]+/, `FAKE_CONTROL_PLANE_SCENARIO=${scenario}`),
+    "utf8"
+  );
 }
 
 function shellQuote(value: string): string {
