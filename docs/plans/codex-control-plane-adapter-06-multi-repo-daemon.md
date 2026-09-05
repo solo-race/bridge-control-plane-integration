@@ -4,24 +4,30 @@ Status: Planned
 
 ## Goal
 
-Turn the proven single-run consumer into a long-running `gpt-repo-runner` process that discovers eligible queued runs across approved repositories while preserving per-run claims, repository policy, and the upstream control plane's own scheduling authority.
+Discover and progress approved Delegation v3 runs through a bounded long-running local consumer, preserving the proven single-run ownership and recovery flow.
 
-## Implementation scope
+## Preconditions
 
-Add `src/runner/runner-config.ts` and complete `src/runner/main.ts`. Extend project configuration with an optional, schema-validated `delegation_runner` section. Accept only explicit fields such as enabled/provider/executable path, shared runtime references when required, scan/poll intervals, and stale thresholds. Do not accept arbitrary command arrays, arbitrary environment dictionaries, or shell fragments. Require the control-plane executable to be an absolute path and force MCP client execution mode in code.
+Stage 5 has passed its full gate. Stage 4 recovery and Stage 3 verification remain authoritative.
 
-The daemon scans approved repo roots through existing repository configuration and `DelegationRunStore`, selecting only non-terminal v3 queued runs whose requested runner is supported by this deployment. Initially support only `codex_app_server`; preserve other public enum values for protocol compatibility but mark them `blocked_policy` in this deployment rather than silently rerouting them.
+## Architectural boundary
 
-Reuse `DelegationSupervisorStore` to publish bounded heartbeat, readiness, active run, last scan, last claimed run, and warnings. Let the upstream central worker own queue slots, app-server concurrency, and write resource locks; do not build a second scheduler in GPT Repo MCP.
+Keep orchestration in `src/runner/*`; public MCP handlers only expose existing bounded lifecycle evidence. The upstream worker owns execution slots and resource arbitration. This stage uses conservative broad project write locks and does not enable Stage 9 concurrent admission. Daemon stop is not task cancellation.
 
-## Tests
+## Stage sequence
 
-Cover multiple repos, no-work scans, unsupported runners, supervisor heartbeat/revision behavior, degraded upstream health, clean shutdown, and recovery from one repo containing malformed run artifacts without stopping safe repos.
+1. [Stage 6A — Validated configuration and daemon entrypoint](codex-control-plane-adapter-06a-configuration-entrypoint.md).
+2. [Stage 6B — Bounded discovery and recovery selection](codex-control-plane-adapter-06b-discovery-recovery-selection.md).
+3. [Stage 6C — Consumer loop and shutdown lifecycle](codex-control-plane-adapter-06c-consumer-loop-lifecycle.md).
+4. [Stage 6D — Per-repository supervisor evidence](codex-control-plane-adapter-06d-supervisor-observability.md).
+5. [Stage 6E — Daemon integration and closure](codex-control-plane-adapter-06e-daemon-integration-closure.md).
 
-## Acceptance gate
+Implement slices in order; each slice must meet its acceptance gate before the next begins. Each slice inherits this parent’s boundaries. The closure slice runs the relevant test, typecheck, lint and build gates and alone may mark the parent implemented. Planning changes are not implementation evidence.
 
-Starting `gpt-repo-runner` is sufficient to discover and progress eligible queued runs across configured repositories, while `repo_agent_runs` exposes bounded supervisor liveness and run state.
+## Stage-level acceptance gate
+
+Starting the configured daemon progresses approved runs across repositories and reports bounded truthful supervisor state.
 
 ## Non-goals
 
-No parallel resource-key optimization, no OpenCode implementation runner, no automatic worker startup, and no service installer yet.
+No resource-key optimization, OpenCode runner, timeout/cancel redesign, automatic worker startup, or service installation.

@@ -4,26 +4,30 @@ Status: Planned
 
 ## Goal
 
-After correctness and recovery are proven, allow safe concurrent Codex execution where Delegation authorization scopes are demonstrably disjoint, while keeping the upstream control plane as the only runtime scheduler.
+Allow concurrent work only when both upstream lock arbitration and GPT Repo evidence isolation are proven.
 
 ## Preconditions
 
-Stages 1–8 are stable in real use. Duplicate prevention, interaction recovery, timeout handling, and result verification must already be proven; concurrency must not be used to mask slow single-run behavior.
+Stages 1–8 are stable in real use. Same-operation recovery, interaction handling, timeout/cancel and real review must already pass.
 
-## Implementation scope
+## Architectural boundary
 
-Design a deterministic translation from Delegation v3 effective authorization scope to conservative upstream `resource_keys`. Broad scopes, ambiguous globs, repository-wide operations, migrations, generated cross-cutting changes, or tasks with overlapping keys must fall back to the upstream broad project write lock. Never infer narrower authority than the Delegation task grants and never use resource keys to expand writable scope.
+Resource keys are scheduling metadata, never authorization. Upstream remains the sole runtime scheduler. Disjoint writable paths alone do not prove isolated Git baseline, validation, RESULT or review evidence.
 
-Expose only scheduling metadata needed for diagnosis; do not add a second GPT Repo scheduler. The consumer may submit several independently claimed runs, but the upstream control plane remains responsible for global, per-project, per-agent, per-thread slots and resource-lock arbitration. Preserve the initial safe default of one broad write lock when no trustworthy key can be produced.
+## Stage sequence
 
-## Tests
+1. [Stage 9A — Effective scope and upstream lock contract](codex-control-plane-adapter-09a-scope-lock-contract.md).
+2. [Stage 9B — Git and review evidence isolation](codex-control-plane-adapter-09b-git-evidence-isolation.md).
+3. [Stage 9C — Resource-key derivation and submission binding](codex-control-plane-adapter-09c-resource-key-submission.md).
+4. [Stage 9D — Bounded multi-run consumer and recovery](codex-control-plane-adapter-09d-bounded-multi-run-consumer.md).
+5. [Stage 9E — Concurrency proof and closure](codex-control-plane-adapter-09e-concurrency-integration-closure.md).
 
-Cover disjoint path scopes, overlapping scopes, wildcard ambiguity, one broad and one narrow run, lock starvation, restart with multiple operations, and upstream queue pressure. Include an integration test proving that disjoint runs may proceed concurrently while overlapping writes serialize.
+Implement slices in order; each slice must meet its acceptance gate before the next begins. Each slice inherits this parent’s boundaries. The closure slice runs the relevant test, typecheck, lint and build gates and alone may mark the parent implemented. Planning changes are not implementation evidence.
 
-## Acceptance gate
+## Stage-level acceptance gate
 
-Concurrency improves wall-clock throughput for safely disjoint work without changing task authorization, producing duplicate turns, bypassing review, or introducing a second scheduling authority.
+Concurrency improves measured throughput for the proven isolated scope while preserving authorization and evidence guarantees.
 
 ## Non-goals
 
-No speculative parallelism, no model-cost optimizer, no OMP orchestration role, and no automatic decomposition of one Delegation task into multiple root runs.
+No speculative parallelism, second scheduler, model-cost optimizer, OMP orchestration, automatic task decomposition, worktree integration or auto-commit/push.

@@ -4,24 +4,30 @@ Status: Planned
 
 ## Goal
 
-Define deterministic behavior when active execution exceeds its Delegation runtime budget, the user cancels work, the upstream worker becomes unavailable, or the control-plane client encounters recoverable infrastructure failures.
+Make runtime exhaustion, explicit cancellation and infrastructure degradation converge without resetting budgets or duplicating execution.
 
-## Implementation scope
+## Preconditions
 
-Use the existing Delegation runtime-budget helpers and persisted session timing so process restarts cannot reset the requested `max_runtime_ms`. Distinguish active runtime from time spent waiting for human input where the existing contract requires it. When the effective budget is exhausted, issue one bounded upstream interrupt for the bound active turn and converge the GPT Repo run to `timed_out` only after terminal evidence or a bounded uncertainty path.
+Stage 6 is complete; the daemon already resumes Stage 4/5 bindings.
 
-Add controlled cancellation handling for a locally requested cancel signal if the runner process exposes one; do not add a broad arbitrary control tool merely for this stage. Map user cancellation to `canceled`. Treat stale worker health, SQLite busy, client reconnect, and operation-row staleness according to upstream `nextRecommendedAction` or guidance: poll or retry the same stable request identity; never create replacement work while an operation is active or recoverable.
+## Architectural boundary
 
-Infrastructure degradation should normally keep a run claimed, queued, or running with warnings until bounded recovery policy is exhausted. Use `failed` only when execution is terminally failed or identity/recovery confidence is lost.
+GPT Repo owns its lifecycle decisions; upstream owns execution state. A local timeout or cancellation request is not proof that upstream work has stopped. Do not run upstream repair guidance as commands or mutate its database.
 
-## Tests
+## Stage sequence
 
-Cover budget exhaustion, restart during budget accounting, timeout while awaiting user input, interrupt success/failure, upstream state-busy retry, stale worker, lost MCP client, orphan/unknown terminal states, and duplicate-retry prevention.
+1. [Stage 7A — Durable runtime accounting](codex-control-plane-adapter-07a-runtime-accounting.md).
+2. [Stage 7B — Explicit cancel intent and stop reason](codex-control-plane-adapter-07b-cancel-intent-contract.md).
+3. [Stage 7C — Bounded interruption and reconciliation](codex-control-plane-adapter-07c-interrupt-reconciliation.md).
+4. [Stage 7D — Bounded degraded recovery policy](codex-control-plane-adapter-07d-degraded-recovery-policy.md).
+5. [Stage 7E — Recovery integration and closure](codex-control-plane-adapter-07e-recovery-integration-closure.md).
 
-## Acceptance gate
+Implement slices in order; each slice must meet its acceptance gate before the next begins. Each slice inherits this parent’s boundaries. The closure slice runs the relevant test, typecheck, lint and build gates and alone may mark the parent implemented. Planning changes are not implementation evidence.
 
-Every timeout, cancel, and degraded-runtime path converges to a documented GPT Repo lifecycle state without duplicate Codex execution or silent scope expansion.
+## Stage-level acceptance gate
+
+Budgets survive restart; timeout, explicit cancel and outages produce the documented lifecycle without duplicate Codex execution.
 
 ## Non-goals
 
-No upstream database repair, no automatic diagnostic repair actions, no force termination of unrelated Codex turns, and no Windows service installation.
+No upstream database repair, process killing of unrelated turns, automatic diagnostic repair, or Windows service installation.

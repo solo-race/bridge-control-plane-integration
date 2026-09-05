@@ -4,24 +4,30 @@ Status: Planned
 
 ## Goal
 
-Make the completed adapter and consumer usable and supportable on the target Windows environment without turning canonical product documentation into an implementation log.
+Make the proven adapter operable on Windows with a real disposable-repository smoke and accurate setup/recovery instructions.
 
-## Implementation scope
+## Preconditions
 
-Update canonical docs only where behavior has become true: setup for the external control-plane client and separately operated central worker; security boundary between ChatGPT, GPT Repo MCP, the local runner, upstream control plane, Codex, and repository roots; Delegation artifact lifecycle for queued execution; troubleshooting for worker/client health. Keep detailed historical decisions in the stage plans rather than README or architecture prose.
+Stages 1–7 have passed their gates. This stage validates actual runtime integration; missing external prerequisites leave live acceptance unproven.
 
-Add a live-smoke harness or documented script that uses a disposable Git repository and exercises the real path: create a queued Delegation v3 task → runner consumer → upstream client → central worker → Codex app-server → trivial bounded edit → strict RESULT.json → `repo_agent_runs` completion → `repo_codex_review`. Keep this out of ordinary unit CI unless the environment explicitly opts in.
+## Architectural boundary
 
-Define a Windows startup approach for the two long-running processes. Prefer a simple, inspectable Task Scheduler or equivalent local startup recipe. The GPT Repo runner must not own or silently restart the upstream central worker; health checking and operator guidance remain separate.
+The operator runs the upstream worker and GPT Repo runner independently. Startup recipes must not give the runner worker-supervision authority. Runner completion is not the final qualitative product verdict.
 
-## Tests and evidence
+## Stage sequence
 
-Run the repository's ordinary test, typecheck, lint, and build gates plus at least one recorded local live smoke against a disposable repository. Verify restart behavior of both client and worker processes and confirm no secret/provider configuration is copied into GPT Repo artifacts.
+1. [Stage 8A — Operator setup and prerequisites](codex-control-plane-adapter-08a-operator-setup-contract.md).
+2. [Stage 8B — Disposable live-smoke harness](codex-control-plane-adapter-08b-disposable-live-smoke.md).
+3. [Stage 8C — Live execution and restart evidence](codex-control-plane-adapter-08c-live-restart-evidence.md).
+4. [Stage 8D — Inspectable Windows startup recipe](codex-control-plane-adapter-08d-windows-startup-recipe.md).
+5. [Stage 8E — Documentation and operational closure](codex-control-plane-adapter-08e-documentation-closure.md).
 
-## Acceptance gate
+Implement slices in order; each slice must meet its acceptance gate before the next begins. Each slice inherits this parent’s boundaries. The closure slice runs the relevant test, typecheck, lint and build gates and alone may mark the parent implemented. Planning changes are not implementation evidence.
 
-A fresh Windows operator can install and configure the upstream control plane, start its worker and `gpt-repo-runner`, run one end-to-end delegated task, inspect its lifecycle through GPT Repo tools, and recover from a stopped process using documented steps.
+## Stage-level acceptance gate
+
+A fresh Windows operator can configure, start, inspect, stop and recover the system using the shipped documentation.
 
 ## Non-goals
 
-No hosted runner, automatic software updater, or upstream fork maintenance process.
+No hosted service, automatic updater, upstream fork maintenance, automatic worker supervision, or Stage 9 concurrency.
