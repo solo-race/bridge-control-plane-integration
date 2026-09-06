@@ -4,13 +4,20 @@ This is a contributor reference for understanding and extending the server.
 Users looking for product behavior should start with the
 [Capability guide](CAPABILITIES.md) and [Security model](SECURITY.md).
 
-GPT Repo MCP (`gpt-repo-mcp`) is a tool-only MCP server. It does not add a
-custom interface inside ChatGPT. The server exposes a Streamable HTTP `/mcp`
-endpoint plus a local health route.
+GPT Repo MCP (`gpt-repo-mcp`) is a tool-only MCP server and direct local tool
+runtime. It does not add a custom interface inside ChatGPT. The MCP adapter
+exposes a Streamable HTTP `/mcp` endpoint plus a local health route; the
+`gpt-repo-local` adapter invokes the same registered tools over stdin/stdout
+without starting HTTP or an MCP session.
 
 ## Boundaries
 
 - `src/server.ts` owns the HTTP server, `/mcp` transport, and `/health`.
+- `src/runtime/bootstrap.ts` constructs the shared `RuntimeContext` for both
+  adapters; `src/runtime/direct-invoker.ts` resolves a tool from the canonical
+  registry and calls its existing handler.
+- `src/cli/local-tool.ts` owns the versioned `catalog`/`invoke` stdin/stdout
+  protocol. It does not contain repository-operation implementations.
 - `src/instructions.ts` contains server-wide MCP instructions for cross-tool workflows.
 - `src/register.ts` creates the MCP server and registers tools.
 - `src/contracts/*` contains Zod input and output contracts.
@@ -33,6 +40,16 @@ The intended flow is:
 
 ```text
 contracts -> toolContracts -> package definitions -> registry -> define-tool -> package handlers -> services
+```
+
+The two transport boundaries consume that same registry and handler chain:
+
+```text
+                           +-> MCP registration -> HTTP/MCP transport
+contracts -> registry -----|
+                           +-> direct invoker -> local CLI stdin/stdout
+                                       |
+                                   handlers -> services -> policies
 ```
 
 Contracts define schemas. `toolContracts` assigns exactly one input and output contract to each tool and supplies the derived `ToolName` type. Package modules assign title, annotation, package, tier, optional capability requirements, and handler exactly once. The central registry rejects duplicate or missing definitions and restores the canonical public order before registration. `define-tool` is the only layer that turns Zod objects into MCP SDK `inputSchema` and `outputSchema` shapes. Package handlers resolve approved repos and call services.
