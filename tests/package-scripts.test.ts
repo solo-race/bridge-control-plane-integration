@@ -25,7 +25,7 @@ describe("package startup scripts", () => {
     expect(pkg.scripts?.mcp).toBe("GPT_REPO_CONFIG=./config.local.json PORT=8787 npm run dev");
     expect(pkg.scripts?.tunnel).toContain("--log=stdout");
     expect(pkg.scripts?.connect).toBe("node scripts/connect-dev.mjs");
-    expect(pkg.scripts?.["connect:cloudflare"]).toBe("PORT=8788 node scripts/connect-cloudflare.mjs");
+    expect(pkg.scripts?.["connect:cloudflare"]).toBe("node scripts/connect-cloudflare.mjs");
     expect(pkg.scripts?.["connect:secure"]).toBe("node scripts/connect-secure.mjs");
     expect(pkg.scripts?.["security:scan"]).toBe("node scripts/oss-security-scan.mjs");
     expect(pkg.scripts?.["verify:dist"]).toContain("scripts/smoke-dist-local.mjs");
