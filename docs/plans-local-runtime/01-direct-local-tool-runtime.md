@@ -1,6 +1,6 @@
 # Local Runtime 01 — Direct local tool invocation
 
-Status: Planned
+Status: Implemented
 
 Baseline: `feature-local-runtime` from the clean `main` line. This workstream is independent of the Codex control-plane/runner branch.
 

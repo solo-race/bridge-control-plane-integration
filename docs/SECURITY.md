@@ -19,6 +19,7 @@ control. For reporting a vulnerability, see the repository's
 | Validation | Limited to repository-approved test, build, lint, type-check, and smoke profiles |
 | Git | Review, staging, recovery, and local commits use explicit paths and current-state checks |
 | Network | The server binds locally by default; tunnel URLs must be treated as sensitive temporary access links |
+| Direct local runtime | Uses the same registry and policy services without HTTP, MCP, arbitrary shell, or caller-supplied repository roots |
 | Automation | No arbitrary shell, automatic push, automatic deployment, or built-in implementation-agent runner |
 
 The model guides the workflow, but the server enforces these boundaries. A
@@ -192,6 +193,21 @@ choices and setup details are documented in
 
 Network access never expands repository permissions. Every request still passes
 the same repository, path, secret, write, validation, and Git checks.
+
+## Direct Local Invocation
+
+The built `gpt-repo-local` command is an additional adapter over the canonical
+registry, handlers, services, and policy boundary. It reads one bounded JSON
+object from stdin and writes one structured result to stdout; it does not start
+the HTTP server, create an MCP session, or accept a caller-supplied repository
+root, working directory, or environment map as tool input. Configuration is
+selected at process bootstrap from the supported environment binding or the
+package-root `config.local.json` fallback.
+
+This preserves GPT Repo policy for the configured repositories, but it is not
+an operating-system sandbox against a hostile local process owner. A process
+that can replace the executable, rewrite the configuration, or control the
+parent environment can operate outside these guarantees.
 
 ## Logs And Error Handling
 

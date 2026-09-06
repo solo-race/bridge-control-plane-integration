@@ -106,6 +106,25 @@ New to ngrok? Follow [Install ngrok from zero](docs/SETUP.md#install-ngrok-from-
 For the OpenAI Secure MCP Tunnel, use `npm run connect:secure` and follow the
 [connection guide](docs/CONNECTION_OPTIONS.md).
 
+### Direct local tool invocation
+
+Builds also provide `gpt-repo-local`, a transport-free process interface over
+the same registered tool surface. It does not start the HTTP server or perform
+an MCP handshake:
+
+```bash
+gpt-repo-local catalog
+printf '{}\n' | gpt-repo-local invoke repo_list_roots
+```
+
+`catalog` and `invoke` emit one JSON document on stdout. `invoke` reads one
+bounded JSON object from stdin. The runtime resolves configuration from
+`GPT_REPO_CONFIG` or `REPO_READER_CONFIG` relative to the caller's current
+directory; without either variable it looks for `config.local.json` beside the
+installed package. The selected `repo_id` still comes only from that approved
+configuration, and all existing path, secret, write, validation, and Git
+policies remain in force.
+
 ## Permission Modes
 
 | Mode | Best for | Available outcome |

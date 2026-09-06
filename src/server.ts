@@ -2,11 +2,9 @@ import { randomUUID } from "node:crypto";
 import express, { type Request, type Response } from "express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
-import { RootRegistry } from "./services/root-registry.js";
-import { CodeIntelligenceService } from "./services/code-intelligence-service.js";
-import { createCodebaseMemoryClientFactory } from "./services/codebase-memory-client.js";
 import { createMcpServer } from "./register.js";
 import type { RuntimeContext } from "./runtime/context.js";
+import { createRuntimeContext, resolveServerConfigPath } from "./runtime/bootstrap.js";
 import { buildMcpRoutePatterns, isAuthorizedMcpPath, sanitizeMcpRouteForAudit } from "./runtime/mcp-routes.js";
 import { isAllowedBrowserOrigin, resolveServerHost } from "./runtime/network-boundary.js";
 import { TransportSessionStore, type SessionReservation } from "./runtime/transport-session-store.js";
@@ -20,24 +18,13 @@ import {
 
 const port = Number(process.env.PORT ?? 8787);
 const host = resolveServerHost(process.env);
-const configPath = process.env.GPT_REPO_CONFIG ?? process.env.REPO_READER_CONFIG;
+const configPath = resolveServerConfigPath(process.env);
 const publicPathToken = process.env.GPT_REPO_PUBLIC_PATH_TOKEN ?? process.env.REPO_READER_PUBLIC_PATH_TOKEN;
 const maxSessions = readBoundedInteger("GPT_REPO_MAX_SESSIONS", 100, 1, 1_000);
 const sessionIdleTtlMs = readBoundedInteger("GPT_REPO_SESSION_IDLE_TTL_MS", 30 * 60_000, 1_000, 24 * 60 * 60_000);
 const httpMode = resolveHttpMode(process.env);
 
-const registry = configPath
-  ? await RootRegistry.fromFile(configPath)
-  : await RootRegistry.fromConfig({ repos: [], limits: {} });
-const codeIntelligenceConfig = registry.codeIntelligence;
-const codeIntelligence = codeIntelligenceConfig
-  ? new CodeIntelligenceService(
-      createCodebaseMemoryClientFactory(codeIntelligenceConfig.executable),
-      codeIntelligenceConfig.query_timeout_ms,
-      codeIntelligenceConfig.index_timeout_ms
-    )
-  : undefined;
-const context: RuntimeContext = { registry, codeIntelligence };
+const context: RuntimeContext = await createRuntimeContext(configPath);
 
 const app = express();
 app.use((req, res, next) => {

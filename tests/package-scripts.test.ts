@@ -17,6 +17,7 @@ describe("package startup scripts", () => {
 
     expect(pkg.bin?.["gpt-repo"]).toBe("dist/cli/connect-gpt.js");
     expect(pkg.bin?.["connect-gpt"]).toBe("dist/cli/connect-gpt.js");
+    expect(pkg.bin?.["gpt-repo-local"]).toBe("dist/cli/local-tool.js");
     expect(pkg.engines?.node).toBe(">=20");
     expect(pkg.keywords).toEqual(
       expect.arrayContaining(["mcp", "chatgpt", "developer-tools", "repository", "local-first"])
@@ -27,6 +28,7 @@ describe("package startup scripts", () => {
     expect(pkg.scripts?.["connect:cloudflare"]).toBe("PORT=8788 node scripts/connect-cloudflare.mjs");
     expect(pkg.scripts?.["connect:secure"]).toBe("node scripts/connect-secure.mjs");
     expect(pkg.scripts?.["security:scan"]).toBe("node scripts/oss-security-scan.mjs");
+    expect(pkg.scripts?.["verify:dist"]).toContain("scripts/smoke-dist-local.mjs");
     expect(pkg.scripts?.add).toBe("node dist/cli/connect-gpt.js add");
     expect(pkg.scripts?.remove).toBe("node dist/cli/connect-gpt.js remove");
     expect(pkg.scripts?.list).toBe("node dist/cli/connect-gpt.js list");

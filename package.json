@@ -26,7 +26,8 @@
   "main": "dist/server.js",
   "bin": {
     "gpt-repo": "dist/cli/connect-gpt.js",
-    "connect-gpt": "dist/cli/connect-gpt.js"
+    "connect-gpt": "dist/cli/connect-gpt.js",
+    "gpt-repo-local": "dist/cli/local-tool.js"
   },
   "scripts": {
     "dev": "tsx src/server.ts",
@@ -40,14 +41,14 @@
     "list": "node dist/cli/connect-gpt.js list",
     "check:config": "node dist/cli/connect-gpt.js check",
     "doctor": "npm run build && node dist/cli/connect-gpt.js doctor",
-    "build": "tsup src/server.ts --format esm --dts --clean --external typescript && tsup src/cli/connect-gpt.ts --format esm --out-dir dist/cli --external typescript",
+    "build": "tsup src/server.ts --format esm --dts --clean --external typescript && tsup src/cli/connect-gpt.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/local-tool.ts --format esm --out-dir dist/cli --external typescript",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "check:public": "node scripts/check-public.mjs",
     "security:scan": "node scripts/oss-security-scan.mjs",
     "test": "vitest run",
-    "verify:dist": "npm run build && node scripts/smoke-dist-server.mjs"
+    "verify:dist": "npm run build && node scripts/smoke-dist-server.mjs && node scripts/smoke-dist-local.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
