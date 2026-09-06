@@ -48,7 +48,11 @@ export class NodeRuntimeResolver {
     throw new RepoReaderError(
       "VALIDATION_NODE_RUNTIME_UNAVAILABLE",
       `Repository requires Node.js ${request.version}, but no safe installed runtime was found.`,
-      { diagnostics: { recovery_hint: `Install Node.js ${request.version} with nvm, mise, fnm, Volta, or asdf, then retry validation.` } }
+      {
+        diagnostics: {
+          recovery_hint: `Install Node.js ${request.version} with ${process.platform === "win32" ? "nvm, mise, fnm, or Volta" : "nvm, mise, fnm, Volta, or asdf"}, then retry validation.`
+        }
+      }
     );
   }
 
@@ -92,6 +96,21 @@ export class NodeRuntimeResolver {
 
   private runtimeCandidates(version: string): Array<{ executable: string; runtimeRoot: string }> {
     const nvmRoot = this.env.NVM_DIR ? join(this.env.NVM_DIR, "versions", "node") : join(this.home, ".nvm", "versions", "node");
+    if (process.platform === "win32") {
+      const appDataRoot = this.env.APPDATA || join(this.home, "AppData", "Roaming");
+      const localAppDataRoot = this.env.LOCALAPPDATA || join(this.home, "AppData", "Local");
+      const nvmWindowsRoot = this.env.NVM_HOME || join(appDataRoot, "nvm");
+      const miseRoot = this.env.MISE_DATA_DIR || join(localAppDataRoot, "mise");
+      const fnmRoot = this.env.FNM_DIR || join(localAppDataRoot, "fnm");
+      const voltaRoot = this.env.VOLTA_HOME || join(localAppDataRoot, "Volta");
+      const miseNodeRoot = join(miseRoot, "installs", "node");
+      return [
+        { runtimeRoot: nvmWindowsRoot, executable: join(nvmWindowsRoot, `v${version}`, "node.exe") },
+        { runtimeRoot: miseNodeRoot, executable: join(miseNodeRoot, version, "node.exe") },
+        { runtimeRoot: join(fnmRoot, "node-versions"), executable: join(fnmRoot, "node-versions", `v${version}`, "installation", "node.exe") },
+        { runtimeRoot: join(voltaRoot, "tools", "image", "node"), executable: join(voltaRoot, "tools", "image", "node", version, "node.exe") }
+      ];
+    }
     return [
       { runtimeRoot: nvmRoot, executable: join(nvmRoot, `v${version}`, "bin", "node") },
       { runtimeRoot: join(this.home, ".local", "share", "mise", "installs", "node"), executable: join(this.home, ".local", "share", "mise", "installs", "node", version, "bin", "node") },

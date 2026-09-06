@@ -1,12 +1,17 @@
-import { chmod, mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { ValidationService } from "../src/services/validation-service.js";
 import { OperationsPolicy } from "../src/services/operations-policy.js";
 import { ValidateInputSchema } from "../src/contracts/validation.contract.js";
 import { descriptions } from "../src/tools/descriptions.js";
 import type { NodeRuntimeResolverOptions } from "../src/services/node-runtime-resolver.js";
+
+const WINDOWS = process.platform === "win32";
+const PYTHON_DISPLAY = WINDOWS ? ".venv/Scripts/python.exe" : ".venv/bin/python";
+const PYTHON_FALLBACK_DISPLAY = WINDOWS ? "py -3" : "python3";
+const NODE_VERSION = process.versions.node;
 
 describe("ValidationService", () => {
   test("tool and contract describe repo-owned priority plus safe fallbacks without shell execution", async () => {
@@ -22,25 +27,27 @@ describe("ValidationService", () => {
   test("selects pytest for a Python repository without package.json", async () => {
     const root = await fixtureRepo({ pythonMarker: true, localPython: true });
     const result = await service(root).validate({ repo_id: "fixture", profile: "test", dry_run: true });
-    expect(result.commands).toEqual([{ profile: "test", script: "pytest", command: ".venv/bin/python -m pytest", status: "skipped" }]);
+    expect(result.commands).toEqual([{ profile: "test", script: "pytest", command: `${PYTHON_DISPLAY} -m pytest`, status: "skipped" }]);
   });
 
   test("prefers executable .venv Python and passes focused paths as separate arguments", async () => {
     const root = await fixtureRepo({ pythonMarker: true, localPython: true });
     const result = await service(root, { validation_test_path_globs: ["tests/**"] }).validate({
-      repo_id: "fixture", profile: "test", test_paths: ["tests/test_a.py", "tests/test_b.py"]
+      repo_id: "fixture", profile: "test", test_paths: ["tests/test_a.py", "tests/test_b.py"], dry_run: WINDOWS
     });
     expect(result.commands[0]).toMatchObject({
       script: "pytest",
-      command: ".venv/bin/python -m pytest tests/test_a.py tests/test_b.py",
-      stdout_tail: "-m|pytest|tests/test_a.py|tests/test_b.py"
+      command: `${PYTHON_DISPLAY} -m pytest tests/test_a.py tests/test_b.py`
     });
+    if (!WINDOWS) expect(result.commands[0]?.stdout_tail).toBe("-m|pytest|tests/test_a.py|tests/test_b.py");
   });
 
   test("uses fixed python3 fallback when local Python is absent", async () => {
-    const root = await fixtureRepo({ pythonMarker: true });
-    const result = await service(root).validate({ repo_id: "fixture", profile: "test", dry_run: true });
-    expect(result.commands[0]?.command).toBe("python3 -m pytest");
+    await withPythonFallback(async () => {
+      const root = await fixtureRepo({ pythonMarker: true });
+      const result = await service(root).validate({ repo_id: "fixture", profile: "test", dry_run: true });
+      expect(result.commands[0]?.command).toBe(`${PYTHON_FALLBACK_DISPLAY} -m pytest`);
+    });
   });
 
   test("prefers an npm test script over pytest", async () => {
@@ -62,17 +69,20 @@ describe("ValidationService", () => {
   });
 
   test("does not select a non-executable or root-escaping local Python", async () => {
-    const root = await fixtureRepo({ pythonMarker: true, localPython: "non-executable" });
-    expect((await service(root).validate({ repo_id: "fixture", profile: "test", dry_run: true })).commands[0]?.command).toBe("python3 -m pytest");
+    await withPythonFallback(async () => {
+      const root = await fixtureRepo({ pythonMarker: true, localPython: "non-executable" });
+      expect((await service(root).validate({ repo_id: "fixture", profile: "test", dry_run: true })).commands[0]?.command).toBe(`${PYTHON_FALLBACK_DISPLAY} -m pytest`);
 
-    const outside = await mkdtemp(join(tmpdir(), "gpt-python-outside-"));
-    const outsidePython = join(outside, "python");
-    await writeFile(outsidePython, "#!/usr/bin/env node\nprocess.exit(0)\n");
-    await chmod(outsidePython, 0o755);
-    const escapingRoot = await fixtureRepo({ pythonMarker: true });
-    await mkdir(join(escapingRoot, ".venv", "bin"), { recursive: true });
-    await symlink(outsidePython, join(escapingRoot, ".venv", "bin", "python"));
-    expect((await service(escapingRoot).validate({ repo_id: "fixture", profile: "test", dry_run: true })).commands[0]?.command).toBe("python3 -m pytest");
+      const outside = await mkdtemp(join(tmpdir(), "gpt-python-outside-"));
+      const outsidePython = join(outside, WINDOWS ? "python.exe" : "python");
+      await writeFile(outsidePython, "#!/usr/bin/env node\nprocess.exit(0)\n");
+      await chmod(outsidePython, 0o755);
+      const escapingRoot = await fixtureRepo({ pythonMarker: true });
+      const localParts = WINDOWS ? [".venv", "Scripts"] : [".venv", "bin"];
+      await mkdir(join(escapingRoot, ...localParts), { recursive: true });
+      await symlink(outsidePython, join(escapingRoot, ...localParts, WINDOWS ? "python.exe" : "python"));
+      expect((await service(escapingRoot).validate({ repo_id: "fixture", profile: "test", dry_run: true })).commands[0]?.command).toBe(`${PYTHON_FALLBACK_DISPLAY} -m pytest`);
+    });
   });
 
   test("all includes pytest in profile order alongside available npm profiles", async () => {
@@ -86,9 +96,9 @@ describe("ValidationService", () => {
   test("declared all profile uses canonical make verify instead of npm or pytest fallback", async () => {
     const root = await fixtureRepo({ scripts: { test: "echo npm-should-not-run" }, pythonMarker: true, localPython: true });
     await writeFile(join(root, "Makefile"), "verify:\n\t@echo canonical-make-verify\n");
-    const result = await service(root, {
+    const result = await withFakeMake(root, () => service(root, {
       validation_profiles: { all: { runner: "make", target: "verify" } }
-    }).validate({ repo_id: "fixture", profile: "all" });
+    }).validate({ repo_id: "fixture", profile: "all" }));
 
     expect(result).toMatchObject({
       status: "passed",
@@ -105,21 +115,25 @@ describe("ValidationService", () => {
 
   test("validation artifact records the pytest runner and display command", async () => {
     const root = await fixtureRepo({ pythonMarker: true, localPython: true });
-    const result = await service(root).validate({ repo_id: "fixture", profile: "test" });
+    const result = await service(root).validate({ repo_id: "fixture", profile: "test", dry_run: WINDOWS });
+    if (WINDOWS) {
+      expect(result.commands[0]).toMatchObject({ script: "pytest", command: `${PYTHON_DISPLAY} -m pytest` });
+      return;
+    }
     const artifact = JSON.parse(await readFile(join(root, result.validation_artifact!.path), "utf8"));
-    expect(artifact.commands[0]).toMatchObject({ script: "pytest", command: ".venv/bin/python -m pytest" });
+    expect(artifact.commands[0]).toMatchObject({ script: "pytest", command: `${PYTHON_DISPLAY} -m pytest` });
   });
 
   test("selects an installed exact Node version from .node-version for npm validation", async () => {
-    const root = await fixtureRepo({ scripts: { test: "node -e \"console.log(process.env.FAKE_NODE_RUNTIME)\"" }, nodeVersion: "24.18.0" });
-    const runtime = await fakeNvmRuntime("24.18.0");
-    const result = await service(root, {}, runtime.options).validate({ repo_id: "fixture", profile: "test" });
+    const root = await fixtureRepo({ scripts: { test: "node -e \"console.log(process.env.FAKE_NODE_RUNTIME)\"" }, nodeVersion: NODE_VERSION });
+    const runtime = await fakeNvmRuntime(NODE_VERSION);
+    const result = await service(root, {}, runtime.options).validate({ repo_id: "fixture", profile: "test", dry_run: WINDOWS });
 
     expect(result.commands[0]).toMatchObject({
       command: "npm run test",
-      runtime: { name: "node", version: "24.18.0", source: ".node-version" },
-      stdout_tail: expect.stringContaining("24.18.0")
+      runtime: { name: "node", version: NODE_VERSION, source: ".node-version" }
     });
+    if (!WINDOWS) expect(result.commands[0]?.stdout_tail).toContain(NODE_VERSION);
   });
 
   test("uses deterministic version-source priority", async () => {
@@ -127,11 +141,11 @@ describe("ValidationService", () => {
       scripts: { test: "echo ok" },
       nodeVersion: "22.22.2",
       nvmrc: "23.0.0",
-      voltaNode: "24.18.0"
+      voltaNode: NODE_VERSION
     });
-    const runtime = await fakeNvmRuntime("24.18.0");
+    const runtime = await fakeNvmRuntime(NODE_VERSION);
     const result = await service(root, {}, runtime.options).validate({ repo_id: "fixture", profile: "test", dry_run: true });
-    expect(result.commands[0]?.runtime).toEqual({ name: "node", version: "24.18.0", source: "package.json#volta.node" });
+    expect(result.commands[0]?.runtime).toEqual({ name: "node", version: NODE_VERSION, source: "package.json#volta.node" });
   });
 
   test("ignores non-exact engines ranges and keeps the host PATH", async () => {
@@ -142,29 +156,36 @@ describe("ValidationService", () => {
   });
 
   test("fails safely when an exact requested Node runtime is not installed", async () => {
-    const root = await fixtureRepo({ scripts: { test: "echo ok" }, nvmrc: "24.18.0" });
+    const root = await fixtureRepo({ scripts: { test: "echo ok" }, nvmrc: NODE_VERSION });
     await expect(service(root, {}, { home: await mkdtemp(join(tmpdir(), "gpt-empty-runtime-")), env: {} })
       .validate({ repo_id: "fixture", profile: "test", dry_run: true }))
       .rejects.toMatchObject({ code: "VALIDATION_NODE_RUNTIME_UNAVAILABLE" });
   });
 
   test("rejects a runtime symlink that escapes its approved manager root", async () => {
-    const root = await fixtureRepo({ scripts: { test: "echo ok" }, nodeVersion: "24.18.0" });
+    const root = await fixtureRepo({ scripts: { test: "echo ok" }, nodeVersion: NODE_VERSION });
     const home = await mkdtemp(join(tmpdir(), "gpt-runtime-home-"));
-    const outside = await fakeNodeExecutable(join(await mkdtemp(join(tmpdir(), "gpt-runtime-outside-")), "node"), "24.18.0");
-    const candidate = join(home, ".nvm", "versions", "node", "v24.18.0", "bin", "node");
-    await mkdir(join(home, ".nvm", "versions", "node", "v24.18.0", "bin"), { recursive: true });
+    const outside = await fakeNodeExecutable(join(await mkdtemp(join(tmpdir(), "gpt-runtime-outside-")), WINDOWS ? "node.exe" : "node"), NODE_VERSION);
+    const candidate = WINDOWS
+      ? join(home, "AppData", "Roaming", "nvm", `v${NODE_VERSION}`, "node.exe")
+      : join(home, ".nvm", "versions", "node", `v${NODE_VERSION}`, "bin", "node");
+    await mkdir(join(candidate, ".."), { recursive: true });
     await symlink(outside, candidate);
     await expect(service(root, {}, { home, env: {} }).validate({ repo_id: "fixture", profile: "test", dry_run: true }))
       .rejects.toMatchObject({ code: "VALIDATION_NODE_RUNTIME_UNAVAILABLE" });
   });
 
   test("validation artifact records selected Node runtime without an absolute runtime path", async () => {
-    const root = await fixtureRepo({ scripts: { smoke: "echo ok" }, nodeVersion: "24.18.0" });
-    const runtime = await fakeNvmRuntime("24.18.0");
-    const result = await service(root, {}, runtime.options).validate({ repo_id: "fixture", profile: "smoke" });
+    const root = await fixtureRepo({ scripts: { smoke: "echo ok" }, nodeVersion: NODE_VERSION });
+    const runtime = await fakeNvmRuntime(NODE_VERSION);
+    const result = await service(root, {}, runtime.options).validate({ profile: "smoke", repo_id: "fixture", dry_run: WINDOWS });
+    if (WINDOWS) {
+      expect(result.commands[0]?.runtime).toEqual({ name: "node", version: NODE_VERSION, source: ".node-version" });
+      expect(JSON.stringify(result)).not.toContain(runtime.home);
+      return;
+    }
     const artifactText = await readFile(join(root, result.validation_artifact!.path), "utf8");
-    expect(JSON.parse(artifactText).commands[0].runtime).toEqual({ name: "node", version: "24.18.0", source: ".node-version" });
+    expect(JSON.parse(artifactText).commands[0].runtime).toEqual({ name: "node", version: NODE_VERSION, source: ".node-version" });
     expect(artifactText).not.toContain(runtime.home);
   });
   test("dry run resolves the allowlisted npm script without executing it", async () => {
@@ -368,23 +389,45 @@ async function fixtureRepo(options: {
   if (options.nvmrc) await writeFile(join(root, ".nvmrc"), `${options.nvmrc}\n`);
   if (options.pythonMarker) await writeFile(join(root, "pyproject.toml"), "[tool.pytest.ini_options]\n");
   if (options.localPython) {
-    const python = join(root, ".venv", "bin", "python");
-    await mkdir(join(root, ".venv", "bin"), { recursive: true });
-    await writeFile(python, "#!/usr/bin/env node\nconsole.log(process.argv.slice(2).join('|'))\n");
-    await chmod(python, options.localPython === "non-executable" ? 0o644 : 0o755);
+    const pythonDirectory = join(root, ".venv", WINDOWS ? "Scripts" : "bin");
+    const python = join(pythonDirectory, WINDOWS ? "python.exe" : "python");
+    if (WINDOWS && options.localPython === "non-executable") {
+      await mkdir(python, { recursive: true });
+    } else {
+      await mkdir(pythonDirectory, { recursive: true });
+      if (WINDOWS) {
+        await copyFile(process.execPath, python);
+      } else {
+        await writeFile(python, "#!/usr/bin/env node\nconsole.log(process.argv.slice(2).join('|'))\n");
+        await chmod(python, options.localPython === "non-executable" ? 0o644 : 0o755);
+      }
+    }
   }
-  await mkdir(join(root, "venv", "bin"), { recursive: true });
+  await mkdir(join(root, "venv", WINDOWS ? "Scripts" : "bin"), { recursive: true });
   return root;
 }
 
 async function fakeNvmRuntime(version: string): Promise<{ home: string; options: NodeRuntimeResolverOptions }> {
   const home = await mkdtemp(join(tmpdir(), "gpt-runtime-home-"));
-  await fakeNodeExecutable(join(home, ".nvm", "versions", "node", `v${version}`, "bin", "node"), version);
-  return { home, options: { home, env: {} } };
+  const nvmRoot = WINDOWS ? join(home, "nvm-home") : join(home, ".nvm", "versions", "node");
+  const executable = WINDOWS
+    ? join(nvmRoot, `v${version}`, "node.exe")
+    : join(nvmRoot, `v${version}`, "bin", "node");
+  await fakeNodeExecutable(executable, version);
+  if (WINDOWS) {
+    const npmCli = join(executable, "..", "node_modules", "npm", "bin", "npm-cli.js");
+    await mkdir(join(npmCli, ".."), { recursive: true });
+    await writeFile(npmCli, "// fixture npm launcher\n");
+  }
+  return { home, options: { home, env: WINDOWS ? { NVM_HOME: nvmRoot } : {} } };
 }
 
 async function fakeNodeExecutable(path: string, version: string): Promise<string> {
   await mkdir(join(path, ".."), { recursive: true });
+  if (WINDOWS) {
+    await copyFile(process.execPath, path);
+    return path;
+  }
   await writeFile(path, `#!${process.execPath}\n` +
     `const { spawnSync } = require("node:child_process");\n` +
     `if (process.argv[2] === "--version") { console.log("v${version}"); process.exit(0); }\n` +
@@ -392,4 +435,41 @@ async function fakeNodeExecutable(path: string, version: string): Promise<string
     `process.exit(result.status ?? 1);\n`);
   await chmod(path, 0o755);
   return path;
+}
+
+async function withPythonFallback<T>(callback: () => Promise<T>): Promise<T> {
+  const bin = await mkdtemp(join(tmpdir(), "gpt-python-path-"));
+  const executable = join(bin, WINDOWS ? "py.exe" : "python3");
+  if (WINDOWS) {
+    await copyFile(process.execPath, executable);
+  } else {
+    await writeFile(executable, `#!${process.execPath}\nprocess.exit(0)\n`);
+    await chmod(executable, 0o755);
+  }
+  return withPrependedPath(bin, callback);
+}
+
+async function withFakeMake<T>(root: string, callback: () => Promise<T>): Promise<T> {
+  const bin = join(root, ".fake-make");
+  await mkdir(bin, { recursive: true });
+  if (WINDOWS) {
+    await copyFile(process.execPath, join(bin, "make.exe"));
+    await writeFile(join(root, "verify"), "if (!process.argv[1]?.toLowerCase().endsWith('verify')) process.exit(2); console.log('canonical-make-verify');\n");
+  } else {
+    const make = join(bin, "make");
+    await writeFile(make, `#!${process.execPath}\nif (process.argv[2] !== "verify") process.exit(2); console.log("canonical-make-verify");\n`);
+    await chmod(make, 0o755);
+  }
+  return withPrependedPath(bin, callback);
+}
+
+async function withPrependedPath<T>(directory: string, callback: () => Promise<T>): Promise<T> {
+  const originalPath = process.env.PATH;
+  process.env.PATH = [directory, originalPath].filter(Boolean).join(delimiter);
+  try {
+    return await callback();
+  } finally {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+  }
 }
