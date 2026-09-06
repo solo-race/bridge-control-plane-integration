@@ -1,13 +1,12 @@
 #!/usr/bin/env node
 
-import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import packageJson from "../../package.json" with { type: "json" };
 import { createRuntimeContext, resolveLocalConfigPath } from "../runtime/bootstrap.js";
 import { redactSensitiveText, createErrorEnvelope } from "../runtime/result-envelope.js";
 import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
 import { invokeTool } from "../runtime/direct-invoker.js";
 import { toolRegistry } from "../tools/registry.js";
+import { isDirectCliEntry } from "./entrypoint.js";
 
 export const LOCAL_PROTOCOL_VERSION = 1 as const;
 export const LOCAL_STDIN_MAX_BYTES = 2 * 1024 * 1024;
@@ -145,7 +144,7 @@ function writeBestEffort(output: Output, value: string): void {
 }
 
 const entryPath = process.argv[1];
-if (entryPath && fileURLToPath(import.meta.url) === resolve(entryPath)) {
+if (isDirectCliEntry(import.meta.url, entryPath)) {
   let outputClosed = false;
   if (typeof process.stdout.on === "function") {
     process.stdout.on("error", (error) => {

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
@@ -36,6 +36,23 @@ try {
   if (catalog.exitCode !== 0 || catalogJson?.protocol_version !== 1 || !Array.isArray(catalogJson?.tools)) {
     throw new Error(`Built local catalog smoke failed.\nstdout: ${catalog.stdout}\nstderr: ${catalog.stderr}`);
   }
+  const version = await runLocalCli(["--version"], "", {});
+  if (version.exitCode !== 0 || version.stdout.trim().length === 0) {
+    throw new Error(`Built local version smoke failed.\nstdout: ${version.stdout}\nstderr: ${version.stderr}`);
+  }
+
+  const linkedPackageDirectory = join(tempRoot, "linked package");
+  const linkedLocalCliPath = join(linkedPackageDirectory, "dist", "cli", "local-tool.js");
+  await symlink(process.cwd(), linkedPackageDirectory, process.platform === "win32" ? "junction" : "dir");
+  const linkedCatalog = await runLocalCli(["catalog"], "", {}, linkedLocalCliPath);
+  const linkedCatalogJson = parseSingleJson(linkedCatalog.stdout, "linked catalog stdout");
+  if (linkedCatalog.exitCode !== 0 || linkedCatalogJson?.protocol_version !== 1 || !Array.isArray(linkedCatalogJson?.tools)) {
+    throw new Error(`Linked-path catalog smoke failed.\nstdout: ${linkedCatalog.stdout}\nstderr: ${linkedCatalog.stderr}`);
+  }
+  const linkedVersion = await runLocalCli(["--version"], "", {}, linkedLocalCliPath);
+  if (linkedVersion.exitCode !== 0 || linkedVersion.stdout.trim() !== version.stdout.trim()) {
+    throw new Error(`Linked-path version smoke failed.\nstdout: ${linkedVersion.stdout}\nstderr: ${linkedVersion.stderr}`);
+  }
 
   occupiedServer = await occupyPort();
   const invocation = await runLocalCli(
@@ -48,7 +65,7 @@ try {
     throw new Error(`Built local invocation smoke failed.\nstdout: ${invocation.stdout}\nstderr: ${invocation.stderr}`);
   }
 
-  process.stdout.write("Built local CLI passed catalog and read-only invocation smoke with an occupied HTTP port.\n");
+  process.stdout.write("Built local CLI passed catalog, linked-path, and read-only invocation smoke with an occupied HTTP port.\n");
 } finally {
   if (occupiedServer) {
     await occupiedServer.close();
@@ -56,8 +73,8 @@ try {
   await rm(tempRoot, { recursive: true, force: true });
 }
 
-async function runLocalCli(args, input, env) {
-  const child = spawn(process.execPath, ["dist/cli/local-tool.js", ...args], {
+async function runLocalCli(args, input, env, cliPath = "dist/cli/local-tool.js") {
+  const child = spawn(process.execPath, [cliPath, ...args], {
     cwd: process.cwd(),
     env: { ...process.env, ...env },
     stdio: ["pipe", "pipe", "pipe"]
