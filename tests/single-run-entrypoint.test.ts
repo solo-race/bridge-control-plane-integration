@@ -337,6 +337,159 @@ describe("single-run entrypoint", () => {
     expect((await readEvents(fixture.root, runId)).filter(({ event_type }) => event_type === "input_requested")).toHaveLength(1);
   });
 
+  test("completes the public-tool question and reply round trip through the single-run entrypoint", async () => {
+    const fixture = await createFixture("answer-valid", {
+      pollRecommended: false,
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-31T090013Z-entrypoint-public-reply";
+    await prepareRun(fixture, runId, { result: {} });
+    const beforeTask = await readTaskArtifacts(fixture.root, runId);
+    const beforeGit = await readGitSnapshot(fixture);
+
+    const first = await runSingle(fixture, runId);
+    expect(first).toMatchObject({
+      status: "awaiting_input",
+      stopReason: "awaiting_input",
+      upstreamStatus: "waiting_for_user_input"
+    });
+    const beforeReplyCalls = await readCalls(fixture.callLogPath);
+    const server = createMcpServer({ registry: fixture.registry });
+    const client = new Client({ name: "single-run-public-reply-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const pending = await client.callTool({
+        name: "repo_agent_runs",
+        arguments: { repo_id: "fixture", run_id: runId }
+      });
+      expect(pending.isError).toBeUndefined();
+      expect(pending.structuredContent).toMatchObject({
+        ok: true,
+        mode: "detail",
+        run: { effective_status: "awaiting_input" }
+      });
+      const detail = pending.structuredContent as {
+        next_tool_payloads: {
+          repo_write_agent_reply: {
+            repo_id: string;
+            run_id: string;
+            turn_index: number;
+            expected_question_sha256: string;
+            question_ids: string[];
+          };
+        };
+      };
+      const replyPayload = detail.next_tool_payloads.repo_write_agent_reply;
+      expect(replyPayload).toEqual({
+        repo_id: "fixture",
+        run_id: runId,
+        turn_index: 1,
+        expected_question_sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+        question_ids: ["q-1"]
+      });
+
+      const reply = await client.callTool({
+        name: "repo_write_agent_reply",
+        arguments: {
+          ...replyPayload,
+          answers: replyPayload.question_ids.map((question_id) => ({ question_id, answer: "yes" }))
+        }
+      });
+      expect(reply.isError).toBeUndefined();
+      expect(reply.structuredContent).toMatchObject({
+        ok: true,
+        repo_id: "fixture",
+        run_id: runId,
+        turn_index: 1,
+        written_path: expect.any(String),
+        next_tool_payloads: { repo_agent_runs: { repo_id: "fixture", run_id: runId } }
+      });
+      expect(await readCalls(fixture.callLogPath)).toEqual(beforeReplyCalls);
+      expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "awaiting_input" });
+
+      const resumed = await runSingle(fixture, runId);
+      expect(resumed).toMatchObject({
+        status: "running",
+        stopReason: "poll_not_recommended",
+        upstreamStatus: "running"
+      });
+      expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "running" });
+      const running = await client.callTool({
+        name: "repo_agent_runs",
+        arguments: { repo_id: "fixture", run_id: runId }
+      });
+      expect(running.isError).toBeUndefined();
+      expect(running.structuredContent).toMatchObject({
+        ok: true,
+        run: { effective_status: "running", status: { status: "running" } }
+      });
+      expect(running.structuredContent).not.toHaveProperty("next_tool_payloads.repo_write_agent_reply");
+      expect((await readEvents(fixture.root, runId))
+        .map(({ event_type }) => event_type)
+        .filter((event) => ["input_requested", "thread_resumed", "input_received"].includes(event)))
+        .toEqual(["input_requested", "thread_resumed", "input_received"]);
+
+      await setFakeScenario(fixture.executablePath, "operation-status-completed");
+      const finalized = await runSingle(fixture, runId);
+      expect(finalized).toMatchObject({
+        status: "completed",
+        stopReason: "completed_observed",
+        upstreamStatus: "completed"
+      });
+      expect(await readStatus(fixture.root, runId)).toMatchObject({
+        status: "completed",
+        result_found: true,
+        completed_at: expect.any(String),
+        validation: { status: "missing", profile: null, artifact_path: null },
+        commit: { attempted: false, allowed: false, status: "skipped", commit_sha: null }
+      });
+
+      const completed = await client.callTool({
+        name: "repo_agent_runs",
+        arguments: { repo_id: "fixture", run_id: runId }
+      });
+      expect(completed.isError).toBeUndefined();
+      expect(completed.structuredContent).toMatchObject({
+        ok: true,
+        run: {
+          effective_status: "completed",
+          result_presence: { result_json: true, reviewable: true },
+          status: { status: "completed", result_found: true }
+        }
+      });
+      expect(completed.structuredContent).not.toHaveProperty("next_tool_payloads.repo_write_agent_reply");
+    } finally {
+      await client.close();
+      await server.close();
+    }
+
+    const eventTypes = (await readEvents(fixture.root, runId)).map(({ event_type }) => event_type);
+    expect(eventTypes.filter((event) => [
+      "input_requested", "thread_resumed", "input_received", "result_detected", "completed"
+    ].includes(event))).toEqual([
+      "input_requested", "thread_resumed", "input_received", "result_detected", "completed"
+    ]);
+    const calls = await readCalls(fixture.callLogPath);
+    expect(calls.filter(({ name }) => name === "codex_submit_task")).toHaveLength(1);
+    expect(calls.filter(({ name }) => name === "codex_answer_pending_interaction")).toEqual([{
+      name: "codex_answer_pending_interaction",
+      args: { interaction_id: "interaction-input", answers: { "upstream-q-1": "yes" } }
+    }]);
+    expect(calls.every(({ name }) => [
+      "codex_health_summary",
+      "codex_preflight_project_run",
+      "codex_submit_task",
+      "codex_get_operation_status",
+      "codex_list_pending_interactions",
+      "codex_answer_pending_interaction"
+    ].includes(name))).toBe(true);
+    expect(await readTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
+    expectGitSnapshotUnchanged(beforeGit, await readGitSnapshot(fixture));
+    await assertNoFinalizationArtifacts(fixture.root, runId);
+  });
+
   test("reconciles authoritative completion while locally awaiting input", async () => {
     const fixture = await createFixture("operation-status-waiting_for_user_input");
     const runId = "2026-08-31T090013Z-entrypoint-awaiting-completed";

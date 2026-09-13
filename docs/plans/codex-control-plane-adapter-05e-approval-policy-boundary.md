@@ -1,6 +1,6 @@
 # Stage 5E — Approval policy boundary
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 
