@@ -432,3 +432,18 @@ Use `tools/list` to inspect exact schemas and read/write annotations. For the
 security guarantees behind those tools, see [Security](SECURITY.md). For
 detailed editing and recovery procedures, see
 [Write workflows](WRITE_WORKFLOWS.md).
+
+The same discovery is transport-neutral. Any MCP client can launch the native
+stdio adapter instead of an HTTP endpoint and request `tools/list` from the
+running server, which is the authority for the reachable surface. See
+[Launch as a local stdio MCP server](SETUP.md#launch-as-a-local-stdio-mcp-server)
+for the minimal client configuration.
+
+The built package also declares the `gpt-repo-stdio` bin for that entrypoint.
+The stdio adapter registers the reviewed default tier, while the
+HTTP adapter registers the full registry; schemas are identical either way
+because both adapters register the same canonical contracts. Configuration is
+process bootstrap state supplied by the launching client through the
+environment or the package-root `config.local.json` fallback, never a tool
+argument. An environment binding is resolved relative to the launching
+process's working directory.

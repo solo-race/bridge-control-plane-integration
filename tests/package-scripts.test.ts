@@ -18,6 +18,7 @@ describe("package startup scripts", () => {
     expect(pkg.bin?.["gpt-repo"]).toBe("dist/cli/connect-gpt.js");
     expect(pkg.bin?.["connect-gpt"]).toBe("dist/cli/connect-gpt.js");
     expect(pkg.bin?.["gpt-repo-local"]).toBe("dist/cli/local-tool.js");
+    expect(pkg.bin?.["gpt-repo-stdio"]).toBe("dist/cli/stdio-mcp.js");
     expect(pkg.engines?.node).toBe(">=20");
     expect(pkg.keywords).toEqual(
       expect.arrayContaining(["mcp", "chatgpt", "developer-tools", "repository", "local-first"])
@@ -29,10 +30,25 @@ describe("package startup scripts", () => {
     expect(pkg.scripts?.["connect:secure"]).toBe("node scripts/connect-secure.mjs");
     expect(pkg.scripts?.["security:scan"]).toBe("node scripts/oss-security-scan.mjs");
     expect(pkg.scripts?.["verify:dist"]).toContain("scripts/smoke-dist-local.mjs");
+    expect(pkg.scripts?.["verify:dist"]).toContain("scripts/smoke-dist-stdio.mjs");
+    expect(pkg.scripts?.build).toContain(
+      "tsup src/cli/stdio-mcp.ts --format esm --out-dir dist/cli --external typescript"
+    );
     expect(pkg.scripts?.add).toBe("node dist/cli/connect-gpt.js add");
     expect(pkg.scripts?.remove).toBe("node dist/cli/connect-gpt.js remove");
     expect(pkg.scripts?.list).toBe("node dist/cli/connect-gpt.js list");
     expect(pkg.scripts?.["check:config"]).toBe("node dist/cli/connect-gpt.js check");
+  });
+
+  test("includes stdio MCP dist smoke script with occupied-port and stdin-exit guards", async () => {
+    const scriptPath = join(process.cwd(), "scripts", "smoke-dist-stdio.mjs");
+    await expect(access(scriptPath)).resolves.toBeUndefined();
+    const script = await readFile(scriptPath, "utf8");
+
+    expect(script).toContain('"stdio-mcp.js"');
+    expect(script).toContain("occupyPort");
+    expect(script).toContain("child.stdin.end()");
+    expect(script).toContain("exitCode !== 0");
   });
 
   test("includes connect runner script and ngrok URL hints", async () => {

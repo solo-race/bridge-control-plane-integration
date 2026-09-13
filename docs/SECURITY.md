@@ -19,7 +19,7 @@ control. For reporting a vulnerability, see the repository's
 | Validation | Limited to repository-approved test, build, lint, type-check, and smoke profiles |
 | Git | Review, staging, recovery, and local commits use explicit paths and current-state checks |
 | Network | The server binds locally by default; tunnel URLs must be treated as sensitive temporary access links |
-| Direct local runtime | Uses the same registry and policy services without HTTP, MCP, arbitrary shell, or caller-supplied repository roots |
+| Direct local runtime | The direct CLI and the native stdio MCP adapter use the same registry and policy services without HTTP, arbitrary shell, or caller-supplied repository roots |
 | Automation | No arbitrary shell, automatic push, automatic deployment, or built-in implementation-agent runner |
 
 The model guides the workflow, but the server enforces these boundaries. A
@@ -208,6 +208,16 @@ This preserves GPT Repo policy for the configured repositories, but it is not
 an operating-system sandbox against a hostile local process owner. A process
 that can replace the executable, rewrite the configuration, or control the
 parent environment can operate outside these guarantees.
+
+The built `gpt-repo-stdio` native stdio MCP adapter is a transport addition
+over the same canonical registry, handlers, services, and policy boundary. It
+serves the reviewed default tool tier as MCP JSON-RPC on stdout with
+diagnostics on stderr, and it starts no HTTP listener, session manager, or
+tunnel path. Its configuration is operator bootstrap state resolved from the
+launching environment or the package-root `config.local.json` fallback, never
+a tool argument, so a client cannot supply a repository root or widen policy
+through a call. The same limits on hostile local process owners apply to that
+adapter as well.
 
 ## Logs And Error Handling
 
