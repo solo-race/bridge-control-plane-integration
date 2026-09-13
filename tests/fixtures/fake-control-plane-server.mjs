@@ -376,7 +376,16 @@ function answerPendingInteraction(args) {
       })) {
       return toolError("INVALID_ARGUMENT", "Structured approval answer was not translated.");
     }
-    return commandAck("codex_answer_pending_interaction");
+    const response = { decision: args.decision_payload ?? args.decision };
+    const interaction = pendingInteraction(
+      "interaction-approval",
+      "item/commandExecution/requestApproval",
+      "command_approval",
+      { threadId: "thread-1", turnId: "turn-1", status: "answered", terminal: true }
+    );
+    interaction.response = response;
+    interaction.responseRedacted = false;
+    return toolSuccess({ ok: true, answered: true, interaction, response, responseRedacted: false });
   }
 
   const allowedKeys = new Set(["interaction_id", "answers"]);
@@ -412,10 +421,13 @@ function answerPendingInteraction(args) {
       { answers: Array.isArray(value) ? value.map(String) : [String(value)] }
     ]))
   };
+  const appliedResponse = scenario === "answer-direct-mismatch" || scenario === "answer-lost-ack-conflict"
+    ? { answers: { "upstream-q-1": { answers: ["no"] } } }
+    : response;
   const record = {
     interactionId,
     operationId: String(args.operation_id || "operation-1"),
-    response
+    response: appliedResponse
   };
   answeredInteractions.set(interactionId, record);
   writeDurableIdempotencyState();
@@ -427,8 +439,8 @@ function answerPendingInteraction(args) {
   return toolSuccess({
     ok: true,
     answered: true,
-    interaction: answeredInteraction(interactionId, response),
-    response,
+    interaction: answeredInteraction(interactionId, appliedResponse),
+    response: appliedResponse,
     responseRedacted: false
   });
 }
@@ -451,7 +463,8 @@ function answeredInteraction(interactionId, response) {
     }
   );
   interaction.response = response;
-  interaction.responseRedacted = false;
+  interaction.responseRedacted = scenario === "answer-lost-ack-redacted"
+    || scenario === "answer-preanswered-redacted";
   return interaction;
 }
 
@@ -484,6 +497,8 @@ function isAnswerScenario(value) {
 function lostAnswerAckScenario(value) {
   return value === "answer-lost-ack-after-upstream"
     || value === "answer-lost-ack"
+    || value === "answer-lost-ack-conflict"
+    || value === "answer-lost-ack-redacted"
     || value === "lost-answer-ack";
 }
 
@@ -701,6 +716,25 @@ function pendingInteractions(args) {
     interactions[0].turnId = "turn-opaque-stale";
     interactions[0].turn_id = "turn-opaque-stale";
   }
+  if (scenario.startsWith("projection-resolved-")) {
+    const resolvedStatus = scenario.slice("projection-resolved-".length);
+    const allowedResolved = new Set(["auto_declined", "expired", "failed", "orphaned_after_app_server_exit"]);
+    if (allowedResolved.has(resolvedStatus) && args.status === resolvedStatus) {
+      interactions.splice(0, interactions.length,
+        pendingInteraction("interaction-input", "item/tool/requestUserInput", "user_input", {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          prompt: "Choose an option.",
+          availableDecisions: [],
+          questions: [{ id: "q-1", question: "Proceed?", isSecret: false, options: ["yes", "no"] }],
+          status: resolvedStatus,
+          terminal: true
+        })
+      );
+    } else {
+      interactions.splice(0, interactions.length);
+    }
+  }
   if (isAnswerScenario(scenario)) {
     if (scenario === "answer-unsupported" || scenario === "answer-approval") {
       interactions.splice(0, interactions.length,
@@ -721,13 +755,24 @@ function pendingInteractions(args) {
       );
     }
 
-    const answered = answeredInteractions.get(answerInteractionIdForScenario(scenario));
+    const externalAnswered = scenario === "answer-preanswered-conflict"
+      ? {
+          interactionId: "interaction-input",
+          response: { answers: { "upstream-q-1": { answers: ["no"] } } }
+        }
+      : scenario === "answer-preanswered-redacted" || scenario === "answer-preanswered-exact-next"
+        ? {
+            interactionId: "interaction-input",
+            response: { answers: { "upstream-q-1": { answers: ["yes"] } } }
+          }
+        : undefined;
+    const answered = externalAnswered ?? answeredInteractions.get(answerInteractionIdForScenario(scenario));
     if (args.status === "answered") {
       interactions.splice(0, interactions.length, ...(answered
         ? [answeredInteraction(answered.interactionId, answered.response)]
         : []));
     } else if (answered) {
-      if (scenario === "answer-next") {
+      if (scenario === "answer-next" || scenario === "answer-preanswered-exact-next") {
         interactions.splice(0, interactions.length,
           pendingInteraction("interaction-next", "item/tool/requestUserInput", "user_input", {
             threadId: "thread-1",

@@ -204,7 +204,9 @@ const PendingInteractionSchema = z.object({
   terminal: z.boolean(),
   prompt: BoundedTextSchema,
   availableDecisions: z.array(AvailableApprovalDecisionSchema).max(50).nullable().optional(),
-  questions: z.array(PendingInteractionQuestionSchema).max(50)
+  questions: z.array(PendingInteractionQuestionSchema).max(50),
+  response: z.unknown().optional(),
+  responseRedacted: z.boolean().optional()
 }).passthrough().superRefine((value, context) => {
   if (
     value.operationId !== undefined
@@ -250,7 +252,9 @@ const PendingInteractionSchema = z.object({
   terminal: value.terminal,
   prompt: value.prompt,
   availableDecisions: value.availableDecisions ?? [],
-  questions: value.questions
+  questions: value.questions,
+  ...(value.response === undefined ? {} : { response: value.response }),
+  ...(value.responseRedacted === undefined ? {} : { responseRedacted: value.responseRedacted })
 }));
 
 export const ControlPlanePendingInteractionsResponseSchema = z.object({
@@ -379,7 +383,10 @@ export type ControlPlanePreflight = z.infer<typeof ControlPlanePreflightResponse
 export type ControlPlaneOperation = z.infer<typeof ControlPlaneOperationResponseSchema>;
 export type ControlPlanePendingInteractions = z.infer<typeof ControlPlanePendingInteractionsResponseSchema>;
 export type ControlPlanePendingInteraction = ControlPlanePendingInteractions["interactions"][number];
+export type ControlPlanePendingInteractionStatus = z.infer<typeof PendingInteractionStatusSchema>;
 export type ControlPlaneInteractionAnswer = z.input<typeof ControlPlaneInteractionAnswerSchema>;
 export type ControlPlaneCommandAck = z.infer<typeof ControlPlaneCommandAckSchema>;
 export type ControlPlaneAnswerAcknowledgement = z.infer<typeof ControlPlaneAnswerAcknowledgementSchema>;
-export type ControlPlaneAnswerResponse = ControlPlaneAnswerAcknowledgement | ControlPlaneCommandAck;
+export type ControlPlaneAnswerResponse = ControlPlaneAnswerAcknowledgement;
+
+

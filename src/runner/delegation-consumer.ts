@@ -31,6 +31,7 @@ import type {
   ControlPlaneAnswerAcknowledgement,
   ControlPlaneOperation,
   ControlPlanePendingInteraction,
+  ControlPlanePendingInteractionStatus,
   ControlPlanePendingInteractions
 } from "./control-plane-contracts.js";
 import {
@@ -92,6 +93,17 @@ export type PolledDelegationRun = SubmittedDelegationRun & {
   stopReason: DelegationPollStopReason;
   observations: number;
 };
+
+type AnswerDeliveryEvidence =
+  | "answered_exact"
+  | "answered_conflict"
+  | "answered_unverifiable"
+  | "pending"
+  | "missing"
+  | "auto_declined"
+  | "expired"
+  | "failed"
+  | "orphaned_after_app_server_exit";
 
 export type DelegationConsumerControlPlaneOptions = {
   executablePath: string;
@@ -256,6 +268,13 @@ export class DelegationConsumer {
         throw lockActive("existing_active_state", "Delegation run is not eligible for submission reconciliation.");
       }
 
+      if (
+        existingStatus.status === "awaiting_input"
+        && await this.hasPendingAnswerRecovery(current, input)
+      ) {
+        return await this.consumePendingReply(input);
+      }
+
       const submitted = await this.reconcileOwnedSubmission(
         current,
         existingStatus,
@@ -340,6 +359,44 @@ export class DelegationConsumer {
       }
     }
     if (firstError !== undefined) throw firstError;
+  }
+
+  private async hasPendingAnswerRecovery(
+    selected: EligibleDelegationRun,
+    input: DelegationRunSelectionInput
+  ): Promise<boolean> {
+    const interactionStore = new DelegationInteractionStore(selected.root);
+    const session = await interactionStore.readSession(selected.repoId, selected.runId);
+    if (session === undefined || session.turn_index < 1) return false;
+
+    const delivery = await new AnswerDeliveryStore(selected.root).read(selected.repoId, selected.runId);
+    let hasRecovery = false;
+    if (delivery !== undefined) {
+      hasRecovery = delivery.state !== "consumed"
+        || (
+        delivery.turn_index === session.turn_index
+        && session.last_consumed_reply_turn_index !== session.turn_index
+        );
+    }
+
+    if (!hasRecovery && session.last_consumed_reply_turn_index !== session.turn_index) {
+      hasRecovery = await interactionStore.readReply(
+        selected.repoId,
+        selected.runId,
+        session.turn_index
+      ) !== undefined;
+    }
+    if (!hasRecovery) return false;
+
+    const context = await this.resolveSubmittedObservation(input);
+    const adapter = this.createAdapter(context);
+    try {
+      await connectHealthyAdapter(adapter);
+      const operation = await readBoundOperation(adapter, context.binding);
+      return !TERMINAL_OPERATION_STATUSES.has(operation.status);
+    } finally {
+      await adapter.close();
+    }
   }
 
   private async reconcileOwnedSubmission(
@@ -693,9 +750,16 @@ export class DelegationConsumer {
       let acknowledged = delivery.state === "acknowledged" || delivery.state === "consumed";
 
       if (delivery.state === "intent") {
-        const evidence = await this.observeAnswerDeliveryEvidence(adapter, operation, projection);
-        if (evidence === "answered") {
+        const evidence = await this.observeAnswerDeliveryEvidence(
+          adapter,
+          operation,
+          projection,
+          target.answers
+        );
+        if (evidence === "answered_exact") {
           acknowledged = true;
+        } else if (isResolvedAnswerDeliveryEvidence(evidence)) {
+          await this.markAnswerDeliveryUncertain(deliveryStore, answerEvidenceDiagnostic(evidence), observed);
         } else if (operation.status === "waiting_for_approval") {
           await this.markAnswerDeliveryUncertain(deliveryStore, "unsupported_type", observed);
         } else if (operation.status === "waiting_for_user_input" && evidence === "pending") {
@@ -920,11 +984,22 @@ export class DelegationConsumer {
         return this.projectInteraction(observed, previousCandidate);
       }
       const resumed = observed.status.status === "running"
-        && isAuthoritativeExecutionStatus(state?.last_external_status ?? null)
-        && await this.hasResumeEvidence(observed);
+        && await this.hasResumeEvidence(observed, previous.turn_index);
       const consumedPreviousReply = await this.hasConsumedReplyEvidence(observed, previous.turn_index);
       const reconciled = resumed || consumedPreviousReply;
       if (!reconciled) {
+        const resolvedStatus = await this.readResolvedProjectedInteractionStatus(
+          adapter,
+          observed.operation,
+          previous
+        );
+        if (resolvedStatus !== undefined) {
+          throw pendingInteractionProjectionInvalid(
+            resolvedStatus === "answered"
+              ? "interaction_answered_requires_answer_reconciliation"
+              : `interaction_${resolvedStatus}`
+          );
+        }
         throw pendingInteractionProjectionInvalid("projection_binding_missing");
       }
       if (supported.length === 0) return observed;
@@ -970,6 +1045,25 @@ export class DelegationConsumer {
       interactions: validation.valid,
       ignoredUnrelatedCount: validation.rejections.filter(({ disposition }) => disposition === "unrelated").length
     };
+  }
+
+  private async readResolvedProjectedInteractionStatus(
+    adapter: CodexControlPlaneAdapter,
+    operation: ControlPlaneOperation,
+    projection: AgentRunnerControlPlaneProjection
+  ): Promise<Exclude<ControlPlanePendingInteractionStatus, "pending"> | undefined> {
+    const statuses: Array<Exclude<ControlPlanePendingInteractionStatus, "pending">> = [
+      "answered",
+      "auto_declined",
+      "expired",
+      "failed",
+      "orphaned_after_app_server_exit"
+    ];
+    for (const status of statuses) {
+      const interaction = await this.readAnswerDeliveryInteraction(adapter, operation, projection, status);
+      if (interaction !== undefined) return status;
+    }
+    return undefined;
   }
 
   private async projectInteraction(
@@ -1082,19 +1176,27 @@ export class DelegationConsumer {
   private async observeAnswerDeliveryEvidence(
     adapter: CodexControlPlaneAdapter,
     operation: ControlPlaneOperation,
-    projection: AgentRunnerControlPlaneProjection
-  ): Promise<"answered" | "pending" | "missing"> {
+    projection: AgentRunnerControlPlaneProjection,
+    expectedAnswers: Record<string, string>
+  ): Promise<AnswerDeliveryEvidence> {
     const answered = await this.readAnswerDeliveryInteraction(adapter, operation, projection, "answered");
-    if (answered !== undefined) return "answered";
+    if (answered !== undefined) {
+      return classifyAnsweredInteraction(answered, expectedAnswers);
+    }
     const pending = await this.readAnswerDeliveryInteraction(adapter, operation, projection, "pending");
-    return pending === undefined ? "missing" : "pending";
+    if (pending !== undefined) return "pending";
+    for (const status of ["auto_declined", "expired", "failed", "orphaned_after_app_server_exit"] as const) {
+      const resolved = await this.readAnswerDeliveryInteraction(adapter, operation, projection, status);
+      if (resolved !== undefined) return status;
+    }
+    return "missing";
   }
 
   private async readAnswerDeliveryInteraction(
     adapter: CodexControlPlaneAdapter,
     operation: ControlPlaneOperation,
     projection: AgentRunnerControlPlaneProjection,
-    status: "pending" | "answered"
+    status: ControlPlanePendingInteractionStatus
   ): Promise<ControlPlanePendingInteraction | undefined> {
     let listed: ControlPlanePendingInteractions;
     try {
@@ -1154,7 +1256,7 @@ export class DelegationConsumer {
     try {
       const response = await adapter.answerInteraction(answer);
       if (isAuthoritativeAnswerAcknowledgement(response)) {
-        assertAnswerAcknowledgement(response, projection);
+        assertAnswerAcknowledgement(response, projection, answers);
         return true;
       }
     } catch {
@@ -1166,12 +1268,13 @@ export class DelegationConsumer {
     const evidence = await this.reconcileAnswerDeliveryEvidence(
       adapter,
       operation,
-      projection
+      projection,
+      answers
     );
-    if (evidence === "answered") return true;
+    if (evidence === "answered_exact") return true;
     await this.markAnswerDeliveryUncertain(
       deliveryStore,
-      evidence === "pending" ? "answer_acknowledgement_invalid" : "answer_delivery_unresolved",
+      evidence === "pending" ? "answer_acknowledgement_invalid" : answerEvidenceDiagnostic(evidence),
       observed
     );
     return false;
@@ -1180,11 +1283,12 @@ export class DelegationConsumer {
   private async reconcileAnswerDeliveryEvidence(
     adapter: CodexControlPlaneAdapter,
     operation: ControlPlaneOperation,
-    projection: AgentRunnerControlPlaneProjection
-  ): Promise<"answered" | "pending" | "missing"> {
+    projection: AgentRunnerControlPlaneProjection,
+    expectedAnswers: Record<string, string>
+  ): Promise<AnswerDeliveryEvidence> {
     try {
       await connectHealthyAdapter(adapter);
-      return await this.observeAnswerDeliveryEvidence(adapter, operation, projection);
+      return await this.observeAnswerDeliveryEvidence(adapter, operation, projection, expectedAnswers);
     } catch {
       return "missing";
     }
@@ -1370,9 +1474,19 @@ export class DelegationConsumer {
     });
   }
 
-  private async hasResumeEvidence(observed: SubmittedDelegationRun): Promise<boolean> {
+  private async hasResumeEvidence(
+    observed: SubmittedDelegationRun,
+    turnIndex: number
+  ): Promise<boolean> {
     const events = await new DelegationRunStore(observed.root).readEvents(observed.runId, observed.repoId);
-    return events.some((event) => event.event_type === "thread_resumed");
+    const requestedSummary = `awaiting_input turn ${turnIndex}`;
+    let requestIndex = -1;
+    for (let index = 0; index < events.length; index += 1) {
+      const event = events[index]!;
+      if (event.event_type === "input_requested" && event.summary === requestedSummary) requestIndex = index;
+    }
+    return requestIndex >= 0
+      && events.slice(requestIndex + 1).some((event) => event.event_type === "thread_resumed");
   }
 
   private async hasConsumedReplyEvidence(
@@ -1410,6 +1524,11 @@ export class DelegationConsumer {
       case "starting_review":
       case "starting_turn":
       case "accepted":
+        if (observed.status.status === "awaiting_input") {
+          throw awaitingInputRecoveryInvalid("operation_status_regression");
+        }
+        await this.cacheExternalStatus(observed);
+        return { observed };
       case "started":
       case "running":
       case "first_message_received":
@@ -1728,7 +1847,8 @@ function isAuthoritativeAnswerAcknowledgement(
 
 function assertAnswerAcknowledgement(
   response: ControlPlaneAnswerAcknowledgement,
-  projection: AgentRunnerControlPlaneProjection
+  projection: AgentRunnerControlPlaneProjection,
+  expectedAnswers: Record<string, string>
 ): void {
   const interaction = response.interaction;
   if (
@@ -1739,6 +1859,77 @@ function assertAnswerAcknowledgement(
     || interaction.turnId !== projection.turn_id
   ) {
     throw answerDeliveryInvalid("acknowledgement_identity_mismatch");
+  }
+  if (response.responseRedacted !== false || response.response === undefined) {
+    throw answerDeliveryInvalid("acknowledgement_response_unverifiable");
+  }
+  if (!exactUserInputResponseMatches(response.response, expectedAnswers)) {
+    throw answerDeliveryInvalid("acknowledgement_response_conflict");
+  }
+}
+
+function classifyAnsweredInteraction(
+  interaction: ControlPlanePendingInteraction,
+  expectedAnswers: Record<string, string>
+): AnswerDeliveryEvidence {
+  if (interaction.responseRedacted !== false || interaction.response === undefined) {
+    return "answered_unverifiable";
+  }
+  return exactUserInputResponseMatches(interaction.response, expectedAnswers)
+    ? "answered_exact"
+    : "answered_conflict";
+}
+
+function exactUserInputResponseMatches(
+  response: unknown,
+  expectedAnswers: Record<string, string>
+): boolean {
+  if (!isPlainRecord(response) || JSON.stringify(Object.keys(response).sort()) !== JSON.stringify(["answers"])) {
+    return false;
+  }
+  const answerMap = response.answers;
+  if (!isPlainRecord(answerMap)) return false;
+  const expectedIds = Object.keys(expectedAnswers).sort();
+  const actualIds = Object.keys(answerMap).sort();
+  if (JSON.stringify(actualIds) !== JSON.stringify(expectedIds)) return false;
+  for (const questionId of expectedIds) {
+    const entry = answerMap[questionId];
+    if (!isPlainRecord(entry) || JSON.stringify(Object.keys(entry).sort()) !== JSON.stringify(["answers"])) {
+      return false;
+    }
+    if (!Array.isArray(entry.answers) || entry.answers.length !== 1 || entry.answers[0] !== expectedAnswers[questionId]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isResolvedAnswerDeliveryEvidence(evidence: AnswerDeliveryEvidence): boolean {
+  return evidence === "answered_conflict"
+    || evidence === "answered_unverifiable"
+    || evidence === "auto_declined"
+    || evidence === "expired"
+    || evidence === "failed"
+    || evidence === "orphaned_after_app_server_exit";
+}
+
+function answerEvidenceDiagnostic(evidence: AnswerDeliveryEvidence): string {
+  switch (evidence) {
+    case "answered_conflict":
+      return "answered_response_conflict";
+    case "answered_unverifiable":
+      return "answered_response_unverifiable";
+    case "auto_declined":
+    case "expired":
+    case "failed":
+    case "orphaned_after_app_server_exit":
+      return `interaction_${evidence}`;
+    default:
+      return "answer_delivery_unresolved";
   }
 }
 
@@ -2131,21 +2322,12 @@ function stablePendingInteractionOrder(
   return stableInteractionKey(left.identity).localeCompare(stableInteractionKey(right.identity));
 }
 
-function isAuthoritativeExecutionStatus(status: ControlPlaneOperation["status"] | null): boolean {
-  switch (status) {
-    case "queued":
-    case "starting_app_server":
-    case "starting_thread":
-    case "starting_review":
-    case "starting_turn":
-    case "accepted":
-    case "started":
-    case "running":
-    case "first_message_received":
-      return true;
-    default:
-      return false;
-  }
+function awaitingInputRecoveryInvalid(reason: string): RepoReaderError {
+  return new RepoReaderError(
+    "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+    "Awaiting-input recovery observed an upstream state that cannot authoritatively resume execution.",
+    { diagnostics: { category: "awaiting_input_recovery", reason } }
+  );
 }
 
 function sameInteractionProjectionBinding(

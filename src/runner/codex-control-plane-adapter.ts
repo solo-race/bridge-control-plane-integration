@@ -14,11 +14,12 @@ import {
   ControlPlanePendingInteractionsResponseSchema,
   ControlPlanePreflightResponseSchema,
   type ControlPlaneCommandAck,
-  type ControlPlaneAnswerResponse,
+  type ControlPlaneAnswerAcknowledgement,
   type ControlPlaneHealth,
   type ControlPlaneInteractionAnswer,
   type ControlPlaneOperation,
   type ControlPlanePendingInteractions,
+  type ControlPlanePendingInteractionStatus,
   type ControlPlanePreflight,
   type ControlPlaneToolName
 } from "./control-plane-contracts.js";
@@ -99,7 +100,7 @@ export class CodexControlPlaneAdapter {
 
   async listPendingInteractions(
     operationId: string,
-    status: "pending" | "answered" = "pending"
+    status: ControlPlanePendingInteractionStatus = "pending"
   ): Promise<ControlPlanePendingInteractions> {
     return this.callAndParse("codex_list_pending_interactions", {
       operation_id: parseId(operationId, "operation_id"),
@@ -107,7 +108,7 @@ export class CodexControlPlaneAdapter {
     }, ControlPlanePendingInteractionsResponseSchema);
   }
 
-  async answerInteraction(input: ControlPlaneInteractionAnswer): Promise<ControlPlaneAnswerResponse> {
+  async answerInteraction(input: ControlPlaneInteractionAnswer): Promise<ControlPlaneAnswerAcknowledgement> {
     const parsed = ControlPlaneInteractionAnswerSchema.safeParse(input);
     if (!parsed.success) {
       throw new RepoReaderError(
@@ -118,7 +119,7 @@ export class CodexControlPlaneAdapter {
     return this.callAndParse(
       "codex_answer_pending_interaction",
       interactionAnswerArguments(parsed.data),
-      ControlPlaneAnswerAcknowledgementSchema.or(ControlPlaneCommandAckSchema)
+      ControlPlaneAnswerAcknowledgementSchema
     );
   }
 

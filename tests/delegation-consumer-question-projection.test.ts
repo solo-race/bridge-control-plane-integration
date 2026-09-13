@@ -197,6 +197,14 @@ describe("DelegationConsumer question projection", () => {
     expect(recovered.status.status).toBe("running");
     expect((await readEvents(fixture.root, runId)).filter(({ event_type }) => event_type === "thread_resumed")).toHaveLength(1);
     expect(await new DelegationInteractionStore(fixture.root).readReply("fixture", runId, 1)).toBeUndefined();
+    // Simulate a crash after durable running/thread_resumed evidence was written
+    // but before the observation cache persisted the resumed upstream status.
+    await new ControlPlaneStateStore(fixture.root).update({
+      repo_id: "fixture",
+      run_id: runId,
+      last_external_status: "waiting_for_user_input"
+    });
+    expect((await readControlPlaneState(fixture.root, runId))?.last_external_status).toBe("waiting_for_user_input");
 
     await setScenario(fixture.executablePath, "projection-different-interaction");
     const next = await restarted.reconcileSubmission({ repoId: "fixture", runId });
@@ -207,6 +215,67 @@ describe("DelegationConsumer question projection", () => {
     });
     expect(await readFile(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json"), "utf8")).toBe(firstQuestion);
     expect(await readOptional(join(fixture.root, paths.run_dir, "interactions", "turn-0002.question.json"))).toBeDefined();
+  });
+
+  test.each([
+    "queued",
+    "starting_app_server",
+    "starting_thread",
+    "starting_review",
+    "starting_turn",
+    "accepted"
+  ] as const)("fails closed when awaiting_input observes regressed operation status %s", async (status) => {
+    const fixture = await createFixture("projection-valid");
+    const runId = `2026-09-05T100001Z-projection-regression-${status.replaceAll("_", "-")}`;
+    const first = await submit(fixture, runId);
+    await first.observeAndMapSubmitted({ repoId: "fixture", runId });
+    const paths = runPaths(runId);
+    await first.close();
+    await setScenario(fixture.executablePath, `operation-status-${status}`);
+
+    const restarted = await restartConsumer(fixture);
+    await expect(restarted.reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+      diagnostics: {
+        category: "awaiting_input_recovery",
+        reason: "operation_status_regression"
+      }
+    });
+
+    expect(JSON.parse(await readFile(join(fixture.root, paths.status_path), "utf8"))).toMatchObject({
+      status: "awaiting_input"
+    });
+    expect((await readEvents(fixture.root, runId)).filter(({ event_type }) => event_type === "thread_resumed")).toHaveLength(0);
+  });
+
+  test.each([
+    "auto_declined",
+    "expired",
+    "failed",
+    "orphaned_after_app_server_exit"
+  ] as const)("classifies resolved projected interaction status %s without consuming or advancing", async (resolvedStatus) => {
+    const fixture = await createFixture("projection-valid");
+    const runId = `2026-09-05T100001Z-projection-resolved-${resolvedStatus.replaceAll("_", "-")}`;
+    const first = await submit(fixture, runId);
+    await first.observeAndMapSubmitted({ repoId: "fixture", runId });
+    const paths = runPaths(runId);
+    await first.close();
+    await setScenario(fixture.executablePath, `projection-resolved-${resolvedStatus}`);
+
+    const restarted = await restartConsumer(fixture);
+    await expect(restarted.reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+      diagnostics: {
+        category: "question_projection",
+        reason: `interaction_${resolvedStatus}`
+      }
+    });
+
+    expect(await readOptional(join(fixture.root, paths.run_dir, "interactions", "turn-0002.question.json"))).toBeUndefined();
+    expect(await new DelegationInteractionStore(fixture.root).readSession("fixture", runId)).toMatchObject({
+      turn_index: 1,
+      last_consumed_reply_turn_index: null
+    });
   });
 
   test("preserves durable waiting artifacts when observation is temporarily unavailable", async () => {

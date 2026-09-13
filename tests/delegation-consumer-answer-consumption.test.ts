@@ -161,6 +161,87 @@ describe("DelegationConsumer answer consumption", () => {
     expect(calls.filter(({ name }) => name === "codex_submit_task")).toHaveLength(1);
   });
 
+  test("does not consume a local reply when the exact upstream interaction was answered with different content", async () => {
+    const fixture = await createFixture("answer-valid");
+    const runId = "2026-09-05T150004Z-answer-external-conflict";
+    const consumer = await prepareWaiting(fixture, runId);
+    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+    await setScenario(fixture, "answer-preanswered-conflict");
+
+    await expect(consumer.consumePendingReply({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
+      retryable: false,
+      diagnostics: {
+        category: "answer_delivery_unresolved",
+        reason: "answered_response_conflict"
+      }
+    });
+
+    const calls = await readCalls(fixture.callLogPath);
+    expect(calls.filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(0);
+    expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({
+      state: "uncertain",
+      diagnostic: "answered_response_conflict"
+    });
+    expect(await new DelegationInteractionStore(fixture.root).readSession("fixture", runId)).toMatchObject({
+      last_consumed_reply_turn_index: null
+    });
+    expect((await readEvents(fixture.root, runId)).filter(({ event_type }) => event_type === "input_received")).toHaveLength(0);
+  });
+
+  test("keeps an externally answered but redacted interaction unresolved", async () => {
+    const fixture = await createFixture("answer-valid");
+    const runId = "2026-09-05T150004Z-answer-external-redacted";
+    const consumer = await prepareWaiting(fixture, runId);
+    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+    await setScenario(fixture, "answer-preanswered-redacted");
+
+    await expect(consumer.consumePendingReply({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
+      retryable: false,
+      diagnostics: {
+        category: "answer_delivery_unresolved",
+        reason: "answered_response_unverifiable"
+      }
+    });
+
+    const calls = await readCalls(fixture.callLogPath);
+    expect(calls.filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(0);
+    expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({
+      state: "uncertain",
+      diagnostic: "answered_response_unverifiable"
+    });
+    expect(await new DelegationInteractionStore(fixture.root).readSession("fixture", runId)).toMatchObject({
+      last_consumed_reply_turn_index: null
+    });
+  });
+
+  test("rejects a direct answer acknowledgement whose response differs from the local reply", async () => {
+    const fixture = await createFixture("answer-direct-mismatch");
+    const runId = "2026-09-05T150004Z-answer-direct-conflict";
+    const consumer = await prepareWaiting(fixture, runId);
+    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+
+    await expect(consumer.consumePendingReply({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
+      retryable: false,
+      diagnostics: {
+        category: "answer_delivery_unresolved",
+        reason: "answered_response_conflict"
+      }
+    });
+
+    const calls = await readCalls(fixture.callLogPath);
+    expect(calls.filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
+    expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({
+      state: "uncertain",
+      diagnostic: "answered_response_conflict"
+    });
+    expect(await new DelegationInteractionStore(fixture.root).readSession("fixture", runId)).toMatchObject({
+      last_consumed_reply_turn_index: null
+    });
+  });
+
   test("keeps an uncertain answer delivery unresolved and never retries an upstream call without idempotency", async () => {
     const fixture = await createFixture("answer-uncertain");
     const runId = "2026-09-05T150005Z-answer-uncertain";
@@ -183,6 +264,80 @@ describe("DelegationConsumer answer consumption", () => {
     });
     expect((await readEvents(fixture.root, runId)).filter(({ event_type }) => event_type === "input_received")).toHaveLength(0);
     expect(calls.filter(({ name }) => name === "codex_submit_task")).toHaveLength(1);
+  });
+
+  test("reconciles exact answered evidence before projection recovery after restart", async () => {
+    const fixture = await createFixture("answer-valid");
+    const runId = "2026-09-05T150005Z-answer-restart-exact-next";
+    await prepareWaiting(fixture, runId);
+    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+    await createDeliveryIntent(fixture, runId);
+    await setScenario(fixture, "answer-preanswered-exact-next");
+    await makeStaleLock(fixture.root, runId);
+
+    const restarted = createConsumer(fixture);
+    const recovered = await restarted.reconcileSubmission({ repoId: "fixture", runId });
+    const interactionStore = new DelegationInteractionStore(fixture.root);
+
+    expect(recovered.status.status).toBe("awaiting_input");
+    expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({
+      state: "consumed",
+      turn_index: 1
+    });
+    expect(await interactionStore.readSession("fixture", runId)).toMatchObject({
+      turn_index: 2,
+      last_consumed_reply_turn_index: 1
+    });
+    expect(await interactionStore.readQuestion("fixture", runId, 2)).toMatchObject({
+      question: {
+        turn_index: 2,
+        questions: [{ question_id: "q-1", prompt: "Continue?", options: ["yes", "no"] }]
+      }
+    });
+    expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(0);
+  });
+
+  test("prioritizes a completed upstream operation over answer recovery after restart", async () => {
+    const fixture = await createFixture("answer-valid");
+    const runId = "2026-09-05T150005Z-answer-restart-terminal-completed";
+    await prepareWaiting(fixture, runId);
+    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+    await createDeliveryIntent(fixture, runId);
+    await setScenario(fixture, "operation-status-completed");
+    await makeStaleLock(fixture.root, runId);
+
+    const restarted = createConsumer(fixture);
+    const recovered = await restarted.reconcileSubmission({ repoId: "fixture", runId });
+
+    expect(recovered.status.status).toBe("running");
+    expect(recovered.recoveryStopReason).toBe("completed_observed");
+    expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(0);
+    expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({
+      state: "intent"
+    });
+    expect((await readEvents(fixture.root, runId)).filter(({ event_type, summary }) =>
+      event_type === "adapter_event" && summary === "control_plane_status=completed"
+    )).toHaveLength(1);
+  });
+
+  test.each(["failed", "canceled"] as const)("prioritizes upstream terminal operation %s over answer recovery after restart", async (terminalStatus) => {
+    const fixture = await createFixture("answer-valid");
+    const runId = `2026-09-05T150005Z-answer-restart-terminal-${terminalStatus}`;
+    await prepareWaiting(fixture, runId);
+    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+    await createDeliveryIntent(fixture, runId);
+    await setScenario(fixture, `operation-status-${terminalStatus}`);
+    await makeStaleLock(fixture.root, runId);
+
+    const restarted = createConsumer(fixture);
+    const recovered = await restarted.reconcileSubmission({ repoId: "fixture", runId });
+
+    expect(recovered.status.status).toBe(terminalStatus);
+    expect(recovered.recoveryStopReason).toBe(terminalStatus);
+    expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(0);
+    expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({
+      state: "intent"
+    });
   });
 
   test("restarts from intent written before the upstream call and completes the exact delivery", async () => {

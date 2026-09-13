@@ -266,7 +266,14 @@ describe("CodexControlPlaneAdapter", () => {
         "decline"
       ]
     });
-    expect(answer).toMatchObject({ commandType: "codex_answer_pending_interaction", executionMode: "client" });
+    expect(answer).toMatchObject({
+      answered: true,
+      responseRedacted: false,
+      interaction: {
+        interactionId: pending.interactions[0]!.interactionId,
+        status: "answered"
+      }
+    });
     expect(interrupt).toMatchObject({ commandType: "codex_interrupt_turn", executionMode: "client" });
   });
 
