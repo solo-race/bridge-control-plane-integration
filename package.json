@@ -50,7 +50,7 @@
     "check:public": "node scripts/check-public.mjs",
     "security:scan": "node scripts/oss-security-scan.mjs",
     "test": "vitest run",
-    "verify:dist": "npm run build && node scripts/smoke-dist-server.mjs && node scripts/smoke-dist-local.mjs && node scripts/smoke-dist-stdio.mjs"
+    "verify:dist": "npm run build && node scripts/smoke-dist-server.mjs && node scripts/smoke-dist-local.mjs && node scripts/smoke-dist-stdio.mjs && node scripts/smoke-dist-run-codex-task.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
