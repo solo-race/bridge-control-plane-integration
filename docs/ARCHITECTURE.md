@@ -5,21 +5,33 @@ Users looking for product behavior should start with the
 [Capability guide](CAPABILITIES.md) and [Security model](SECURITY.md).
 
 GPT Repo MCP (`gpt-repo-mcp`) is a tool-only MCP server and direct local tool
-runtime. It does not add a custom interface inside ChatGPT. The MCP adapter
-exposes a Streamable HTTP `/mcp` endpoint plus a local health route; the
-`gpt-repo-local` adapter invokes the same registered tools over stdin/stdout
-without starting HTTP or an MCP session.
+runtime. It does not add a custom interface inside ChatGPT. Three adapters
+consume one canonical registry: the MCP adapter exposes a Streamable HTTP
+`/mcp` endpoint plus a local health route; the native stdio MCP adapter
+(`gpt-repo-stdio`, built from `src/cli/stdio-mcp.ts`) serves MCP JSON-RPC over
+stdin/stdout for local MCP clients; the `gpt-repo-local` adapter invokes the
+same registered tools over stdin/stdout without starting HTTP or an MCP
+session. The stdio adapter starts no HTTP listener, session manager, or tunnel
+path.
 
 ## Boundaries
 
 - `src/server.ts` owns the HTTP server, `/mcp` transport, and `/health`.
-- `src/runtime/bootstrap.ts` constructs the shared `RuntimeContext` for both
-  adapters; `src/runtime/direct-invoker.ts` resolves a tool from the canonical
-  registry and calls its existing handler.
+- `src/runtime/bootstrap.ts` constructs the shared `RuntimeContext` for every
+  adapter and owns configuration-path resolution; `src/runtime/direct-invoker.ts`
+  resolves a tool from the canonical registry and calls its existing handler.
 - `src/cli/local-tool.ts` owns the versioned `catalog`/`invoke` stdin/stdout
   protocol. It does not contain repository-operation implementations.
-- `src/instructions.ts` contains server-wide MCP instructions for cross-tool workflows.
-- `src/register.ts` creates the MCP server and registers tools.
+- `src/cli/stdio-mcp.ts` owns the native stdio MCP adapter. It resolves
+  configuration at bootstrap, builds the server over the registry, and attaches
+  a stdio transport; it starts no HTTP listener, session manager, or tunnel path.
+- `src/tools/stdio-tool-profile.ts` is a filtered view of the canonical registry
+  for stdio consumers, selected by existing `tier` metadata. It is not a second
+  registry or manifest.
+- `src/instructions.ts` contains the server-wide MCP instructions for cross-tool
+  workflows and the compact stdio cross-tool invariants.
+- `src/register.ts` creates the MCP server and registers the tool set an adapter
+  supplies, defaulting to the full canonical registry.
 - `src/contracts/*` contains Zod input and output contracts.
 - `src/tools/contracts.ts` is the single tool-name to contract map; `ToolName` is derived from its keys.
 - `src/tools/tool-definition.ts` defines internal package, tier, capability, contract, annotation, and handler metadata.
@@ -42,22 +54,30 @@ The intended flow is:
 contracts -> toolContracts -> package definitions -> registry -> define-tool -> package handlers -> services
 ```
 
-The two transport boundaries consume that same registry and handler chain:
+The three adapter boundaries consume that same registry and handler chain:
 
 ```text
-                           +-> MCP registration -> HTTP/MCP transport
-contracts -> registry -----|
-                           +-> direct invoker -> local CLI stdin/stdout
-                                       |
-                                   handlers -> services -> policies
+contracts -> registry -+-> MCP registration -> HTTP/MCP transport
+                       |
+                       +-> MCP registration -> stdio MCP transport
+                       |
+                       +-> direct invoker   -> local CLI stdin/stdout
+                                    |
+                                handlers -> services -> policies
 ```
+
+The HTTP adapter registers the complete surface; the native stdio adapter
+registers the reviewed default tier of the same registry. Both read the same
+contracts, handlers, policy services, and result envelopes.
 
 Contracts define schemas. `toolContracts` assigns exactly one input and output contract to each tool and supplies the derived `ToolName` type. Package modules assign title, annotation, package, tier, optional capability requirements, and handler exactly once. The central registry rejects duplicate or missing definitions and restores the canonical public order before registration. `define-tool` is the only layer that turns Zod objects into MCP SDK `inputSchema` and `outputSchema` shapes. Package handlers resolve approved repos and call services.
 
-The runtime registers the complete 46-tool surface. The registry keeps each
-definition unique, preserves a stable public order, and rejects missing or
-duplicate definitions. Package and tier metadata organize implementation code;
-they are not additional user-facing tools or permissions.
+The HTTP runtime registers the complete 46-tool surface. The native stdio
+adapter registers the 24-tool default tier of that same registry; specialist
+tools remain reachable through the HTTP adapter and `gpt-repo-local`. The
+registry keeps each definition unique, preserves a stable public order, and
+rejects missing or duplicate definitions. Package and tier metadata organize
+implementation code; they are not additional user-facing tools or permissions.
 
 ## Data Flow
 

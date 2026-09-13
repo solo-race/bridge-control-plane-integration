@@ -34,6 +34,7 @@ architecture, clear tool surface, and conservative safety model.
   - `idempotentHint: false`
 - Tool results keep machine-readable data in `structuredContent` and short summaries in `content`.
 - Do not add standard MCP `search` or `fetch` unless connector compatibility becomes an explicit project goal.
+- The native stdio adapter's exposure is derived from registry `tier` metadata; it must never become a second registry or manifest.
 
 ## Security Rules
 

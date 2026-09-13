@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
+import { SERVER_INSTRUCTIONS, STDIO_SERVER_INSTRUCTIONS } from "../src/instructions.js";
 import { AgentRunsInputSchema, AgentRunsResultSchema } from "../src/contracts/agent-runs.contract.js";
 import { AgentReplyInputSchema, AgentReplyResultSchema } from "../src/contracts/agent-reply.contract.js";
 import {
@@ -140,13 +141,20 @@ describe("tool catalog contracts", () => {
 
   test("connector metadata stays materially smaller and contrastive", () => {
     const instructionSourceBytes = readFileSync("src/instructions.ts").byteLength;
+    const serverInstructionBytes = Buffer.byteLength(SERVER_INSTRUCTIONS, "utf8");
+    const stdioInstructionBytes = Buffer.byteLength(STDIO_SERVER_INSTRUCTIONS, "utf8");
     const descriptionSourceBytes = readFileSync("src/tools/descriptions.ts").byteLength;
     const descriptionPayloadBytes = Buffer.byteLength(toolCatalog.map((tool) => tool.description).join(" "), "utf8");
 
-    expect(instructionSourceBytes).toBeLessThan(6_000);
+    // Each adapter delivers its own instruction set: the HTTP adapter keeps its
+    // reviewed budget, and the stdio adapter contributes a compact cross-tool
+    // invariant set instead of a second long adapter text.
+    expect(serverInstructionBytes).toBeLessThan(6_000);
+    expect(stdioInstructionBytes).toBeLessThan(600);
+    expect(instructionSourceBytes).toBeLessThan(8_000);
     expect(descriptionSourceBytes).toBeLessThan(8_500);
     expect(descriptionPayloadBytes).toBeLessThan(7_500);
-    expect(instructionSourceBytes).toBeLessThan(Math.floor(15_644 * 0.4));
+    expect(serverInstructionBytes + stdioInstructionBytes).toBeLessThan(Math.floor(15_644 * 0.5));
     expect(descriptionSourceBytes).toBeLessThan(Math.floor(16_819 * 0.5));
 
     const description = (name: string) => toolCatalog.find((tool) => tool.name === name)?.description ?? "";

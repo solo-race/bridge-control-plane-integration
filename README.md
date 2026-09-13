@@ -125,6 +125,26 @@ installed package. The selected `repo_id` still comes only from that approved
 configuration, and all existing path, secret, write, validation, and Git
 policies remain in force.
 
+### Native stdio MCP server
+
+Builds also provide `gpt-repo-stdio`, a native stdio MCP adapter for local MCP
+clients such as Codex. It serves the reviewed default tool tier over MCP
+JSON-RPC on stdout and writes diagnostics to stderr, without starting an HTTP
+listener, session manager, or tunnel:
+
+```bash
+gpt-repo-stdio
+# or, without a linked bin:
+node dist/cli/stdio-mcp.js
+```
+
+Local clients launch it with the built entrypoint and a `GPT_REPO_CONFIG`
+binding. See
+[Launch as a local stdio MCP server](docs/SETUP.md#launch-as-a-local-stdio-mcp-server)
+for the minimal client configuration. Repository policy still applies: the
+same approved roots, permission modes, path, secret, write, validation, and Git
+checks govern every call.
+
 ## Permission Modes
 
 | Mode | Best for | Available outcome |

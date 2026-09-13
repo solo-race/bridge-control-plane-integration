@@ -16,3 +16,15 @@ export const SERVER_INSTRUCTIONS = [
   "repo_git_review and repo_ship_review default to compact output with canonical actual composite payloads. Request detail=full only for granular dry-run payloads or expert diagnostics. Validation, semantic findings, Git evidence, delegation gates, and recovery eligibility remain authoritative in both modes.",
   "Use repo_validate only with allowlisted test, build, lint, typecheck, smoke, or all profiles. Use repo_failure_diagnose for failed validation evidence, repo_semantic_review for standalone semantic risk analysis, and repo_code_index action=start only after explicitly ask the user for indexing approval."
 ].join(" ");
+
+/**
+ * Compact cross-tool invariants for the native stdio adapter.
+ *
+ * Consumers discover invocation knowledge from tool schemas, descriptions, and
+ * annotations, so this text deliberately names no tool and repeats no argument
+ * documentation.
+ */
+export const STDIO_SERVER_INSTRUCTIONS = [
+  "Repository access stays policy controlled: every call is scoped by repo_id through the configured repository registry, and secret blocking, path containment, write policy, operation policy, and stale-state guards are enforced by the server.",
+  "Side-effecting tools require their existing repository policy guards and MCP host approval, and each tool's description, schema, and annotations are the source of invocation knowledge."
+].join(" ");

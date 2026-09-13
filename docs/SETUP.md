@@ -183,6 +183,41 @@ Use `https://<public-host>/t/<that-token>/mcp`.
 
 You can also use `npm run tunnel` to start only the bundled ngrok command for local debugging.
 
+## Launch As A Local Stdio MCP Server
+
+`npm run build` also produces `dist/cli/stdio-mcp.js`, a native stdio MCP
+server for local MCP clients. It needs no tunnel, port, or public URL: it
+serves the reviewed default tool tier as MCP JSON-RPC on stdin/stdout and exits
+when stdin ends.
+
+Run the built entrypoint directly to check that it bootstraps:
+
+```bash
+GPT_REPO_CONFIG=./config.local.json node dist/cli/stdio-mcp.js
+```
+
+Point a local MCP client at the same entrypoint, or at the `gpt-repo-stdio` bin
+when the package is linked or installed:
+
+```json
+{
+  "mcpServers": {
+    "gpt-repo-mcp": {
+      "command": "node",
+      "args": ["<install-root>/dist/cli/stdio-mcp.js"],
+      "env": { "GPT_REPO_CONFIG": "<path-to-config.local.json>" }
+    }
+  }
+}
+```
+
+Without `GPT_REPO_CONFIG` or `REPO_READER_CONFIG`, the process falls back to
+`config.local.json` beside the installed package. Approved roots, permission
+modes, and all path, secret, write, validation, and Git policy checks apply
+exactly as they do over HTTP. See
+[Inspect exact schemas](TOOL_SURFACE.md#inspect-exact-schemas) for the full
+client configuration and schema discovery.
+
 ## Advanced: OpenAI Secure MCP Tunnel
 
 For longer-lived or private connector setups, and for workspaces that support it, use OpenAI Secure MCP Tunnel. Run `cp .env.example .env`, fill `.env` with your OpenAI Secure MCP Tunnel runtime API key, `tunnel-client` binary path, and profile name, then run `npm run connect:secure`. The profile name in `.env.example` is only a convention; create or configure that profile locally, or replace it with your own configured profile name. See [CONNECTION_OPTIONS.md](CONNECTION_OPTIONS.md) for connection details.
