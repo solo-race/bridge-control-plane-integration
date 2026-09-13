@@ -8,6 +8,10 @@ const baseInput = {
   tail_bytes: 1_024
 };
 
+// Windows terminates processes immediately for every signal; there is no catchable
+// SIGTERM/SIGKILL pair, so the posix grace-then-escalate cases are win32-inapplicable.
+const windowsSignalSemantics = process.platform === "win32";
+
 describe("runProcessWithTail", () => {
   test("captures bounded output from a normal exit", async () => {
     const result = await runProcessWithTail({
@@ -39,7 +43,7 @@ describe("runProcessWithTail", () => {
     expect(result.stderr_tail).toMatch(/ENOENT|not found/i);
   });
 
-  test("allows a process to exit during the SIGTERM grace period", async () => {
+  test.skipIf(windowsSignalSemantics)("allows a process to exit during the SIGTERM grace period", async () => {
     const result = await runProcessWithTail({
       ...baseInput,
       executable: process.execPath,
@@ -56,7 +60,7 @@ describe("runProcessWithTail", () => {
     expect(result.stderr_tail).toContain("terminated");
   });
 
-  test("escalates to a forced kill when SIGTERM is ignored", async () => {
+  test.skipIf(windowsSignalSemantics)("escalates to a forced kill when SIGTERM is ignored", async () => {
     const result = await runProcessWithTail({
       ...baseInput,
       executable: process.execPath,
@@ -73,7 +77,7 @@ describe("runProcessWithTail", () => {
     expect(result.stdout_tail).toContain("ready");
   }, 3_000);
 
-  test("forces an inherited child-process tree to release captured pipes", async () => {
+  test.skipIf(windowsSignalSemantics)("forces an inherited child-process tree to release captured pipes", async () => {
     const grandchildScript =
       "process.on('SIGTERM', () => {}); setTimeout(() => process.exit(0), 1200);";
     const parentScript = [
