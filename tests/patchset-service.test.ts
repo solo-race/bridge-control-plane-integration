@@ -270,7 +270,8 @@ describe("PatchsetService", () => {
     })).rejects.toMatchObject({ code: "PATCHSET_NOT_APPLIED" });
   });
 
-  test("apply restores already written files after an unexpected write failure", async () => {
+  // chmod cannot revoke directory write access on Windows, so this injected write failure is posix-only.
+  test.skipIf(process.platform === "win32")("apply restores already written files after an unexpected write failure", async () => {
     const fixture = await createRepoFixture();
     const service = createService(fixture.root);
     const originalGuide = "# Guide\nSearchable docs\n";
@@ -683,6 +684,8 @@ function createRollbackService(root: string): PatchsetService {
 
 async function initGitRepo(root: string): Promise<string> {
   await execFileAsync("git", ["init"], { cwd: root });
+  // Pin line endings so restore assertions stay host-independent (CI defaults to autocrlf=false).
+  await execFileAsync("git", ["config", "core.autocrlf", "false"], { cwd: root });
   await execFileAsync("git", ["config", "user.email", "fixture@example.com"], { cwd: root });
   await execFileAsync("git", ["config", "user.name", "Fixture"], { cwd: root });
   await execFileAsync("git", ["add", "--", "docs/guide.md", "src/app.ts"], { cwd: root });
