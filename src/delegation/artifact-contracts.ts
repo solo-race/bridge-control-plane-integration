@@ -130,11 +130,34 @@ export const AgentRunnerStatusSchema = z.object({
   }
 });
 
+/**
+ * Identity of the process that owns a repository's supervisor state. It is a
+ * bounded, free-form label so a deployment can be recognized without exposing
+ * private control metadata: nothing derived from a run, a prompt, or an
+ * upstream identity may be encoded here.
+ */
+const BoundedSupervisorPublisherIdSchema = z.string()
+  .min(1)
+  .max(200)
+  .refine((value) => !/[\0\r\n]/.test(value), "Supervisor publisher ids must not contain control characters.");
+const BoundedSupervisorPublisherPidSchema = z.number().int().positive();
+
+/**
+ * Per-repository supervisor evidence. Exactly one resolved status is published
+ * per configured repository, with the daemon's own liveness (heartbeat) and
+ * readiness, and an optional `publisher_id` naming the owning process.
+ *
+ * `publisher_id` and `publisher_pid` are absent on artifacts written by callers
+ * that do not own a repository (tests and other tools), so a legacy artifact
+ * stays readable and its heartbeat still decides liveness. `publisher_pid` is
+ * local evidence for a local single-host deployment: it lets a successor prove
+ * that a fresh-but-dead owner is gone instead of waiting out `stale_after_ms`.
+ */
 export const AgentRunnerSupervisorStateSchema = z.object({
   schema_version: z.literal(1).default(1),
   repo_id: z.string().min(1).max(200),
   runner: AgentRunnerNameSchema,
-  status: z.enum(["starting", "ready", "running", "degraded", "stopped"]),
+  status: z.enum(["starting", "ready", "running", "degraded", "stopping", "stopped"]),
   revision: z.number().int().nonnegative().default(0),
   heartbeat_at: z.string().max(64).datetime(),
   updated_at: z.string().max(64).datetime(),
@@ -142,7 +165,10 @@ export const AgentRunnerSupervisorStateSchema = z.object({
   last_claimed_run_id: AgentRunnerRunIdSchema.nullable().default(null),
   active_run_id: AgentRunnerRunIdSchema.nullable().default(null),
   stale_after_ms: z.number().int().positive(),
-  warnings: z.array(z.string().min(1).max(500)).max(20).default([])
+  warnings: z.array(z.string().min(1).max(500)).max(20).default([]),
+  upstream_status: z.enum(["unknown", "healthy", "degraded"]).default("unknown"),
+  publisher_id: BoundedSupervisorPublisherIdSchema.optional(),
+  publisher_pid: BoundedSupervisorPublisherPidSchema.optional()
 }).strict();
 
 export const AgentRunnerEventTypeSchema = z.enum([

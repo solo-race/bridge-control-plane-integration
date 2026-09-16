@@ -32,6 +32,7 @@ export const DELEGATION_V3_BASELINE_HEAD = "a".repeat(40);
 export const DELEGATION_V3_BASELINE_FINGERPRINT = "clean";
 
 type V3RunOptions = {
+  repo_id?: string;
   task_kind?: "technical_infrastructure" | "product_slice" | "product_correction";
   validation?: DelegationTaskV3Input["validation"] | null;
   authorization_scope?: string[];
@@ -83,8 +84,8 @@ async function writeV3Run(
 ): Promise<DelegationRunManifestV3> {
   const kind = options.task_kind ?? "technical_infrastructure";
   const baseInput = kind === "technical_infrastructure"
-    ? technicalTaskInput()
-    : productTaskInput(kind);
+    ? technicalTaskInput(options.repo_id)
+    : productTaskInput(kind, options.repo_id);
   const input = {
     ...baseInput,
     run_id: runId,

@@ -1,6 +1,6 @@
 # Stage 6D — Per-repository supervisor evidence
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

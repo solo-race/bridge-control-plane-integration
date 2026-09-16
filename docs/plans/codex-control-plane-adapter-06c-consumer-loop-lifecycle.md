@@ -1,6 +1,6 @@
 # Stage 6C — Consumer loop and shutdown lifecycle
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

@@ -57,8 +57,26 @@ structured interaction artifacts. These files are protocol inputs, not an
 execution API: MCP tools never use them to launch, resume, configure, or cancel
 a worker.
 
+When you separately operate the optional local runner daemon
+(`run-codex-runner`, see [Setup](SETUP.md#run-the-delegation-runner-daemon)), it
+writes one bounded supervisor record per configured repository at
+`.chatgpt/codex-runs/.runner-supervisor.json` and owns that repository's runs
+through the existing run leases. That record carries daemon status, heartbeat,
+last scan and claim, the single active run, upstream worker status, and bounded
+warning codes, plus the publisher identity used to keep one daemon per
+repository. `repo_agent_runs` reports the record as readiness, liveness, and
+upstream status, and never exposes the publisher identity, upstream operation,
+thread, or turn identifiers.
+
 Delegation artifacts are local working state under `.chatgpt/` and should not
-be committed or published.
+be committed or published. Generic read, search, tree, status, and diff views
+hide the control artifacts (session, attempt, lease, replacement, control-plane,
+answer-delivery, review, review-gate, and the runs-root supervisor record),
+including their atomic-write temporaries and symlink aliases. Hiding them from
+the review views does not make an explicit `repo_write_stage` or
+`repo_write_commit` with that path impossible: staging a control artifact by
+path remains an operator action, and it stays the operator's responsibility not
+to put delegation control state into repository history.
 
 ## Visibility and privacy
 

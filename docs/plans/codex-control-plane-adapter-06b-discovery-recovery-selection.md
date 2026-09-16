@@ -1,6 +1,6 @@
 # Stage 6B — Bounded discovery and recovery selection
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

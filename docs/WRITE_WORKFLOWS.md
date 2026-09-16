@@ -453,7 +453,8 @@ GPT Repo MCP does not provide:
 - arbitrary shell or command execution;
 - Git push, pull, merge, rebase, reset, checkout, switch, stash, history
   rewriting, or force operations;
-- built-in execution of Codex or another implementation agent;
+- built-in execution of Codex or another implementation agent inside the public
+  MCP server; the optional `run-codex-runner` daemon is a separate local process;
 - arbitrary writes outside the configured repository policy; or
 - writes to absolute paths, traversal paths, symlink escapes, secret
   candidates, denied globs, device files, sockets, named pipes, binary edit

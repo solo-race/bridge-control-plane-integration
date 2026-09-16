@@ -177,10 +177,13 @@ state, decisions, risks, and remaining work.
 
 ## Review Work From External Agents
 
-GPT Repo MCP does not include or run an implementation agent. If you separately
-operate Codex, Claude, or another agent, ChatGPT can prepare a bounded task file
-and later review the returned result against the authorized scope, current
-repository state, acceptance criteria, and real Git diff.
+The public GPT Repo MCP server and its tools do not include or run an
+implementation agent. The optional local `run-codex-runner` process can consume
+approved queued Delegation v3 runs and hand them to an external Codex control
+plane. If you separately operate Codex, Claude, or another agent, ChatGPT can
+also prepare a bounded task file and later review the returned result against
+the authorized scope, current repository state, acceptance criteria, and real
+Git diff.
 
 Agent claims are treated as evidence, not proof. ChatGPT reviews the actual
 result and diff before the normal ship-readiness and local-commit gates apply.
@@ -204,7 +207,8 @@ GPT Repo MCP deliberately does not provide:
 - automatic push, merge, deployment, or history rewriting;
 - access outside repositories you explicitly approve;
 - silent write access — writes and local Git operations remain opt-in;
-- a built-in agent runner or provider credentials; or
+- implementation-agent execution or provider credentials inside the public MCP
+  server; the optional `run-codex-runner` daemon is a separate local process; or
 - a custom interface inside ChatGPT.
 
 These limits keep the connection focused on repository work that can be

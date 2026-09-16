@@ -218,6 +218,68 @@ exactly as they do over HTTP. See
 [Inspect exact schemas](TOOL_SURFACE.md#inspect-exact-schemas) for the full
 client configuration and schema discovery.
 
+## Run The Delegation Runner Daemon
+
+The optional `run-codex-runner` executable progresses approved Delegation v3
+`queued` runs for the repositories you opt in. It is a separate local process:
+no public MCP tool starts, configures, or cancels it.
+
+`npm run build` produces `dist/runner/main.js`. Enable and start it through the
+project configuration:
+
+```jsonc
+{
+  "repos": [
+    { "repo_id": "my-repo", "display_name": "My Repo", "root": "/absolute/path/to/my-repo" }
+  ],
+  "delegation_runner": {
+    "enabled": true,
+    "provider": "codex_app_server",
+    "repos": ["my-repo"],
+    "control_plane": {
+      "executable": "/absolute/path/to/codex-control-plane-mcp",
+      "call_timeout_ms": 30000
+    },
+    "scan_interval_ms": 15000,
+    "poll_interval_ms": 5000,
+    "heartbeat_interval_ms": 30000,
+    "supervisor_stale_after_ms": 120000
+  }
+}
+```
+
+```bash
+node dist/runner/main.js --config ./config.local.json
+# or, when the package is linked or installed:
+run-codex-runner --config ./config.local.json
+```
+
+Behavior worth knowing before you start it:
+
+- Missing configuration, or `enabled: false`, keeps automatic consumption off:
+  the process reports `{"status":"disabled",...}` and creates nothing.
+- `repos` is the repository opt-in list; every other field is a shared runtime
+  setting. `--control-plane` may supply the executable only when the
+  configuration omits it, and a conflicting value is rejected instead of
+  silently preferred.
+- The control-plane executable path must be absolute. MCP client mode and the
+  inherited environment allowlist are fixed in code: no shell, command array,
+  arbitrary root, or environment dictionary is configurable.
+- Configuration is read once at startup; restart the process to apply changes.
+- One logical operation runs at a time. A run that parks on a structured
+  question keeps its place until you answer it with `repo_write_agent_reply`;
+  scanning and lease heartbeat continue meanwhile.
+- Stopping the daemon is not cancellation. It releases only its own run leases,
+  leaves the Codex task and the central worker untouched, and never interrupts a
+  turn.
+- Each configured repository publishes bounded supervisor evidence that
+  `repo_agent_runs` reports as readiness, liveness, and upstream status. A second
+  daemon refuses to overwrite a live publisher's state, and a stale or exited
+  publisher is replaced without waiting out the staleness window.
+- `repo_agent_runs` remains the inspection boundary: queue state, structured
+  questions, the supervisor view, and `repo_write_agent_reply` keep working while
+  all execution stays in the separate local process.
+
 ## Advanced: OpenAI Secure MCP Tunnel
 
 For longer-lived or private connector setups, and for workspaces that support it, use OpenAI Secure MCP Tunnel. Run `cp .env.example .env`, fill `.env` with your OpenAI Secure MCP Tunnel runtime API key, `tunnel-client` binary path, and profile name, then run `npm run connect:secure`. The profile name in `.env.example` is only a convention; create or configure that profile locally, or replace it with your own configured profile name. See [CONNECTION_OPTIONS.md](CONNECTION_OPTIONS.md) for connection details.

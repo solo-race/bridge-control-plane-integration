@@ -70,7 +70,9 @@ All tool errors return:
 | `VALIDATION_PROFILE_UNAVAILABLE` | Requested validation profile could not be resolved from an npm script or supported safe project runner. |
 | `VALIDATION_NODE_RUNTIME_UNAVAILABLE` | Repository requests an exact Node.js version, but no matching safe installed runtime exists under a supported manager root. |
 | `RUNNER_LOCK_ACTIVE` | A delegation run lock is already held by an active worker or fresh replacement guard. The error is retryable and may include safe lock metadata such as `run_id`, `owner_id`, and `updated_at`. |
+| `RUNNER_DAEMON_ACTIVE` | A live runner daemon or supervisor publisher already owns the repository's supervisor state, or another writer currently holds its bounded publication mutex. |
 | `RUNNER_RUN_ID_INVALID` | A runner run id or runner manifest was invalid, mismatched its directory, or referenced non-canonical run artifact paths. |
+| `RUNNER_CONFIG_INVALID` | The delegation runner configuration was malformed, unsupported, conflicting, or unsafe, so startup was rejected. |
 | `WORK_SESSION_REPO_MISMATCH` | Requested work-session state belongs to a different repository id. |
 | `GIT_ERROR` | A git operation failed. |
 | `INTERNAL_ERROR` | An unexpected failure was sanitized before returning to the caller. |

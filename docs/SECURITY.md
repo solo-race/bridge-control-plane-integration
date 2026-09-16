@@ -20,7 +20,7 @@ control. For reporting a vulnerability, see the repository's
 | Git | Review, staging, recovery, and local commits use explicit paths and current-state checks |
 | Network | The server binds locally by default; tunnel URLs must be treated as sensitive temporary access links |
 | Direct local runtime | The direct CLI and the native stdio MCP adapter use the same registry and policy services without HTTP, arbitrary shell, or caller-supplied repository roots |
-| Automation | No arbitrary shell, automatic push, automatic deployment, or built-in implementation-agent runner |
+| Automation | No arbitrary shell, automatic push, automatic deployment, or implementation-agent process inside the public MCP server; optional `run-codex-runner` is a separate local process |
 
 The model guides the workflow, but the server enforces these boundaries. A
 prompt cannot expand an approved root, enable a disabled capability, bypass a

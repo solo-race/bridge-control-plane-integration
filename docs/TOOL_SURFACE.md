@@ -325,8 +325,11 @@ not reset unrelated work.
 
 ## External-Agent Coordination
 
-These tools do not provide an agent runner. They prepare and review local
-artifacts for an implementation agent that the user operates separately.
+These public tools do not start or control an agent runner. They prepare and
+review local artifacts for an implementation agent operated separately. The
+optional local `run-codex-runner` process is outside this MCP tool surface; see
+[Setup](SETUP.md#run-the-delegation-runner-daemon) for its bounded configuration
+and lifecycle.
 
 ### `repo_prepare_codex_task`
 
@@ -343,8 +346,11 @@ stage, commit, push, or deploy.
 ### `repo_agent_runs`
 
 **Read-only.** Lists bounded run state or reads one selected run with sanitized
-events and current structured questions. It does not return raw logs, prompt
-text, source content, provider thread ids, or environment values.
+events and current structured questions. When a local runner daemon publishes
+supervisor evidence for the repository, the same response reports its readiness,
+liveness, upstream worker status, heartbeat, last scan, and active run. It does
+not return raw logs, prompt text, source content, provider thread ids,
+environment values, or the daemon's publisher identity.
 
 ### `repo_write_agent_reply`
 

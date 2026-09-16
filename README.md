@@ -198,7 +198,7 @@ through the whole loop. Specialist tools for transactional patchsets, work
 continuity, or reviewing externally executed agent work are used only when the
 task benefits from them.
 
-Queued external-agent execution is an active development track. The intended design keeps ChatGPT and GPT Repo MCP authoritative for task scope and review while a separate local runner hands approved Delegation v3 work to an external Codex control plane. The public MCP server itself remains free of implementation-agent process ownership; detailed implementation steps live under `docs/plans/`.
+Queued external-agent execution is available through the optional [`run-codex-runner`](docs/SETUP.md#run-the-delegation-runner-daemon) local process. ChatGPT and GPT Repo MCP remain authoritative for task scope and review while that runner hands approved Delegation v3 work to an external Codex control plane. The public MCP server and its tools remain free of implementation-agent process ownership; detailed implementation steps live under `docs/plans/`.
 
 You normally do not need to select tools by name. The connector describes each
 tool to ChatGPT, and the server checks every request independently. See
@@ -256,7 +256,7 @@ See [Product principles](docs/PRODUCT.md), [Architecture](docs/ARCHITECTURE.md),
 [technical terminology](docs/GLOSSARY.md), and the
 [release checklist](docs/RELEASE_CHECKLIST.md).
 
-The current Codex Control Plane Adapter sequence is documented in `docs/plans/codex-control-plane-adapter-01-contract-client.md` through `docs/plans/codex-control-plane-adapter-09-resource-keys-concurrency.md`. Ordered child slices are indexed by their parent plans: [Stage 2 single-run consumer](docs/plans/codex-control-plane-adapter-02-single-run-consumer.md), [Stage 3 result verification](docs/plans/codex-control-plane-adapter-03-result-verification.md), and [Stage 4 restart recovery/idempotency](docs/plans/codex-control-plane-adapter-04-restart-idempotency.md).
+The current Codex Control Plane Adapter sequence is documented in `docs/plans/codex-control-plane-adapter-01-contract-client.md` through `docs/plans/codex-control-plane-adapter-09-resource-keys-concurrency.md`. Ordered child slices are indexed by their parent plans: [Stage 2 single-run consumer](docs/plans/codex-control-plane-adapter-02-single-run-consumer.md), [Stage 3 result verification](docs/plans/codex-control-plane-adapter-03-result-verification.md), [Stage 4 restart recovery/idempotency](docs/plans/codex-control-plane-adapter-04-restart-idempotency.md), [Stage 5 interaction bridge](docs/plans/codex-control-plane-adapter-05-interaction-bridge.md), and [Stage 6 multi-repository runner daemon](docs/plans/codex-control-plane-adapter-06-multi-repo-daemon.md).
 
 ## Requirements
 

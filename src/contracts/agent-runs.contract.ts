@@ -76,9 +76,9 @@ const AgentRunRuntimeSchema = z.object({
 }).strict();
 
 const AgentRunnerSupervisorPublicStateSchema = z.object({
-  readiness: z.enum(["ready", "starting", "degraded", "stopped", "unknown"]),
+  readiness: z.enum(["ready", "starting", "degraded", "stopping", "stopped", "unknown"]),
   liveness: z.enum(["alive", "stale", "unknown"]),
-  status: z.enum(["starting", "ready", "running", "degraded", "stopped"]).optional(),
+  status: z.enum(["starting", "ready", "running", "degraded", "stopping", "stopped"]).optional(),
   revision: z.number().int().nonnegative(),
   heartbeat_at: z.string().nullable(),
   updated_at: z.string().nullable(),
@@ -86,6 +86,7 @@ const AgentRunnerSupervisorPublicStateSchema = z.object({
   last_claimed_run_id: AgentRunnerRunIdSchema.nullable(),
   active_run_id: AgentRunnerRunIdSchema.nullable(),
   stale_after_ms: z.number().int().positive().nullable(),
+  upstream_status: z.enum(["unknown", "healthy", "degraded"]),
   warnings: z.array(z.string().max(500))
 }).strict();
 

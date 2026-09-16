@@ -29,7 +29,8 @@
     "connect-gpt": "dist/cli/connect-gpt.js",
     "gpt-repo-local": "dist/cli/local-tool.js",
     "gpt-repo-stdio": "dist/cli/stdio-mcp.js",
-    "run-codex-task": "dist/cli/run-codex-task.js"
+    "run-codex-task": "dist/cli/run-codex-task.js",
+    "run-codex-runner": "dist/runner/main.js"
   },
   "scripts": {
     "dev": "tsx src/server.ts",
@@ -43,14 +44,14 @@
     "list": "node dist/cli/connect-gpt.js list",
     "check:config": "node dist/cli/connect-gpt.js check",
     "doctor": "npm run build && node dist/cli/connect-gpt.js doctor",
-    "build": "tsup src/server.ts --format esm --dts --clean --external typescript && tsup src/cli/connect-gpt.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/local-tool.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/stdio-mcp.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/run-codex-task.ts --format esm --out-dir dist/cli --external typescript",
+    "build": "tsup src/server.ts --format esm --dts --clean --external typescript && tsup src/cli/connect-gpt.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/local-tool.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/stdio-mcp.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/run-codex-task.ts --format esm --out-dir dist/cli --external typescript && tsup src/runner/main.ts --format esm --out-dir dist/runner --external typescript",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "check:public": "node scripts/check-public.mjs",
     "security:scan": "node scripts/oss-security-scan.mjs",
     "test": "vitest run",
-    "verify:dist": "npm run build && node scripts/smoke-dist-server.mjs && node scripts/smoke-dist-local.mjs && node scripts/smoke-dist-stdio.mjs && node scripts/smoke-dist-run-codex-task.mjs"
+    "verify:dist": "npm run build && node scripts/smoke-dist-server.mjs && node scripts/smoke-dist-local.mjs && node scripts/smoke-dist-stdio.mjs && node scripts/smoke-dist-run-codex-task.mjs && node scripts/smoke-dist-run-codex-runner.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",

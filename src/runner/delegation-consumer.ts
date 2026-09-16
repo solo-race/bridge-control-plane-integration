@@ -41,6 +41,7 @@ import {
   type ValidatedPendingInteraction
 } from "./pending-interaction-observation.js";
 import { normalizePendingInteractionProjection } from "./question-artifact-projection.js";
+import { sleepUntil } from "./runner-sleep.js";
 
 export type DelegationRunSelectionInput = {
   repoId: string;
@@ -87,7 +88,18 @@ export type DelegationPollStopReason =
   | "failed"
   | "canceled"
   | "poll_not_recommended"
-  | "runtime_budget_exhausted";
+  | "runtime_budget_exhausted"
+  | "stop_requested";
+
+/**
+ * Bounded seam for a stop-aware caller. Without a signal the poll keeps its
+ * historical blocking behavior; `onIdle` runs before every upstream wait so a
+ * lease heartbeat can never be starved by a long polling recommendation.
+ */
+export type DelegationPollOptions = {
+  signal?: AbortSignal;
+  onIdle?: () => Promise<void>;
+};
 
 export type PolledDelegationRun = SubmittedDelegationRun & {
   stopReason: DelegationPollStopReason;
@@ -124,6 +136,13 @@ const TERMINAL_STATUSES = new Set<AgentRunnerStatus["status"]>([
   "canceled",
   "committed"
 ]);
+
+/**
+ * Longest part of an upstream polling recommendation that may pass without
+ * re-running the caller's idle hook. Slicing keeps a lease heartbeat, and the
+ * detection of a takeover, independent of the recommended wait length.
+ */
+export const POLL_IDLE_SLICE_MS = 1_000;
 
 type DelegationV3RunRecord = DelegationRunRecord & {
   manifest: DelegationRunManifestV3;
@@ -843,7 +862,10 @@ export class DelegationConsumer {
     }
   }
 
-  async pollSubmitted(input: DelegationRunSelectionInput): Promise<PolledDelegationRun> {
+  async pollSubmitted(
+    input: DelegationRunSelectionInput,
+    options: DelegationPollOptions = {}
+  ): Promise<PolledDelegationRun> {
     const pollStartedAt = Date.now();
     const context = await this.resolveSubmittedObservation(input);
     const adapter = this.createAdapter(context);
@@ -870,6 +892,9 @@ export class DelegationConsumer {
       }
 
       while (true) {
+        if (options.signal?.aborted) {
+          return { ...observed, stopReason: "stop_requested", observations };
+        }
         if (!operation.pollRecommended) {
           return { ...observed, stopReason: "poll_not_recommended", observations };
         }
@@ -883,8 +908,21 @@ export class DelegationConsumer {
         if (delayMs >= remainingMs) {
           return { ...observed, stopReason: "runtime_budget_exhausted", observations };
         }
+        // Lease liveness runs before the wait: a long recommendation must not
+        // be able to starve the caller's heartbeat.
+        await options.onIdle?.();
+        if (options.signal?.aborted) {
+          return { ...observed, stopReason: "stop_requested", observations };
+        }
         if (delayMs > 0) {
-          await delay(delayMs);
+          if (options.signal === undefined) {
+            await delay(delayMs);
+          } else {
+            await waitForRecommendedPoll(delayMs, options.signal, options.onIdle);
+          }
+        }
+        if (options.signal?.aborted) {
+          return { ...observed, stopReason: "stop_requested", observations };
         }
         const remainingAfterDelayMs = maxRuntimeMs - Math.max(0, Date.now() - startedAt);
         if (remainingAfterDelayMs <= 0) {
@@ -2097,6 +2135,27 @@ function parseTimestamp(value: string | null): number | undefined {
 async function delay(milliseconds: number): Promise<void> {
   if (milliseconds <= 0) return;
   await new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
+}
+
+/**
+ * Wait for an upstream polling recommendation in bounded slices, re-running the
+ * caller's idle hook between them. A recommendation longer than one slice can
+ * therefore never suspend lease liveness, and a stop request ends the wait at
+ * the next slice boundary. No upstream call is made here.
+ */
+async function waitForRecommendedPoll(
+  milliseconds: number,
+  signal: AbortSignal,
+  onIdle: (() => Promise<void>) | undefined
+): Promise<void> {
+  const deadline = Date.now() + milliseconds;
+  while (!signal.aborted) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) return;
+    await sleepUntil(Math.min(remainingMs, POLL_IDLE_SLICE_MS), signal);
+    if (signal.aborted) return;
+    await onIdle?.();
+  }
 }
 
 function assertEligibleRun(
