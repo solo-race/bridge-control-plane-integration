@@ -435,10 +435,13 @@ describe("DelegationRunDiscovery", () => {
     });
     // The daemon pass adds only the claim checkpoints the consumer owns, plus
     // its own Stage 6D supervisor state, and the clean stop releases the lease,
-    // so no lock artifact survives.
+    // so no lock artifact survives. A first-contact outage records its bounded
+    // recovery episode on the run's attempt checkpoint, which is part of the
+    // same claim.
     expect(await listRunArtifacts(approvedRoot)).toEqual([
       ".runner-supervisor.json",
       ...before,
+      `${runId}/runner.attempt.json`,
       `${runId}/runner.control-plane.json`,
       `${runId}/runner.events.jsonl`,
       `${runId}/runner.status.json`

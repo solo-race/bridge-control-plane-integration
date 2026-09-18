@@ -271,7 +271,24 @@ Behavior worth knowing before you start it:
   scanning and lease heartbeat continue meanwhile.
 - Stopping the daemon is not cancellation. It releases only its own run leases,
   leaves the Codex task and the central worker untouched, and never interrupts a
-  turn.
+  turn. To ask a run to stop, use `run-codex-cancel` below: it records the
+  request, and the lease-holding runner process is what acts on it.
+- An unreachable control plane is never evidence about the work. A transient
+  failure to reach it keeps the run non-terminal inside one bounded 15-minute
+  recovery window: the first failure records the window's absolute end and
+  schedules a doubling retry delay, from two seconds up to one minute, and every
+  later failure preserves both. The episode lives on that run's attempt record,
+  so a restart resumes the same window instead of opening a new one. A window
+  that expires with no authoritative upstream answer ends the run as `failed`
+  with the bounded `RUNNER_RECOVERY_EXHAUSTED` diagnostic, published in the
+  supervisor record: the operation binding and the episode stay in place, and
+  nothing is resubmitted. That same window expiry blocks the repository durably:
+  while the record lists the ended run under `blocked_run_ids`, no pass admits
+  replacement work against that repository, and only the operator's
+  `--clear-admission-block` reconciliation below removes the id. Upstream's own
+  repair or restart guidance is recorded
+  as the bounded `RUNNER_RECOVERY_GUIDANCE_REJECTED` diagnostic and is never
+  executed.
 - Each configured repository publishes bounded supervisor evidence that
   `repo_agent_runs` reports as readiness, liveness, and upstream status. A second
   daemon refuses to overwrite a live publisher's state, and a stale or exited
@@ -279,6 +296,83 @@ Behavior worth knowing before you start it:
 - `repo_agent_runs` remains the inspection boundary: queue state, structured
   questions, the supervisor view, and `repo_write_agent_reply` keep working while
   all execution stays in the separate local process.
+
+### Record A Stop Request For One Run
+
+`npm run build` also produces `dist/cli/run-codex-cancel.js`. It records durable
+stop intent for one approved run of one configured repository:
+
+```bash
+node dist/cli/run-codex-cancel.js --config ./config.local.json --repo my-repo --run 2026-09-16T090000Z-my-run
+# or, when the package is linked or installed:
+run-codex-cancel --config ./config.local.json --repo my-repo --run 2026-09-16T090000Z-my-run
+```
+
+The command prints exactly one JSON line describing what it did:
+
+- `"cancel_state":"requested"` for a `claimed`, `running`, or `awaiting_input`
+  run. The bounded stop intent is written to that run's `runner.cancel.json`.
+- `"cancel_state":"already_terminal"` for a run that already finished. Nothing
+  is written.
+- `"cancel_state":"not_submitted"` for a queued run that no local runner has
+  submitted yet. Nothing is written.
+
+Once the lease-holding runner has acted on a reported intent, the same command
+reports the durable state it left behind: `"cancel_state":"acked"` once its
+bounded interrupt was acknowledged (acknowledgment is transport evidence, not
+termination, so the run keeps being observed), and
+`"cancel_state":"unresolved"` once its bounded interrupt attempts were spent
+without an acknowledgement — nothing further is sent, the run keeps being
+observed, and nothing is deleted.
+
+Recording the request is the whole local effect:
+
+- It never contacts the upstream worker, never interrupts a turn, and never
+  writes run lifecycle status. The lease-holding runner process acts on the
+  recorded intent.
+- It never acquires, refreshes, or releases a run lease, and it works whether or
+  not one is present. The `lease` field only reports `live`, `stale`, or `none`.
+- Repeating the command is idempotent: the first request wins, so later requests
+  return the same `requested_at` without a second artifact write.
+- No MCP tool can cancel a run, and the stop-intent record stays hidden from the
+  read, search, tree, status, and diff views.
+
+What the lease-holding runner does with a recorded intent:
+
+- A run with a bound operation sends one bounded `codex_interrupt_turn` for that
+  operation, never more than three attempts, and only for the run whose intent
+  was recorded. The acknowledgement is kept as durable evidence (`state:
+  "acked"` with its `command_id`); an acknowledgement is transport evidence, not
+  termination, so the run stays observed either way.
+- An intent whose attempts were spent without an acknowledgement becomes
+  `unresolved` and reports the bounded `RUNNER_CANCEL_UNRESOLVED` diagnostic. No
+  further interrupt is sent, and the run still ends only on upstream evidence.
+- The terminal is the recorded reason's: an interrupted turn records `canceled`
+  for `cancel_requested` and `timed_out` for `runtime_budget_exhausted`, while an
+  observed upstream completion or failure keeps its existing mapping.
+- A run that provably never reached upstream - no operation binding and no
+  submission checkpoint - is closed locally as `canceled` or `timed_out`
+  without any upstream call. A run whose submission may have reached upstream
+  is instead re-converged onto its operation and ends only on upstream
+  evidence, and a run with a recorded intent never consumes a public reply.
+  Nothing is deleted: the intent and the operation binding stay as evidence.
+
+### Clear A Repository's Admission Block
+
+An expired recovery window leaves the repository's supervisor record listing the
+ended run under `blocked_run_ids`, and while that list is non-empty no pass
+admits work against that repository. Reconcile it once you have established what
+happened upstream with the same entrypoint:
+
+```bash
+run-codex-cancel --config ./config.local.json --repo my-repo --run 2026-09-16T090000Z-my-run --clear-admission-block
+```
+
+It removes that one run's id from the repository's supervisor record and prints
+one bounded JSON line (`admission_block`, plus the ids that remain blocked). The
+action reads and writes no run artifact, touches no lease, and never contacts
+the upstream; it exits `1` when the repository has no supervisor record or the
+run is not blocked, and `2` for a malformed invocation.
 
 ## Advanced: OpenAI Secure MCP Tunnel
 

@@ -97,6 +97,29 @@ describe("AgentRunsService", () => {
     expect(result.supervisor?.revision).toBe(1);
   });
 
+  test("projects the durable admission block as bounded run ids", async () => {
+    const fixture = await createRepoFixture();
+    const blockedRunId = "2026-07-13T100400Z-blocked-admission";
+    await new AgentRunnerSupervisorStore(fixture.root).write({
+      repo_id: "fixture",
+      runner: "codex_sdk",
+      status: "ready",
+      heartbeat_at: "2026-07-13T10:03:00.000Z",
+      last_scan_at: "2026-07-13T10:03:00.000Z",
+      last_claimed_run_id: null,
+      active_run_id: null,
+      stale_after_ms: 30_000,
+      warnings: [],
+      blocked_run_ids: [blockedRunId]
+    });
+
+    const result = await service(fixture.root).read({ repo_id: "fixture" });
+
+    // The public projection carries the block as run ids only: the supervisor
+    // view is what tells an operator which run holds the repository closed.
+    expect(result.supervisor?.blocked_run_ids).toEqual([blockedRunId]);
+  });
+
   test("paginates newest-first with an opaque stable cursor", async () => {
     const fixture = await createRepoFixture();
     await writeRun(fixture.root, RUN_A, { mode: "manual" });

@@ -6,6 +6,7 @@ import { z } from "zod";
 import {
   AGENT_RUNNER_RUNS_DIR,
   AgentRunnerSupervisorStateSchema,
+  MAX_BLOCKED_ADMISSION_RUNS,
   type AgentRunnerSupervisorState
 } from "./artifact-contracts.js";
 import {
@@ -29,8 +30,30 @@ export const AGENT_RUNNER_SUPERVISOR_MUTEX_PATH = SUPERVISOR_MUTEX_RELATIVE_PATH
 const MAX_MUTEX_BYTES = 8 * 1024;
 /** A critical section is a couple of small file operations; anything older is a crash. */
 const MUTEX_STALE_AFTER_MS = 30_000;
-const MUTEX_ATTEMPTS = 4;
-const MUTEX_RETRY_DELAY_MS = 25;
+/**
+ * Bounded acquisition policy for the mutex above. A critical section is a
+ * couple of small file operations, so the first attempt normally wins and the
+ * retry schedule only pays for genuine overlap: it backs off geometrically, so
+ * a long wait costs a handful of filesystem probes, and the acquisition loop
+ * re-checks its deadline on every path - including the ones that retry without
+ * sleeping - so the wait always ends and a holder that never releases is
+ * reported as contention instead of being waited out.
+ *
+ * Two callers need different budgets. A recurring writer (the daemon's
+ * publication and its pending block writes) is retried on the next pass and
+ * must not stall the pass that also serves every other repository, so it fails
+ * fast and bounded. An operator reconciliation is a one-shot action: a wait
+ * that outlasts a burst of real publications is the difference between the
+ * operator clearing the repository's block and having to run the command
+ * again, so it waits within a budget that still stays far below
+ * MUTEX_STALE_AFTER_MS.
+ */
+const MUTEX_RETRY_DELAY_MS = 20;
+const MUTEX_RETRY_DELAY_MAX_MS = 400;
+const MUTEX_WRITE_WAIT_BUDGET_MS = 300;
+const MUTEX_RECONCILE_WAIT_BUDGET_MS = 4_000;
+/** Exported so operators and tests can assert the reconciliation wait bound. */
+export const AGENT_RUNNER_SUPERVISOR_RECONCILE_WAIT_BUDGET_MS = MUTEX_RECONCILE_WAIT_BUDGET_MS;
 
 const SupervisorMutexSchema = z.object({
   schema_version: z.literal(1),
@@ -51,24 +74,56 @@ type SupervisorMutex = z.infer<typeof SupervisorMutexSchema>;
  */
 export type SupervisorWriteInput = Omit<
   AgentRunnerSupervisorState,
-  "revision" | "updated_at" | "schema_version" | "publisher_id" | "upstream_status"
+  "revision" | "updated_at" | "schema_version" | "publisher_id" | "upstream_status" | "blocked_run_ids"
 > & {
   revision?: number;
   updated_at?: string;
   publisher_id?: string;
   upstream_status?: AgentRunnerSupervisorState["upstream_status"];
+  /**
+   * Optional so every historical caller keeps working; an omitted value parses
+   * to the schema default, exactly like an artifact written before the field
+   * existed.
+   */
+  blocked_run_ids?: AgentRunnerSupervisorState["blocked_run_ids"];
 };
 
 /** Owning-writer input: the publisher identity is required, everything else is `SupervisorWriteInput`. */
 export type SupervisorPublishInput = Omit<
   AgentRunnerSupervisorState,
-  "revision" | "updated_at" | "schema_version" | "publisher_id"
-> & { publisher_id: string; revision?: number; updated_at?: string };
+  "revision" | "updated_at" | "schema_version" | "publisher_id" | "blocked_run_ids"
+> & {
+  publisher_id: string;
+  revision?: number;
+  updated_at?: string;
+  blocked_run_ids?: AgentRunnerSupervisorState["blocked_run_ids"];
+};
 
 /** Bounded publisher evidence: who owns the artifact and whether they are still live. */
 export type SupervisorPublisher = {
   publisher_id: string | null;
   live: boolean;
+};
+
+/**
+ * Publisher evidence plus the durable admission block of the same record, read
+ * together so a caller that must honor the block never pays a second read.
+ */
+export type SupervisorOwnership = SupervisorPublisher & {
+  /**
+   * The runs whose recovery window expired without terminal evidence. The
+   * record is the only home of this block, so it is empty when no record
+   * exists and can only shrink through an explicit operator reconciliation.
+   */
+  blocked_run_ids: string[];
+};
+
+/** Bounded outcome of one operator admission-block clear. */
+export type SupervisorAdmissionBlockClear = {
+  /** The record after the clear, or `undefined` when the repository has none. */
+  state: AgentRunnerSupervisorState | undefined;
+  /** True only when this call removed the run id from the record. */
+  cleared: boolean;
 };
 
 /**
@@ -128,14 +183,101 @@ export class DelegationSupervisorStore {
     return this.enqueue(input, input.publisher_id);
   }
 
-  /** Read-only publisher evidence for callers that must not claim ownership. */
-  async readPublisher(): Promise<SupervisorPublisher> {
+  /** Read-only publisher evidence plus the durable admission block it carries. */
+  async readOwnership(): Promise<SupervisorOwnership> {
     const current = await this.readCurrent();
     const publisherId = current?.publisher_id ?? null;
     return {
       publisher_id: publisherId,
-      live: current !== undefined && publisherId !== null && isOwnedProcessLive(current, Date.now())
+      live: current !== undefined && publisherId !== null && isOwnedProcessLive(current, Date.now()),
+      blocked_run_ids: current?.blocked_run_ids ?? []
     };
+  }
+
+  /** Read-only publisher evidence for callers that must not claim ownership. */
+  async readPublisher(): Promise<SupervisorPublisher> {
+    const { publisher_id, live } = await this.readOwnership();
+    return { publisher_id, live };
+  }
+
+  /**
+   * Remove one run id from the repository's durable admission block. This is
+   * the operator reconciliation the block waits for, not a claim of ownership:
+   * it deliberately does not refuse a live publisher, because the daemon that
+   * owns the repository is running while the operator decides, and the clear
+   * must land in the record it publishes from. Because that owner is
+   * publishing while the operator decides, the acquisition here waits within a
+   * budget that outlasts a burst of real publications before it reports
+   * contention - a repository that is working correctly must not turn the
+   * operator's reconciliation into a retry loop - and that wait stays bounded,
+   * so a holder that never releases still fails closed. The read-modify-write runs under
+   * the same acquisition mutex as every other write, so a clear cannot
+   * interleave with a publication and lose the update, and no publisher's
+   * in-memory view can re-add what the operator removed.
+   *
+   * It never writes a run artifact, touches a lease, or contacts the upstream,
+   * and it is idempotent: a run that is not blocked leaves the record alone.
+   */
+  async clearAdmissionBlock(runId: string): Promise<SupervisorAdmissionBlockClear> {
+    const pending = this.writeQueue.then(() => this.clearAdmissionBlockNow(runId));
+    this.writeQueue = pending.then(() => undefined, () => undefined);
+    return pending;
+  }
+
+  /**
+   * Add one run id to the repository's durable admission block. This is the
+   * runner's own write and it is additive by construction: it runs under the
+   * same acquisition mutex as every other write as a real read-modify-write, so
+   * a concurrent operator clear cannot be undone by a stale in-memory set and
+   * two racing writers cannot lose each other's block.
+   *
+   * `undefined` means the repository has no record yet - there is nothing to
+   * attach the block to - and a record that cannot carry another id fails
+   * closed instead of dropping an older one.
+   */
+  async addAdmissionBlock(runId: string): Promise<AgentRunnerSupervisorState | undefined> {
+    const pending = this.writeQueue.then(() => this.addAdmissionBlockNow(runId));
+    this.writeQueue = pending.then(() => undefined, () => undefined);
+    return pending;
+  }
+
+  private async addAdmissionBlockNow(runId: string): Promise<AgentRunnerSupervisorState | undefined> {
+    const held = await this.acquireMutex(undefined, MUTEX_WRITE_WAIT_BUDGET_MS);
+    try {
+      const current = await this.readCurrent();
+      if (current === undefined || current.blocked_run_ids.includes(runId)) return current;
+      if (current.blocked_run_ids.length >= MAX_BLOCKED_ADMISSION_RUNS) throw admissionBlockFullError();
+      const state = AgentRunnerSupervisorStateSchema.parse({
+        ...current,
+        blocked_run_ids: [...current.blocked_run_ids, runId],
+        revision: current.revision + 1,
+        updated_at: new Date().toISOString()
+      });
+      await this.writeState(state);
+      return state;
+    } finally {
+      await this.releaseMutex(held);
+    }
+  }
+
+  private async clearAdmissionBlockNow(runId: string): Promise<SupervisorAdmissionBlockClear> {
+    const held = await this.acquireMutex(undefined, MUTEX_RECONCILE_WAIT_BUDGET_MS);
+    try {
+      const current = await this.readCurrent();
+      if (current === undefined || !current.blocked_run_ids.includes(runId)) {
+        return { state: current, cleared: false };
+      }
+      const state = AgentRunnerSupervisorStateSchema.parse({
+        ...current,
+        blocked_run_ids: current.blocked_run_ids.filter((id) => id !== runId),
+        revision: current.revision + 1,
+        updated_at: new Date().toISOString()
+      });
+      await this.writeState(state);
+      return { state, cleared: true };
+    } finally {
+      await this.releaseMutex(held);
+    }
   }
 
   private enqueue(
@@ -156,7 +298,7 @@ export class DelegationSupervisorStore {
     input: SupervisorWriteInput,
     publisherId: string | undefined
   ): Promise<AgentRunnerSupervisorState> {
-    const held = await this.acquireMutex(publisherId);
+    const held = await this.acquireMutex(publisherId, MUTEX_WRITE_WAIT_BUDGET_MS);
     try {
       const current = await this.readCurrent();
       // Only an owning write claims ownership; a publisher-less write never does.
@@ -167,14 +309,15 @@ export class DelegationSupervisorStore {
       const state = AgentRunnerSupervisorStateSchema.parse({
         schema_version: 1,
         ...input,
+        // An omitted block preserves the record's own: the block is evidence
+        // about a possibly live upstream operation, so no publication and no
+        // legacy writer may drop it by accident. Only an explicit value - an
+        // operator reconciliation - can change it.
+        blocked_run_ids: input.blocked_run_ids ?? current?.blocked_run_ids ?? [],
         revision: input.revision ?? (current?.revision ?? 0) + 1,
         updated_at: now
       });
-      const directory = join(this.root, AGENT_RUNNER_RUNS_DIR);
-      await mkdir(directory, { recursive: true });
-      const directoryStat = await lstat(directory);
-      if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) throw unsafeStateError();
-      await atomicWriteJson(join(this.root, AGENT_RUNNER_SUPERVISOR_STATE_PATH), state);
+      await this.writeState(state);
       return state;
     } finally {
       await this.releaseMutex(held);
@@ -182,12 +325,28 @@ export class DelegationSupervisorStore {
   }
 
   /**
-   * Take the acquisition mutex, creating it if absent. A fresh holder means
-   * another writer is mid-critical-section, so this retries briefly and then
-   * fails closed; a stale holder is a crashed writer and is quarantined through
-   * the same read-rename-revalidate ordering the durable binding stores use.
+   * The one durable write of the state artifact. The runs root must exist as a
+   * real directory and the record is replaced atomically, so the owning
+   * publication and the operator's block clear write the same bytes through the
+   * same path.
    */
-  private async acquireMutex(publisherId: string | undefined): Promise<SupervisorMutex> {
+  private async writeState(state: AgentRunnerSupervisorState): Promise<void> {
+    const directory = join(this.root, AGENT_RUNNER_RUNS_DIR);
+    await mkdir(directory, { recursive: true });
+    const directoryStat = await lstat(directory);
+    if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) throw unsafeStateError();
+    await atomicWriteJson(join(this.root, AGENT_RUNNER_SUPERVISOR_STATE_PATH), state);
+  }
+
+  /**
+   * Take the acquisition mutex, creating it if absent. A fresh holder means
+   * another writer is mid-critical-section, so this waits for it within the
+   * caller's bounded budget and then fails closed; a stale holder is a crashed
+   * writer and is quarantined through the same read-rename-revalidate ordering
+   * the durable binding stores use. The first attempt is unconditional, so an
+   * uncontended acquisition never pays for the budget.
+   */
+  private async acquireMutex(publisherId: string | undefined, waitBudgetMs: number): Promise<SupervisorMutex> {
     const now = new Date().toISOString();
     const record: SupervisorMutex = {
       schema_version: 1,
@@ -199,17 +358,30 @@ export class DelegationSupervisorStore {
       updated_at: now
     };
 
-    for (let attempt = 0; attempt < MUTEX_ATTEMPTS; attempt += 1) {
+    const deadline = Date.now() + waitBudgetMs;
+    let retryDelayMs = MUTEX_RETRY_DELAY_MS;
+
+    for (let attempt = 0; ; attempt += 1) {
+      // Every later path through the loop re-checks the deadline, so neither a
+      // live holder nor a release race can keep this acquisition spinning.
+      if (attempt > 0 && Date.now() >= deadline) throw mutexContendedError();
       if (await this.createMutex(record)) return record;
+      
+      
       const observed = await this.readMutexFile(SUPERVISOR_MUTEX_RELATIVE_PATH);
-      if (observed === undefined) continue;
-      if (Date.now() - Date.parse(observed.updated_at) <= MUTEX_STALE_AFTER_MS) {
-        await delay(MUTEX_RETRY_DELAY_MS);
+      if (observed === undefined) {
+        await delay(Math.min(retryDelayMs, Math.max(0, deadline - Date.now())));
+        retryDelayMs = Math.min(retryDelayMs * 2, MUTEX_RETRY_DELAY_MAX_MS);
         continue;
       }
-      await this.clearStaleMutex(observed);
+      
+      if (Date.now() - Date.parse(observed.updated_at) > MUTEX_STALE_AFTER_MS) {
+        await this.clearStaleMutex(observed);
+        continue;
+      }
+      await delay(Math.min(retryDelayMs, Math.max(0, deadline - Date.now())));
+      retryDelayMs = Math.min(retryDelayMs * 2, MUTEX_RETRY_DELAY_MAX_MS);
     }
-    throw mutexContendedError();
   }
 
   /**
@@ -370,7 +542,7 @@ function publisherActiveError(): RepoReaderError {
   );
 }
 
-/** A writer held the acquisition mutex past the bounded retry window. */
+/** A writer held the acquisition mutex past the caller's bounded wait budget. */
 function mutexContendedError(): RepoReaderError {
   return new RepoReaderError(
     "RUNNER_DAEMON_ACTIVE",
@@ -394,4 +566,13 @@ async function delay(milliseconds: number): Promise<void> {
 
 function unsafeStateError(): RepoReaderError {
   return new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "Runner supervisor state is missing, oversized, or unsafe.");
+}
+
+/**
+ * The record already carries the schema's maximum number of blocked runs. The
+ * write fails closed: dropping an older id would silently unblock a possibly
+ * live operation, which only an operator reconciliation may do.
+ */
+function admissionBlockFullError(): RepoReaderError {
+  return new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "Runner supervisor state cannot carry another blocked run.");
 }

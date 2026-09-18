@@ -1,6 +1,6 @@
 # Stage 7D — Bounded degraded recovery policy
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

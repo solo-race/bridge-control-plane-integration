@@ -4,6 +4,13 @@ import { ControlPlaneOperationStatusValueSchema } from "../runner/control-plane-
 export const AGENT_RUNNER_RUNS_DIR = ".chatgpt/codex-runs";
 export const DEFAULT_AGENT_RUNNER_MAX_RUNTIME_MS = 900_000;
 
+/**
+ * Maximum runs one repository's supervisor record may list as admission-blocked.
+ * Both the schema and every writer share it, so a publication can never produce
+ * a record the parser would reject.
+ */
+export const MAX_BLOCKED_ADMISSION_RUNS = 50;
+
 export const AgentRunnerRunIdSchema = z.string()
   .regex(/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z-[a-z0-9][a-z0-9-]{0,79}$/);
 
@@ -166,6 +173,15 @@ export const AgentRunnerSupervisorStateSchema = z.object({
   active_run_id: AgentRunnerRunIdSchema.nullable().default(null),
   stale_after_ms: z.number().int().positive(),
   warnings: z.array(z.string().min(1).max(500)).max(20).default([]),
+  /**
+   * Runs whose bounded recovery window expired without authoritative terminal
+   * evidence and whose upstream operation may therefore still be live. The
+   * block is repository-wide: a possibly-live operation must not be replaced by
+   * a second run against the same repository until an operator reconciles it,
+   * so the runs listed here are exactly the ones no automatic pass may admit
+   * work against. Only an explicit operator action removes an id.
+   */
+  blocked_run_ids: z.array(AgentRunnerRunIdSchema).max(MAX_BLOCKED_ADMISSION_RUNS).default([]),
   upstream_status: z.enum(["unknown", "healthy", "degraded"]).default("unknown"),
   publisher_id: BoundedSupervisorPublisherIdSchema.optional(),
   publisher_pid: BoundedSupervisorPublisherPidSchema.optional()
@@ -242,6 +258,14 @@ export const AgentRunnerSessionSchema = z.object({
   updated_at: BoundedIsoTimestampSchema
 }).strict();
 
+/**
+ * The durable checkpoint of one runner start attempt. Beyond the identity and
+ * the runtime budget (Stage 7A), it is the restart-proof home of the bounded
+ * recovery episode (Stage 7D): a transient control-plane failure and the window
+ * it lives in are recorded here, so a process that restarts mid-episode resumes
+ * the same window instead of opening a fresh one. The four `recovery_*` fields
+ * are optional so every artifact written before Stage 7D stays readable.
+ */
 export const AgentRunnerAttemptSchema = z.object({
   schema_version: z.literal(1),
   repo_id: z.string().min(1).max(200),
@@ -250,6 +274,16 @@ export const AgentRunnerAttemptSchema = z.object({
   operation: z.enum(["start", "resume"]),
   turn_index: z.number().int().min(0).max(32),
   state: z.enum(["in_flight", "settled"]),
+  runtime_active_ms: z.number().int().nonnegative().default(0),
+  runtime_active_at: BoundedIsoTimestampSchema.optional(),
+  /** Transient failures recorded in the current recovery episode; 0 when healthy. */
+  recovery_attempts: z.number().int().nonnegative().default(0),
+  /** Absolute end of the episode, set by its first failure and never moved. */
+  recovery_deadline_at: BoundedIsoTimestampSchema.optional(),
+  /** Earliest instant the next recovery attempt may launch anything. */
+  recovery_next_attempt_at: BoundedIsoTimestampSchema.optional(),
+  /** Bounded code of the most recent transient failure; never free text. */
+  recovery_last_code: z.string().min(1).max(200).optional(),
   started_at: BoundedIsoTimestampSchema,
   updated_at: BoundedIsoTimestampSchema
 }).strict();

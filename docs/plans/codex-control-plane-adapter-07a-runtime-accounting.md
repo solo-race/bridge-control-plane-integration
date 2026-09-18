@@ -1,6 +1,6 @@
 # Stage 7A — Durable runtime accounting
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

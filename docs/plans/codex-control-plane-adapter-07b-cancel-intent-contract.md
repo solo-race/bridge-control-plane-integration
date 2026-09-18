@@ -1,6 +1,6 @@
 # Stage 7B — Explicit cancel intent and stop reason
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

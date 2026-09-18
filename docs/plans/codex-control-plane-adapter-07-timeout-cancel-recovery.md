@@ -1,6 +1,6 @@
 # Stage 7 — Timeout, cancellation, and degraded recovery
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

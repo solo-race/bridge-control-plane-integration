@@ -3,7 +3,8 @@ import {
   AgentRunnerEventSchema,
   AgentRunnerMetadataSchema,
   AgentRunnerRunIdSchema,
-  AgentRunnerStatusSchema
+  AgentRunnerStatusSchema,
+  MAX_BLOCKED_ADMISSION_RUNS
 } from "../delegation/artifact-contracts.js";
 import { RepoInputSchema } from "./repo.contract.js";
 import { DelegationDriftSummarySchema } from "./delegation-drift.contract.js";
@@ -86,6 +87,13 @@ const AgentRunnerSupervisorPublicStateSchema = z.object({
   last_claimed_run_id: AgentRunnerRunIdSchema.nullable(),
   active_run_id: AgentRunnerRunIdSchema.nullable(),
   stale_after_ms: z.number().int().positive().nullable(),
+  /**
+   * Runs whose recovery window expired without terminal evidence. While this is
+   * non-empty no automatic pass admits work against the repository, and only an
+   * operator reconciliation (the cancel entrypoint's `--clear-admission-block`)
+   * removes an id.
+   */
+  blocked_run_ids: z.array(AgentRunnerRunIdSchema).max(MAX_BLOCKED_ADMISSION_RUNS),
   upstream_status: z.enum(["unknown", "healthy", "degraded"]),
   warnings: z.array(z.string().max(500))
 }).strict();

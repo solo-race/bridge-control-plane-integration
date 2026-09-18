@@ -1,6 +1,6 @@
 # Stage 7C — Bounded interruption and reconciliation
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

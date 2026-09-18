@@ -6,6 +6,17 @@ const serverPath = fileURLToPath(new URL("./fake-control-plane-server.mjs", impo
 
 export type FakeControlPlaneCall = { name: string; args: Record<string, unknown> };
 
+/**
+ * Interrupt behavior for every `codex_interrupt_turn` call this launch serves:
+ * `ok` (default) acknowledges, `unsupported` returns an `INVALID_ARGUMENT`
+ * envelope, `timeout` returns a `CODEX_TIMEOUT` envelope, and `no-ack` throws so
+ * the call produces no result. `AckStatus` overrides the acknowledgement's
+ * `status`; the `Once` variant applies to the first interrupt call only.
+ */
+export type FakeControlPlaneInterruptMode = "ok" | "unsupported" | "timeout" | "no-ack";
+
+export type FakeControlPlaneInterruptAckStatus = "queued" | "completed" | "failed";
+
 export type FakeControlPlaneOptions = {
   /** Directory that receives the wrapper script, the scenario file, and the logs. */
   directory: string;
@@ -14,8 +25,12 @@ export type FakeControlPlaneOptions = {
   /** Initial upstream scenario; a test can change it later through `setScenario`. */
   scenario?: string;
   statusSequence?: string[];
+  statusResponseSequence?: string[];
   pollRecommended?: boolean;
   recommendedPollAfterSeconds?: number;
+  interruptMode?: FakeControlPlaneInterruptMode;
+  interruptAckStatus?: FakeControlPlaneInterruptAckStatus;
+  interruptAckStatusOnce?: FakeControlPlaneInterruptAckStatus;
 };
 
 export type FakeControlPlane = {
@@ -55,12 +70,24 @@ export async function createFakeControlPlane(options: FakeControlPlaneOptions): 
     ...(options.statusSequence === undefined
       ? []
       : [`FAKE_CONTROL_PLANE_STATUS_SEQUENCE=${options.statusSequence.join(",")}`]),
+    ...(options.statusResponseSequence === undefined
+      ? []
+      : [`FAKE_CONTROL_PLANE_STATUS_RESPONSE_SEQUENCE=${options.statusResponseSequence.join(",")}`]),
     ...(options.pollRecommended === undefined
       ? []
       : [`FAKE_CONTROL_PLANE_POLL_RECOMMENDED=${String(options.pollRecommended)}`]),
     ...(options.recommendedPollAfterSeconds === undefined
       ? []
-      : [`FAKE_CONTROL_PLANE_RECOMMENDED_POLL_AFTER_SECONDS=${String(options.recommendedPollAfterSeconds)}`])
+      : [`FAKE_CONTROL_PLANE_RECOMMENDED_POLL_AFTER_SECONDS=${String(options.recommendedPollAfterSeconds)}`]),
+    ...(options.interruptMode === undefined
+      ? []
+      : [`FAKE_CONTROL_PLANE_INTERRUPT_MODE=${options.interruptMode}`]),
+    ...(options.interruptAckStatus === undefined
+      ? []
+      : [`FAKE_CONTROL_PLANE_INTERRUPT_ACK_STATUS=${options.interruptAckStatus}`]),
+    ...(options.interruptAckStatusOnce === undefined
+      ? []
+      : [`FAKE_CONTROL_PLANE_INTERRUPT_ACK_STATUS_ONCE=${options.interruptAckStatusOnce}`])
   ];
 
   let executablePath: string;

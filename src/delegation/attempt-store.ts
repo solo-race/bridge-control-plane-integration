@@ -25,7 +25,16 @@ export class DelegationAttemptStore {
     return attempt;
   }
 
-  async write(input: Omit<AgentRunnerAttempt, "schema_version" | "updated_at"> & { updated_at?: string }): Promise<AgentRunnerAttempt> {
+  /**
+   * Write one attempt record. The recovery episode is a defaulted field, so it
+   * is accepted optionally here exactly like the runtime charge: callers that
+   * spread a record they already read (runtime accrual, start checkpoints, the
+   * recovery bookkeeping) preserve every field they do not name.
+   */
+  async write(
+    input: Omit<AgentRunnerAttempt, "schema_version" | "updated_at" | "runtime_active_ms" | "recovery_attempts">
+      & { updated_at?: string; runtime_active_ms?: number; recovery_attempts?: number }
+  ): Promise<AgentRunnerAttempt> {
     const attempt = AgentRunnerAttemptSchema.parse({
       schema_version: 1,
       ...input,

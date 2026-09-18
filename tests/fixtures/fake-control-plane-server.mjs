@@ -15,6 +15,9 @@ const executionMode = process.env.CODEX_MCP_EXECUTION_MODE;
 const launchLogPath = process.env.FAKE_CONTROL_PLANE_LAUNCH_LOG;
 const callLogPath = process.env.FAKE_CONTROL_PLANE_CALL_LOG;
 const idempotencyStatePath = process.env.FAKE_CONTROL_PLANE_IDEMPOTENCY_STATE;
+const interruptMode = process.env.FAKE_CONTROL_PLANE_INTERRUPT_MODE;
+const interruptAckStatus = process.env.FAKE_CONTROL_PLANE_INTERRUPT_ACK_STATUS;
+const interruptAckStatusOnce = process.env.FAKE_CONTROL_PLANE_INTERRUPT_ACK_STATUS_ONCE;
 const MAX_IDEMPOTENCY_OPERATIONS = 64;
 const MAX_IDEMPOTENCY_STATE_BYTES = 64 * 1024;
 const durableIdempotency = readDurableIdempotencyState(idempotencyStatePath);
@@ -170,6 +173,11 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
       if (requestedStatus !== undefined) {
         return toolSuccess(operationWithStatus(operation, requestedStatus));
       }
+      // A live operation whose guidance asks for something the runner may never
+      // execute: the action is recorded as rejected guidance, never performed.
+      if (scenario === "operation-status-repair-guidance") {
+        return toolSuccess(operationWithStatus(operation, "running", "repair_operation"));
+      }
       return toolSuccess(operation);
     }
     case "codex_list_pending_interactions":
@@ -177,7 +185,7 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
     case "codex_answer_pending_interaction":
       return answerPendingInteraction(args);
     case "codex_interrupt_turn":
-      return commandAck(name);
+      return interruptTurn(name);
     default:
       return toolError("INVALID_ARGUMENT", "Unsupported fake tool.");
   }
@@ -557,7 +565,7 @@ function configuredOperationResponseVariant(operationId) {
   return configuredStatusResponseSequence[Math.min(index, configuredStatusResponseSequence.length - 1)];
 }
 
-function operationWithStatus(operation, status) {
+function operationWithStatus(operation, status, nextRecommendedAction) {
   const waiting = status === "waiting_for_user_input" || status === "waiting_for_approval";
   return {
     ...operation,
@@ -565,7 +573,7 @@ function operationWithStatus(operation, status) {
     turnId: waiting ? operation.turnId || "turn-1" : operation.turnId,
     status,
     phase: status,
-    nextRecommendedAction: status === "completed" ? "none" : "observe_operation",
+    nextRecommendedAction: nextRecommendedAction ?? (status === "completed" ? "none" : "observe_operation"),
     recommendedPollAfterSeconds: recommendedPollAfterSecondsOverride ?? operation.recommendedPollAfterSeconds,
     pollRecommended: pollRecommendedOverride ?? status !== "completed"
   };
@@ -873,17 +881,43 @@ function toolSuccess(payload) {
   };
 }
 
-function commandAck(name) {
+function commandAck(name, status = "queued") {
   return toolSuccess({
     ok: true,
     commandId: `cmd-${name}`,
     commandType: name,
-    status: "queued",
+    status,
     executionMode,
     nextRecommendedAction: "poll_worker_command",
     recommendedPollAfterSeconds: 2,
     pollRecommended: true
   });
+}
+
+const INTERRUPT_MODES = new Set(["ok", "unsupported", "timeout", "no-ack"]);
+const INTERRUPT_ACK_STATUSES = new Set(["queued", "completed", "failed"]);
+
+/**
+ * Bounded interrupt behavior: `ok` acknowledges as before, `unsupported` and
+ * `timeout` return upstream error envelopes, and `no-ack` throws so the call
+ * never produces a result at all.
+ */
+function interruptTurn(name) {
+  const mode = INTERRUPT_MODES.has(interruptMode) ? interruptMode : "ok";
+  if (mode === "no-ack") {
+    throw new Error("Fake interrupt transport produced no acknowledgement.");
+  }
+  if (mode === "unsupported") {
+    return toolError("INVALID_ARGUMENT", "Codex interrupt is unsupported for this operation.");
+  }
+  if (mode === "timeout") {
+    return toolError("CODEX_TIMEOUT", "Interrupt acknowledgement timed out.", true);
+  }
+  const onceStatus = INTERRUPT_ACK_STATUSES.has(interruptAckStatusOnce) ? interruptAckStatusOnce : undefined;
+  const everyStatus = INTERRUPT_ACK_STATUSES.has(interruptAckStatus) ? interruptAckStatus : undefined;
+  // The current call is already in the log, so a first call is exactly one.
+  const status = countCalls("codex_interrupt_turn") === 1 ? onceStatus ?? everyStatus : everyStatus;
+  return commandAck(name, status || "queued");
 }
 
 function toolError(code, message, retryable = false) {

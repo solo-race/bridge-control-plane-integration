@@ -16,7 +16,11 @@ import {
 import { DelegationAttemptStore, attemptPath } from "../src/delegation/attempt-store.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
-import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import {
+  DelegationConsumer,
+  type DelegationSubmissionResult,
+  type SubmittedDelegationRun
+} from "../src/runner/delegation-consumer.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
@@ -97,14 +101,19 @@ describe("DelegationConsumer submission recovery", () => {
 
     const stateStore = new ControlPlaneStateStore(fixture.root);
     await stateStore.create({ repo_id: "fixture", run_id: runId });
-    await new DelegationAttemptStore(fixture.root).beginStart("fixture", runId, "2026-08-28T14:00:01.000Z");
+    // "Immediately before submit" means an attempt that started moments ago and
+    // still has its budget: the start timestamp must survive the retry.
+    const crashedAt = new Date(Date.now() - 60_000).toISOString();
+    await new DelegationAttemptStore(fixture.root).beginStart("fixture", runId, crashedAt);
     const stale = await makeStaleLock(fixture.root, runId);
 
-    const recovered = await createConsumer(fixture).reconcileSubmission({ repoId: "fixture", runId });
+    const recovered = requireBoundSubmission(
+      await createConsumer(fixture).reconcileSubmission({ repoId: "fixture", runId })
+    );
 
     expect(recovered.operation.clientRequestId).toBe(`gpt-repo:fixture:${runId}`);
     expect(recovered.operation.operationId).toBe("operation-1");
-    expect(await readAttempt(fixture.root, runId)).toMatchObject({ state: "settled", started_at: "2026-08-28T14:00:01.000Z" });
+    expect(await readAttempt(fixture.root, runId)).toMatchObject({ state: "settled", started_at: crashedAt });
     expect((await readLock(fixture.root, runId))?.lease_token).not.toBe(stale.lease_token);
     await expectOneLogicalOperation(fixture, runId);
     expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
@@ -124,7 +133,9 @@ describe("DelegationConsumer submission recovery", () => {
     expect(crashedAttempt).toMatchObject({ state: "in_flight" });
     const stale = await makeStaleLock(fixture.root, runId);
 
-    const recovered = await createConsumer(fixture).reconcileSubmission({ repoId: "fixture", runId });
+    const recovered = requireBoundSubmission(
+      await createConsumer(fixture).reconcileSubmission({ repoId: "fixture", runId })
+    );
     const submitCalls = (await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task");
 
     expect(submitCalls).toHaveLength(2);
@@ -161,7 +172,9 @@ describe("DelegationConsumer submission recovery", () => {
     await resetToClaimed(fixture.root, runId);
     await makeStaleLock(fixture.root, runId);
 
-    const recovered = await createConsumer(fixture).reconcileSubmission({ repoId: "fixture", runId });
+    const recovered = requireBoundSubmission(
+      await createConsumer(fixture).reconcileSubmission({ repoId: "fixture", runId })
+    );
 
     expect(recovered.status.status).toBe("running");
     expect(recovered.operation).toMatchObject({
@@ -205,7 +218,9 @@ describe("DelegationConsumer submission recovery", () => {
     await removeStartedEvent(fixture.root, runId);
     await makeStaleLock(fixture.root, runId);
 
-    const recovered = await createConsumer(fixture).reconcileSubmission({ repoId: "fixture", runId });
+    const recovered = requireBoundSubmission(
+      await createConsumer(fixture).reconcileSubmission({ repoId: "fixture", runId })
+    );
 
     expect(recovered.status).toEqual(statusBefore);
     expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task")).toHaveLength(1);
@@ -227,7 +242,9 @@ describe("DelegationConsumer submission recovery", () => {
     await store.appendEvent({ repo_id: "fixture", run_id: runId, event_type: "started" });
     await makeStaleLock(fixture.root, runId);
 
-    const recovered = await createConsumer(fixture).reconcileSubmission({ repoId: "fixture", runId });
+    const recovered = requireBoundSubmission(
+      await createConsumer(fixture).reconcileSubmission({ repoId: "fixture", runId })
+    );
 
     expect(recovered.status).toMatchObject({ status: "running", revision: 2 });
     expect(recovered.operation.clientRequestId).toBe(`gpt-repo:fixture:${runId}`);
@@ -594,6 +611,20 @@ async function readState(root: string, runId: string): Promise<AgentRunnerContro
 
 async function readAttempt(root: string, runId: string): Promise<AgentRunnerAttempt | undefined> {
   return new DelegationAttemptStore(root).read("fixture", runId);
+}
+
+/**
+ * Recovery scenarios in this file all reconcile an already bound submission.
+ * The pre-submit stop - a recorded intent closing a run that provably never
+ * reached upstream - is a different outcome and must fail loudly here.
+ */
+function requireBoundSubmission(result: DelegationSubmissionResult): SubmittedDelegationRun {
+  if ("submissionStopReason" in result) {
+    throw new Error(
+      `Expected a bound submission result, but the run was closed pre-submit (${result.submissionStopReason}).`
+    );
+  }
+  return result;
 }
 
 async function readLock(root: string, runId: string): Promise<AgentRunnerLock | undefined> {

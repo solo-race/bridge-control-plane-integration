@@ -308,6 +308,9 @@ describe("DelegationConsumer answer consumption", () => {
 
     const restarted = createConsumer(fixture);
     const recovered = await restarted.reconcileSubmission({ repoId: "fixture", runId });
+    if ("submissionStopReason" in recovered) {
+      throw new Error(`Expected a bound submission result, but the run was closed pre-submit (${recovered.submissionStopReason}).`);
+    }
 
     expect(recovered.status.status).toBe("running");
     expect(recovered.recoveryStopReason).toBe("completed_observed");
@@ -331,6 +334,9 @@ describe("DelegationConsumer answer consumption", () => {
 
     const restarted = createConsumer(fixture);
     const recovered = await restarted.reconcileSubmission({ repoId: "fixture", runId });
+    if ("submissionStopReason" in recovered) {
+      throw new Error(`Expected a bound submission result, but the run was closed pre-submit (${recovered.submissionStopReason}).`);
+    }
 
     expect(recovered.status.status).toBe(terminalStatus);
     expect(recovered.recoveryStopReason).toBe(terminalStatus);

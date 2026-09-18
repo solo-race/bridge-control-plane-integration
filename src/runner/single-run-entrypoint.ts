@@ -4,7 +4,8 @@ import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-
 import { RootRegistry } from "../services/root-registry.js";
 import {
   DelegationConsumer,
-  type DelegationPollStopReason
+  type DelegationPollStopReason,
+  type DelegationSubmissionResult
 } from "./delegation-consumer.js";
 import type { ControlPlaneOperation } from "./control-plane-contracts.js";
 import { persistFinalizationDecision } from "./git-evidence-finalizer.js";
@@ -23,7 +24,11 @@ export type SingleRunResult = {
   repoId: string;
   runId: string;
   status: AgentRunnerStatus["status"];
-  stopReason: DelegationPollStopReason | "terminal";
+  /**
+   * `stopped` is the pre-submit outcome of a recorded stop intent: the run was
+   * closed locally, so `status` carries the terminal it recorded.
+   */
+  stopReason: DelegationPollStopReason | "terminal" | "stopped";
   observations: number;
   upstreamStatus: ControlPlaneOperation["status"] | null;
 };
@@ -59,12 +64,25 @@ export async function runSingleDelegation(options: SingleRunOptions): Promise<Si
       };
     }
 
-    let submitted;
+    let submitted: DelegationSubmissionResult;
     if (existingStatus === undefined || existingStatus.status === "pending") {
       await consumer.claim(input);
       submitted = await consumer.submitClaimed(input);
     } else {
       submitted = await consumer.reconcileSubmission(input);
+    }
+
+    // A recorded stop intent closed this run locally before it ever reached
+    // upstream, so there is no upstream operation to observe.
+    if ("submissionStopReason" in submitted) {
+      return {
+        repoId: submitted.repoId,
+        runId: submitted.runId,
+        status: submitted.status.status,
+        stopReason: submitted.submissionStopReason,
+        observations: 0,
+        upstreamStatus: null
+      };
     }
 
     if (submitted.recoveryStopReason === "completed_observed") {

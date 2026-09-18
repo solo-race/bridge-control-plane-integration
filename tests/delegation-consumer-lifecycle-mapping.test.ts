@@ -35,12 +35,18 @@ const ACTIVE_STATUSES = [
 const FAILURE_STATUSES = [
   "failed",
   "aborted",
-  "interrupted",
   "orphaned",
   "unknown_after_app_server_exit"
 ] as const;
 
-const CANCELED_STATUSES = ["cancelled", "canceled"] as const;
+/**
+ * Upstream terminal statuses that end the run as a cancellation. `interrupted`
+ * moved here from the failure list: an interrupted turn was stopped rather than
+ * broken, and with no recorded stop intent its honest local terminal is
+ * `canceled`. A recorded intent selects `canceled` or `timed_out` by its
+ * recorded reason, which `delegation-consumer-cancel.test.ts` covers.
+ */
+const CANCELED_STATUSES = ["cancelled", "canceled", "interrupted"] as const;
 
 afterEach(async () => {
   await Promise.all(consumers.splice(0).map(async (consumer) => {

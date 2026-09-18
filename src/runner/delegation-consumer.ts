@@ -1,7 +1,6 @@
 import { hostname } from "node:os";
 import {
   AgentRunnerAttemptSchema,
-  DEFAULT_AGENT_RUNNER_MAX_RUNTIME_MS,
   type AgentRunnerAttempt,
   type AgentRunnerControlPlaneProjection,
   type AgentRunnerControlPlaneState,
@@ -15,6 +14,13 @@ import {
   AnswerDeliveryStore,
   type AnswerDeliveryRecord
 } from "../delegation/answer-delivery-store.js";
+import {
+  CANCEL_UNRESOLVED_WARNING,
+  CancelIntentStore,
+  MAX_INTERRUPT_ATTEMPTS,
+  type CancelIntentReason,
+  type CancelIntentRecord
+} from "../delegation/cancel-intent-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationInteractionStore } from "../delegation/interaction-store.js";
 import {
@@ -22,6 +28,21 @@ import {
   type DelegationRunRecord
 } from "../delegation/run-store.js";
 import { RunnerLockStore, type RunnerLockOwnership } from "../delegation/runner-lock-store.js";
+import {
+  advanceRecoveryEpisode,
+  isRecoveryExpired,
+  isRejectedGuidanceAction,
+  observationEndsRecoveryEpisode,
+  RUNNER_RECOVERY_EXHAUSTED,
+  RUNNER_RECOVERY_GUIDANCE_REJECTED,
+  transientRecoveryCode
+} from "../delegation/recovery-policy.js";
+import {
+  accrueAttemptRuntime,
+  attemptRuntimeChargeMs,
+  CHARGEABLE_RUNTIME_STATUSES,
+  reanchorAttemptRuntime
+} from "../delegation/runtime-accounting.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { RootRegistry } from "../services/root-registry.js";
@@ -72,7 +93,31 @@ export type SubmittedDelegationRun = {
   status: AgentRunnerStatus;
   operation: ControlPlaneOperation;
   recoveryStopReason?: Exclude<DelegationPollStopReason, "poll_not_recommended" | "runtime_budget_exhausted">;
+  /**
+   * Bounded diagnostic codes observed while progressing this run. Always
+   * codes, never paths or operator text.
+   */
+  warnings?: string[];
 };
+
+/**
+ * Bounded pre-submit result. The run is claimed but produced no upstream
+ * operation: a recorded stop intent closed it locally through its own terminal
+ * status write. The intent artifact is that transition's evidence, the run
+ * provably never reached upstream (it has no submission checkpoint), and no
+ * operation exists to observe. Callers must return before any operation access,
+ * and nothing is written to the run beyond that terminal status.
+ */
+export type DelegationSubmissionStop = {
+  repoId: string;
+  runId: string;
+  root: string;
+  run: DelegationRunRecord;
+  status: AgentRunnerStatus;
+  submissionStopReason: "stopped";
+};
+
+export type DelegationSubmissionResult = SubmittedDelegationRun | DelegationSubmissionStop;
 
 export type PendingInteractionsObservation = {
   operationId: string;
@@ -125,6 +170,8 @@ export type DelegationConsumerControlPlaneOptions = {
 export type DelegationConsumerOptions = {
   registry: RootRegistry;
   controlPlane?: DelegationConsumerControlPlaneOptions;
+  /** Injected clock for budget arithmetic and every store this consumer owns. */
+  now?: () => Date;
 };
 
 const TERMINAL_STATUSES = new Set<AgentRunnerStatus["status"]>([
@@ -167,9 +214,48 @@ type MappedObservation = {
   stopReason?: Exclude<DelegationPollStopReason, "poll_not_recommended" | "runtime_budget_exhausted">;
 };
 
+type LifecycleStatusValue = "awaiting_input" | "failed" | "canceled" | "timed_out";
+
+type LifecycleEventType = "input_requested" | "failed" | "canceled" | "timed_out";
+
+/** A run plus the bounded upstream summary an observed transition carries. */
+type LifecycleSubject = {
+  repoId: string;
+  runId: string;
+  root: string;
+  run: DelegationRunRecord;
+  status: AgentRunnerStatus;
+  summary?: string;
+};
+
+/** The durable identity one recovery episode is recorded under. */
+type RecoveryEpisodeTarget = {
+  repoId: string;
+  runId: string;
+  root: string;
+  /**
+   * The run's own start instant, when the caller already read the status. A
+   * first-contact failure may create the attempt checkpoint itself, and that
+   * checkpoint must carry the same start so the runtime budget stays anchored
+   * to the run instead of the retry that observed the outage.
+   */
+  startedAt?: string | undefined;
+};
+
+/**
+ * The local terminal a recorded stop reason claims when the upstream turn ends
+ * as `interrupted`. The reason decides, so a budget stop never reads as an
+ * operator cancellation and the reverse.
+ */
+const STOP_INTENT_STATUS: Record<CancelIntentReason, "canceled" | "timed_out"> = {
+  cancel_requested: "canceled",
+  runtime_budget_exhausted: "timed_out"
+};
+
 export class DelegationConsumer {
   private readonly registry: RootRegistry;
   private readonly controlPlane: DelegationConsumerOptions["controlPlane"];
+  private readonly now: () => Date;
   private readonly ownedRunKeys = new Set<string>();
   private readonly ownedRunLeases = new Map<string, RunnerLockOwnership>();
   private readonly submittedOperationBindings = new Map<string, SubmittedOperationBinding>();
@@ -177,6 +263,7 @@ export class DelegationConsumer {
   constructor(options: DelegationConsumerOptions) {
     this.registry = options.registry;
     this.controlPlane = options.controlPlane;
+    this.now = options.now ?? (() => new Date());
   }
 
   async claim(input: DelegationRunSelectionInput): Promise<ClaimedDelegationRun> {
@@ -243,7 +330,7 @@ export class DelegationConsumer {
     }
   }
 
-  async submitClaimed(input: DelegationRunSelectionInput): Promise<SubmittedDelegationRun> {
+  async submitClaimed(input: DelegationRunSelectionInput): Promise<DelegationSubmissionResult> {
     if (!this.ownedRunKeys.has(ownershipKey(input.repoId, input.runId))) {
       throw lockActive("claim_not_owned", "Delegation run was not claimed by this consumer instance.");
     }
@@ -261,12 +348,11 @@ export class DelegationConsumer {
       }
       throw lockActive("existing_active_state", "Delegation run is not in the claimed state.");
     }
-    const submitted = await this.reconcileOwnedSubmission(current, existingStatus, true);
-    return this.consumePendingReply(input, submitted);
+    return await this.reconcileAndConsume(current, existingStatus, true, input);
   }
 
   /** Reconcile a claimed, running, or interaction-waiting run after a consumer restart. */
-  async reconcileSubmission(input: DelegationRunSelectionInput): Promise<SubmittedDelegationRun> {
+  async reconcileSubmission(input: DelegationRunSelectionInput): Promise<DelegationSubmissionResult> {
     const selected = await this.selectStatic(input);
     const hadLease = this.hasOwnedLease(selected);
     let acquiredLease = false;
@@ -287,19 +373,24 @@ export class DelegationConsumer {
         throw lockActive("existing_active_state", "Delegation run is not eligible for submission reconciliation.");
       }
 
+      // A recorded stop intent outranks the answer round trip: the run must not
+      // be diverted into the answer path, so it falls through to reconciliation
+      // and polling until the stop is delivered and observed.
       if (
         existingStatus.status === "awaiting_input"
+        && await this.loadStopIntent(current.repoId, current.runId) === undefined
         && await this.hasPendingAnswerRecovery(current, input)
       ) {
         return await this.consumePendingReply(input);
       }
 
-      const submitted = await this.reconcileOwnedSubmission(
+      const submitted = await this.reconcileAndConsume(
         current,
         existingStatus,
-        existingStatus.status !== "awaiting_input"
+        existingStatus.status !== "awaiting_input",
+        input
       );
-      return this.consumePendingReply(input, submitted);
+      return submitted;
     } catch (error) {
       if (isRunnerLockActive(error)) {
         // Preserve the historical terminal-policy error for callers that
@@ -312,6 +403,154 @@ export class DelegationConsumer {
       }
       if (acquiredLease && !hadLease) await this.releaseLeaseQuietly(selected);
       throw error;
+    }
+  }
+
+  /**
+   * The shared tail of both submission entrypoints: reconcile the owned run and
+   * consume its pending reply, under the durable recovery episode. A transient
+   * control-plane failure records exactly one bounded recovery attempt and is
+   * then rethrown unchanged, so the caller's classification, the run's durable
+   * state, and the admission keep their existing behavior.
+   */
+  private async reconcileAndConsume(
+    selected: EligibleDelegationRun,
+    status: AgentRunnerStatus,
+    allowSubmit: boolean,
+    input: DelegationRunSelectionInput
+  ): Promise<DelegationSubmissionResult> {
+    try {
+      const submitted = await this.reconcileOwnedSubmission(selected, status, allowSubmit);
+      if ("submissionStopReason" in submitted) return submitted;
+      return await this.consumePendingReply(input, submitted);
+    } catch (error) {
+      await this.recordRecoveryFailure({ ...selected, startedAt: status.started_at ?? undefined }, error);
+      throw error;
+    }
+  }
+
+  /**
+   * The single terminal writer of a bounded recovery episode that expired
+   * without authoritative evidence (Stage 7D). The run's current status is
+   * spread forward at `revision + 1` with its terminal timestamp, and exactly
+   * one `failed` event carries the bounded code; nothing else is touched. The
+   * control-plane binding and the attempt record - including the expired
+   * episode that justifies this decision - stay exactly as they were, so the
+   * upstream operation stays observable and its id is never rewritten,
+   * deleted, or replaced.
+   *
+   * Only a stored, expired episode, a durable control-plane identity, and a
+   * non-terminal run reach this write, and it happens under a lease this
+   * consumer owns. The identity is the whole requirement: a run whose first
+   * contact failed has it and never earned an operation binding, and the same
+   * expired window ends that run too - the outage outlived the documented
+   * bound and there is no operation whose evidence could be missing. Anything
+   * else - no episode, an unreadable deadline, no control-plane identity at
+   * all, an already terminal run, or a foreign lease - returns `undefined` and
+   * leaves the decision to the existing lifecycle writers.
+   */
+  async finalizeExhaustedRecovery(input: DelegationRunSelectionInput): Promise<AgentRunnerStatus | undefined> {
+    const selected = await this.selectStatic(input);
+    const attempt = await this.attemptsFor(selected.root).read(selected.repoId, selected.runId);
+    if (attempt === undefined || attempt.recovery_attempts === 0) return undefined;
+    if (!isRecoveryExpired(attempt, this.now())) return undefined;
+    const state = await new ControlPlaneStateStore(selected.root).read(selected.repoId, selected.runId);
+    // The durable identity is what the episode was recorded under. A null
+    // `operation_id` is exactly the first-contact outage, whose binding was
+    // never written: it is retained as it stands, like every other field.
+    if (state === undefined) return undefined;
+
+    const owned = await this.selectOwnedForSingleRun(input);
+    const status = owned.existingStatus;
+    if (status === undefined || TERMINAL_STATUSES.has(status.status)) return undefined;
+    return await this.applyLifecycleStatus(
+      {
+        repoId: owned.repoId,
+        runId: owned.runId,
+        root: owned.root,
+        run: owned.run,
+        status,
+        summary: RUNNER_RECOVERY_EXHAUSTED
+      },
+      "failed",
+      "failed"
+    );
+  }
+
+  /**
+   * Record one bounded recovery attempt for a transient control-plane failure.
+   * The episode's deadline is set by its first failure and preserved by every
+   * later one, so a restart can neither extend nor reset the window. A failure
+   * that is not a transient shape writes nothing at all.
+   *
+   * The normal submit path checkpoints the attempt only after health and
+   * preflight succeed, so the first contact with a broken control plane would
+   * otherwise leave no artifact to record the episode on. A missing checkpoint
+   * is therefore created here first, on the run's own start when the caller
+   * read it, exactly like the submit path would: the documented window, its
+   * capped backoff, and its exhaustion terminal cover a first-contact outage
+   * too, and the later `beginStart` keeps that start instead of re-anchoring
+   * the runtime budget.
+   *
+   * Recording can never mask the failure it describes: the caller always
+   * rethrows the original bounded error.
+   */
+  private async recordRecoveryFailure(target: RecoveryEpisodeTarget, error: unknown): Promise<void> {
+    if (!(error instanceof RepoReaderError)) return;
+    const code = transientRecoveryCode({
+      code: error.code,
+      retryable: error.retryable,
+      diagnostics: error.diagnostics
+    });
+    if (code === undefined) return;
+    const store = this.attemptsFor(target.root);
+    try {
+      const attempt = await store.read(target.repoId, target.runId)
+        ?? await store.beginStart(target.repoId, target.runId, target.startedAt);
+      await store.write({
+        ...attempt,
+        ...advanceRecoveryEpisode(attempt, { now: this.now(), code })
+      });
+    } catch {
+      // A bounded write failure is not evidence about the upstream, so it never
+      // replaces the transient failure this pass reports.
+    }
+  }
+
+  /**
+   * End the recovery episode after an upstream exchange that came back with a
+   * live operation status. Every answer ends the episode except the app-server's
+   * own death (`orphaned`, `unknown_after_app_server_exit`): that is the exact
+   * condition an episode records, so its bounded window stays as evidence. A
+   * run without an episode is left untouched, without a write.
+   */
+  private async settleRecoveryEpisode(
+    target: RecoveryEpisodeTarget,
+    status: ControlPlaneOperation["status"] | undefined
+  ): Promise<void> {
+    if (status !== undefined && !observationEndsRecoveryEpisode(status)) return;
+    const store = this.attemptsFor(target.root);
+    try {
+      const attempt = await store.read(target.repoId, target.runId);
+      if (attempt === undefined) return;
+      if (
+        attempt.recovery_attempts === 0
+        && attempt.recovery_deadline_at === undefined
+        && attempt.recovery_next_attempt_at === undefined
+        && attempt.recovery_last_code === undefined
+      ) {
+        return;
+      }
+      await store.write({
+        ...attempt,
+        recovery_attempts: 0,
+        recovery_deadline_at: undefined,
+        recovery_next_attempt_at: undefined,
+        recovery_last_code: undefined
+      });
+    } catch {
+      // The successful observation already happened; a bounded write failure
+      // never turns it into a failure of this pass.
     }
   }
 
@@ -422,15 +661,31 @@ export class DelegationConsumer {
     selected: EligibleDelegationRun,
     status: AgentRunnerStatus,
     allowSubmit: boolean
-  ): Promise<SubmittedDelegationRun> {
+  ): Promise<DelegationSubmissionResult> {
     const controlPlane = this.requireControlPlane();
     const stateStore = new ControlPlaneStateStore(selected.root);
-    const attemptStore = new DelegationAttemptStore(selected.root);
+    const attemptStore = this.attemptsFor(selected.root);
     let state = await stateStore.read(selected.repoId, selected.runId);
     const attempt = await attemptStore.read(selected.repoId, selected.runId);
     if (attempt !== undefined) {
       assertStartAttempt(attempt, selected.repoId, selected.runId);
     }
+
+    // A recorded stop intent outranks every submission decision. Closing the
+    // run locally with the intent as its evidence is only safe when the run
+    // provably never reached upstream, which is exactly the claim to submit
+    // window: no operation is bound and no submission checkpoint exists. A
+    // checkpoint means a submit call may have been issued before it, so the
+    // intent must not turn uncertain upstream execution into a confirmed
+    // termination: the reconciliation below re-converges the binding
+    // idempotently, and the bound path delivers the stop against the operation
+    // it names.
+    const hasOperationBinding = state !== undefined && state.operation_id !== null;
+    const stopIntent = await this.loadStopIntent(selected.repoId, selected.runId);
+    if (stopIntent !== undefined && !hasOperationBinding && attempt === undefined) {
+      return await this.closeStoppedUnboundRun(selected, status, stopIntent);
+    }
+
     if (attempt?.state === "settled" && (state === undefined || state.operation_id === null)) {
       throw inconsistentStartAttempt();
     }
@@ -465,6 +720,8 @@ export class DelegationConsumer {
 
         const binding = bindingFromState(state, expectedProjectId);
         const operation = await readBoundOperation(adapter, binding);
+        await this.settleRecoveryEpisode(selected, operation.status);
+        const guidance = guidanceWarning(operation.nextRecommendedAction);
         state = await updateControlPlaneState(stateStore, state, {
           ...(state.project_id === null ? { project_id: operation.projectId } : {})
         });
@@ -474,6 +731,12 @@ export class DelegationConsumer {
           status.started_at ?? undefined
         );
         this.rememberBinding(selected.repoId, selected.runId, state);
+        // A recorded stop is delivered for a live turn only: an upstream status
+        // that is already terminal is exactly the evidence the stop was waiting
+        // for, and it must reach the mapping path untouched.
+        const stopped = TERMINAL_OPERATION_STATUSES.has(operation.status)
+          ? undefined
+          : await this.attemptStopIntent(selected, binding, adapter);
         const reconciled = await this.convergeLocalSubmission(selected, status, operation, adapter);
         const latestState = await stateStore.read(selected.repoId, selected.runId);
         if (latestState !== undefined && latestState.last_external_status !== operation.status) {
@@ -482,7 +745,9 @@ export class DelegationConsumer {
             last_external_status: operation.status
           });
         }
-        return reconciled;
+        const warnings = (stopped?.state === "unresolved" ? [CANCEL_UNRESOLVED_WARNING] : [])
+          .concat(guidance === undefined ? [] : [guidance]);
+        return warnings.length === 0 ? reconciled : { ...reconciled, warnings };
       }
 
       if (!allowSubmit) {
@@ -509,6 +774,9 @@ export class DelegationConsumer {
 
       const operation = await adapter.submit(selected.runId);
       assertSubmittedOperation(operation, selected.repoId, selected.runId, preflight.projectId);
+      // The upstream answered with the operation it created, which is exactly
+      // the evidence a recovery episode was waiting for.
+      await this.settleRecoveryEpisode(selected, operation.status);
 
       state = await updateControlPlaneState(stateStore, state, {
         operation_id: operation.operationId,
@@ -521,7 +789,11 @@ export class DelegationConsumer {
         status.started_at ?? undefined
       );
       this.rememberBinding(selected.repoId, selected.runId, state);
-      return this.convergeLocalSubmission(selected, status, operation, adapter);
+      // The convergence is awaited before the `finally` closes the adapter. A
+      // submission promise returned without `await` from inside that window can
+      // reject while the close is still in flight, which is reported as an
+      // unhandled rejection and, under Node's default policy, ends the process.
+      return await this.convergeLocalSubmission(selected, status, operation, adapter);
     } finally {
       await adapter.close();
     }
@@ -671,6 +943,13 @@ export class DelegationConsumer {
       || fallback?.recoveryStopReason === "canceled"
     ) {
       return fallback;
+    }
+    // A recorded stop intent outranks the answer round trip for this run: no
+    // answer intent artifact is created and no answer is delivered. The run
+    // falls through to observation so the stop can still be delivered and
+    // observed to terminal.
+    if (await this.loadStopIntent(input.repoId, input.runId) !== undefined) {
+      return fallback ?? await this.observeAndMapSubmitted(input);
     }
     const context = await this.resolveSubmittedObservation(input);
     const interactionStore = new DelegationInteractionStore(context.selected.root);
@@ -866,19 +1145,25 @@ export class DelegationConsumer {
     input: DelegationRunSelectionInput,
     options: DelegationPollOptions = {}
   ): Promise<PolledDelegationRun> {
-    const pollStartedAt = Date.now();
     const context = await this.resolveSubmittedObservation(input);
     const adapter = this.createAdapter(context);
     let observations = 0;
-    const maxRuntimeMs = context.selected.run.runner.max_runtime_ms ?? DEFAULT_AGENT_RUNNER_MAX_RUNTIME_MS;
-    const startedAt = parseTimestamp(context.status.started_at) ?? pollStartedAt;
     let status = context.status;
     let operation: ControlPlaneOperation;
+    /** Bounded code for observed guidance the runner records but never executes. */
+    let guidance: string | undefined;
+    // The intent is re-read before every wait, so a stop recorded while this
+    // poll was already running is honored at the next safe point.
+    const initialIntent = await this.loadStopIntent(context.selected.repoId, context.selected.runId);
+    let stopWarnings = initialIntent?.state === "unresolved" ? [CANCEL_UNRESOLVED_WARNING] : undefined;
 
     try {
       await connectHealthyAdapter(adapter);
       operation = await readBoundOperation(adapter, context.binding);
+      await this.settleRecoveryEpisode(context.selected, operation.status);
+      guidance = guidanceWarning(operation.nextRecommendedAction) ?? guidance;
       observations += 1;
+      await this.accrueRuntimeCharge(context.selected, status);
 
       let mapped = await this.mapObservedOperation(
         buildSubmittedObservation(context.selected, status, operation),
@@ -887,32 +1172,52 @@ export class DelegationConsumer {
       let observed = mapped.observed;
       status = observed.status;
 
+      const finish = (stopReason: DelegationPollStopReason): PolledDelegationRun => {
+        // The stop code and the guidance code are distinct bounded constants,
+        // so their union needs no deduplication.
+        const warnings = (stopWarnings === undefined ? [] : [...stopWarnings])
+          .concat(guidance === undefined ? [] : [guidance]);
+        return {
+          ...observed,
+          stopReason,
+          observations,
+          ...(warnings.length === 0 ? {} : { warnings })
+        };
+      };
+
       if (mapped.stopReason !== undefined) {
-        return { ...observed, stopReason: mapped.stopReason, observations };
+        return finish(mapped.stopReason);
       }
 
       while (true) {
         if (options.signal?.aborted) {
-          return { ...observed, stopReason: "stop_requested", observations };
+          return finish("stop_requested");
         }
         if (!operation.pollRecommended) {
-          return { ...observed, stopReason: "poll_not_recommended", observations };
+          return finish("poll_not_recommended");
         }
 
-        const remainingMs = maxRuntimeMs - Math.max(0, Date.now() - startedAt);
+        const remainingMs = await this.remainingRuntimeMs(context.selected, status);
         if (remainingMs <= 0) {
-          return { ...observed, stopReason: "runtime_budget_exhausted", observations };
+          return finish("runtime_budget_exhausted");
         }
 
         const delayMs = operation.recommendedPollAfterSeconds * 1_000;
         if (delayMs >= remainingMs) {
-          return { ...observed, stopReason: "runtime_budget_exhausted", observations };
+          return finish("runtime_budget_exhausted");
         }
-        // Lease liveness runs before the wait: a long recommendation must not
-        // be able to starve the caller's heartbeat.
+        // The stop is delivered before the wait, never after it: a long upstream
+        // recommendation must not postpone the bounded interrupt this intent is
+        // allowed to send. An acknowledged or unresolved intent sends nothing.
+        const attemptedStopIntent = await this.attemptStopIntent(context.selected, context.binding, adapter);
+        stopWarnings = attemptedStopIntent?.state === "unresolved" ? [CANCEL_UNRESOLVED_WARNING] : undefined;
+        // The durable runtime checkpoint and lease liveness both run before the
+        // wait: a long recommendation must neither lose the runtime it already
+        // consumed nor starve the caller's heartbeat.
+        await this.accrueRuntimeCharge(context.selected, status);
         await options.onIdle?.();
         if (options.signal?.aborted) {
-          return { ...observed, stopReason: "stop_requested", observations };
+          return finish("stop_requested");
         }
         if (delayMs > 0) {
           if (options.signal === undefined) {
@@ -922,15 +1227,18 @@ export class DelegationConsumer {
           }
         }
         if (options.signal?.aborted) {
-          return { ...observed, stopReason: "stop_requested", observations };
+          return finish("stop_requested");
         }
-        const remainingAfterDelayMs = maxRuntimeMs - Math.max(0, Date.now() - startedAt);
+        const remainingAfterDelayMs = await this.remainingRuntimeMs(context.selected, status);
         if (remainingAfterDelayMs <= 0) {
-          return { ...observed, stopReason: "runtime_budget_exhausted", observations };
+          return finish("runtime_budget_exhausted");
         }
 
         operation = await readBoundOperation(adapter, context.binding);
+        await this.settleRecoveryEpisode(context.selected, operation.status);
+        guidance = guidanceWarning(operation.nextRecommendedAction) ?? guidance;
         observations += 1;
+        await this.accrueRuntimeCharge(context.selected, status);
         mapped = await this.mapObservedOperation(
           buildSubmittedObservation(context.selected, status, operation),
           adapter
@@ -938,9 +1246,15 @@ export class DelegationConsumer {
         observed = mapped.observed;
         status = observed.status;
         if (mapped.stopReason !== undefined) {
-          return { ...observed, stopReason: mapped.stopReason, observations };
+          return finish(mapped.stopReason);
         }
       }
+    } catch (error) {
+      await this.recordRecoveryFailure(
+        { ...context.selected, startedAt: context.status.started_at ?? undefined },
+        error
+      );
+      throw error;
     } finally {
       await adapter.close();
     }
@@ -996,6 +1310,56 @@ export class DelegationConsumer {
       ...(controlPlane.callTimeoutMs === undefined
         ? {}
         : { callTimeoutMs: controlPlane.callTimeoutMs })
+    });
+  }
+
+  /** Attempt store bound to this consumer's clock: one clock for all budget math. */
+  private attemptsFor(root: string): DelegationAttemptStore {
+    return new DelegationAttemptStore(root, this.now);
+  }
+
+  /** The budget reader the public status path uses; the daemon reuses it verbatim. */
+  private runtimeReaderFor(root: string): AgentRunRuntimeReader {
+    return new AgentRunRuntimeReader(root, { now: this.now });
+  }
+
+  /**
+   * Remaining runtime for one run, derived through the same reader as the
+   * public status path so no second budget formula exists.
+   */
+  private async remainingRuntimeMs(
+    selected: EligibleDelegationRun,
+    status: AgentRunnerStatus
+  ): Promise<number> {
+    const budget = await this.runtimeReaderFor(selected.root).read(selected.run, status, []);
+    return budget.remaining_runtime_ms;
+  }
+
+  /**
+   * Checkpoint the runtime charged since the attempt's last anchor. Only
+   * statuses whose wall-clock intervals are charged accrue. The cap is what is
+   * left *before* the unpersisted interval, so charging that interval can never
+   * exceed the budget and can never reopen budget it already consumed.
+   */
+  private async accrueRuntimeCharge(
+    selected: EligibleDelegationRun,
+    status: AgentRunnerStatus
+  ): Promise<void> {
+    if (CHARGEABLE_RUNTIME_STATUSES[status.status] !== true) return;
+    const attemptStore = this.attemptsFor(selected.root);
+    const attempt = await attemptStore.read(selected.repoId, selected.runId);
+    if (attempt === undefined) return;
+
+    const now = this.now();
+    const budget = await this.runtimeReaderFor(selected.root).read(selected.run, status, []);
+    const unchargedMs = attemptRuntimeChargeMs(attempt, now.getTime()) - attempt.runtime_active_ms;
+    const remainingBeforeMs = Math.max(
+      0,
+      budget.effective_max_runtime_ms - (budget.active_runtime_ms - unchargedMs)
+    );
+    await accrueAttemptRuntime(attemptStore, selected.repoId, selected.runId, {
+      now,
+      remainingMs: remainingBeforeMs
     });
   }
 
@@ -1465,7 +1829,7 @@ export class DelegationConsumer {
     }
 
     const warnings: string[] = [];
-    const runtime = await new AgentRunRuntimeReader(observed.root).read(
+    const runtime = await this.runtimeReaderFor(observed.root).read(
       observed.run,
       observed.status,
       warnings
@@ -1476,7 +1840,9 @@ export class DelegationConsumer {
       provider: "codex_app_server" as const,
       thread_id: projection.thread_id,
       turn_index: projection.turn_index,
-      active_runtime_ms: runtime.active_runtime_ms,
+      // The durable checkpoint never records more than the effective budget:
+      // a conservative offline charge keeps the run exhausted, not over-booked.
+      active_runtime_ms: Math.min(runtime.active_runtime_ms, runtime.effective_max_runtime_ms),
       last_consumed_reply_turn_index: existing?.last_consumed_reply_turn_index ?? null,
       created_at: existing?.created_at ?? projection.created_at,
       ...(existing?.max_runtime_ms === undefined
@@ -1486,7 +1852,15 @@ export class DelegationConsumer {
         : { max_runtime_ms: existing.max_runtime_ms })
     };
     await this.refreshOwnedLeaseForObservation(observed);
-    return interactionStore.writeSession(input);
+    const session = await interactionStore.writeSession(input);
+    // The checkpoint now carries the attempt's charge. Reset the attempt's
+    // accumulator at the same boundary so the interval is never counted in both
+    // places, and anchor it here so the parked interval stays uncharged.
+    await reanchorAttemptRuntime(this.attemptsFor(observed.root), observed.repoId, observed.runId, {
+      now: this.now(),
+      absorbed: true
+    });
+    return session;
   }
 
   private async appendProjectedInputEvent(
@@ -1587,7 +1961,6 @@ export class DelegationConsumer {
       }
       case "failed":
       case "aborted":
-      case "interrupted":
       case "orphaned":
       case "unknown_after_app_server_exit":
         {
@@ -1595,6 +1968,16 @@ export class DelegationConsumer {
           await this.cacheExternalStatus(mapped);
           return { observed: mapped, stopReason: "failed" };
         }
+      case "interrupted": {
+        // The upstream turn was interrupted, so the recorded stop reason decides
+        // which terminal the run records. With no intent this stays the
+        // historical cancellation mapping.
+        const intent = await this.loadStopIntent(observed.repoId, observed.runId);
+        const statusValue = intent === undefined ? "canceled" : STOP_INTENT_STATUS[intent.reason];
+        const mapped = await this.mapObservedLifecycle(observed, statusValue, statusValue);
+        await this.cacheExternalStatus(mapped);
+        return { observed: mapped, stopReason: "canceled" };
+      }
       case "cancelled":
       case "canceled":
         {
@@ -1655,34 +2038,138 @@ export class DelegationConsumer {
 
   private async mapObservedLifecycle(
     observed: SubmittedDelegationRun,
-    statusValue: "awaiting_input" | "failed" | "canceled",
-    eventType: "input_requested" | "failed" | "canceled"
+    statusValue: LifecycleStatusValue,
+    eventType: LifecycleEventType
   ): Promise<SubmittedDelegationRun> {
-    const store = new DelegationRunStore(observed.root);
-    if (observed.status.status === statusValue) {
-      if (observed.status.status === "awaiting_input") await this.refreshOwnedLeaseForObservation(observed);
-      await store.appendEvent({
-        repo_id: observed.repoId,
-        run_id: observed.runId,
-        event_type: eventType,
-        summary: controlPlaneStateSummary(observed.operation)
+    const status = await this.applyLifecycleStatus(
+      { ...observed, summary: controlPlaneStateSummary(observed.operation) },
+      statusValue,
+      eventType
+    );
+    return status === observed.status ? observed : { ...observed, status };
+  }
+
+  /**
+   * The single lifecycle transition writer: one status write at `revision + 1`
+   * with its terminal timestamp, exactly one event, and a lease refresh on both
+   * sides of the write when the run was parked. A terminal status is never
+   * reopened and never earns a second event.
+   */
+  private async applyLifecycleStatus(
+    subject: LifecycleSubject,
+    statusValue: LifecycleStatusValue,
+    eventType: LifecycleEventType
+  ): Promise<AgentRunnerStatus> {
+    const store = new DelegationRunStore(subject.root);
+    if (TERMINAL_STATUSES.has(subject.status.status)) return subject.status;
+    if (subject.status.status === statusValue) {
+      if (subject.status.status === "awaiting_input") await this.refreshOwnedLease(subject);
+      await store.appendEventIfAbsent({
+        repo_id: subject.repoId,
+        run_id: subject.runId,
+        event_type: eventType
       });
-      return observed;
+      return subject.status;
     }
     const timestamp = new Date().toISOString();
-    if (observed.status.status === "awaiting_input") await this.refreshOwnedLeaseForObservation(observed);
-    const status = await store.writeStatus(buildObservedLifecycleStatus(observed.status, statusValue, timestamp));
-    if (observed.status.status === "awaiting_input") {
-      await this.refreshOwnedLeaseForObservation({ ...observed, status });
-    }
-    await store.appendEvent({
-      repo_id: observed.repoId,
-      run_id: observed.runId,
+    if (subject.status.status === "awaiting_input") await this.refreshOwnedLease(subject);
+    const status = await store.writeStatus(buildObservedLifecycleStatus(subject.status, statusValue, timestamp));
+    if (subject.status.status === "awaiting_input") await this.refreshOwnedLease(subject);
+    await store.appendEventIfAbsent({
+      repo_id: subject.repoId,
+      run_id: subject.runId,
       event_type: eventType,
       timestamp,
-      summary: controlPlaneStateSummary(observed.operation)
+      ...(subject.summary === undefined ? {} : { summary: subject.summary })
     });
-    return { ...observed, status };
+    return status;
+  }
+
+  /**
+   * Close a run that carries a recorded stop intent, no upstream operation
+   * binding, and no submission checkpoint: the run provably never reached
+   * upstream. The intent is re-verified as durable evidence before the single
+   * terminal write, and no upstream call is made or observed for the run.
+   */
+  private async closeStoppedUnboundRun(
+    selected: EligibleDelegationRun,
+    status: AgentRunnerStatus,
+    intent: CancelIntentRecord
+  ): Promise<DelegationSubmissionStop> {
+    const statusValue = STOP_INTENT_STATUS[intent.reason];
+    // First writer wins: this repairs an artifact that vanished between the read
+    // and this write, and is a byte-identical no-op for the one already read.
+    await new CancelIntentStore(selected.root, this.now).requestCancel({
+      repoId: selected.repoId,
+      runId: selected.runId,
+      reason: intent.reason,
+      operationId: intent.operation_id
+    });
+    const written = await this.applyLifecycleStatus(
+      {
+        repoId: selected.repoId,
+        runId: selected.runId,
+        root: selected.root,
+        run: selected.run,
+        status
+      },
+      statusValue,
+      statusValue
+    );
+    return {
+      repoId: selected.repoId,
+      runId: selected.runId,
+      root: selected.root,
+      run: selected.run,
+      status: written,
+      submissionStopReason: "stopped"
+    };
+  }
+
+  /**
+   * The durable stop intent for one run, if any. It is re-read at every poll
+   * boundary so a stop requested while the run was waiting is honored.
+   */
+  private async loadStopIntent(repoId: string, runId: string): Promise<CancelIntentRecord | undefined> {
+    return await new CancelIntentStore(this.registry.get(repoId).root, this.now).read(repoId, runId);
+  }
+
+  /**
+   * Deliver a recorded stop to the bound upstream turn. One bounded attempt is
+   * charged before the call and the acknowledgement persisted after it: an
+   * acknowledgement is transport evidence, never termination. A failed delivery
+   * keeps the run observed, and the durable attempt budget is what stops the
+   * sending — at `MAX_INTERRUPT_ATTEMPTS` without an acknowledgement the intent
+   * becomes `unresolved` and no interrupt is ever sent for it again. Returns the
+   * intent as it stands after the attempt.
+   */
+  private async attemptStopIntent(
+    selected: EligibleDelegationRun,
+    binding: SubmittedOperationBinding,
+    adapter: CodexControlPlaneAdapter
+  ): Promise<CancelIntentRecord | undefined> {
+    const store = new CancelIntentStore(selected.root, this.now);
+    const intent = await store.read(selected.repoId, selected.runId);
+    if (intent === undefined || intent.state !== "requested") return intent;
+    if (intent.interrupt_attempts >= MAX_INTERRUPT_ATTEMPTS) {
+      return await store.markUnresolved(selected.repoId, selected.runId);
+    }
+    const attempted = await store.recordInterruptAttempt(selected.repoId, selected.runId);
+    await this.refreshOwnedLease(selected);
+    try {
+      const acknowledgement = await adapter.interrupt(binding.operationId);
+      if (acknowledgement.status !== "failed") {
+        return await store.markAcknowledged(selected.repoId, selected.runId, {
+          commandId: acknowledgement.commandId
+        });
+      }
+    } catch {
+      // A rejected, unsupported, or unanswered interrupt says nothing about the
+      // upstream turn: the run stays observed either way.
+    }
+    return attempted.interrupt_attempts >= MAX_INTERRUPT_ATTEMPTS
+      ? await store.markUnresolved(selected.repoId, selected.runId)
+      : attempted;
   }
 
   private async mapAwaitingInputToRunning(
@@ -1692,6 +2179,15 @@ export class DelegationConsumer {
     if (observed.status.status !== "awaiting_input") return observed;
     const timestamp = new Date().toISOString();
     await this.refreshOwnedLeaseForObservation(observed);
+    // The interval this run spent parked is never charged: moving the attempt's
+    // anchor to the resume boundary keeps it out of the next accrual while
+    // preserving everything already charged.
+    await reanchorAttemptRuntime(
+      this.attemptsFor(observed.root),
+      observed.repoId,
+      observed.runId,
+      { now: this.now() }
+    );
     const status = await new DelegationRunStore(observed.root).writeStatus(
       buildRunningStatus(observed.status, timestamp)
     );
@@ -2126,12 +2622,6 @@ async function readBoundOperation(
   return operation;
 }
 
-function parseTimestamp(value: string | null): number | undefined {
-  if (value === null) return undefined;
-  const timestamp = Date.parse(value);
-  return Number.isFinite(timestamp) ? timestamp : undefined;
-}
-
 async function delay(milliseconds: number): Promise<void> {
   if (milliseconds <= 0) return;
   await new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
@@ -2312,7 +2802,7 @@ function buildRunningStatus(status: AgentRunnerStatus, timestamp: string) {
 
 function buildObservedLifecycleStatus(
   status: AgentRunnerStatus,
-  statusValue: "awaiting_input" | "failed" | "canceled",
+  statusValue: LifecycleStatusValue,
   timestamp: string
 ) {
   return {
@@ -2326,6 +2816,16 @@ function buildObservedLifecycleStatus(
 
 function controlPlaneStateSummary(operation: ControlPlaneOperation): string {
   return `control_plane_status=${operation.status}`;
+}
+
+/**
+ * Bounded code for upstream guidance, or `undefined` when the action is one of
+ * the passive observation actions the runner may pace itself by. Guidance is
+ * never executed: an unrecognized or repair-shaped action is reported as a
+ * bounded warning code and nothing else happens.
+ */
+function guidanceWarning(action: string): string | undefined {
+  return isRejectedGuidanceAction(action) ? RUNNER_RECOVERY_GUIDANCE_REJECTED : undefined;
 }
 
 function controlPlaneCallFailed(category: "health" | "preflight", message: string): RepoReaderError {
