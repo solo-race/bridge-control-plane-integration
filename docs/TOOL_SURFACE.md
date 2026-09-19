@@ -425,13 +425,13 @@ surface locally.
 Start the server:
 
 ```bash
-GPT_REPO_CONFIG=./config.local.json npm run dev
+GPT_REPO_CONFIG=./config.local.json pnpm run dev
 ```
 
 Then open the Streamable HTTP endpoint in MCP Inspector:
 
 ```bash
-npx @modelcontextprotocol/inspector http://localhost:8787/mcp
+pnpm dlx @modelcontextprotocol/inspector http://localhost:8787/mcp
 ```
 
 Use `tools/list` to inspect exact schemas and read/write annotations. For the

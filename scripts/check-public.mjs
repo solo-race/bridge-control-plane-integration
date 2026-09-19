@@ -41,7 +41,7 @@ const excludedScanPaths = [
   "node_modules/",
   "dist/",
   "coverage/",
-  "package-lock.json"
+  "pnpm-lock.yaml"
 ];
 
 const blockedMarkers = [

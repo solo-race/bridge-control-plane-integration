@@ -12,6 +12,7 @@ describe("package startup scripts", () => {
       engines?: Record<string, string>;
       devDependencies?: Record<string, string>;
       keywords?: string[];
+      packageManager?: string;
       scripts?: Record<string, string>;
     };
 
@@ -20,10 +21,11 @@ describe("package startup scripts", () => {
     expect(pkg.bin?.["gpt-repo-local"]).toBe("dist/cli/local-tool.js");
     expect(pkg.bin?.["gpt-repo-stdio"]).toBe("dist/cli/stdio-mcp.js");
     expect(pkg.engines?.node).toBe(">=20");
+    expect(pkg.packageManager).toBe("pnpm@12.4.2");
     expect(pkg.keywords).toEqual(
       expect.arrayContaining(["mcp", "chatgpt", "developer-tools", "repository", "local-first"])
     );
-    expect(pkg.scripts?.mcp).toBe("GPT_REPO_CONFIG=./config.local.json PORT=8787 npm run dev");
+    expect(pkg.scripts?.mcp).toBe("GPT_REPO_CONFIG=./config.local.json PORT=8787 pnpm run dev");
     expect(pkg.scripts?.tunnel).toContain("--log=stdout");
     expect(pkg.scripts?.connect).toBe("node scripts/connect-dev.mjs");
     expect(pkg.scripts?.["connect:cloudflare"]).toBe("node scripts/connect-cloudflare.mjs");
@@ -64,7 +66,7 @@ describe("package startup scripts", () => {
     expect(script).toContain("ChatGPT MCP URL");
     expect(script).toContain("Reusing existing ngrok tunnel");
     expect(script).toContain("readNgrokHttpsUrl");
-    expect(script).toContain("resolveNpmDevCommand");
+    expect(script).toContain("resolvePnpmDevCommand");
     expect(script).toContain("resolveNgrokVersionCommand");
     expect(script).toContain("resolveNgrokTunnelCommand");
     expect(script).not.toContain("shell:");
@@ -97,6 +99,8 @@ describe("package startup scripts", () => {
     expect(script).toContain("Open ChatGPT connector settings");
     expect(script).not.toContain("REPO_READER_PUBLIC_PATH_TOKEN");
     expect(script).not.toContain("console.log(process.env.CONTROL_PLANE_API_KEY");
+    expect(script).toContain("resolvePnpmDevCommand");
+    expect(script).not.toContain('spawn("npm"');
 
     const envExample = await readFile(join(process.cwd(), ".env.example"), "utf8");
     expect(envExample).toContain("CONTROL_PLANE_API_KEY=");
@@ -181,7 +185,7 @@ describe("package startup scripts", () => {
     expect(setup).toContain("sudo apt install ngrok");
     expect(setup).toContain("Windows");
     expect(setup).toContain("ngrok help");
-    expect(setup).toContain("npm run connect");
+    expect(setup).toContain("pnpm run connect");
     expect(connectionOptions).toContain("## ngrok prerequisites");
     expect(connectionOptions).toContain("SETUP.md#install-ngrok-from-zero");
   });
@@ -194,7 +198,7 @@ describe("package startup scripts", () => {
     for (const doc of [readme, setup]) {
       expect(doc).toContain("cp config.example.json config.local.json");
       expect(doc).toContain("empty");
-      expect(doc).toContain("npm run add -- /path/to/your/repo");
+      expect(doc).toContain("pnpm run add -- /path/to/your/repo");
     }
     expect(setup).toContain("WARN config has no repositories");
     expect(workflows).toContain("Manual config remains supported");
@@ -218,8 +222,8 @@ describe("package startup scripts", () => {
     const setup = await readFile(join(process.cwd(), "docs", "SETUP.md"), "utf8");
 
     for (const doc of [readme, setup]) {
-      expect(doc).not.toContain("`npm run add -- <path> --mode read|write|ship`");
-      expect(doc).toContain("`npm run add -- <path> --mode <mode>`");
+      expect(doc).not.toContain("`pnpm run add -- <path> --mode read|write|ship`");
+      expect(doc).toContain("`pnpm run add -- <path> --mode <mode>`");
       expect(doc).toContain("explicit `read`, `write`, or `ship` mode");
     }
   });

@@ -3,7 +3,7 @@
 ## Setup
 
 ```bash
-npm install
+pnpm install
 cp config.example.json config.local.json
 ```
 
@@ -12,10 +12,10 @@ cp config.example.json config.local.json
 Run focused checks while developing, then run the relevant broader checks before committing:
 
 ```bash
-npm run typecheck
-npm test -- tests/tool-contracts.test.ts tests/mcp-contract.test.ts
-npm run lint
-npm run build
+pnpm run typecheck
+pnpm test -- tests/tool-contracts.test.ts tests/mcp-contract.test.ts
+pnpm run lint
+pnpm run build
 ```
 
 Use targeted tests for the area you changed before broad validation.

@@ -175,7 +175,7 @@ the actual repository state before local completion is offered.
 
 ## Network And Tunnel Safety
 
-The HTTP server binds to `127.0.0.1` by default. The standard `npm run connect`
+The HTTP server binds to `127.0.0.1` by default. The standard `pnpm run connect`
 flow exposes it through a temporary ngrok URL containing a random path token.
 That token provides guess resistance, not user authentication. Anyone who has
 the full URL may reach the MCP endpoint while the tunnel is running.

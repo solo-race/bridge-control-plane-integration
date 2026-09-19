@@ -7,7 +7,7 @@ import { createConnectorRuntime } from "./connector-runtime.mjs";
 import {
   resolveNgrokTunnelCommand,
   resolveNgrokVersionCommand,
-  resolveNpmDevCommand
+  resolvePnpmDevCommand
 } from "./platform-command.mjs";
 
 const CONFIG_PATH = "./config.local.json";
@@ -29,12 +29,12 @@ function ensureNgrokAvailable() {
   const command = resolveNgrokVersionCommand();
   const checker = spawn(command.command, command.args, { stdio: "ignore" });
   checker.once("error", () => {
-    globalThis.console.error("ngrok not found. Install ngrok or run npm run mcp and use another tunnel.");
+    globalThis.console.error("ngrok not found. Install ngrok or run pnpm run mcp and use another tunnel.");
     process.exit(1);
   });
   checker.once("exit", (code) => {
     if (code !== 0) {
-      globalThis.console.error("ngrok not found. Install ngrok or run npm run mcp and use another tunnel.");
+      globalThis.console.error("ngrok not found. Install ngrok or run pnpm run mcp and use another tunnel.");
       process.exit(1);
     }
     void startProcesses();
@@ -88,7 +88,7 @@ async function announceNgrokUrl() {
 async function startProcesses() {
   globalThis.console.log("Use the HTTPS ngrok URL with the printed /t/<token>/mcp path in ChatGPT Developer Mode.");
 
-  const mcpCommand = resolveNpmDevCommand();
+  const mcpCommand = resolvePnpmDevCommand();
   const mcp = spawn(mcpCommand.command, mcpCommand.args, {
     env: {
       ...process.env,

@@ -49,18 +49,18 @@ architecture, clear tool surface, and conservative safety model.
 Run the focused checks for the area changed, then run:
 
 ```bash
-npm run typecheck
-npm test -- tests/tool-contracts.test.ts tests/mcp-contract.test.ts
-npm run lint
-npm run check:public
-npm run verify:dist
+pnpm run typecheck
+pnpm test -- tests/tool-contracts.test.ts tests/mcp-contract.test.ts
+pnpm run lint
+pnpm run check:public
+pnpm run verify:dist
 git diff --check
 ```
 
 Run service tests when touching service behavior:
 
 ```bash
-npm test -- tests/file-writer.test.ts tests/git-operations-service.test.ts tests/cleanup-service.test.ts
+pnpm test -- tests/file-writer.test.ts tests/git-operations-service.test.ts tests/cleanup-service.test.ts
 ```
 
 ## Release Readiness Checklist
@@ -80,7 +80,7 @@ npm test -- tests/file-writer.test.ts tests/git-operations-service.test.ts tests
   development planning notes are present in published documentation.
 - Documentation links resolve to files available in the public repository or
   to an intentional external source.
-- `package.json` metadata is accurate and `package-lock.json` is unchanged unless dependencies changed intentionally.
+- `package.json` metadata is accurate and `pnpm-lock.yaml` is unchanged unless dependencies changed intentionally.
 
 ## How To Add A Tool
 
