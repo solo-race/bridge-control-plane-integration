@@ -1,6 +1,8 @@
 # Stage 8C — Live execution and restart evidence
 
-Status: Planned
+Status: Implemented
+
+Live evidence: [Stage 8C live evidence — 2026-09-19](codex-control-plane-adapter-08c-live-evidence-2026-09-19.md)
 
 ## Goal
 

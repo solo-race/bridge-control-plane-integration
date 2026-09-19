@@ -73,6 +73,16 @@ export type ControlPlaneStatePatch = Partial<ControlPlaneMutableFields> & {
   updated_at?: string;
 };
 
+export type ControlPlaneStateSubmissionBindingPatch = ControlPlaneStatePatch & {
+  operation_id: string;
+  project_id: string;
+};
+
+export type ControlPlaneStateSubmissionBindingInput = ControlPlaneStateUpdateInput & {
+  operation_id: string;
+  project_id: string;
+};
+
 export type ControlPlaneStateStoreOptions = {
   now?: () => Date;
 };
@@ -139,6 +149,49 @@ export class ControlPlaneStateStore {
         updated_at: this.nextTimestamp(current.updated_at)
       });
       assertMonotonicBinding(current, next);
+      assertSerializedSize(next);
+      await writeSafeRunJson(this.root, runPaths(next.run_id).control_plane_path, next);
+      return next;
+    });
+  }
+
+  /**
+   * Complete one validated start submission and establish its upstream
+   * operation binding atomically. This is intentionally narrower than update:
+   * a legacy provisional project identity may be replaced only while no
+   * operation or external status has been durably bound yet.
+   */
+  async bindSubmission(input: ControlPlaneStateSubmissionBindingInput): Promise<AgentRunnerControlPlaneState>;
+  async bindSubmission(
+    repoId: string,
+    runId: string,
+    patch: ControlPlaneStateSubmissionBindingPatch
+  ): Promise<AgentRunnerControlPlaneState>;
+  async bindSubmission(
+    inputOrRepoId: ControlPlaneStateSubmissionBindingInput | string,
+    runId?: string,
+    patch?: ControlPlaneStateSubmissionBindingPatch
+  ): Promise<AgentRunnerControlPlaneState> {
+    const input: ControlPlaneStateUpdateInput = typeof inputOrRepoId === "string"
+      ? { repo_id: inputOrRepoId, run_id: runId as string, ...(patch ?? {}) }
+      : inputOrRepoId;
+    validateUpdateInput(input);
+    if (input.operation_id === undefined || input.operation_id === null
+      || input.project_id === undefined || input.project_id === null) {
+      throw invalidState("Control-plane submission binding requires concrete operation and project identities.");
+    }
+    return this.withUpdateMutex(input.run_id, async () => {
+      const current = await this.read(input.repo_id, input.run_id);
+      if (current === undefined) {
+        throw stateNotFound(input.run_id);
+      }
+      assertUpdateIdentity(input, current);
+      const next = AgentRunnerControlPlaneStateSchema.parse({
+        ...current,
+        ...pickMutableFields(input),
+        updated_at: this.nextTimestamp(current.updated_at)
+      });
+      assertSubmissionBindingTransition(current, next);
       assertSerializedSize(next);
       await writeSafeRunJson(this.root, runPaths(next.run_id).control_plane_path, next);
       return next;
@@ -607,6 +660,23 @@ function assertMonotonicBinding(
   }
   if (!isMonotonicNullableBinding(current.project_id, next.project_id)) {
     throw invalidState("Control-plane project_id cannot be cleared or changed.");
+  }
+  if (!isMonotonicProjection(current.projection, next.projection)) {
+    throw invalidState("Control-plane projection binding cannot be cleared or changed.");
+  }
+}
+
+function assertSubmissionBindingTransition(
+  current: AgentRunnerControlPlaneState,
+  next: AgentRunnerControlPlaneState
+): void {
+  if (
+    current.operation_id !== null
+    || current.last_external_status !== null
+    || next.operation_id === null
+    || next.project_id === null
+  ) {
+    throw invalidState("Control-plane submission binding is not an exact unbound-to-bound transition.");
   }
   if (!isMonotonicProjection(current.projection, next.projection)) {
     throw invalidState("Control-plane projection binding cannot be cleared or changed.");

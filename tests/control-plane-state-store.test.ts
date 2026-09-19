@@ -144,6 +144,66 @@ describe("ControlPlaneStateStore", () => {
     await expect(store.write({ ...baseInput(), project_id: null })).rejects.toBeDefined();
   });
 
+  test("binds a legacy provisional project only with a concrete operation", async () => {
+    const fixture = await createFixture();
+    const clock = fakeClock();
+    const store = createStore(fixture.root, clock);
+    const initial = await store.write({ ...baseInput(), project_id: "legacy-project" });
+    clock.advance(1_000);
+
+    const bound = await store.bindSubmission({
+      ...baseInput(),
+      operation_id: "operation-a",
+      project_id: "canonical-project",
+      last_external_status: "queued"
+    });
+
+    expect(bound).toMatchObject({
+      ...initial,
+      operation_id: "operation-a",
+      project_id: "canonical-project",
+      last_external_status: "queued",
+      created_at: initial.created_at,
+      updated_at: "2026-09-01T12:00:01.000Z"
+    });
+  });
+
+  test("submission binding rejects non-exact transitions and immutable identity changes", async () => {
+    const fixture = await createFixture();
+    const clock = fakeClock();
+    const store = createStore(fixture.root, clock);
+    await store.write({ ...baseInput(), project_id: "legacy-project" });
+    await store.bindSubmission({
+      ...baseInput(),
+      operation_id: "operation-a",
+      project_id: "canonical-project",
+      last_external_status: "queued"
+    });
+
+    await expect(store.bindSubmission({
+      ...baseInput(),
+      operation_id: "operation-b",
+      project_id: "canonical-project",
+      last_external_status: "running"
+    })).rejects.toBeDefined();
+    await expect(store.bindSubmission({
+      ...baseInput(),
+      operation_id: "operation-a",
+      project_id: "other-project",
+      last_external_status: "running"
+    })).rejects.toBeDefined();
+    await expect(store.bindSubmission({
+      ...baseInput(),
+      client_request_id: "gpt-repo:other:2026-09-01T120000Z-control-plane-state",
+      operation_id: "operation-a",
+      project_id: "canonical-project",
+      last_external_status: "running"
+    })).rejects.toBeDefined();
+
+    const provisional = await createStore(fixture.root, clock).read(REPO_ID, RUN_ID);
+    expect(provisional).toMatchObject({ operation_id: "operation-a", project_id: "canonical-project" });
+  });
+
   test("accepts every supported operation status and rejects unsupported or unbounded values", async () => {
     const fixture = await createFixture();
     const clock = fakeClock();

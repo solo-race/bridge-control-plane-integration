@@ -123,6 +123,99 @@ describe("DelegationConsumer submission recovery", () => {
     expect(owner).toBeDefined();
   });
 
+  test("recovers legacy provisional project identity without a second claim or started event", async () => {
+    const fixture = await createFixture();
+    const runId = "2026-09-19T140030Z-legacy-project-drift";
+    await prepareLegacyInFlightRun(fixture, runId);
+    await makeStaleLock(fixture.root, runId);
+
+    const recovered = requireBoundSubmission(
+      await createConsumer(fixture).reconcileSubmission({ repoId: "fixture", runId })
+    );
+
+    expect(recovered.status.status).toBe("running");
+    expect(recovered.operation).toMatchObject({
+      operationId: "operation-1",
+      clientRequestId: `gpt-repo:fixture:${runId}`,
+      projectId: "canonical-project"
+    });
+    expect(await readState(fixture.root, runId)).toMatchObject({
+      operation_id: "operation-1",
+      project_id: "canonical-project",
+      last_external_status: "queued"
+    });
+    expect(await readAttempt(fixture.root, runId)).toMatchObject({ state: "settled" });
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
+      "claimed",
+      "started"
+    ]);
+    expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task")).toHaveLength(1);
+  });
+
+  test("keeps legacy provisional project evidence when submit fails", async () => {
+    const fixture = await createFixture("submit-failure");
+    const runId = "2026-09-19T140031Z-legacy-project-submit-failure";
+    await prepareLegacyInFlightRun(fixture, runId);
+    await makeStaleLock(fixture.root, runId);
+
+    await expect(createConsumer(fixture).reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
+      retryable: true
+    });
+
+    expect(await readState(fixture.root, runId)).toMatchObject({
+      operation_id: null,
+      project_id: "legacy-project",
+      last_external_status: null
+    });
+    expect(await readAttempt(fixture.root, runId)).toMatchObject({ state: "in_flight" });
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual(["claimed"]);
+  });
+
+  test("fails closed when lost-ACK recovery returns an operation from another project", async () => {
+    const fixture = await createFixture("submit-lost-ack-project-mismatch");
+    const runId = "2026-09-19T140032Z-legacy-project-lost-ack-conflict";
+    const owner = await prepareLegacyInFlightRun(fixture, runId);
+
+    await expect(owner.reconcileSubmission({ repoId: "fixture", runId })).rejects.toBeDefined();
+    const beforeRetryState = await readState(fixture.root, runId);
+    await makeStaleLock(fixture.root, runId);
+
+    await expect(createConsumer(fixture).reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+      diagnostics: { category: "project_identity" }
+    });
+
+    expect(await readState(fixture.root, runId)).toEqual(beforeRetryState);
+    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", revision: 1 });
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual(["claimed"]);
+    const durable = JSON.parse(await readFile(fixture.idempotencyStatePath, "utf8")) as DurableIdempotencyState;
+    expect(durable.operations).toHaveLength(1);
+    expect(durable.operations[0]).toMatchObject({
+      clientRequestId: `gpt-repo:fixture:${runId}`,
+      projectId: "foreign-project"
+    });
+  });
+
+  test("keeps a bound project's identity immutable during recovery", async () => {
+    const fixture = await createFixture("status-project-mismatch");
+    const runId = "2026-09-19T140033Z-bound-project-mismatch";
+    await submitOnce(fixture, runId);
+    const beforeState = await readState(fixture.root, runId);
+    const beforeStatus = await readStatus(fixture.root, runId);
+    const beforeEvents = await readEvents(fixture.root, runId);
+    await makeStaleLock(fixture.root, runId);
+
+    await expect(createConsumer(fixture).reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+      diagnostics: { category: "operation_identity" }
+    });
+
+    expect(await readState(fixture.root, runId)).toEqual(beforeState);
+    expect(await readStatus(fixture.root, runId)).toEqual(beforeStatus);
+    expect(await readEvents(fixture.root, runId)).toEqual(beforeEvents);
+  });
+
   test("retries a lost submit acknowledgement with the identical request id and one upstream operation", async () => {
     const fixture = await createFixture("submit-lost-ack");
     const runId = "2026-08-28T140002Z-recover-lost-ack";
@@ -542,6 +635,21 @@ async function claimRun(fixture: Fixture, runId: string): Promise<DelegationCons
   const consumer = createConsumer(fixture);
   await consumer.claim({ repoId: "fixture", runId });
   return consumer;
+}
+
+async function prepareLegacyInFlightRun(fixture: Fixture, runId: string): Promise<DelegationConsumer> {
+  const owner = await claimRun(fixture, runId);
+  await new ControlPlaneStateStore(fixture.root).create({
+    repo_id: "fixture",
+    run_id: runId,
+    project_id: "legacy-project"
+  });
+  await new DelegationAttemptStore(fixture.root).beginStart(
+    "fixture",
+    runId,
+    "2026-09-19T14:00:00.000Z"
+  );
+  return owner;
 }
 
 async function submitOnce(fixture: Fixture, runId: string): Promise<DelegationConsumer> {

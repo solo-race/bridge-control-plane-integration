@@ -253,7 +253,9 @@ function submit(args) {
     operationSequence += 1;
     operation = validOperation(`operation-${operationSequence}`, identity);
     if (scenario === "malformed-submit") delete operation.clientRequestId;
-    if (scenario === "submit-project-mismatch") operation.projectId = "foreign-project";
+    if (scenario === "submit-project-mismatch" || scenario === "submit-lost-ack-project-mismatch") {
+      operation.projectId = "foreign-project";
+    }
     operations.set(operation.operationId, operation);
     writeDurableIdempotencyState();
   }
@@ -325,7 +327,8 @@ function writeDurableIdempotencyState() {
 function lostAckScenario(value) {
   return value === "submit-lost-ack"
     || value === "submit-lost-ack-after-upstream"
-    || value === "lost-submit-ack";
+    || value === "lost-submit-ack"
+    || value === "submit-lost-ack-project-mismatch";
 }
 
 function operationFromCallLog(operationId) {

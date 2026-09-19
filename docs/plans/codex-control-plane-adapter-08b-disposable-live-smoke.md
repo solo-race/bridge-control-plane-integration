@@ -1,6 +1,6 @@
 # Stage 8B — Disposable live-smoke harness
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 

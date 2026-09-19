@@ -758,14 +758,6 @@ export class DelegationConsumer {
       if (state === undefined) {
         throw controlPlaneBindingMissing();
       }
-      if (state.project_id !== null && state.project_id !== preflight.projectId) {
-        throw controlPlaneResponseInvalid("project_identity");
-      }
-      if (state.project_id === null) {
-        state = await updateControlPlaneState(stateStore, state, {
-          project_id: preflight.projectId
-        });
-      }
       await attemptStore.beginStart(
         selected.repoId,
         selected.runId,
@@ -778,7 +770,9 @@ export class DelegationConsumer {
       // the evidence a recovery episode was waiting for.
       await this.settleRecoveryEpisode(selected, operation.status);
 
-      state = await updateControlPlaneState(stateStore, state, {
+      state = await stateStore.bindSubmission({
+        repo_id: state.repo_id,
+        run_id: state.run_id,
         operation_id: operation.operationId,
         project_id: operation.projectId,
         last_external_status: operation.status
@@ -2575,7 +2569,7 @@ function assertSubmittedOperation(
   repoId: string,
   runId: string,
   projectId: string
-): void {
+): asserts operation is ControlPlaneOperation & { projectId: string } {
   if (
     operation.clientRequestId !== `gpt-repo:${repoId}:${runId}`
     || operation.operationType !== "start_chat"

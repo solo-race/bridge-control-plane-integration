@@ -1,6 +1,6 @@
 # Stage 8A — Operator setup and prerequisites
 
-Status: Planned
+Status: Implemented
 
 ## Goal
 
