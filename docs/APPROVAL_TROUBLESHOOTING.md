@@ -38,7 +38,7 @@ For blocked-before-approval cases, the absence of any local `request_id` or audi
 For easier terminal scanning, start the connector with pretty audit logs:
 
 ```bash
-GPT_REPO_LOG_FORMAT=pretty npm run connect
+GPT_REPO_LOG_FORMAT=pretty pnpm run connect
 ```
 
 JSON audit logs remain the default. Pretty logs are compact one-line renderings of the same sanitized metadata.

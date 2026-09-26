@@ -5,12 +5,12 @@ This guide gets a local GPT Repo MCP (`gpt-repo-mcp`) server configured for appr
 ## Requirements
 
 - Node.js 20 or newer
-- npm
+- pnpm
 - git
-- ngrok for the built-in `npm run connect` convenience tunnel, or another HTTPS tunnel for manual setup
+- ngrok for the built-in `pnpm run connect` convenience tunnel, or another HTTPS tunnel for manual setup
 - ChatGPT account with Developer Mode access
 
-ChatGPT cannot call `localhost` directly. The fastest OSS setup is `npm run connect`, which starts the local MCP server, starts or reuses ngrok, and prints a temporary public HTTPS URL ending in `/t/<random-token>/mcp`.
+ChatGPT cannot call `localhost` directly. The fastest OSS setup is `pnpm run connect`, which starts the local MCP server, starts or reuses ngrok, and prints a temporary public HTTPS URL ending in `/t/<random-token>/mcp`.
 
 ## Install ngrok from zero
 
@@ -53,22 +53,22 @@ Copy the account connection command from your ngrok dashboard and run it once in
 
 ### 5. Use ngrok through GPT Repo MCP
 
-After ngrok is installed and connected to your account, use the normal quickstart: `npm run connect`.
+After ngrok is installed and connected to your account, use the normal quickstart: `pnpm run connect`.
 
-`npm run connect` starts the local MCP server on port `8787`, starts or reuses ngrok, and prints the ChatGPT connector URL ending in `/t/<random-token>/mcp`. You do not need to run `ngrok http 8787` yourself unless you are following the manual tunnel flow.
+`pnpm run connect` starts the local MCP server on port `8787`, starts or reuses ngrok, and prints the ChatGPT connector URL ending in `/t/<random-token>/mcp`. You do not need to run `ngrok http 8787` yourself unless you are following the manual tunnel flow.
 
 ## Install
 
 ```bash
 git clone https://github.com/CAHN91/gpt-repo-mcp.git
 cd gpt-repo-mcp
-npm install
+pnpm install
 ```
 
 ## Build
 
-Run `npm run build`. Before a release or packaged deployment, run
-`npm run verify:dist` to rebuild, start the real `dist/server.js` artifact,
+Run `pnpm run build`. Before a release or packaged deployment, run
+`pnpm run verify:dist` to rebuild, start the real `dist/server.js` artifact,
 and verify its `/health` endpoint.
 
 ## Create Local Config
@@ -78,7 +78,7 @@ Run `cp config.example.json config.local.json`. This creates a valid empty local
 ## Add A Repository
 
 ```bash
-npm run add -- /path/to/your/repo
+pnpm run add -- /path/to/your/repo
 ```
 
 The CLI adds the first approved local repository root to the empty `config.local.json`. It prompts for a permission mode when stdin is interactive: `read`, `write`, or `ship`. Non-interactive runs default to read mode.
@@ -86,9 +86,9 @@ The CLI adds the first approved local repository root to the empty `config.local
 Use explicit mode flags when you want predictable setup:
 
 ```bash
-npm run add -- /path/to/your/repo --mode read
-npm run add -- /path/to/your/repo --mode write
-npm run add -- /path/to/your/repo --mode ship
+pnpm run add -- /path/to/your/repo --mode read
+pnpm run add -- /path/to/your/repo --mode write
+pnpm run add -- /path/to/your/repo --mode ship
 ```
 
 - `read`: read-only tools.
@@ -107,7 +107,7 @@ Permission mode summary:
 
 ## List Repositories
 
-Run `npm run list`. Use the listed `repo_id` in prompts such as:
+Run `pnpm run list`. Use the listed `repo_id` in prompts such as:
 
 ```text
 Use GPT Repo MCP. Give me a project brief for <repo_id>.
@@ -115,11 +115,11 @@ Use GPT Repo MCP. Give me a project brief for <repo_id>.
 
 ## Remove A Repository
 
-Run `npm run remove -- <repo_id>`. The `gpt-repo` binary is also available when the package is linked or installed. Clone-based setup should use the npm scripts above.
+Run `pnpm run remove -- <repo_id>`. The `gpt-repo` binary is also available when the package is linked or installed. Clone-based setup should use the pnpm scripts above.
 
 ## Check Config
 
-Run `npm run check:config`.
+Run `pnpm run check:config`.
 
 Configuration objects are strict at every level. Unknown top-level, repository,
 write-policy, operations-policy, and limits fields are rejected so a misspelled
@@ -151,11 +151,11 @@ Targets are schema-allowlisted and executed directly as `make <target>` without 
 
 ## Doctor
 
-Run `npm run doctor`. The doctor command checks config validation, package scripts, ngrok availability, tunnel state, port `8787`, and git status without dumping raw config or secrets. Run it after adding a repository for full green status. Before adding a repository, the empty starter config still validates and doctor may report `WARN config has no repositories`.
+Run `pnpm run doctor`. The doctor command checks config validation, package scripts, ngrok availability, tunnel state, port `8787`, and git status without dumping raw config or secrets. Run it after adding a repository for full green status. Before adding a repository, the empty starter config still validates and doctor may report `WARN config has no repositories`.
 
 ## Quickstart: Start MCP And Built-In Tunnel
 
-Use the built-in convenience path first: `npm run connect`.
+Use the built-in convenience path first: `pnpm run connect`.
 
 This starts the local MCP server and tries to use or reuse ngrok. It should print:
 
@@ -167,13 +167,13 @@ Paste the exact printed URL into ChatGPT Developer Mode connector settings. The 
 
 ## Manual Tunnel Setup
 
-Use `npm run mcp` when you want to run the local server yourself and expose port `8787` through your own HTTPS tunnel, reverse proxy, or network setup:
+Use `pnpm run mcp` when you want to run the local server yourself and expose port `8787` through your own HTTPS tunnel, reverse proxy, or network setup:
 
 ```bash
-npm run mcp
+pnpm run mcp
 ```
 
-`npm run mcp` starts only the local MCP server on `127.0.0.1`. It does not start a tunnel and does not generate a public path token by itself.
+`pnpm run mcp` starts only the local MCP server on `127.0.0.1`. It does not start a tunnel and does not generate a public path token by itself.
 
 For a manual public tunnel, start the MCP server with an explicit random public path value. See [CONNECTION_OPTIONS.md](CONNECTION_OPTIONS.md) for the advanced environment-variable form.
 
@@ -181,11 +181,11 @@ Then start a tunnel in another terminal with `ngrok http 8787` or `cloudflared t
 
 Use `https://<public-host>/t/<that-token>/mcp`.
 
-You can also use `npm run tunnel` to start only the bundled ngrok command for local debugging.
+You can also use `pnpm run tunnel` to start only the bundled ngrok command for local debugging.
 
 ## Launch As A Local Stdio MCP Server
 
-`npm run build` also produces `dist/cli/stdio-mcp.js`, a native stdio MCP
+`pnpm run build` also produces `dist/cli/stdio-mcp.js`, a native stdio MCP
 server for local MCP clients. It needs no tunnel, port, or public URL: it
 serves the reviewed default tool tier as MCP JSON-RPC on stdin/stdout and exits
 when stdin ends.
@@ -218,14 +218,170 @@ exactly as they do over HTTP. See
 [Inspect exact schemas](TOOL_SURFACE.md#inspect-exact-schemas) for the full
 client configuration and schema discovery.
 
+## Run The Delegation Runner Daemon
+
+The optional `run-codex-runner` executable progresses approved Delegation v3
+`queued` runs for the repositories you opt in. It is a separate local process:
+no public MCP tool starts, configures, or cancels it.
+
+`pnpm run build` produces `dist/runner/main.js`. Enable and start it through the
+project configuration:
+
+```jsonc
+{
+  "repos": [
+    { "repo_id": "my-repo", "display_name": "My Repo", "root": "/absolute/path/to/my-repo" }
+  ],
+  "delegation_runner": {
+    "enabled": true,
+    "provider": "codex_app_server",
+    "repos": ["my-repo"],
+    "control_plane": {
+      "executable": "/absolute/path/to/codex-control-plane-mcp",
+      "call_timeout_ms": 30000
+    },
+    "scan_interval_ms": 15000,
+    "poll_interval_ms": 5000,
+    "heartbeat_interval_ms": 30000,
+    "supervisor_stale_after_ms": 120000
+  }
+}
+```
+
+```bash
+node dist/runner/main.js --config ./config.local.json
+# or, when the package is linked or installed:
+run-codex-runner --config ./config.local.json
+```
+
+Behavior worth knowing before you start it:
+
+- Missing configuration, or `enabled: false`, keeps automatic consumption off:
+  the process reports `{"status":"disabled",...}` and creates nothing.
+- `repos` is the repository opt-in list; every other field is a shared runtime
+  setting. `--control-plane` may supply the executable only when the
+  configuration omits it, and a conflicting value is rejected instead of
+  silently preferred.
+- The control-plane executable path must be absolute. MCP client mode and the
+  inherited environment allowlist are fixed in code: no shell, command array,
+  arbitrary root, or environment dictionary is configurable.
+- Configuration is read once at startup; restart the process to apply changes.
+- One logical operation runs at a time. A run that parks on a structured
+  question keeps its place until you answer it with `repo_write_agent_reply`;
+  scanning and lease heartbeat continue meanwhile.
+- Stopping the daemon is not cancellation. It releases only its own run leases,
+  leaves the Codex task and the central worker untouched, and never interrupts a
+  turn. To ask a run to stop, use `run-codex-cancel` below: it records the
+  request, and the lease-holding runner process is what acts on it.
+- An unreachable control plane is never evidence about the work. A transient
+  failure to reach it keeps the run non-terminal inside one bounded 15-minute
+  recovery window: the first failure records the window's absolute end and
+  schedules a doubling retry delay, from two seconds up to one minute, and every
+  later failure preserves both. The episode lives on that run's attempt record,
+  so a restart resumes the same window instead of opening a new one. A window
+  that expires with no authoritative upstream answer ends the run as `failed`
+  with the bounded `RUNNER_RECOVERY_EXHAUSTED` diagnostic, published in the
+  supervisor record: the operation binding and the episode stay in place, and
+  nothing is resubmitted. That same window expiry blocks the repository durably:
+  while the record lists the ended run under `blocked_run_ids`, no pass admits
+  replacement work against that repository, and only the operator's
+  `--clear-admission-block` reconciliation below removes the id. Upstream's own
+  repair or restart guidance is recorded
+  as the bounded `RUNNER_RECOVERY_GUIDANCE_REJECTED` diagnostic and is never
+  executed.
+- Each configured repository publishes bounded supervisor evidence that
+  `repo_agent_runs` reports as readiness, liveness, and upstream status. A second
+  daemon refuses to overwrite a live publisher's state, and a stale or exited
+  publisher is replaced without waiting out the staleness window.
+- `repo_agent_runs` remains the inspection boundary: queue state, structured
+  questions, the supervisor view, and `repo_write_agent_reply` keep working while
+  all execution stays in the separate local process.
+
+### Record A Stop Request For One Run
+
+`pnpm run build` also produces `dist/cli/run-codex-cancel.js`. It records durable
+stop intent for one approved run of one configured repository:
+
+```bash
+node dist/cli/run-codex-cancel.js --config ./config.local.json --repo my-repo --run 2026-09-16T090000Z-my-run
+# or, when the package is linked or installed:
+run-codex-cancel --config ./config.local.json --repo my-repo --run 2026-09-16T090000Z-my-run
+```
+
+The command prints exactly one JSON line describing what it did:
+
+- `"cancel_state":"requested"` for a `claimed`, `running`, or `awaiting_input`
+  run. The bounded stop intent is written to that run's `runner.cancel.json`.
+- `"cancel_state":"already_terminal"` for a run that already finished. Nothing
+  is written.
+- `"cancel_state":"not_submitted"` for a queued run that no local runner has
+  submitted yet. Nothing is written.
+
+Once the lease-holding runner has acted on a reported intent, the same command
+reports the durable state it left behind: `"cancel_state":"acked"` once its
+bounded interrupt was acknowledged (acknowledgment is transport evidence, not
+termination, so the run keeps being observed), and
+`"cancel_state":"unresolved"` once its bounded interrupt attempts were spent
+without an acknowledgement — nothing further is sent, the run keeps being
+observed, and nothing is deleted.
+
+Recording the request is the whole local effect:
+
+- It never contacts the upstream worker, never interrupts a turn, and never
+  writes run lifecycle status. The lease-holding runner process acts on the
+  recorded intent.
+- It never acquires, refreshes, or releases a run lease, and it works whether or
+  not one is present. The `lease` field only reports `live`, `stale`, or `none`.
+- Repeating the command is idempotent: the first request wins, so later requests
+  return the same `requested_at` without a second artifact write.
+- No MCP tool can cancel a run, and the stop-intent record stays hidden from the
+  read, search, tree, status, and diff views.
+
+What the lease-holding runner does with a recorded intent:
+
+- A run with a bound operation sends one bounded `codex_interrupt_turn` for that
+  operation, never more than three attempts, and only for the run whose intent
+  was recorded. The acknowledgement is kept as durable evidence (`state:
+  "acked"` with its `command_id`); an acknowledgement is transport evidence, not
+  termination, so the run stays observed either way.
+- An intent whose attempts were spent without an acknowledgement becomes
+  `unresolved` and reports the bounded `RUNNER_CANCEL_UNRESOLVED` diagnostic. No
+  further interrupt is sent, and the run still ends only on upstream evidence.
+- The terminal is the recorded reason's: an interrupted turn records `canceled`
+  for `cancel_requested` and `timed_out` for `runtime_budget_exhausted`, while an
+  observed upstream completion or failure keeps its existing mapping.
+- A run that provably never reached upstream - no operation binding and no
+  submission checkpoint - is closed locally as `canceled` or `timed_out`
+  without any upstream call. A run whose submission may have reached upstream
+  is instead re-converged onto its operation and ends only on upstream
+  evidence, and a run with a recorded intent never consumes a public reply.
+  Nothing is deleted: the intent and the operation binding stay as evidence.
+
+### Clear A Repository's Admission Block
+
+An expired recovery window leaves the repository's supervisor record listing the
+ended run under `blocked_run_ids`, and while that list is non-empty no pass
+admits work against that repository. Reconcile it once you have established what
+happened upstream with the same entrypoint:
+
+```bash
+run-codex-cancel --config ./config.local.json --repo my-repo --run 2026-09-16T090000Z-my-run --clear-admission-block
+```
+
+It removes that one run's id from the repository's supervisor record and prints
+one bounded JSON line (`admission_block`, plus the ids that remain blocked). The
+action reads and writes no run artifact, touches no lease, and never contacts
+the upstream; it exits `1` when the repository has no supervisor record or the
+run is not blocked, and `2` for a malformed invocation.
+
 ## Advanced: OpenAI Secure MCP Tunnel
 
-For longer-lived or private connector setups, and for workspaces that support it, use OpenAI Secure MCP Tunnel. Run `cp .env.example .env`, fill `.env` with your OpenAI Secure MCP Tunnel runtime API key, `tunnel-client` binary path, and profile name, then run `npm run connect:secure`. The profile name in `.env.example` is only a convention; create or configure that profile locally, or replace it with your own configured profile name. See [CONNECTION_OPTIONS.md](CONNECTION_OPTIONS.md) for connection details.
+For longer-lived or private connector setups, and for workspaces that support it, use OpenAI Secure MCP Tunnel. Run `cp .env.example .env`, fill `.env` with your OpenAI Secure MCP Tunnel runtime API key, `tunnel-client` binary path, and profile name, then run `pnpm run connect:secure`. The profile name in `.env.example` is only a convention; create or configure that profile locally, or replace it with your own configured profile name. See [CONNECTION_OPTIONS.md](CONNECTION_OPTIONS.md) for connection details.
 
 ## How To Know It Worked
 
-- `npm run connect` prints an HTTPS URL ending in `/t/<random-token>/mcp`.
-- Or `npm run connect:secure` starts the local MCP server and `tunnel-client`.
+- `pnpm run connect` prints an HTTPS URL ending in `/t/<random-token>/mcp`.
+- Or `pnpm run connect:secure` starts the local MCP server and `tunnel-client`.
 - ChatGPT Developer Mode accepts the connector URL.
 - A new ChatGPT conversation can call the connector.
 - This prompt returns your configured repos:
@@ -238,18 +394,18 @@ Use GPT Repo MCP. Which repositories can you access?
 
 | Command | Purpose |
 | --- | --- |
-| `npm run build` | Build the MCP server and CLI. |
-| `npm run doctor` | Check local setup and tunnel readiness. |
-| `npm run connect` | Start the server and try to use or reuse ngrok. |
-| `npm run connect:secure` | Start the server and OpenAI Secure MCP Tunnel. |
-| `npm run mcp` | Start only the local MCP server. |
-| `npm run tunnel` | Start only the ngrok tunnel. |
-| `npm run list` | List approved repositories. |
-| `npm run add -- <path>` | Add an approved repository root. |
-| `npm run add -- <path> --mode <mode>` | Add a repository root with explicit `read`, `write`, or `ship` mode. |
-| `npm run remove -- <repo_id>` | Remove an approved repository root. |
-| `npm run check:config` | Validate local config. |
-| `npm test -- tests/tool-contracts.test.ts tests/mcp-contract.test.ts` | Run focused MCP contract checks. |
+| `pnpm run build` | Build the MCP server and CLI. |
+| `pnpm run doctor` | Check local setup and tunnel readiness. |
+| `pnpm run connect` | Start the server and try to use or reuse ngrok. |
+| `pnpm run connect:secure` | Start the server and OpenAI Secure MCP Tunnel. |
+| `pnpm run mcp` | Start only the local MCP server. |
+| `pnpm run tunnel` | Start only the ngrok tunnel. |
+| `pnpm run list` | List approved repositories. |
+| `pnpm run add -- <path>` | Add an approved repository root. |
+| `pnpm run add -- <path> --mode <mode>` | Add a repository root with explicit `read`, `write`, or `ship` mode. |
+| `pnpm run remove -- <repo_id>` | Remove an approved repository root. |
+| `pnpm run check:config` | Validate local config. |
+| `pnpm test -- tests/tool-contracts.test.ts tests/mcp-contract.test.ts` | Run focused MCP contract checks. |
 
 ## Opt-In Mutating Tools
 
@@ -300,11 +456,11 @@ If a read, write, or cleanup path is unexpectedly blocked, ask ChatGPT to run `r
 ## Common Failure Modes
 
 - `config.local.json` is missing: run `cp config.example.json config.local.json`.
-- Unknown `repo_id`: run `npm run list`.
-- ChatGPT cannot connect through Secure MCP Tunnel: confirm `npm run connect:secure` is still running, refresh connector metadata, and verify the connector uses Tunnel.
+- Unknown `repo_id`: run `pnpm run list`.
+- ChatGPT cannot connect through Secure MCP Tunnel: confirm `pnpm run connect:secure` is still running, refresh connector metadata, and verify the connector uses Tunnel.
 - ChatGPT cannot connect through a public tunnel: confirm the URL is public HTTPS and exactly matches the current `/t/<token>/mcp` URL.
 - Tunnel URL changed: update or refresh the ChatGPT connector.
-- Port `8787` is busy: stop the process using it, then rerun `npm run connect`.
-- ngrok endpoint already online: `npm run connect` tries to reuse an existing HTTPS tunnel from the local ngrok API.
-- Schema mismatch in ChatGPT: refresh connector metadata, then run `npm test -- tests/tool-contracts.test.ts tests/mcp-contract.test.ts`.
+- Port `8787` is busy: stop the process using it, then rerun `pnpm run connect`.
+- ngrok endpoint already online: `pnpm run connect` tries to reuse an existing HTTPS tunnel from the local ngrok API.
+- Schema mismatch in ChatGPT: refresh connector metadata, then run `pnpm test -- tests/tool-contracts.test.ts tests/mcp-contract.test.ts`.
 - Write disabled: keep the default read-mostly setup, or explicitly enable `writes.enabled` for a trusted repo.

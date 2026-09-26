@@ -4,7 +4,7 @@ import { constants } from "node:fs";
 import { spawn } from "node:child_process";
 import process from "node:process";
 import { createConnectorRuntime } from "./connector-runtime.mjs";
-import { resolveNpmDevCommand } from "./platform-command.mjs";
+import { resolvePnpmDevCommand } from "./platform-command.mjs";
 
 const DEFAULT_CONFIG_PATH = "./config.local.json";
 const DEFAULT_PORT = "8787";
@@ -39,12 +39,12 @@ async function ensureConfigExists(configPath) {
 function ensureCloudflaredAvailable() {
   const checker = spawn("cloudflared", ["--version"], { stdio: "ignore" });
   checker.once("error", () => {
-    globalThis.console.error("cloudflared not found. Install cloudflared or use npm run connect / npm run connect:secure.");
+    globalThis.console.error("cloudflared not found. Install cloudflared or use pnpm run connect / pnpm run connect:secure.");
     process.exit(1);
   });
   checker.once("exit", (code) => {
     if (code !== 0) {
-      globalThis.console.error("cloudflared not found. Install cloudflared or use npm run connect / npm run connect:secure.");
+      globalThis.console.error("cloudflared not found. Install cloudflared or use pnpm run connect / pnpm run connect:secure.");
       process.exit(1);
     }
     startProcesses();
@@ -77,8 +77,8 @@ function startProcesses() {
   globalThis.console.log(`Local MCP URL: ${originUrl}/t/[token]/mcp`);
   globalThis.console.log("Use the printed ChatGPT MCP URL in ChatGPT Developer Mode as a Server URL.");
 
-  const npmDevCommand = resolveNpmDevCommand();
-  const mcp = spawn(npmDevCommand.command, npmDevCommand.args, {
+  const pnpmDevCommand = resolvePnpmDevCommand();
+  const mcp = spawn(pnpmDevCommand.command, pnpmDevCommand.args, {
     env: {
       ...process.env,
       GPT_REPO_CONFIG: configPath,

@@ -55,10 +55,34 @@ The current v3 contract uses:
 Compatible external workers may also produce bounded lifecycle, event, and
 structured interaction artifacts. These files are protocol inputs, not an
 execution API: MCP tools never use them to launch, resume, configure, or cancel
-a worker.
+a worker. Local cancellation is a separate operator action rather than a tool.
+`run-codex-cancel` (see [Setup](SETUP.md#run-the-delegation-runner-daemon))
+records one bounded stop-intent artifact for a run, and the lease-holding runner
+process is what acts on it: the CLI never contacts the upstream worker, never
+writes lifecycle status, and never takes or releases a run lease.
+
+When you separately operate the optional local runner daemon
+(`run-codex-runner`, see [Setup](SETUP.md#run-the-delegation-runner-daemon)), it
+writes one bounded supervisor record per configured repository at
+`.chatgpt/codex-runs/.runner-supervisor.json` and owns that repository's runs
+through the existing run leases. That record carries daemon status, heartbeat,
+last scan and claim, the single active run, upstream worker status, bounded
+warning codes, the runs whose expired recovery window blocks new work for that
+repository, plus the publisher identity used to keep one daemon per
+repository. `repo_agent_runs` reports the record as readiness, liveness,
+upstream status, and the admission block, and never exposes the publisher
+identity, upstream operation, thread, or turn identifiers.
 
 Delegation artifacts are local working state under `.chatgpt/` and should not
-be committed or published.
+be committed or published. Generic read, search, tree, status, and diff views
+hide the control artifacts (session, attempt, lease, replacement, control-plane,
+answer-delivery, cancel-intent, review, review-gate, and the runs-root
+supervisor record), including their atomic-write temporaries and symlink
+aliases. Hiding them from the review views does not make an explicit
+`repo_write_stage` or `repo_write_commit` with that path impossible: staging a
+control artifact by path remains an operator action, and it stays the
+operator's responsibility not to put delegation control state into repository
+history.
 
 ## Visibility and privacy
 

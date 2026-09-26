@@ -1,0 +1,673 @@
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, test } from "vitest";
+import {
+  AgentRunnerEventSchema,
+  AgentRunnerStatusSchema,
+  type AgentRunnerEvent,
+  type AgentRunnerStatus
+} from "../src/delegation/artifact-contracts.js";
+import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
+import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { codexRunPaths } from "../src/services/codex-run-paths.js";
+import { RootRegistry } from "../src/services/root-registry.js";
+import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+
+const fixturePath = fileURLToPath(new URL("./fixtures/fake-control-plane-server.mjs", import.meta.url));
+const consumers: DelegationConsumer[] = [];
+const tempRoots: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(consumers.splice(0).map(async (consumer) => {
+    const closable = consumer as DelegationConsumer & { close?: () => Promise<void> };
+    await closable.close?.();
+  }));
+  await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+describe("DelegationConsumer polling", () => {
+  test("polls queued -> running -> completed with one adapter launch and three observations", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["queued", "running", "completed"],
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-28T160000Z-poll-completed";
+    const prepared = await prepareSubmitted(fixture, runId);
+    const beforeLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
+    const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
+    const beforeCalls = await readCalls(fixture.callLogPath);
+    const beforeLaunches = await readLaunches(fixture.launchLogPath);
+
+    const polled = await pollSubmitted(prepared.consumer, runId);
+
+    expect(polled.operation).toMatchObject({
+      operationId: "operation-1",
+      clientRequestId: `gpt-repo:fixture:${runId}`,
+      status: "completed",
+      operationType: "start_chat",
+      projectId: "canonical-project"
+    });
+    expect(polled.stopReason).toBe("completed_observed");
+    expect(polled.observations).toBe(3);
+    expect(polled.status.status).toBe("running");
+    expect(await readStatus(fixture.root, runId)).toMatchObject({
+      status: "running",
+      revision: beforeLifecycle.status ? JSON.parse(beforeLifecycle.status).revision : 2,
+      completed_at: null
+    });
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
+      "claimed",
+      "started",
+      "adapter_event"
+    ]);
+    expect((await readEvents(fixture.root, runId)).filter(({ event_type }) => event_type === "adapter_event"))
+      .toHaveLength(1);
+    expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
+    expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toMatchObject({
+      lock: beforeLifecycle.lock,
+      status: beforeLifecycle.status,
+      events: expect.not.stringMatching(/operation-|gpt-repo:fixture:|canonical-project|thread-|turn-|workflow-/)
+    });
+    expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 3);
+    expect((await readLaunches(fixture.launchLogPath)).slice(beforeLaunches.length)).toHaveLength(1);
+  });
+
+  test("continues polling when control-plane health is degraded", async () => {
+    const fixture = await createFixture("degraded-health", {
+      statusSequence: ["running", "completed"],
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-28T160010Z-poll-degraded-health";
+    const prepared = await prepareSubmitted(fixture, runId);
+    const beforeCalls = await readCalls(fixture.callLogPath);
+
+    const polled = await pollSubmitted(prepared.consumer, runId);
+
+    expect(polled.stopReason).toBe("completed_observed");
+    expect(polled.observations).toBe(2);
+    expect(polled.status.status).toBe("running");
+    expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2);
+  });
+
+  test("rejects broken health before observing a submitted operation", async () => {
+    const fixture = await createFixture("broken-health-after-submit", {
+      statusSequence: ["running"]
+    });
+    const runId = "2026-08-28T160011Z-poll-broken-health";
+    const prepared = await prepareSubmitted(fixture, runId);
+    const beforeLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
+    const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
+    const beforeCalls = await readCalls(fixture.callLogPath);
+
+    await expect(pollSubmitted(prepared.consumer, runId)).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
+      diagnostics: { category: "health" }
+    });
+
+    const calls = await readCalls(fixture.callLogPath);
+    expect(calls.slice(beforeCalls.length).map(({ name }) => name)).toEqual(["codex_health_summary"]);
+    expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toEqual(beforeLifecycle);
+    expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
+  });
+
+  test("maps queued -> waiting_for_user_input to awaiting_input without interactions", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["queued", "waiting_for_user_input"],
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-28T160001Z-poll-input";
+    const prepared = await prepareSubmitted(fixture, runId);
+    const before = await readStatus(fixture.root, runId);
+    const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
+    const beforeCalls = await readCalls(fixture.callLogPath);
+
+    const polled = await pollSubmitted(prepared.consumer, runId);
+
+    const after = await readStatus(fixture.root, runId);
+    expect(polled.operation.status).toBe("waiting_for_user_input");
+    expect(polled.stopReason).toBe("awaiting_input");
+    expect(polled.observations).toBe(2);
+    expect(after).toMatchObject({
+      status: "awaiting_input",
+      revision: before.revision + 1,
+      completed_at: null
+    });
+    expectPreservedStatusFields(after, before);
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
+      "claimed",
+      "started",
+      "input_requested"
+    ]);
+    expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
+    expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2, 1);
+  });
+
+  test("maps starting_thread -> failed with a terminal timestamp", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["starting_thread", "failed"],
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-28T160002Z-poll-failed";
+    const prepared = await prepareSubmitted(fixture, runId);
+    const before = await readStatus(fixture.root, runId);
+    const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
+    const beforeCalls = await readCalls(fixture.callLogPath);
+
+    const polled = await pollSubmitted(prepared.consumer, runId);
+
+    const after = await readStatus(fixture.root, runId);
+    expect(polled.operation.status).toBe("failed");
+    expect(polled.stopReason).toBe("failed");
+    expect(polled.observations).toBe(2);
+    expect(after.status).toBe("failed");
+    expect(after.revision).toBe(before.revision + 1);
+    expect(after.completed_at).not.toBeNull();
+    expectPreservedStatusFields(after, before);
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
+      "claimed",
+      "started",
+      "failed"
+    ]);
+    expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
+    expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2);
+    expectNoInteractionCalls(await readCalls(fixture.callLogPath));
+  });
+
+  test("maps running -> canceled without result verification", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["running", "canceled"],
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-28T160003Z-poll-canceled";
+    const prepared = await prepareSubmitted(fixture, runId);
+    const before = await readStatus(fixture.root, runId);
+    const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
+    const beforeCalls = await readCalls(fixture.callLogPath);
+
+    const polled = await pollSubmitted(prepared.consumer, runId);
+
+    const after = await readStatus(fixture.root, runId);
+    expect(polled.operation.status).toBe("canceled");
+    expect(polled.stopReason).toBe("canceled");
+    expect(polled.observations).toBe(2);
+    expect(after.status).toBe("canceled");
+    expect(after.revision).toBe(before.revision + 1);
+    expect(after.completed_at).not.toBeNull();
+    expectPreservedStatusFields(after, before);
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
+      "claimed",
+      "started",
+      "canceled"
+    ]);
+    expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
+    expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2);
+    expectNoInteractionCalls(await readCalls(fixture.callLogPath));
+  });
+
+  test("stops after one status when pollRecommended is false", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["queued", "completed"],
+      pollRecommended: false,
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-28T160004Z-poll-stop";
+    const prepared = await prepareSubmitted(fixture, runId);
+    const beforeLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
+    const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
+    const beforeCalls = await readCalls(fixture.callLogPath);
+
+    const polled = await pollSubmitted(prepared.consumer, runId);
+
+    expect(polled.operation.status).toBe("queued");
+    expect(polled.stopReason).toBe("poll_not_recommended");
+    expect(polled.observations).toBe(1);
+    expect(polled.status.status).toBe("running");
+    expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toEqual(beforeLifecycle);
+    expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
+    expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 1);
+  });
+
+  test("returns runtime_budget_exhausted before a delayed second status", async () => {
+    const maxRuntimeMs = 10_000;
+    const fixture = await createFixture("valid", {
+      statusSequence: ["queued", "running"],
+      recommendedPollAfterSeconds: 60
+    });
+    const runId = "2026-08-28T160005Z-poll-budget";
+    const prepared = await prepareSubmitted(fixture, runId, maxRuntimeMs);
+    await resetStartedAt(fixture.root, runId);
+    const beforeLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
+    const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
+    const beforeCalls = await readCalls(fixture.callLogPath);
+
+    const pollStartedAt = Date.now();
+    const polled = await pollSubmitted(prepared.consumer, runId);
+    const elapsedMs = Date.now() - pollStartedAt;
+
+    expect(polled.stopReason).toBe("runtime_budget_exhausted");
+    expect(polled.observations).toBe(1);
+    expect(elapsedMs).toBeLessThan(maxRuntimeMs / 2);
+
+    const status = await readStatus(fixture.root, runId);
+    expect(status.status).toBe("running");
+    expect(status.started_at).not.toBeNull();
+    expect(maxRuntimeMs - (Date.now() - Date.parse(status.started_at!))).toBeGreaterThan(0);
+    expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toMatchObject({
+      lock: beforeLifecycle.lock,
+      status: beforeLifecycle.status,
+      events: beforeLifecycle.events
+    });
+    expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
+    expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 1);
+    expectNoInteractionCalls(await readCalls(fixture.callLogPath));
+    expect((await readEvents(fixture.root, runId)).some(({ event_type }) => event_type === "timed_out")).toBe(false);
+  });
+
+  test("honors a positive recommended delay before the next status", async () => {
+    const maxRuntimeMs = 10_000;
+    const fixture = await createFixture("valid", {
+      statusSequence: ["queued", "completed"],
+      recommendedPollAfterSeconds: 1
+    });
+    const runId = "2026-08-28T160006Z-poll-delay";
+    const prepared = await prepareSubmitted(fixture, runId, maxRuntimeMs);
+    await resetStartedAt(fixture.root, runId);
+    const beforeCalls = await readCalls(fixture.callLogPath);
+
+    const pollStartedAt = Date.now();
+    const polled = await pollSubmitted(prepared.consumer, runId);
+    const elapsedMs = Date.now() - pollStartedAt;
+
+    expect(polled.stopReason).toBe("completed_observed");
+    expect(polled.observations).toBe(2);
+    expect(elapsedMs).toBeGreaterThanOrEqual(700);
+    expect(elapsedMs).toBeLessThan(maxRuntimeMs);
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
+      "claimed",
+      "started",
+      "adapter_event"
+    ]);
+    expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2);
+  });
+
+  test("rejects a later operation identity mismatch without lifecycle mutation", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["running", "running"],
+      statusResponseSequence: ["valid", "client_request_mismatch"],
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-28T160007Z-poll-identity";
+    const prepared = await prepareSubmitted(fixture, runId);
+    const beforeLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
+    const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
+    const beforeCalls = await readCalls(fixture.callLogPath);
+
+    await expect(pollSubmitted(prepared.consumer, runId)).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+      diagnostics: { category: "operation_identity" }
+    });
+
+    expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toEqual(beforeLifecycle);
+    expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
+    expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2);
+  });
+
+  test("rejects a later schema-invalid status without mapping or a third poll", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["running", "running"],
+      statusResponseSequence: ["valid", "missing_operation_id"],
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-28T160008Z-poll-schema";
+    const prepared = await prepareSubmitted(fixture, runId);
+    const beforeLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
+    const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
+    const beforeCalls = await readCalls(fixture.callLogPath);
+
+    await expect(pollSubmitted(prepared.consumer, runId)).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+      diagnostics: { category: "schema" }
+    });
+
+    expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toEqual(beforeLifecycle);
+    expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
+    expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2);
+  });
+
+  test("stops at waiting_for_user_input before observing a later completion", async () => {
+    const fixture = await createFixture("valid", {
+      statusSequence: ["queued", "waiting_for_user_input", "completed"],
+      recommendedPollAfterSeconds: 0
+    });
+    const runId = "2026-08-28T160009Z-poll-stop-after-input";
+    const prepared = await prepareSubmitted(fixture, runId);
+    const beforeStatus = await readStatus(fixture.root, runId);
+    const beforeLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
+    const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
+    const beforeCalls = await readCalls(fixture.callLogPath);
+
+    const polled = await pollSubmitted(prepared.consumer, runId);
+
+    expect(polled.operation.status).toBe("waiting_for_user_input");
+    expect(polled.stopReason).toBe("awaiting_input");
+    expect(polled.observations).toBe(2);
+    const afterStatus = await readStatus(fixture.root, runId);
+    expect(afterStatus).toMatchObject({
+      status: "awaiting_input",
+      revision: beforeStatus.revision + 1,
+      completed_at: null
+    });
+    expectPreservedStatusFields(afterStatus, beforeStatus);
+    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
+      "claimed",
+      "started",
+      "input_requested"
+    ]);
+    expect((await readEvents(fixture.root, runId)).some(({ event_type }) => event_type === "adapter_event")).toBe(false);
+    const afterLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
+    expect(JSON.parse(afterLifecycle.lock!).lease_token).toBe(JSON.parse(beforeLifecycle.lock!).lease_token);
+    expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
+    expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2, 1);
+  });
+
+  test("preserves artifact authority for completed and failed observations", async () => {
+    const terminalCases = [
+      { suffix: "completed", status: "completed" as const },
+      { suffix: "failed", status: "failed" as const }
+    ];
+
+    for (const [index, terminalCase] of terminalCases.entries()) {
+      const fixture = await createFixture("valid", {
+        statusSequence: [terminalCase.status],
+        recommendedPollAfterSeconds: 0
+      });
+      const runId = `2026-08-28T16001${index}Z-poll-authority-${terminalCase.suffix}`;
+      const prepared = await prepareSubmitted(fixture, runId);
+      const beforeStatus = await readStatus(fixture.root, runId);
+      const beforeLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
+      const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
+      const beforeCalls = await readCalls(fixture.callLogPath);
+
+      const polled = await pollSubmitted(prepared.consumer, runId);
+
+      const afterStatus = await readStatus(fixture.root, runId);
+      const afterLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
+      expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
+      expect(afterLifecycle.lock).toBe(beforeLifecycle.lock);
+      expect(JSON.stringify(afterLifecycle)).not.toMatch(/operation-|gpt-repo:fixture:|canonical-project|thread-|turn-|workflow-/);
+      expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 1);
+
+      if (terminalCase.status === "completed") {
+        expect(polled.stopReason).toBe("completed_observed");
+        expect(afterStatus).toEqual(beforeStatus);
+        expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
+          "claimed",
+          "started",
+          "adapter_event"
+        ]);
+      } else {
+        expect(polled.stopReason).toBe("failed");
+        expect(afterStatus).toMatchObject({
+          status: "failed",
+          revision: beforeStatus.revision + 1
+        });
+        expect(afterStatus.completed_at).not.toBeNull();
+        expectPreservedStatusFields(afterStatus, beforeStatus);
+        expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
+          "claimed",
+          "started",
+          "failed"
+        ]);
+      }
+    }
+  });
+});
+
+type Fixture = {
+  root: string;
+  registry: RootRegistry;
+  executablePath: string;
+  launchLogPath: string;
+  callLogPath: string;
+};
+
+type PreparedRun = {
+  fixture: Fixture;
+  consumer: DelegationConsumer;
+};
+
+type FakeExecutableOptions = {
+  statusSequence?: string[];
+  statusResponseSequence?: string[];
+  pollRecommended?: boolean;
+  recommendedPollAfterSeconds?: number;
+};
+
+type CallLogEntry = {
+  name: string;
+  args: Record<string, unknown>;
+};
+
+type PollingResult = {
+  operation: {
+    operationId: string;
+    clientRequestId: string;
+    status: string;
+    operationType: string;
+    projectId: string | null;
+  };
+  status: AgentRunnerStatus;
+  stopReason: string;
+  observations: number;
+};
+
+async function createFixture(scenario = "valid", options: FakeExecutableOptions = {}): Promise<Fixture> {
+  const tempRoot = await mkdtemp(join(tmpdir(), "delegation-consumer-poll-"));
+  tempRoots.push(tempRoot);
+  const root = join(tempRoot, "approved repo");
+  await mkdir(root, { recursive: true });
+  const registry = await RootRegistry.fromConfig({
+    repos: [{ repo_id: "fixture", display_name: "Polling fixture", root }]
+  });
+  const executable = await createFakeExecutable(tempRoot, scenario, options);
+  return { root, registry, ...executable };
+}
+
+function createConsumer(fixture: Fixture): DelegationConsumer {
+  const consumer = new DelegationConsumer({
+    registry: fixture.registry,
+    controlPlane: {
+      executablePath: fixture.executablePath,
+      callTimeoutMs: 5_000
+    }
+  });
+  consumers.push(consumer);
+  return consumer;
+}
+
+async function prepareSubmitted(
+  fixture: Fixture,
+  runId: string,
+  maxRuntimeMs?: number
+): Promise<PreparedRun> {
+  const manifest = await writeQueuedV3Run(fixture.root, runId, {
+    runner: "codex_app_server",
+    ...(maxRuntimeMs === undefined ? {} : { max_runtime_ms: maxRuntimeMs })
+  });
+  await writeFile(join(fixture.root, manifest.result_json_path), "RESULT fixture bytes, intentionally not parsed\n", "utf8");
+  const consumer = createConsumer(fixture);
+  await consumer.claim({ repoId: "fixture", runId });
+  await consumer.submitClaimed({ repoId: "fixture", runId });
+  return { fixture, consumer };
+}
+
+async function pollSubmitted(consumer: DelegationConsumer, runId: string): Promise<PollingResult> {
+  const polling = consumer as DelegationConsumer & {
+    pollSubmitted(input: { repoId: string; runId: string }): Promise<PollingResult>;
+  };
+  return polling.pollSubmitted({ repoId: "fixture", runId });
+}
+
+async function createFakeExecutable(
+  directory: string,
+  scenario: string,
+  options: FakeExecutableOptions
+): Promise<{ executablePath: string; launchLogPath: string; callLogPath: string }> {
+  const launchLogPath = join(directory, `fake-control-plane-${scenario}.launches`);
+  const callLogPath = join(directory, `fake-control-plane-${scenario}.calls.jsonl`);
+  const env = [
+    `FAKE_CONTROL_PLANE_SCENARIO=${scenario}`,
+    `FAKE_CONTROL_PLANE_LAUNCH_LOG=${launchLogPath}`,
+    `FAKE_CONTROL_PLANE_CALL_LOG=${callLogPath}`,
+    ...(options.statusSequence === undefined ? [] : [
+      `FAKE_CONTROL_PLANE_STATUS_SEQUENCE=${options.statusSequence.join(",")}`
+    ]),
+    ...(options.statusResponseSequence === undefined ? [] : [
+      `FAKE_CONTROL_PLANE_STATUS_RESPONSE_SEQUENCE=${options.statusResponseSequence.join(",")}`
+    ]),
+    ...(options.pollRecommended === undefined ? [] : [
+      `FAKE_CONTROL_PLANE_POLL_RECOMMENDED=${String(options.pollRecommended)}`
+    ]),
+    ...(options.recommendedPollAfterSeconds === undefined ? [] : [
+      `FAKE_CONTROL_PLANE_RECOMMENDED_POLL_AFTER_SECONDS=${String(options.recommendedPollAfterSeconds)}`
+    ])
+  ];
+  if (process.platform === "win32") {
+    const executablePath = join(directory, `fake-control-plane-${scenario}.cmd`);
+    const script = [
+      "@echo off",
+      ...env.map((entry) => {
+        const separator = entry.indexOf("=");
+        return `set "${entry.slice(0, separator)}=${entry.slice(separator + 1)}"`;
+      }),
+      `"${process.execPath}" "${fixturePath}"`
+    ].join("\r\n");
+    await writeFile(executablePath, `${script}\r\n`, "utf8");
+    return { executablePath, launchLogPath, callLogPath };
+  }
+
+  const executablePath = join(directory, `fake-control-plane-${scenario}`);
+  const script = [
+    "#!/bin/sh",
+    `${env.map((entry) => {
+      const separator = entry.indexOf("=");
+      return `${entry.slice(0, separator)}=${shellQuote(entry.slice(separator + 1))}`;
+    }).join(" ")} exec ${shellQuote(process.execPath)} ${shellQuote(fixturePath)}`
+  ].join("\n");
+  await writeFile(executablePath, `${script}\n`, "utf8");
+  await chmod(executablePath, 0o755);
+  return { executablePath, launchLogPath, callLogPath };
+}
+
+function expectPollCalls(calls: CallLogEntry[], beforeCount: number, statusCount: number, pendingCount = 0): void {
+  const observed = calls.slice(beforeCount);
+  expect(observed.map(({ name }) => name)).toEqual([
+    "codex_health_summary",
+    ...Array.from({ length: statusCount }, () => "codex_get_operation_status"),
+    ...Array.from({ length: pendingCount }, () => "codex_list_pending_interactions")
+  ]);
+  expect(observed.some(({ name }) => name === "codex_preflight_project_run")).toBe(false);
+  expect(observed.some(({ name }) => name === "codex_submit_task")).toBe(false);
+  if (pendingCount === 0) expectNoInteractionCalls(observed);
+}
+
+function expectNoInteractionCalls(calls: CallLogEntry[]): void {
+  expect(calls.some(({ name }) => name === "codex_list_pending_interactions")).toBe(false);
+  expect(calls.some(({ name }) => name === "codex_answer_pending_interaction")).toBe(false);
+  expect(calls.some(({ name }) => name === "codex_interrupt_turn")).toBe(false);
+}
+
+function expectPreservedStatusFields(after: AgentRunnerStatus, before: AgentRunnerStatus): void {
+  expect(after).toMatchObject({
+    schema_version: before.schema_version,
+    manifest_version: before.manifest_version,
+    review_requirement: before.review_requirement,
+    repo_id: before.repo_id,
+    run_id: before.run_id,
+    runner: before.runner,
+    started_at: before.started_at,
+    prompt_path: before.prompt_path,
+    result_json_path: before.result_json_path,
+    result_found: before.result_found,
+    head_before: before.head_before,
+    head_after: before.head_after,
+    worktree_fingerprint_before: before.worktree_fingerprint_before,
+    worktree_fingerprint_after: before.worktree_fingerprint_after,
+    changed_paths: before.changed_paths,
+    validation: before.validation,
+    commit: before.commit,
+    warnings: before.warnings
+  });
+}
+
+async function readCalls(path: string): Promise<CallLogEntry[]> {
+  const raw = await readOptional(path);
+  if (raw === undefined) return [];
+  return raw.split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as CallLogEntry);
+}
+
+async function readLaunches(path: string): Promise<string[]> {
+  const raw = await readOptional(path);
+  return raw === undefined ? [] : raw.split(/\r?\n/).filter(Boolean);
+}
+
+async function readStatus(root: string, runId: string): Promise<AgentRunnerStatus> {
+  const status = await new DelegationRunStore(root).readStatus(runId);
+  if (status === undefined) throw new Error(`Missing status for ${runId}.`);
+  return AgentRunnerStatusSchema.parse(status);
+}
+
+async function resetStartedAt(root: string, runId: string): Promise<void> {
+  const store = new DelegationRunStore(root);
+  const status = await readStatus(root, runId);
+  await store.writeStatus({ ...status, started_at: new Date().toISOString() });
+}
+
+async function readEvents(root: string, runId: string): Promise<AgentRunnerEvent[]> {
+  const raw = await readOptional(join(root, runPaths(runId).events_path));
+  if (raw === undefined) return [];
+  return raw.split(/\r?\n/).filter(Boolean).map((line) => AgentRunnerEventSchema.parse(JSON.parse(line)));
+}
+
+async function snapshotLifecycleArtifacts(root: string, runId: string): Promise<Record<string, string | undefined>> {
+  const paths = runPaths(runId);
+  return {
+    lock: await readOptional(join(root, paths.lock_path)),
+    status: await readOptional(join(root, paths.status_path)),
+    events: await readOptional(join(root, paths.events_path))
+  };
+}
+
+async function snapshotTaskArtifacts(root: string, runId: string): Promise<{
+  prompt: Buffer;
+  manifest: Buffer;
+  resultJson: Buffer;
+}> {
+  const paths = codexRunPaths(runId);
+  return {
+    prompt: await readFile(join(root, paths.promptPath)),
+    manifest: await readFile(join(root, paths.manifestPath)),
+    resultJson: await readFile(join(root, paths.resultJsonPath))
+  };
+}
+
+async function readOptional(path: string): Promise<string | undefined> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if (isNotFound(error)) return undefined;
+    throw error;
+  }
+}
+
+function isNotFound(error: unknown): boolean {
+  return error instanceof Error
+    && "code" in error
+    && error.code === "ENOENT";
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", `"'"'`)}'`;
+}

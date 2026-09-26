@@ -42,5 +42,8 @@ config.local.json
 # JavaScript runtime logs
 .runtime/
 
+# Temporary files
+.tmp/
+
 # Local workspace files
 docs/plans-local-runtime/gpt-repo-mcp-local-runtime.code-workspace

@@ -25,9 +25,9 @@ cp config.example.json config.local.json
 For normal local setup, prefer the CLI modes:
 
 ```bash
-npm run add -- /path/to/repo --mode read
-npm run add -- /path/to/repo --mode write
-npm run add -- /path/to/repo --mode ship
+pnpm run add -- /path/to/repo --mode read
+pnpm run add -- /path/to/repo --mode write
+pnpm run add -- /path/to/repo --mode ship
 ```
 
 - `read` keeps writes and operations disabled.
@@ -119,7 +119,7 @@ Keep `enabled: false` in shared examples and turn it on only in local config for
 
 Exact root public docs (`README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `SUPPORT.md`, `LICENSE`) are allowed by default so ChatGPT can keep public project documentation current after writes are explicitly enabled. The exact `.gitignore` path is also allowed by default as repo metadata so ChatGPT can add local-only ignore rules such as `.chatgpt/backlog/*.local.md`. This is not a general root-write allowance.
 
-The `npm run add -- <path> --mode write` and `--mode ship` shortcuts intentionally use a broader deny-first solo-dev write policy than the schema default. Hard denied globs and secret/content checks still win. The `gpt-repo` binary is available when the package is linked or installed; clone-based setup should use the npm scripts.
+The `pnpm run add -- <path> --mode write` and `--mode ship` shortcuts intentionally use a broader deny-first solo-dev write policy than the schema default. Hard denied globs and secret/content checks still win. The `gpt-repo` binary is available when the package is linked or installed; clone-based setup should use the pnpm scripts.
 
 Use `repo_policy_explain` when a read, write, or cleanup policy question is blocked unexpectedly. It reports the effective read/write/cleanup policy, matched globs, stable block code, local git operation toggles, and next safe step without reading or mutating files. For stage, commit, or recovery path blockers, use `repo_git_review` plus the specific local operation tool result.
 
@@ -453,7 +453,8 @@ GPT Repo MCP does not provide:
 - arbitrary shell or command execution;
 - Git push, pull, merge, rebase, reset, checkout, switch, stash, history
   rewriting, or force operations;
-- built-in execution of Codex or another implementation agent;
+- built-in execution of Codex or another implementation agent inside the public
+  MCP server; the optional `run-codex-runner` daemon is a separate local process;
 - arbitrary writes outside the configured repository policy; or
 - writes to absolute paths, traversal paths, symlink escapes, secret
   candidates, denied globs, device files, sockets, named pipes, binary edit

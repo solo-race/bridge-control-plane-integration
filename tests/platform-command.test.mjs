@@ -2,7 +2,7 @@ import { describe, expect, test } from "vitest";
 import {
   resolveNgrokTunnelCommand,
   resolveNgrokVersionCommand,
-  resolveNpmDevCommand
+  resolvePnpmDevCommand
 } from "../scripts/platform-command.mjs";
 
 describe("platform command selection", () => {
@@ -12,9 +12,9 @@ describe("platform command selection", () => {
       comSpec: "C:\\Windows\\System32\\cmd.exe"
     };
 
-    expect(resolveNpmDevCommand(runtime)).toEqual({
+    expect(resolvePnpmDevCommand(runtime)).toEqual({
       command: runtime.comSpec,
-      args: ["/d", "/s", "/c", "npm run dev"]
+      args: ["/d", "/s", "/c", "pnpm run dev"]
     });
     expect(resolveNgrokVersionCommand(runtime)).toEqual({
       command: runtime.comSpec,
@@ -27,9 +27,9 @@ describe("platform command selection", () => {
   });
 
   test("falls back to cmd.exe when ComSpec is unavailable", () => {
-    expect(resolveNpmDevCommand({ platform: "win32", comSpec: "" })).toEqual({
+    expect(resolvePnpmDevCommand({ platform: "win32", comSpec: "" })).toEqual({
       command: "cmd.exe",
-      args: ["/d", "/s", "/c", "npm run dev"]
+      args: ["/d", "/s", "/c", "pnpm run dev"]
     });
   });
 
@@ -39,8 +39,8 @@ describe("platform command selection", () => {
       comSpec: "ignored.exe"
     };
 
-    expect(resolveNpmDevCommand(runtime)).toEqual({
-      command: "npm",
+    expect(resolvePnpmDevCommand(runtime)).toEqual({
+      command: "pnpm",
       args: ["run", "dev"]
     });
     expect(resolveNgrokVersionCommand(runtime)).toEqual({
@@ -55,7 +55,7 @@ describe("platform command selection", () => {
 
   test("never returns a shell option", () => {
     const commands = [
-      resolveNpmDevCommand({ platform: "win32" }),
+      resolvePnpmDevCommand({ platform: "win32" }),
       resolveNgrokVersionCommand({ platform: "linux" }),
       resolveNgrokTunnelCommand("8787", { platform: "darwin" })
     ];

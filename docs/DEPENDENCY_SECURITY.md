@@ -4,7 +4,7 @@ This maintainer reference records current dependency decisions so contributors
 can distinguish production risk from development-tool advisories.
 
 Dependency advisories are handled from the checked-in lockfile. Do not use
-`npm audit fix --force`; it may replace the MCP SDK with an older incompatible
+`pnpm audit --fix`; it may replace the MCP SDK with an older incompatible
 version.
 
 ## Current production dependency decisions
@@ -43,9 +43,9 @@ verification suite; do not apply forced semver-major audit fixes.
 Run:
 
 ```bash
-npm audit --omit=dev
-npm audit
-npm ls @modelcontextprotocol/sdk @hono/node-server hono body-parser fast-uri ajv
+pnpm audit --prod
+pnpm audit
+pnpm ls @modelcontextprotocol/sdk @hono/node-server hono body-parser fast-uri ajv
 ```
 
 Treat a new production advisory as an investigation task: trace its dependency

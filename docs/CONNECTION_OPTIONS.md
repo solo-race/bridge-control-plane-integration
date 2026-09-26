@@ -2,7 +2,7 @@
 
 ChatGPT cannot call a local `localhost` MCP server directly. GPT Repo MCP supports three connection paths:
 
-- built-in quickstart with `npm run connect`
+- built-in quickstart with `pnpm run connect`
 - manual local server plus your own HTTPS tunnel or reverse proxy
 - advanced OpenAI Secure MCP Tunnel when your workspace supports it
 
@@ -22,7 +22,7 @@ For copy-paste install commands for macOS, Debian/Ubuntu Linux, and Windows, see
 
 ## Built-In Quickstart
 
-Use `npm run connect` first for local OSS setup. It starts the local MCP server, starts or reuses ngrok as a convenience HTTPS tunnel, and prints a URL like:
+Use `pnpm run connect` first for local OSS setup. It starts the local MCP server, starts or reuses ngrok as a convenience HTTPS tunnel, and prints a URL like:
 
 ```text
 ChatGPT MCP URL: https://<ngrok-host>/t/<random-token>/mcp
@@ -50,7 +50,7 @@ Use this ChatGPT connector URL shape:
 https://<public-host>/t/<that-token>/mcp
 ```
 
-If you only need the local MCP server without a tunnel, run `npm run mcp`. It starts only the local server on `127.0.0.1`. It does not create a public path token or start a tunnel.
+If you only need the local MCP server without a tunnel, run `pnpm run mcp`. It starts only the local server on `127.0.0.1`. It does not create a public path token or start a tunnel.
 
 The server binds to `127.0.0.1` by default. Local ngrok, Cloudflare, and Secure
 MCP Tunnel clients should connect to that loopback address. A direct external
@@ -95,7 +95,7 @@ that rely on MCP session continuity or server-initiated notifications.
 
 Legacy `REPO_READER_CONFIG`, `REPO_READER_PUBLIC_PATH_TOKEN`, `REPO_READER_LOG_FORMAT`, and `REPO_READER_LOG_COLOR` remain supported as fallback aliases, but public docs use `GPT_REPO_*`.
 
-Then start the local server and secure tunnel with `npm run connect:secure`. The script reads `TUNNEL_CLIENT_PROFILE` and runs `tunnel-client run --profile <profile>`.
+Then start the local server and secure tunnel with `pnpm run connect:secure`. The script reads `TUNNEL_CLIENT_PROFILE` and runs `tunnel-client run --profile <profile>`.
 
 With Secure MCP Tunnel, the local MCP endpoint stays private at `http://127.0.0.1:8787/mcp`; `tunnel-client` opens an outbound connection to OpenAI and forwards MCP requests back to the local server.
 
@@ -111,8 +111,8 @@ In ChatGPT connector settings, choose Tunnel as the connection type and select o
 
 ## Troubleshooting
 
-- Connector cannot connect after `npm run connect`: confirm the command is still running and paste the exact current `/t/<random-token>/mcp` URL.
+- Connector cannot connect after `pnpm run connect`: confirm the command is still running and paste the exact current `/t/<random-token>/mcp` URL.
 - URL is rejected: confirm it starts with `https://` and includes `/t/<token>/mcp`.
 - Manual tunnel returns 404: confirm the server was started with `GPT_REPO_PUBLIC_PATH_TOKEN` and the connector URL uses the same token.
-- Secure Tunnel connector cannot discover tools: keep `npm run connect:secure` running and refresh connector metadata in ChatGPT.
+- Secure Tunnel connector cannot discover tools: keep `pnpm run connect:secure` running and refresh connector metadata in ChatGPT.
 - Local MCP is unreachable: run `curl http://127.0.0.1:8787/health` while the local server is running.

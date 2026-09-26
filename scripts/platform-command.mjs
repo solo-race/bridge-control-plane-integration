@@ -17,12 +17,12 @@ function resolvePlatformCommand(
   };
 }
 
-export function resolveNpmDevCommand(runtime) {
+export function resolvePnpmDevCommand(runtime) {
   return resolvePlatformCommand(
     {
-      executable: "npm",
+      executable: "pnpm",
       args: ["run", "dev"],
-      windowsCommandLine: "npm run dev"
+      windowsCommandLine: "pnpm run dev"
     },
     runtime
   );

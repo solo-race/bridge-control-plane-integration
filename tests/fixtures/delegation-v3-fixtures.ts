@@ -4,9 +4,9 @@ import { hashCanonical } from "../../src/services/product-contract-service.js";
 
 export const DELEGATION_V3_FIXTURE_RUN_ID = "2026-07-19T000000Z-delegation-v3-golden";
 
-function commonInput() {
+function commonInput(repoId: string) {
   return {
-    repo_id: "fixture",
+    repo_id: repoId,
     title: "Preserve coherent delegation",
     assignment: "Create the declared outcome while preserving repository contracts and implementation autonomy.",
     outcome: {
@@ -30,10 +30,11 @@ function commonInput() {
 }
 
 export function productTaskInput(
-  kind: "product_slice" | "product_correction" = "product_slice"
+  kind: "product_slice" | "product_correction" = "product_slice",
+  repoId = "fixture"
 ): DelegationTaskV3Input {
   return {
-    ...commonInput(),
+    ...commonInput(repoId),
     task_kind: kind,
     product_alignment: {
       primary_user_id: "repo-operator",
@@ -49,9 +50,9 @@ export function productTaskInput(
   };
 }
 
-export function technicalTaskInput(): DelegationTaskV3Input {
+export function technicalTaskInput(repoId = "fixture"): DelegationTaskV3Input {
   return {
-    ...commonInput(),
+    ...commonInput(repoId),
     task_kind: "technical_infrastructure",
     technical_context: {
       enabling_value: "Give ChatGPT and implementation agents one deterministic delegation contract without product-blind prompt expansion."
@@ -61,7 +62,7 @@ export function technicalTaskInput(): DelegationTaskV3Input {
 
 export function securityTaskInput(): DelegationTaskV3Input {
   return {
-    ...commonInput(),
+    ...commonInput("fixture"),
     title: "Harden manifest migration",
     assignment: "Harden the manifest migration boundary so incompatible versions fail closed without weakening historical review.",
     task_kind: "security_or_migration",

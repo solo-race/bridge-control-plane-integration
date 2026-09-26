@@ -440,6 +440,8 @@ function publicSupervisorState(
     last_claimed_run_id: state.last_claimed_run_id,
     active_run_id: state.active_run_id,
     stale_after_ms: state.stale_after_ms,
+    blocked_run_ids: state.blocked_run_ids,
+    upstream_status: state.upstream_status,
     warnings: [...new Set([...state.warnings, ...(stale ? ["RUNNER_SUPERVISOR_STALE"] : [])])].slice(0, 20)
   };
 }

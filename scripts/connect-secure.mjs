@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { spawn } from "node:child_process";
 import process from "node:process";
 import { createConnectorRuntime } from "./connector-runtime.mjs";
+import { resolvePnpmDevCommand } from "./platform-command.mjs";
 
 const DEFAULT_CONFIG_PATH = "./config.local.json";
 const DEFAULT_PORT = "8787";
@@ -63,7 +64,7 @@ async function ensureConfigExists(configPath) {
 
 function ensureRequiredEnv(name) {
   if (!process.env[name]) {
-    globalThis.console.error(`Missing ${name}. Add it to .env or export it before running npm run connect:secure.`);
+    globalThis.console.error(`Missing ${name}. Add it to .env or export it before running pnpm run connect:secure.`);
     process.exit(1);
   }
 }
@@ -91,7 +92,8 @@ function startProcesses() {
   globalThis.console.log(`Tunnel profile: ${tunnelClientProfile}`);
   globalThis.console.log(`Local MCP URL: http://127.0.0.1:${port}/mcp`);
 
-  const mcp = spawn("npm", ["run", "dev"], {
+  const mcpCommand = resolvePnpmDevCommand();
+  const mcp = spawn(mcpCommand.command, mcpCommand.args, {
     env: {
       ...process.env,
       GPT_REPO_CONFIG: configPath,

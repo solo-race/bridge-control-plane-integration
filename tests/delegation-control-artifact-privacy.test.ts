@@ -5,12 +5,17 @@ import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
 import { RootRegistry } from "../src/services/root-registry.js";
 import {
+  delegationControlArtifactGitExcludes,
+  isDelegationControlArtifact
+} from "../src/policies/delegation-control-artifacts.js";
+import {
   fetchFileHandler,
   gitDiffHandler,
   gitStatusHandler,
   readManyHandler,
   searchHandler,
-  treeHandler
+  treeHandler,
+  writeFileHandler
 } from "../src/tools/handlers.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
 
@@ -21,12 +26,102 @@ const SESSION_PATH = `.chatgpt/codex-runs/${RUN_ID}/runner.session.json`;
 const REPLY_PATH = `.chatgpt/codex-runs/${RUN_ID}/interactions/turn-0001.reply.json`;
 const REVIEW_PATH = `.chatgpt/codex-runs/${RUN_ID}/review.json`;
 const REVIEW_GATE_PATH = `.chatgpt/codex-runs/${RUN_ID}/review-gate.json`;
+const CANCEL_PATH = `.chatgpt/codex-runs/${RUN_ID}/runner.cancel.json`;
+const SUPERVISOR_PATH = ".chatgpt/codex-runs/.runner-supervisor.json";
 const THREAD_CANARY = "private-thread-canary-must-not-leak";
 const ANSWER_CANARY = "private-answer-canary-must-not-leak";
 const REVIEW_CANARY = "private-product-review-canary-must-not-leak";
 const REVIEW_GATE_CANARY = "private-review-gate-canary-must-not-leak";
+const CANCEL_CANARY = "private-cancel-canary-must-not-leak";
+const PUBLISHER_CANARY = "private-publisher-canary-must-not-leak";
 
 describe("generic tool privacy for delegation control artifacts", () => {
+  test("treats the runs-root supervisor record and its write temporaries as control artifacts", () => {
+    for (const path of [
+      ".chatgpt/codex-runs/.runner-supervisor.json",
+      ".ChAtGpT/CoDeX-RuNs/.RUNNER-SUPERVISOR.JSON",
+      ".chatgpt\\codex-runs\\.runner-supervisor.json",
+      ".chatgpt/codex-runs/.runner-supervisor.json.tmp-1234-5678-ab"
+    ]) {
+      expect([path, isDelegationControlArtifact(path)]).toEqual([path, true]);
+    }
+    expect(isDelegationControlArtifact(`.chatgpt/codex-runs/${RUN_ID}/PROMPT.md`)).toBe(false);
+
+    const excludes = delegationControlArtifactGitExcludes();
+    expect(excludes).toContain(":(exclude,glob).chatgpt/codex-runs/.runner-supervisor.json");
+    expect(excludes).toContain(":(exclude,glob).chatgpt/codex-runs/.runner-supervisor.json.tmp-*");
+  });
+
+  test("blocks the runs-root supervisor record that carries the daemon publisher identity", async () => {
+    const fixture = await createRepoFixture();
+    await mkdir(join(fixture.root, ".chatgpt/codex-runs"), { recursive: true });
+    await writeFile(join(fixture.root, SUPERVISOR_PATH), JSON.stringify({
+      schema_version: 1,
+      repo_id: "fixture",
+      runner: "codex_app_server",
+      status: "ready",
+      revision: 1,
+      heartbeat_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      last_scan_at: null,
+      last_claimed_run_id: null,
+      active_run_id: null,
+      stale_after_ms: 120_000,
+      warnings: [],
+      upstream_status: "healthy",
+      publisher_id: PUBLISHER_CANARY,
+      publisher_pid: 4242
+    }));
+    const registry = await RootRegistry.fromConfig({
+      repos: [{
+        repo_id: "fixture",
+        display_name: "Fixture",
+        root: fixture.root,
+        writes: { enabled: true, allowed_globs: ["**/*"] }
+      }]
+    });
+    const context = { registry };
+
+    const fetched = await fetchFileHandler({ repo_id: "fixture", path: SUPERVISOR_PATH }, context);
+    const fetchedWithOverride = await fetchFileHandler({
+      repo_id: "fixture",
+      path: SUPERVISOR_PATH,
+      override_default_excludes: true
+    }, context);
+    const many = await readManyHandler({
+      repo_id: "fixture",
+      paths: [SUPERVISOR_PATH],
+      include_globs: [".chatgpt/codex-runs/**"]
+    }, context);
+    const searched = await searchHandler({ repo_id: "fixture", query: PUBLISHER_CANARY }, context);
+    const tree = await treeHandler({
+      repo_id: "fixture",
+      path: ".chatgpt",
+      include_files: true,
+      respect_default_excludes: false,
+      include_generated: true,
+      include_dependencies: true
+    }, context);
+    const written = await writeFileHandler({
+      repo_id: "fixture",
+      path: SUPERVISOR_PATH,
+      content: "{}\n"
+    }, context);
+
+    for (const result of [fetched, fetchedWithOverride, written]) {
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({ error: { code: "INTERNAL_ARTIFACT_BLOCKED" } });
+    }
+    expect(many.structuredContent).toMatchObject({ files: [], skipped: [], returned_count: 0 });
+    expect(searched.structuredContent).toMatchObject({ results: [], returned_count: 0 });
+    for (const result of [fetched, fetchedWithOverride, many, searched, written, tree]) {
+      const serialized = JSON.stringify(result);
+      expect(serialized).not.toContain(PUBLISHER_CANARY);
+      expect(serialized).not.toContain(SUPERVISOR_PATH);
+      expect(serialized).not.toContain(fixture.root);
+    }
+  });
+
   test("blocks missing mixed-case and Windows-separated internal paths before filesystem lookup", async () => {
     const fixture = await createRepoFixture();
     const registry = await RootRegistry.fromConfig({
@@ -117,6 +212,11 @@ describe("generic tool privacy for delegation control artifacts", () => {
     await writeFile(join(fixture.root, REPLY_PATH), JSON.stringify({ answers: [{ answer: ANSWER_CANARY }] }));
     await writeFile(join(fixture.root, REVIEW_PATH), JSON.stringify({ rationale: REVIEW_CANARY }));
     await writeFile(join(fixture.root, REVIEW_GATE_PATH), JSON.stringify({ gate: REVIEW_GATE_CANARY }));
+    await writeFile(join(fixture.root, CANCEL_PATH), JSON.stringify({
+      state: "requested",
+      reason: "cancel_requested",
+      note: CANCEL_CANARY
+    }));
     const registry = await RootRegistry.fromConfig({
       repos: [{ repo_id: "fixture", display_name: "Fixture", root: fixture.root }]
     });
@@ -132,7 +232,7 @@ describe("generic tool privacy for delegation control artifacts", () => {
 
     const many = await readManyHandler({
       repo_id: "fixture",
-      paths: [SESSION_PATH, REPLY_PATH, REVIEW_PATH, REVIEW_GATE_PATH],
+      paths: [SESSION_PATH, REPLY_PATH, REVIEW_PATH, REVIEW_GATE_PATH, CANCEL_PATH],
       include_globs: [".chatgpt/codex-runs/**"]
     }, context);
     expect(many.structuredContent).toMatchObject({ files: [], skipped: [], returned_count: 0 });
@@ -156,12 +256,17 @@ describe("generic tool privacy for delegation control artifacts", () => {
     await git(fixture.root, ["init"]);
     await git(fixture.root, ["config", "user.email", "test@example.com"]);
     await git(fixture.root, ["config", "user.name", "Test User"]);
-    await git(fixture.root, ["add", "-f", SESSION_PATH, REPLY_PATH, REVIEW_PATH, REVIEW_GATE_PATH]);
+    await git(fixture.root, ["add", "-f", SESSION_PATH, REPLY_PATH, REVIEW_PATH, REVIEW_GATE_PATH, CANCEL_PATH]);
     await git(fixture.root, ["commit", "-m", "private runner baseline"]);
     await writeFile(join(fixture.root, SESSION_PATH), JSON.stringify({ thread_id: `${THREAD_CANARY}-changed` }));
     await writeFile(join(fixture.root, REPLY_PATH), JSON.stringify({ answers: [{ answer: `${ANSWER_CANARY}-changed` }] }));
     await writeFile(join(fixture.root, REVIEW_PATH), JSON.stringify({ rationale: `${REVIEW_CANARY}-changed` }));
     await writeFile(join(fixture.root, REVIEW_GATE_PATH), JSON.stringify({ gate: `${REVIEW_GATE_CANARY}-changed` }));
+    await writeFile(join(fixture.root, CANCEL_PATH), JSON.stringify({
+      state: "unresolved",
+      reason: "cancel_requested",
+      note: `${CANCEL_CANARY}-changed`
+    }));
     const status = await gitStatusHandler({ repo_id: "fixture" }, context);
     const diff = await gitDiffHandler({ repo_id: "fixture" }, context);
 
@@ -171,10 +276,12 @@ describe("generic tool privacy for delegation control artifacts", () => {
       expect(serialized).not.toContain(ANSWER_CANARY);
       expect(serialized).not.toContain(REVIEW_CANARY);
       expect(serialized).not.toContain(REVIEW_GATE_CANARY);
+      expect(serialized).not.toContain(CANCEL_CANARY);
       expect(serialized).not.toContain(SESSION_PATH);
       expect(serialized).not.toContain(REPLY_PATH);
       expect(serialized).not.toContain(REVIEW_PATH);
       expect(serialized).not.toContain(REVIEW_GATE_PATH);
+      expect(serialized).not.toContain(CANCEL_PATH);
     }
   });
 });

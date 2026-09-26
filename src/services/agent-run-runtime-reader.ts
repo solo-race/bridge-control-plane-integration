@@ -1,6 +1,7 @@
 import { DelegationAttemptStore } from "../delegation/attempt-store.js";
 import { DEFAULT_AGENT_RUNNER_MAX_RUNTIME_MS, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { DelegationInteractionStore } from "../delegation/interaction-store.js";
+import { attemptRuntimeChargeMs, CHARGEABLE_RUNTIME_STATUSES } from "../delegation/runtime-accounting.js";
 import type { DelegationRunRecord } from "../delegation/run-store.js";
 import { describeAgentRuntimeBudget, type DelegationRuntimeBudget } from "../delegation/runtime-budget.js";
 
@@ -43,15 +44,11 @@ export class AgentRunRuntimeReader {
     try {
       const attempt = await this.attempts.read(record.repo_id, record.run_id);
       if (attempt && attempt.provider === status?.runner) {
-        if (attempt.state === "in_flight" && ["claimed", "running"].includes(effectiveStatus)) {
-          const elapsed = elapsedMs(attempt.started_at, this.now().getTime());
-          const provisional = describeAgentRuntimeBudget(
-            this.repositoryMaxRuntimeMs,
-            record.runner.max_runtime_ms,
-            activeRuntimeMs,
-            persistedMaxRuntimeMs
-          );
-          activeRuntimeMs += Math.min(elapsed, provisional.remaining_runtime_ms);
+        if (CHARGEABLE_RUNTIME_STATUSES[effectiveStatus] === true) {
+          // The contract total: the session checkpoint plus the attempt charge.
+          // The anchor never rewinds past `started_at`, so a retry, restart, or
+          // projection checkpoint cannot count the same interval twice.
+          activeRuntimeMs += attemptRuntimeChargeMs(attempt, this.now().getTime());
         } else if (attempt.state === "settled" && !sessionFound) {
           activeRuntimeMs += elapsedMs(attempt.started_at, Date.parse(attempt.updated_at));
         }

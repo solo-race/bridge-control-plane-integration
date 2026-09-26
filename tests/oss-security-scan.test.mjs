@@ -113,4 +113,36 @@ describe("OSS security scan policy", () => {
     ]);
     expect(result.expired_development).toEqual([]);
   });
+
+  test("classifies pnpm audit advisory-map output", () => {
+    const productionAdvisory = {
+      module_name: "prod-risk",
+      severity: "high",
+      patched_versions: ">=2.0.0"
+    };
+    const developmentAdvisory = {
+      module_name: "known-dev",
+      severity: "moderate",
+      patched_versions: ""
+    };
+    const result = classifyAudit({
+      "100": productionAdvisory,
+      "200": developmentAdvisory
+    }, {
+      "100": productionAdvisory
+    }, {
+      known_development_advisories: [
+        { package: "known-dev", severity: "moderate", review_by: "2099-01-01" }
+      ]
+    }, new Date("2026-09-19T00:00:00Z"));
+
+    expect(result.production.entries).toEqual([
+      { package: "prod-risk", severity: "high", direct: false, fix_available: true }
+    ]);
+    expect(result.development.entries).toEqual([
+      { package: "known-dev", severity: "moderate", direct: false, fix_available: false }
+    ]);
+    expect(result.unknown_development).toEqual([]);
+  });
+
 });

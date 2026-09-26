@@ -1,0 +1,933 @@
+import process from "node:process";
+import { Buffer } from "node:buffer";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { setTimeout } from "node:timers";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+
+const scenarioFilePath = process.env.FAKE_CONTROL_PLANE_SCENARIO_FILE;
+const scenario = scenarioFilePath && existsSync(scenarioFilePath)
+  ? readFileSync(scenarioFilePath, "utf8").trim() || "valid"
+  : process.env.FAKE_CONTROL_PLANE_SCENARIO || "valid";
+const executionMode = process.env.CODEX_MCP_EXECUTION_MODE;
+const launchLogPath = process.env.FAKE_CONTROL_PLANE_LAUNCH_LOG;
+const callLogPath = process.env.FAKE_CONTROL_PLANE_CALL_LOG;
+const idempotencyStatePath = process.env.FAKE_CONTROL_PLANE_IDEMPOTENCY_STATE;
+const interruptMode = process.env.FAKE_CONTROL_PLANE_INTERRUPT_MODE;
+const interruptAckStatus = process.env.FAKE_CONTROL_PLANE_INTERRUPT_ACK_STATUS;
+const interruptAckStatusOnce = process.env.FAKE_CONTROL_PLANE_INTERRUPT_ACK_STATUS_ONCE;
+const MAX_IDEMPOTENCY_OPERATIONS = 64;
+const MAX_IDEMPOTENCY_STATE_BYTES = 64 * 1024;
+const durableIdempotency = readDurableIdempotencyState(idempotencyStatePath);
+const operations = new Map(durableIdempotency.operations.map((operation) => [operation.operationId, operation]));
+const answeredInteractions = new Map((durableIdempotency.answers || []).map((answer) => [answer.interactionId, answer]));
+let operationSequence = durableIdempotency.operationSequence;
+let lostAckEmitted = durableIdempotency.lostAckEmitted;
+
+if (launchLogPath) appendFileSync(launchLogPath, `${process.pid}\n`, "utf8");
+
+const stableTools = [
+  "codex_health_summary",
+  "codex_preflight_project_run",
+  "codex_submit_task",
+  "codex_get_operation_status",
+  "codex_list_pending_interactions",
+  "codex_answer_pending_interaction",
+  "codex_interrupt_turn"
+];
+
+const server = new Server(
+  { name: "fake-codex-control-plane", version: "1.0.0" },
+  { capabilities: { tools: {} } }
+);
+
+server.setRequestHandler(ListToolsRequestSchema, () => ({
+  tools: stableTools.map((name) => ({ name, inputSchema: { type: "object" } }))
+}));
+
+server.setRequestHandler(CallToolRequestSchema, (request) => {
+  const name = request.params.name;
+  const args = request.params.arguments || {};
+  if (callLogPath) appendFileSync(callLogPath, `${JSON.stringify({ name, args })}\n`, "utf8");
+  if (executionMode !== "client") {
+    return toolError("INVALID_ARGUMENT", "Tests require forced client execution mode.");
+  }
+  switch (name) {
+    case "codex_health_summary":
+      if (scenario === "malformed-health") return toolSuccess({ ok: true, overallStatus: "healthy" });
+      if (scenario === "degraded-health" || scenario === "degraded-preflight-not-ready") {
+        return toolSuccess({
+          ...validHealth(),
+          overallStatus: "degraded",
+          nextRecommendedAction: "inspect_health"
+        });
+      }
+      if (scenario === "broken-health") {
+        return toolSuccess({
+          ...validHealth(),
+          overallStatus: "broken",
+          nextRecommendedAction: "repair_health"
+        });
+      }
+      if (scenario === "broken-health-after-submit" && countCalls("codex_health_summary") > 1) {
+        return toolSuccess({
+          ...validHealth(),
+          overallStatus: "broken",
+          nextRecommendedAction: "repair_health"
+        });
+      }
+      return toolSuccess(validHealth());
+    case "codex_preflight_project_run":
+      if (scenario === "malformed-preflight") return toolSuccess({ ok: true, status: "ok" });
+      if (args.project_id !== args.cwd || args.workflow_kind !== "write" || args.live_probe !== false) {
+        return toolError("INVALID_ARGUMENT", "Preflight translation was invalid.");
+      }
+      if (scenario === "preflight-not-ready" || scenario === "degraded-preflight-not-ready") {
+        return toolSuccess({
+          ok: false,
+          status: "failed",
+          cwd: args.cwd,
+          projectId: "canonical-project",
+          checks: [{ name: "allowed_root", status: "error", message: "Repository is not ready." }],
+          nextRecommendedAction: "repair_repository",
+          pollRecommended: false
+        });
+      }
+      if (scenario === "preflight-redacted-cwd") {
+        return toolSuccess({
+          ok: true,
+          status: "ok",
+          cwd: "<agent-safe-path-reference>",
+          projectId: "canonical-project",
+          checks: [{ name: "allowed_root", status: "ok", message: "Allowed." }],
+          nextRecommendedAction: "start_workflow",
+          pollRecommended: false
+        });
+      }
+      if (scenario === "preflight-root-mismatch") {
+        return toolSuccess({
+          ok: true,
+          status: "ok",
+          cwd: `${args.cwd}/foreign-root`,
+          projectId: "canonical-project",
+          checks: [{ name: "allowed_root", status: "ok", message: "Allowed." }],
+          nextRecommendedAction: "start_workflow"
+        });
+      }
+      return toolSuccess({
+        ok: true,
+        status: "ok",
+        cwd: args.cwd,
+        projectId: "canonical-project",
+        checks: [{ name: "allowed_root", status: "ok", message: "Allowed." }],
+        nextRecommendedAction: "start_workflow",
+        pollRecommended: false,
+        futurePreflightField: { accepted: true }
+      });
+    case "codex_submit_task":
+      return submit(args);
+    case "codex_get_operation_status": {
+      if (args.operation_id === "missing") {
+        return toolError("INVALID_ARGUMENT", "Codex operation was not found.");
+      }
+      if (args.operation_id === "invalid") {
+        return toolError("INVALID_ARGUMENT", "Operation id is invalid.");
+      }
+      if (args.operation_id === "busy") {
+        return toolError("CODEX_STATE_BUSY", "State DB is busy.", true);
+      }
+      if (scenario === "malformed-status") {
+        const operation = [...operations.values()][0] || validOperation("malformed-operation", "gpt-repo:repo:run");
+        const malformed = { ...operation };
+        delete malformed.operationId;
+        return toolSuccess(malformed);
+      }
+      if (scenario === "malformed-status-state") {
+        const operation = [...operations.values()][0] || validOperation("malformed-operation", "gpt-repo:repo:run");
+        const malformed = { ...operation };
+        delete malformed.status;
+        return toolSuccess(malformed);
+      }
+      const operation = operations.get(args.operation_id) || operationFromCallLog(args.operation_id);
+      if (scenario === "status-client-request-mismatch") {
+        return toolSuccess({ ...operation, clientRequestId: "gpt-repo:foreign:2026-08-28T140000Z-foreign" });
+      }
+      if (scenario === "status-project-mismatch") {
+        return toolSuccess({ ...operation, projectId: "foreign-project" });
+      }
+      if (scenario === "status-operation-type-mismatch") {
+        return toolSuccess({ ...operation, operationType: "send_message" });
+      }
+      const responseVariant = configuredOperationResponseVariant(args.operation_id);
+      if (responseVariant === "client_request_mismatch") {
+        return toolSuccess({ ...operation, clientRequestId: "gpt-repo:foreign:2026-08-28T140000Z-foreign" });
+      }
+      if (responseVariant === "missing_operation_id") {
+        const malformed = { ...operation };
+        delete malformed.operationId;
+        return toolSuccess(malformed);
+      }
+      const requestedStatus = configuredOperationStatus(args.operation_id) || operationStatusForScenario(scenario);
+      if (requestedStatus !== undefined) {
+        return toolSuccess(operationWithStatus(operation, requestedStatus));
+      }
+      // A live operation whose guidance asks for something the runner may never
+      // execute: the action is recorded as rejected guidance, never performed.
+      if (scenario === "operation-status-repair-guidance") {
+        return toolSuccess(operationWithStatus(operation, "running", "repair_operation"));
+      }
+      return toolSuccess(operation);
+    }
+    case "codex_list_pending_interactions":
+      return toolSuccess(pendingInteractions(args));
+    case "codex_answer_pending_interaction":
+      return answerPendingInteraction(args);
+    case "codex_interrupt_turn":
+      return interruptTurn(name);
+    default:
+      return toolError("INVALID_ARGUMENT", "Unsupported fake tool.");
+  }
+});
+
+await server.connect(new StdioServerTransport());
+
+if (scenario === "unexpected-exit") {
+  setTimeout(() => process.exit(23), 150);
+}
+
+function validHealth() {
+  return {
+    ok: true,
+    overallStatus: "healthy",
+    version: {
+      serverName: "codex-control-plane-mcp",
+      serverVersion: "0.2.1",
+      contractVersion: "1",
+      toolSurfaceHash: "a".repeat(64),
+      guideVersion: "codex-mcp-agent-guide/v1",
+      guideHash: "b".repeat(64),
+      stableTools,
+      futureVersionField: true
+    },
+    nextRecommendedAction: "none",
+    pollRecommended: false,
+    futureHealthField: true
+  };
+}
+
+function submit(args) {
+  const allowedKeys = new Set([
+    "operation_type",
+    "thread_mode",
+    "client_request_id",
+    "project_id",
+    "cwd",
+    "agent_id",
+    "message"
+  ]);
+  if (Object.keys(args).some((key) => !allowedKeys.has(key))) {
+    return toolError("INVALID_ARGUMENT", "Submit contained unrestricted arguments.");
+  }
+  if (args.operation_type !== "start_chat" || args.thread_mode !== "new_thread") {
+    return toolError("INVALID_ARGUMENT", "Submit operation semantics were invalid.");
+  }
+  if (args.project_id !== args.cwd || typeof args.project_id !== "string") {
+    return toolError("INVALID_ARGUMENT", "Submit project boundary was invalid.");
+  }
+  const identity = String(args.client_request_id || "");
+  const identityMatch = /^gpt-repo:([^:\r\n]+):(\d{4}-\d{2}-\d{2}T\d{6}Z-[a-z0-9][a-z0-9-]{0,79})$/.exec(identity);
+  if (!identityMatch || args.agent_id !== `gpt-repo:${identityMatch[1]}`) {
+    return toolError("INVALID_ARGUMENT", "Submit retry identity was invalid.");
+  }
+  const expectedMessage = `Read and execute .chatgpt/codex-runs/${identityMatch[2]}/PROMPT.md as the authoritative task contract. Do not broaden its authorization or completion contract.`;
+  if (args.message !== expectedMessage) {
+    return toolError("INVALID_ARGUMENT", "Submit message did not reference only the authoritative prompt artifact.");
+  }
+  if (scenario === "submit-failure") {
+    return toolError("CODEX_STATE_BUSY", "State DB is busy.", true);
+  }
+  let operation = [...operations.values()].find((candidate) => candidate.clientRequestId === identity);
+  if (!operation) {
+    operationSequence += 1;
+    operation = validOperation(`operation-${operationSequence}`, identity);
+    if (scenario === "malformed-submit") delete operation.clientRequestId;
+    if (scenario === "submit-project-mismatch" || scenario === "submit-lost-ack-project-mismatch") {
+      operation.projectId = "foreign-project";
+    }
+    operations.set(operation.operationId, operation);
+    writeDurableIdempotencyState();
+  }
+  if (lostAckScenario(scenario) && !lostAckEmitted) {
+    lostAckEmitted = true;
+    writeDurableIdempotencyState();
+    process.exit(23);
+  }
+  return toolSuccess(operation);
+}
+
+function readDurableIdempotencyState(path) {
+  if (!path || !existsSync(path)) {
+    return { operationSequence: 0, lostAckEmitted: false, operations: [], answers: [] };
+  }
+  try {
+    const raw = readFileSync(path, "utf8");
+    if (Buffer.byteLength(raw, "utf8") > MAX_IDEMPOTENCY_STATE_BYTES) {
+      throw new Error("Fake control-plane idempotency sidecar exceeded its bounded size.");
+    }
+    const parsed = JSON.parse(raw);
+    if (parsed?.schema_version !== 1 || !Array.isArray(parsed.operations)) {
+      throw new Error("Fake control-plane idempotency sidecar has an invalid schema.");
+    }
+    const operations = parsed.operations.filter((operation) => operation && typeof operation === "object");
+    if (operations.length > MAX_IDEMPOTENCY_OPERATIONS) {
+      throw new Error("Fake control-plane idempotency sidecar exceeded its bounded operation count.");
+    }
+    return {
+      operationSequence: Number.isSafeInteger(parsed.operation_sequence) && parsed.operation_sequence >= 0
+        ? parsed.operation_sequence
+        : 0,
+      lostAckEmitted: parsed.lost_ack_emitted === true,
+      operations,
+      answers: Array.isArray(parsed.answers)
+        ? parsed.answers.filter((answer) => answer && typeof answer === "object")
+        : []
+    };
+  } catch (error) {
+    throw new Error(`Unable to read fake control-plane idempotency sidecar: ${error.message}`);
+  }
+}
+
+function writeDurableIdempotencyState() {
+  if (!idempotencyStatePath) return;
+  const operationsToPersist = [...operations.values()];
+  if (operationsToPersist.length > MAX_IDEMPOTENCY_OPERATIONS) {
+    throw new Error("Fake control-plane idempotency sidecar exceeded its bounded operation count.");
+  }
+  const serialized = `${JSON.stringify({
+    schema_version: 1,
+    operation_sequence: operationSequence,
+    lost_ack_emitted: lostAckEmitted,
+    operations: operationsToPersist,
+    answers: [...answeredInteractions.values()]
+  }, null, 2)}\n`;
+  if (Buffer.byteLength(serialized, "utf8") > MAX_IDEMPOTENCY_STATE_BYTES) {
+    throw new Error("Fake control-plane idempotency sidecar exceeded its bounded size.");
+  }
+  mkdirSync(dirname(idempotencyStatePath), { recursive: true });
+  const temporaryPath = join(
+    dirname(idempotencyStatePath),
+    `.${basename(idempotencyStatePath)}.${process.pid}.tmp`
+  );
+  writeFileSync(temporaryPath, serialized, "utf8");
+  renameSync(temporaryPath, idempotencyStatePath);
+}
+
+function lostAckScenario(value) {
+  return value === "submit-lost-ack"
+    || value === "submit-lost-ack-after-upstream"
+    || value === "lost-submit-ack"
+    || value === "submit-lost-ack-project-mismatch";
+}
+
+function operationFromCallLog(operationId) {
+  let clientRequestId = "gpt-repo:unknown:unknown";
+  if (callLogPath) {
+    try {
+      const lines = readFileSync(callLogPath, "utf8").split(/\r?\n/).filter(Boolean);
+      for (const line of lines) {
+        const entry = JSON.parse(line);
+        if (entry.name === "codex_submit_task" && typeof entry.args?.client_request_id === "string") {
+          clientRequestId = entry.args.client_request_id;
+        }
+      }
+    } catch {
+      // The valid fallback remains intentionally bounded when no prior submit was logged.
+    }
+  }
+  return validOperation(operationId, clientRequestId);
+}
+
+function countCalls(name) {
+  if (!callLogPath) return 0;
+  try {
+    return readFileSync(callLogPath, "utf8")
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .filter((entry) => entry.name === name)
+      .length;
+  } catch {
+    return 0;
+  }
+}
+
+function operationStatusForScenario(value) {
+  if (value === "projection-approval") return "waiting_for_approval";
+  if (value.startsWith("projection-")) return "waiting_for_user_input";
+  if (value.startsWith("approval-")) return "waiting_for_approval";
+  if (isAnswerScenario(value)) {
+    if (value === "answer-unsupported" || value === "answer-approval") return "waiting_for_approval";
+    if (answerCompletionScenario(value) && answeredInteractions.size > 0) return "completed";
+    if (value === "answer-next" && answeredInteractions.size > 0) return "waiting_for_user_input";
+    return answeredInteractions.size > 0 ? "running" : "waiting_for_user_input";
+  }
+  const prefix = "operation-status-";
+  if (!value.startsWith(prefix)) return undefined;
+  const status = value.slice(prefix.length);
+  return OPERATION_STATUSES.has(status) ? status : undefined;
+}
+
+function answerPendingInteraction(args) {
+  if (!isAnswerScenario(scenario)) {
+    if (args.interaction_id === "interaction-approval"
+      && JSON.stringify(args.decision_payload) !== JSON.stringify({
+        acceptWithExecpolicyAmendment: { execpolicy_amendment: ["git status"] }
+      })) {
+      return toolError("INVALID_ARGUMENT", "Structured approval answer was not translated.");
+    }
+    const response = { decision: args.decision_payload ?? args.decision };
+    const interaction = pendingInteraction(
+      "interaction-approval",
+      "item/commandExecution/requestApproval",
+      "command_approval",
+      { threadId: "thread-1", turnId: "turn-1", status: "answered", terminal: true }
+    );
+    interaction.response = response;
+    interaction.responseRedacted = false;
+    return toolSuccess({ ok: true, answered: true, interaction, response, responseRedacted: false });
+  }
+
+  const allowedKeys = new Set(["interaction_id", "answers"]);
+  if (Object.keys(args).some((key) => !allowedKeys.has(key))) {
+    return toolError("INVALID_ARGUMENT", "Answer contained unrestricted arguments.");
+  }
+  const interactionId = answerInteractionIdForScenario(scenario);
+  if (args.interaction_id !== interactionId) {
+    return toolError("INVALID_ARGUMENT", "Answer targeted a different interaction.");
+  }
+  if (!args.answers || typeof args.answers !== "object" || Array.isArray(args.answers)) {
+    return toolError("INVALID_ARGUMENT", "User-input answers must be an object.");
+  }
+  if (answeredInteractions.has(interactionId)) {
+    return toolError("PENDING_INTERACTION_UNAVAILABLE", "Pending interaction is no longer answerable.");
+  }
+  const expectedIds = answerQuestionsForScenario(scenario).map(({ id }) => id);
+  const suppliedIds = Object.keys(args.answers).sort();
+  if (JSON.stringify(suppliedIds) !== JSON.stringify([...expectedIds].sort())) {
+    return toolError("INVALID_ARGUMENT", "Answers did not target the current upstream question ids.");
+  }
+
+  // The upstream answer API has no client request id or duplicate-delivery
+  // key. An acknowledgement lost before the upstream side effect remains
+  // intentionally unresolved, so the consumer must not retry it.
+  if (uncertainAnswerScenario(scenario)) {
+    process.exit(23);
+  }
+
+  const response = {
+    answers: Object.fromEntries(Object.entries(args.answers).map(([questionId, value]) => [
+      questionId,
+      { answers: Array.isArray(value) ? value.map(String) : [String(value)] }
+    ]))
+  };
+  const appliedResponse = scenario === "answer-direct-mismatch" || scenario === "answer-lost-ack-conflict"
+    ? { answers: { "upstream-q-1": { answers: ["no"] } } }
+    : response;
+  const record = {
+    interactionId,
+    operationId: String(args.operation_id || "operation-1"),
+    response: appliedResponse
+  };
+  answeredInteractions.set(interactionId, record);
+  writeDurableIdempotencyState();
+
+  if (lostAnswerAckScenario(scenario)) {
+    process.exit(23);
+  }
+
+  return toolSuccess({
+    ok: true,
+    answered: true,
+    interaction: answeredInteraction(interactionId, appliedResponse),
+    response: appliedResponse,
+    responseRedacted: false
+  });
+}
+
+function answeredInteraction(interactionId, response) {
+  const operationId = [...operations.keys()][0] || "operation-1";
+  const interaction = pendingInteraction(
+    interactionId,
+    "item/tool/requestUserInput",
+    "user_input",
+    {
+      operationId,
+      threadId: "thread-1",
+      turnId: "turn-1",
+      prompt: "Proceed?",
+      availableDecisions: [],
+      questions: answerQuestionsForScenario(scenario),
+      status: "answered",
+      terminal: true
+    }
+  );
+  interaction.response = response;
+  interaction.responseRedacted = scenario === "answer-lost-ack-redacted"
+    || scenario === "answer-preanswered-redacted";
+  return interaction;
+}
+
+function answerQuestionsForScenario(value) {
+  if (value === "answer-multi") {
+    return [
+      { id: "upstream-q-1", question: "Proceed?", isSecret: false, options: ["yes", "no"] },
+      { id: "upstream-q-2", question: "Which?", isSecret: false, options: ["left", "right"] }
+    ];
+  }
+  return [{ id: "upstream-q-1", question: "Proceed?", isSecret: false, options: ["yes", "no"] }];
+}
+
+function answerCompletionScenario(value) {
+  return value === "answer-completed"
+    || value === "answer-lost-ack-after-upstream-completed";
+}
+
+function answerInteractionIdForScenario(value) {
+  if (value === "answer-unsupported" || value === "answer-approval") return "interaction-approval";
+  if (value === "answer-stale") return "interaction-stale";
+  if (value === "answer-next" && answeredInteractions.has("interaction-input")) return "interaction-next";
+  return "interaction-input";
+}
+
+function isAnswerScenario(value) {
+  return value.startsWith("answer-") || value === "lost-answer-ack";
+}
+
+function lostAnswerAckScenario(value) {
+  return value === "answer-lost-ack-after-upstream"
+    || value === "answer-lost-ack"
+    || value === "answer-lost-ack-conflict"
+    || value === "answer-lost-ack-redacted"
+    || value === "lost-answer-ack";
+}
+
+function uncertainAnswerScenario(value) {
+  return value === "answer-uncertain"
+    || value === "answer-lost-ack-before-upstream"
+    || value === "answer-lost-ack-uncertain";
+}
+
+const OPERATION_STATUSES = new Set([
+  "queued",
+  "starting_app_server",
+  "starting_thread",
+  "starting_review",
+  "starting_turn",
+  "accepted",
+  "started",
+  "running",
+  "first_message_received",
+  "waiting_for_approval",
+  "waiting_for_user_input",
+  "completed",
+  "failed",
+  "aborted",
+  "cancelled",
+  "canceled",
+  "interrupted",
+  "orphaned",
+  "unknown_after_app_server_exit"
+]);
+
+const STATUS_RESPONSE_VARIANTS = new Set([
+  "valid",
+  "client_request_mismatch",
+  "missing_operation_id"
+]);
+
+const configuredStatusSequence = parseStatusSequence(process.env.FAKE_CONTROL_PLANE_STATUS_SEQUENCE);
+const statusSequenceIndices = new Map();
+const configuredStatusResponseSequence = parseStatusResponseSequence(process.env.FAKE_CONTROL_PLANE_STATUS_RESPONSE_SEQUENCE);
+const statusResponseSequenceIndices = new Map();
+const pollRecommendedOverride = parseBoolean(process.env.FAKE_CONTROL_PLANE_POLL_RECOMMENDED);
+const recommendedPollAfterSecondsOverride = parseInteger(process.env.FAKE_CONTROL_PLANE_RECOMMENDED_POLL_AFTER_SECONDS);
+
+function configuredOperationStatus(operationId) {
+  if (configuredStatusSequence.length === 0) return undefined;
+  const index = statusSequenceIndices.get(operationId) || 0;
+  statusSequenceIndices.set(operationId, index + 1);
+  return configuredStatusSequence[Math.min(index, configuredStatusSequence.length - 1)];
+}
+
+function configuredOperationResponseVariant(operationId) {
+  if (configuredStatusResponseSequence.length === 0) return undefined;
+  const index = statusResponseSequenceIndices.get(operationId) || 0;
+  statusResponseSequenceIndices.set(operationId, index + 1);
+  return configuredStatusResponseSequence[Math.min(index, configuredStatusResponseSequence.length - 1)];
+}
+
+function operationWithStatus(operation, status, nextRecommendedAction) {
+  const waiting = status === "waiting_for_user_input" || status === "waiting_for_approval";
+  return {
+    ...operation,
+    threadId: waiting ? operation.threadId || "thread-1" : operation.threadId,
+    turnId: waiting ? operation.turnId || "turn-1" : operation.turnId,
+    status,
+    phase: status,
+    nextRecommendedAction: nextRecommendedAction ?? (status === "completed" ? "none" : "observe_operation"),
+    recommendedPollAfterSeconds: recommendedPollAfterSecondsOverride ?? operation.recommendedPollAfterSeconds,
+    pollRecommended: pollRecommendedOverride ?? status !== "completed"
+  };
+}
+
+function parseStatusSequence(value) {
+  if (!value) return [];
+  const sequence = value.split(",").map((status) => status.trim()).filter(Boolean);
+  return sequence.every((status) => OPERATION_STATUSES.has(status)) ? sequence : [];
+}
+
+function parseStatusResponseSequence(value) {
+  if (!value) return [];
+  const sequence = value.split(",").map((variant) => variant.trim()).filter(Boolean);
+  return sequence.every((variant) => STATUS_RESPONSE_VARIANTS.has(variant)) ? sequence : [];
+}
+
+function parseBoolean(value) {
+  if (value === "true") return true;
+  if (value === "false") return false;
+  return undefined;
+}
+
+function parseInteger(value) {
+  if (!value || !/^[0-9]+$/.test(value)) return undefined;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed <= 86_400 ? parsed : undefined;
+}
+
+function pendingInteractions(args) {
+  const operation = operations.get(args.operation_id) || operationFromCallLog(args.operation_id);
+  const operationId = scenario === "pending-stale-operation" ? "operation-stale" : args.operation_id;
+  const threadId = scenario === "pending-stale-thread" ? "thread-stale" : operation.threadId || "thread-1";
+  const turnId = scenario === "pending-stale-turn" ? "turn-stale" : operation.turnId || "turn-1";
+  const interactions = [
+    pendingInteraction("interaction-approval", "item/commandExecution/requestApproval", "command_approval", {
+      threadId: "thread-1",
+      turnId: "turn-1"
+    }),
+    pendingInteraction("interaction-input", "item/tool/requestUserInput", "user_input", {
+      threadId: "thread-1",
+      turnId: "turn-1",
+      prompt: "Choose an option.",
+      availableDecisions: [],
+      questions: [{ id: "q-1", question: "Proceed?", isSecret: false, options: ["yes", "no"] }]
+    })
+  ];
+  if (scenario === "projection-two-interactions") {
+    interactions.splice(0, interactions.length,
+      pendingInteraction("interaction-b", "item/tool/requestUserInput", "user_input", {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        prompt: "Second interaction.",
+        availableDecisions: [],
+        questions: [{ id: "upstream-b", question: "Second?", isSecret: false, options: ["b"] }]
+      }),
+      pendingInteraction("interaction-a", "item/tool/requestUserInput", "user_input", {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        prompt: "First interaction.",
+        availableDecisions: [],
+        questions: [{ id: "upstream-a", question: "First?", isSecret: false, options: ["a"] }]
+      })
+    );
+  }
+  if (scenario === "projection-different-interaction") {
+    interactions.splice(0, interactions.length,
+      pendingInteraction("interaction-c", "item/tool/requestUserInput", "user_input", {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        prompt: "Changed interaction.",
+        availableDecisions: [],
+        questions: [{ id: "upstream-c", question: "Changed?", isSecret: false, options: ["c"] }]
+      })
+    );
+  }
+  if (scenario === "projection-pending-empty") {
+    interactions.splice(0, interactions.length);
+  }
+  if (scenario === "projection-multi-question") {
+    interactions[1].questions = [
+      { id: "upstream-1", question: "One?", isSecret: false, options: ["yes", "no"] },
+      { id: "upstream-2", question: "Two?", isSecret: false, options: ["left", "right"] },
+      { id: "upstream-3", question: "Three?", isSecret: false, options: ["a", "b", "c"] }
+    ];
+  }
+  if (scenario === "projection-secret") {
+    interactions[1].questions = [{ id: "secret", question: "Secret?", isSecret: true, options: [] }];
+  }
+  if (scenario === "projection-too-many-questions") {
+    interactions[1].questions = [1, 2, 3, 4].map((index) => ({
+      id: `upstream-${index}`,
+      question: `Question ${index}?`,
+      isSecret: false,
+      options: []
+    }));
+  }
+  if (scenario === "projection-too-many-options") {
+    interactions[1].questions = [{
+      id: "upstream-options",
+      question: "Pick one.",
+      isSecret: false,
+      options: ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    }];
+  }
+  if (scenario === "projection-long-question") {
+    interactions[1].questions = [{
+      id: "upstream-long",
+      question: "x".repeat(2_001),
+      isSecret: false,
+      options: []
+    }];
+  }
+  if (scenario === "projection-missing-id") {
+    interactions[1].questions = [{ id: null, question: "Missing id?", isSecret: false, options: [] }];
+  }
+  if (scenario === "projection-approval") {
+    interactions.splice(0, interactions.length,
+      pendingInteraction("interaction-approval", "item/commandExecution/requestApproval", "command_approval", {
+        threadId: "thread-1",
+        turnId: "turn-1"
+      })
+    );
+  }
+  if (scenario === "pending-unrelated") {
+    interactions.push(pendingInteraction("interaction-foreign", "item/tool/requestUserInput", "user_input", {
+      operationId: "operation-foreign",
+      threadId: "foreign-thread",
+      turnId: "foreign-turn"
+    }));
+  }
+  if (scenario === "pending-ambiguous") {
+    interactions.push(pendingInteraction("interaction-input", "item/tool/requestUserInput", "user_input", {
+      threadId: "thread-1",
+      turnId: "turn-1",
+      prompt: "A conflicting duplicate.",
+      availableDecisions: [],
+      questions: [{ id: "q-1", question: "Different?", isSecret: false, options: ["yes", "no"] }]
+    }));
+  }
+  if (scenario === "pending-malformed") {
+    delete interactions[0].interactionId;
+  }
+  if (scenario === "pending-unsupported-type") {
+    interactions[0].kind = "unsupported_interaction";
+  }
+  if (scenario === "pending-opaque-turn-mismatch") {
+    interactions[0].turnId = "turn-opaque-stale";
+    interactions[0].turn_id = "turn-opaque-stale";
+  }
+  if (scenario.startsWith("projection-resolved-")) {
+    const resolvedStatus = scenario.slice("projection-resolved-".length);
+    const allowedResolved = new Set(["auto_declined", "expired", "failed", "orphaned_after_app_server_exit"]);
+    if (allowedResolved.has(resolvedStatus) && args.status === resolvedStatus) {
+      interactions.splice(0, interactions.length,
+        pendingInteraction("interaction-input", "item/tool/requestUserInput", "user_input", {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          prompt: "Choose an option.",
+          availableDecisions: [],
+          questions: [{ id: "q-1", question: "Proceed?", isSecret: false, options: ["yes", "no"] }],
+          status: resolvedStatus,
+          terminal: true
+        })
+      );
+    } else {
+      interactions.splice(0, interactions.length);
+    }
+  }
+  if (isAnswerScenario(scenario)) {
+    if (scenario === "answer-unsupported" || scenario === "answer-approval") {
+      interactions.splice(0, interactions.length,
+        pendingInteraction("interaction-approval", "item/commandExecution/requestApproval", "command_approval", {
+          threadId: "thread-1",
+          turnId: "turn-1"
+        })
+      );
+    } else {
+      interactions.splice(0, interactions.length,
+        pendingInteraction(answerInteractionIdForScenario(scenario), "item/tool/requestUserInput", "user_input", {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          prompt: "Proceed?",
+          availableDecisions: [],
+          questions: answerQuestionsForScenario(scenario)
+        })
+      );
+    }
+
+    const externalAnswered = scenario === "answer-preanswered-conflict"
+      ? {
+          interactionId: "interaction-input",
+          response: { answers: { "upstream-q-1": { answers: ["no"] } } }
+        }
+      : scenario === "answer-preanswered-redacted" || scenario === "answer-preanswered-exact-next"
+        ? {
+            interactionId: "interaction-input",
+            response: { answers: { "upstream-q-1": { answers: ["yes"] } } }
+          }
+        : undefined;
+    const answered = externalAnswered ?? answeredInteractions.get(answerInteractionIdForScenario(scenario));
+    if (args.status === "answered") {
+      interactions.splice(0, interactions.length, ...(answered
+        ? [answeredInteraction(answered.interactionId, answered.response)]
+        : []));
+    } else if (answered) {
+      if (scenario === "answer-next" || scenario === "answer-preanswered-exact-next") {
+        interactions.splice(0, interactions.length,
+          pendingInteraction("interaction-next", "item/tool/requestUserInput", "user_input", {
+            threadId: "thread-1",
+            turnId: "turn-1",
+            prompt: "Continue?",
+            availableDecisions: [],
+            questions: [{ id: "upstream-q-2", question: "Continue?", isSecret: false, options: ["yes", "no"] }]
+          })
+        );
+      } else if (answerCompletionScenario(scenario)) {
+        interactions.splice(0, interactions.length);
+      } else {
+        interactions.splice(0, interactions.length);
+      }
+    }
+    if (scenario === "answer-duplicate" && !answered && args.status !== "answered") {
+      interactions.push(pendingInteraction("interaction-input", "item/tool/requestUserInput", "user_input", {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        prompt: "Conflicting duplicate.",
+        availableDecisions: [],
+        questions: answerQuestionsForScenario(scenario)
+      }));
+    }
+  }
+  const response = {
+    ok: true,
+    operationId,
+    workflowId: null,
+    threadId,
+    turnId,
+    interactions,
+    returned_count: interactions.length,
+    returnedCount: interactions.length
+  };
+  return response;
+}
+
+function pendingInteraction(interactionId, method, kind, overrides = {}) {
+  const status = overrides.status ?? "pending";
+  return {
+    interaction_id: interactionId,
+    interactionId,
+    ...(overrides.operationId === undefined ? {} : { operationId: overrides.operationId }),
+    method,
+    kind,
+    thread_id: overrides.threadId ?? "thread-1",
+    threadId: overrides.threadId ?? "thread-1",
+    turn_id: overrides.turnId ?? "turn-1",
+    turnId: overrides.turnId ?? "turn-1",
+    status,
+    terminal: overrides.terminal ?? status !== "pending",
+    prompt: overrides.prompt ?? "Approve the command?",
+    availableDecisions: overrides.availableDecisions ?? [
+      { acceptWithExecpolicyAmendment: { execpolicy_amendment: [] } },
+      "decline"
+    ],
+    questions: overrides.questions ?? [],
+    additiveInteractionField: true
+  };
+}
+
+function validOperation(operationId, clientRequestId) {
+  const pendingBound = scenario.startsWith("pending-")
+    || scenario.startsWith("projection-")
+    || scenario.startsWith("approval-")
+    || isAnswerScenario(scenario)
+    || scenario === "operation-status-waiting_for_user_input";
+  return {
+    ok: true,
+    operationId,
+    clientRequestId,
+    operationType: "start_chat",
+    status: "queued",
+    phase: "queued",
+    projectId: "canonical-project",
+    chatId: null,
+    threadId: pendingBound ? "thread-1" : null,
+    turnId: pendingBound ? "turn-1" : null,
+    workflowId: null,
+    queueState: {
+      queueStatus: "queued",
+      queuedReason: "waiting_for_worker",
+      workerId: null,
+      additiveQueueField: true
+    },
+    nextRecommendedAction: "wait_for_worker_slot",
+    recommendedPollAfterSeconds: 2,
+    pollRecommended: true,
+    additiveOperationField: true
+  };
+}
+
+function toolSuccess(payload) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload
+  };
+}
+
+function commandAck(name, status = "queued") {
+  return toolSuccess({
+    ok: true,
+    commandId: `cmd-${name}`,
+    commandType: name,
+    status,
+    executionMode,
+    nextRecommendedAction: "poll_worker_command",
+    recommendedPollAfterSeconds: 2,
+    pollRecommended: true
+  });
+}
+
+const INTERRUPT_MODES = new Set(["ok", "unsupported", "timeout", "no-ack"]);
+const INTERRUPT_ACK_STATUSES = new Set(["queued", "completed", "failed"]);
+
+/**
+ * Bounded interrupt behavior: `ok` acknowledges as before, `unsupported` and
+ * `timeout` return upstream error envelopes, and `no-ack` throws so the call
+ * never produces a result at all.
+ */
+function interruptTurn(name) {
+  const mode = INTERRUPT_MODES.has(interruptMode) ? interruptMode : "ok";
+  if (mode === "no-ack") {
+    throw new Error("Fake interrupt transport produced no acknowledgement.");
+  }
+  if (mode === "unsupported") {
+    return toolError("INVALID_ARGUMENT", "Codex interrupt is unsupported for this operation.");
+  }
+  if (mode === "timeout") {
+    return toolError("CODEX_TIMEOUT", "Interrupt acknowledgement timed out.", true);
+  }
+  const onceStatus = INTERRUPT_ACK_STATUSES.has(interruptAckStatusOnce) ? interruptAckStatusOnce : undefined;
+  const everyStatus = INTERRUPT_ACK_STATUSES.has(interruptAckStatus) ? interruptAckStatus : undefined;
+  // The current call is already in the log, so a first call is exactly one.
+  const status = countCalls("codex_interrupt_turn") === 1 ? onceStatus ?? everyStatus : everyStatus;
+  return commandAck(name, status || "queued");
+}
+
+function toolError(code, message, retryable = false) {
+  const payload = { ok: false, error: { code, message, retryable } };
+  return {
+    isError: true,
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload
+  };
+}

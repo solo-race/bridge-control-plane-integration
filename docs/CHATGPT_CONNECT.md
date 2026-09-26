@@ -7,7 +7,7 @@ Use this guide after completing [SETUP.md](SETUP.md). For tunnel provider detail
 Primary quickstart:
 
 ```bash
-npm run connect
+pnpm run connect
 ```
 
 This starts the local MCP server and starts or reuses ngrok as the built-in convenience HTTPS tunnel. Copy the exact printed URL:
@@ -23,7 +23,7 @@ The random path token is guess-resistance only, not authentication. Anyone with 
 Advanced secure tunnel:
 
 ```bash
-npm run connect:secure
+pnpm run connect:secure
 ```
 
 This starts the local MCP server and OpenAI Secure MCP Tunnel. Use it for longer-lived or private connector setups when your ChatGPT workspace supports MCP tunnels. See [CONNECTION_OPTIONS.md](CONNECTION_OPTIONS.md) for setup details.
@@ -37,7 +37,7 @@ In ChatGPT:
 3. Open Advanced settings.
 4. Enable Developer Mode.
 5. Create a new app or connector.
-6. For `npm run connect`, set Connector URL to the exact public `/t/<random-token>/mcp` endpoint printed by the command. For Secure MCP Tunnel, choose Tunnel as the connection type and select or paste the `tunnel_...` id.
+6. For `pnpm run connect`, set Connector URL to the exact public `/t/<random-token>/mcp` endpoint printed by the command. For Secure MCP Tunnel, choose Tunnel as the connection type and select or paste the `tunnel_...` id.
 7. Create the connector.
 8. Verify the tool list appears.
 
@@ -52,7 +52,7 @@ ChatGPT supports two connection fields for custom MCP apps. Use the one that mat
 Use **Server URL** for the built-in ngrok flow:
 
 ```bash
-npm run connect
+pnpm run connect
 ```
 
 Paste the exact printed URL into the **Server URL** field:
@@ -68,7 +68,7 @@ https://<ngrok-host>/t/<random-token>/mcp
 Use **Tunnel** for OpenAI Secure MCP Tunnel:
 
 ```bash
-npm run connect:secure
+pnpm run connect:secure
 ```
 
 Paste or select the printed `tunnel_...` id in the **Tunnel ID** field.
@@ -101,17 +101,17 @@ When mutating tools are enabled, the ChatGPT host approval UI confirms write, va
 
 ## Connection Options
 
-- Built-in convenience tunnel: run `npm run connect` and paste the printed `/t/<random-token>/mcp` URL.
+- Built-in convenience tunnel: run `pnpm run connect` and paste the printed `/t/<random-token>/mcp` URL.
 - Manual tunnel provider: start the local server with an explicit token, expose port `8787` through your HTTPS tunnel or reverse proxy, and use `/t/<that-token>/mcp`.
-- Advanced secure tunnel: run `npm run connect:secure` and choose Tunnel as the connector connection type.
+- Advanced secure tunnel: run `pnpm run connect:secure` and choose Tunnel as the connector connection type.
 
 See [CONNECTION_OPTIONS.md](CONNECTION_OPTIONS.md) for provider setup, token details, and troubleshooting.
 
 ## Troubleshooting
 
-- The connector cannot connect through Secure MCP Tunnel: confirm `npm run connect:secure` is still running and the connector uses Tunnel.
+- The connector cannot connect through Secure MCP Tunnel: confirm `pnpm run connect:secure` is still running and the connector uses Tunnel.
 - The connector cannot connect through a public tunnel: confirm the local server and tunnel are still running.
 - The URL is rejected: confirm it starts with `https://` and, for public tunnel paths, exactly matches the current `/t/<token>/mcp` URL.
 - Tools look stale: refresh connector metadata after code or description changes.
-- No repositories are listed: run `npm run list`.
-- Config looks wrong: run `npm run check:config` or `npm run doctor`.
+- No repositories are listed: run `pnpm run list`.
+- Config looks wrong: run `pnpm run check:config` or `pnpm run doctor`.

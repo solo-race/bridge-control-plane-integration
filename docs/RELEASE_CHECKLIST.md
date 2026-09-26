@@ -21,20 +21,20 @@ package from GPT Repo MCP.
 Run from a clean checkout:
 
 ```bash
-npm ci
-npm run typecheck
-npm test
-npm run lint
-npm run check:public
-npm run verify:dist
-npm audit --omit=dev
-npm pack --dry-run
+pnpm install --frozen-lockfile
+pnpm run typecheck
+pnpm test
+pnpm run lint
+pnpm run check:public
+pnpm run verify:dist
+pnpm audit --prod
+pnpm pack --dry-run
 git diff --check
 ```
 
 Review any full-audit development advisory against
 [Dependency security](DEPENDENCY_SECURITY.md). Do not use
-`npm audit fix --force` as a release shortcut.
+`pnpm audit --fix` as a release shortcut.
 
 ## Security And Safety
 
@@ -72,7 +72,7 @@ Review any full-audit development advisory against
 
 - Treat npm publication as a separate explicit decision.
 - Verify package name, version, license, repository metadata, files, and
-  executable entries in the `npm pack --dry-run` output.
+  executable entries in the `pnpm pack --dry-run` output.
 - Confirm the package privacy setting is intentional before publishing.
 - Install the packed archive in a temporary directory and verify the CLI,
   build output, and server health check.

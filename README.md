@@ -64,8 +64,8 @@ automatic push, or automatic deployment.
 ```bash
 git clone https://github.com/CAHN91/gpt-repo-mcp.git
 cd gpt-repo-mcp
-npm install
-npm run build
+pnpm install
+pnpm run build
 cp config.example.json config.local.json
 ```
 
@@ -74,7 +74,7 @@ The copied starter config is valid and empty.
 ### 2. Approve a repository
 
 ```bash
-npm run add -- /path/to/your/repo
+pnpm run add -- /path/to/your/repo
 ```
 
 In an interactive terminal, choose `read`, `write`, or `ship`. For predictable
@@ -82,17 +82,17 @@ setup in scripts or CI-like terminals, provide an explicit `read`, `write`, or
 `ship` mode:
 
 ```bash
-npm run add -- /path/to/your/repo --mode read
-npm run add -- /path/to/your/repo --mode write
-npm run add -- /path/to/your/repo --mode ship
+pnpm run add -- /path/to/your/repo --mode read
+pnpm run add -- /path/to/your/repo --mode write
+pnpm run add -- /path/to/your/repo --mode ship
 ```
 
-The general command form is `npm run add -- <path> --mode <mode>`.
+The general command form is `pnpm run add -- <path> --mode <mode>`.
 
 ### 3. Connect ChatGPT
 
 ```bash
-npm run connect
+pnpm run connect
 ```
 
 Copy the printed MCP URL into ChatGPT Developer Mode connector settings, start
@@ -103,7 +103,7 @@ Use GPT Repo MCP. Which repositories can you access?
 ```
 
 New to ngrok? Follow [Install ngrok from zero](docs/SETUP.md#install-ngrok-from-zero).
-For the OpenAI Secure MCP Tunnel, use `npm run connect:secure` and follow the
+For the OpenAI Secure MCP Tunnel, use `pnpm run connect:secure` and follow the
 [connection guide](docs/CONNECTION_OPTIONS.md).
 
 ### Direct local tool invocation
@@ -198,6 +198,8 @@ through the whole loop. Specialist tools for transactional patchsets, work
 continuity, or reviewing externally executed agent work are used only when the
 task benefits from them.
 
+Queued external-agent execution is available through the optional [`run-codex-runner`](docs/SETUP.md#run-the-delegation-runner-daemon) local process. ChatGPT and GPT Repo MCP remain authoritative for task scope and review while that runner hands approved Delegation v3 work to an external Codex control plane. The public MCP server and its tools remain free of implementation-agent process ownership; detailed implementation steps live under `docs/plans/`.
+
 You normally do not need to select tools by name. The connector describes each
 tool to ChatGPT, and the server checks every request independently. See
 [Tools and workflows](docs/TOOL_SURFACE.md) when you want to understand the
@@ -221,14 +223,14 @@ For the full boundary, threat model, and approval behavior, read
 
 | Command | Purpose |
 | --- | --- |
-| `npm run add -- <path>` | Approve a repository and choose a permission mode |
-| `npm run add -- <path> --mode <mode>` | Add a repository with an explicit `read`, `write`, or `ship` mode |
-| `npm run list` | List approved repositories |
-| `npm run remove -- <repo_id>` | Remove an approved repository |
-| `npm run doctor` | Check configuration, scripts, tunnel state, port use, and Git state |
-| `npm run connect` | Start the server and built-in ngrok connection flow |
-| `npm run connect:secure` | Start the server with the OpenAI Secure MCP Tunnel |
-| `npm run check:config` | Validate local configuration |
+| `pnpm run add -- <path>` | Approve a repository and choose a permission mode |
+| `pnpm run add -- <path> --mode <mode>` | Add a repository with an explicit `read`, `write`, or `ship` mode |
+| `pnpm run list` | List approved repositories |
+| `pnpm run remove -- <repo_id>` | Remove an approved repository |
+| `pnpm run doctor` | Check configuration, scripts, tunnel state, port use, and Git state |
+| `pnpm run connect` | Start the server and built-in ngrok connection flow |
+| `pnpm run connect:secure` | Start the server with the OpenAI Secure MCP Tunnel |
+| `pnpm run check:config` | Validate local configuration |
 
 ## Documentation
 
@@ -254,17 +256,19 @@ See [Product principles](docs/PRODUCT.md), [Architecture](docs/ARCHITECTURE.md),
 [technical terminology](docs/GLOSSARY.md), and the
 [release checklist](docs/RELEASE_CHECKLIST.md).
 
+The current Codex Control Plane Adapter sequence is documented in `docs/plans/codex-control-plane-adapter-01-contract-client.md` through `docs/plans/codex-control-plane-adapter-09-resource-keys-concurrency.md`. Ordered child slices are indexed by their parent plans: [Stage 2 single-run consumer](docs/plans/codex-control-plane-adapter-02-single-run-consumer.md), [Stage 3 result verification](docs/plans/codex-control-plane-adapter-03-result-verification.md), [Stage 4 restart recovery/idempotency](docs/plans/codex-control-plane-adapter-04-restart-idempotency.md), [Stage 5 interaction bridge](docs/plans/codex-control-plane-adapter-05-interaction-bridge.md), [Stage 6 multi-repository runner daemon](docs/plans/codex-control-plane-adapter-06-multi-repo-daemon.md), and [Stage 7 timeout, cancellation, and degraded recovery](docs/plans/codex-control-plane-adapter-07-timeout-cancel-recovery.md).
+
 ## Requirements
 
 - Node.js 20 or newer
-- npm
+- pnpm
 - Git
 - An HTTPS tunnel such as ngrok, or the supported secure tunnel flow
 - ChatGPT with Developer Mode access
 
 ## Troubleshooting
 
-- **Unknown repository:** run `npm run list` and confirm the `repo_id`.
+- **Unknown repository:** run `pnpm run list` and confirm the `repo_id`.
 - **Write blocked:** ask ChatGPT to use `repo_policy_explain` for the repository and path.
 - **Connector URL changed:** restart the connection and update ChatGPT with the new URL.
 - **Tunnel returns 502:** confirm the local server is running, check `/health`, and restart the tunnel.

@@ -5,6 +5,11 @@ import { DEFAULT_WRITE_POLICY } from "../policies/write-defaults.js";
 
 const PositiveIntSchema = z.number().int().positive();
 
+/** Rejects path and identifier values that could smuggle extra lines or NUL bytes. */
+export function hasControlCharacters(value: string): boolean {
+  return value.includes("\u0000") || value.includes("\r") || value.includes("\n");
+}
+
 export const CodeIntelligenceConfigSchema = z.object({
   provider: z.literal("codebase_memory"),
   executable: z.string().min(1).refine(isAbsolute, "code_intelligence.executable must be an absolute path"),
@@ -73,10 +78,37 @@ export const LimitsConfigSchema = z.object({
   max_diff_bytes: PositiveIntSchema.optional()
 }).strict();
 
+const DelegationRunnerExecutableSchema = z.string().min(1).max(4096).refine(
+  (value) => !hasControlCharacters(value),
+  "delegation_runner.control_plane.executable must not contain NUL, CR, or LF"
+);
+
+const DelegationRunnerRepoIdSchema = z.string().min(1).max(200).refine(
+  (value) => !hasControlCharacters(value),
+  "delegation_runner.repos entries must not contain NUL, CR, or LF"
+);
+
+export const DelegationRunnerControlPlaneConfigSchema = z.object({
+  executable: DelegationRunnerExecutableSchema,
+  call_timeout_ms: z.number().int().min(1).max(300_000).optional()
+}).strict();
+
+export const DelegationRunnerConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  provider: z.enum(["codex_app_server"]).default("codex_app_server"),
+  repos: z.array(DelegationRunnerRepoIdSchema).default([]),
+  control_plane: DelegationRunnerControlPlaneConfigSchema.optional(),
+  scan_interval_ms: z.number().int().min(1_000).max(3_600_000).default(15_000),
+  poll_interval_ms: z.number().int().min(1_000).max(600_000).default(5_000),
+  heartbeat_interval_ms: z.number().int().min(1_000).max(600_000).default(30_000),
+  supervisor_stale_after_ms: z.number().int().min(2_000).max(3_600_000).default(120_000)
+}).strict();
+
 export const RepoReaderConfigSchema = z.object({
   repos: z.array(RepoConfigSchema).default([]),
   limits: LimitsConfigSchema.default({}),
-  code_intelligence: CodeIntelligenceConfigSchema.optional()
+  code_intelligence: CodeIntelligenceConfigSchema.optional(),
+  delegation_runner: DelegationRunnerConfigSchema.optional()
 }).strict();
 
 export type WritePolicyConfigDocument = z.input<typeof WritePolicyConfigSchema>;
@@ -93,7 +125,12 @@ export type RepoReaderConfig = {
   repos: RepoConfig[];
   limits: z.input<typeof LimitsConfigSchema>;
   code_intelligence?: z.input<typeof CodeIntelligenceConfigSchema>;
+  delegation_runner?: DelegationRunnerConfigDocument;
 };
+export type DelegationRunnerConfigDocument = z.input<typeof DelegationRunnerConfigSchema>;
+export type DelegationRunnerConfig = z.output<typeof DelegationRunnerConfigSchema>;
+/** Parsed project configuration with every schema default applied. */
+export type ValidatedRepoReaderConfig = z.output<typeof RepoReaderConfigSchema>;
 
 function migrateLegacyShipValidation(value: unknown): unknown {
   if (!isRecord(value) || Object.prototype.hasOwnProperty.call(value, "validation_enabled")) {

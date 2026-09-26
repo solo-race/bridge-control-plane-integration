@@ -390,17 +390,19 @@ function collectEmails(text, location, output) {
 async function installedLicenseRecords(candidate) {
   const nodeModules = join(candidate, "node_modules");
   if (!(await stat(nodeModules)).isDirectory()) {
-    throw new Error("Candidate node_modules is missing. Run npm ci --ignore-scripts before the security scan.");
+    throw new Error("Candidate node_modules is missing. Run pnpm install --frozen-lockfile --ignore-scripts before the security scan.");
   }
   const records = [];
   const visited = new Set();
 
   async function scanModules(directory) {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.name === ".bin") continue;
-      if (entry.name.startsWith("@")) {
+      if ((!entry.isDirectory() && !entry.isSymbolicLink()) || entry.name === ".bin" || entry.name === ".pnpm") continue;
+      if (entry.name.startsWith("@") && entry.isDirectory()) {
         for (const scoped of await readdir(join(directory, entry.name), { withFileTypes: true })) {
-          if (scoped.isDirectory()) await scanPackage(join(directory, entry.name, scoped.name));
+          if (scoped.isDirectory() || scoped.isSymbolicLink()) {
+            await scanPackage(join(directory, entry.name, scoped.name));
+          }
         }
       } else {
         await scanPackage(join(directory, entry.name));
@@ -437,32 +439,61 @@ async function installedLicenseRecords(candidate) {
 }
 
 async function auditCandidate(candidate, policy) {
-  const full = await npmAudit(candidate, []);
-  const production = await npmAudit(candidate, ["--omit=dev"]);
+  const full = await pnpmAudit(candidate, []);
+  const production = await pnpmAudit(candidate, ["--prod"]);
   return classifyAudit(full, production, policy);
 }
 
-async function npmAudit(candidate, extra) {
-  const result = await runAllowFailure("npm", [
+async function pnpmAudit(candidate, extra) {
+  const result = await runAllowFailure("pnpm", [
     "audit",
     "--json",
-    "--package-lock-only",
+
     ...extra
   ], candidate);
   if (![0, 1].includes(result.exitCode)) {
-    throw new Error(`npm audit failed with exit code ${result.exitCode}.`);
+    throw new Error(`pnpm audit failed with exit code ${result.exitCode}.`);
   }
   return JSON.parse(result.stdout);
 }
 
 function auditEntries(audit) {
-  const entries = Object.entries(audit.vulnerabilities ?? {}).map(([name, value]) => ({
-    package: name,
-    severity: value.severity,
-    direct: value.isDirect === true,
-    fix_available: Boolean(value.fixAvailable)
-  })).sort((left, right) => left.package.localeCompare(right.package));
+  const npmVulnerabilities = audit?.vulnerabilities;
+  const entries = npmVulnerabilities && typeof npmVulnerabilities === "object"
+    ? Object.entries(npmVulnerabilities).map(([name, value]) => ({
+        package: name,
+        severity: value.severity,
+        direct: value.isDirect === true,
+        fix_available: Boolean(value.fixAvailable)
+      }))
+    : pnpmAuditEntries(audit);
+
+  entries.sort((left, right) => left.package.localeCompare(right.package));
   return { total: entries.length, entries };
+}
+
+function pnpmAuditEntries(audit) {
+  const source = audit?.advisories && typeof audit.advisories === "object"
+    ? audit.advisories
+    : audit;
+  if (!source || typeof source !== "object" || Array.isArray(source)) return [];
+
+  return Object.entries(source).flatMap(([id, value]) => {
+    if (!value || typeof value !== "object" ||
+        typeof value.module_name !== "string" ||
+        typeof value.severity !== "string") {
+      return [];
+    }
+    const patchedVersions = typeof value.patched_versions === "string"
+      ? value.patched_versions.trim()
+      : "";
+    return [{
+      package: value.module_name || id,
+      severity: value.severity,
+      direct: false,
+      fix_available: patchedVersions !== "" && patchedVersions !== "<0.0.0"
+    }];
+  });
 }
 
 function validatePolicy(policy) {

@@ -39,6 +39,7 @@ export type DelegationRunRecord = {
   status_path: string;
   events_path: string;
   lock_path: string;
+  control_plane_path: string;
 };
 
 export type DelegationRunStoreOptions = {
@@ -134,7 +135,8 @@ export class DelegationRunStore {
       result_json_path: validateManifestArtifactPath(resultJsonPathValue, defaultPaths.result_json_path, "result_json_path"),
       status_path: defaultPaths.status_path,
       events_path: defaultPaths.events_path,
-      lock_path: defaultPaths.lock_path
+      lock_path: defaultPaths.lock_path,
+      control_plane_path: defaultPaths.control_plane_path
     };
   }
 
@@ -175,6 +177,31 @@ export class DelegationRunStore {
     }
   }
 
+  async readEvents(runId: string, repoId?: string): Promise<AgentRunnerEvent[]> {
+    const relativePath = runPaths(runId).events_path;
+    const raw = await readSafeRunArtifact(this.root, relativePath, MAX_EVENTS_BYTES);
+    if (raw === undefined || raw.length === 0) return [];
+
+    const events: AgentRunnerEvent[] = [];
+    for (const line of raw.split(/\r?\n/)) {
+      if (line.length === 0) continue;
+      try {
+        const event = AgentRunnerEventSchema.parse(JSON.parse(line));
+        if (event.run_id !== runId || repoId !== undefined && event.repo_id !== repoId) {
+          throw invalidArtifact(relativePath);
+        }
+        events.push(event);
+      } catch (error) {
+        if (error instanceof RepoReaderError) throw error;
+        if (error instanceof SyntaxError || error instanceof ZodError) {
+          throw invalidArtifact(relativePath);
+        }
+        throw error;
+      }
+    }
+    return events;
+  }
+
   async appendEvent(input: Omit<AgentRunnerEventInput, "schema_version" | "timestamp"> & { timestamp?: string; schema_version?: 1 }): Promise<AgentRunnerEvent> {
     const event = AgentRunnerEventSchema.parse({
       schema_version: 1,
@@ -200,6 +227,20 @@ export class DelegationRunStore {
       await handle.close();
     }
     return event;
+  }
+
+  async appendEventIfAbsent(
+    input: Omit<AgentRunnerEventInput, "schema_version" | "timestamp"> & { timestamp?: string; schema_version?: 1 }
+  ): Promise<AgentRunnerEvent> {
+    const existing = await this.readEvents(input.run_id, input.repo_id);
+    const matching = existing.filter((event) =>
+      event.repo_id === input.repo_id && event.run_id === input.run_id && event.event_type === input.event_type
+    );
+    if (matching.length > 1) {
+      throw invalidArtifact(runPaths(input.run_id).events_path);
+    }
+    if (matching.length === 1) return matching[0]!;
+    return this.appendEvent(input);
   }
 
 }
@@ -267,7 +308,8 @@ export function runPaths(runId: string) {
     manifest_path: `${runDir}/run.json`,
     status_path: `${runDir}/runner.status.json`,
     events_path: `${runDir}/runner.events.jsonl`,
-    lock_path: `${runDir}/runner.lock.json`
+    lock_path: `${runDir}/runner.lock.json`,
+    control_plane_path: `${runDir}/runner.control-plane.json`
   };
 }
 

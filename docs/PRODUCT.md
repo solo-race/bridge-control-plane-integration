@@ -67,9 +67,12 @@ call.
 
 ## External-Agent Work
 
-GPT Repo MCP can prepare bounded task artifacts and review results produced by
-an external implementation agent. It does not include, launch, authenticate,
-or control that agent.
+The public GPT Repo MCP server can prepare bounded task artifacts and review
+results produced by an external implementation agent. It does not include,
+launch, authenticate, or control that agent. The optional `run-codex-runner`
+process is a separate local component that hands approved queued work to the
+external Codex control plane; it does not move agent process ownership into the
+public MCP server.
 
 External-agent claims are treated as evidence rather than proof. The normal
 review, validation, and local-commit gates still apply to the real repository
