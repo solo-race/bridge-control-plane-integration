@@ -38,7 +38,18 @@ export class RootRegistry {
     const parsed = ConfigSchema.parse(config);
     const repos = [];
     for (const repo of parsed.repos) {
-      repos.push({ ...repo, root: await realpath(repo.root) });
+      let root: string;
+      try {
+        root = await realpath(repo.root);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(
+          `Failed to resolve repository root (repo_id="${repo.repo_id}", display_name="${repo.display_name}", root="${repo.root}"): ${message}. ` +
+          "Check that the configured root path exists and is accessible. For a WSL path, ensure WSL and the referenced distribution are running and accessible.",
+          { cause: error }
+        );
+      }
+      repos.push({ ...repo, root });
     }
     return new RootRegistry(repos, {
       max_files: parsed.limits.max_files ?? DEFAULT_LIMITS.max_files,
