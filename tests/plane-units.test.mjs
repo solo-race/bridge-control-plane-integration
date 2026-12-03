@@ -14,8 +14,8 @@ describe("plane user units", () => {
     const worker = units["gpt-repo-plane-worker.service"];
     const runner = units["gpt-repo-plane-runner.service"];
     for (const unit of [worker, runner]) {
-      expect(unit).toContain('EnvironmentFile="/home/user/.config/plane/runtime.env"');
-      expect(unit).toContain('WorkingDirectory="/home/user/repo with spaces"');
+      expect(unit).toContain("EnvironmentFile=/home/user/.config/plane/runtime.env");
+      expect(unit).toContain("WorkingDirectory=/home/user/repo with spaces");
       expect(unit).toContain("Restart=on-failure");
       expect(unit).toContain("ExecStartPre=");
       expect(unit).not.toContain("Requires=");

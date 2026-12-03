@@ -36,14 +36,24 @@ function quote(value, exec = false) {
   return '"' + (exec ? escaped.replaceAll("$", "$$") : escaped) + '"';
 }
 
+// These two directives consume one path, not an ExecStart-style argument
+// vector. Surrounding quotes would be treated as part of the path.
+function unitPath(value) {
+  if (/[\r\n\0]/.test(value)) throw new Error("Invalid newline in service configuration.");
+  if (!isAbsolute(value) || value !== value.trimEnd() || value.endsWith("\\")) {
+    throw new Error("Invalid absolute service path.");
+  }
+  return value.replaceAll("%", "%%");
+}
+
 export function renderPlaneUnits({ root, node, worker, config, envFile, path }) {
   const header = "[Unit]\n";
   const common = [
     "[Service]",
     "Type=exec",
-    "WorkingDirectory=" + quote(root),
+    "WorkingDirectory=" + unitPath(root),
     "Environment=" + quote("PATH=" + path),
-    "EnvironmentFile=" + quote(envFile),
+    "EnvironmentFile=" + unitPath(envFile),
     "ExecStartPre=" + [node, join(root, "scripts/plane.mjs"), "check-runtime"].map(x => quote(x, true)).join(" "),
     "Restart=on-failure",
     "RestartSec=5",
