@@ -132,8 +132,12 @@ export const DelegationValidationRequestV3Schema = z.object({
 export const DelegationRunnerV3Schema = z.object({
   mode: z.enum(["manual", "queued"]),
   requested_runner: AgentRunnerNameSchema.optional(),
-  max_runtime_ms: z.number().int().positive().optional()
+  max_runtime_ms: z.number().int().positive().optional(),
+  resume_from_run_id: AgentRunnerRunIdSchema.optional().describe("Explicit completed same-repository Codex app-server run whose thread will be continued.")
 }).strict().superRefine((value, context) => {
+  if (value.resume_from_run_id !== undefined && (value.mode !== "queued" || value.requested_runner !== "codex_app_server")) {
+    context.addIssue({ code: "custom", path: ["resume_from_run_id"], message: "Session continuation requires queued codex_app_server execution." });
+  }
   if (value.mode === "queued" && value.requested_runner === undefined) {
     context.addIssue({ code: "custom", path: ["requested_runner"], message: "queued mode requires requested_runner." });
   }
@@ -587,6 +591,9 @@ export type DelegationProductBindingV3 = z.infer<typeof DelegationProductBinding
 export type DelegationReviewRequirementV3 = z.infer<typeof DelegationReviewRequirementV3Schema>;
 
 function assertTaskCollectionsUnique(value: z.infer<typeof ProductTaskInputV3Schema> | z.infer<typeof TechnicalTaskInputV3Schema> | z.infer<typeof SecurityTaskInputV3Schema> | z.infer<typeof ProductTaskV3Schema> | z.infer<typeof TechnicalTaskV3Schema> | z.infer<typeof SecurityTaskV3Schema>, context: z.RefinementCtx): void {
+  if (value.run_id !== undefined && value.runner.resume_from_run_id === value.run_id) {
+    context.addIssue({ code: "custom", path: ["runner", "resume_from_run_id"], message: "A run cannot continue itself." });
+  }
   assertUniqueStrings(value.starting_points, context, ["starting_points"]);
   assertUniqueStrings(value.authorization_scope, context, ["authorization_scope"]);
   assertUniqueStrings(value.forbidden_paths, context, ["forbidden_paths"]);

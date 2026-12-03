@@ -179,3 +179,29 @@ For task payloads and operational examples, see
 [Write Workflows](WRITE_WORKFLOWS.md). For tool inputs and outputs, see
 [Tool Surface](TOOL_SURFACE.md). For service and authority boundaries, see
 [Architecture](ARCHITECTURE.md).
+
+## Explicit Codex session continuation
+
+A new Delegation v3 task may opt into continuing a completed or committed
+Codex app-server run in the same approved repository. In the new task's runner
+object, set:
+
+```json
+{
+  "mode": "queued",
+  "requested_runner": "codex_app_server",
+  "resume_from_run_id": "2026-09-19T072934Z-prior-run"
+}
+```
+
+Use `repo_agent_runs` to identify the actual completed run. This is optional;
+omitting the field preserves the new-thread behavior. The task must still
+supply the full current authorization and acceptance contract. The prior run
+must have a durable completed control-plane operation; the runner resolves its
+thread, checkpoints the exact target and uses `send_message` with
+`continue_thread` on a new operation and a new run ID. A failed/missing source,
+foreign project, or mismatched thread is an explicit failure, never a fallback
+to a new thread. Automatically generated corrective or scope-amendment tasks do
+not implicitly inherit this opt-in. A resumed conversation does not reopen a
+terminal run or restore an interrupted turn. The upstream Codex history and
+control-plane database must remain available across process restarts.

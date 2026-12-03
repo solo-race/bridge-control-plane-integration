@@ -606,7 +606,7 @@ export class DelegationV3LineageService {
       explicit_exclusions: parentTask.explicit_exclusions,
       technical_acceptance_criteria: parentTask.technical_acceptance_criteria,
       ...(parentTask.validation ? { validation: parentTask.validation } : {}),
-      runner: parentTask.runner,
+      runner: { mode: parentTask.runner.mode, ...(parentTask.runner.requested_runner === undefined ? {} : { requested_runner: parentTask.runner.requested_runner }), ...(parentTask.runner.max_runtime_ms === undefined ? {} : { max_runtime_ms: parentTask.runner.max_runtime_ms }) },
       lineage
     };
 

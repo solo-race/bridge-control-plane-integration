@@ -12,6 +12,7 @@ import {
   type AgentRunnerStatus
 } from "../src/delegation/artifact-contracts.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
+import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { RootRegistry } from "../src/services/root-registry.js";
@@ -30,6 +31,66 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer submitClaimed", () => {
+  test.each(["resume-completed", "resume-lost-ack"])("continues the exact completed thread with a separate durable run (%s)", async (scenario) => {
+    const fixture = await createFixture(scenario);
+    const repoId = "fixture";
+    const sourceId = "2026-08-28T130100Z-resume-source";
+    const runId = "2026-08-28T130101Z-resume-next";
+    const first = await claimRun(fixture, sourceId);
+    const original = await first.submitClaimed({ repoId, runId: sourceId });
+    if ("submissionStopReason" in original) throw new Error("Source submission unexpectedly stopped");
+    const stateStore = new ControlPlaneStateStore(fixture.root);
+    // Seed the local terminal evidence for this submission-focused test; the
+    // existing result-finalization suites cover the production terminal writer.
+    await stateStore.update(repoId, sourceId, { last_external_status: "completed" });
+    const runs = new DelegationRunStore(fixture.root);
+    await runs.writeStatus({
+      ...original.status, status: "completed", completed_at: new Date().toISOString(),
+      revision: original.status.revision + 1
+    });
+    await first.close();
+    const sourceBefore = await stateStore.read(repoId, sourceId);
+    const statusBefore = await runs.readStatus(sourceId);
+    await writeQueuedV3Run(fixture.root, runId, { runner: "codex_app_server", resume_from_run_id: sourceId });
+    let consumer = createConsumer(fixture);
+    await consumer.claim({ repoId, runId });
+    if (scenario === "resume-lost-ack") {
+      await expect(consumer.submitClaimed({ repoId, runId })).rejects.toBeDefined();
+      expect(await stateStore.read(repoId, runId)).toMatchObject({ operation_id: null, resume_thread_id: "thread-resume" });
+      await consumer.close();
+      consumer = createConsumer(fixture);
+      await consumer.reconcileSubmission({ repoId, runId });
+    } else {
+      await consumer.submitClaimed({ repoId, runId });
+    }
+    expect(await stateStore.read(repoId, runId)).toMatchObject({
+      operation_type: "send_message", resume_from_run_id: sourceId,
+      resume_thread_id: "thread-resume", operation_id: "operation-2",
+      client_request_id: "gpt-repo:fixture:" + runId
+    });
+    const calls = (await readCalls(fixture.callLogPath)).filter(({ name, args }) =>
+      name === "codex_submit_task" && args.client_request_id === "gpt-repo:fixture:" + runId);
+    expect(calls).toHaveLength(scenario === "resume-lost-ack" ? 2 : 1);
+    for (const call of calls) {
+      expect(call.args).toMatchObject({
+        operation_type: "send_message", thread_mode: "continue_thread", chat_id: "thread-resume"
+      });
+    }
+    expect(await stateStore.read(repoId, sourceId)).toEqual(sourceBefore);
+    expect(await runs.readStatus(sourceId)).toEqual(statusBefore);
+  });
+
+  test("rejects a nonterminal continuation source without dispatching a new thread", async () => {
+    const fixture = await createFixture();
+    const sourceId = "2026-08-28T130102Z-resume-not-completed";
+    const runId = "2026-08-28T130103Z-resume-invalid";
+    await writeAppServerRun(fixture.root, sourceId);
+    await writeQueuedV3Run(fixture.root, runId, { runner: "codex_app_server", resume_from_run_id: sourceId });
+    const consumer = createConsumer(fixture);
+    await consumer.claim({ repoId: "fixture", runId });
+    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).rejects.toMatchObject({ code: "RUNNER_POLICY_BLOCKED" });
+    expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task")).toHaveLength(0);
+  });
   test("C1 submits one start_chat new_thread with a stable request identity", async () => {
     const fixture = await createFixture();
     const runId = "2026-08-28T130000Z-submit-success";

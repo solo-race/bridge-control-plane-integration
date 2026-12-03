@@ -24,6 +24,7 @@ export const AgentRunnerNameSchema = z.enum([
 export const AgentRunnerMetadataSchema = z.object({
   mode: z.enum(["manual", "queued"]).default("manual"),
   requested_runner: AgentRunnerNameSchema.optional(),
+  resume_from_run_id: AgentRunnerRunIdSchema.optional(),
   auto_start: z.boolean().optional(),
   max_runtime_ms: z.number().int().positive().optional(),
   validation_profile: z.string().min(1).optional(),
@@ -367,7 +368,9 @@ export const AgentRunnerControlPlaneStateSchema = z.object({
   run_id: AgentRunnerRunIdSchema,
   provider: z.literal("codex_app_server"),
   client_request_id: BoundedControlPlaneIdentitySchema,
-  operation_type: z.literal("start_chat"),
+  operation_type: z.enum(["start_chat", "send_message"]),
+  resume_from_run_id: AgentRunnerRunIdSchema.optional(),
+  resume_thread_id: BoundedControlPlaneIdentitySchema.optional(),
   operation_id: BoundedControlPlaneIdentitySchema.nullable(),
   project_id: BoundedControlPlaneIdentitySchema.nullable(),
   last_external_status: ControlPlaneOperationStatusValueSchema.nullable(),
@@ -382,6 +385,12 @@ export const AgentRunnerControlPlaneStateSchema = z.object({
       path: ["client_request_id"],
       message: "Control-plane client_request_id does not match the repository and run identity."
     });
+  }
+  if (value.operation_type === "start_chat" ? value.resume_from_run_id !== undefined || value.resume_thread_id !== undefined
+    : value.resume_from_run_id === undefined || value.resume_from_run_id === value.run_id
+      || (value.operation_id !== null && value.resume_thread_id === undefined)
+      || (value.resume_thread_id !== undefined && value.project_id === null)) {
+    context.addIssue({ code: "custom", path: ["resume_from_run_id"], message: "Control-plane continuation identity is inconsistent." });
   }
   if (value.projection !== undefined && value.projection.operation_id !== value.operation_id) {
     context.addIssue({

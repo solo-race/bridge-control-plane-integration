@@ -1,6 +1,6 @@
 # Plane Runner — Ubuntu CLI and session continuity
 
-Status: Static implementation in progress; live acceptance pending.
+Status: Static implementation recorded on this branch; automated and live acceptance pending.
 
 Base: main 43c9232. Dot's access to the existing Ubuntu MCP bridge is already verified by the operator and is not part of this work.
 

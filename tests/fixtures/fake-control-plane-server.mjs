@@ -151,6 +151,9 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
         return toolSuccess(malformed);
       }
       const operation = operations.get(args.operation_id) || operationFromCallLog(args.operation_id);
+      if (["resume-completed", "resume-lost-ack"].includes(scenario) && operation.operationId === "operation-1") {
+        return toolSuccess(operationWithStatus({ ...operation, threadId: "thread-resume", chatId: "thread-resume", turnId: "turn-source" }, "completed"));
+      }
       if (scenario === "status-client-request-mismatch") {
         return toolSuccess({ ...operation, clientRequestId: "gpt-repo:foreign:2026-08-28T140000Z-foreign" });
       }
@@ -221,6 +224,7 @@ function submit(args) {
   const allowedKeys = new Set([
     "operation_type",
     "thread_mode",
+    "chat_id",
     "client_request_id",
     "project_id",
     "cwd",
@@ -230,7 +234,9 @@ function submit(args) {
   if (Object.keys(args).some((key) => !allowedKeys.has(key))) {
     return toolError("INVALID_ARGUMENT", "Submit contained unrestricted arguments.");
   }
-  if (args.operation_type !== "start_chat" || args.thread_mode !== "new_thread") {
+  const resume = args.operation_type === "send_message" && args.thread_mode === "continue_thread" && typeof args.chat_id === "string";
+  const newThread = args.operation_type === "start_chat" && args.thread_mode === "new_thread" && args.chat_id === undefined;
+  if (!resume && !newThread) {
     return toolError("INVALID_ARGUMENT", "Submit operation semantics were invalid.");
   }
   if (args.project_id !== args.cwd || typeof args.project_id !== "string") {
@@ -252,6 +258,7 @@ function submit(args) {
   if (!operation) {
     operationSequence += 1;
     operation = validOperation(`operation-${operationSequence}`, identity);
+    if (resume) Object.assign(operation, { operationType: "send_message", threadId: args.chat_id, chatId: args.chat_id });
     if (scenario === "malformed-submit") delete operation.clientRequestId;
     if (scenario === "submit-project-mismatch" || scenario === "submit-lost-ack-project-mismatch") {
       operation.projectId = "foreign-project";
@@ -259,7 +266,7 @@ function submit(args) {
     operations.set(operation.operationId, operation);
     writeDurableIdempotencyState();
   }
-  if (lostAckScenario(scenario) && !lostAckEmitted) {
+  if ((lostAckScenario(scenario) || (scenario === "resume-lost-ack" && resume)) && !lostAckEmitted) {
     lostAckEmitted = true;
     writeDurableIdempotencyState();
     process.exit(23);

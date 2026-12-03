@@ -22,6 +22,7 @@ import {
   type CancelIntentRecord
 } from "../delegation/cancel-intent-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
+import { readCompletedResumeSource } from "../delegation/resume-source.js";
 import { DelegationInteractionStore } from "../delegation/interaction-store.js";
 import {
   DelegationRunStore,
@@ -199,6 +200,8 @@ type SubmittedOperationBinding = {
   operationId: string;
   clientRequestId: string;
   projectId: string;
+  operationType: AgentRunnerControlPlaneState["operation_type"];
+  resumeThreadId?: string;
   completionRecorded: boolean;
 };
 
@@ -666,6 +669,7 @@ export class DelegationConsumer {
     const stateStore = new ControlPlaneStateStore(selected.root);
     const attemptStore = this.attemptsFor(selected.root);
     let state = await stateStore.read(selected.repoId, selected.runId);
+    if (state !== undefined) assertSubmissionMode(selected, state);
     const attempt = await attemptStore.read(selected.repoId, selected.runId);
     if (attempt !== undefined) {
       assertStartAttempt(attempt, selected.repoId, selected.runId);
@@ -703,7 +707,8 @@ export class DelegationConsumer {
     if (state === undefined && allowSubmit) {
       state = await stateStore.create({
         repo_id: selected.repoId,
-        run_id: selected.runId
+        run_id: selected.runId,
+        ...(selected.run.runner.resume_from_run_id === undefined ? {} : { resume_from_run_id: selected.run.runner.resume_from_run_id })
       });
     }
 
@@ -758,14 +763,34 @@ export class DelegationConsumer {
       if (state === undefined) {
         throw controlPlaneBindingMissing();
       }
+      if (state.resume_from_run_id !== undefined) {
+        if (state.resume_thread_id === undefined) {
+          const source = await readCompletedResumeSource(selected.root, selected.repoId, selected.runId, state.resume_from_run_id);
+          const prior = await readBoundOperation(adapter, bindingFromState(source));
+          if (prior.status !== "completed" || prior.threadId === null || prior.projectId !== preflight.projectId) {
+            throw policyBlocked("invalid_resume_source", "The completed source operation has no matching resumable Codex thread.");
+          }
+          // Checkpoint the exact target before submission. Lost acknowledgments
+          // retry the same operation request and thread, never a new thread.
+          state = await stateStore.update({
+            repo_id: selected.repoId,
+            run_id: selected.runId,
+            project_id: preflight.projectId,
+            resume_thread_id: prior.threadId
+          });
+        }
+        if (state.project_id !== preflight.projectId || state.resume_thread_id === undefined) {
+          throw controlPlaneResponseInvalid("project_identity");
+        }
+      }
       await attemptStore.beginStart(
         selected.repoId,
         selected.runId,
         status.started_at ?? undefined
       );
 
-      const operation = await adapter.submit(selected.runId);
-      assertSubmittedOperation(operation, selected.repoId, selected.runId, preflight.projectId);
+      const operation = await adapter.submit(selected.runId, state.resume_thread_id);
+      assertSubmittedOperation(operation, selected.repoId, selected.runId, preflight.projectId, state);
       // The upstream answered with the operation it created, which is exactly
       // the evidence a recovery episode was waiting for.
       await this.settleRecoveryEpisode(selected, operation.status);
@@ -1264,6 +1289,7 @@ export class DelegationConsumer {
 
     const selected = await this.select(input);
     const persisted = await new ControlPlaneStateStore(selected.root).read(selected.repoId, selected.runId);
+    if (persisted !== undefined) assertSubmissionMode(selected, persisted);
     const binding = persisted === undefined || persisted.operation_id === null
       ? this.submittedOperationBindings.get(key)
       : bindingFromState(persisted);
@@ -2560,19 +2586,31 @@ function bindingFromState(
     operationId: state.operation_id,
     clientRequestId: state.client_request_id,
     projectId,
+    operationType: state.operation_type,
+    ...(state.resume_thread_id === undefined ? {} : { resumeThreadId: state.resume_thread_id }),
     completionRecorded: false
   };
+}
+
+function assertSubmissionMode(selected: EligibleDelegationRun, state: AgentRunnerControlPlaneState): void {
+  const source = selected.run.runner.resume_from_run_id;
+  if (state.resume_from_run_id !== source
+    || state.operation_type !== (source === undefined ? "start_chat" : "send_message")) {
+    throw controlPlaneOperationIdentityInvalid();
+  }
 }
 
 function assertSubmittedOperation(
   operation: ControlPlaneOperation,
   repoId: string,
   runId: string,
-  projectId: string
+  projectId: string,
+  state: AgentRunnerControlPlaneState
 ): asserts operation is ControlPlaneOperation & { projectId: string } {
   if (
     operation.clientRequestId !== `gpt-repo:${repoId}:${runId}`
-    || operation.operationType !== "start_chat"
+    || operation.operationType !== state.operation_type
+    || (state.resume_thread_id !== undefined && operation.threadId !== state.resume_thread_id)
     || operation.operationId.length === 0
     || operation.projectId === null
     || operation.projectId !== projectId
@@ -2607,7 +2645,8 @@ async function readBoundOperation(
   const operation = await adapter.getStatus(binding.operationId);
   if (
     operation.clientRequestId !== binding.clientRequestId
-    || operation.operationType !== "start_chat"
+    || operation.operationType !== binding.operationType
+    || (binding.resumeThreadId !== undefined && operation.threadId !== binding.resumeThreadId)
     || operation.projectId === null
     || operation.projectId !== binding.projectId
   ) {
