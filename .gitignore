@@ -30,6 +30,7 @@ playwright-report/
 config.local.json
 *.local.json
 *.local.json.*
+secrets*
 
 # OS and editor files
 .DS_Store

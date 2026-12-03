@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
@@ -14,8 +13,8 @@ import { AgentRunsService } from "../src/services/agent-runs-service.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+import { createFakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
 
-const fixturePath = fileURLToPath(new URL("./fixtures/fake-control-plane-server.mjs", import.meta.url));
 const consumers: DelegationConsumer[] = [];
 const tempRoots: string[] = [];
 
@@ -148,7 +147,7 @@ describe("DelegationConsumer question projection", () => {
       events: await readFile(join(fixture.root, paths.events_path), "utf8")
     };
     await first.close();
-    await setScenario(fixture.executablePath, "projection-pending-empty");
+    await fixture.setScenario("projection-pending-empty");
 
     const restarted = await restartConsumer(fixture);
     await expect(restarted.reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
@@ -171,7 +170,7 @@ describe("DelegationConsumer question projection", () => {
     const paths = runPaths(runId);
     const beforeQuestion = await readFile(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json"), "utf8");
     await first.close();
-    await setScenario(fixture.executablePath, "projection-different-interaction");
+    await fixture.setScenario("projection-different-interaction");
 
     const restarted = await restartConsumer(fixture);
     await expect(restarted.reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
@@ -189,7 +188,7 @@ describe("DelegationConsumer question projection", () => {
     const paths = runPaths(runId);
     const firstQuestion = await readFile(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json"), "utf8");
     await first.close();
-    await setScenario(fixture.executablePath, "operation-status-running");
+    await fixture.setScenario("operation-status-running");
 
     const restarted = await restartConsumer(fixture);
     const recovered = await restarted.reconcileSubmission({ repoId: "fixture", runId });
@@ -206,7 +205,7 @@ describe("DelegationConsumer question projection", () => {
     });
     expect((await readControlPlaneState(fixture.root, runId))?.last_external_status).toBe("waiting_for_user_input");
 
-    await setScenario(fixture.executablePath, "projection-different-interaction");
+    await fixture.setScenario("projection-different-interaction");
     const next = await restarted.reconcileSubmission({ repoId: "fixture", runId });
 
     expect(next.status.status).toBe("awaiting_input");
@@ -231,7 +230,7 @@ describe("DelegationConsumer question projection", () => {
     await first.observeAndMapSubmitted({ repoId: "fixture", runId });
     const paths = runPaths(runId);
     await first.close();
-    await setScenario(fixture.executablePath, `operation-status-${status}`);
+    await fixture.setScenario(`operation-status-${status}`);
 
     const restarted = await restartConsumer(fixture);
     await expect(restarted.reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
@@ -260,7 +259,7 @@ describe("DelegationConsumer question projection", () => {
     await first.observeAndMapSubmitted({ repoId: "fixture", runId });
     const paths = runPaths(runId);
     await first.close();
-    await setScenario(fixture.executablePath, `projection-resolved-${resolvedStatus}`);
+    await fixture.setScenario(`projection-resolved-${resolvedStatus}`);
 
     const restarted = await restartConsumer(fixture);
     await expect(restarted.reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
@@ -292,7 +291,7 @@ describe("DelegationConsumer question projection", () => {
       events: await readFile(join(fixture.root, paths.events_path), "utf8")
     };
     await first.close();
-    await setScenario(fixture.executablePath, "broken-health");
+    await fixture.setScenario("broken-health");
 
     const restarted = await restartConsumer(fixture);
     await expect(restarted.reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
@@ -591,28 +590,14 @@ describe("DelegationConsumer question projection", () => {
   });
 });
 
-async function createFixture(scenario: string): Promise<{
-  root: string;
-  registry: RootRegistry;
-  executablePath: string;
-}> {
+async function createFixture(scenario: string) {
   const tempRoot = await mkdtemp(join(tmpdir(), "delegation-consumer-projection-"));
   tempRoots.push(tempRoot);
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });
   const registry = await RootRegistry.fromConfig({ repos: [{ repo_id: "fixture", display_name: "Projection fixture", root }] });
-  const executablePath = join(tempRoot, `fake-control-plane-${scenario}.cmd`);
-  const callLogPath = join(tempRoot, `fake-control-plane-${scenario}.calls.jsonl`);
-  const launchLogPath = join(tempRoot, `fake-control-plane-${scenario}.launches`);
-  const script = [
-    "@echo off",
-    `set "FAKE_CONTROL_PLANE_SCENARIO=${scenario}"`,
-    `set "FAKE_CONTROL_PLANE_CALL_LOG=${callLogPath}"`,
-    `set "FAKE_CONTROL_PLANE_LAUNCH_LOG=${launchLogPath}"`,
-    `"${process.execPath}" "${fixturePath}"`
-  ].join("\r\n");
-  await writeFile(executablePath, `${script}\r\n`, "utf8");
-  return { root, registry, executablePath };
+  const { executablePath, setScenario } = await createFakeControlPlane({ directory: tempRoot, scenario });
+  return { root, registry, executablePath, setScenario };
 }
 
 async function submit(fixture: { root: string; registry: RootRegistry; executablePath: string }, runId: string): Promise<DelegationConsumer> {
@@ -634,15 +619,6 @@ async function restartConsumer(fixture: { registry: RootRegistry; executablePath
   });
   consumers.push(consumer);
   return consumer;
-}
-
-async function setScenario(executablePath: string, scenario: string): Promise<void> {
-  const script = await readFile(executablePath, "utf8");
-  await writeFile(
-    executablePath,
-    script.replace(/FAKE_CONTROL_PLANE_SCENARIO=[^\r\n"]+/, `FAKE_CONTROL_PLANE_SCENARIO=${scenario}`),
-    "utf8"
-  );
 }
 
 async function readEvents(root: string, runId: string): Promise<Array<{ event_type: string }>> {

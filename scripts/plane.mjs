@@ -33,7 +33,7 @@ function requireSuccess(code) {
 function quote(value, exec = false) {
   if (/[\r\n\0]/.test(value)) throw new Error("Invalid newline in service configuration.");
   const escaped = value.replaceAll("%", "%%").replaceAll("\\", "\\\\").replaceAll('"', '\\"');
-  return '"' + (exec ? escaped.replaceAll("$", "$$") : escaped) + '"';
+  return '"' + (exec ? escaped.replaceAll("$", () => "$$") : escaped) + '"';
 }
 
 // These two directives consume one path, not an ExecStart-style argument
