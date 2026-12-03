@@ -68,7 +68,7 @@ export class CodexControlPlaneAdapter {
     return response;
   }
 
-  async submit(runId: string, resumeThreadId?: string): Promise<ControlPlaneOperation> {
+  async submit(runId: string, resumeThreadId?: string, threadName?: string): Promise<ControlPlaneOperation> {
     const root = this.requireApprovedRoot();
     const identity = controlPlaneClientRequestId(this.repoId, runId);
     const promptPath = runPaths(runId).prompt_path;
@@ -77,7 +77,9 @@ export class CodexControlPlaneAdapter {
     const response = await this.callAndParse("codex_submit_task", {
       operation_type: operationType,
       thread_mode: resumeThreadId === undefined ? "new_thread" : "continue_thread",
-      ...(resumeThreadId === undefined ? {} : { chat_id: parseId(resumeThreadId, "chat_id") }),
+      ...(resumeThreadId === undefined
+        ? (threadName === undefined ? {} : { title: threadName })
+        : { chat_id: parseId(resumeThreadId, "chat_id") }),
       client_request_id: identity,
       project_id: root,
       cwd: root,

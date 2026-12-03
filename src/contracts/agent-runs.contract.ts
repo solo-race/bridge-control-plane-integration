@@ -102,6 +102,8 @@ export const AgentRunSummarySchema = z.object({
   run_id: AgentRunnerRunIdSchema,
   revision: z.number().int().nonnegative().optional(),
   title: z.string().max(160).optional(),
+  thread_name: z.string().min(1).max(200).optional()
+    .describe("Creation name assigned to the Codex thread, for selecting it in codex resume. Omitted when the name is not known."),
   manifest_version: z.number().int().positive(),
   runner: AgentRunnerMetadataSchema,
   effective_status: AgentRunEffectiveStatusSchema,

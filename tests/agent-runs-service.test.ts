@@ -4,19 +4,47 @@ import { describe, expect, test } from "vitest";
 import { DelegationAttemptStore as AgentRunnerAttemptStore } from "../src/delegation/attempt-store.js";
 import { DelegationInteractionStore as AgentRunnerInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationRunStore as AgentRunnerRunStore } from "../src/delegation/run-store.js";
+import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationSupervisorStore as AgentRunnerSupervisorStore } from "../src/delegation/supervisor-store.js";
 import { AgentRunsInputSchema, AgentRunsResultSchema } from "../src/contracts/agent-runs.contract.js";
 import { RepoReaderError } from "../src/runtime/errors.js";
 import { AgentRunsService, type AgentRunsServiceOptions } from "../src/services/agent-runs-service.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
-import { runnerStatusBinding } from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerStatusBinding, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const RUN_A = "2026-07-13T090000Z-manual-task";
 const RUN_B = "2026-07-13T100000Z-queued-task";
 const RUN_C = "2026-07-13T110000Z-latest-task";
 
 describe("AgentRunsService", () => {
+  test("reports the assigned Codex thread name without exposing private thread ids", async () => {
+    const fixture = await createRepoFixture();
+    const threadName = "SQLite migration [2026-07-13 10:00:00Z]";
+    await writeQueuedV3Run(fixture.root, RUN_B, { runner: "codex_app_server" });
+    const state = new ControlPlaneStateStore(fixture.root);
+    await state.create({
+      repo_id: "fixture", run_id: RUN_B, thread_name: threadName,
+      operation_id: "operation-private", project_id: "project-private", last_external_status: "queued"
+    });
+    expect((await service(fixture.root).read({ repo_id: "fixture", run_id: RUN_B })).run?.thread_name).toBeUndefined();
+    await state.update("fixture", RUN_B, { last_external_status: "completed" });
+    await writeQueuedV3Run(fixture.root, RUN_C, {
+      runner: "codex_app_server", resume_from_run_id: RUN_B
+    });
+    await state.create({
+      repo_id: "fixture", run_id: RUN_C, resume_from_run_id: RUN_B,
+      resume_thread_id: "private-resume-thread", thread_name: threadName,
+      operation_id: "operation-continuation", project_id: "project-private", last_external_status: "queued"
+    });
+    const detail = await service(fixture.root).read({ repo_id: "fixture", run_id: RUN_C });
+    expect(detail.run?.thread_name).toBe(threadName);
+    expect(detail.run?.runner.resume_from_run_id).toBe(RUN_B);
+    const list = await service(fixture.root).read({ repo_id: "fixture" });
+    expect(list.runs?.filter(run => [RUN_B, RUN_C].includes(run.run_id)).map(run => run.thread_name)).toEqual([threadName, threadName]);
+    expect(JSON.stringify(list)).not.toContain("private-resume-thread");
+    expect(JSON.stringify(detail)).not.toContain("private-resume-thread");
+  });
   test("returns an empty bounded list when no runs exist", async () => {
     const fixture = await createRepoFixture();
 

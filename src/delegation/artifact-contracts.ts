@@ -371,6 +371,7 @@ export const AgentRunnerControlPlaneStateSchema = z.object({
   operation_type: z.enum(["start_chat", "send_message"]),
   resume_from_run_id: AgentRunnerRunIdSchema.optional(),
   resume_thread_id: BoundedControlPlaneIdentitySchema.optional(),
+  thread_name: z.string().min(1).max(200).refine((value) => !/[\x00-\x1f\x7f]/.test(value)).optional(),
   operation_id: BoundedControlPlaneIdentitySchema.nullable(),
   project_id: BoundedControlPlaneIdentitySchema.nullable(),
   last_external_status: ControlPlaneOperationStatusValueSchema.nullable(),

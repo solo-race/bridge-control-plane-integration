@@ -50,6 +50,7 @@ describe("DelegationConsumer submitClaimed", () => {
     });
     await first.close();
     const sourceBefore = await stateStore.read(repoId, sourceId);
+    expect(sourceBefore?.thread_name).toEqual(expect.stringContaining("[2026-08-28 13:01:00Z]"));
     const statusBefore = await runs.readStatus(sourceId);
     await writeQueuedV3Run(fixture.root, runId, { runner: "codex_app_server", resume_from_run_id: sourceId });
     let consumer = createConsumer(fixture);
@@ -66,6 +67,7 @@ describe("DelegationConsumer submitClaimed", () => {
     expect(await stateStore.read(repoId, runId)).toMatchObject({
       operation_type: "send_message", resume_from_run_id: sourceId,
       resume_thread_id: "thread-resume", operation_id: "operation-2",
+      thread_name: sourceBefore?.thread_name,
       client_request_id: "gpt-repo:fixture:" + runId
     });
     const calls = (await readCalls(fixture.callLogPath)).filter(({ name, args }) =>
@@ -75,6 +77,7 @@ describe("DelegationConsumer submitClaimed", () => {
       expect(call.args).toMatchObject({
         operation_type: "send_message", thread_mode: "continue_thread", chat_id: "thread-resume"
       });
+      expect(call.args).not.toHaveProperty("title");
     }
     expect(await stateStore.read(repoId, sourceId)).toEqual(sourceBefore);
     expect(await runs.readStatus(sourceId)).toEqual(statusBefore);
@@ -154,7 +157,7 @@ describe("DelegationConsumer submitClaimed", () => {
   test("C3 sends the canonical root and exact prompt-reference message", async () => {
     const fixture = await createFixture();
     const runId = "2026-08-28T130002Z-submit-arguments";
-    await writeAppServerRun(fixture.root, runId);
+    const manifest = await writeAppServerRun(fixture.root, runId);
     const consumer = createConsumer(fixture);
 
     await consumer.claim({ repoId: "fixture", runId });
@@ -186,6 +189,7 @@ describe("DelegationConsumer submitClaimed", () => {
       project_id: canonicalRoot,
       cwd: canonicalRoot,
       agent_id: "gpt-repo:fixture",
+      title: manifest.title + " [2026-08-28 13:00:02Z]",
       message: expectedMessage
     });
     expect(expectedMessage).not.toContain(prompt);

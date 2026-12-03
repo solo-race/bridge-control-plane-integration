@@ -205,3 +205,13 @@ to a new thread. Automatically generated corrective or scope-amendment tasks do
 not implicitly inherit this opt-in. A resumed conversation does not reopen a
 terminal run or restore an interrupted turn. The upstream Codex history and
 control-plane database must remain available across process restarts.
+
+New Codex threads are assigned a human-readable name from the task title and
+UTC run timestamp, e.g. `SQLite migration [2026-07-13 10:00:00Z]`. The runner
+passes this name as the upstream `start_chat` title and retains it in its
+private checkpoint. `repo_agent_runs` returns the optional `thread_name` in
+both list and detail results once the named thread is known to exist. Select
+that name in the local `codex resume` picker. Continuations retain the original
+creation name; they do not rename the thread. Existing runs without a recorded
+name omit the field. Manual renaming in Codex is not synchronized back into
+this creation-name record. No raw upstream thread id is exposed.

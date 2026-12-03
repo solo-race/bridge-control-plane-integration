@@ -39,7 +39,7 @@ type ControlPlaneUpdateMutexHandle = {
 
 type ControlPlaneMutableFields = Pick<
   AgentRunnerControlPlaneState,
-  "operation_id" | "project_id" | "last_external_status" | "projection" | "resume_thread_id"
+  "operation_id" | "project_id" | "last_external_status" | "projection" | "resume_thread_id" | "thread_name"
 >;
 
 export type ControlPlaneStateCreateInput = Partial<ControlPlaneMutableFields> & {
@@ -227,6 +227,7 @@ export class ControlPlaneStateStore {
       operation_type: input.operation_type ?? (input.resume_from_run_id === undefined ? "start_chat" : "send_message"),
       ...(input.resume_from_run_id === undefined ? {} : { resume_from_run_id: input.resume_from_run_id }),
       ...(input.resume_thread_id === undefined ? {} : { resume_thread_id: input.resume_thread_id }),
+      ...(input.thread_name === undefined ? {} : { thread_name: input.thread_name }),
       operation_id: input.operation_id ?? null,
       project_id: input.project_id ?? null,
       last_external_status: input.last_external_status ?? null,
@@ -670,6 +671,9 @@ function assertMonotonicBinding(
   if (current.resume_thread_id !== undefined && (next.resume_thread_id !== current.resume_thread_id || next.project_id !== current.project_id)) {
     throw invalidState("Control-plane continuation thread and project cannot change.");
   }
+  if (current.thread_name !== undefined && next.thread_name !== current.thread_name) {
+    throw invalidState("The assigned thread name cannot change.");
+  }
   if (!isMonotonicProjection(current.projection, next.projection)) {
     throw invalidState("Control-plane projection binding cannot be cleared or changed.");
   }
@@ -689,6 +693,9 @@ function assertSubmissionBindingTransition(
   }
   if (current.resume_thread_id !== undefined && (next.resume_thread_id !== current.resume_thread_id || next.project_id !== current.project_id)) {
     throw invalidState("Control-plane continuation thread and project cannot change.");
+  }
+  if (current.thread_name !== undefined && next.thread_name !== current.thread_name) {
+    throw invalidState("The assigned thread name cannot change.");
   }
   if (!isMonotonicProjection(current.projection, next.projection)) {
     throw invalidState("Control-plane projection binding cannot be cleared or changed.");
@@ -730,7 +737,8 @@ function pickMutableFields(input: ControlPlaneStateUpdateInput): Partial<Control
     ...(input.project_id === undefined ? {} : { project_id: input.project_id }),
     ...(input.last_external_status === undefined ? {} : { last_external_status: input.last_external_status }),
     ...(input.projection === undefined ? {} : { projection: input.projection }),
-    ...(input.resume_thread_id === undefined ? {} : { resume_thread_id: input.resume_thread_id })
+    ...(input.resume_thread_id === undefined ? {} : { resume_thread_id: input.resume_thread_id }),
+    ...(input.thread_name === undefined ? {} : { thread_name: input.thread_name })
   };
 }
 
@@ -747,6 +755,7 @@ const CREATE_FIELDS = new Set([
   "operation_type",
   "resume_from_run_id",
   "resume_thread_id",
+  "thread_name",
   "operation_id",
   "project_id",
   "last_external_status",
@@ -764,6 +773,7 @@ const UPDATE_FIELDS = new Set([
   "operation_type",
   "resume_from_run_id",
   "resume_thread_id",
+  "thread_name",
   "operation_id",
   "project_id",
   "last_external_status",

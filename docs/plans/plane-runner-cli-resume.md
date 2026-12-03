@@ -11,3 +11,8 @@ Base: main 43c9232. Dot's access to the existing Ubuntu MCP bridge is already ve
 3. Run targeted and regression tests, typecheck, lint and build. On Ubuntu, prove a completed task, a worker/runner restart with the same runtime paths, then a new task on the same thread with a different run/operation ID. Verify the new task follows its own prompt and scope. Missing or invalid source must not fall back to a new thread.
 
 No changes to Dot, public shell/process-management tools, upstream runtime, concurrent scheduling, auto-commit or push.
+
+Additional usability acceptance: new threads get an explicit readable name at
+creation; the name is persisted across retries and exposed by `repo_agent_runs`
+without exposing private upstream identities. A resumed run retains the source
+thread name. Verify the name appears in the real local `codex resume` picker.

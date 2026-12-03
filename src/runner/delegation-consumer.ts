@@ -46,6 +46,7 @@ import {
 } from "../delegation/runtime-accounting.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { RootRegistry } from "../services/root-registry.js";
 import { AgentRunRuntimeReader } from "../services/agent-run-runtime-reader.js";
 import { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
@@ -708,7 +709,9 @@ export class DelegationConsumer {
       state = await stateStore.create({
         repo_id: selected.repoId,
         run_id: selected.runId,
-        ...(selected.run.runner.resume_from_run_id === undefined ? {} : { resume_from_run_id: selected.run.runner.resume_from_run_id })
+        ...(selected.run.runner.resume_from_run_id === undefined
+          ? { thread_name: generatedThreadName(selected.run.manifest.title, selected.runId) }
+          : { resume_from_run_id: selected.run.runner.resume_from_run_id })
       });
     }
 
@@ -776,7 +779,8 @@ export class DelegationConsumer {
             repo_id: selected.repoId,
             run_id: selected.runId,
             project_id: preflight.projectId,
-            resume_thread_id: prior.threadId
+            resume_thread_id: prior.threadId,
+            ...(source.thread_name === undefined ? {} : { thread_name: source.thread_name })
           });
         }
         if (state.project_id !== preflight.projectId || state.resume_thread_id === undefined) {
@@ -789,7 +793,7 @@ export class DelegationConsumer {
         status.started_at ?? undefined
       );
 
-      const operation = await adapter.submit(selected.runId, state.resume_thread_id);
+      const operation = await adapter.submit(selected.runId, state.resume_thread_id, state.thread_name);
       assertSubmittedOperation(operation, selected.repoId, selected.runId, preflight.projectId, state);
       // The upstream answered with the operation it created, which is exactly
       // the evidence a recovery episode was waiting for.
@@ -2590,6 +2594,12 @@ function bindingFromState(
     ...(state.resume_thread_id === undefined ? {} : { resumeThreadId: state.resume_thread_id }),
     completionRecorded: false
   };
+}
+
+function generatedThreadName(title: string | undefined, runId: string): string {
+  const safeTitle = redactSensitiveText(title ?? "").replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 160);
+  const timestamp = runId.slice(0, 10) + " " + runId.slice(11, 13) + ":" + runId.slice(13, 15) + ":" + runId.slice(15, 17) + "Z";
+  return (safeTitle || "Delegation task") + " [" + timestamp + "]";
 }
 
 function assertSubmissionMode(selected: EligibleDelegationRun, state: AgentRunnerControlPlaneState): void {

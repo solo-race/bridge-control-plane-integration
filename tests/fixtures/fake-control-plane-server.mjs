@@ -229,6 +229,7 @@ function submit(args) {
     "project_id",
     "cwd",
     "agent_id",
+    "title",
     "message"
   ]);
   if (Object.keys(args).some((key) => !allowedKeys.has(key))) {
@@ -236,7 +237,7 @@ function submit(args) {
   }
   const resume = args.operation_type === "send_message" && args.thread_mode === "continue_thread" && typeof args.chat_id === "string";
   const newThread = args.operation_type === "start_chat" && args.thread_mode === "new_thread" && args.chat_id === undefined;
-  if (!resume && !newThread) {
+  if ((resume && args.title !== undefined) || (args.title !== undefined && typeof args.title !== "string") || (!resume && !newThread)) {
     return toolError("INVALID_ARGUMENT", "Submit operation semantics were invalid.");
   }
   if (args.project_id !== args.cwd || typeof args.project_id !== "string") {
