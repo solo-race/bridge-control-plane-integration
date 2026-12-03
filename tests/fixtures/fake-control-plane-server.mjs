@@ -13,6 +13,7 @@ const scenario = scenarioFilePath && existsSync(scenarioFilePath)
   : process.env.FAKE_CONTROL_PLANE_SCENARIO || "valid";
 const executionMode = process.env.CODEX_MCP_EXECUTION_MODE;
 const launchLogPath = process.env.FAKE_CONTROL_PLANE_LAUNCH_LOG;
+const environmentLogPath = process.env.FAKE_CONTROL_PLANE_ENVIRONMENT_LOG;
 const callLogPath = process.env.FAKE_CONTROL_PLANE_CALL_LOG;
 const idempotencyStatePath = process.env.FAKE_CONTROL_PLANE_IDEMPOTENCY_STATE;
 const interruptMode = process.env.FAKE_CONTROL_PLANE_INTERRUPT_MODE;
@@ -27,6 +28,14 @@ let operationSequence = durableIdempotency.operationSequence;
 let lostAckEmitted = durableIdempotency.lostAckEmitted;
 
 if (launchLogPath) appendFileSync(launchLogPath, `${process.pid}\n`, "utf8");
+if (environmentLogPath) {
+  const environment = {
+    executionMode,
+    permissionMode: process.env.CODEX_MCP_PERMISSION_MODE ?? null,
+    instructionsFile: process.env.CODEX_MCP_INSTRUCTIONS_FILE ?? null
+  };
+  writeFileSync(environmentLogPath, `${JSON.stringify(environment)}\n`, "utf8");
+}
 
 const stableTools = [
   "codex_health_summary",

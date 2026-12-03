@@ -264,7 +264,13 @@ Behavior worth knowing before you start it:
   silently preferred.
 - The control-plane executable path must be absolute. MCP client mode and the
   inherited environment allowlist are fixed in code: no shell, command array,
-  arbitrary root, or environment dictionary is configurable.
+  arbitrary root, or environment dictionary is configurable. The runner always
+  forces `CODEX_MCP_EXECUTION_MODE=client`, and `CODEX_MCP_PERMISSION_MODE` is
+  part of that inherited allowlist, so `CODEX_MCP_PERMISSION_MODE=inherit` in
+  the runner's own environment reaches the MCP client it starts and lets Codex
+  resolve permissions from the task working directory, Codex configuration, and
+  session history. Set the same value for the worker, and switch modes only
+  after pending work is finished.
 - Configuration is read once at startup; restart the process to apply changes.
 - One logical operation runs at a time. A run that parks on a structured
   question keeps its place until you answer it with `repo_write_agent_reply`;
@@ -310,8 +316,9 @@ state paths as your existing foreground setup.
 2. Create a private systemd environment file (outside Git), using the exact
    values from your working worker/client setup. At minimum set absolute
    `CODEX_HOME` and `CODEX_MCP_STATE_DB`; include the existing
-   `CODEX_ALLOWED_ROOTS`, registry/config paths, Codex binary and any other
-   required runtime settings. Use systemd EnvironmentFile syntax, not shell
+   `CODEX_ALLOWED_ROOTS`, registry/config paths, Codex binary, and
+   `CODEX_MCP_PERMISSION_MODE=inherit` when your setup uses permission
+   inheritance. Use systemd EnvironmentFile syntax, not shell
    commands. Do not create a new state database merely to install the services.
    Keep this file owner-readable only.
 3. Stop any previously started foreground worker/runner after their current
