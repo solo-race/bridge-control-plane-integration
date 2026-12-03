@@ -297,6 +297,55 @@ Behavior worth knowing before you start it:
   questions, the supervisor view, and `repo_write_agent_reply` keep working while
   all execution stays in the separate local process.
 
+
+### Ubuntu: short local service commands
+
+The optional Linux `scripts/plane.mjs` helper installs two independent
+systemd user services. It does not start, stop, or enable anything during
+installation. Use an already configured control-plane worker and the same
+state paths as your existing foreground setup.
+
+1. Build the checkout with `pnpm run build`. Enable `delegation_runner` in
+   the existing repo config, including the absolute control-plane client executable.
+2. Create a private systemd environment file (outside Git), using the exact
+   values from your working worker/client setup. At minimum set absolute
+   `CODEX_HOME` and `CODEX_MCP_STATE_DB`; include the existing
+   `CODEX_ALLOWED_ROOTS`, registry/config paths, Codex binary and any other
+   required runtime settings. Use systemd EnvironmentFile syntax, not shell
+   commands. Do not create a new state database merely to install the services.
+   Keep this file owner-readable only.
+3. Stop any previously started foreground worker/runner after their current
+   work is finished. Run `node scripts/plane.mjs install /absolute/path/to/runtime.env`
+   once from the checked-out repository. The worker must be on PATH (or set
+   `GPT_REPO_PLANE_WORKER` to its installed absolute executable path).
+   The config comes from `GPT_REPO_CONFIG`, its legacy alias, or the checkout's
+   `config.local.json`. The installer links `~/.local/bin/plane`; ensure that
+   directory is on your shell PATH.
+
+Daily commands:
+
+| Command | Effect |
+| --- | --- |
+| `plane start` | Start worker, then runner |
+| `plane stop` | Stop runner, then worker |
+| `plane status` | Inspect both systemd units |
+| `plane logs` | Read the last 100 combined journal entries |
+| `plane enable` / `plane disable` | Enable/disable login startup, without changing current runtime state |
+
+These are user services, not system-wide services. For startup without a login
+session, explicitly configure user lingering if desired. Use
+`repo_agent_runs` for application-level runner/worker readiness; systemd's
+active state only describes the process. Stopping the worker can interrupt a
+live Codex turn; it is not a pause/resume operation. Stop the runner alone
+with `systemctl --user stop gpt-repo-plane-runner.service` when you need to
+leave the worker and active operation running. To remove the integration, stop
+and disable both units, remove the two unit files and the owned `plane` symlink,
+then run `systemctl --user daemon-reload`. Keep the shared environment and
+state database unless intentionally retiring that runtime.
+
+The Ubuntu service recipe requires real systemd/worker smoke validation;
+it does not close the existing Windows Task Scheduler acceptance gate.
+
 ### Record A Stop Request For One Run
 
 `pnpm run build` also produces `dist/cli/run-codex-cancel.js`. It records durable
