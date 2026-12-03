@@ -793,7 +793,10 @@ export class DelegationConsumer {
         status.started_at ?? undefined
       );
 
-      const operation = await adapter.submit(selected.runId, state.resume_thread_id, state.thread_name);
+      const operation = await adapter.submit(selected.runId, {
+        resumeThreadId: state.resume_thread_id,
+        threadName: state.thread_name
+      });
       assertSubmittedOperation(operation, selected.repoId, selected.runId, preflight.projectId, state);
       // The upstream answered with the operation it created, which is exactly
       // the evidence a recovery episode was waiting for.

@@ -68,18 +68,19 @@ export class CodexControlPlaneAdapter {
     return response;
   }
 
-  async submit(runId: string, resumeThreadId?: string, threadName?: string): Promise<ControlPlaneOperation> {
+  async submit(
+    runId: string,
+    { resumeThreadId, threadName }: { resumeThreadId?: string; threadName?: string } = {}
+  ): Promise<ControlPlaneOperation> {
     const root = this.requireApprovedRoot();
     const identity = controlPlaneClientRequestId(this.repoId, runId);
     const promptPath = runPaths(runId).prompt_path;
     const message = `Read and execute ${promptPath} as the authoritative task contract. Do not broaden its authorization or completion contract.`;
-    const operationType = resumeThreadId === undefined ? "start_chat" : "send_message";
+    const request = resumeThreadId === undefined
+      ? { operation_type: "start_chat", thread_mode: "new_thread", title: threadName }
+      : { operation_type: "send_message", thread_mode: "continue_thread", chat_id: parseId(resumeThreadId, "chat_id") };
     const response = await this.callAndParse("codex_submit_task", {
-      operation_type: operationType,
-      thread_mode: resumeThreadId === undefined ? "new_thread" : "continue_thread",
-      ...(resumeThreadId === undefined
-        ? (threadName === undefined ? {} : { title: threadName })
-        : { chat_id: parseId(resumeThreadId, "chat_id") }),
+      ...request,
       client_request_id: identity,
       project_id: root,
       cwd: root,
@@ -87,8 +88,8 @@ export class CodexControlPlaneAdapter {
       message
     }, ControlPlaneOperationResponseSchema);
     if (response.clientRequestId !== identity) throw malformedResponse("codex_submit_task", ["clientRequestId"]);
-    if (response.operationType !== operationType) throw malformedResponse("codex_submit_task", ["operationType"]);
-    if (resumeThreadId !== undefined && response.threadId !== resumeThreadId) {
+    if (response.operationType !== request.operation_type) throw malformedResponse("codex_submit_task", ["operationType"]);
+    if (request.chat_id !== undefined && response.threadId !== request.chat_id) {
       throw malformedResponse("codex_submit_task", ["threadId"]);
     }
     return response;

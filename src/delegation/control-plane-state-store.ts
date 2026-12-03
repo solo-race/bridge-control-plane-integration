@@ -615,9 +615,6 @@ function validateUpdateInput(input: ControlPlaneStateUpdateInput): void {
   if (input.provider !== undefined && input.provider !== "codex_app_server") {
     throw invalidState("Control-plane provider is immutable and must be codex_app_server.");
   }
-  if (input.operation_type !== undefined && input.operation_type !== "start_chat" && input.operation_type !== "send_message") {
-    throw invalidState("Control-plane operation type is invalid.");
-  }
   if (input.schema_version !== undefined && input.schema_version !== 1) {
     throw invalidState("Control-plane schema version is immutable.");
   }
@@ -668,15 +665,7 @@ function assertMonotonicBinding(
   if (!isMonotonicNullableBinding(current.project_id, next.project_id)) {
     throw invalidState("Control-plane project_id cannot be cleared or changed.");
   }
-  if (current.resume_thread_id !== undefined && (next.resume_thread_id !== current.resume_thread_id || next.project_id !== current.project_id)) {
-    throw invalidState("Control-plane continuation thread and project cannot change.");
-  }
-  if (current.thread_name !== undefined && next.thread_name !== current.thread_name) {
-    throw invalidState("The assigned thread name cannot change.");
-  }
-  if (!isMonotonicProjection(current.projection, next.projection)) {
-    throw invalidState("Control-plane projection binding cannot be cleared or changed.");
-  }
+  assertThreadAndProjectionBindings(current, next);
 }
 
 function assertSubmissionBindingTransition(
@@ -691,6 +680,13 @@ function assertSubmissionBindingTransition(
   ) {
     throw invalidState("Control-plane submission binding is not an exact unbound-to-bound transition.");
   }
+  assertThreadAndProjectionBindings(current, next);
+}
+
+function assertThreadAndProjectionBindings(
+  current: AgentRunnerControlPlaneState,
+  next: AgentRunnerControlPlaneState
+): void {
   if (current.resume_thread_id !== undefined && (next.resume_thread_id !== current.resume_thread_id || next.project_id !== current.project_id)) {
     throw invalidState("Control-plane continuation thread and project cannot change.");
   }

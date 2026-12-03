@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { spawnSync } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, readlinkSync, lstatSync, symlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, lstatSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import process from "node:process";
@@ -123,17 +123,25 @@ function install(envPath) {
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
+  const missing = [];
   for (const [name, content] of Object.entries(rendered)) {
     const target = join(unitDir, name);
-    if (existsSync(target) && readFileSync(target, "utf8") !== content) {
+    let existing;
+    try {
+      existing = readFileSync(target, "utf8");
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      missing.push([target, content]);
+      continue;
+    }
+    if (existing !== content) {
       throw new Error("Existing unit differs: " + target + ". Inspect and remove/update it explicitly.");
     }
   }
   mkdirSync(unitDir, { recursive: true });
   mkdirSync(dirname(cli), { recursive: true });
-  for (const [name, content] of Object.entries(rendered)) {
-    const target = join(unitDir, name);
-    if (!existsSync(target)) writeFileSync(target, content, { flag: "wx" });
+  for (const [target, content] of missing) {
+    writeFileSync(target, content, { flag: "wx" });
   }
   try {
     symlinkSync(source, cli);
@@ -179,12 +187,8 @@ export function planeMain(args) {
   }
 }
 
-if (process.argv[1] && (() => {
-  const entry = resolve(process.argv[1]);
-  return entry === fileURLToPath(import.meta.url)
-    || (existsSync(entry) && lstatSync(entry).isSymbolicLink()
-      && resolve(dirname(entry), readlinkSync(entry)) === fileURLToPath(import.meta.url));
-})()) {
+const entry = process.argv[1];
+if (entry && existsSync(entry) && realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url))) {
   try {
     process.exitCode = planeMain(process.argv.slice(2));
   } catch (error) {
