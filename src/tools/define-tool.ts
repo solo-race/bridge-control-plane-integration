@@ -1,8 +1,23 @@
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RuntimeContext } from "../runtime/context.js";
 import type { ToolDefinition } from "./tool-definition.js";
 
-export function registerCatalogTool(server: McpServer, context: RuntimeContext, tool: ToolDefinition): void {
+type CatalogToolConfig = {
+  title: string;
+  description: string;
+  inputSchema: ToolDefinition["inputSchema"]["shape"];
+  outputSchema: ToolDefinition["outputSchema"]["shape"];
+  annotations: ToolDefinition["annotations"];
+};
+
+export type CatalogToolRegistrar = {
+  registerTool(
+    name: string,
+    config: CatalogToolConfig,
+    handler: (args: unknown) => ReturnType<ToolDefinition["handler"]>
+  ): unknown;
+};
+
+export function registerCatalogTool(server: CatalogToolRegistrar, context: RuntimeContext, tool: ToolDefinition): void {
   server.registerTool(
     tool.name,
     {

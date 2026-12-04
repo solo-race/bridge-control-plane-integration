@@ -23,9 +23,13 @@ const publicPathToken = process.env.GPT_REPO_PUBLIC_PATH_TOKEN ?? process.env.RE
 const maxSessions = readBoundedInteger("GPT_REPO_MAX_SESSIONS", 100, 1, 1_000);
 const sessionIdleTtlMs = readBoundedInteger("GPT_REPO_SESSION_IDLE_TTL_MS", 30 * 60_000, 1_000, 24 * 60 * 60_000);
 const httpMode = resolveHttpMode(process.env);
+const MCP_REQUEST_BODY_LIMIT = 2 * 1024 * 1024;
 const SHUTDOWN_GRACE_MS = 1_000;
 
 const context: RuntimeContext = await createRuntimeContext(configPath);
+const statelessHttp = httpMode === "stateless"
+  ? (await import("./runtime/stateless-mcp.js")).createStatelessMcpHttp(context, MCP_REQUEST_BODY_LIMIT)
+  : undefined;
 
 const app = express();
 app.use((req, res, next) => {
@@ -37,7 +41,7 @@ app.use((req, res, next) => {
   }
   next();
 });
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: MCP_REQUEST_BODY_LIMIT }));
 
 const transports = new TransportSessionStore<StreamableHTTPServerTransport>({
   maxSessions,
@@ -115,9 +119,9 @@ app.post(mcpRoutePatterns, async (req: Request, res: Response) => {
     let reservation: SessionReservation<StreamableHTTPServerTransport> | undefined;
     let errorCategory: McpRequestErrorCategory = "internal";
     try {
-      if (httpMode === "stateless") {
-        errorCategory = "server_initialization";
-        await handleStatelessPost(req, res);
+      if (statelessHttp) {
+        errorCategory = "transport_request";
+        await statelessHttp.post(req, res, req.body);
         return;
       }
       if (typeof sessionId === "string") {
@@ -302,7 +306,7 @@ async function shutdown(): Promise<void> {
   });
   const forceClose = setTimeout(() => httpServer.closeAllConnections(), SHUTDOWN_GRACE_MS);
   try {
-    await Promise.all([listenerClosed, transports.closeAll()]);
+    await Promise.all([listenerClosed, transports.closeAll(), statelessHttp?.close()]);
   } finally {
     clearTimeout(forceClose);
   }
@@ -319,26 +323,6 @@ function resolveHttpMode(env: NodeJS.ProcessEnv): HttpMode {
     throw new Error("GPT_REPO_HTTP_MODE must be either stateful or stateless.");
   }
   return raw;
-}
-
-async function handleStatelessPost(req: Request, res: Response): Promise<void> {
-  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-  const server = createMcpServer(context);
-  let closed = false;
-  const close = async (): Promise<void> => {
-    if (closed) return;
-    closed = true;
-    await Promise.allSettled([transport.close(), server.close()]);
-  };
-  res.once("finish", () => { void close(); });
-  res.once("close", () => { void close(); });
-  try {
-    await server.connect(transport);
-    await transport.handleRequest(req, res, req.body);
-  } catch (error) {
-    await close();
-    throw error;
-  }
 }
 
 function sendStatelessMethodNotAllowed(res: Response): void {

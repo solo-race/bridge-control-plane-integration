@@ -10,6 +10,8 @@ import { resolveServerHost } from "../src/runtime/network-boundary.js";
 
 const children = new Set<ChildProcess>();
 const LEGACY_PROTOCOL_VERSION = "2025-03-26";
+// A synthetic client speaking the 2026-07-28 specification, not a connector trace.
+const MODERN_PROTOCOL_VERSION = "2026-07-28";
 // Starting the source server (including tsx transforms) is slow on mobile PRoot.
 const STARTUP_TIMEOUT_MS = 15_000;
 
@@ -93,6 +95,77 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     await waitForHealth(server);
 
     await expectLegacyToolFlow(server.port, false);
+  });
+
+  test("serves the same tool catalog through modern stateless and legacy MCP", { timeout: 45_000 }, async () => {
+    const legacy = await startServer();
+    await waitForHealth(legacy);
+    const statefulTools = await expectLegacyToolFlow(legacy.port, true);
+    await stopChild(legacy.child);
+
+    const stateless = await startServer({ GPT_REPO_HTTP_MODE: "stateless" });
+    await waitForHealth(stateless);
+
+    // Discovery is offered but it is not a prerequisite for calls or listing.
+    const listed = await postModernMcp(stateless.port, { id: 2, method: "tools/list" });
+    expect(listed.headers.get("mcp-session-id")).toBeNull();
+    const modernTools = await readToolsList(listed);
+
+    const called = await postModernMcp(stateless.port, {
+      id: 3,
+      method: "tools/call",
+      params: { name: "repo_list_roots", arguments: {} }
+    });
+    expect(called.status).toBe(200);
+    expect(called.headers.get("mcp-session-id")).toBeNull();
+    expect(await readMcpResponse(called)).toMatchObject({
+      id: 3,
+      result: { resultType: "complete", structuredContent: { repos: [] } }
+    });
+
+    const discovered = await postModernMcp(stateless.port, { id: 1, method: "server/discover" });
+    expect(discovered.status).toBe(200);
+    expect(discovered.headers.get("mcp-session-id")).toBeNull();
+    expect(await readMcpResponse(discovered)).toMatchObject({
+      id: 1,
+      result: {
+        supportedVersions: [MODERN_PROTOCOL_VERSION],
+        capabilities: { tools: expect.any(Object) },
+        instructions: expect.any(String),
+        _meta: { "io.modelcontextprotocol/serverInfo": { name: "gpt-repo-mcp", version: "0.1.0" } }
+      }
+    });
+
+    expect(await expectLegacyToolFlow(stateless.port, false)).toEqual(modernTools);
+    const expectedTools = statefulTools.map((tool) => {
+      const expected = withoutSchemaDialect(tool);
+      // v1 explicitly advertises the legacy default; v2 does not use that field.
+      expect(expected.execution).toEqual({ taskSupport: "forbidden" });
+      delete expected.execution;
+      return expected;
+    });
+    expect(modernTools.map(withoutSchemaDialect)).toEqual(expectedTools);
+  });
+
+  test("rejects unsupported modern versions and inconsistent version headers", async () => {
+    const server = await startServer({ GPT_REPO_HTTP_MODE: "stateless" });
+    await waitForHealth(server);
+
+    const unsupportedVersion = "2099-01-01";
+    const unsupported = await postModernMcp(server.port, { id: 1, method: "server/discover" }, {
+      version: unsupportedVersion
+    });
+    expect(unsupported.status).toBe(400);
+    expect(await readMcpResponse(unsupported)).toMatchObject({
+      id: 1,
+      error: { code: -32022, data: { supported: [MODERN_PROTOCOL_VERSION], requested: unsupportedVersion } }
+    });
+
+    const mismatch = await postModernMcp(server.port, { id: 2, method: "tools/list" }, {
+      headers: { "MCP-Protocol-Version": LEGACY_PROTOCOL_VERSION }
+    });
+    expect(mismatch.status).toBe(400);
+    expect(await readMcpResponse(mismatch)).toMatchObject({ id: 2, error: { code: -32020 } });
   });
 
   test("bounds MCP sessions and releases capacity on DELETE", async () => {
@@ -210,7 +283,7 @@ function postLegacyInitialize(port: number, headers?: Record<string, string>) {
   }, headers);
 }
 
-async function expectLegacyToolFlow(port: number, stateful: boolean): Promise<void> {
+async function expectLegacyToolFlow(port: number, stateful: boolean): Promise<ListedTool[]> {
   const initialized = await postLegacyInitialize(port);
   expect(initialized.status).toBe(200);
   expect(await readMcpResponse(initialized)).toMatchObject({
@@ -229,11 +302,7 @@ async function expectLegacyToolFlow(port: number, stateful: boolean): Promise<vo
   expect(await notified.text()).toBe("");
 
   const listed = await postMcp(port, { id: 2, method: "tools/list", params: {} }, headers);
-  expect(listed.status).toBe(200);
-  expect(await readMcpResponse(listed)).toMatchObject({
-    id: 2,
-    result: { tools: expect.arrayContaining([expect.objectContaining({ name: "repo_list_roots" })]) }
-  });
+  const tools = await readToolsList(listed);
 
   const called = await postMcp(port, {
     id: 3,
@@ -244,6 +313,47 @@ async function expectLegacyToolFlow(port: number, stateful: boolean): Promise<vo
   expect(await readMcpResponse(called)).toMatchObject({
     id: 3,
     result: { structuredContent: { repos: [] } }
+  });
+  return tools;
+}
+
+type ListedTool = { name: string; inputSchema: object; outputSchema: object; execution?: unknown };
+
+async function readToolsList(response: Response): Promise<ListedTool[]> {
+  expect(response.status).toBe(200);
+  const payload = await readMcpResponse(response) as { result: { tools: ListedTool[] } };
+  expect(payload).toMatchObject({
+    id: 2,
+    result: { tools: expect.arrayContaining([expect.objectContaining({ name: "repo_list_roots" })]) }
+  });
+  return payload.result.tools;
+}
+
+function withoutSchemaDialect(tool: ListedTool): ListedTool {
+  const { inputSchema, outputSchema } = tool;
+  const omitDialect = (schema: object) => Object.fromEntries(Object.entries(schema).filter(([key]) => key !== "$schema"));
+  return { ...tool, inputSchema: omitDialect(inputSchema), outputSchema: omitDialect(outputSchema) };
+}
+
+function postModernMcp(
+  port: number,
+  message: { id: number; method: string; params?: { name?: string } & Record<string, unknown> },
+  { version = MODERN_PROTOCOL_VERSION, headers }: { version?: string; headers?: Record<string, string> } = {}
+): Promise<Response> {
+  return postMcp(port, {
+    ...message,
+    params: {
+      ...message.params,
+      _meta: {
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientCapabilities": {}
+      }
+    }
+  }, {
+    "MCP-Protocol-Version": version,
+    "Mcp-Method": message.method,
+    ...(message.params?.name ? { "Mcp-Name": message.params.name } : {}),
+    ...headers
   });
 }
 

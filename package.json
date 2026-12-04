@@ -56,7 +56,9 @@
     "verify:dist": "pnpm run build && node scripts/smoke-dist-server.mjs && node scripts/smoke-dist-local.mjs && node scripts/smoke-dist-stdio.mjs && node scripts/smoke-dist-run-codex-task.mjs && node scripts/smoke-dist-run-codex-cancel.mjs && node scripts/smoke-dist-run-codex-runner.mjs"
   },
   "dependencies": {
+    "@modelcontextprotocol/node": "2.1.2",
     "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/server": "2.4.0",
     "express": "^5.1.0",
     "ignore": "^7.0.5",
     "typescript": "^5.9.3",
