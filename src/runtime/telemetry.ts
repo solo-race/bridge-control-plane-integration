@@ -27,8 +27,8 @@ export type AuditEvent = {
 export type RequestAuditEvent = {
   event: "mcp_request_start" | "mcp_request_finish" | "mcp_request_error";
   request_id: string;
-  http_method: string;
-  route: string;
+  http_method?: string;
+  route?: string;
   status_code?: number;
   duration_ms?: number;
   error_category?: McpRequestErrorCategory;

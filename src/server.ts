@@ -123,7 +123,7 @@ app.post(mcpRoutePatterns, async (req: Request, res: Response) => {
       if (statelessHttp) {
         errorCategory = "transport_request";
         await statelessHttp.post(req, res, req.body);
-        auditTransportHttpRejection(res, requestContext, startedAt);
+        auditTransportHttpRejection(res, requestContext.request_id);
         return;
       }
       if (typeof sessionId === "string") {
@@ -171,7 +171,7 @@ app.post(mcpRoutePatterns, async (req: Request, res: Response) => {
 
       errorCategory = "transport_request";
       await transport.handleRequest(req, res, req.body);
-      auditTransportHttpRejection(res, requestContext, startedAt);
+      auditTransportHttpRejection(res, requestContext.request_id);
     } catch {
       if (transport?.sessionId) {
         await transports.close(transport.sessionId).catch(() => undefined);
@@ -347,10 +347,15 @@ function readBoundedInteger(name: string, fallback: number, minimum: number, max
   return value;
 }
 
-function auditTransportHttpRejection(res: Response, context: RequestTelemetryContext, startedAt: number): void {
+function auditTransportHttpRejection(res: Response, requestId: string): void {
   // Both SDKs can reject a request without throwing. Do not inspect or log SDK messages or bodies.
   if (res.statusCode >= 400) {
-    auditMcpRequestError(context, startedAt, "transport_request", res.statusCode);
+    requestAudit({
+      event: "mcp_request_error",
+      request_id: requestId,
+      status_code: res.statusCode,
+      error_category: "transport_request"
+    });
   }
 }
 

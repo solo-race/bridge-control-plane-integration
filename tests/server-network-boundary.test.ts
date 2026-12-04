@@ -176,9 +176,11 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     const eventKey = `"event":"mcp_request_error","request_id":${JSON.stringify(requestId)}`;
     await waitForOutput(server, eventKey);
     const eventLine = server.output().split("\n").find((line) => line.includes(eventKey));
-    expect(JSON.parse(eventLine ?? "null")).toMatchObject({
+    expect(JSON.parse(eventLine ?? "null")).toEqual({
+      level: "audit",
+      event: "mcp_request_error",
+      request_id: requestId,
       status_code: 400,
-      route: "/t/[token]/mcp",
       error_category: "transport_request"
     });
     for (const sensitive of [token, bodyMarker, inboundId, unsupportedVersion]) {
