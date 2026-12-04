@@ -137,7 +137,9 @@ export class ValidationService {
         args: [owned.target]
       }];
     }
-    const npmProfiles = profile === "all" ? ALL_PROFILE_ORDER.filter((candidate) => candidate in scripts) : [profile as ConcreteProfile].filter((candidate) => candidate in scripts);
+    const npmProfiles = profile === "all"
+      ? ALL_PROFILE_ORDER.filter((candidate) => candidate in scripts)
+      : (testPaths ? "test:focused" : profile) in scripts ? [profile] : [];
     const selectedNode = npmProfiles.length > 0
       ? await new NodeRuntimeResolver(this.root, this.nodeRuntimeOptions).resolve()
       : undefined;
@@ -147,18 +149,19 @@ export class ValidationService {
     const npmInvocation = npmProfiles.length > 0
       ? await resolveNpmInvocation({ pathPrefix: selectedNode?.bin_directory })
       : undefined;
-    const plans: CommandPlan[] = npmProfiles.map((candidate) => ({
-      profile: candidate,
-      script: candidate,
-      executable: npmInvocation!.executable,
-      command: testPaths && candidate === "test" ? `npm run test -- ${testPaths.join(" ")}` : `npm run ${candidate}`,
-      args: [
-        ...npmInvocation!.args_prefix,
-        ...(testPaths && candidate === "test" ? ["run", candidate, "--", ...testPaths] : ["run", candidate])
-      ],
-      ...(selectedNode ? { pathPrefix: selectedNode.bin_directory, runtime } : {})
-    }));
-    const needsPytest = !("test" in scripts) && (profile === "test" || profile === "all") && await this.hasPythonTestSuite();
+    const plans: CommandPlan[] = npmProfiles.map((candidate) => {
+      const script = testPaths ? "test:focused" : candidate;
+      return {
+        profile: candidate,
+        script,
+        executable: npmInvocation!.executable,
+        command: `npm run ${script}${testPaths ? ` -- ${testPaths.join(" ")}` : ""}`,
+        args: [...npmInvocation!.args_prefix, "run", script, ...(testPaths ? ["--", ...testPaths] : [])],
+        ...(selectedNode ? { pathPrefix: selectedNode.bin_directory, runtime } : {})
+      };
+    });
+    const needsPytest = !("test" in scripts) && !(testPaths && plans.length > 0)
+      && (profile === "test" || profile === "all") && await this.hasPythonTestSuite();
     if (needsPytest) {
       const python = await this.selectPython();
       const pytestArgs = [...python.prefixArgs, "-m", "pytest", ...(testPaths ?? [])];
@@ -176,6 +179,9 @@ export class ValidationService {
       } else {
         plans.push(pytestPlan);
       }
+    }
+    if (testPaths && plans.length === 0) {
+      throw new RepoReaderError("VALIDATION_TEST_PATHS_DISABLED", "Focused Node tests are not supported without a test:focused script in package.json.");
     }
     if (plans.length === 0 || (profile !== "all" && plans[0]?.profile !== profile)) {
       throw new RepoReaderError("VALIDATION_PROFILE_UNAVAILABLE", `Validation profile ${profile} is not available from an npm script or safe project runner.`, {
