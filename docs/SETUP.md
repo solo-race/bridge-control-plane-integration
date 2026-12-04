@@ -68,8 +68,23 @@ pnpm install
 ## Build
 
 Run `pnpm run build`. Before a release or packaged deployment, run
-`pnpm run verify:dist` to rebuild, start the real `dist/server.js` artifact,
-and verify its `/health` endpoint.
+`pnpm run verify:dist` to rebuild and check the built HTTP, stdio, local CLI
+and runner entrypoints.
+
+### Install the CLI from a local archive
+
+From the checkout, run `pnpm pack` after installing dependencies. Packing runs
+the build so the archive includes the CLI entrypoints. Install it in the
+project that will call the CLI, for example:
+
+```bash
+npm install /absolute/path/to/gpt-repo-mcp-0.2.0.tgz
+npm exec -- gpt-repo list --config /absolute/path/to/config.local.json
+```
+
+Keep your actual config outside the archive and pass its path explicitly.
+Use a checkout for `pnpm run connect` and the optional systemd service recipe
+below.
 
 ## Create Local Config
 
@@ -309,7 +324,10 @@ Behavior worth knowing before you start it:
 The optional Linux `scripts/plane.mjs` helper installs two independent
 systemd user services. It does not start, stop, or enable anything during
 installation. Use an already configured control-plane worker and the same
-state paths as your existing foreground setup.
+state paths as your existing foreground setup. Run the helper as the account
+that will own the services, from a session with a working `systemctl --user`
+connection; do not run it with `sudo`. A user-bus connection error means
+systemd could not manage the units, not that the runner configuration failed.
 
 1. Build the checkout with `pnpm run build`. Enable `delegation_runner` in
    the existing repo config, including the absolute control-plane client executable.
@@ -318,16 +336,27 @@ state paths as your existing foreground setup.
    `CODEX_HOME` and `CODEX_MCP_STATE_DB`; include the existing
    `CODEX_ALLOWED_ROOTS`, registry/config paths, Codex binary, and
    `CODEX_MCP_PERMISSION_MODE=inherit` when your setup uses permission
-   inheritance. Use systemd EnvironmentFile syntax, not shell
-   commands. Do not create a new state database merely to install the services.
-   Keep this file owner-readable only.
+   inheritance. With native Permission Profile inheritance, use the compatible
+   Control Plane client and worker from the same fork. Use systemd
+   `EnvironmentFile` assignments with literal values, not shell commands,
+   `export`, or shell expansion such as `$HOME` and `~`.
+   If the control-plane client cannot write its default log, set
+   `CODEX_CONTROL_PLANE_MCP_LOG` to an absolute writable file here.
+   Do not create a new state database merely to install the services.
+   Keep this file owner-readable only (`chmod 600`).
 3. Stop any previously started foreground worker/runner after their current
    work is finished. Run `node scripts/plane.mjs install /absolute/path/to/runtime.env`
    once from the checked-out repository. The worker must be on PATH (or set
    `GPT_REPO_PLANE_WORKER` to its installed absolute executable path).
    The config comes from `GPT_REPO_CONFIG`, its legacy alias, or the checkout's
    `config.local.json`. The installer links `~/.local/bin/plane`; ensure that
-   directory is on your shell PATH.
+   directory is on your shell PATH. The service uses the Node executable and
+   PATH captured at install time (unless the environment file overrides PATH);
+   it does not source interactive shell startup files.
+
+The installer does not overwrite an existing unit with different content.
+For upgrades, review and update the unit files explicitly, run
+`systemctl --user daemon-reload`, and restart only when work is finished.
 
 Daily commands:
 
@@ -348,7 +377,9 @@ with `systemctl --user stop gpt-repo-plane-runner.service` when you need to
 leave the worker and active operation running. To remove the integration, stop
 and disable both units, remove the two unit files and the owned `plane` symlink,
 then run `systemctl --user daemon-reload`. Keep the shared environment and
-state database unless intentionally retiring that runtime.
+state database unless intentionally retiring that runtime. Resume needs the
+existing Codex home, control-plane database, and task working directory;
+restarting the runner does not recover an interrupted worker turn by itself.
 
 The Ubuntu service recipe requires real systemd/worker smoke validation;
 it does not close the existing Windows Task Scheduler acceptance gate.

@@ -706,11 +706,12 @@ export class DelegationConsumer {
     // plane. This leaves a validated checkpoint even if health/preflight or
     // the subsequent submit call fails.
     if (state === undefined && allowSubmit) {
+      const manifest = selected.run.manifest;
       state = await stateStore.create({
         repo_id: selected.repoId,
         run_id: selected.runId,
         ...(selected.run.runner.resume_from_run_id === undefined
-          ? { thread_name: generatedThreadName(selected.run.manifest.title, selected.runId) }
+          ? { thread_name: generatedThreadName(manifest.schema_version === 3 ? manifest.title : undefined, selected.runId) }
           : { resume_from_run_id: selected.run.runner.resume_from_run_id })
       });
     }
@@ -2546,7 +2547,10 @@ async function connectHealthyAdapter(adapter: CodexControlPlaneAdapter): Promise
 async function readReadyPreflight(adapter: CodexControlPlaneAdapter) {
   const preflight = await adapter.preflight();
   if (!preflight.ok || !["ok", "ready", "warning"].includes(preflight.status)) {
-    throw controlPlaneCallFailed("preflight", "Codex control-plane repository preflight is not ready.");
+    const accountBlocked = preflight.checks.some(({ name, status }) => name === "account" && status === "error");
+    throw controlPlaneCallFailed("preflight", accountBlocked
+      ? "Codex control-plane repository preflight is not ready: Codex account is not authenticated."
+      : "Codex control-plane repository preflight is not ready.");
   }
   return preflight;
 }
@@ -2600,6 +2604,7 @@ function bindingFromState(
 }
 
 function generatedThreadName(title: string | undefined, runId: string): string {
+  // eslint-disable-next-line no-control-regex -- Display a single-line title without any control characters.
   const safeTitle = redactSensitiveText(title ?? "").replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 160);
   const timestamp = runId.slice(0, 10) + " " + runId.slice(11, 13) + ":" + runId.slice(13, 15) + ":" + runId.slice(15, 17) + "Z";
   return (safeTitle || "Delegation task") + " [" + timestamp + "]";

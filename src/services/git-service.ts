@@ -26,9 +26,9 @@ export class GitService {
     const [branch, headSha, porcelain] = await Promise.all([
       this.gitText(["rev-parse", "--abbrev-ref", "HEAD"], SMALL_GIT_LIMIT),
       this.gitText(["rev-parse", "HEAD"], SMALL_GIT_LIMIT),
-      this.gitText(["status", "--porcelain=v1", "--untracked-files=all", "--", ".", ...delegationControlArtifactGitExcludes()], STATUS_LIMIT)
+      this.gitText(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", ".", ...delegationControlArtifactGitExcludes()], STATUS_LIMIT)
     ]);
-    const files = porcelain.split("\n").filter(Boolean).map(parseStatusLine)
+    const files = parseStatus(porcelain)
       .filter((file) => !isDelegationControlArtifact(file.path) && !isDelegationControlArtifact(file.original_path ?? ""));
     const counts: Record<string, number> = {};
     for (const file of files) {
@@ -207,15 +207,19 @@ async function hashFile(path: string): Promise<string> {
 type StatusFile = { path: string; original_path?: string; index: string; worktree: string };
 type DiffFile = { path: string; original_path?: string; status?: string; hunks: string[] };
 
-function parseStatusLine(line: string): StatusFile {
-  const index = line.slice(0, 1);
-  const worktree = line.slice(1, 2);
-  const rawPath = line.slice(3);
-  if (index === "R" || index === "C") {
-    const [originalPath, path] = rawPath.split(" -> ");
-    return { index, worktree, path: path ?? rawPath, original_path: originalPath };
+function parseStatus(porcelain: string): StatusFile[] {
+  const fields = porcelain.split("\0");
+  const files: StatusFile[] = [];
+  for (let offset = 0; offset < fields.length - 1; offset += 1) {
+    const entry = fields[offset];
+    const index = entry[0];
+    const worktree = entry[1];
+    const path = entry.slice(3);
+    const renamed = index === "R" || index === "C" || worktree === "R" || worktree === "C";
+    // In the NUL-delimited format Git puts the destination first.
+    files.push({ index, worktree, path, ...(renamed ? { original_path: fields[++offset] } : {}) });
   }
-  return { index, worktree, path: rawPath };
+  return files;
 }
 
 function parseDiff(diff: string): DiffFile[] {
@@ -228,14 +232,13 @@ function parseDiff(diff: string): DiffFile[] {
         if (currentHunk.length) current.hunks.push(currentHunk.join("\n"));
         files.push(current);
       }
-      const match = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
-      current = { path: match?.[2] ?? "unknown", hunks: [] };
+      current = { path: diffHeaderPath(line), hunks: [] };
       currentHunk = [];
       continue;
     }
     if (!current) continue;
-    if (line.startsWith("rename from ")) { current.original_path = line.slice(12); current.status = "renamed"; continue; }
-    if (line.startsWith("rename to ")) { current.path = line.slice(10); current.status = "renamed"; continue; }
+    if (line.startsWith("rename from ")) { current.original_path = unquoteGitPath(line.slice(12)); current.status = "renamed"; continue; }
+    if (line.startsWith("rename to ")) { current.path = unquoteGitPath(line.slice(10)); current.status = "renamed"; continue; }
     if (line.startsWith("new file mode ")) { current.status = "added"; continue; }
     if (line.startsWith("deleted file mode ")) { current.status = "deleted"; continue; }
     if (line.startsWith("@@")) {
@@ -251,4 +254,28 @@ function parseDiff(diff: string): DiffFile[] {
     files.push(current);
   }
   return files;
+}
+
+function diffHeaderPath(line: string): string {
+  const header = line.slice("diff --git ".length);
+  const quoted = / "(b\/(?:[^"\\]|\\.)*)"$/.exec(header);
+  if (quoted) return unquoteGitPath(quoted[0].slice(1)).slice(2);
+  const quotedSource = /^"(?:[^"\\]|\\.)*" b\/(.+)$/.exec(header);
+  if (quotedSource) return quotedSource[1];
+  // For identical unquoted paths, the real separator is at the midpoint,
+  // even if the filename itself contains " b/".
+  const middle = (header.length - 1) / 2;
+  if (header.startsWith("a/") && header.slice(middle, middle + 3) === " b/" &&
+      header.slice(2, middle) === header.slice(middle + 3)) return header.slice(middle + 3);
+  return /^a\/.+? b\/(.+)$/.exec(header)?.[1] ?? "unknown";
+}
+
+function unquoteGitPath(path: string): string {
+  if (!path.startsWith('"') || !path.endsWith('"')) return path;
+  const escapes: Record<string, string> = { a: "\x07", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r" };
+  const bytes = path.slice(1, -1).matchAll(/\\([0-7]{3}|.)|[^\\]+/g);
+  return Buffer.concat([...bytes].map(([token, escaped]) => {
+    if (!escaped) return Buffer.from(token);
+    return escaped.length === 3 ? Buffer.from([Number.parseInt(escaped, 8)]) : Buffer.from(escapes[escaped] ?? escaped);
+  })).toString("utf8");
 }

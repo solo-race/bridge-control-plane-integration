@@ -67,7 +67,6 @@ describe("package startup scripts", () => {
     expect(script).toContain("Reusing existing ngrok tunnel");
     expect(script).toContain("readNgrokHttpsUrl");
     expect(script).toContain("resolvePnpmDevCommand");
-    expect(script).toContain("resolveNgrokVersionCommand");
     expect(script).toContain("resolveNgrokTunnelCommand");
     expect(script).not.toContain("shell:");
   });

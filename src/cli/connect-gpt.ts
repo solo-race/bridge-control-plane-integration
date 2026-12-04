@@ -238,13 +238,12 @@ async function handleCheck(configPath: string, io: CliIo): Promise<number> {
 }
 
 function normalizeCommand(args: string[]): { name?: string; args: string[] } {
-  if (args[0] === "config") {
-    return { name: args[1], args: args.slice(2) };
+  const [name, ...rest] = args[0] === "config" ? args.slice(1) : args;
+  // pnpm forwards the separator in `pnpm run add/remove -- ...`.
+  if ((name === "add" || name === "remove") && rest[0] === "--") {
+    return { name, args: rest.slice(1) };
   }
-  if (args[0] === "add" || args[0] === "list" || args[0] === "remove" || args[0] === "check" || args[0] === "doctor") {
-    return { name: args[0], args: args.slice(1) };
-  }
-  return { name: args[0], args: args.slice(1) };
+  return { name, args: rest };
 }
 
 function parseGlobalArgs(argv: string[]): { args: string[]; configOverride?: string } {

@@ -1,3 +1,5 @@
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, test } from "vitest";
 import { parseFailureDiagnostics } from "../src/services/failure-diagnostic-parser.js";
 
@@ -24,5 +26,13 @@ describe("parseFailureDiagnostics", () => {
     const diagnostics = parseFailureDiagnostics("at execute (/outside/private/app.ts:4:2)", "validation", ".chatgpt/validation/test/result.json", "/workspace/repo");
     expect(diagnostics[0]?.tool).toBe("node");
     expect(diagnostics[0]?.path).toBeUndefined();
+  });
+
+  test("decodes Node file URL stack frames for paths with spaces, percent signs, and non-ASCII text", () => {
+    const root = resolve("workspace with space", "repo");
+    const path = "src/说明 100%.mjs";
+    const url = pathToFileURL(join(root, path));
+    const diagnostics = parseFailureDiagnostics("at execute (" + url + ":4:2)", "validation", "result.json", root);
+    expect(diagnostics[0]).toMatchObject({ tool: "node", path, line: 4, column: 2 });
   });
 });

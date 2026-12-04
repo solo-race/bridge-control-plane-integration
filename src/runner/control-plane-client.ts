@@ -4,8 +4,14 @@ import { isAbsolute } from "node:path";
 import { tmpdir } from "node:os";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { ZodError } from "zod";
 import { RepoReaderError } from "../runtime/errors.js";
-import { ControlPlaneErrorResponseSchema, type ControlPlaneToolName } from "./control-plane-contracts.js";
+import {
+  ControlPlaneErrorResponseSchema,
+  ControlPlanePreflightResponseSchema,
+  type ControlPlaneToolName
+} from "./control-plane-contracts.js";
 
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
 const INHERITED_CONTROL_PLANE_ENV_KEYS = [
@@ -13,6 +19,7 @@ const INHERITED_CONTROL_PLANE_ENV_KEYS = [
   "CODEX_BIN",
   "CODEX_BINARY_PATH",
   "CODEX_CONTROL_PLANE_MCP_CONFIG",
+  "CODEX_CONTROL_PLANE_MCP_LOG",
   "CODEX_HOME",
   "CODEX_KB_HISTORY_PROJECTS_ROOT",
   "CODEX_MCP_APPROVAL_RESPONSE_TIMEOUT_SECONDS",
@@ -54,7 +61,7 @@ export class ControlPlaneClient {
   private readonly callTimeoutMs: number;
   private state: ConnectionState = "disconnected";
   private client: Client | undefined;
-  private transport: StdioClientTransport | undefined;
+  private transport: ControlPlaneTransport | undefined;
   private connectPromise: Promise<void> | undefined;
   private closePromise: Promise<void> | undefined;
 
@@ -105,16 +112,27 @@ export class ControlPlaneClient {
       );
       const resultRecord: Record<string, unknown> = isRecord(result) ? result : {};
       if (resultRecord.isError === true) {
-        throw upstreamCallError(tool, extractToolPayload(resultRecord, false));
+        const payload = extractToolPayload(resultRecord, false);
+        // The fork marks an unsuccessful readiness report as an MCP tool error,
+        // even when it supplies the complete preflight report.
+        if (tool === "codex_preflight_project_run" && payload.ok === false
+          && ControlPlanePreflightResponseSchema.safeParse(payload).success) {
+          return payload;
+        }
+        throw upstreamCallError(tool, payload);
       }
       return extractToolPayload(resultRecord, true);
     } catch (error) {
       if (error instanceof RepoReaderError) throw error;
       if (this.connectionState() === "exited") throw processExitedError();
+      const timedOut = isMcpTimeout(error);
+      const protocolError = error instanceof McpError || error instanceof ZodError;
       throw new RepoReaderError(
         "RUNNER_CONTROL_PLANE_CALL_FAILED",
-        "Codex control-plane MCP call failed.",
-        { retryable: true, diagnostics: { category: "mcp_call", tool } }
+        timedOut ? "Codex control-plane MCP call timed out."
+          : protocolError ? "Codex control-plane MCP protocol error."
+            : "Codex control-plane MCP call failed.",
+        { retryable: true, diagnostics: { category: timedOut ? "timeout" : protocolError ? "mcp_protocol" : "mcp_call", tool } }
       );
     }
   }
@@ -134,10 +152,10 @@ export class ControlPlaneClient {
 
   private async start(): Promise<void> {
     let client: Client | undefined;
-    let transport: StdioClientTransport | undefined;
+    let transport: ControlPlaneTransport | undefined;
     try {
       const executable = await validateExecutable(this.executablePath);
-      transport = new StdioClientTransport({
+      transport = new ControlPlaneTransport({
         command: executable,
         args: [],
         cwd: tmpdir(),
@@ -146,7 +164,9 @@ export class ControlPlaneClient {
       });
       transport.stderr?.on("data", () => undefined);
       transport.onclose = () => {
-        if (this.state === "connecting" || this.state === "connected") this.state = "exited";
+        if (this.transport === transport && (this.state === "connecting" || this.state === "connected")) {
+          this.state = "exited";
+        }
       };
       client = new Client({ name: "gpt-repo-mcp-control-plane-adapter", version: "1.0.0" });
       this.client = client;
@@ -154,17 +174,13 @@ export class ControlPlaneClient {
       await client.connect(transport, { timeout: this.callTimeoutMs });
       if (this.state === "exited") throw processExitedError();
       this.state = "connected";
-    } catch {
-      await client?.close().catch(() => undefined);
+    } catch (error) {
+      const failure = startupError(error, transport, this.state);
       await transport?.close().catch(() => undefined);
       this.client = undefined;
       this.transport = undefined;
       this.state = "disconnected";
-      throw new RepoReaderError(
-        "RUNNER_CONTROL_PLANE_STARTUP_FAILED",
-        "Could not start or initialize the Codex control-plane MCP server.",
-        { retryable: true, diagnostics: { category: "startup" } }
-      );
+      throw failure;
     }
   }
 
@@ -188,6 +204,49 @@ export class ControlPlaneClient {
   private connectionState(): ConnectionState {
     return this.state;
   }
+}
+
+class ControlPlaneTransport extends StdioClientTransport {
+  started = false;
+  private shutdown: Promise<void> | undefined;
+
+  override async start(): Promise<void> {
+    await super.start();
+    this.started = true;
+  }
+
+  override close(): Promise<void> {
+    // Client.connect() starts closing the transport without awaiting it when
+    // initialization fails. A reconnect must wait on that same shutdown.
+    return this.shutdown ??= super.close();
+  }
+}
+
+function startupError(error: unknown, transport: ControlPlaneTransport | undefined, state: ConnectionState): RepoReaderError {
+  const errno = error instanceof Error && "code" in error ? error.code : undefined;
+  let category = "spawn";
+  let message = "Could not start the Codex control-plane MCP process.";
+  if (errno === "EACCES" || errno === "EPERM") {
+    category = "permission_denied";
+    message = "Permission denied while starting the Codex control-plane MCP process.";
+  } else if (state === "exited") {
+    category = "process_exit";
+    message = "The Codex control-plane MCP process exited during initialization.";
+  } else if (isMcpTimeout(error)) {
+    category = "timeout";
+    message = "Codex control-plane MCP initialization timed out.";
+  } else if (transport?.started) {
+    category = "mcp_protocol";
+    message = "Codex control-plane MCP protocol initialization failed.";
+  }
+  return new RepoReaderError("RUNNER_CONTROL_PLANE_STARTUP_FAILED", message, {
+    retryable: true,
+    diagnostics: { category }
+  });
+}
+
+function isMcpTimeout(error: unknown): boolean {
+  return error instanceof McpError && error.code === ErrorCode.RequestTimeout;
 }
 
 async function validateExecutable(executablePath: string): Promise<string> {

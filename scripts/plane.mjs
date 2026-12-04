@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 
 import { spawnSync } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, lstatSync, symlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, lstatSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import process from "node:process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, URL } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const workerUnit = "gpt-repo-plane-worker.service";
@@ -36,6 +36,11 @@ function quote(value, exec = false) {
   return '"' + (exec ? escaped.replaceAll("$", () => "$$") : escaped) + '"';
 }
 
+function execCommand(command, ...args) {
+  // systemd expands environment variables in arguments, not in the executable path.
+  return [quote(command), ...args.map(value => quote(value, true))].join(" ");
+}
+
 // These two directives consume one path, not an ExecStart-style argument
 // vector. Surrounding quotes would be treated as part of the path.
 function unitPath(value) {
@@ -54,7 +59,7 @@ export function renderPlaneUnits({ root, node, worker, config, envFile, path }) 
     "WorkingDirectory=" + unitPath(root),
     "Environment=" + quote("PATH=" + path),
     "EnvironmentFile=" + unitPath(envFile),
-    "ExecStartPre=" + [node, join(root, "scripts/plane.mjs"), "check-runtime"].map(x => quote(x, true)).join(" "),
+    "ExecStartPre=" + execCommand(node, join(root, "scripts/plane.mjs"), "check-runtime"),
     "Restart=on-failure",
     "RestartSec=5",
     "TimeoutStopSec=30",
@@ -63,25 +68,31 @@ export function renderPlaneUnits({ root, node, worker, config, envFile, path }) 
   const limits = "\nStartLimitIntervalSec=60\nStartLimitBurst=3\n";
   const install = "\n\n[Install]\nWantedBy=default.target\n";
   return {
-    [workerUnit]: header + "Description=Codex control-plane worker" + limits + "\n" + common + "\nExecStart="
-      + ["/usr/bin/env", "CODEX_MCP_EXECUTION_MODE=worker", worker].map(x => quote(x, true)).join(" ") + install,
+    // The worker drains and closes its app-server on SIGINT; SIGTERM bypasses that cleanup.
+    [workerUnit]: header + "Description=Codex control-plane worker" + limits + "\n" + common + "\nKillSignal=SIGINT\nExecStart="
+      + execCommand("/usr/bin/env", "CODEX_MCP_EXECUTION_MODE=worker", worker) + install,
     [runnerUnit]: header + "Description=GPT Repo delegation runner\nAfter=" + workerUnit + limits + "\n" + common
-      + "\nExecStart=" + [node, join(root, "dist/runner/main.js"), "--config", config].map(x => quote(x, true)).join(" ") + install
+      + "\nExecStart=" + execCommand(node, join(root, "dist/runner/main.js"), "--config", config) + install
   };
+}
+
+function checkExecutable(path) {
+  if (!statSync(path).isFile()) throw new Error("Not an executable file: " + path);
+  accessSync(path, constants.X_OK);
 }
 
 function locateWorker() {
   const explicit = process.env.GPT_REPO_PLANE_WORKER;
   if (explicit) {
     if (!isAbsolute(explicit)) throw new Error("GPT_REPO_PLANE_WORKER must be an absolute executable path.");
-    accessSync(explicit, constants.X_OK);
+    checkExecutable(explicit);
     return explicit;
   }
   for (const part of (process.env.PATH || "").split(delimiter)) {
     if (!isAbsolute(part)) continue;
     const candidate = join(part, "codex-control-plane-mcp-worker");
     try {
-      accessSync(candidate, constants.X_OK);
+      checkExecutable(candidate);
       return candidate;
     } catch {
       // Continue looking on the operator's PATH.
@@ -104,7 +115,7 @@ function install(envPath) {
   if (typeof executable !== "string" || !isAbsolute(executable)) {
     throw new Error("Configure delegation_runner.control_plane.executable with an absolute executable path.");
   }
-  accessSync(executable, constants.X_OK);
+  checkExecutable(executable);
   accessSync(envFile, constants.R_OK);
   accessSync(join(root, "dist/runner/main.js"), constants.R_OK);
   const worker = locateWorker();

@@ -348,6 +348,7 @@ describe("DelegationConsumer submitClaimed", () => {
 
     await expect(consumer.submitClaimed({ repoId: "fixture", runId })).rejects.toMatchObject({
       code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
+      message: "Codex control-plane repository preflight is not ready: Codex account is not authenticated.",
       diagnostics: { category: "preflight" }
     });
 

@@ -227,7 +227,8 @@ describe("CodexControlPlaneAdapter", () => {
     await expect(adapter.getStatus("busy")).rejects.toMatchObject({
       code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
       retryable: true,
-      message: "Codex control-plane MCP call failed."
+      message: "Codex control-plane MCP call failed.",
+      diagnostics: { category: "upstream_error" }
     } satisfies Partial<RepoReaderError>);
   });
 
@@ -237,9 +238,50 @@ describe("CodexControlPlaneAdapter", () => {
 
     await expect(adapter.connect()).rejects.toMatchObject({
       code: "RUNNER_CONTROL_PLANE_STARTUP_FAILED",
-      message: "Could not start or initialize the Codex control-plane MCP server."
+      message: "Could not start the Codex control-plane MCP process.",
+      diagnostics: { category: "spawn" }
     } satisfies Partial<RepoReaderError>);
     await adapter.close();
+  });
+
+  it.skipIf(process.platform === "win32")("distinguishes denied execution from a missing script interpreter", async () => {
+    const { adapter, executablePath } = await createAdapter("valid");
+    await chmod(executablePath, 0o644);
+    await expect(adapter.connect()).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_STARTUP_FAILED",
+      diagnostics: { category: "permission_denied" }
+    });
+
+    await writeFile(executablePath, `#!${join(executablePath, "missing-interpreter")}\n`);
+    await chmod(executablePath, 0o755);
+    await expect(adapter.connect()).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_STARTUP_FAILED",
+      diagnostics: { category: "spawn" }
+    });
+  });
+
+  it.skipIf(process.platform === "win32")("waits for child shutdown after MCP protocol initialization fails", async () => {
+    const { adapter, executablePath, launchLogPath } = await createAdapter("valid");
+    const scriptPath = `${executablePath}.mjs`;
+    await writeFile(scriptPath, `
+      import { createInterface } from "node:readline";
+      import { writeFileSync } from "node:fs";
+      const lines = createInterface({ input: process.stdin });
+      lines.once("line", (line) => {
+        const { id } = JSON.parse(line);
+        console.log(JSON.stringify({ jsonrpc: "2.0", id, result: {} }));
+      });
+      lines.once("close", () => {
+        setTimeout(() => writeFileSync(${JSON.stringify(launchLogPath)}, "stopped"), 100);
+      });
+    `);
+    await writeFile(executablePath, `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(scriptPath)}\n`);
+
+    await expect(adapter.connect()).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_STARTUP_FAILED",
+      diagnostics: { category: "mcp_protocol" }
+    });
+    expect(await readFile(launchLogPath, "utf8")).toBe("stopped");
   });
 
   it("establishes bounded pending-interaction, answer, and interrupt contracts", async () => {
@@ -277,13 +319,15 @@ describe("CodexControlPlaneAdapter", () => {
     expect(interrupt).toMatchObject({ commandType: "codex_interrupt_turn", executionMode: "client" });
   });
 
-  it("inherits the permission mode while forcing client execution mode", async () => {
+  it("inherits the permission mode and log path while forcing client execution mode", async () => {
     const previousPermissionMode = process.env.CODEX_MCP_PERMISSION_MODE;
     const previousExecutionMode = process.env.CODEX_MCP_EXECUTION_MODE;
     const previousInstructionsFile = process.env.CODEX_MCP_INSTRUCTIONS_FILE;
+    const previousLogPath = process.env.CODEX_CONTROL_PLANE_MCP_LOG;
     process.env.CODEX_MCP_PERMISSION_MODE = "inherit";
     process.env.CODEX_MCP_EXECUTION_MODE = "worker";
     process.env.CODEX_MCP_INSTRUCTIONS_FILE = "/tmp/unlisted-instructions.md";
+    process.env.CODEX_CONTROL_PLANE_MCP_LOG = "/tmp/control plane logs/server.log";
     try {
       const { adapter, environmentLogPath } = await createAdapter("valid");
       await adapter.connect();
@@ -291,12 +335,14 @@ describe("CodexControlPlaneAdapter", () => {
       expect(JSON.parse(await readFile(environmentLogPath, "utf8"))).toEqual({
         executionMode: "client",
         permissionMode: "inherit",
+        logPath: "/tmp/control plane logs/server.log",
         instructionsFile: null
       });
     } finally {
       setEnvironment("CODEX_MCP_PERMISSION_MODE", previousPermissionMode);
       setEnvironment("CODEX_MCP_EXECUTION_MODE", previousExecutionMode);
       setEnvironment("CODEX_MCP_INSTRUCTIONS_FILE", previousInstructionsFile);
+      setEnvironment("CODEX_CONTROL_PLANE_MCP_LOG", previousLogPath);
     }
   });
 

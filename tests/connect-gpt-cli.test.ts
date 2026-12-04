@@ -1,7 +1,7 @@
-import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { runConnectGptCli } from "../src/cli/connect-gpt.js";
 
 type CliResult = {
@@ -78,9 +78,33 @@ describe("connect-gpt config CLI", () => {
 
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("PASS config validated: 0 repo(s)");
-    expect(result.stdout).toContain("WARN config has no repositories; add one before using npm run connect");
+    expect(result.stdout).toContain("WARN config has no repositories; add one before using pnpm run connect");
     expect(result.stdout).not.toContain("ROOT_MISSING");
     expect(result.stderr).toBe("");
+  });
+
+  test.skipIf(process.platform === "win32")("doctor distinguishes a non-executable ngrok from a missing one", async () => {
+    const sandbox = await mkdtemp(join(tmpdir(), "connect-gpt-cli-"));
+    try {
+      const configPath = join(sandbox, "config.local.json");
+      await writeDoctorPackageJson(sandbox);
+      await writeFile(configPath, JSON.stringify({ repos: [], limits: {} }));
+      await writeFile(join(sandbox, "ngrok"), "#!/bin/sh\n", { mode: 0o600 });
+      vi.stubEnv("PATH", sandbox);
+
+      const result = await runCli(["doctor", "--config", configPath], sandbox, {
+        hasActiveNgrokTunnel: async () => false,
+        isPortInUse: async () => false,
+        isGitWorktreeDirty: async () => false
+      });
+
+      expect(result.code).toBe(0);
+      expect(result.stdout).toMatch(/WARN ngrok check failed: .*EACCES/);
+      expect(result.stdout).not.toContain("ngrok not found");
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(sandbox, { recursive: true, force: true });
+    }
   });
 
   test("add --mode read adds the first repo to a copied empty starter config", async () => {
@@ -154,6 +178,18 @@ describe("connect-gpt config CLI", () => {
     const checked = await runCli(["check", "--config", configPath], sandbox);
     expect(checked.code).toBe(0);
     expect(checked.stdout).toContain("PASS 1 repo(s) validated.");
+  });
+
+  test("accepts the separator forwarded by pnpm add and remove scripts", async () => {
+    const sandbox = await mkdtemp(join(tmpdir(), "connect-gpt-cli-"));
+    const repoRoot = join(sandbox, "repo with spaces");
+    await mkdir(join(repoRoot, ".git"), { recursive: true });
+
+    const added = await runCli(["add", "--", repoRoot, "--mode", "read", "--id", "demo"], sandbox);
+    expect(added).toMatchObject({ code: 0, stdout: expect.stringContaining("Added repo_id=demo") });
+
+    const removed = await runCli(["remove", "--", "demo"], sandbox);
+    expect(removed).toMatchObject({ code: 0, stdout: expect.stringContaining("Removed repo_id=demo") });
   });
 
   test("prefers GPT_REPO_CONFIG and falls back to REPO_READER_CONFIG", async () => {

@@ -1,7 +1,8 @@
 import { realpath } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, join } from "node:path";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
+import { isPathWithinRoot } from "./path-sandbox.js";
 
 const ALLOWED_ENV_TEMPLATE_PATHS = new Set([
   ".env.example",
@@ -35,8 +36,7 @@ export async function assertExistingParentWithinRoot(root: string, repoPath: str
 
 export async function assertRealPathWithinRoot(root: string, target: string): Promise<void> {
   const [rootReal, targetReal] = await Promise.all([realpath(root), realpath(target)]);
-  const rel = relative(resolve(rootReal), resolve(targetReal));
-  if (rel !== "" && (rel.startsWith("..") || rel.includes(`..${sep}`))) {
+  if (!isPathWithinRoot(rootReal, targetReal)) {
     throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", `Path escapes approved repository: ${target}`);
   }
 }

@@ -23,6 +23,7 @@ const publicPathToken = process.env.GPT_REPO_PUBLIC_PATH_TOKEN ?? process.env.RE
 const maxSessions = readBoundedInteger("GPT_REPO_MAX_SESSIONS", 100, 1, 1_000);
 const sessionIdleTtlMs = readBoundedInteger("GPT_REPO_SESSION_IDLE_TTL_MS", 30 * 60_000, 1_000, 24 * 60 * 60_000);
 const httpMode = resolveHttpMode(process.env);
+const SHUTDOWN_GRACE_MS = 1_000;
 
 const context: RuntimeContext = await createRuntimeContext(configPath);
 
@@ -165,7 +166,6 @@ app.post(mcpRoutePatterns, async (req: Request, res: Response) => {
       errorCategory = "transport_request";
       await transport.handleRequest(req, res, req.body);
     } catch {
-      reservation?.release();
       if (transport?.sessionId) {
         await transports.close(transport.sessionId).catch(() => undefined);
       }
@@ -176,6 +176,13 @@ app.post(mcpRoutePatterns, async (req: Request, res: Response) => {
           error: { code: -32603, message: "Internal server error" },
           id: null
         });
+      }
+    } finally {
+      // The SDK can reject initialization (e.g. 406) without throwing or
+      // creating a session. Return the unused slot in either case.
+      if (reservation) {
+        reservation.release();
+        await transport?.close().catch(() => undefined);
       }
     }
   });
@@ -271,9 +278,18 @@ const sessionCleanupTimer = setInterval(() => {
 }, Math.min(sessionIdleTtlMs, 60_000));
 sessionCleanupTimer.unref();
 
-const httpServer = app.listen(port, host, () => {
+const httpServer = app.listen(port, host, (error?: Error) => {
+  const urlHost = host.includes(":") ? `[${host}]` : host;
+  if (error) {
+    clearInterval(sessionCleanupTimer);
+    console.error(`gpt-repo-mcp failed to listen on ${urlHost}:${port}: ${error.message}`);
+    process.exitCode = 1;
+    return;
+  }
+  const address = httpServer.address();
+  const boundPort = address && typeof address !== "string" ? address.port : port;
   const localPath = publicPathToken ? "/t/[token]/mcp" : "/mcp";
-  console.error(`gpt-repo-mcp listening on http://${host}:${port}${localPath}`);
+  console.error(`gpt-repo-mcp listening on http://${urlHost}:${boundPort}${localPath}`);
 });
 
 let shuttingDown = false;
@@ -281,10 +297,15 @@ async function shutdown(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(sessionCleanupTimer);
-  await transports.closeAll();
-  await new Promise<void>((resolve) => {
+  const listenerClosed = new Promise<void>((resolve) => {
     httpServer.close(() => resolve());
   });
+  const forceClose = setTimeout(() => httpServer.closeAllConnections(), SHUTDOWN_GRACE_MS);
+  try {
+    await Promise.all([listenerClosed, transports.closeAll()]);
+  } finally {
+    clearTimeout(forceClose);
+  }
 }
 
 process.once("SIGINT", () => { void shutdown(); });

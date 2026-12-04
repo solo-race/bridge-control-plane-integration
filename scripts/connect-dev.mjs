@@ -1,12 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { access } from "node:fs/promises";
-import { constants } from "node:fs";
-import { spawn } from "node:child_process";
 import process from "node:process";
-import { createConnectorRuntime } from "./connector-runtime.mjs";
+import { createConnectorRuntime, ensureReadableConfig } from "./connector-runtime.mjs";
 import {
   resolveNgrokTunnelCommand,
-  resolveNgrokVersionCommand,
   resolvePnpmDevCommand
 } from "./platform-command.mjs";
 
@@ -15,31 +11,6 @@ const PORT = "8787";
 const NGROK_API_URL = "http://127.0.0.1:4040/api/tunnels";
 const publicPathToken = randomBytes(16).toString("hex");
 const runtime = createConnectorRuntime();
-
-async function ensureConfigExists() {
-  try {
-    await access(CONFIG_PATH, constants.F_OK);
-  } catch {
-    globalThis.console.error("Missing config.local.json. Run: cp config.example.json config.local.json");
-    process.exit(1);
-  }
-}
-
-function ensureNgrokAvailable() {
-  const command = resolveNgrokVersionCommand();
-  const checker = spawn(command.command, command.args, { stdio: "ignore" });
-  checker.once("error", () => {
-    globalThis.console.error("ngrok not found. Install ngrok or run pnpm run mcp and use another tunnel.");
-    process.exit(1);
-  });
-  checker.once("exit", (code) => {
-    if (code !== 0) {
-      globalThis.console.error("ngrok not found. Install ngrok or run pnpm run mcp and use another tunnel.");
-      process.exit(1);
-    }
-    void startProcesses();
-  });
-}
 
 function sleep(ms) {
   return new Promise((resolve) => {
@@ -56,7 +27,7 @@ function printChatGptUrl(publicUrl) {
 }
 
 async function readNgrokHttpsUrl() {
-  const response = await globalThis.fetch(NGROK_API_URL);
+  const response = await globalThis.fetch(NGROK_API_URL, { signal: globalThis.AbortSignal.timeout(500) });
   if (!response.ok) {
     return undefined;
   }
@@ -89,7 +60,7 @@ async function startProcesses() {
   globalThis.console.log("Use the HTTPS ngrok URL with the printed /t/<token>/mcp path in ChatGPT Developer Mode.");
 
   const mcpCommand = resolvePnpmDevCommand();
-  const mcp = spawn(mcpCommand.command, mcpCommand.args, {
+  runtime.start(mcpCommand.command, mcpCommand.args, "mcp", {
     env: {
       ...process.env,
       GPT_REPO_CONFIG: CONFIG_PATH,
@@ -100,8 +71,6 @@ async function startProcesses() {
     },
     stdio: ["ignore", "pipe", "pipe"]
   });
-
-  runtime.track(mcp, "mcp");
 
   try {
     const existingTunnel = await readNgrokHttpsUrl();
@@ -115,14 +84,12 @@ async function startProcesses() {
   }
 
   const tunnelCommand = resolveNgrokTunnelCommand(PORT);
-  const tunnel = spawn(tunnelCommand.command, tunnelCommand.args, {
+  const tunnel = runtime.start(tunnelCommand.command, tunnelCommand.args, "tunnel", {
     env: process.env,
     stdio: ["ignore", "pipe", "pipe"]
   });
 
-  runtime.track(tunnel, "tunnel");
-
-  void announceNgrokUrl();
+  if (tunnel) void announceNgrokUrl();
 }
 
 function handleShutdown(signal) {
@@ -132,5 +99,5 @@ function handleShutdown(signal) {
 process.on("SIGINT", () => handleShutdown("SIGINT"));
 process.on("SIGTERM", () => handleShutdown("SIGTERM"));
 
-await ensureConfigExists();
-ensureNgrokAvailable();
+await ensureReadableConfig(CONFIG_PATH);
+await startProcesses();

@@ -111,11 +111,14 @@ export class NodeRuntimeResolver {
         { runtimeRoot: join(voltaRoot, "tools", "image", "node"), executable: join(voltaRoot, "tools", "image", "node", version, "node.exe") }
       ];
     }
+    const miseNodeRoot = join(this.env.MISE_DATA_DIR || join(this.home, ".local", "share", "mise"), "installs", "node");
+    const fnmNodeRoot = join(this.env.FNM_DIR || join(this.home, ".fnm"), "node-versions");
+    const voltaNodeRoot = join(this.env.VOLTA_HOME || join(this.home, ".volta"), "tools", "image", "node");
     return [
       { runtimeRoot: nvmRoot, executable: join(nvmRoot, `v${version}`, "bin", "node") },
-      { runtimeRoot: join(this.home, ".local", "share", "mise", "installs", "node"), executable: join(this.home, ".local", "share", "mise", "installs", "node", version, "bin", "node") },
-      { runtimeRoot: join(this.home, ".fnm", "node-versions"), executable: join(this.home, ".fnm", "node-versions", `v${version}`, "installation", "bin", "node") },
-      { runtimeRoot: join(this.home, ".volta", "tools", "image", "node"), executable: join(this.home, ".volta", "tools", "image", "node", version, "bin", "node") },
+      { runtimeRoot: miseNodeRoot, executable: join(miseNodeRoot, version, "bin", "node") },
+      { runtimeRoot: fnmNodeRoot, executable: join(fnmNodeRoot, `v${version}`, "installation", "bin", "node") },
+      { runtimeRoot: voltaNodeRoot, executable: join(voltaNodeRoot, version, "bin", "node") },
       { runtimeRoot: join(this.home, ".asdf", "installs", "nodejs"), executable: join(this.home, ".asdf", "installs", "nodejs", version, "bin", "node") }
     ];
   }

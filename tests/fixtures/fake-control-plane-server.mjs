@@ -32,6 +32,7 @@ if (environmentLogPath) {
   const environment = {
     executionMode,
     permissionMode: process.env.CODEX_MCP_PERMISSION_MODE ?? null,
+    logPath: process.env.CODEX_CONTROL_PLANE_MCP_LOG ?? null,
     instructionsFile: process.env.CODEX_MCP_INSTRUCTIONS_FILE ?? null
   };
   writeFileSync(environmentLogPath, `${JSON.stringify(environment)}\n`, "utf8");
@@ -94,15 +95,15 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
         return toolError("INVALID_ARGUMENT", "Preflight translation was invalid.");
       }
       if (scenario === "preflight-not-ready" || scenario === "degraded-preflight-not-ready") {
-        return toolSuccess({
+        return { ...toolSuccess({
           ok: false,
           status: "failed",
           cwd: args.cwd,
           projectId: "canonical-project",
-          checks: [{ name: "allowed_root", status: "error", message: "Repository is not ready." }],
+          checks: [{ name: "account", status: "error", message: "Codex account is not authenticated." }],
           nextRecommendedAction: "repair_repository",
           pollRecommended: false
-        });
+        }), isError: true };
       }
       if (scenario === "preflight-redacted-cwd") {
         return toolSuccess({

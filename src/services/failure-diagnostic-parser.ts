@@ -1,4 +1,5 @@
 import { isAbsolute, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { FailureDiagnostic } from "../contracts/failure-diagnose.contract.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 
@@ -86,9 +87,17 @@ function locationDiagnostic(
 
 function normalizePath(rawPath: string | undefined, root: string): string | undefined {
   if (!rawPath) return undefined;
-  const cleaned = rawPath.replace(/^file:\/\//, "").replace(/\\/g, "/").replace(/^\.\//, "");
+  let path = rawPath;
+  if (path.startsWith("file://")) {
+    try {
+      path = fileURLToPath(path);
+    } catch {
+      return undefined;
+    }
+  }
+  const cleaned = path.replace(/\\/g, "/").replace(/^\.\//, "");
   const candidate = isAbsolute(cleaned) ? relative(root, cleaned).replace(/\\/g, "/") : cleaned;
-  if (!candidate || candidate === ".." || candidate.startsWith("../") || candidate.startsWith(".chatgpt/") || candidate.includes("/../")) return undefined;
+  if (!candidate || isAbsolute(candidate) || candidate === ".." || candidate.startsWith("../") || candidate.startsWith(".chatgpt/") || candidate.includes("/../")) return undefined;
   return candidate;
 }
 

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFile, symlink, writeFile } from "node:fs/promises";
+import { chmod, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { FileWriter } from "../src/services/file-writer.js";
@@ -49,6 +49,20 @@ describe("FileWriter", () => {
       new_sha256: sha256("# New Guide\n")
     });
     await expect(readFile(join(fixture.root, "docs", "guide.md"), "utf8")).resolves.toBe("# New Guide\n");
+  });
+
+  test.skipIf(process.platform === "win32")("keeps the executable and private mode of an existing file through both write forms", async () => {
+    const fixture = await createRepoFixture();
+    const writer = createWriter(fixture.root, { enabled: true });
+    const path = "docs/run.sh";
+    const absolute = join(fixture.root, path);
+    await writeFile(absolute, "#!/bin/sh\n");
+    await chmod(absolute, 0o710);
+
+    await writer.write({ path, content: "#!/bin/sh\nprintf old\\n\n" });
+    expect((await stat(absolute)).mode & 0o777).toBe(0o710);
+    await writer.writeGroupedEdit({ path, edits: [{ type: "replace", find: "printf old", replace: "printf new" }] });
+    expect((await stat(absolute)).mode & 0o777).toBe(0o710);
   });
 
   test("write rejects existing file when expected_missing is true", async () => {

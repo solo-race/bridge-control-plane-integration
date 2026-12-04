@@ -2,10 +2,11 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request } from "node:http";
-import { createServer } from "node:net";
+import { createConnection, createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
+import { resolveServerHost } from "../src/runtime/network-boundary.js";
 
 const children = new Set<ChildProcess>();
 
@@ -19,6 +20,25 @@ describe("server network boundary", () => {
     await waitForHealth(server);
 
     expect(server.output()).toContain(`http://127.0.0.1:${server.port}/mcp`);
+  });
+
+  test("normalizes a bracketed IPv6 loopback before passing it to listen", () => {
+    expect(resolveServerHost({ GPT_REPO_HOST: "[::1]" })).toBe("::1");
+    expect(() => resolveServerHost({ GPT_REPO_HOST: "[::]" })).toThrow("Refusing external MCP bind");
+  });
+
+  test("reports a failed HTTP bind as a startup error", async () => {
+    const listener = createServer();
+    try {
+      const port = await listenOnLoopback(listener);
+      const server = await startServer({ GPT_REPO_HOST: "127.0.0.1", PORT: String(port) });
+      expect(await waitForExit(server.child, 4_000)).toBe(true);
+      expect(server.child.exitCode).toBe(1);
+      expect(server.output()).toContain("EADDRINUSE");
+      expect(server.output()).not.toContain("listening on");
+    } finally {
+      listener.close();
+    }
   });
 
   test("rejects an external bind unless it is explicitly authorized", async () => {
@@ -79,6 +99,34 @@ describe("server network boundary", () => {
     expect(replacement.sessionId).toEqual(expect.any(String));
   });
 
+  test("an initialize rejected by the transport does not consume session capacity", async () => {
+    const server = await startServer({ GPT_REPO_MAX_SESSIONS: "1" });
+    await waitForHealth(server);
+
+    const rejected = await initializeSession(server.port, "application/json");
+    expect(rejected.status).toBe(406);
+    const initialized = await initializeSession(server.port);
+    expect(initialized.status).toBe(200);
+    expect(initialized.sessionId).toEqual(expect.any(String));
+  });
+
+  test.skipIf(process.platform === "win32")("SIGTERM stops the listener with an unfinished HTTP request", async () => {
+    const server = await startServer();
+    await waitForHealth(server);
+    const socket = createConnection({ host: "127.0.0.1", port: server.port });
+    try {
+      await once(socket, "connect");
+      socket.write("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{");
+      await waitForHealth(server);
+
+      server.child.kill("SIGTERM");
+      expect(await waitForExit(server.child, 3_000)).toBe(true);
+      expect(server.child.exitCode).toBe(0);
+    } finally {
+      socket.destroy();
+    }
+  }, 10_000);
+
   test("stateless mode handles repeated host reinitialization without retaining session capacity", async () => {
     const server = await startServer({
       GPT_REPO_HTTP_MODE: "stateless",
@@ -115,11 +163,14 @@ describe("server network boundary", () => {
   });
 });
 
-async function initializeSession(port: number): Promise<{ status: number; sessionId: string | null }> {
+async function initializeSession(
+  port: number,
+  accept = "application/json, text/event-stream"
+): Promise<{ status: number; sessionId: string | null }> {
   const response = await fetch(`http://127.0.0.1:${port}/mcp`, {
     method: "POST",
     headers: {
-      Accept: "application/json, text/event-stream",
+      Accept: accept,
       "Content-Type": "application/json"
     },
     body: JSON.stringify({
@@ -228,6 +279,14 @@ function httpRequest(port: number, headers: Record<string, string>): Promise<{ s
 
 async function freePort(): Promise<number> {
   const server = createServer();
+  const port = await listenOnLoopback(server);
+  await new Promise<void>((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve());
+  });
+  return port;
+}
+
+async function listenOnLoopback(server: Server): Promise<number> {
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
@@ -236,9 +295,6 @@ async function freePort(): Promise<number> {
   if (!address || typeof address === "string") {
     throw new Error("Could not reserve a local port.");
   }
-  await new Promise<void>((resolve, reject) => {
-    server.close((error) => error ? reject(error) : resolve());
-  });
   return address.port;
 }
 

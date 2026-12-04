@@ -88,7 +88,7 @@ export class RepoTreeService {
           }
         }
         const children = await readdir(resolved.absolutePath, { withFileTypes: true });
-        for (const child of children.sort((a, b) => a.name.localeCompare(b.name))) {
+        for (const child of children.sort((a, b) => compareTreeNames(a.name, b.name))) {
           const childRepoPath = repoPath === "." ? child.name : `${repoPath}/${child.name}`;
           if (isExcludedPrefix(childRepoPath, excludePrefixes)) {
             excludedSummary.consumer_excludes = (excludedSummary.consumer_excludes ?? 0) + 1;
@@ -184,7 +184,7 @@ function compareTreePaths(left: string, right: string): number {
   const rightParts = right === "." ? [] : right.split("/");
   const sharedLength = Math.min(leftParts.length, rightParts.length);
   for (let index = 0; index < sharedLength; index += 1) {
-    const compared = leftParts[index].localeCompare(rightParts[index]);
+    const compared = compareTreeNames(leftParts[index], rightParts[index]);
     if (compared !== 0) {
       return compared;
     }
@@ -197,7 +197,7 @@ function subtreePrecedesCursor(repoPath: string, cursorPath: string): boolean {
   const cursorParts = cursorPath.split("/");
   const sharedLength = Math.min(pathParts.length, cursorParts.length);
   for (let index = 0; index < sharedLength; index += 1) {
-    const compared = pathParts[index].localeCompare(cursorParts[index]);
+    const compared = compareTreeNames(pathParts[index], cursorParts[index]);
     if (compared < 0) {
       return true;
     }
@@ -206,6 +206,11 @@ function subtreePrecedesCursor(repoPath: string, cursorPath: string): boolean {
     }
   }
   return false;
+}
+
+function compareTreeNames(left: string, right: string): number {
+  // Distinct on-disk names can collate equally (e.g. NFC and NFD spellings).
+  return left.localeCompare(right) || (left < right ? -1 : left > right ? 1 : 0);
 }
 
 function isExcludedPrefix(repoPath: string, prefixes: string[]): boolean {

@@ -2,7 +2,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
@@ -18,12 +18,11 @@ import { STDIO_TOOL_PROFILE } from "../src/tools/stdio-tool-profile.js";
  * (stdin/stdout JSON-RPC, stderr diagnostics, exit codes) without depending on
  * a built dist/ tree.
  */
-const TSX_CLI = resolve(process.cwd(), "node_modules", "tsx", "dist", "cli.mjs");
 const STDIO_ENTRYPOINT = resolve(process.cwd(), "src", "cli", "stdio-mcp.ts");
+const STDIO_ARGS = ["--import", "tsx", STDIO_ENTRYPOINT];
 const SPAWN_TIMEOUT_MS = 30_000;
 
 const openClients = new Set<Client>();
-const spawnedPids = new Set<number>();
 const childProcesses = new Set<ChildProcess>();
 
 afterEach(async () => {
@@ -36,15 +35,6 @@ afterEach(async () => {
     }
   }
   childProcesses.clear();
-
-  for (const pid of spawnedPids) {
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {
-      // The child already exited.
-    }
-  }
-  spawnedPids.clear();
 });
 
 describe("stdio MCP adapter", () => {
@@ -197,7 +187,7 @@ describe("stdio MCP adapter", () => {
       { repo_id: "valid", display_name: "Valid repository", root: sandbox },
       { repo_id: "unavailable", display_name: "Unavailable repository", root }
     ]);
-    const child = spawn(process.execPath, [TSX_CLI, STDIO_ENTRYPOINT], {
+    const child = spawn(process.execPath, STDIO_ARGS, {
       cwd: process.cwd(),
       env: { ...process.env, GPT_REPO_CONFIG: configPath },
       stdio: ["pipe", "pipe", "pipe"]
@@ -227,7 +217,7 @@ describe("stdio MCP adapter", () => {
 
   test("bootstrap failure exits non-zero with clean stdout and redacted stderr", async () => {
     const sandbox = await mkdtemp(join(tmpdir(), "gpt-repo-stdio-"));
-    const child = spawn(process.execPath, [TSX_CLI, STDIO_ENTRYPOINT], {
+    const child = spawn(process.execPath, STDIO_ARGS, {
       cwd: process.cwd(),
       env: { ...process.env, GPT_REPO_CONFIG: join(sandbox, "missing-config.json") },
       stdio: ["pipe", "pipe", "pipe"]
@@ -250,12 +240,36 @@ describe("stdio MCP adapter", () => {
     expect(stderr).toContain("[REDACTED_PATH]");
     expect(stderr).not.toContain(sandbox);
   }, SPAWN_TIMEOUT_MS);
+
+  test("logs a malformed frame on stderr without echoing it and accepts the next CRLF request", async () => {
+    const sandbox = await mkdtemp(join(tmpdir(), "gpt-repo-stdio-"));
+    try {
+      const configPath = await writeConfig(sandbox, "config.json", []);
+      const child = spawn(process.execPath, STDIO_ARGS, {
+        env: { ...process.env, GPT_REPO_CONFIG: configPath },
+        stdio: ["pipe", "pipe", "pipe"]
+      });
+      childProcesses.add(child);
+      let stderr = "";
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+      const response = once(child.stdout, "data", { signal: AbortSignal.timeout(10_000) });
+      child.stdin.write('private invalid frame\r\n{"jsonrpc":"2.0","method":"ping","id":1}\r\n');
+      const [stdout] = await response;
+      expect(JSON.parse(String(stdout))).toEqual({ jsonrpc: "2.0", id: 1, result: {} });
+      child.stdin.end();
+      expect(await waitForChildExit(child, 10_000)).toBe(0);
+      expect(stderr).toContain("invalid JSON-RPC message on stdin");
+      expect(stderr).not.toContain("private invalid frame");
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, SPAWN_TIMEOUT_MS);
 });
 
 async function connectStdioServer(configPath: string): Promise<Client> {
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [TSX_CLI, STDIO_ENTRYPOINT],
+    args: STDIO_ARGS,
     env: { ...inheritedEnvironment(), GPT_REPO_CONFIG: configPath },
     stderr: "pipe"
   });
@@ -272,10 +286,6 @@ async function connectStdioServer(configPath: string): Promise<Client> {
     throw new Error(`stdio server failed to start: ${diagnostics.join("")}`.trim(), { cause: error });
   }
 
-  const pid = transport.pid;
-  if (pid !== null) {
-    spawnedPids.add(pid);
-  }
   return client;
 }
 
@@ -307,7 +317,7 @@ async function writeConfig(
 async function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<number | null> {
   let exit: unknown[];
   try {
-    exit = await once(child, "exit", { signal: AbortSignal.timeout(timeoutMs) });
+    exit = await once(child, "close", { signal: AbortSignal.timeout(timeoutMs) });
   } catch (error) {
     child.kill("SIGKILL");
     throw new Error(`Child process did not terminate within ${timeoutMs}ms.`, { cause: error });

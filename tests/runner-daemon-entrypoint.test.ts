@@ -153,6 +153,26 @@ describe("runner daemon entrypoint", () => {
     await expectNoArtifacts(sandbox);
   });
 
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "reports a permission error for an unreadable default config instead of a missing option",
+    async () => {
+      const sandbox = await createSandbox("runner-entrypoint-config-permissions-");
+      const defaultPath = join(sandbox.sandbox, "config.local.json");
+      await writeFile(defaultPath, "{}", { mode: 0o000 });
+      const cli = captureCli();
+
+      expect(await runRunnerMain([], {
+        cwd: sandbox.sandbox,
+        env: {},
+        stdout: cli.stdout,
+        stderr: cli.stderr
+      })).toBe(1);
+      expect(cli.lines).toEqual([]);
+      expect(cli.errors).toEqual(["Error: Invalid delegation_runner configuration: config (permission_denied)."]);
+      await expectNoArtifacts(sandbox);
+    }
+  );
+
   test("stops an enabled daemon when the process receives a stop signal", async () => {
     const sandbox = await createSandbox("runner-entrypoint-stop-");
     await writeConfig(sandbox, runnerDocument(sandbox, {

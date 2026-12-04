@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 
 import { isAbsolute, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
 import { toRepoReaderError } from "../runtime/errors.js";
 import { runSingleDelegation, type SingleRunOptions } from "../runner/single-run-entrypoint.js";
+import { isDirectCliEntry } from "./entrypoint.js";
 
 const MAX_CALL_TIMEOUT_MS = 300_000;
 const USAGE = "Usage: run-codex-task --repo <repo_id> --run <run_id> --control-plane <absolute-path> --config <path> [--call-timeout-ms <1..300000>]";
@@ -129,8 +129,7 @@ function parseCallTimeout(value: string): number {
 
 class CliUsageError extends Error {}
 
-const currentModule = process.argv[1] ? pathToFileURL(process.argv[1]).href : "";
-if (import.meta.url === currentModule) {
+if (isDirectCliEntry(import.meta.url, process.argv[1])) {
   const code = await runCodexTaskCli(process.argv.slice(2));
   process.exitCode = code;
 }
