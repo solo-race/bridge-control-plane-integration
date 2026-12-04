@@ -5,7 +5,9 @@ import { createInterface } from "node:readline/promises";
 import { basename, join, resolve } from "node:path";
 import { DEFAULT_OPERATIONS_POLICY, SHIP_VALIDATION_TEST_PATH_GLOBS } from "../policies/operations-defaults.js";
 import { DEFAULT_WRITE_POLICY } from "../policies/write-defaults.js";
+import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
+import { DelegationRunnerRepoIdSchema, RepoReaderConfigSchema, type RepoReaderConfigDocument } from "../config/schema.js";
 import {
   loadConfig,
   readConfigDocument,
@@ -13,6 +15,8 @@ import {
   writeConfigAtomic
 } from "../config/store.js";
 import { validateConfigDocument } from "../config/validation.js";
+import { CODEX_RUN_DIR, codexRunPaths } from "../services/codex-run-paths.js";
+import { WritePolicy } from "../services/write-policy.js";
 import { runDoctor, type DoctorChecks } from "./connect-gpt-doctor.js";
 import { isDirectCliEntry } from "./entrypoint.js";
 
@@ -35,6 +39,12 @@ type AddOptions = {
 
 type PermissionMode = "read" | "write" | "ship";
 
+const runnerUsage = [
+  "  gpt-repo runner add <repo_id> [--config <path>]",
+  "  gpt-repo runner remove <repo_id> [--config <path>]",
+  "  gpt-repo runner list [--config <path>]"
+];
+
 const usage = [
   "Usage:",
   "  gpt-repo doctor [--config <path>]",
@@ -42,6 +52,7 @@ const usage = [
   "  gpt-repo add <path> [--mode read|write|ship] [--id <repo_id>] [--name <display_name>] [--allow-non-git] [--config <path>]",
   "  gpt-repo remove <repo_id> [--config <path>]",
   "  gpt-repo check [--config <path>]",
+  ...runnerUsage,
   "",
   "Compatibility:",
   "  connect-gpt config list|add|remove|check"
@@ -79,6 +90,10 @@ export async function runConnectGptCli(argv: string[], io: CliIo = defaultIo()):
 
     if (command.name === "check") {
       return await handleCheck(configPath, io);
+    }
+
+    if (command.name === "runner") {
+      return await handleRunner(command.args, configPath, io);
     }
 
     if (args[0] !== "config") {
@@ -234,6 +249,68 @@ async function handleCheck(configPath: string, io: CliIo): Promise<number> {
   for (const warning of result.warnings) {
     io.stdout(`WARN [${warning.code}] ${warning.message}`);
   }
+  return 0;
+}
+
+async function handleRunner(args: string[], configPath: string, io: CliIo): Promise<number> {
+  const [action, repoId] = args;
+  if (!((action === "list" && args.length === 1)
+    || ((action === "add" || action === "remove") && repoId && args.length === 2))) {
+    throw new CliError(["Usage:", ...runnerUsage].join("\n"));
+  }
+
+  const document = await readConfigDocument(configPath);
+  const config = RepoReaderConfigSchema.parse(document);
+  const repoIds = config.delegation_runner?.repos ?? [];
+  if (action === "list") {
+    if (repoIds.length === 0) io.stdout("No repositories configured for the Runner.");
+    for (const id of repoIds) io.stdout(id);
+    return 0;
+  }
+
+  const registered = repoIds.includes(repoId);
+  if (action === "add" && registered) {
+    io.stdout(`repo_id=${repoId} is already configured for the Runner.`);
+    return 0;
+  }
+  if (action === "remove" && !registered) {
+    io.stdout(`repo_id=${repoId} is not configured for the Runner.`);
+    return 0;
+  }
+
+  if (action === "add") {
+    const repo = config.repos.find((entry) => entry.repo_id === repoId);
+    if (!repo) {
+      throw new CliError(`Unknown repo_id: "${repoId}". Register it with \`gpt-repo add\` first.`);
+    }
+    DelegationRunnerRepoIdSchema.parse(repoId);
+    const policy = new WritePolicy(repo.writes);
+    const { promptPath, manifestPath, reviewGatePath } = codexRunPaths("2000-01-01T000000Z-runner-check");
+    try {
+      for (const path of [promptPath, manifestPath, reviewGatePath]) {
+        policy.assertAllowed({ path, bytes: 0, action: "write" });
+      }
+    } catch (error) {
+      if (!(error instanceof RepoReaderError)) throw error;
+      throw new CliError(`repo_id="${repoId}" must allow writes to Delegation artifacts under ${CODEX_RUN_DIR}: ${error.message}`);
+    }
+  }
+
+  // Preserve the validated input rather than persisting schema defaults or
+  // legacy policy migrations in unrelated fields.
+  const rawConfig = document as RepoReaderConfigDocument;
+  const next: RepoReaderConfigDocument = {
+    ...rawConfig,
+    delegation_runner: {
+      ...rawConfig.delegation_runner,
+      repos: action === "add" ? [...repoIds, repoId] : repoIds.filter((id) => id !== repoId)
+    }
+  };
+  await writeConfigAtomic(configPath, next);
+  io.stdout(action === "add"
+    ? `Added repo_id=${repoId} to the Runner.`
+    : `Removed repo_id=${repoId} from the Runner.`);
+  io.stdout("Restart the Runner to apply the change.");
   return 0;
 }
 

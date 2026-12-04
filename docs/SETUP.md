@@ -245,7 +245,12 @@ project configuration:
 ```jsonc
 {
   "repos": [
-    { "repo_id": "my-repo", "display_name": "My Repo", "root": "/absolute/path/to/my-repo" }
+    {
+      "repo_id": "my-repo",
+      "display_name": "My Repo",
+      "root": "/absolute/path/to/my-repo",
+      "writes": { "enabled": true }
+    }
   ],
   "delegation_runner": {
     "enabled": true,
@@ -317,6 +322,34 @@ Behavior worth knowing before you start it:
 - `repo_agent_runs` remains the inspection boundary: queue state, structured
   questions, the supervisor view, and `repo_write_agent_reply` keep working while
   all execution stays in the separate local process.
+
+### Manage Runner repositories
+
+After building, use the installed `gpt-repo` CLI to manage the opt-in list. Pass
+the same config file the Runner uses:
+
+```bash
+gpt-repo runner add my-repo --config ./config.local.json
+gpt-repo runner list --config ./config.local.json
+gpt-repo runner remove my-repo --config ./config.local.json
+```
+
+From a checkout, replace `gpt-repo` with `node dist/cli/connect-gpt.js`. Without
+`--config`, the CLI checks `GPT_REPO_CONFIG`, then `REPO_READER_CONFIG`, then
+`./config.local.json`.
+
+Register the repository first (see [Add A Repository](#add-a-repository)). It
+must have `writes.enabled: true` and a write policy that allows the prompt,
+manifest, and review gate under `.chatgpt/codex-runs/<run_id>/`. The standard
+`write` mode permits those paths; `ship` mode is not required. `runner add`
+never changes permissions, and adding the same ID again is a no-op.
+
+`runner list` shows the IDs in `delegation_runner.repos`. Adding or removing an
+ID changes only that list, not the Runner's enabled state or other settings.
+`runner remove` does not unregister the repository from GPT Repo MCP, cancel
+runs, or delete task history. These commands never start or restart services.
+After a change, restart the Runner yourself to apply it. An enabled Runner
+needs at least one ID to start.
 
 
 ### Ubuntu: short local service commands

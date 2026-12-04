@@ -11,13 +11,16 @@ type CliResult = {
 };
 
 describe("connect-gpt config CLI", () => {
-  test("usage includes doctor", async () => {
+  test("usage includes doctor and runner registration commands", async () => {
     const sandbox = await mkdtemp(join(tmpdir(), "connect-gpt-cli-"));
 
     const result = await runCli([], sandbox);
 
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("gpt-repo doctor [--config <path>]");
+    expect(result.stderr).toContain("gpt-repo runner add <repo_id>");
+    expect(result.stderr).toContain("gpt-repo runner remove <repo_id>");
+    expect(result.stderr).toContain("gpt-repo runner list");
     expect(result.stderr).toContain("connect-gpt config list|add|remove|check");
   });
 
@@ -531,6 +534,160 @@ describe("connect-gpt config CLI", () => {
     expect(added.code).toBe(1);
     expect(added.stderr).toContain("Unrecognized key");
     await expect(readFile(configPath, "utf8")).resolves.toBe(original);
+  });
+});
+
+describe("gpt-repo runner CLI", () => {
+  test("changes only Runner membership in the selected config even if another repo root is missing", async ({ onTestFinished }) => {
+    const sandbox = await mkdtemp(join(tmpdir(), "connect-gpt-runner-cli-"));
+    onTestFinished(() => rm(sandbox, { recursive: true, force: true }));
+    const configPath = join(sandbox, "selected.json");
+    const envConfigPath = join(sandbox, "env.json");
+    const env = { GPT_REPO_CONFIG: envConfigPath };
+    const repoRoot = join(sandbox, "repo");
+    const otherRoot = join(sandbox, "missing-other-repo");
+    await mkdir(join(repoRoot, ".git"), { recursive: true });
+    const runDir = join(repoRoot, ".chatgpt", "codex-runs", "20260101T000000Z-existing");
+    await mkdir(runDir, { recursive: true });
+    const historyPath = join(runDir, "run.json");
+    await writeFile(historyPath, "{\"run\":\"existing\"}\n");
+
+    const config = {
+      repos: [
+        {
+          repo_id: "My_Repo",
+          display_name: "My Repo",
+          root: repoRoot,
+          writes: { enabled: true, allowed_globs: [".chatgpt/codex-runs/**"] }
+        },
+        {
+          repo_id: "other",
+          display_name: "Other",
+          root: otherRoot,
+          operations: {
+            enabled: true,
+            git_stage_enabled: true,
+            git_commit_enabled: true,
+            cleanup_enabled: true
+          }
+        }
+      ],
+      limits: { max_files: 20 },
+      delegation_runner: { enabled: true, scan_interval_ms: 42_000, repos: [] }
+    };
+    const envConfig = JSON.stringify({ delegation_runner: { repos: ["from-env"] } });
+    await writeFile(configPath, JSON.stringify(config));
+    await writeFile(envConfigPath, envConfig);
+
+    const add = ["runner", "add", "My_Repo", "--config=selected.json"];
+    const added = await runCli(add, sandbox, undefined, env);
+    expect(added).toMatchObject({ code: 0, stdout: expect.stringMatching(/restart.*runner/i), stderr: "" });
+    const addedConfig = { ...config, delegation_runner: { ...config.delegation_runner, repos: ["My_Repo"] } };
+    expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual(addedConfig);
+    await expect(readFile(envConfigPath, "utf8")).resolves.toBe(envConfig);
+
+    const compact = JSON.stringify(addedConfig);
+    await writeFile(configPath, compact);
+    const repeated = await runCli(add, sandbox, undefined, env);
+    expect(repeated).toMatchObject({ code: 0, stderr: "" });
+    expect(repeated.stdout).not.toMatch(/restart.*runner/i);
+    await expect(readFile(configPath, "utf8")).resolves.toBe(compact);
+
+    const listed = await runCli(["--config", "selected.json", "runner", "list"], sandbox, undefined, env);
+    expect(listed).toMatchObject({ code: 0, stdout: expect.stringContaining("My_Repo"), stderr: "" });
+    expect(listed.stdout).not.toMatch(/other|from-env/);
+    const envList = await runCli(["runner", "list"], sandbox, undefined, env);
+    expect(envList).toMatchObject({ code: 0, stdout: expect.stringContaining("from-env"), stderr: "" });
+    expect(envList.stdout).not.toContain("My_Repo");
+    await expect(readFile(configPath, "utf8")).resolves.toBe(compact);
+    await expect(readFile(envConfigPath, "utf8")).resolves.toBe(envConfig);
+
+    const removed = await runCli(["runner", "remove", "My_Repo", "--config", "selected.json"], sandbox);
+    expect(removed).toMatchObject({ code: 0, stdout: expect.stringMatching(/restart.*runner/i), stderr: "" });
+    expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual(config);
+    await expect(readFile(historyPath, "utf8")).resolves.toBe("{\"run\":\"existing\"}\n");
+
+    const empty = await runCli(["runner", "list", "--config", "selected.json"], sandbox);
+    expect(empty).toMatchObject({ code: 0, stdout: expect.stringMatching(/no .*repo/i), stderr: "" });
+    expect(empty.stdout).not.toContain("My_Repo");
+  });
+
+  test("adds a Runner list only when the registered repo can write delegation artifacts", async ({ onTestFinished }) => {
+    const sandbox = await mkdtemp(join(tmpdir(), "connect-gpt-runner-cli-"));
+    onTestFinished(() => rm(sandbox, { recursive: true, force: true }));
+    const configPath = join(sandbox, "config.local.json");
+    const longRepoId = "x".repeat(201);
+    const repos = [
+      { repo_id: "read-only", writes: { enabled: false } },
+      { repo_id: "docs-only", writes: { enabled: true, allowed_globs: ["docs/**"] } },
+      { repo_id: "denied-artifact", writes: { enabled: true, denied_globs: [".chatgpt/codex-runs/**/review-gate.json"] } },
+      { repo_id: "writable", writes: { enabled: true } },
+      { repo_id: longRepoId, writes: { enabled: true } }
+    ].map((repo) => ({ ...repo, display_name: repo.repo_id, root: join(sandbox, repo.repo_id) }));
+    await Promise.all(repos.map(({ root }) => mkdir(join(root, ".git"), { recursive: true })));
+    const original = JSON.stringify({ repos });
+    await writeFile(configPath, original);
+
+    for (const repoId of ["unregistered", "read-only", "docs-only", "denied-artifact"]) {
+      const rejected = await runCli(["runner", "add", repoId], sandbox);
+      expect(rejected, repoId).toMatchObject({ code: 1, stdout: "" });
+      expect(rejected.stderr).toContain(repoId);
+      await expect(readFile(configPath, "utf8")).resolves.toBe(original);
+    }
+
+    const invalidId = await runCli(["runner", "add", longRepoId], sandbox);
+    expect(invalidId).toMatchObject({ code: 1, stdout: "", stderr: expect.stringContaining("200") });
+    await expect(readFile(configPath, "utf8")).resolves.toBe(original);
+
+    const added = await runCli(["runner", "add", "writable"], sandbox);
+    expect(added).toMatchObject({ code: 0, stdout: expect.stringMatching(/restart.*runner/i), stderr: "" });
+    expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual({ repos, delegation_runner: { repos: ["writable"] } });
+  });
+
+  test("can remove a stale Runner repo ID while keeping other memberships", async ({ onTestFinished }) => {
+    const sandbox = await mkdtemp(join(tmpdir(), "connect-gpt-runner-cli-"));
+    onTestFinished(() => rm(sandbox, { recursive: true, force: true }));
+    const configPath = join(sandbox, "config.local.json");
+    const config = { delegation_runner: { repos: ["stale", "keep"] } };
+    await writeFile(configPath, JSON.stringify(config));
+
+    const removed = await runCli(["runner", "remove", "stale"], sandbox);
+    expect(removed).toMatchObject({ code: 0, stdout: expect.stringMatching(/restart.*runner/i), stderr: "" });
+    expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual({ delegation_runner: { repos: ["keep"] } });
+
+    const original = '{"delegation_runner":{"repos":["keep"]}}';
+    await writeFile(configPath, original);
+    const repeated = await runCli(["runner", "remove", "stale"], sandbox);
+    expect(repeated).toMatchObject({ code: 0, stderr: "" });
+    expect(repeated.stdout).not.toMatch(/restart.*runner/i);
+    await expect(readFile(configPath, "utf8")).resolves.toBe(original);
+  });
+
+  test("rejects invalid Runner configuration before modifying it", async ({ onTestFinished }) => {
+    const sandbox = await mkdtemp(join(tmpdir(), "connect-gpt-runner-cli-"));
+    onTestFinished(() => rm(sandbox, { recursive: true, force: true }));
+    const configPath = join(sandbox, "config.local.json");
+    const original = '{"delegation_runner":{"repos":"invalid"}}';
+    await writeFile(configPath, original);
+
+    const result = await runCli(["runner", "remove", "invalid"], sandbox);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/delegation_runner[\s\S]*repos/);
+    await expect(readFile(configPath, "utf8")).resolves.toBe(original);
+  });
+
+  test("reports the selected config path when it does not exist", async ({ onTestFinished }) => {
+    const sandbox = await mkdtemp(join(tmpdir(), "connect-gpt-runner-cli-"));
+    onTestFinished(() => rm(sandbox, { recursive: true, force: true }));
+    const configPath = join(sandbox, "missing.json");
+
+    for (const args of [["add", "repo"], ["remove", "repo"], ["list"]]) {
+      const result = await runCli(["runner", ...args, "--config", configPath], sandbox);
+      expect(result, args[0]).toMatchObject({ code: 1, stdout: "" });
+      expect(result.stderr).toContain("ENOENT");
+      expect(result.stderr).toContain(configPath);
+    }
+    await expect(readFile(configPath, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
   });
 });
 
