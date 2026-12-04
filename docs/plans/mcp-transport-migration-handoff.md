@@ -23,6 +23,7 @@
 | 同地址重启、鉴权与参数回归 | `05790a1d57c3b4c87086ef71f73aee8315c22bb1` | 网络套件 20/20；typecheck、目标 lint |
 | HTTP 失败审计 | `44488f5dfc0839a404ea3e81aacc9cc818fdb28c` | 网络/审计/遥测定向 17/17，旧初始化传输拒绝补测 1/1 |
 | 缩减新增审计字段、闭合复审 | `76bd258b660784c59ec3a79c18d6a40afd472052` | 网络/审计/遥测 32/32；typecheck、lint、`verify:dist`、diff check |
+| 无状态 GET/DELETE 提前返回 405 | `6b6fdff6bb6b7c8084a95d422a2818c99ae53815` | 方法/正文、会话容量和鉴权定向 4/4 |
 
 手机 Acode/Alpine aarch64（Node 22.23.5、pnpm 12.4.2）可监听 loopback。构建产物 `dist/server.js` 的显式 stateless 路径另通过带合成 token 的发现、46 工具列表和只读调用。全套 `pnpm test --maxWorkers=2` 在 `44488f5` **未通过**（1019 通过、204 失败、1 跳过），可见启动超时、PRoot 路径别名差异、夹具清理 `EPERM` / `ENOTEMPTY` 等，并未逐条归因。串行补测网络、审计、遥测、stdio/本地 CLI 得 48 通过、3 失败；后三条是未修改的 stdio/本地 CLI 路径脱敏断言。没有为手机环境改生产行为，Ubuntu 需重新跑全套。
 
@@ -39,7 +40,7 @@ git fetch origin &&
 上一步成功且确认位于新 worktree 后，用 Node 22 / pnpm 12.4.2 执行：
 
 ```sh
-git log -6 --format='%h %s'
+git log --format='%h %s' 60e5b65cb46f504c50b5ee35bf7a87766670893d..HEAD
 pnpm install --frozen-lockfile
 pnpm test --maxWorkers=1 tests/server-network-boundary.test.ts tests/audit-redaction.test.ts tests/telemetry-format.test.ts
 pnpm test
@@ -66,6 +67,19 @@ git diff --check 60e5b65cb46f504c50b5ee35bf7a87766670893d HEAD
 3. 用已获批准的隔离 HTTPS 入口或 Secure MCP Tunnel，把**测试连接器**指向测试进程，按 [ChatGPT 连接说明](../CHATGPT_CONNECT.md)刷新工具目录。若用 `GPT_REPO_PUBLIC_PATH_TOKEN`，连接器须使用 `/t/<token>/mcp`，裸 `/mcp` 不通；token 不是身份认证。不要自动创建公网入口、改生产连接器或放宽门禁。比较默认模式和 stateless 的真实握手、工具列表及连续只读调用；记录出现的是 `server/discover`、旧握手还是直接调用，不假定版本或必经方法。
 4. 在两次**独立的只读调用**间重启测试桥，保持 URL 相同。现代 stateless 不需要旧会话，应能发出新的调用；旧 stateful 应清除旧会话 ID、重新初始化后再发新请求。检查客户端和代理没有在连接失败后自动重放写入、派活或提交；验收不执行这些操作。
 5. 回报验收 SHA、两类客户端的实际握手/版本（未观察到就写未知）、是否带 session 头、工具数量、重启恢复、测试结果。失败仅记录阶段、HTTP 状态、已脱敏的 RPC 错误码及可用的 `X-Request-Id`，用该 ID 对应桥审计；不记录 token、完整 URL、会话值、请求正文。没有原始 HTTP 证据时，单独保留 `-32603` 为未归因。
+
+### 旧、新 stateless 每请求成本
+
+1. 从 Ubuntu 验收 worktree 创建独立的旧版基准（目录须不存在），与验收 HEAD 分别用 `pnpm install --frozen-lockfile` 和 `pnpm build`。两边均设 `GPT_REPO_HTTP_MODE=stateless`，在相同的空闲 loopback 端口依次直接运行 `node dist/server.js`。保持 Node/pnpm 版本、合成配置（如 `{"repos":[],"limits":{}}`）、环境和审计输出设置一致，不走 Inspector、隧道或生产服务。
+
+   ```sh
+   git worktree add --detach ../Chat-Codex-Bridge-mcp-stateless-baseline d6758d5fc2df0d08690308838d856c5a29335776
+   ```
+
+2. 用同一段本地客户端和同一个连接复用策略，先等 `/health`，使用两边共同支持的 `2025-03-26` 旧握手，再按 [`server-network-boundary.test.ts`](../../tests/server-network-boundary.test.ts) 的头和正文分别测 `tools/list`、`tools/call`（`repo_list_roots`，空参数）。不带 session ID。每项单并发预热 100 次，再测 1,000 次；旧/新交替至少三轮。每次从发出到完整读完响应计时，并校验 HTTP 和 JSON-RPC 成功；有错误的轮次单列，不用失败请求冲低延迟。现代协议可在新路径上另测，不混入旧协议对照。
+3. 按 SHA 和请求类型报告各轮 p95、错误数和桥进程 CPU 毫秒/请求。CPU 用计时批次前后该 Node PID 的 `/proc/<pid>/stat` 第 14、15 字段（用户态、内核态 ticks）差值：`1000 × Δticks / CLK_TCK / 请求数`（`getconf CLK_TCK`）；不计预热、客户端或构建。若差异未稳定超过轮次波动，不加池子、不手写 transport。
+
+两版 stateless 都逐请求创建 server、注册工具。新路径还通过 Node → Web Request 适配器，Express 已解析的正文会再序列化。该对照测的是整条路径的成本，不会把差值直接归因到某一步。手机端未做此测量。
 
 ### 回退
 
