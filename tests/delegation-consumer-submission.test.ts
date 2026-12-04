@@ -31,7 +31,12 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer submitClaimed", () => {
-  test.each(["resume-completed", "resume-lost-ack"])("continues the exact completed thread with a separate durable run (%s)", async (scenario) => {
+  test.each([
+    ["resume-completed", "completed", "completed"],
+    ["resume-completed", "blocked_verification", "running"],
+    ["resume-completed", "failed", null],
+    ["resume-lost-ack", "completed", "completed"]
+  ] as const)("continues the exact completed thread (%s, local: %s, cached: %s)", async (scenario, verdict, cached) => {
     const fixture = await createFixture(scenario);
     const repoId = "fixture";
     const sourceId = "2026-08-28T130100Z-resume-source";
@@ -42,10 +47,10 @@ describe("DelegationConsumer submitClaimed", () => {
     const stateStore = new ControlPlaneStateStore(fixture.root);
     // Seed the local terminal evidence for this submission-focused test; the
     // existing result-finalization suites cover the production terminal writer.
-    await stateStore.update(repoId, sourceId, { last_external_status: "completed" });
+    await stateStore.update(repoId, sourceId, { last_external_status: cached });
     const runs = new DelegationRunStore(fixture.root);
     await runs.writeStatus({
-      ...original.status, status: "completed", completed_at: new Date().toISOString(),
+      ...original.status, status: verdict, completed_at: new Date().toISOString(),
       revision: original.status.revision + 1
     });
     await first.close();
@@ -86,16 +91,35 @@ describe("DelegationConsumer submitClaimed", () => {
     expect(await runs.readStatus(sourceId)).toEqual(statusBefore);
   });
 
-  test("rejects a nonterminal continuation source without dispatching a new thread", async () => {
-    const fixture = await createFixture();
+  test.each([
+    ["resume-completed", "running", false],
+    ["operation-status-running", "blocked_verification", true]
+  ] as const)("rejects a continuation when upstream or local execution is still running (%s, local: %s)", async (scenario, local, shouldReadUpstream) => {
+    const fixture = await createFixture(scenario);
+    const repoId = "fixture";
     const sourceId = "2026-08-28T130102Z-resume-not-completed";
     const runId = "2026-08-28T130103Z-resume-invalid";
-    await writeAppServerRun(fixture.root, sourceId);
+    const first = await claimRun(fixture, sourceId);
+    const original = await first.submitClaimed({ repoId, runId: sourceId });
+    if ("submissionStopReason" in original) throw new Error("Source submission unexpectedly stopped");
+    await new ControlPlaneStateStore(fixture.root).update(repoId, sourceId, { last_external_status: "completed" });
+    await new DelegationRunStore(fixture.root).writeStatus({
+      ...original.status,
+      status: local,
+      completed_at: local === "running" ? null : new Date().toISOString(),
+      revision: original.status.revision + 1
+    });
+    await first.close();
     await writeQueuedV3Run(fixture.root, runId, { runner: "codex_app_server", resume_from_run_id: sourceId });
     const consumer = createConsumer(fixture);
-    await consumer.claim({ repoId: "fixture", runId });
-    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).rejects.toMatchObject({ code: "RUNNER_POLICY_BLOCKED" });
-    expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task")).toHaveLength(0);
+    await consumer.claim({ repoId, runId });
+    await expect(consumer.submitClaimed({ repoId, runId })).rejects.toMatchObject({
+      code: "RUNNER_POLICY_BLOCKED",
+      diagnostics: { reason: "invalid_resume_source" }
+    });
+    const calls = await readCalls(fixture.callLogPath);
+    expect(calls.filter(({ name }) => name === "codex_get_operation_status")).toHaveLength(shouldReadUpstream ? 1 : 0);
+    expect(calls.filter(({ name }) => name === "codex_submit_task")).toHaveLength(1); // Only the source was submitted.
   });
   test("C1 submits one start_chat new_thread with a stable request identity", async () => {
     const fixture = await createFixture();

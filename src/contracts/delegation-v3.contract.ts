@@ -18,12 +18,13 @@ const MAX_TECHNICAL_CRITERIA = 30;
 const MAX_JOB_IDS = 20;
 const MAX_RESULT_ITEMS = 1_000;
 
+const NonBlankTextSchema = z.string()
+  .min(1)
+  .refine((value) => !value.includes("\0"), "NUL characters are not allowed.")
+  .refine((value) => value.trim().length > 0, "Text must not be empty after trimming.");
+
 function boundedText(max: number) {
-  return z.string()
-    .min(1)
-    .max(max)
-    .refine((value) => !value.includes("\0"), "NUL characters are not allowed.")
-    .refine((value) => value.trim().length > 0, "Text must not be empty after trimming.");
+  return NonBlankTextSchema.max(max);
 }
 
 const SingleLineTextSchema = boundedText(MAX_TITLE)
@@ -134,7 +135,7 @@ export const DelegationRunnerV3Schema = z.object({
   requested_runner: AgentRunnerNameSchema.optional(),
   max_runtime_ms: z.number().int().positive().optional(),
   ...CodexRunnerModelOptionsShape,
-  resume_from_run_id: AgentRunnerRunIdSchema.optional().describe("Explicit completed same-repository Codex app-server run whose thread will be continued.")
+  resume_from_run_id: AgentRunnerRunIdSchema.optional().describe("Explicit terminal same-repository Codex app-server run whose completed upstream thread will be continued.")
 }).strict().superRefine((value, context) => {
   if (value.mode !== "queued" || value.requested_runner !== "codex_app_server") {
     for (const field of ["model", "reasoning_effort"] as const) {
@@ -471,7 +472,8 @@ export const DelegationResultV3Schema = z.object({
   repo_id: z.string().min(1).max(200),
   run_id: AgentRunnerRunIdSchema,
   status: z.enum(["completed", "blocked"]),
-  summary: boundedText(MAX_OUTCOME_TEXT),
+  // Result size is enforced as bytes when reading the artifact.
+  summary: NonBlankTextSchema,
   changed_files: z.array(DelegationRepoPathV3Schema).max(MAX_RESULT_ITEMS),
   connected_changes: z.array(DelegationConnectedChangeV3Schema).max(MAX_RESULT_ITEMS),
   commands_run: z.array(ShortTextSchema).max(MAX_RESULT_ITEMS),

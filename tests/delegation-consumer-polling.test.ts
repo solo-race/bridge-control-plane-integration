@@ -5,10 +5,12 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
 import {
   AgentRunnerEventSchema,
+  AgentRunnerLockSchema,
   AgentRunnerStatusSchema,
   type AgentRunnerEvent,
   type AgentRunnerStatus
 } from "../src/delegation/artifact-contracts.js";
+import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
@@ -294,7 +296,7 @@ describe("DelegationConsumer polling", () => {
 
   test("rejects a later operation identity mismatch without lifecycle mutation", async () => {
     const fixture = await createFixture("valid", {
-      statusSequence: ["running", "running"],
+      statusSequence: ["running", "completed"],
       statusResponseSequence: ["valid", "client_request_mismatch"],
       recommendedPollAfterSeconds: 0
     });
@@ -309,6 +311,9 @@ describe("DelegationConsumer polling", () => {
       diagnostics: { category: "operation_identity" }
     });
 
+    expect(await new ControlPlaneStateStore(fixture.root).read("fixture", runId)).toMatchObject({
+      last_external_status: "running"
+    });
     expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toEqual(beforeLifecycle);
     expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
     expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2);
@@ -316,7 +321,7 @@ describe("DelegationConsumer polling", () => {
 
   test("rejects a later schema-invalid status without mapping or a third poll", async () => {
     const fixture = await createFixture("valid", {
-      statusSequence: ["running", "running"],
+      statusSequence: ["running", "completed"],
       statusResponseSequence: ["valid", "missing_operation_id"],
       recommendedPollAfterSeconds: 0
     });
@@ -331,6 +336,9 @@ describe("DelegationConsumer polling", () => {
       diagnostics: { category: "schema" }
     });
 
+    expect(await new ControlPlaneStateStore(fixture.root).read("fixture", runId)).toMatchObject({
+      last_external_status: "running"
+    });
     expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toEqual(beforeLifecycle);
     expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
     expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2);
@@ -633,8 +641,11 @@ async function readEvents(root: string, runId: string): Promise<AgentRunnerEvent
 
 async function snapshotLifecycleArtifacts(root: string, runId: string): Promise<Record<string, string | undefined>> {
   const paths = runPaths(runId);
+  const lock = await readOptional(join(root, paths.lock_path));
   return {
-    lock: await readOptional(join(root, paths.lock_path)),
+    // Persisting upstream observations may refresh the lease, but must not replace ownership.
+    lock: lock === undefined ? undefined
+      : JSON.stringify({ ...AgentRunnerLockSchema.parse(JSON.parse(lock)), updated_at: undefined }),
     status: await readOptional(join(root, paths.status_path)),
     events: await readOptional(join(root, paths.events_path))
   };

@@ -1,6 +1,7 @@
 import { hostname } from "node:os";
 import {
   AgentRunnerAttemptSchema,
+  TERMINAL_RUNNER_STATUSES,
   type AgentRunnerAttempt,
   type AgentRunnerControlPlaneProjection,
   type AgentRunnerControlPlaneState,
@@ -22,7 +23,7 @@ import {
   type CancelIntentRecord
 } from "../delegation/cancel-intent-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
-import { readCompletedResumeSource } from "../delegation/resume-source.js";
+import { readResumeSourceBinding } from "../delegation/resume-source.js";
 import { DelegationInteractionStore } from "../delegation/interaction-store.js";
 import {
   DelegationRunStore,
@@ -176,16 +177,6 @@ export type DelegationConsumerOptions = {
   now?: () => Date;
 };
 
-const TERMINAL_STATUSES = new Set<AgentRunnerStatus["status"]>([
-  "completed",
-  "failed",
-  "blocked_policy",
-  "blocked_verification",
-  "timed_out",
-  "canceled",
-  "committed"
-]);
-
 /**
  * Longest part of an upstream polling recommendation that may pass without
  * re-running the caller's idle hook. Slicing keeps a lease heartbeat, and the
@@ -284,7 +275,7 @@ export class DelegationConsumer {
         const observed = await this.readSelectedStatus(selected, true);
         const observedStatus = observed.existingStatus;
         if (observedStatus !== undefined && observedStatus.status !== "pending") {
-          if (TERMINAL_STATUSES.has(observedStatus.status)) {
+          if (TERMINAL_RUNNER_STATUSES.has(observedStatus.status)) {
             throw policyBlocked(
               "terminal_status",
               "Delegation run cannot be claimed because its existing runner status is terminal."
@@ -300,7 +291,7 @@ export class DelegationConsumer {
       const current = await this.readSelectedStatus(selected, true);
       const existingStatus = current.existingStatus;
       if (existingStatus !== undefined && existingStatus.status !== "pending") {
-        if (TERMINAL_STATUSES.has(existingStatus.status)) {
+        if (TERMINAL_RUNNER_STATUSES.has(existingStatus.status)) {
           throw policyBlocked(
             "terminal_status",
             "Delegation run cannot be claimed because its existing runner status is terminal."
@@ -344,7 +335,7 @@ export class DelegationConsumer {
     const current = await this.readSelectedStatus(selected, true);
     const existingStatus = current.existingStatus;
     if (existingStatus === undefined || existingStatus.status !== "claimed") {
-      if (existingStatus !== undefined && TERMINAL_STATUSES.has(existingStatus.status)) {
+      if (existingStatus !== undefined && TERMINAL_RUNNER_STATUSES.has(existingStatus.status)) {
         throw policyBlocked(
           "terminal_status",
           "Delegation run cannot be submitted because its existing runner status is terminal."
@@ -370,7 +361,7 @@ export class DelegationConsumer {
           "Delegation submission reconciliation requires an existing claimed or active runner state."
         );
       }
-      if (TERMINAL_STATUSES.has(existingStatus.status)) {
+      if (TERMINAL_RUNNER_STATUSES.has(existingStatus.status)) {
         throw policyBlocked("terminal_status", "Delegation run is not eligible for submission reconciliation.");
       }
       if (!["claimed", "running", "awaiting_input"].includes(existingStatus.status)) {
@@ -401,7 +392,7 @@ export class DelegationConsumer {
         // encounter a foreign lease. This read only classifies the failure;
         // no lifecycle or recovery mutation is permitted without ownership.
         const observed = await this.readSelectedStatus(selected, true).catch(() => undefined);
-        if (observed?.existingStatus !== undefined && TERMINAL_STATUSES.has(observed.existingStatus.status)) {
+        if (observed?.existingStatus !== undefined && TERMINAL_RUNNER_STATUSES.has(observed.existingStatus.status)) {
           throw policyBlocked("terminal_status", "Delegation run is not eligible for submission reconciliation.");
         }
       }
@@ -466,7 +457,7 @@ export class DelegationConsumer {
 
     const owned = await this.selectOwnedForSingleRun(input);
     const status = owned.existingStatus;
-    if (status === undefined || TERMINAL_STATUSES.has(status.status)) return undefined;
+    if (status === undefined || TERMINAL_RUNNER_STATUSES.has(status.status)) return undefined;
     return await this.applyLifecycleStatus(
       {
         repoId: owned.repoId,
@@ -654,7 +645,7 @@ export class DelegationConsumer {
     const adapter = this.createAdapter(context);
     try {
       await connectHealthyAdapter(adapter);
-      const operation = await readBoundOperation(adapter, context.binding);
+      const operation = await this.readAndCacheOperation(adapter, context);
       return !TERMINAL_OPERATION_STATUSES.has(operation.status);
     } finally {
       await adapter.close();
@@ -729,11 +720,16 @@ export class DelegationConsumer {
 
         const binding = bindingFromState(state, expectedProjectId);
         const operation = await readBoundOperation(adapter, binding);
+        if (state.project_id === null || state.last_external_status !== operation.status) {
+          await this.refreshOwnedLease(selected);
+          state = await stateStore.update(state.repo_id, state.run_id, {
+            operation_id: operation.operationId,
+            project_id: operation.projectId,
+            last_external_status: operation.status
+          });
+        }
         await this.settleRecoveryEpisode(selected, operation.status);
         const guidance = guidanceWarning(operation.nextRecommendedAction);
-        state = await updateControlPlaneState(stateStore, state, {
-          ...(state.project_id === null ? { project_id: operation.projectId } : {})
-        });
         await attemptStore.settleStart(
           selected.repoId,
           selected.runId,
@@ -747,13 +743,6 @@ export class DelegationConsumer {
           ? undefined
           : await this.attemptStopIntent(selected, binding, adapter);
         const reconciled = await this.convergeLocalSubmission(selected, status, operation, adapter);
-        const latestState = await stateStore.read(selected.repoId, selected.runId);
-        if (latestState !== undefined && latestState.last_external_status !== operation.status) {
-          await this.refreshOwnedLeaseForObservation(reconciled);
-          await updateControlPlaneState(stateStore, latestState, {
-            last_external_status: operation.status
-          });
-        }
         const warnings = (stopped?.state === "unresolved" ? [CANCEL_UNRESOLVED_WARNING] : [])
           .concat(guidance === undefined ? [] : [guidance]);
         return warnings.length === 0 ? reconciled : { ...reconciled, warnings };
@@ -769,10 +758,10 @@ export class DelegationConsumer {
       }
       if (state.resume_from_run_id !== undefined) {
         if (state.resume_thread_id === undefined) {
-          const source = await readCompletedResumeSource(selected.root, selected.repoId, selected.runId, state.resume_from_run_id);
+          const source = await readResumeSourceBinding(selected.root, selected.repoId, selected.runId, state.resume_from_run_id);
           const prior = await readBoundOperation(adapter, bindingFromState(source));
           if (prior.status !== "completed" || prior.threadId === null || prior.projectId !== preflight.projectId) {
-            throw policyBlocked("invalid_resume_source", "The completed source operation has no matching resumable Codex thread.");
+            throw policyBlocked("invalid_resume_source", "The source operation must be completed and have a matching resumable Codex thread.");
           }
           // Checkpoint the exact target before submission. Lost acknowledgments
           // retry the same operation request and thread, never a new thread.
@@ -946,7 +935,7 @@ export class DelegationConsumer {
     const adapter = this.createAdapter(context);
     try {
       await connectHealthyAdapter(adapter);
-      const operation = await readBoundOperation(adapter, context.binding);
+      const operation = await this.readAndCacheOperation(adapter, context);
       return await this.projectWaitingForUserInput(
         buildSubmittedObservation(context.selected, context.status, operation),
         adapter
@@ -1072,7 +1061,7 @@ export class DelegationConsumer {
     });
     try {
       await connectHealthyAdapter(adapter);
-      let operation = await readBoundOperation(adapter, context.binding);
+      let operation = await this.readAndCacheOperation(adapter, context);
       let observed = buildSubmittedObservation(context.selected, context.status, operation);
       let acknowledged = delivery.state === "acknowledged" || delivery.state === "consumed";
 
@@ -1127,6 +1116,7 @@ export class DelegationConsumer {
         // Keep the authoritative answer acknowledgement; the next invocation
         // will reconcile the operation without issuing a replacement answer.
       }
+      await this.cacheExternalStatus(context.selected, operation);
 
       const consumed = await this.persistConsumedReply(
         observed,
@@ -1160,7 +1150,7 @@ export class DelegationConsumer {
     const adapter = this.createAdapter(context);
     try {
       await connectHealthyAdapter(adapter);
-      const operation = await readBoundOperation(adapter, context.binding);
+      const operation = await this.readAndCacheOperation(adapter, context);
       return (await this.mapObservedOperation(
         buildSubmittedObservation(context.selected, context.status, operation),
         adapter
@@ -1188,7 +1178,7 @@ export class DelegationConsumer {
 
     try {
       await connectHealthyAdapter(adapter);
-      operation = await readBoundOperation(adapter, context.binding);
+      operation = await this.readAndCacheOperation(adapter, context);
       await this.settleRecoveryEpisode(context.selected, operation.status);
       guidance = guidanceWarning(operation.nextRecommendedAction) ?? guidance;
       observations += 1;
@@ -1263,7 +1253,7 @@ export class DelegationConsumer {
           return finish("runtime_budget_exhausted");
         }
 
-        operation = await readBoundOperation(adapter, context.binding);
+        operation = await this.readAndCacheOperation(adapter, context);
         await this.settleRecoveryEpisode(context.selected, operation.status);
         guidance = guidanceWarning(operation.nextRecommendedAction) ?? guidance;
         observations += 1;
@@ -1969,24 +1959,19 @@ export class DelegationConsumer {
         if (observed.status.status === "awaiting_input") {
           throw awaitingInputRecoveryInvalid("operation_status_regression");
         }
-        await this.cacheExternalStatus(observed);
         return { observed };
       case "started":
       case "running":
       case "first_message_received":
         if (observed.status.status === "awaiting_input") {
           const resumed = await this.mapAwaitingInputToRunning(observed);
-          await this.cacheExternalStatus(resumed);
           return { observed: resumed };
         }
-        await this.cacheExternalStatus(observed);
         return { observed };
       case "waiting_for_approval":
         throw pendingInteractionProjectionInvalid("unsupported_type");
       case "waiting_for_user_input": {
         const mapped = await this.projectWaitingForUserInput(observed, adapter);
-        await this.refreshOwnedLeaseForObservation(mapped);
-        await this.cacheExternalStatus(mapped);
         return { observed: mapped, stopReason: "awaiting_input" };
       }
       case "failed":
@@ -1995,7 +1980,6 @@ export class DelegationConsumer {
       case "unknown_after_app_server_exit":
         {
           const mapped = await this.mapObservedLifecycle(observed, "failed", "failed");
-          await this.cacheExternalStatus(mapped);
           return { observed: mapped, stopReason: "failed" };
         }
       case "interrupted": {
@@ -2005,14 +1989,12 @@ export class DelegationConsumer {
         const intent = await this.loadStopIntent(observed.repoId, observed.runId);
         const statusValue = intent === undefined ? "canceled" : STOP_INTENT_STATUS[intent.reason];
         const mapped = await this.mapObservedLifecycle(observed, statusValue, statusValue);
-        await this.cacheExternalStatus(mapped);
         return { observed: mapped, stopReason: "canceled" };
       }
       case "cancelled":
       case "canceled":
         {
           const mapped = await this.mapObservedLifecycle(observed, "canceled", "canceled");
-          await this.cacheExternalStatus(mapped);
           return { observed: mapped, stopReason: "canceled" };
         }
       case "completed": {
@@ -2020,8 +2002,6 @@ export class DelegationConsumer {
         const reconciled = recoveringWaiting
           ? await this.mapAwaitingInputToRunning(observed, false)
           : observed;
-        if (recoveringWaiting) await this.refreshOwnedLeaseForObservation(reconciled);
-        await this.cacheExternalStatus(reconciled);
         const binding = this.submittedOperationBindings.get(ownershipKey(reconciled.repoId, reconciled.runId))!;
         if (binding.completionRecorded) {
           return { observed: reconciled, stopReason: "completed_observed" };
@@ -2055,14 +2035,28 @@ export class DelegationConsumer {
     }
   }
 
-  /** Keep only the bounded upstream observation cache current; local lifecycle
-   * status remains authoritative and is mapped separately below. */
-  private async cacheExternalStatus(observed: SubmittedDelegationRun): Promise<void> {
-    const store = new ControlPlaneStateStore(observed.root);
-    const current = await store.read(observed.repoId, observed.runId);
-    if (current === undefined || current.operation_id !== observed.operation.operationId) return;
-    await updateControlPlaneState(store, current, {
-      last_external_status: observed.operation.status
+  private async readAndCacheOperation(
+    adapter: CodexControlPlaneAdapter,
+    context: SubmittedObservationContext
+  ): Promise<ControlPlaneOperation> {
+    const operation = await readBoundOperation(adapter, context.binding);
+    await this.cacheExternalStatus(context.selected, operation);
+    return operation;
+  }
+
+  /** Record the identity-checked observation before local lifecycle or artifact processing. */
+  private async cacheExternalStatus(
+    selected: EligibleDelegationRun,
+    operation: ControlPlaneOperation
+  ): Promise<void> {
+    const store = new ControlPlaneStateStore(selected.root);
+    const current = await store.read(selected.repoId, selected.runId);
+    if (current === undefined || current.operation_id !== operation.operationId
+      || current.last_external_status === operation.status) return;
+    await this.refreshOwnedLease(selected);
+    await store.update(selected.repoId, selected.runId, {
+      operation_id: operation.operationId,
+      last_external_status: operation.status
     });
   }
 
@@ -2091,7 +2085,7 @@ export class DelegationConsumer {
     eventType: LifecycleEventType
   ): Promise<AgentRunnerStatus> {
     const store = new DelegationRunStore(subject.root);
-    if (TERMINAL_STATUSES.has(subject.status.status)) return subject.status;
+    if (TERMINAL_RUNNER_STATUSES.has(subject.status.status)) return subject.status;
     if (subject.status.status === statusValue) {
       if (subject.status.status === "awaiting_input") await this.refreshOwnedLease(subject);
       await store.appendEventIfAbsent({
@@ -2268,7 +2262,7 @@ export class DelegationConsumer {
         selected.run as DelegationV3RunRecord,
         existingStatus
       );
-      if (TERMINAL_STATUSES.has(existingStatus.status) && !allowTerminal) {
+      if (TERMINAL_RUNNER_STATUSES.has(existingStatus.status) && !allowTerminal) {
         throw policyBlocked(
           "terminal_status",
           "Delegation run cannot be selected because its existing runner status is terminal."
@@ -2555,36 +2549,6 @@ async function readReadyPreflight(adapter: CodexControlPlaneAdapter) {
       : "Codex control-plane repository preflight is not ready.");
   }
   return preflight;
-}
-
-async function updateControlPlaneState(
-  store: ControlPlaneStateStore,
-  current: AgentRunnerControlPlaneState,
-  patch: {
-    operation_id?: string | null;
-    project_id?: string | null;
-    last_external_status?: ControlPlaneOperation["status"] | null;
-  }
-): Promise<AgentRunnerControlPlaneState> {
-  const operationId = patch.operation_id === undefined ? current.operation_id : patch.operation_id;
-  const projectId = patch.project_id === undefined ? current.project_id : patch.project_id;
-  const lastExternalStatus = patch.last_external_status === undefined
-    ? current.last_external_status
-    : patch.last_external_status;
-  if (
-    operationId === current.operation_id
-    && projectId === current.project_id
-    && lastExternalStatus === current.last_external_status
-  ) {
-    return current;
-  }
-  return store.update({
-    repo_id: current.repo_id,
-    run_id: current.run_id,
-    operation_id: operationId,
-    project_id: projectId,
-    last_external_status: lastExternalStatus
-  });
 }
 
 function bindingFromState(

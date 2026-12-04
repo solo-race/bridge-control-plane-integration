@@ -377,7 +377,7 @@ describe("DelegationConsumer question projection", () => {
     const consumer = await submit(fixture, runId);
     const beforeStatus = await readOptional(join(fixture.root, runPaths(runId).status_path));
     const beforeEvents = await readOptional(join(fixture.root, runPaths(runId).events_path));
-    const beforeState = await readOptional(join(fixture.root, runPaths(runId).control_plane_path));
+    const beforeState = await readControlPlaneState(fixture.root, runId);
 
     await expect(consumer.observeAndMapSubmitted({ repoId: "fixture", runId })).rejects.toMatchObject({
       diagnostics: { category: "question_projection", reason }
@@ -385,8 +385,11 @@ describe("DelegationConsumer question projection", () => {
 
     expect(await readOptional(join(fixture.root, runPaths(runId).status_path))).toBe(beforeStatus);
     expect(await readOptional(join(fixture.root, runPaths(runId).events_path))).toBe(beforeEvents);
-    const afterState = await readOptional(join(fixture.root, runPaths(runId).control_plane_path));
-    expect(afterState).toBe(beforeState);
+    expect(await readControlPlaneState(fixture.root, runId)).toEqual({
+      ...beforeState,
+      last_external_status: scenario === "projection-approval" ? "waiting_for_approval" : "waiting_for_user_input",
+      updated_at: expect.any(String)
+    });
     expect(await readOptional(join(fixture.root, runPaths(runId).run_dir, "interactions", "turn-0001.question.json"))).toBeUndefined();
   });
 
@@ -480,14 +483,18 @@ describe("DelegationConsumer question projection", () => {
     });
     await stateStore.update({ repo_id: "fixture", run_id: runId, projection: oldProjection });
 
-    const beforeState = await readFile(join(fixture.root, runPaths(runId).control_plane_path), "utf8");
+    const beforeState = await readControlPlaneState(fixture.root, runId);
     const beforeEvents = await readFile(join(fixture.root, runPaths(runId).events_path), "utf8");
     const beforeStatus = await readFile(join(fixture.root, runPaths(runId).status_path), "utf8");
 
     await expect(consumer.projectPendingInteractions({ repoId: "fixture", runId })).rejects.toMatchObject({
       diagnostics: { category: "question_projection", reason: "projection_binding_missing" }
     });
-    expect(await readFile(join(fixture.root, runPaths(runId).control_plane_path), "utf8")).toBe(beforeState);
+    expect(await readControlPlaneState(fixture.root, runId)).toEqual({
+      ...beforeState,
+      last_external_status: "waiting_for_user_input",
+      updated_at: expect.any(String)
+    });
     expect(await readFile(join(fixture.root, runPaths(runId).events_path), "utf8")).toBe(beforeEvents);
     expect(await readFile(join(fixture.root, runPaths(runId).status_path), "utf8")).toBe(beforeStatus);
     expect(await readOptional(join(fixture.root, runPaths(runId).run_dir, "interactions", "turn-0033.question.json"))).toBeUndefined();

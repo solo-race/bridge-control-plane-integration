@@ -42,6 +42,31 @@ describe("Delegation v3 result-finalizer decision", () => {
     });
   });
 
+  test("finalizes a long Unicode summary within the RESULT.json byte limit without truncating it", async () => {
+    const fixture = await createRun("2026-08-31T130012Z-decision-long-summary");
+    const original = await writeV3Result(fixture.root, fixture.runId);
+    const result = { ...original, summary: "已完成。\n".repeat(8_000) };
+    await writeResultBytes(fixture, JSON.stringify(result));
+
+    await expect(new ResultFinalizer(fixture.root).finalize(fixture.run)).resolves.toEqual({
+      status: "completion_eligible",
+      result,
+      warnings: []
+    });
+  });
+
+  test("rejects a RESULT.json over the UTF-8 byte limit even when its character count is below it", async () => {
+    const fixture = await createRun("2026-08-31T130013Z-decision-oversized-result");
+    const original = await writeV3Result(fixture.root, fixture.runId);
+    await writeResultBytes(fixture, JSON.stringify({ ...original, summary: "界".repeat(45_000) }));
+
+    await expect(new ResultFinalizer(fixture.root).finalize(fixture.run)).resolves.toEqual({
+      status: "verification_blocked",
+      reason: "artifact_invalid",
+      warnings: []
+    });
+  });
+
   test("waits for a missing RESULT.json that appears inside the bounded window", async () => {
     const fixture = await createRun("2026-08-31T130001Z-decision-delayed");
     const resultPromise = new Promise<Awaited<ReturnType<typeof writeV3Result>>>((resolve, reject) => {

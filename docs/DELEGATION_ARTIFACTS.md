@@ -52,6 +52,9 @@ The current v3 contract uses:
 | `RESULT.json` | Implementation-agent evidence for changed files, connected work, technical criteria, and product criteria. |
 | `review.json` | Server-written qualitative attestation bound to the reviewed repository state. |
 
+The local Runner reads up to 128 KiB for `RESULT.json`. Its nonblank
+`summary` does not have a separate character limit.
+
 Compatible external workers may also produce bounded lifecycle, event, and
 structured interaction artifacts. These files are protocol inputs, not an
 execution API: MCP tools never use them to launch, resume, configure, or cancel
@@ -182,9 +185,9 @@ For task payloads and operational examples, see
 
 ## Explicit Codex session continuation
 
-A new Delegation v3 task may opt into continuing a completed or committed
-Codex app-server run in the same approved repository. In the new task's runner
-object, set:
+A new Delegation v3 task may opt into continuing the thread of a terminal
+Codex app-server run in the same approved repository, even if local
+verification did not pass. In the new task's runner object, set:
 
 ```json
 {
@@ -194,14 +197,17 @@ object, set:
 }
 ```
 
-Use `repo_agent_runs` to identify the actual completed run. This is optional;
+Use `repo_agent_runs` to identify the prior run. This is optional;
 omitting the field preserves the new-thread behavior. The task must still
 supply the full current authorization and acceptance contract. The prior run
-must have a durable completed control-plane operation; the runner resolves its
-thread, checkpoints the exact target and uses `send_message` with
-`continue_thread` on a new operation and a new run ID. A failed/missing source,
-foreign project, or mismatched thread is an explicit failure, never a fallback
-to a new thread. Automatically generated corrective or scope-amendment tasks do
+must have a durable control-plane operation binding. Before submitting, the
+runner asks the control plane to verify that operation completed and resolve
+its thread, independently of the cached status or local acceptance verdict.
+It checkpoints the exact target and uses `send_message` with
+`continue_thread` on a new operation and a new run ID. A missing source, an
+incomplete or failed upstream operation, a foreign project, or a mismatched
+thread is an explicit failure, never a fallback to a new thread. Automatically
+generated corrective or scope-amendment tasks do
 not implicitly inherit this opt-in. A resumed conversation does not reopen a
 terminal run or restore an interrupted turn. The upstream Codex history and
 control-plane database must remain available across process restarts.

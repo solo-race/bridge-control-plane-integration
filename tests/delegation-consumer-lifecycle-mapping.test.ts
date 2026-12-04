@@ -5,10 +5,12 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
 import {
   AgentRunnerEventSchema,
+  AgentRunnerLockSchema,
   AgentRunnerStatusSchema,
   type AgentRunnerEvent,
   type AgentRunnerStatus
 } from "../src/delegation/artifact-contracts.js";
+import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
@@ -105,17 +107,21 @@ describe("DelegationConsumer lifecycle mapping", () => {
     ]);
   });
 
-  test("fails closed for upstream approval waits without publishing a question", async () => {
+  test.each(["observeAndMapSubmitted", "reconcileSubmission"] as const)(
+    "%s records upstream approval waits but fails closed without publishing a question", async (method) => {
     const fixture = await createFixture("operation-status-waiting_for_approval");
     const runId = runIdFor("waiting", "waiting_for_approval");
     const prepared = await prepareSubmitted(fixture, runId);
     const beforeLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
     const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
 
-    await expect(prepared.consumer.observeAndMapSubmitted({ repoId: "fixture", runId })).rejects.toMatchObject({
+    await expect(prepared.consumer[method]({ repoId: "fixture", runId })).rejects.toMatchObject({
       diagnostics: { category: "question_projection", reason: "unsupported_type" }
     });
 
+    expect(await new ControlPlaneStateStore(fixture.root).read("fixture", runId)).toMatchObject({
+      last_external_status: "waiting_for_approval"
+    });
     expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toEqual(beforeLifecycle);
     expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
     expectNoInteractionCalls(await readCalls(fixture.callLogPath));
@@ -367,8 +373,11 @@ async function readEvents(root: string, runId: string): Promise<AgentRunnerEvent
 
 async function snapshotLifecycleArtifacts(root: string, runId: string): Promise<Record<string, string | undefined>> {
   const paths = runPaths(runId);
+  const lock = await readOptional(join(root, paths.lock_path));
   return {
-    lock: await readOptional(join(root, paths.lock_path)),
+    // The lease may be refreshed to persist upstream evidence; ownership and local lifecycle do not change.
+    lock: lock === undefined ? undefined
+      : JSON.stringify({ ...AgentRunnerLockSchema.parse(JSON.parse(lock)), updated_at: undefined }),
     status: await readOptional(join(root, paths.status_path)),
     events: await readOptional(join(root, paths.events_path))
   };

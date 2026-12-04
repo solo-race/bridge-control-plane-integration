@@ -13,7 +13,7 @@ import {
 } from "../contracts/delegation-v3.contract.js";
 import type { z } from "zod";
 import { RepoReaderError } from "../runtime/errors.js";
-import { readCompletedResumeSource } from "../delegation/resume-source.js";
+import { readResumeSourceBinding } from "../delegation/resume-source.js";
 import { FileWriter } from "./file-writer.js";
 import { GitService } from "./git-service.js";
 import { PathSandbox } from "./path-sandbox.js";
@@ -185,7 +185,7 @@ export class DelegationV3TaskService {
   }> {
     const runId = input.run_id ?? createCodexRunId(input.title, this.now());
     const resumeFrom = input.runner?.resume_from_run_id;
-    if (resumeFrom !== undefined) await readCompletedResumeSource(this.root, input.repo_id, runId, resumeFrom);
+    if (resumeFrom !== undefined) await readResumeSourceBinding(this.root, input.repo_id, runId, resumeFrom);
     if (input.lineage) {
       const child = await this.lineage.resolveChild(input, runId);
       const audit = await this.auditWithHistoricalDrift(child.task, child.productBinding, child.governanceMode);

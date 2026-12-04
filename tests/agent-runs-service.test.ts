@@ -27,7 +27,9 @@ describe("AgentRunsService", () => {
       repo_id: "fixture", run_id: RUN_B, thread_name: threadName,
       operation_id: "operation-private", project_id: "project-private", last_external_status: "queued"
     });
-    expect((await service(fixture.root).read({ repo_id: "fixture", run_id: RUN_B })).run?.thread_name).toBeUndefined();
+    const queued = await service(fixture.root).read({ repo_id: "fixture", run_id: RUN_B });
+    expect(queued.run?.thread_name).toBeUndefined();
+    expect(queued.run?.control_plane_status).toBe("queued");
     await state.update("fixture", RUN_B, { last_external_status: "completed" });
     await writeQueuedV3Run(fixture.root, RUN_C, {
       runner: "codex_app_server", resume_from_run_id: RUN_B
@@ -42,9 +44,50 @@ describe("AgentRunsService", () => {
     expect(detail.run?.runner.resume_from_run_id).toBe(RUN_B);
     const list = await service(fixture.root).read({ repo_id: "fixture" });
     expect(list.runs?.filter(run => [RUN_B, RUN_C].includes(run.run_id)).map(run => run.thread_name)).toEqual([threadName, threadName]);
+    expect(list.runs?.find(({ run_id }) => run_id === RUN_B)?.control_plane_status).toBe("completed");
     expect(JSON.stringify(list)).not.toContain("private-resume-thread");
     expect(JSON.stringify(detail)).not.toContain("private-resume-thread");
   });
+
+  test("returns upstream completion independently of local verification and the thread name", async () => {
+    const fixture = await createRepoFixture();
+    await writeQueuedV3Run(fixture.root, RUN_B, { runner: "codex_app_server" });
+    await new AgentRunnerRunStore(fixture.root).writeStatus({
+      repo_id: "fixture",
+      run_id: RUN_B,
+      runner: "codex_app_server",
+      status: "blocked_verification",
+      started_at: "2026-07-13T10:00:00.000Z",
+      completed_at: "2026-07-13T10:01:00.000Z",
+      ...runnerStatusBinding(RUN_B, 3),
+      result_found: false,
+      head_before: "head",
+      changed_paths: [],
+      validation: { status: "missing", profile: null, artifact_path: null },
+      commit: { attempted: false, allowed: false, status: "skipped", commit_sha: null },
+      warnings: []
+    });
+    const state = new ControlPlaneStateStore(fixture.root);
+    await state.create({
+      repo_id: "fixture",
+      run_id: RUN_B,
+      operation_id: "private-operation-id",
+      project_id: "private-project-id",
+      last_external_status: "running"
+    });
+    const before = await service(fixture.root).read({ repo_id: "fixture", run_id: RUN_B });
+    await state.update("fixture", RUN_B, { last_external_status: "completed" });
+    const result = await service(fixture.root).read({ repo_id: "fixture", run_id: RUN_B });
+
+    expect(AgentRunsResultSchema.parse(result).run).toMatchObject({
+      effective_status: "blocked_verification",
+      control_plane_status: "completed"
+    });
+    expect(result.revision).toBe(before.revision);
+    expect(result.run?.thread_name).toBeUndefined();
+    expect(JSON.stringify(result)).not.toMatch(/private-operation-id|private-project-id/);
+  });
+
   test("returns an empty bounded list when no runs exist", async () => {
     const fixture = await createRepoFixture();
 

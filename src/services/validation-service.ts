@@ -19,8 +19,6 @@ const DEFAULT_TIMEOUT_MS = 120_000;
 const OUTPUT_TAIL_CHARS = 4_000;
 const ALL_PROFILE_ORDER = ["typecheck", "lint", "test", "build", "smoke"] as const;
 const VALIDATION_ROOT = ".chatgpt/validation";
-type ConcreteProfile = typeof ALL_PROFILE_ORDER[number];
-
 type CommandPlan = {
   profile: ValidationProfile;
   script: string;

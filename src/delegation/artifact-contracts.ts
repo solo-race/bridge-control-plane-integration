@@ -22,6 +22,7 @@ export const AgentRunnerNameSchema = z.enum([
 ]);
 
 const CodexRunnerOptionSchema = z.string().min(1).max(500)
+  // eslint-disable-next-line no-control-regex -- Reject control characters in runner options.
   .regex(/^[^\s\u0000-\u001f\u007f-\u009f]+$/u, "Use a single value without whitespace or control characters.");
 
 export const CodexRunnerModelOptionsShape = {
@@ -47,6 +48,16 @@ const AgentRunnerLifecycleStatusSchema = z.enum([
   "claimed",
   "running",
   "awaiting_input",
+  "completed",
+  "failed",
+  "blocked_policy",
+  "blocked_verification",
+  "timed_out",
+  "canceled",
+  "committed"
+]);
+
+export const TERMINAL_RUNNER_STATUSES: ReadonlySet<z.infer<typeof AgentRunnerLifecycleStatusSchema>> = new Set([
   "completed",
   "failed",
   "blocked_policy",
