@@ -168,6 +168,121 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     expect(await readMcpResponse(mismatch)).toMatchObject({ id: 2, error: { code: -32020 } });
   });
 
+  test("modern stateless calls continue at the same endpoint after a restart", { timeout: 45_000 }, async () => {
+    const env = { GPT_REPO_HTTP_MODE: "stateless" };
+    const before = await startServer(env);
+    await waitForHealth(before);
+
+    const first = await postModernMcp(before.port, listRootsCall(1));
+    expect(first.headers.get("mcp-session-id")).toBeNull();
+    await expectListRoots(first, 1);
+    await stopChild(before.child);
+
+    const after = await startServer({ ...env, PORT: String(before.port) });
+    await waitForHealth(after);
+
+    // Send a new read-only request without discovery, initialize, or an old HTTP session.
+    const next = await postModernMcp(before.port, listRootsCall(2));
+    expect(next.headers.get("mcp-session-id")).toBeNull();
+    await expectListRoots(next, 2);
+  });
+
+  test("legacy stateful calls require a new initialize after a restart", { timeout: 45_000 }, async () => {
+    const before = await startServer();
+    await waitForHealth(before);
+    const oldHeaders = await expectLegacyInitialize(before.port, true);
+    await expectListRoots(await postMcp(before.port, listRootsCall(3), oldHeaders), 3);
+    await stopChild(before.child);
+
+    const after = await startServer({ PORT: String(before.port) });
+    await waitForHealth(after);
+
+    for (const headers of [oldHeaders, { "MCP-Protocol-Version": LEGACY_PROTOCOL_VERSION }]) {
+      const rejected = await postMcp(before.port, listRootsCall(4), headers);
+      expect(rejected.status).toBe(400);
+      expect(await readMcpResponse(rejected)).toMatchObject({ error: { code: -32000 } });
+    }
+
+    const newHeaders = await expectLegacyInitialize(before.port, true);
+    expect(newHeaders["Mcp-Session-Id"]).not.toBe(oldHeaders["Mcp-Session-Id"]);
+    await expectListRoots(await postMcp(before.port, listRootsCall(5), newHeaders), 5);
+  });
+
+  test.each(["stateful", "stateless"])("%s mode preserves HTTP access and tool validation", async (mode) => {
+    const token = "synthetic-route-token";
+    const path = `/t/${token}/mcp`;
+    const server = await startServer({
+      GPT_REPO_HTTP_MODE: mode,
+      GPT_REPO_PUBLIC_PATH_TOKEN: token
+    });
+    await waitForHealth(server);
+
+    const legacyHeaders = mode === "stateful" ? await expectLegacyInitialize(server.port, true, path) : {};
+    const post = (message: McpRequest, headers: Record<string, string> = {}, route = path) =>
+      mode === "stateless"
+        ? postModernMcp(server.port, message, { headers, path: route })
+        : postMcp(server.port, message, { ...legacyHeaders, ...headers }, route);
+
+    for (const route of ["/mcp", "/t/wrong-token/mcp"]) {
+      const unauthorized = await post(listRootsCall(2), {}, route);
+      expect(unauthorized.status).toBe(404);
+      await unauthorized.text();
+    }
+    if (mode === "stateless") {
+      const unauthorized = await post({ id: 7, method: "server/discover" }, {}, "/t/wrong-token/mcp");
+      expect(unauthorized.status).toBe(404);
+      await unauthorized.text();
+    }
+    const foreignOrigin = await post(listRootsCall(3), { Origin: "https://other.example" });
+    expect(foreignOrigin.status).toBe(403);
+    expect(await foreignOrigin.text()).toBe("Forbidden origin");
+    await expectListRoots(await post(listRootsCall(4)), 4);
+
+    const fetchFile = (id: number, filePath: string | number) => ({
+      id,
+      method: "tools/call",
+      params: { name: "repo_fetch_file", arguments: { repo_id: "not-approved", path: filePath } }
+    });
+    const badArguments = await post(fetchFile(5, 123));
+    expect(badArguments.status).toBe(200);
+    expect(await readMcpResponse(badArguments)).toMatchObject({
+      id: 5,
+      result: { isError: true, content: [{ type: "text", text: expect.stringContaining("Invalid arguments for tool") }] }
+    });
+
+    const unapprovedRepo = await post(fetchFile(6, "README.md"));
+    expect(unapprovedRepo.status).toBe(200);
+    expect(await readMcpResponse(unapprovedRepo)).toMatchObject({
+      id: 6,
+      result: { isError: true, structuredContent: { ok: false, error: { code: "UNKNOWN_REPO" } } }
+    });
+  });
+
+  test("stateless mode preserves the HTTP method and body limits", async () => {
+    const server = await startServer({ GPT_REPO_HTTP_MODE: "stateless" });
+    await waitForHealth(server);
+
+    for (const method of ["GET", "DELETE"]) {
+      const response = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
+        method,
+        headers: { Accept: "text/event-stream" }
+      });
+      expect(response.status).toBe(405);
+      expect(response.headers.get("allow")).toBe("POST");
+      await response.text();
+    }
+
+    const oversized = await postModernMcp(server.port, {
+      id: 1,
+      method: "tools/list",
+      // The payload exceeds 2 MiB once the JSON envelope is included.
+      params: { padding: "x".repeat(2 * 1024 * 1024) }
+    });
+    expect(oversized.status).toBe(413);
+    await oversized.text();
+    await expectListRoots(await postModernMcp(server.port, listRootsCall(2)), 2);
+  });
+
   test("bounds MCP sessions and releases capacity on DELETE", async () => {
     const server = await startServer({ GPT_REPO_MAX_SESSIONS: "1" });
     await waitForHealth(server);
@@ -236,11 +351,6 @@ describe("server network boundary", { timeout: 25_000 }, () => {
       expect(initialized.sessionId).toBeNull();
     }
 
-    const get = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
-      headers: { Accept: "text/event-stream" }
-    });
-    await get.text();
-    expect(get.status).toBe(405);
     expect(server.output()).not.toContain('"error_category":"session_capacity"');
   });
 
@@ -271,7 +381,7 @@ async function initializeSession(
   };
 }
 
-function postLegacyInitialize(port: number, headers?: Record<string, string>) {
+function postLegacyInitialize(port: number, headers?: Record<string, string>, path?: string) {
   return postMcp(port, {
     id: 1,
     method: "initialize",
@@ -280,11 +390,11 @@ function postLegacyInitialize(port: number, headers?: Record<string, string>) {
       capabilities: {},
       clientInfo: { name: "session-boundary-test", version: "1.0.0" }
     }
-  }, headers);
+  }, headers, path);
 }
 
-async function expectLegacyToolFlow(port: number, stateful: boolean): Promise<ListedTool[]> {
-  const initialized = await postLegacyInitialize(port);
+async function expectLegacyInitialize(port: number, stateful: boolean, path?: string) {
+  const initialized = await postLegacyInitialize(port, undefined, path);
   expect(initialized.status).toBe(200);
   expect(await readMcpResponse(initialized)).toMatchObject({
     id: 1,
@@ -297,24 +407,36 @@ async function expectLegacyToolFlow(port: number, stateful: boolean): Promise<Li
     "MCP-Protocol-Version": LEGACY_PROTOCOL_VERSION,
     ...(sessionId ? { "Mcp-Session-Id": sessionId } : {})
   };
-  const notified = await postMcp(port, { method: "notifications/initialized" }, headers);
+  const notified = await postMcp(port, { method: "notifications/initialized" }, headers, path);
   expect(notified.status).toBe(202);
   expect(await notified.text()).toBe("");
 
+  return headers;
+}
+
+async function expectLegacyToolFlow(port: number, stateful: boolean): Promise<ListedTool[]> {
+  const headers = await expectLegacyInitialize(port, stateful);
   const listed = await postMcp(port, { id: 2, method: "tools/list", params: {} }, headers);
   const tools = await readToolsList(listed);
 
-  const called = await postMcp(port, {
-    id: 3,
+  await expectListRoots(await postMcp(port, listRootsCall(3), headers), 3);
+  return tools;
+}
+
+function listRootsCall(id: number) {
+  return {
+    id,
     method: "tools/call",
     params: { name: "repo_list_roots", arguments: {} }
-  }, headers);
-  expect(called.status).toBe(200);
-  expect(await readMcpResponse(called)).toMatchObject({
-    id: 3,
+  };
+}
+
+async function expectListRoots(response: Response, id: number): Promise<void> {
+  expect(response.status).toBe(200);
+  expect(await readMcpResponse(response)).toMatchObject({
+    id,
     result: { structuredContent: { repos: [] } }
   });
-  return tools;
 }
 
 type ListedTool = { name: string; inputSchema: object; outputSchema: object; execution?: unknown };
@@ -335,10 +457,12 @@ function withoutSchemaDialect(tool: ListedTool): ListedTool {
   return { ...tool, inputSchema: omitDialect(inputSchema), outputSchema: omitDialect(outputSchema) };
 }
 
+type McpRequest = { id: number; method: string; params?: { name?: string } & Record<string, unknown> };
+
 function postModernMcp(
   port: number,
-  message: { id: number; method: string; params?: { name?: string } & Record<string, unknown> },
-  { version = MODERN_PROTOCOL_VERSION, headers }: { version?: string; headers?: Record<string, string> } = {}
+  message: McpRequest,
+  { version = MODERN_PROTOCOL_VERSION, headers, path }: { version?: string; headers?: Record<string, string>; path?: string } = {}
 ): Promise<Response> {
   return postMcp(port, {
     ...message,
@@ -354,15 +478,16 @@ function postModernMcp(
     "Mcp-Method": message.method,
     ...(message.params?.name ? { "Mcp-Name": message.params.name } : {}),
     ...headers
-  });
+  }, path);
 }
 
 function postMcp(
   port: number,
   message: { id?: number; method: string; params?: object },
-  headers: Record<string, string> = {}
+  headers: Record<string, string> = {},
+  path = "/mcp"
 ): Promise<Response> {
-  return fetch(`http://127.0.0.1:${port}/mcp`, {
+  return fetch(`http://127.0.0.1:${port}${path}`, {
     method: "POST",
     headers: {
       Accept: "application/json, text/event-stream",
@@ -386,7 +511,7 @@ async function readMcpResponse(response: Response): Promise<unknown> {
 async function startServer(extraEnv: Record<string, string> = {}) {
   const fixtureRoot = await mkdtemp(join(tmpdir(), "gpt-repo-network-boundary-"));
   const configPath = join(fixtureRoot, "config.json");
-  const port = await freePort();
+  const port = extraEnv.PORT === undefined ? await freePort() : Number(extraEnv.PORT);
   await writeFile(configPath, JSON.stringify({ repos: [], limits: {} }), "utf8");
   let output = "";
   const child = spawn(process.execPath, ["--import", "tsx", "src/server.ts"], {
@@ -395,6 +520,8 @@ async function startServer(extraEnv: Record<string, string> = {}) {
       ...process.env,
       GPT_REPO_CONFIG: configPath,
       GPT_REPO_HTTP_MODE: undefined,
+      GPT_REPO_PUBLIC_PATH_TOKEN: undefined,
+      REPO_READER_PUBLIC_PATH_TOKEN: undefined,
       PORT: String(port),
       ...extraEnv
     },
