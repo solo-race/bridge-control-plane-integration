@@ -24,6 +24,7 @@
 | HTTP 失败审计 | `44488f5dfc0839a404ea3e81aacc9cc818fdb28c` | 网络/审计/遥测定向 17/17，旧初始化传输拒绝补测 1/1 |
 | 缩减新增审计字段、闭合复审 | `76bd258b660784c59ec3a79c18d6a40afd472052` | 网络/审计/遥测 32/32；typecheck、lint、`verify:dist`、diff check |
 | 无状态 GET/DELETE 提前返回 405 | `6b6fdff6bb6b7c8084a95d422a2818c99ae53815` | 方法/正文、会话容量和鉴权定向 4/4 |
+| 移除 SDK HTTP 拒绝的重复审计 | `d6f957f71fa7969a714ef48c7dbe17931bdd4058` | 网络/审计/遥测 32/32；typecheck、lint、`verify:dist`、`check:public`、diff check |
 
 手机 Acode/Alpine aarch64（Node 22.23.5、pnpm 12.4.2）可监听 loopback。构建产物 `dist/server.js` 的显式 stateless 路径另通过带合成 token 的发现、46 工具列表和只读调用。全套 `pnpm test --maxWorkers=2` 在 `44488f5` **未通过**（1019 通过、204 失败、1 跳过），可见启动超时、PRoot 路径别名差异、夹具清理 `EPERM` / `ENOTEMPTY` 等，并未逐条归因。串行补测网络、审计、遥测、stdio/本地 CLI 得 48 通过、3 失败；后三条是未修改的 stdio/本地 CLI 路径脱敏断言。没有为手机环境改生产行为，Ubuntu 需重新跑全套。
 
@@ -67,6 +68,8 @@ git diff --check 60e5b65cb46f504c50b5ee35bf7a87766670893d HEAD
 3. 用已获批准的隔离 HTTPS 入口或 Secure MCP Tunnel，把**测试连接器**指向测试进程，按 [ChatGPT 连接说明](../CHATGPT_CONNECT.md)刷新工具目录。若用 `GPT_REPO_PUBLIC_PATH_TOKEN`，连接器须使用 `/t/<token>/mcp`，裸 `/mcp` 不通；token 不是身份认证。不要自动创建公网入口、改生产连接器或放宽门禁。比较默认模式和 stateless 的真实握手、工具列表及连续只读调用；记录出现的是 `server/discover`、旧握手还是直接调用，不假定版本或必经方法。
 4. 在两次**独立的只读调用**间重启测试桥，保持 URL 相同。现代 stateless 不需要旧会话，应能发出新的调用；旧 stateful 应清除旧会话 ID、重新初始化后再发新请求。检查客户端和代理没有在连接失败后自动重放写入、派活或提交；验收不执行这些操作。
 5. 回报验收 SHA、两类客户端的实际握手/版本（未观察到就写未知）、是否带 session 头、工具数量、重启恢复、测试结果。失败仅记录阶段、HTTP 状态、已脱敏的 RPC 错误码及可用的 `X-Request-Id`，用该 ID 对应桥审计；不记录 token、完整 URL、会话值、请求正文。没有原始 HTTP 证据时，单独保留 `-32603` 为未归因。
+
+桥原有的 `mcp_request_error` 及分类保持不变。SDK 直接返回的 HTTP 4xx/5xx 用桥生成的 `X-Request-Id` 对应 `mcp_request_finish` 的状态，不再另记错误事件。桥不检查 HTTP 200 的 JSON/SSE 正文来推断 RPC 错误。
 
 ### 旧、新 stateless 每请求成本
 
