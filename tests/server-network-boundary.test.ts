@@ -9,8 +9,11 @@ import { afterEach, describe, expect, test } from "vitest";
 import { resolveServerHost } from "../src/runtime/network-boundary.js";
 
 const children = new Set<ChildProcess>();
+const LEGACY_PROTOCOL_VERSION = "2025-03-26";
+// Starting the source server (including tsx transforms) is slow on mobile PRoot.
+const STARTUP_TIMEOUT_MS = 15_000;
 
-describe("server network boundary", () => {
+describe("server network boundary", { timeout: 25_000 }, () => {
   afterEach(async () => {
     await Promise.all([...children].map((child) => stopChild(child)));
   });
@@ -32,7 +35,7 @@ describe("server network boundary", () => {
     try {
       const port = await listenOnLoopback(listener);
       const server = await startServer({ GPT_REPO_HOST: "127.0.0.1", PORT: String(port) });
-      expect(await waitForExit(server.child, 4_000)).toBe(true);
+      expect(await waitForExit(server.child, STARTUP_TIMEOUT_MS)).toBe(true);
       expect(server.child.exitCode).toBe(1);
       expect(server.output()).toContain("EADDRINUSE");
       expect(server.output()).not.toContain("listening on");
@@ -43,7 +46,7 @@ describe("server network boundary", () => {
 
   test("rejects an external bind unless it is explicitly authorized", async () => {
     const server = await startServer({ GPT_REPO_HOST: "0.0.0.0" });
-    const exited = await waitForExit(server.child, 4_000);
+    const exited = await waitForExit(server.child, STARTUP_TIMEOUT_MS);
 
     expect(exited).toBe(true);
     expect(server.child.exitCode).not.toBe(0);
@@ -70,6 +73,26 @@ describe("server network boundary", () => {
 
     await waitForHealth(server);
     expect(server.output()).toContain(`http://0.0.0.0:${server.port}/mcp`);
+  });
+
+  test("default stateful mode rejects sessionless discovery without blocking the legacy handshake", async () => {
+    const server = await startServer();
+    await waitForHealth(server);
+
+    // The connector trace only recorded the method, lack of session, and 400.
+    const discover = await postMcp(server.port, { id: 1, method: "server/discover" });
+    expect(discover.status).toBe(400);
+    expect(await readMcpResponse(discover)).toMatchObject({ error: { code: -32000 } });
+    await waitForOutput(server, '"error_category":"invalid_session"');
+
+    await expectLegacyToolFlow(server.port, true);
+  });
+
+  test("stateless mode also supports the legacy handshake and tool flow without a session", async () => {
+    const server = await startServer({ GPT_REPO_HTTP_MODE: "stateless" });
+    await waitForHealth(server);
+
+    await expectLegacyToolFlow(server.port, false);
   });
 
   test("bounds MCP sessions and releases capacity on DELETE", async () => {
@@ -125,7 +148,7 @@ describe("server network boundary", () => {
     } finally {
       socket.destroy();
     }
-  }, 10_000);
+  });
 
   test("stateless mode handles repeated host reinitialization without retaining session capacity", async () => {
     const server = await startServer({
@@ -167,28 +190,87 @@ async function initializeSession(
   port: number,
   accept = "application/json, text/event-stream"
 ): Promise<{ status: number; sessionId: string | null }> {
-  const response = await fetch(`http://127.0.0.1:${port}/mcp`, {
-    method: "POST",
-    headers: {
-      Accept: accept,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: {
-        protocolVersion: "2025-03-26",
-        capabilities: {},
-        clientInfo: { name: "session-boundary-test", version: "1.0.0" }
-      }
-    })
-  });
+  const response = await postLegacyInitialize(port, { Accept: accept });
   await response.text();
   return {
     status: response.status,
     sessionId: response.headers.get("mcp-session-id")
   };
+}
+
+function postLegacyInitialize(port: number, headers?: Record<string, string>) {
+  return postMcp(port, {
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: LEGACY_PROTOCOL_VERSION,
+      capabilities: {},
+      clientInfo: { name: "session-boundary-test", version: "1.0.0" }
+    }
+  }, headers);
+}
+
+async function expectLegacyToolFlow(port: number, stateful: boolean): Promise<void> {
+  const initialized = await postLegacyInitialize(port);
+  expect(initialized.status).toBe(200);
+  expect(await readMcpResponse(initialized)).toMatchObject({
+    id: 1,
+    result: { protocolVersion: LEGACY_PROTOCOL_VERSION, serverInfo: { name: "gpt-repo-mcp" } }
+  });
+  const sessionId = initialized.headers.get("mcp-session-id");
+  expect(sessionId).toEqual(stateful ? expect.any(String) : null);
+
+  const headers = {
+    "MCP-Protocol-Version": LEGACY_PROTOCOL_VERSION,
+    ...(sessionId ? { "Mcp-Session-Id": sessionId } : {})
+  };
+  const notified = await postMcp(port, { method: "notifications/initialized" }, headers);
+  expect(notified.status).toBe(202);
+  expect(await notified.text()).toBe("");
+
+  const listed = await postMcp(port, { id: 2, method: "tools/list", params: {} }, headers);
+  expect(listed.status).toBe(200);
+  expect(await readMcpResponse(listed)).toMatchObject({
+    id: 2,
+    result: { tools: expect.arrayContaining([expect.objectContaining({ name: "repo_list_roots" })]) }
+  });
+
+  const called = await postMcp(port, {
+    id: 3,
+    method: "tools/call",
+    params: { name: "repo_list_roots", arguments: {} }
+  }, headers);
+  expect(called.status).toBe(200);
+  expect(await readMcpResponse(called)).toMatchObject({
+    id: 3,
+    result: { structuredContent: { repos: [] } }
+  });
+}
+
+function postMcp(
+  port: number,
+  message: { id?: number; method: string; params?: object },
+  headers: Record<string, string> = {}
+): Promise<Response> {
+  return fetch(`http://127.0.0.1:${port}/mcp`, {
+    method: "POST",
+    headers: {
+      Accept: "application/json, text/event-stream",
+      "Content-Type": "application/json",
+      ...headers
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", ...message }),
+    signal: AbortSignal.timeout(3_000)
+  });
+}
+
+async function readMcpResponse(response: Response): Promise<unknown> {
+  if (response.headers.get("content-type")?.startsWith("text/event-stream")) {
+    const data = (await response.text()).match(/^data: (.+)$/m)?.[1];
+    if (!data) throw new Error("Missing MCP response data in event stream.");
+    return JSON.parse(data);
+  }
+  return response.json();
 }
 
 async function startServer(extraEnv: Record<string, string> = {}) {
@@ -202,6 +284,7 @@ async function startServer(extraEnv: Record<string, string> = {}) {
     env: {
       ...process.env,
       GPT_REPO_CONFIG: configPath,
+      GPT_REPO_HTTP_MODE: undefined,
       PORT: String(port),
       ...extraEnv
     },
@@ -222,7 +305,7 @@ async function startServer(extraEnv: Record<string, string> = {}) {
 }
 
 async function waitForHealth(server: Awaited<ReturnType<typeof startServer>>): Promise<void> {
-  const deadline = Date.now() + 4_000;
+  const deadline = Date.now() + STARTUP_TIMEOUT_MS;
   while (Date.now() < deadline) {
     if (server.child.exitCode !== null || server.child.signalCode !== null) {
       throw new Error(`Server exited before becoming healthy.\n${server.output()}`.trim());
