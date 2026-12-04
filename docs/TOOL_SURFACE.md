@@ -343,6 +343,16 @@ validation before writing any artifact.
 under `.chatgpt/codex-runs/`. It does not start an agent, send credentials,
 stage, commit, push, or deploy.
 
+For `runner: { "mode": "queued", "requested_runner": "codex_app_server" }`,
+set the optional `runner.model` and/or `runner.reasoning_effort` to override
+the Codex App Server settings for that task. The values are stored in the
+manifest and sent for both new sessions and sessions continued with
+`runner.resume_from_run_id`. Omit either value to preserve its existing
+behavior. Invalid settings fail rather than falling back to a different
+model. These settings do not change native Permission Profile inheritance.
+Use a Control Plane fork build that supports both `codex_submit_task`
+options before setting them.
+
 ### `repo_agent_runs`
 
 **Read-only.** Lists bounded run state or reads one selected run with sanitized

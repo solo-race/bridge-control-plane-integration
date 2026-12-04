@@ -70,7 +70,12 @@ export class CodexControlPlaneAdapter {
 
   async submit(
     runId: string,
-    { resumeThreadId, threadName }: { resumeThreadId?: string; threadName?: string } = {}
+    { resumeThreadId, threadName, model, reasoning_effort }: {
+      resumeThreadId?: string;
+      threadName?: string;
+      model?: string;
+      reasoning_effort?: string;
+    } = {}
   ): Promise<ControlPlaneOperation> {
     const root = this.requireApprovedRoot();
     const identity = controlPlaneClientRequestId(this.repoId, runId);
@@ -81,6 +86,8 @@ export class CodexControlPlaneAdapter {
       : { operation_type: "send_message", thread_mode: "continue_thread", chat_id: parseId(resumeThreadId, "chat_id") };
     const response = await this.callAndParse("codex_submit_task", {
       ...request,
+      ...(model === undefined ? {} : { model }),
+      ...(reasoning_effort === undefined ? {} : { reasoning_effort }),
       client_request_id: identity,
       project_id: root,
       cwd: root,

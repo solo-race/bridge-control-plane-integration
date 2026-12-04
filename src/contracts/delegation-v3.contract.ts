@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AgentRunnerNameSchema, AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
+import { AgentRunnerNameSchema, AgentRunnerRunIdSchema, CodexRunnerModelOptionsShape } from "../delegation/artifact-contracts.js";
 import { ProductContextSnapshotSchema } from "./product-contract.contract.js";
 import { ValidationProfileSchema } from "./validation.contract.js";
 
@@ -133,8 +133,16 @@ export const DelegationRunnerV3Schema = z.object({
   mode: z.enum(["manual", "queued"]),
   requested_runner: AgentRunnerNameSchema.optional(),
   max_runtime_ms: z.number().int().positive().optional(),
+  ...CodexRunnerModelOptionsShape,
   resume_from_run_id: AgentRunnerRunIdSchema.optional().describe("Explicit completed same-repository Codex app-server run whose thread will be continued.")
 }).strict().superRefine((value, context) => {
+  if (value.mode !== "queued" || value.requested_runner !== "codex_app_server") {
+    for (const field of ["model", "reasoning_effort"] as const) {
+      if (value[field] !== undefined) {
+        context.addIssue({ code: "custom", path: [field], message: "Model options require queued codex_app_server execution." });
+      }
+    }
+  }
   if (value.resume_from_run_id !== undefined && (value.mode !== "queued" || value.requested_runner !== "codex_app_server")) {
     context.addIssue({ code: "custom", path: ["resume_from_run_id"], message: "Session continuation requires queued codex_app_server execution." });
   }

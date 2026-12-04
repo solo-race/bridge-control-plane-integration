@@ -52,7 +52,10 @@ describe("DelegationConsumer submitClaimed", () => {
     const sourceBefore = await stateStore.read(repoId, sourceId);
     expect(sourceBefore?.thread_name).toEqual(expect.stringContaining("[2026-08-28 13:01:00Z]"));
     const statusBefore = await runs.readStatus(sourceId);
-    await writeQueuedV3Run(fixture.root, runId, { runner: "codex_app_server", resume_from_run_id: sourceId });
+    const modelOptions = { model: "provider/resume-model", reasoning_effort: "high" };
+    await writeQueuedV3Run(fixture.root, runId, {
+      runner: "codex_app_server", resume_from_run_id: sourceId, ...modelOptions
+    });
     let consumer = createConsumer(fixture);
     await consumer.claim({ repoId, runId });
     if (scenario === "resume-lost-ack") {
@@ -75,7 +78,7 @@ describe("DelegationConsumer submitClaimed", () => {
     expect(calls).toHaveLength(scenario === "resume-lost-ack" ? 2 : 1);
     for (const call of calls) {
       expect(call.args).toMatchObject({
-        operation_type: "send_message", thread_mode: "continue_thread", chat_id: "thread-resume"
+        operation_type: "send_message", thread_mode: "continue_thread", chat_id: "thread-resume", ...modelOptions
       });
       expect(call.args).not.toHaveProperty("title");
     }
@@ -152,6 +155,26 @@ describe("DelegationConsumer submitClaimed", () => {
       "claimed",
       "started"
     ]);
+  });
+
+  test.each([
+    { model: "provider/custom-model", reasoning_effort: "high" },
+    { model: "provider/custom-model" },
+    { reasoning_effort: "none" }
+  ])("submits only explicit model settings when starting a new thread (%j)", async (modelOptions) => {
+    const fixture = await createFixture();
+    const runId = "2026-08-28T130004Z-submit-model-settings";
+    await writeQueuedV3Run(fixture.root, runId, { runner: "codex_app_server", ...modelOptions });
+    const consumer = createConsumer(fixture);
+
+    await consumer.claim({ repoId: "fixture", runId });
+    await consumer.submitClaimed({ repoId: "fixture", runId });
+
+    const submit = (await readCalls(fixture.callLogPath)).find(({ name }) => name === "codex_submit_task");
+    expect(submit?.args).toMatchObject({ operation_type: "start_chat", thread_mode: "new_thread", ...modelOptions });
+    for (const key of ["model", "reasoning_effort"]) {
+      if (!(key in modelOptions)) expect(submit?.args).not.toHaveProperty(key);
+    }
   });
 
   test("C3 sends the canonical root and exact prompt-reference message", async () => {

@@ -240,7 +240,9 @@ function submit(args) {
     "cwd",
     "agent_id",
     "title",
-    "message"
+    "message",
+    "model",
+    "reasoning_effort"
   ]);
   if (Object.keys(args).some((key) => !allowedKeys.has(key))) {
     return toolError("INVALID_ARGUMENT", "Submit contained unrestricted arguments.");

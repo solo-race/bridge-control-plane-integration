@@ -21,10 +21,21 @@ export const AgentRunnerNameSchema = z.enum([
   "codex_app_server"
 ]);
 
+const CodexRunnerOptionSchema = z.string().min(1).max(500)
+  .regex(/^[^\s\p{Cc}]+$/u, "Use a single value without whitespace or control characters.");
+
+export const CodexRunnerModelOptionsShape = {
+  model: CodexRunnerOptionSchema.optional()
+    .describe("Codex model ID for this queued task. Omit to preserve the current model behavior."),
+  reasoning_effort: CodexRunnerOptionSchema.optional()
+    .describe("Codex reasoning effort for this queued task. Omit to preserve the current reasoning behavior.")
+};
+
 export const AgentRunnerMetadataSchema = z.object({
   mode: z.enum(["manual", "queued"]).default("manual"),
   requested_runner: AgentRunnerNameSchema.optional(),
   resume_from_run_id: AgentRunnerRunIdSchema.optional(),
+  ...CodexRunnerModelOptionsShape,
   auto_start: z.boolean().optional(),
   max_runtime_ms: z.number().int().positive().optional(),
   validation_profile: z.string().min(1).optional(),

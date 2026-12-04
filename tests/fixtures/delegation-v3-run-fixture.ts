@@ -45,6 +45,8 @@ export type QueuedV3RunOptions = V3RunOptions & {
   runner?: "opencode_sdk" | "opencode_server" | "codex_sdk" | "codex_app_server";
   max_runtime_ms?: number;
   resume_from_run_id?: string;
+  model?: string;
+  reasoning_effort?: string;
 };
 
 export type ManualV3RunOptions = V3RunOptions;
@@ -58,7 +60,9 @@ export async function writeQueuedV3Run(
     mode: "queued",
     requested_runner: options.runner ?? "codex_sdk",
     ...(options.max_runtime_ms === undefined ? {} : { max_runtime_ms: options.max_runtime_ms }),
-    ...(options.resume_from_run_id === undefined ? {} : { resume_from_run_id: options.resume_from_run_id })
+    ...(options.resume_from_run_id === undefined ? {} : { resume_from_run_id: options.resume_from_run_id }),
+    ...(options.model === undefined ? {} : { model: options.model }),
+    ...(options.reasoning_effort === undefined ? {} : { reasoning_effort: options.reasoning_effort })
   });
 }
 
@@ -77,6 +81,8 @@ type V3RunnerInput =
     requested_runner: NonNullable<QueuedV3RunOptions["runner"]>;
     max_runtime_ms?: number;
     resume_from_run_id?: string;
+    model?: string;
+    reasoning_effort?: string;
   };
 
 async function writeV3Run(

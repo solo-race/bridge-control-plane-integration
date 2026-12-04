@@ -186,6 +186,21 @@ describe("DelegationV3TaskService", () => {
     expect(agentRun.run?.result_presence).not.toHaveProperty("legacy_result_md");
   });
 
+  test("persists queued Codex model settings in the task manifest", async () => {
+    const fixture = await repoFixture(true);
+    const runner = {
+      mode: "queued",
+      requested_runner: "codex_app_server",
+      model: "provider/custom-model",
+      reasoning_effort: "high"
+    } as const;
+    const result = await taskService(fixture.root).write({ ...technicalTask(), runner });
+
+    const manifest = JSON.parse(await readFile(join(fixture.root, result.manifest_path), "utf8"));
+    expect(manifest.task.runner).toEqual(runner);
+    expect((await new AgentRunnerRunStore(fixture.root).readRun(result.run_id)).runner).toEqual(runner);
+  });
+
   test("dry-run returns metadata without writing task artifacts", async () => {
     const fixture = await repoFixture(true);
     const service = taskService(fixture.root);

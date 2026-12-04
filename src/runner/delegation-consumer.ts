@@ -796,7 +796,9 @@ export class DelegationConsumer {
 
       const operation = await adapter.submit(selected.runId, {
         resumeThreadId: state.resume_thread_id,
-        threadName: state.thread_name
+        threadName: state.thread_name,
+        model: selected.run.runner.model,
+        reasoning_effort: selected.run.runner.reasoning_effort
       });
       assertSubmittedOperation(operation, selected.repoId, selected.runId, preflight.projectId, state);
       // The upstream answered with the operation it created, which is exactly
