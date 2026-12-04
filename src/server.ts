@@ -216,12 +216,12 @@ app.get(mcpRoutePatterns, async (req: Request, res: Response) => {
     }
 
     try {
-      const sessionId = req.headers["mcp-session-id"];
-      const transport = typeof sessionId === "string" ? transports.get(sessionId) : undefined;
       if (httpMode === "stateless") {
         sendStatelessMethodNotAllowed(res);
         return;
       }
+      const sessionId = req.headers["mcp-session-id"];
+      const transport = typeof sessionId === "string" ? transports.get(sessionId) : undefined;
       if (!transport) {
         auditMcpRequestError(requestContext, startedAt, "invalid_session", 400);
         res.status(400).send("Invalid or missing MCP session id");
@@ -258,12 +258,12 @@ app.delete(mcpRoutePatterns, async (req: Request, res: Response) => {
     }
 
     try {
-      const sessionId = req.headers["mcp-session-id"];
-      const transport = typeof sessionId === "string" ? transports.get(sessionId) : undefined;
       if (httpMode === "stateless") {
         sendStatelessMethodNotAllowed(res);
         return;
       }
+      const sessionId = req.headers["mcp-session-id"];
+      const transport = typeof sessionId === "string" ? transports.get(sessionId) : undefined;
       if (!transport || typeof sessionId !== "string") {
         auditMcpRequestError(requestContext, startedAt, "invalid_session", 400);
         res.status(400).send("Invalid or missing MCP session id");

@@ -290,13 +290,14 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     await waitForHealth(server);
 
     for (const method of ["GET", "DELETE"]) {
-      const response = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
-        method,
-        headers: { Accept: "text/event-stream" }
-      });
-      expect(response.status).toBe(405);
-      expect(response.headers.get("allow")).toBe("POST");
-      await response.text();
+      for (const sessionId of [undefined, "stale-test-session"]) {
+        const headers = new Headers({ Accept: "text/event-stream" });
+        if (sessionId) headers.set("MCP-Session-Id", sessionId);
+        const response = await fetch(`http://127.0.0.1:${server.port}/mcp`, { method, headers });
+        expect(response.status).toBe(405);
+        expect(response.headers.get("allow")).toBe("POST");
+        await response.text();
+      }
     }
 
     const oversized = await postModernMcp(server.port, {
