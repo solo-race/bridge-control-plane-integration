@@ -1,9 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { access } from "node:fs/promises";
-import { constants } from "node:fs";
-import { spawn } from "node:child_process";
 import process from "node:process";
-import { createConnectorRuntime } from "./connector-runtime.mjs";
+import { createConnectorRuntime, ensureReadableConfig } from "./connector-runtime.mjs";
 import { resolvePnpmDevCommand } from "./platform-command.mjs";
 
 const DEFAULT_CONFIG_PATH = "./config.local.json";
@@ -11,9 +8,6 @@ const DEFAULT_PORT = "8787";
 const publicPathToken = randomBytes(16).toString("hex");
 const runtime = createConnectorRuntime();
 let printedUrl = false;
-
-await ensureConfigExists(envValue("GPT_REPO_CONFIG", "REPO_READER_CONFIG", DEFAULT_CONFIG_PATH));
-ensureCloudflaredAvailable();
 
 function envValue(primaryName, legacyName, fallback) {
   const primary = process.env[primaryName];
@@ -25,30 +19,6 @@ function envValue(primaryName, legacyName, fallback) {
     return legacy;
   }
   return fallback;
-}
-
-async function ensureConfigExists(configPath) {
-  try {
-    await access(configPath, constants.F_OK);
-  } catch {
-    globalThis.console.error(`Missing ${configPath}. Run: cp config.example.json ${configPath}`);
-    process.exit(1);
-  }
-}
-
-function ensureCloudflaredAvailable() {
-  const checker = spawn("cloudflared", ["--version"], { stdio: "ignore" });
-  checker.once("error", () => {
-    globalThis.console.error("cloudflared not found. Install cloudflared or use pnpm run connect / pnpm run connect:secure.");
-    process.exit(1);
-  });
-  checker.once("exit", (code) => {
-    if (code !== 0) {
-      globalThis.console.error("cloudflared not found. Install cloudflared or use pnpm run connect / pnpm run connect:secure.");
-      process.exit(1);
-    }
-    startProcesses();
-  });
 }
 
 function maybePrintChatGptUrl(line) {
@@ -78,7 +48,7 @@ function startProcesses() {
   globalThis.console.log("Use the printed ChatGPT MCP URL in ChatGPT Developer Mode as a Server URL.");
 
   const pnpmDevCommand = resolvePnpmDevCommand();
-  const mcp = spawn(pnpmDevCommand.command, pnpmDevCommand.args, {
+  runtime.start(pnpmDevCommand.command, pnpmDevCommand.args, "mcp", {
     env: {
       ...process.env,
       GPT_REPO_CONFIG: configPath,
@@ -91,13 +61,11 @@ function startProcesses() {
     },
     stdio: ["ignore", "pipe", "pipe"]
   });
-  runtime.track(mcp, "mcp");
-
-  const tunnel = spawn("cloudflared", ["tunnel", "--url", originUrl], {
+  runtime.start("cloudflared", ["tunnel", "--url", originUrl], "cloudflare", {
     env: process.env,
-    stdio: ["ignore", "pipe", "pipe"]
+    stdio: ["ignore", "pipe", "pipe"],
+    onLine: maybePrintChatGptUrl
   });
-  runtime.track(tunnel, "cloudflare", { onLine: maybePrintChatGptUrl });
 }
 
 function handleShutdown(signal) {
@@ -106,3 +74,6 @@ function handleShutdown(signal) {
 
 process.on("SIGINT", () => handleShutdown("SIGINT"));
 process.on("SIGTERM", () => handleShutdown("SIGTERM"));
+
+await ensureReadableConfig(envValue("GPT_REPO_CONFIG", "REPO_READER_CONFIG", DEFAULT_CONFIG_PATH));
+startProcesses();

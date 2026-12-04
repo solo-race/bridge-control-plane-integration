@@ -81,6 +81,24 @@ describe("NodeRuntimeResolver", () => {
     }
   });
 
+  test.skipIf(WINDOWS).each([
+    ["MISE_DATA_DIR", ["installs", "node", VERSION, "bin", "node"]],
+    ["FNM_DIR", ["node-versions", `v${VERSION}`, "installation", "bin", "node"]],
+    ["VOLTA_HOME", ["tools", "image", "node", VERSION, "bin", "node"]]
+  ] as const)("uses the configured %s data directory", async (key, parts) => {
+    const root = await mkdtemp(join(tmpdir(), "gpt-node-repo-"));
+    const home = await mkdtemp(join(tmpdir(), "gpt-node-home-"));
+    const managerRoot = join(home, "relocated manager");
+    const executable = join(managerRoot, ...parts);
+    await writeFile(join(root, ".node-version"), `${VERSION}\r\n`);
+    await fakeNodeExecutable(executable, VERSION);
+
+    await expect(new NodeRuntimeResolver(root, { home, env: { [key]: managerRoot } }).resolve()).resolves.toMatchObject({
+      version: VERSION,
+      bin_directory: join(executable, "..")
+    });
+  });
+
   test("skips missing manager directories and resolves a later supported manager", async () => {
     const root = await mkdtemp(join(tmpdir(), "gpt-node-repo-"));
     const home = await mkdtemp(join(tmpdir(), "gpt-node-home-"));

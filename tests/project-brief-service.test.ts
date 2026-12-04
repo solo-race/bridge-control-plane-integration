@@ -267,7 +267,7 @@ describe("ProjectBriefService", () => {
     expect(result.product_brief).not.toHaveProperty("runs");
     expect(result.project_type).toBe("mcp-server");
     expect(result.languages).toContain("TypeScript");
-    expect(result.package_managers).toContain("npm");
+    expect(result.package_managers).toContain("pnpm");
     expect(result.scripts.map(({ name }) => name)).toEqual(expect.arrayContaining(["build", "test", "typecheck"]));
     expect(result.likely_entrypoints).toContain("src/server.ts");
     expect(result.key_docs.every(({ path }) => !path.startsWith(".chatgpt/"))).toBe(true);

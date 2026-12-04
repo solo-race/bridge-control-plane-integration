@@ -21,9 +21,22 @@ export const AgentRunnerNameSchema = z.enum([
   "codex_app_server"
 ]);
 
+const CodexRunnerOptionSchema = z.string().min(1).max(500)
+  // eslint-disable-next-line no-control-regex -- Reject control characters in runner options.
+  .regex(/^[^\s\u0000-\u001f\u007f-\u009f]+$/u, "Use a single value without whitespace or control characters.");
+
+export const CodexRunnerModelOptionsShape = {
+  model: CodexRunnerOptionSchema.optional()
+    .describe("Codex model ID for this queued task. Omit to preserve the current model behavior."),
+  reasoning_effort: CodexRunnerOptionSchema.optional()
+    .describe("Codex reasoning effort for this queued task. Omit to preserve the current reasoning behavior.")
+};
+
 export const AgentRunnerMetadataSchema = z.object({
   mode: z.enum(["manual", "queued"]).default("manual"),
   requested_runner: AgentRunnerNameSchema.optional(),
+  resume_from_run_id: AgentRunnerRunIdSchema.optional(),
+  ...CodexRunnerModelOptionsShape,
   auto_start: z.boolean().optional(),
   max_runtime_ms: z.number().int().positive().optional(),
   validation_profile: z.string().min(1).optional(),
@@ -35,6 +48,16 @@ const AgentRunnerLifecycleStatusSchema = z.enum([
   "claimed",
   "running",
   "awaiting_input",
+  "completed",
+  "failed",
+  "blocked_policy",
+  "blocked_verification",
+  "timed_out",
+  "canceled",
+  "committed"
+]);
+
+export const TERMINAL_RUNNER_STATUSES: ReadonlySet<z.infer<typeof AgentRunnerLifecycleStatusSchema>> = new Set([
   "completed",
   "failed",
   "blocked_policy",
@@ -367,7 +390,11 @@ export const AgentRunnerControlPlaneStateSchema = z.object({
   run_id: AgentRunnerRunIdSchema,
   provider: z.literal("codex_app_server"),
   client_request_id: BoundedControlPlaneIdentitySchema,
-  operation_type: z.literal("start_chat"),
+  operation_type: z.enum(["start_chat", "send_message"]),
+  resume_from_run_id: AgentRunnerRunIdSchema.optional(),
+  resume_thread_id: BoundedControlPlaneIdentitySchema.optional(),
+  // eslint-disable-next-line no-control-regex -- Persist only single-line titles without control characters.
+  thread_name: z.string().min(1).max(200).refine((value) => !/[\x00-\x1f\x7f]/.test(value)).optional(),
   operation_id: BoundedControlPlaneIdentitySchema.nullable(),
   project_id: BoundedControlPlaneIdentitySchema.nullable(),
   last_external_status: ControlPlaneOperationStatusValueSchema.nullable(),
@@ -382,6 +409,12 @@ export const AgentRunnerControlPlaneStateSchema = z.object({
       path: ["client_request_id"],
       message: "Control-plane client_request_id does not match the repository and run identity."
     });
+  }
+  if (value.operation_type === "start_chat" ? value.resume_from_run_id !== undefined || value.resume_thread_id !== undefined
+    : value.resume_from_run_id === undefined || value.resume_from_run_id === value.run_id
+      || (value.operation_id !== null && value.resume_thread_id === undefined)
+      || (value.resume_thread_id !== undefined && value.project_id === null)) {
+    context.addIssue({ code: "custom", path: ["resume_from_run_id"], message: "Control-plane continuation identity is inconsistent." });
   }
   if (value.projection !== undefined && value.projection.operation_id !== value.operation_id) {
     context.addIssue({

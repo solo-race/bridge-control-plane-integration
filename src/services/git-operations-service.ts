@@ -359,8 +359,8 @@ export class GitOperationsService {
   }
 
   private async stagedPaths(): Promise<string[]> {
-    return (await this.git(["diff", "--name-only", "--cached"]))
-      .split("\n")
+    return (await this.git(["diff", "--name-only", "--cached", "-z"]))
+      .split("\0")
       .filter(Boolean)
       .sort();
   }

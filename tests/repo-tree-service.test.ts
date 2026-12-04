@@ -75,6 +75,18 @@ describe("RepoTreeService", () => {
     expect(result.next_cursor).toMatch(/^v2:/);
   });
 
+  test.skipIf(process.platform !== "linux")("paginates distinct names that compare equally under locale collation", async () => {
+    const fixture = await createRepoFixture();
+    const names = ["names/caf\u00e9.txt", "names/cafe\u0301.txt"];
+    await mkdir(join(fixture.root, "names"));
+    await Promise.all(names.map((path) => writeFile(join(fixture.root, path), "")));
+    const service = new RepoTreeService(new PathSandbox(fixture.root));
+    const first = await service.tree({ path: "names", page_size: 2 });
+    const second = await service.tree({ path: "names", page_size: 2, cursor: first.next_cursor });
+    expect([...first.entries, ...second.entries].filter((entry) => entry.type === "file").map((entry) => entry.path).sort())
+      .toEqual(names.sort());
+  });
+
   test("respects include_generated and include_dependencies flags", async () => {
     const fixture = await createRepoFixture();
     const sandbox = new PathSandbox(fixture.root);

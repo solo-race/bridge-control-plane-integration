@@ -1,7 +1,11 @@
+import { isIPv6 } from "node:net";
+
 const DEFAULT_SERVER_HOST = "127.0.0.1";
 
 export function resolveServerHost(env: NodeJS.ProcessEnv): string {
-  const host = env.GPT_REPO_HOST?.trim() || DEFAULT_SERVER_HOST;
+  const raw = env.GPT_REPO_HOST?.trim() || DEFAULT_SERVER_HOST;
+  const unwrapped = raw.slice(1, -1);
+  const host = raw.startsWith("[") && raw.endsWith("]") && isIPv6(unwrapped) ? unwrapped : raw;
   if (!isLoopbackHostname(host) && env.GPT_REPO_ALLOW_EXTERNAL_BIND !== "true") {
     throw new Error(
       `Refusing external MCP bind on ${host}. Set GPT_REPO_ALLOW_EXTERNAL_BIND=true only when the network boundary is intentional.`

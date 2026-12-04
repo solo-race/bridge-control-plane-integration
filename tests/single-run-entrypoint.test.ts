@@ -1,8 +1,7 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -11,15 +10,11 @@ import {
   AgentRunnerEventSchema,
   AgentRunnerLockSchema,
   AgentRunnerStatusSchema,
-  type AgentRunnerControlPlaneState,
   type AgentRunnerEvent,
   type AgentRunnerStatus
 } from "../src/delegation/artifact-contracts.js";
 import type { DelegationRunManifestV3 } from "../src/contracts/delegation-v3.contract.js";
-import {
-  ControlPlaneStateStore,
-  type ControlPlaneStateUpdateInput
-} from "../src/delegation/control-plane-state-store.js";
+import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
 import { runCodexTaskCli } from "../src/cli/run-codex-task.js";
@@ -36,9 +31,9 @@ import {
   writeV3Result,
   type V3ResultOptions
 } from "./fixtures/delegation-v3-run-fixture.js";
+import { createFakeControlPlane, type FakeControlPlane, type FakeControlPlaneOptions } from "./fixtures/fake-control-plane-executable.js";
 
 const execFileAsync = promisify(execFile);
-const fixturePath = fileURLToPath(new URL("./fixtures/fake-control-plane-server.mjs", import.meta.url));
 const tempRoots: string[] = [];
 
 afterEach(async () => {
@@ -431,7 +426,7 @@ describe("single-run entrypoint", () => {
         .filter((event) => ["input_requested", "thread_resumed", "input_received"].includes(event)))
         .toEqual(["input_requested", "thread_resumed", "input_received"]);
 
-      await setFakeScenario(fixture.executablePath, "operation-status-completed");
+      await fixture.setScenario("operation-status-completed");
       const finalized = await runSingle(fixture, runId);
       expect(finalized).toMatchObject({
         status: "completed",
@@ -497,7 +492,7 @@ describe("single-run entrypoint", () => {
 
     const first = await runSingle(fixture, runId);
     expect(first.status).toBe("awaiting_input");
-    await setFakeScenario(fixture.executablePath, "operation-status-completed");
+    await fixture.setScenario("operation-status-completed");
 
     const recovered = await runSingle(fixture, runId);
     expect(recovered).toMatchObject({
@@ -525,7 +520,7 @@ describe("single-run entrypoint", () => {
 
     const first = await runSingle(fixture, runId);
     expect(first.status).toBe("awaiting_input");
-    await setFakeScenario(fixture.executablePath, `operation-status-${operationStatus}`);
+    await fixture.setScenario(`operation-status-${operationStatus}`);
 
     const recovered = await runSingle(fixture, runId);
     expect(recovered).toMatchObject({
@@ -541,7 +536,7 @@ describe("single-run entrypoint", () => {
     await prepareRun(fixture, runId, { result: {} });
 
     await runSingle(fixture, runId);
-    await setFakeScenario(fixture.executablePath, "operation-status-completed");
+    await fixture.setScenario("operation-status-completed");
     const completed = await runSingle(fixture, runId);
     const question = await new DelegationInteractionStore(fixture.root).readQuestion("fixture", runId, 1);
     if (!question) throw new Error("Expected the waiting question.");
@@ -664,25 +659,16 @@ describe("single-run entrypoint", () => {
     });
     const runId = "2026-08-31T090018Z-entrypoint-binding-interruption";
     await prepareRun(fixture, runId);
-    type TestControlPlaneStateStore = {
-      update(this: ControlPlaneStateStore, input: ControlPlaneStateUpdateInput): Promise<AgentRunnerControlPlaneState>;
-    };
-    const stateStorePrototype = ControlPlaneStateStore.prototype as unknown as TestControlPlaneStateStore;
-    const originalUpdate = stateStorePrototype.update;
-    let failBindingWrite = true;
-    const updateSpy = vi.spyOn(stateStorePrototype, "update").mockImplementation(async function (this: ControlPlaneStateStore, input) {
-      if (failBindingWrite && input.operation_id === "operation-1") {
-        failBindingWrite = false;
-        throw new Error("simulated binding persistence interruption");
-      }
-      return originalUpdate.call(this, input);
+    const bindingSpy = vi.spyOn(ControlPlaneStateStore.prototype, "bindSubmission").mockImplementationOnce(async () => {
+      throw new Error("simulated binding persistence interruption");
     });
 
     try {
       await expect(runSingle(fixture, runId)).rejects.toThrow("simulated binding persistence interruption");
     } finally {
-      updateSpy.mockRestore();
+      bindingSpy.mockRestore();
     }
+    expect(await new ControlPlaneStateStore(fixture.root).read("fixture", runId)).toMatchObject({ operation_id: null });
 
     const recovered = await runSingle(fixture, runId);
     const submitCalls = (await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task");
@@ -1180,14 +1166,10 @@ describe("single-run entrypoint", () => {
   });
 });
 
-type Fixture = {
+type Fixture = FakeControlPlane & {
   root: string;
   registry: RootRegistry;
   configPath: string;
-  executablePath: string;
-  launchLogPath: string;
-  callLogPath: string;
-  idempotencyStatePath: string;
   baseline: DelegationRunManifestV3["baseline"];
   projectPath: string;
 };
@@ -1204,18 +1186,15 @@ type GitSnapshot = {
   project: Buffer;
 };
 
-type FakeExecutableOptions = {
-  statusSequence?: string[];
-  pollRecommended?: boolean;
-  recommendedPollAfterSeconds?: number;
-};
-
 type CallLogEntry = {
   name: string;
   args: Record<string, unknown>;
 };
 
-async function createFixture(scenario = "valid", options: FakeExecutableOptions = {}): Promise<Fixture> {
+async function createFixture(
+  scenario = "valid",
+  options: Omit<FakeControlPlaneOptions, "directory" | "name" | "scenario"> = {}
+): Promise<Fixture> {
   const tempRoot = await mkdtemp(join(tmpdir(), "single-run-entrypoint-"));
   tempRoots.push(tempRoot);
   const root = join(tempRoot, "approved repo");
@@ -1245,7 +1224,12 @@ async function createFixture(scenario = "valid", options: FakeExecutableOptions 
   const configPath = join(tempRoot, "config.json");
   await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
   const registry = await RootRegistry.fromConfig(config);
-  const executable = await createFakeExecutable(tempRoot, scenario, options);
+  const executable = await createFakeControlPlane({
+    ...options,
+    directory: tempRoot,
+    name: `fake-control-plane-${scenario}`,
+    scenario
+  });
   return { root, registry, configPath, baseline, projectPath, ...executable };
 }
 
@@ -1289,70 +1273,6 @@ function cliArgs(fixture: Fixture, runId: string): string[] {
     "--call-timeout-ms",
     "5000"
   ];
-}
-
-async function createFakeExecutable(
-  directory: string,
-  scenario: string,
-  options: FakeExecutableOptions
-): Promise<{ executablePath: string; launchLogPath: string; callLogPath: string; idempotencyStatePath: string }> {
-  const launchLogPath = join(directory, `fake-control-plane-${scenario}.launches`);
-  const callLogPath = join(directory, `fake-control-plane-${scenario}.calls.jsonl`);
-  const idempotencyStatePath = join(directory, `fake-control-plane-${scenario}.idempotency.json`);
-  const env = [
-    `FAKE_CONTROL_PLANE_SCENARIO=${scenario}`,
-    `FAKE_CONTROL_PLANE_LAUNCH_LOG=${launchLogPath}`,
-    `FAKE_CONTROL_PLANE_CALL_LOG=${callLogPath}`,
-    `FAKE_CONTROL_PLANE_IDEMPOTENCY_STATE=${idempotencyStatePath}`,
-    ...(options.statusSequence === undefined ? [] : [
-      `FAKE_CONTROL_PLANE_STATUS_SEQUENCE=${options.statusSequence.join(",")}`
-    ]),
-    ...(options.pollRecommended === undefined ? [] : [
-      `FAKE_CONTROL_PLANE_POLL_RECOMMENDED=${String(options.pollRecommended)}`
-    ]),
-    ...(options.recommendedPollAfterSeconds === undefined ? [] : [
-      `FAKE_CONTROL_PLANE_RECOMMENDED_POLL_AFTER_SECONDS=${String(options.recommendedPollAfterSeconds)}`
-    ])
-  ];
-
-  if (process.platform === "win32") {
-    const executablePath = join(directory, `fake-control-plane-${scenario}.cmd`);
-    const script = [
-      "@echo off",
-      ...env.map((entry) => {
-        const separator = entry.indexOf("=");
-        return `set "${entry.slice(0, separator)}=${entry.slice(separator + 1)}"`;
-      }),
-      `"${process.execPath}" "${fixturePath}"`
-    ].join("\r\n");
-    await writeFile(executablePath, `${script}\r\n`, "utf8");
-    return { executablePath, launchLogPath, callLogPath, idempotencyStatePath };
-  }
-
-  const executablePath = join(directory, `fake-control-plane-${scenario}`);
-  const script = [
-    "#!/bin/sh",
-    `${env.map((entry) => {
-      const separator = entry.indexOf("=");
-      return `${entry.slice(0, separator)}=${shellQuote(entry.slice(separator + 1))}`;
-    }).join(" ")} exec ${shellQuote(process.execPath)} ${shellQuote(fixturePath)}`
-  ].join("\n");
-  await writeFile(executablePath, `${script}\n`, "utf8");
-  await chmod(executablePath, 0o755);
-  return { executablePath, launchLogPath, callLogPath, idempotencyStatePath };
-}
-
-async function setFakeScenario(executablePath: string, scenario: string): Promise<void> {
-  const script = await readFile(executablePath, "utf8");
-  await writeFile(
-    executablePath,
-    script.replace(/FAKE_CONTROL_PLANE_SCENARIO=[^\r\n"]+/, `FAKE_CONTROL_PLANE_SCENARIO=${scenario}`),
-    "utf8"
-  );
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
 async function readStatus(root: string, runId: string): Promise<AgentRunnerStatus> {

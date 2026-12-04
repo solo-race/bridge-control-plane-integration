@@ -68,14 +68,26 @@ export class CodexControlPlaneAdapter {
     return response;
   }
 
-  async submit(runId: string): Promise<ControlPlaneOperation> {
+  async submit(
+    runId: string,
+    { resumeThreadId, threadName, model, reasoning_effort }: {
+      resumeThreadId?: string;
+      threadName?: string;
+      model?: string;
+      reasoning_effort?: string;
+    } = {}
+  ): Promise<ControlPlaneOperation> {
     const root = this.requireApprovedRoot();
     const identity = controlPlaneClientRequestId(this.repoId, runId);
     const promptPath = runPaths(runId).prompt_path;
     const message = `Read and execute ${promptPath} as the authoritative task contract. Do not broaden its authorization or completion contract.`;
+    const request = resumeThreadId === undefined
+      ? { operation_type: "start_chat", thread_mode: "new_thread", title: threadName }
+      : { operation_type: "send_message", thread_mode: "continue_thread", chat_id: parseId(resumeThreadId, "chat_id") };
     const response = await this.callAndParse("codex_submit_task", {
-      operation_type: "start_chat",
-      thread_mode: "new_thread",
+      ...request,
+      model,
+      reasoning_effort,
       client_request_id: identity,
       project_id: root,
       cwd: root,
@@ -83,7 +95,10 @@ export class CodexControlPlaneAdapter {
       message
     }, ControlPlaneOperationResponseSchema);
     if (response.clientRequestId !== identity) throw malformedResponse("codex_submit_task", ["clientRequestId"]);
-    if (response.operationType !== "start_chat") throw malformedResponse("codex_submit_task", ["operationType"]);
+    if (response.operationType !== request.operation_type) throw malformedResponse("codex_submit_task", ["operationType"]);
+    if (request.chat_id !== undefined && response.threadId !== request.chat_id) {
+      throw malformedResponse("codex_submit_task", ["threadId"]);
+    }
     return response;
   }
 

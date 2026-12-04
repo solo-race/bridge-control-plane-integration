@@ -24,6 +24,13 @@ describe("PathSandbox", () => {
     });
   });
 
+  test("treats names beginning with two dots as ordinary in-repository entries", async () => {
+    const root = await mkdtemp(join(tmpdir(), "repo-reader-"));
+    const repoPath = "..notes.txt";
+    await writeFile(join(root, repoPath), "notes");
+    await expect(new PathSandbox(root).resolve(repoPath)).resolves.toMatchObject({ repoPath });
+  });
+
   test("rejects symlink escapes", async () => {
     const root = await mkdtemp(join(tmpdir(), "repo-reader-"));
     const outside = await mkdtemp(join(tmpdir(), "repo-reader-outside-"));

@@ -46,6 +46,7 @@
     "check:config": "node dist/cli/connect-gpt.js check",
     "doctor": "pnpm run build && node dist/cli/connect-gpt.js doctor",
     "build": "tsup src/server.ts --format esm --dts --clean --external typescript && tsup src/cli/connect-gpt.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/local-tool.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/stdio-mcp.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/run-codex-task.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/run-codex-cancel.ts --format esm --out-dir dist/cli --external typescript && tsup src/runner/main.ts --format esm --out-dir dist/runner --external typescript",
+    "prepack": "pnpm run build",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",

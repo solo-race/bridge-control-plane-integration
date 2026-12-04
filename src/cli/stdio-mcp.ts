@@ -49,6 +49,15 @@ export async function startStdioServer(
     tools: STDIO_TOOL_PROFILE
   });
   const transport = new StdioServerTransport();
+  const reportProtocolError = (error: Error): void => {
+    // Parser messages can contain fragments of the client's input. Report
+    // the error type without copying the protocol payload to diagnostics.
+    const code = (error as NodeJS.ErrnoException).code;
+    console.error(typeof code === "string"
+      ? `gpt-repo-stdio: stdin transport error (${code})`
+      : "gpt-repo-stdio: invalid JSON-RPC message on stdin");
+  };
+  transport.onerror = reportProtocolError;
   await server.connect(transport);
   return { context, server, transport };
 }
@@ -80,7 +89,7 @@ export async function main(
     return EXIT_SUCCESS;
   } catch (error) {
     const diagnostic: RepoReaderError = toRepoReaderError(error);
-    console.error(`${redactSensitiveText(diagnostic.message)}\n`);
+    console.error(`gpt-repo-stdio: ${redactSensitiveText(diagnostic.message)}`);
     return EXIT_SERVER_ERROR;
   }
 }

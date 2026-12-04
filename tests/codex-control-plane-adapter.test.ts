@@ -227,7 +227,8 @@ describe("CodexControlPlaneAdapter", () => {
     await expect(adapter.getStatus("busy")).rejects.toMatchObject({
       code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
       retryable: true,
-      message: "Codex control-plane MCP call failed."
+      message: "Codex control-plane MCP call failed.",
+      diagnostics: { category: "upstream_error" }
     } satisfies Partial<RepoReaderError>);
   });
 
@@ -237,9 +238,50 @@ describe("CodexControlPlaneAdapter", () => {
 
     await expect(adapter.connect()).rejects.toMatchObject({
       code: "RUNNER_CONTROL_PLANE_STARTUP_FAILED",
-      message: "Could not start or initialize the Codex control-plane MCP server."
+      message: "Could not start the Codex control-plane MCP process.",
+      diagnostics: { category: "spawn" }
     } satisfies Partial<RepoReaderError>);
     await adapter.close();
+  });
+
+  it.skipIf(process.platform === "win32")("distinguishes denied execution from a missing script interpreter", async () => {
+    const { adapter, executablePath } = await createAdapter("valid");
+    await chmod(executablePath, 0o644);
+    await expect(adapter.connect()).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_STARTUP_FAILED",
+      diagnostics: { category: "permission_denied" }
+    });
+
+    await writeFile(executablePath, `#!${join(executablePath, "missing-interpreter")}\n`);
+    await chmod(executablePath, 0o755);
+    await expect(adapter.connect()).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_STARTUP_FAILED",
+      diagnostics: { category: "spawn" }
+    });
+  });
+
+  it.skipIf(process.platform === "win32")("waits for child shutdown after MCP protocol initialization fails", async () => {
+    const { adapter, executablePath, launchLogPath } = await createAdapter("valid");
+    const scriptPath = `${executablePath}.mjs`;
+    await writeFile(scriptPath, `
+      import { createInterface } from "node:readline";
+      import { writeFileSync } from "node:fs";
+      const lines = createInterface({ input: process.stdin });
+      lines.once("line", (line) => {
+        const { id } = JSON.parse(line);
+        console.log(JSON.stringify({ jsonrpc: "2.0", id, result: {} }));
+      });
+      lines.once("close", () => {
+        setTimeout(() => writeFileSync(${JSON.stringify(launchLogPath)}, "stopped"), 100);
+      });
+    `);
+    await writeFile(executablePath, `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(scriptPath)}\n`);
+
+    await expect(adapter.connect()).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_STARTUP_FAILED",
+      diagnostics: { category: "mcp_protocol" }
+    });
+    expect(await readFile(launchLogPath, "utf8")).toBe("stopped");
   });
 
   it("establishes bounded pending-interaction, answer, and interrupt contracts", async () => {
@@ -277,6 +319,33 @@ describe("CodexControlPlaneAdapter", () => {
     expect(interrupt).toMatchObject({ commandType: "codex_interrupt_turn", executionMode: "client" });
   });
 
+  it("inherits the permission mode and log path while forcing client execution mode", async () => {
+    const previousPermissionMode = process.env.CODEX_MCP_PERMISSION_MODE;
+    const previousExecutionMode = process.env.CODEX_MCP_EXECUTION_MODE;
+    const previousInstructionsFile = process.env.CODEX_MCP_INSTRUCTIONS_FILE;
+    const previousLogPath = process.env.CODEX_CONTROL_PLANE_MCP_LOG;
+    process.env.CODEX_MCP_PERMISSION_MODE = "inherit";
+    process.env.CODEX_MCP_EXECUTION_MODE = "worker";
+    process.env.CODEX_MCP_INSTRUCTIONS_FILE = "/tmp/unlisted-instructions.md";
+    process.env.CODEX_CONTROL_PLANE_MCP_LOG = "/tmp/control plane logs/server.log";
+    try {
+      const { adapter, environmentLogPath } = await createAdapter("valid");
+      await adapter.connect();
+
+      expect(JSON.parse(await readFile(environmentLogPath, "utf8"))).toEqual({
+        executionMode: "client",
+        permissionMode: "inherit",
+        logPath: "/tmp/control plane logs/server.log",
+        instructionsFile: null
+      });
+    } finally {
+      setEnvironment("CODEX_MCP_PERMISSION_MODE", previousPermissionMode);
+      setEnvironment("CODEX_MCP_EXECUTION_MODE", previousExecutionMode);
+      setEnvironment("CODEX_MCP_INSTRUCTIONS_FILE", previousInstructionsFile);
+      setEnvironment("CODEX_CONTROL_PLANE_MCP_LOG", previousLogPath);
+    }
+  });
+
   it("marks an unexpected child exit and keeps close safe", async () => {
     const { adapter } = await createAdapter("unexpected-exit");
     await adapter.connect();
@@ -299,13 +368,14 @@ async function createAdapter(
   root: string;
   executablePath: string;
   launchLogPath: string;
+  environmentLogPath: string;
   callLogPath: string;
 }> {
   const tempRoot = await mkdtemp(join(tmpdir(), "gpt-repo-control-plane-"));
   tempPaths.push(tempRoot);
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });
-  const { executablePath, launchLogPath, callLogPath } = await createFakeExecutable(tempRoot, scenario);
+  const { executablePath, launchLogPath, environmentLogPath, callLogPath } = await createFakeExecutable(tempRoot, scenario);
   const options = {
     executablePath,
     repository: { repoId, root },
@@ -314,14 +384,20 @@ async function createAdapter(
   } as CodexControlPlaneAdapterOptions;
   const adapter = new CodexControlPlaneAdapter(options);
   adapters.push(adapter);
-  return { adapter, root, executablePath, launchLogPath, callLogPath };
+  return { adapter, root, executablePath, launchLogPath, environmentLogPath, callLogPath };
 }
 
 async function createFakeExecutable(
   directory: string,
   scenario: string
-): Promise<{ executablePath: string; launchLogPath: string; callLogPath: string }> {
+): Promise<{
+  executablePath: string;
+  launchLogPath: string;
+  environmentLogPath: string;
+  callLogPath: string;
+}> {
   const launchLogPath = join(directory, `fake-control-plane-${scenario}.launches`);
+  const environmentLogPath = join(directory, `fake-control-plane-${scenario}.environment.json`);
   const callLogPath = join(directory, `fake-control-plane-${scenario}.calls.jsonl`);
   if (process.platform === "win32") {
     const path = join(directory, `fake-control-plane-${scenario}.cmd`);
@@ -329,25 +405,31 @@ async function createFakeExecutable(
       "@echo off",
       `set "FAKE_CONTROL_PLANE_SCENARIO=${scenario}"`,
       `set "FAKE_CONTROL_PLANE_LAUNCH_LOG=${launchLogPath}"`,
+      `set "FAKE_CONTROL_PLANE_ENVIRONMENT_LOG=${environmentLogPath}"`,
       `set "FAKE_CONTROL_PLANE_CALL_LOG=${callLogPath}"`,
       `"${process.execPath}" "${fixturePath}"`
     ].join("\r\n");
     await writeFile(path, `${script}\r\n`, "utf8");
-    return { executablePath: path, launchLogPath, callLogPath };
+    return { executablePath: path, launchLogPath, environmentLogPath, callLogPath };
   }
 
   const path = join(directory, `fake-control-plane-${scenario}`);
   const script = [
     "#!/bin/sh",
-    `FAKE_CONTROL_PLANE_SCENARIO=${shellQuote(scenario)} FAKE_CONTROL_PLANE_LAUNCH_LOG=${shellQuote(launchLogPath)} FAKE_CONTROL_PLANE_CALL_LOG=${shellQuote(callLogPath)} exec ${shellQuote(process.execPath)} ${shellQuote(fixturePath)}`
+    `FAKE_CONTROL_PLANE_SCENARIO=${shellQuote(scenario)} FAKE_CONTROL_PLANE_LAUNCH_LOG=${shellQuote(launchLogPath)} FAKE_CONTROL_PLANE_ENVIRONMENT_LOG=${shellQuote(environmentLogPath)} FAKE_CONTROL_PLANE_CALL_LOG=${shellQuote(callLogPath)} exec ${shellQuote(process.execPath)} ${shellQuote(fixturePath)}`
   ].join("\n");
   await writeFile(path, `${script}\n`, "utf8");
   await chmod(path, 0o755);
-  return { executablePath: path, launchLogPath, callLogPath };
+  return { executablePath: path, launchLogPath, environmentLogPath, callLogPath };
 }
 
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
+}
+
+function setEnvironment(key: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[key];
+  else process.env[key] = value;
 }
 
 async function waitFor(milliseconds: number): Promise<void> {

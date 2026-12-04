@@ -51,6 +51,7 @@ export function publicAgentRunnerMetadata(metadata: AgentRunnerMetadata, warning
   return {
     mode: "queued",
     ...(metadata.requested_runner ? { requested_runner: metadata.requested_runner } : {}),
+    ...(metadata.resume_from_run_id === undefined ? {} : { resume_from_run_id: metadata.resume_from_run_id }),
     ...(metadata.auto_start === undefined ? {} : { auto_start: metadata.auto_start }),
     ...(metadata.max_runtime_ms === undefined ? {} : { max_runtime_ms: metadata.max_runtime_ms }),
     ...(metadata.commit_after_green === undefined ? {} : { commit_after_green: metadata.commit_after_green })

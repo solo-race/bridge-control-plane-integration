@@ -587,6 +587,8 @@ export class DelegationV3LineageService {
         };
     const parentTask = parent.task;
     const rootTask = root.task;
+    const runner = { ...parentTask.runner };
+    delete runner.resume_from_run_id;
     const common = {
       repo_id: root.repo_id,
       title: childTitle(root.title, kind, childIndex),
@@ -606,7 +608,7 @@ export class DelegationV3LineageService {
       explicit_exclusions: parentTask.explicit_exclusions,
       technical_acceptance_criteria: parentTask.technical_acceptance_criteria,
       ...(parentTask.validation ? { validation: parentTask.validation } : {}),
-      runner: parentTask.runner,
+      runner,
       lineage
     };
 

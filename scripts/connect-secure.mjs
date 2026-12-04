@@ -1,22 +1,12 @@
-import { access, readFile } from "node:fs/promises";
-import { constants } from "node:fs";
-import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import process from "node:process";
-import { createConnectorRuntime } from "./connector-runtime.mjs";
+import { createConnectorRuntime, ensureReadableConfig } from "./connector-runtime.mjs";
 import { resolvePnpmDevCommand } from "./platform-command.mjs";
 
 const DEFAULT_CONFIG_PATH = "./config.local.json";
 const DEFAULT_PORT = "8787";
 const DEFAULT_PROFILE = "gpt-repo-local";
 const runtime = createConnectorRuntime();
-
-await loadDotEnv(".env");
-await ensureConfigExists(envValue("GPT_REPO_CONFIG", "REPO_READER_CONFIG", DEFAULT_CONFIG_PATH));
-ensureRequiredEnv("CONTROL_PLANE_API_KEY");
-const tunnelClientBin = envValue("TUNNEL_CLIENT_BIN", undefined, "tunnel-client");
-const tunnelClientProfile = envValue("TUNNEL_CLIENT_PROFILE", undefined, DEFAULT_PROFILE);
-
-startProcesses();
 
 async function loadDotEnv(path) {
   let raw;
@@ -53,15 +43,6 @@ function unquoteEnvValue(value) {
   return trimmed;
 }
 
-async function ensureConfigExists(configPath) {
-  try {
-    await access(configPath, constants.F_OK);
-  } catch {
-    globalThis.console.error(`Missing ${configPath}. Run: cp config.example.json ${configPath}`);
-    process.exit(1);
-  }
-}
-
 function ensureRequiredEnv(name) {
   if (!process.env[name]) {
     globalThis.console.error(`Missing ${name}. Add it to .env or export it before running pnpm run connect:secure.`);
@@ -82,6 +63,8 @@ function envValue(primaryName, legacyName, fallback) {
 }
 
 function startProcesses() {
+  const tunnelClientBin = envValue("TUNNEL_CLIENT_BIN", undefined, "tunnel-client");
+  const tunnelClientProfile = envValue("TUNNEL_CLIENT_PROFILE", undefined, DEFAULT_PROFILE);
   const configPath = envValue("GPT_REPO_CONFIG", "REPO_READER_CONFIG", DEFAULT_CONFIG_PATH);
   const port = envValue("PORT", undefined, DEFAULT_PORT);
   const logFormat = envValue("GPT_REPO_LOG_FORMAT", "REPO_READER_LOG_FORMAT", "pretty");
@@ -93,7 +76,7 @@ function startProcesses() {
   globalThis.console.log(`Local MCP URL: http://127.0.0.1:${port}/mcp`);
 
   const mcpCommand = resolvePnpmDevCommand();
-  const mcp = spawn(mcpCommand.command, mcpCommand.args, {
+  runtime.start(mcpCommand.command, mcpCommand.args, "mcp", {
     env: {
       ...process.env,
       GPT_REPO_CONFIG: configPath,
@@ -104,13 +87,10 @@ function startProcesses() {
     },
     stdio: ["ignore", "pipe", "pipe"]
   });
-  runtime.track(mcp, "mcp");
-
-  const tunnel = spawn(tunnelClientBin, ["run", "--profile", tunnelClientProfile], {
+  runtime.start(tunnelClientBin, ["run", "--profile", tunnelClientProfile], "tunnel", {
     env: process.env,
     stdio: ["ignore", "pipe", "pipe"]
   });
-  runtime.track(tunnel, "tunnel");
 }
 
 function handleShutdown(signal) {
@@ -128,3 +108,8 @@ function isNotFoundError(error) {
 
 process.on("SIGINT", () => handleShutdown("SIGINT"));
 process.on("SIGTERM", () => handleShutdown("SIGTERM"));
+
+await loadDotEnv(".env");
+await ensureReadableConfig(envValue("GPT_REPO_CONFIG", "REPO_READER_CONFIG", DEFAULT_CONFIG_PATH));
+ensureRequiredEnv("CONTROL_PLANE_API_KEY");
+startProcesses();

@@ -1,7 +1,6 @@
 import { describe, expect, test } from "vitest";
 import {
   resolveNgrokTunnelCommand,
-  resolveNgrokVersionCommand,
   resolvePnpmDevCommand
 } from "../scripts/platform-command.mjs";
 
@@ -15,10 +14,6 @@ describe("platform command selection", () => {
     expect(resolvePnpmDevCommand(runtime)).toEqual({
       command: runtime.comSpec,
       args: ["/d", "/s", "/c", "pnpm run dev"]
-    });
-    expect(resolveNgrokVersionCommand(runtime)).toEqual({
-      command: runtime.comSpec,
-      args: ["/d", "/s", "/c", "ngrok version"]
     });
     expect(resolveNgrokTunnelCommand("8787", runtime)).toEqual({
       command: runtime.comSpec,
@@ -43,10 +38,6 @@ describe("platform command selection", () => {
       command: "pnpm",
       args: ["run", "dev"]
     });
-    expect(resolveNgrokVersionCommand(runtime)).toEqual({
-      command: "ngrok",
-      args: ["version"]
-    });
     expect(resolveNgrokTunnelCommand("8787", runtime)).toEqual({
       command: "ngrok",
       args: ["http", "8787", "--log=stdout"]
@@ -56,7 +47,6 @@ describe("platform command selection", () => {
   test("never returns a shell option", () => {
     const commands = [
       resolvePnpmDevCommand({ platform: "win32" }),
-      resolveNgrokVersionCommand({ platform: "linux" }),
       resolveNgrokTunnelCommand("8787", { platform: "darwin" })
     ];
 

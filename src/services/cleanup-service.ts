@@ -1,12 +1,12 @@
 import ignore from "ignore";
 import { execFile } from "node:child_process";
 import { lstat, readdir, realpath, rm } from "node:fs/promises";
-import { join, relative, resolve, sep } from "node:path";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { IgnoreEngine } from "./ignore-engine.js";
-import { validateRepoPath } from "./path-sandbox.js";
+import { isPathWithinRoot, validateRepoPath } from "./path-sandbox.js";
 import { OperationsPolicy } from "./operations-policy.js";
 
 const execFileAsync = promisify(execFile);
@@ -142,8 +142,7 @@ async function assertWithinRoot(root: string, target: string): Promise<void> {
     realpath(root),
     realpath(target)
   ]);
-  const rel = relative(resolve(rootReal), resolve(targetReal));
-  if (rel !== "" && (rel.startsWith("..") || rel.includes(`..${sep}`))) {
+  if (!isPathWithinRoot(rootReal, targetReal)) {
     throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "Path escapes approved repository.");
   }
 }

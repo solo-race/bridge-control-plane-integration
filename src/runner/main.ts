@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 
-import { access } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { isDirectCliEntry } from "../cli/entrypoint.js";
 import { resolveConfigPath } from "../config/store.js";
@@ -36,16 +35,16 @@ export async function runRunnerMain(argv: string[], io: RunnerMainIo = {}): Prom
 
   try {
     const values = parseArguments(argv);
-    if (!await hasConfigurationSource(values, env, cwd)) {
-      throw new CliUsageError("Missing required option: --config.");
-    }
-
     const controlPlaneExecutablePath = values.get("--control-plane");
     const startup = await resolveRunnerStartup({
       configPath: resolveConfigPath({ cliConfigPath: values.get("--config"), env, cwd }),
       ...(controlPlaneExecutablePath === undefined ? {} : { controlPlaneExecutablePath })
     });
     if (!startup.enabled) {
+      if (startup.reason === "missing_configuration"
+        && !values.has("--config") && !env.GPT_REPO_CONFIG && !env.REPO_READER_CONFIG) {
+        throw new CliUsageError("Missing required option: --config.");
+      }
       stdout(JSON.stringify({ status: "disabled", reason: startup.reason }));
       return 0;
     }
@@ -112,28 +111,6 @@ function parseArguments(argv: string[]): Map<string, string> {
     throw new CliUsageError("Invalid value for --control-plane; an absolute path is required.");
   }
   return values;
-}
-
-/**
- * A bare invocation without `--config`, without an environment binding, and
- * without a repository-local default has no configuration source at all, so it
- * reports the missing option instead of starting against an implicit file. An
- * explicitly resolved path that is absent still resolves to a disabled startup.
- */
-async function hasConfigurationSource(
-  values: Map<string, string>,
-  env: NodeJS.ProcessEnv,
-  cwd: string
-): Promise<boolean> {
-  if (values.has("--config") || env.GPT_REPO_CONFIG || env.REPO_READER_CONFIG) {
-    return true;
-  }
-  try {
-    await access(resolveConfigPath({ env, cwd }));
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /** Stop the daemon on operator signals; only the direct entry owns process signals. */

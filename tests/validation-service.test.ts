@@ -287,30 +287,47 @@ describe("ValidationService", () => {
     })).rejects.toMatchObject({ code: "VALIDATION_PROFILE_UNAVAILABLE" });
   });
 
-  test("runs focused test paths only when allowed by operations policy", async () => {
+  test("runs only the selected Node test file through the declared focused script", async () => {
     const root = await fixtureRepo({
-      scripts: { test: "node -e \"console.log(process.argv.slice(1).join('|'))\"" }
+      scripts: {
+        test: "node --test tests/auth.test.mjs tests/billing.test.mjs",
+        "test:focused": "node --test"
+      }
     });
+    await mkdir(join(root, "tests"));
+    await writeFile(join(root, "tests", "auth.test.mjs"),
+      "import test from 'node:test';\ntest('auth testcase ran', () => {});\n");
+    await writeFile(join(root, "tests", "billing.test.mjs"),
+      "import test from 'node:test';\ntest('billing testcase ran', () => {});\n");
 
-    const result = await service(root, { validation_test_path_globs: ["tests/**"] }).validate({
+    const validator = service(root, { validation_test_path_globs: ["tests/**"] });
+    const input = {
       repo_id: "fixture",
-      profile: "test",
-      test_paths: ["tests/auth.test.ts"]
-    });
+      profile: "test" as const,
+      test_paths: ["tests/auth.test.mjs"]
+    };
+    const dryRun = await validator.validate({ ...input, dry_run: true });
+    expect(dryRun.commands).toMatchObject([{
+      script: "test:focused",
+      command: "npm run test:focused -- tests/auth.test.mjs",
+      status: "skipped"
+    }]);
+    const result = await validator.validate(input);
 
+    expect(result.commands[0]?.stdout_tail).not.toContain("billing testcase ran");
     expect(result).toMatchObject({
       ok: true,
       profile: "test",
       status: "passed",
       commands: [{
         profile: "test",
-        script: "test",
-        command: "npm run test -- tests/auth.test.ts",
+        script: "test:focused",
+        command: "npm run test:focused -- tests/auth.test.mjs",
         status: "passed",
-        stdout_tail: expect.stringContaining("tests/auth.test.ts")
+        stdout_tail: expect.stringContaining("auth testcase ran")
       }],
       focused: true,
-      test_paths: ["tests/auth.test.ts"],
+      test_paths: ["tests/auth.test.mjs"],
       validation_artifact: {
         path: expect.stringMatching(/^\.chatgpt\/validation\/validation-[^/]+\/result\.json$/)
       }
@@ -325,8 +342,8 @@ describe("ValidationService", () => {
     };
     expect(artifact.validation_id).toBe(result.validation_id);
     expect(artifact.focused).toBe(true);
-    expect(artifact.test_paths).toEqual(["tests/auth.test.ts"]);
-    expect(artifact.commands?.[0]?.stdout_tail).toContain("tests/auth.test.ts");
+    expect(artifact.test_paths).toEqual(["tests/auth.test.mjs"]);
+    expect(artifact.commands?.[0]?.stdout_tail).toContain("auth testcase ran");
 
     const latest = JSON.parse(await readFile(join(root, ".chatgpt", "validation", "latest.json"), "utf8")) as {
       validation_id?: string;
@@ -336,8 +353,32 @@ describe("ValidationService", () => {
     };
     expect(latest.validation_id).toBe(result.validation_id);
     expect(latest.focused).toBe(true);
-    expect(latest.test_paths).toEqual(["tests/auth.test.ts"]);
+    expect(latest.test_paths).toEqual(["tests/auth.test.mjs"]);
     expect(latest.worktree_fingerprint).toBeTypeOf("string");
+
+    const full = await validator.validate({ repo_id: "fixture", profile: "test" });
+    expect(full.commands).toMatchObject([{ command: "npm run test", status: "passed" }]);
+    expect(full.commands[0]?.stdout_tail).toContain("auth testcase ran");
+    expect(full.commands[0]?.stdout_tail).toContain("billing testcase ran");
+  });
+
+  test("rejects focused Node tests without test:focused instead of running the full suite", async () => {
+    const root = await fixtureRepo({ scripts: { test: "node full-suite.mjs" } });
+    await writeFile(join(root, "full-suite.mjs"),
+      "import { writeFileSync } from 'node:fs';\nwriteFileSync('full-suite-ran', 'yes');\n");
+    const validator = service(root, { validation_test_path_globs: ["tests/**"] });
+    for (const dry_run of [true, false]) {
+      await expect(validator.validate({
+        repo_id: "fixture",
+        profile: "test",
+        test_paths: ["tests/auth.test.mjs"],
+        dry_run
+      })).rejects.toMatchObject({
+        code: "VALIDATION_TEST_PATHS_DISABLED",
+        message: expect.stringContaining("test:focused")
+      });
+    }
+    await expect(readFile(join(root, "full-suite-ran"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   test("rejects focused test paths outside configured validation globs", async () => {
