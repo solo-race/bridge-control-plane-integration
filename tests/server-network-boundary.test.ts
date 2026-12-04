@@ -171,28 +171,22 @@ describe("server network boundary", { timeout: 25_000 }, () => {
       error: { code: -32022, data: { supported: [MODERN_PROTOCOL_VERSION], requested: unsupportedVersion } }
     });
 
-    const requestId = unsupported.headers.get("x-request-id");
-    expect(requestId).toEqual(expect.stringMatching(/^[0-9a-f-]{36}$/));
-    const eventKey = `"event":"mcp_request_error","request_id":${JSON.stringify(requestId)}`;
-    await waitForOutput(server, eventKey);
-    const eventLine = server.output().split("\n").find((line) => line.includes(eventKey));
-    expect(JSON.parse(eventLine ?? "null")).toEqual({
-      level: "audit",
-      event: "mcp_request_error",
-      request_id: requestId,
-      status_code: 400,
-      error_category: "transport_request"
-    });
-    for (const sensitive of [token, bodyMarker, inboundId, unsupportedVersion]) {
-      expect(server.output()).not.toContain(sensitive);
-    }
-
     const mismatch = await postModernMcp(server.port, { id: 2, method: "tools/list" }, {
       path,
       headers: { "MCP-Protocol-Version": LEGACY_PROTOCOL_VERSION }
     });
     expect(mismatch.status).toBe(400);
     expect(await readMcpResponse(mismatch)).toMatchObject({ id: 2, error: { code: -32020 } });
+
+    for (const rejected of [mismatch, unsupported]) {
+      expect(await readMcpRequestAudits(server, rejected)).toMatchObject([
+        { event: "mcp_request_start", route: "/t/[token]/mcp" },
+        { event: "mcp_request_finish", status_code: 400, route: "/t/[token]/mcp" }
+      ]);
+    }
+    for (const sensitive of [token, bodyMarker, inboundId, unsupportedVersion]) {
+      expect(server.output()).not.toContain(sensitive);
+    }
   });
 
   test("modern stateless calls continue at the same endpoint after a restart", { timeout: 45_000 }, async () => {
@@ -342,12 +336,16 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     const server = await startServer({ GPT_REPO_MAX_SESSIONS: "1" });
     await waitForHealth(server);
 
-    const rejected = await initializeSession(server.port, "application/json");
+    const rejected = await postLegacyInitialize(server.port, { Accept: "application/json" });
     expect(rejected.status).toBe(406);
-    await waitForOutput(server, '"error_category":"transport_request"');
+    await rejected.text();
     const initialized = await initializeSession(server.port);
     expect(initialized.status).toBe(200);
     expect(initialized.sessionId).toEqual(expect.any(String));
+    expect(await readMcpRequestAudits(server, rejected)).toMatchObject([
+      { event: "mcp_request_start" },
+      { event: "mcp_request_finish", status_code: 406 }
+    ]);
   });
 
   test.skipIf(process.platform === "win32")("SIGTERM stops the listener with an unfinished HTTP request", async () => {
@@ -387,22 +385,31 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     const server = await startServer();
     await waitForHealth(server);
 
-    const response = await httpRequest(server.port, {
-      "mcp-session-id": "do-not-log-this-session-id"
+    const response = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
+      headers: { "mcp-session-id": "do-not-log-this-session-id" }
     });
 
     expect(response.status).toBe(400);
-    await waitForOutput(server, '"error_category":"invalid_session"');
-    expect(server.output()).toContain('"request_id":');
+    await response.text();
+    expect(await readMcpRequestAudits(server, response)).toMatchObject([
+      { event: "mcp_request_start" },
+      {
+        event: "mcp_request_error",
+        status_code: 400,
+        error_category: "invalid_session",
+        http_method: "GET",
+        route: "/mcp",
+        mcp_session: "present",
+        duration_ms: expect.any(Number)
+      },
+      { event: "mcp_request_finish", status_code: 400 }
+    ]);
     expect(server.output()).not.toContain("do-not-log-this-session-id");
   });
 });
 
-async function initializeSession(
-  port: number,
-  accept = "application/json, text/event-stream"
-): Promise<{ status: number; sessionId: string | null }> {
-  const response = await postLegacyInitialize(port, { Accept: accept });
+async function initializeSession(port: number): Promise<{ status: number; sessionId: string | null }> {
+  const response = await postLegacyInitialize(port);
   await response.text();
   return {
     status: response.status,
@@ -602,6 +609,16 @@ async function waitForOutput(
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   throw new Error(`Server output did not contain ${expected}.\n${server.output()}`);
+}
+
+async function readMcpRequestAudits(server: Awaited<ReturnType<typeof startServer>>, response: Response): Promise<unknown[]> {
+  const requestId = response.headers.get("x-request-id");
+  expect(requestId).toEqual(expect.stringMatching(/^[0-9a-f-]{36}$/));
+  const idField = `"request_id":${JSON.stringify(requestId)}`;
+  await waitForOutput(server, `"event":"mcp_request_finish",${idField}`);
+  return server.output().split("\n")
+    .filter((line) => line.startsWith('{"level":"audit","event":"mcp_request_') && line.includes(idField))
+    .map((line) => JSON.parse(line));
 }
 
 function httpRequest(port: number, headers: Record<string, string>): Promise<{ status?: number; body: string }> {
