@@ -148,12 +148,22 @@ describe("server network boundary", { timeout: 25_000 }, () => {
   });
 
   test("rejects unsupported modern versions and inconsistent version headers", async () => {
-    const server = await startServer({ GPT_REPO_HTTP_MODE: "stateless" });
+    const token = "synthetic-diagnostic-path-token";
+    const path = `/t/${token}/mcp`;
+    const server = await startServer({ GPT_REPO_HTTP_MODE: "stateless", GPT_REPO_PUBLIC_PATH_TOKEN: token });
     await waitForHealth(server);
 
     const unsupportedVersion = "2099-01-01";
-    const unsupported = await postModernMcp(server.port, { id: 1, method: "server/discover" }, {
-      version: unsupportedVersion
+    const bodyMarker = "do-not-log-request-body";
+    const inboundId = "do-not-log-inbound-request-id";
+    const unsupported = await postModernMcp(server.port, {
+      id: 1,
+      method: "server/discover",
+      params: { clientNote: bodyMarker }
+    }, {
+      path,
+      version: unsupportedVersion,
+      headers: { "X-Request-Id": inboundId }
     });
     expect(unsupported.status).toBe(400);
     expect(await readMcpResponse(unsupported)).toMatchObject({
@@ -161,7 +171,22 @@ describe("server network boundary", { timeout: 25_000 }, () => {
       error: { code: -32022, data: { supported: [MODERN_PROTOCOL_VERSION], requested: unsupportedVersion } }
     });
 
+    const requestId = unsupported.headers.get("x-request-id");
+    expect(requestId).toEqual(expect.stringMatching(/^[0-9a-f-]{36}$/));
+    const eventKey = `"event":"mcp_request_error","request_id":${JSON.stringify(requestId)}`;
+    await waitForOutput(server, eventKey);
+    const eventLine = server.output().split("\n").find((line) => line.includes(eventKey));
+    expect(JSON.parse(eventLine ?? "null")).toMatchObject({
+      status_code: 400,
+      route: "/t/[token]/mcp",
+      error_category: "transport_request"
+    });
+    for (const sensitive of [token, bodyMarker, inboundId, unsupportedVersion]) {
+      expect(server.output()).not.toContain(sensitive);
+    }
+
     const mismatch = await postModernMcp(server.port, { id: 2, method: "tools/list" }, {
+      path,
       headers: { "MCP-Protocol-Version": LEGACY_PROTOCOL_VERSION }
     });
     expect(mismatch.status).toBe(400);
@@ -316,6 +341,7 @@ describe("server network boundary", { timeout: 25_000 }, () => {
 
     const rejected = await initializeSession(server.port, "application/json");
     expect(rejected.status).toBe(406);
+    await waitForOutput(server, '"error_category":"transport_request"');
     const initialized = await initializeSession(server.port);
     expect(initialized.status).toBe(200);
     expect(initialized.sessionId).toEqual(expect.any(String));
@@ -522,6 +548,7 @@ async function startServer(extraEnv: Record<string, string> = {}) {
       GPT_REPO_HTTP_MODE: undefined,
       GPT_REPO_PUBLIC_PATH_TOKEN: undefined,
       REPO_READER_PUBLIC_PATH_TOKEN: undefined,
+      GPT_REPO_LOG_FORMAT: "json",
       PORT: String(port),
       ...extraEnv
     },
