@@ -22,7 +22,7 @@ export const AgentRunnerNameSchema = z.enum([
 ]);
 
 const CodexRunnerOptionSchema = z.string().min(1).max(500)
-  .regex(/^[^\s\p{Cc}]+$/u, "Use a single value without whitespace or control characters.");
+  .regex(/^[^\s\u0000-\u001f\u007f-\u009f]+$/u, "Use a single value without whitespace or control characters.");
 
 export const CodexRunnerModelOptionsShape = {
   model: CodexRunnerOptionSchema.optional()
