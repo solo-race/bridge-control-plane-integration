@@ -1,6 +1,22 @@
 # MCP HTTP 传输迁移：Ubuntu 验收交接
 
-`feat/mcp-transport-migration` 在手机现有 checkout 上开发和提交，未创建手机 worktree。当前是**待验收分支**：合成请求和构建已验证，Ubuntu 全套测试与真实 ChatGPT 连接器尚未验证。不合并、不部署。
+`feat/mcp-transport-migration` 在手机现有 checkout 上开发和提交。当前 Ubuntu 全套检查和本地 MCP Inspector 已通过，**仍待真实 ChatGPT 测试连接器验收**。不合并、不部署。
+
+## Ubuntu 验收结果（2026-12-05）
+
+验收提交 `83cb926c8de157e2f1e71f52257246a4866787c6`，Ubuntu 26.04、Node 22.23.5、pnpm 12.4.2。使用已存在的独立 worktree。锁定依赖安装成功，定向测试 32/32，全套测试 1224/1224（111 个文件）；typecheck、lint、`verify:dist`、`check:public` 和相对起点的 `git diff --check` 均通过。
+
+MCP Inspector CLI 2.17.0 通过 loopback 连接一次性只读仓库。以下三条成功路径均列出 46 个工具，重启前完成两次独立的 `repo_list_roots`，同地址重启后完成一次新调用：
+
+| 模式 | 实际协议与请求路径 | 会话头与重启行为 |
+| --- | --- | --- |
+| stateful | `2025-11-25`：`initialize → notifications/initialized → tools/list → tools/call` | 初始化返回会话头，后续请求携带；重启后重新初始化 |
+| stateless（旧协议） | `2025-11-25`：`initialize → notifications/initialized → tools/list → tools/call` | 无会话头；可选 GET 返回 405，不影响 POST |
+| stateless（新协议） | `2026-07-28`：`server/discover → tools/list → tools/call` | 无会话头，重启后仍可发出新的只读调用 |
+
+Inspector 在 stateful 模式强制发出的现代 `server/discover` 仍返回 HTTP 400。自动化测试另外覆盖了旧会话在重启后失效、现代请求无需先发现即可调用；这些不是 ChatGPT 实机结果。
+
+本轮未使用已获批准的隔离入口与测试连接器，真实 ChatGPT 的握手版本、会话头、工具数量和重启行为仍待验证。确认测试入口和连接器后，按下文第 3–5 步验收；此前不更改默认模式。
 
 ## 配置和协议范围
 
@@ -30,7 +46,7 @@
 
 ## Ubuntu：只在独立 worktree 验收
 
-在现有 checkout 仅 fetch，不 pull、不切支、不改工作文件。目标目录应不存在；若已存在，先核对用途，不覆盖。
+已在独立验收 worktree 时直接执行下方检查，无需重建。否则在现有 checkout 仅 fetch，不 pull、不切支、不改工作文件。目标目录应不存在；若已存在，先核对用途，不覆盖。
 
 ```sh
 git fetch origin &&
@@ -83,6 +99,17 @@ git diff --check 60e5b65cb46f504c50b5ee35bf7a87766670893d HEAD
 3. 按 SHA 和请求类型报告各轮 p95、错误数和桥进程 CPU 毫秒/请求。CPU 用计时批次前后该 Node PID 的 `/proc/<pid>/stat` 第 14、15 字段（用户态、内核态 ticks）差值：`1000 × Δticks / CLK_TCK / 请求数`（`getconf CLK_TCK`）；不计预热、客户端或构建。若差异未稳定超过轮次波动，不加池子、不手写 transport。
 
 两版 stateless 都逐请求创建 server、注册工具。新路径还通过 Node → Web Request 适配器，Express 已解析的正文会再序列化。该对照测的是整条路径的成本，不会把差值直接归因到某一步。手机端未做此测量。
+
+Ubuntu 实测：旧版 `d6758d5fc2df0d08690308838d856c5a29335776` 对比新版 `83cb926c8de157e2f1e71f52257246a4866787c6`，按上述旧协议交替三轮，共 12,000 次计时请求，错误 0。单元格为 **p95 毫秒 / 桥进程 CPU 毫秒每请求**。
+
+| 请求 | 版本 | 第 1 轮 | 第 2 轮 | 第 3 轮 |
+| --- | --- | ---: | ---: | ---: |
+| `tools/list` | 旧 | 26.530 / 24.02 | 29.775 / 24.43 | 26.757 / 23.78 |
+| `tools/list` | 新 | 27.450 / 25.38 | 26.620 / 24.99 | 27.562 / 25.05 |
+| `tools/call` | 旧 | 4.580 / 3.25 | 4.679 / 3.26 | 4.459 / 3.13 |
+| `tools/call` | 新 | 5.298 / 4.04 | 5.310 / 4.14 | 5.247 / 4.08 |
+
+`tools/list` 的 p95 变化未超过轮次波动；`tools/call` 的 p95 每轮增加约 0.63–0.79 ms，CPU 每请求增加 0.79–0.95 ms。本轮记录差值，不据此改传输实现。
 
 ### 回退
 
