@@ -5,6 +5,7 @@ import { request } from "node:http";
 import { createConnection, createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, test } from "vitest";
 import { resolveServerHost } from "../src/runtime/network-boundary.js";
 
@@ -77,29 +78,16 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     expect(server.output()).toContain(`http://0.0.0.0:${server.port}/mcp`);
   });
 
-  test("default stateful mode rejects sessionless discovery without blocking the legacy handshake", async () => {
-    const server = await startServer();
-    await waitForHealth(server);
-
-    // The connector trace only recorded the method, lack of session, and 400.
-    const discover = await postMcp(server.port, { id: 1, method: "server/discover" });
-    expect(discover.status).toBe(400);
-    expect(await readMcpResponse(discover)).toMatchObject({ error: { code: -32000 } });
-    await waitForOutput(server, '"error_category":"invalid_session"');
-
-    await expectLegacyToolFlow(server.port, true);
-  });
-
-  test("stateless mode also supports the legacy handshake and tool flow without a session", async () => {
-    const server = await startServer({ GPT_REPO_HTTP_MODE: "stateless" });
-    await waitForHealth(server);
-
-    await expectLegacyToolFlow(server.port, false);
-  });
-
-  test("serves the same tool catalog through modern stateless and legacy MCP", { timeout: 45_000 }, async () => {
+  test("compares the legacy and modern catalogs and preserves stateful discovery rejection", { timeout: 45_000 }, async () => {
     const legacy = await startServer();
     await waitForHealth(legacy);
+
+    // The connector trace only recorded the method, lack of session, and 400.
+    const discover = await postMcp(legacy.port, { id: 1, method: "server/discover" });
+    expect(discover.status).toBe(400);
+    expect(await readMcpResponse(discover)).toMatchObject({ error: { code: -32000 } });
+    await waitForOutput(legacy, '"error_category":"invalid_session"');
+
     const statefulTools = await expectLegacyToolFlow(legacy.port, true);
     await stopChild(legacy.child);
 
@@ -147,48 +135,6 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     expect(modernTools.map(withoutSchemaDialect)).toEqual(expectedTools);
   });
 
-  test("rejects unsupported modern versions and inconsistent version headers", async () => {
-    const token = "synthetic-diagnostic-path-token";
-    const path = `/t/${token}/mcp`;
-    const server = await startServer({ GPT_REPO_HTTP_MODE: "stateless", GPT_REPO_PUBLIC_PATH_TOKEN: token });
-    await waitForHealth(server);
-
-    const unsupportedVersion = "2099-01-01";
-    const bodyMarker = "do-not-log-request-body";
-    const inboundId = "do-not-log-inbound-request-id";
-    const unsupported = await postModernMcp(server.port, {
-      id: 1,
-      method: "server/discover",
-      params: { clientNote: bodyMarker }
-    }, {
-      path,
-      version: unsupportedVersion,
-      headers: { "X-Request-Id": inboundId }
-    });
-    expect(unsupported.status).toBe(400);
-    expect(await readMcpResponse(unsupported)).toMatchObject({
-      id: 1,
-      error: { code: -32022, data: { supported: [MODERN_PROTOCOL_VERSION], requested: unsupportedVersion } }
-    });
-
-    const mismatch = await postModernMcp(server.port, { id: 2, method: "tools/list" }, {
-      path,
-      headers: { "MCP-Protocol-Version": LEGACY_PROTOCOL_VERSION }
-    });
-    expect(mismatch.status).toBe(400);
-    expect(await readMcpResponse(mismatch)).toMatchObject({ id: 2, error: { code: -32020 } });
-
-    for (const rejected of [mismatch, unsupported]) {
-      expect(await readMcpRequestAudits(server, rejected)).toMatchObject([
-        { event: "mcp_request_start", route: "/t/[token]/mcp" },
-        { event: "mcp_request_finish", status_code: 400, route: "/t/[token]/mcp" }
-      ]);
-    }
-    for (const sensitive of [token, bodyMarker, inboundId, unsupportedVersion]) {
-      expect(server.output()).not.toContain(sensitive);
-    }
-  });
-
   test("modern stateless calls continue at the same endpoint after a restart", { timeout: 45_000 }, async () => {
     const env = { GPT_REPO_HTTP_MODE: "stateless" };
     const before = await startServer(env);
@@ -229,7 +175,7 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     await expectListRoots(await postMcp(before.port, listRootsCall(5), newHeaders), 5);
   });
 
-  test.each(["stateful", "stateless"])("%s mode preserves HTTP access and tool validation", async (mode) => {
+  test.each(["stateful", "stateless"])("%s mode enforces HTTP access, protocol and tool validation", async (mode) => {
     const token = "synthetic-route-token";
     const path = `/t/${token}/mcp`;
     const server = await startServer({
@@ -250,6 +196,7 @@ describe("server network boundary", { timeout: 25_000 }, () => {
       await unauthorized.text();
     }
     if (mode === "stateless") {
+      await expectModernVersionRejections(server, token);
       const unauthorized = await post({ id: 7, method: "server/discover" }, {}, "/t/wrong-token/mcp");
       expect(unauthorized.status).toBe(404);
       await unauthorized.text();
@@ -279,8 +226,11 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     });
   });
 
-  test("stateless mode preserves the HTTP method and body limits", async () => {
-    const server = await startServer({ GPT_REPO_HTTP_MODE: "stateless" });
+  test("stateless mode enforces HTTP and body limits without retaining sessions", async () => {
+    const server = await startServer({
+      GPT_REPO_HTTP_MODE: "stateless",
+      GPT_REPO_MAX_SESSIONS: "1"
+    });
     await waitForHealth(server);
 
     for (const method of ["GET", "DELETE"]) {
@@ -302,7 +252,43 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     });
     expect(oversized.status).toBe(413);
     await oversized.text();
+    for (const [body, status] of [["not JSON", 415], ["x".repeat(2 * 1024 * 1024 + 1), 413]] as const) {
+      const response = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body,
+        signal: AbortSignal.timeout(3_000)
+      });
+      expect(response.status).toBe(status);
+      await response.text();
+    }
+
     await expectListRoots(await postModernMcp(server.port, listRootsCall(2)), 2);
+
+    const compressed = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
+      method: "POST",
+      headers: {
+        Accept: "application/json, text/event-stream",
+        "Content-Type": "application/json",
+        "Content-Encoding": "gzip",
+        "MCP-Protocol-Version": LEGACY_PROTOCOL_VERSION
+      },
+      body: new Uint8Array(gzipSync(JSON.stringify({ jsonrpc: "2.0", ...listRootsCall(3) }))),
+      signal: AbortSignal.timeout(3_000)
+    });
+    await expectListRoots(compressed, 3);
+    expect(await readMcpRequestAudits(server, compressed)).toMatchObject([
+      { event: "mcp_request_start", mcp_method: "tools/call", mcp_tool: "repo_list_roots" },
+      { event: "mcp_request_finish", status_code: 200, mcp_method: "tools/call", mcp_tool: "repo_list_roots" }
+    ]);
+
+    for (let index = 0; index < 3; index += 1) {
+      const initialized = await initializeSession(server.port);
+      expect(initialized.status).toBe(200);
+      expect(initialized.sessionId).toBeNull();
+    }
+
+    expect(server.output()).not.toContain('"error_category":"session_capacity"');
   });
 
   test("bounds MCP sessions and releases capacity on DELETE", async () => {
@@ -365,22 +351,6 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     }
   });
 
-  test("stateless mode handles repeated host reinitialization without retaining session capacity", async () => {
-    const server = await startServer({
-      GPT_REPO_HTTP_MODE: "stateless",
-      GPT_REPO_MAX_SESSIONS: "1"
-    });
-    await waitForHealth(server);
-
-    for (let index = 0; index < 3; index += 1) {
-      const initialized = await initializeSession(server.port);
-      expect(initialized.status).toBe(200);
-      expect(initialized.sessionId).toBeNull();
-    }
-
-    expect(server.output()).not.toContain('"error_category":"session_capacity"');
-  });
-
   test("audits an invalid session with safe category and request correlation", async () => {
     const server = await startServer();
     await waitForHealth(server);
@@ -407,6 +377,44 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     expect(server.output()).not.toContain("do-not-log-this-session-id");
   });
 });
+
+async function expectModernVersionRejections(server: Awaited<ReturnType<typeof startServer>>, token: string) {
+  const path = `/t/${token}/mcp`;
+  const unsupportedVersion = "2099-01-01";
+  const bodyMarker = "do-not-log-request-body";
+  const inboundId = "do-not-log-inbound-request-id";
+  const unsupported = await postModernMcp(server.port, {
+    id: 1,
+    method: "server/discover",
+    params: { clientNote: bodyMarker }
+  }, {
+    path,
+    version: unsupportedVersion,
+    headers: { "X-Request-Id": inboundId }
+  });
+  expect(unsupported.status).toBe(400);
+  expect(await readMcpResponse(unsupported)).toMatchObject({
+    id: 1,
+    error: { code: -32022, data: { supported: [MODERN_PROTOCOL_VERSION], requested: unsupportedVersion } }
+  });
+
+  const mismatch = await postModernMcp(server.port, { id: 2, method: "tools/list" }, {
+    path,
+    headers: { "MCP-Protocol-Version": LEGACY_PROTOCOL_VERSION }
+  });
+  expect(mismatch.status).toBe(400);
+  expect(await readMcpResponse(mismatch)).toMatchObject({ id: 2, error: { code: -32020 } });
+
+  for (const rejected of [mismatch, unsupported]) {
+    expect(await readMcpRequestAudits(server, rejected)).toMatchObject([
+      { event: "mcp_request_start", route: "/t/[token]/mcp" },
+      { event: "mcp_request_finish", status_code: 400, route: "/t/[token]/mcp" }
+    ]);
+  }
+  for (const sensitive of [token, bodyMarker, inboundId, unsupportedVersion]) {
+    expect(server.output()).not.toContain(sensitive);
+  }
+}
 
 async function initializeSession(port: number): Promise<{ status: number; sessionId: string | null }> {
   const response = await postLegacyInitialize(port);

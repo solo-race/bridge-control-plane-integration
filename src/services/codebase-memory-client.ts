@@ -1,8 +1,6 @@
 import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 export interface CodebaseMemoryClient {
   call(tool: string, args: Record<string, unknown>, timeoutMs: number): Promise<Record<string, unknown>>;
@@ -26,6 +24,10 @@ export function createCodebaseMemoryClientFactory(executable: string): CodebaseM
   return async (repoRoot) => {
     validatedExecutable ??= validateCodebaseMemoryExecutable(executable);
     const command = await validatedExecutable;
+    const [{ Client }, { StdioClientTransport }] = await Promise.all([
+      import("@modelcontextprotocol/sdk/client/index.js"),
+      import("@modelcontextprotocol/sdk/client/stdio.js")
+    ]);
     const transport = new StdioClientTransport({
       command,
       args: [],

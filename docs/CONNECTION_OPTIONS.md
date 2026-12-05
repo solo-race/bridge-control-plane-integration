@@ -77,11 +77,11 @@ GPT_REPO_MAX_SESSIONS=100
 GPT_REPO_SESSION_IDLE_TTL_MS=1800000
 ```
 
-The main server keeps at most 100 concurrent MCP sessions by default and
-closes sessions after 30 minutes without a request. `GPT_REPO_MAX_SESSIONS`
+In stateful mode, the main server keeps at most 100 concurrent MCP sessions by
+default and closes sessions after 30 minutes without a request. `GPT_REPO_MAX_SESSIONS`
 accepts 1–1000 and `GPT_REPO_SESSION_IDLE_TTL_MS` accepts 1000–86400000.
 DELETE closes the selected transport, and graceful process shutdown closes all
-remaining transports.
+remaining transports. These session settings do not apply in stateless mode.
 
 `GPT_REPO_HTTP_MODE` defaults to `stateful`. Set it to `stateless` for hosts that
 reinitialize the MCP server for each independent request and do not need a
