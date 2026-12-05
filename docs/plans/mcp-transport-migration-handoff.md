@@ -1,6 +1,49 @@
 # MCP HTTP 传输迁移：Ubuntu 验收交接
 
-`feat/mcp-transport-migration` 在手机现有 checkout 上开发和提交。当前 Ubuntu 全套检查和本地 MCP Inspector 已通过，**仍待真实 ChatGPT 测试连接器验收**。不合并、不部署。
+`feat/mcp-transport-migration` 在手机现有 checkout 上开发和提交。当前 Ubuntu 全套检查和本地 MCP Inspector 已通过。实际连接ChatGPT的验收已经进行，但未闭合。不合并、不部署。
+
+## ChatGPT 验收结果（2026-12-05）
+
+验收提交
+`f95e09015e2505ffc48784f2c99550bff434cc52`。 Ubuntu验收结束后进行了一轮对过度设计的清理。环境同Ubuntu验收。
+验收使用临时Cloudflared链接。
+
+### Stateless 验收结果 
+
+| 验收项 | 结果 |
+|---|---|
+| 服务重启 | PASS |
+| 原 Connector 继续使用 | PASS |
+| initialize | HTTP 200 |
+| notifications/initialized | HTTP 202 |
+| repo_list_roots | HTTP 200 |
+| repo_tree | HTTP 200 |
+| repo_fetch_file | HTTP 200 |
+| Session Header | 全程 missing |
+| invalid_session | 未出现 |
+
+### Stateful 验收结果
+
+| 请求 | 结果 | 判断 |
+|---|---|---|
+| `server/discover` | HTTP 400 | Stateful 不支持无会话发现 |
+| `initialize` | HTTP 200 | 传统握手成功 |
+| `notifications/initialized` | HTTP 202 | 成功 |
+| `tools/list` | HTTP 200 | 工具发现成功 |
+| `tools/call` | HTTP 200 | 工具调用成功 |
+| `repo_tree` | HTTP 200 | 成功 |
+| `repo_fetch_file` | HTTP 200 | 成功 |
+
+### 两种模式对比
+
+| 项目 | Stateful | Stateless |
+|---|---|---|
+| ChatGPT 连接 | 成功 | 成功 |
+| 现代 server/discover | HTTP 400 | 尚未观察到 |
+| 传统 initialize | 成功 | 成功 |
+| 无 Session 调用 | 失败过 | 成功 |
+| 连续工具调用 | 成功，但有重试 | 成功 |
+| 重启恢复 | 依赖重新初始化 | 已实测通过 |
 
 ## Ubuntu 验收结果（2026-12-05）
 
