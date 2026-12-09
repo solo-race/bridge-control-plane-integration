@@ -68,8 +68,23 @@ pnpm install
 ## Build
 
 Run `pnpm run build`. Before a release or packaged deployment, run
-`pnpm run verify:dist` to rebuild, start the real `dist/server.js` artifact,
-and verify its `/health` endpoint.
+`pnpm run verify:dist` to rebuild and check the built HTTP, stdio, local CLI
+and runner entrypoints.
+
+### Install the CLI from a local archive
+
+From the checkout, run `pnpm pack` after installing dependencies. Packing runs
+the build so the archive includes the CLI entrypoints. Install it in the
+project that will call the CLI, for example:
+
+```bash
+npm install /absolute/path/to/gpt-repo-mcp-0.2.0.tgz
+npm exec -- gpt-repo list --config /absolute/path/to/config.local.json
+```
+
+Keep your actual config outside the archive and pass its path explicitly.
+Use a checkout for `pnpm run connect` and the optional systemd service recipe
+below.
 
 ## Create Local Config
 
@@ -230,7 +245,12 @@ project configuration:
 ```jsonc
 {
   "repos": [
-    { "repo_id": "my-repo", "display_name": "My Repo", "root": "/absolute/path/to/my-repo" }
+    {
+      "repo_id": "my-repo",
+      "display_name": "My Repo",
+      "root": "/absolute/path/to/my-repo",
+      "writes": { "enabled": true }
+    }
   ],
   "delegation_runner": {
     "enabled": true,
@@ -264,7 +284,13 @@ Behavior worth knowing before you start it:
   silently preferred.
 - The control-plane executable path must be absolute. MCP client mode and the
   inherited environment allowlist are fixed in code: no shell, command array,
-  arbitrary root, or environment dictionary is configurable.
+  arbitrary root, or environment dictionary is configurable. The runner always
+  forces `CODEX_MCP_EXECUTION_MODE=client`, and `CODEX_MCP_PERMISSION_MODE` is
+  part of that inherited allowlist, so `CODEX_MCP_PERMISSION_MODE=inherit` in
+  the runner's own environment reaches the MCP client it starts and lets Codex
+  resolve permissions from the task working directory, Codex configuration, and
+  session history. Set the same value for the worker, and switch modes only
+  after pending work is finished.
 - Configuration is read once at startup; restart the process to apply changes.
 - One logical operation runs at a time. A run that parks on a structured
   question keeps its place until you answer it with `repo_write_agent_reply`;
@@ -296,6 +322,100 @@ Behavior worth knowing before you start it:
 - `repo_agent_runs` remains the inspection boundary: queue state, structured
   questions, the supervisor view, and `repo_write_agent_reply` keep working while
   all execution stays in the separate local process.
+
+### Manage Runner repositories
+
+After building, use the installed `gpt-repo` CLI to manage the opt-in list. Pass
+the same config file the Runner uses:
+
+```bash
+gpt-repo runner add my-repo --config ./config.local.json
+gpt-repo runner list --config ./config.local.json
+gpt-repo runner remove my-repo --config ./config.local.json
+```
+
+From a checkout, replace `gpt-repo` with `node dist/cli/connect-gpt.js`. Without
+`--config`, the CLI checks `GPT_REPO_CONFIG`, then `REPO_READER_CONFIG`, then
+`./config.local.json`.
+
+Register the repository first (see [Add A Repository](#add-a-repository)). It
+must have `writes.enabled: true` and a write policy that allows the prompt,
+manifest, and review gate under `.chatgpt/codex-runs/<run_id>/`. The standard
+`write` mode permits those paths; `ship` mode is not required. `runner add`
+never changes permissions, and adding the same ID again is a no-op.
+
+`runner list` shows the IDs in `delegation_runner.repos`. Adding or removing an
+ID changes only that list, not the Runner's enabled state or other settings.
+`runner remove` does not unregister the repository from GPT Repo MCP, cancel
+runs, or delete task history. These commands never start or restart services.
+After a change, restart the Runner yourself to apply it. An enabled Runner
+needs at least one ID to start.
+
+
+### Ubuntu: short local service commands
+
+The optional Linux `scripts/plane.mjs` helper installs two independent
+systemd user services. It does not start, stop, or enable anything during
+installation. Use an already configured control-plane worker and the same
+state paths as your existing foreground setup. Run the helper as the account
+that will own the services, from a session with a working `systemctl --user`
+connection; do not run it with `sudo`. A user-bus connection error means
+systemd could not manage the units, not that the runner configuration failed.
+
+1. Build the checkout with `pnpm run build`. Enable `delegation_runner` in
+   the existing repo config, including the absolute control-plane client executable.
+2. Create a private systemd environment file (outside Git), using the exact
+   values from your working worker/client setup. At minimum set absolute
+   `CODEX_HOME` and `CODEX_MCP_STATE_DB`; include the existing
+   `CODEX_ALLOWED_ROOTS`, registry/config paths, Codex binary, and
+   `CODEX_MCP_PERMISSION_MODE=inherit` when your setup uses permission
+   inheritance. With native Permission Profile inheritance, use the compatible
+   Control Plane client and worker from the same fork. Use systemd
+   `EnvironmentFile` assignments with literal values, not shell commands,
+   `export`, or shell expansion such as `$HOME` and `~`.
+   If the control-plane client cannot write its default log, set
+   `CODEX_CONTROL_PLANE_MCP_LOG` to an absolute writable file here.
+   Do not create a new state database merely to install the services.
+   Keep this file owner-readable only (`chmod 600`).
+3. Stop any previously started foreground worker/runner after their current
+   work is finished. Run `node scripts/plane.mjs install /absolute/path/to/runtime.env`
+   once from the checked-out repository. The worker must be on PATH (or set
+   `GPT_REPO_PLANE_WORKER` to its installed absolute executable path).
+   The config comes from `GPT_REPO_CONFIG`, its legacy alias, or the checkout's
+   `config.local.json`. The installer links `~/.local/bin/plane`; ensure that
+   directory is on your shell PATH. The service uses the Node executable and
+   PATH captured at install time (unless the environment file overrides PATH);
+   it does not source interactive shell startup files.
+
+The installer does not overwrite an existing unit with different content.
+For upgrades, review and update the unit files explicitly, run
+`systemctl --user daemon-reload`, and restart only when work is finished.
+
+Daily commands:
+
+| Command | Effect |
+| --- | --- |
+| `plane start` | Start worker, then runner |
+| `plane stop` | Stop runner, then worker |
+| `plane status` | Inspect both systemd units |
+| `plane logs` | Read the last 100 combined journal entries |
+| `plane enable` / `plane disable` | Enable/disable login startup, without changing current runtime state |
+
+These are user services, not system-wide services. For startup without a login
+session, explicitly configure user lingering if desired. Use
+`repo_agent_runs` for application-level runner/worker readiness; systemd's
+active state only describes the process. Stopping the worker can interrupt a
+live Codex turn; it is not a pause/resume operation. Stop the runner alone
+with `systemctl --user stop gpt-repo-plane-runner.service` when you need to
+leave the worker and active operation running. To remove the integration, stop
+and disable both units, remove the two unit files and the owned `plane` symlink,
+then run `systemctl --user daemon-reload`. Keep the shared environment and
+state database unless intentionally retiring that runtime. Resume needs the
+existing Codex home, control-plane database, and task working directory;
+restarting the runner does not recover an interrupted worker turn by itself.
+
+The Ubuntu service recipe requires real systemd/worker smoke validation;
+it does not close the existing Windows Task Scheduler acceptance gate.
 
 ### Record A Stop Request For One Run
 

@@ -5,6 +5,7 @@ import {
   DelegationRunManifestV3Schema,
   DelegationTaskV3InputSchema,
   DelegationTaskV3Schema,
+  DelegationTaskV3WriteToolInputSchema,
   DelegationWriteResultV3Schema,
   type DelegationTaskV3Input
 } from "../src/contracts/delegation-v3.contract.js";
@@ -194,6 +195,19 @@ describe("Delegation v3 contracts", () => {
       expect(task).not.toHaveProperty("implementation_scope");
       expect(task).not.toHaveProperty("verification_commands");
     }
+  });
+
+  test.each([
+    [{ mode: "manual", model: "custom-model" }, "model"],
+    [{ mode: "queued", requested_runner: "codex_sdk", reasoning_effort: "high" }, "reasoning_effort"],
+    [{ mode: "queued", requested_runner: "codex_app_server", model: "" }, "model"],
+    [{ mode: "queued", requested_runner: "codex_app_server", reasoning_effort: " high " }, "reasoning_effort"]
+  ])("rejects unusable runner model settings (%j)", (runner, field) => {
+    const result = DelegationTaskV3WriteToolInputSchema.safeParse({ ...technicalInput(), runner });
+    expect(result.success).toBe(false);
+    expect(result.error?.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: ["runner", field] })
+    ]));
   });
 
   test("requires kind-specific product, technical, and security context", () => {

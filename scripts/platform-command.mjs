@@ -28,17 +28,6 @@ export function resolvePnpmDevCommand(runtime) {
   );
 }
 
-export function resolveNgrokVersionCommand(runtime) {
-  return resolvePlatformCommand(
-    {
-      executable: "ngrok",
-      args: ["version"],
-      windowsCommandLine: "ngrok version"
-    },
-    runtime
-  );
-}
-
 export function resolveNgrokTunnelCommand(port, runtime) {
   return resolvePlatformCommand(
     {

@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { atomicWriteJson, isNotFoundError } from "../runtime/fs-helpers.js";
-import { RepoReaderConfigSchema, type RepoReaderConfig } from "./schema.js";
+import { RepoReaderConfigSchema, type RepoReaderConfig, type RepoReaderConfigDocument } from "./schema.js";
 
 export function resolveConfigPath(options: {
   cliConfigPath?: string;
@@ -32,6 +32,6 @@ export async function readConfigDocument(configPath: string): Promise<unknown> {
   return JSON.parse(raw);
 }
 
-export async function writeConfigAtomic(configPath: string, config: RepoReaderConfig): Promise<void> {
+export async function writeConfigAtomic(configPath: string, config: RepoReaderConfigDocument): Promise<void> {
   await atomicWriteJson(configPath, config);
 }

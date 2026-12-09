@@ -24,6 +24,20 @@ afterEach(async () => {
 });
 
 describe("ControlPlaneStateStore", () => {
+  test("persists a continuation checkpoint and rejects changing its thread, project or operation kind", async () => {
+    const fixture = await createFixture();
+    const store = createStore(fixture.root, fakeClock());
+    await store.create({ ...baseInput(), operation_type: "send_message", resume_from_run_id: OTHER_RUN_ID });
+    await store.update(REPO_ID, RUN_ID, { project_id: "project-a", resume_thread_id: "thread-a" });
+    await store.bindSubmission(REPO_ID, RUN_ID, { operation_id: "operation-a", project_id: "project-a" });
+    expect(await store.read(REPO_ID, RUN_ID)).toMatchObject({
+      operation_type: "send_message", resume_from_run_id: OTHER_RUN_ID,
+      resume_thread_id: "thread-a", operation_id: "operation-a"
+    });
+    await expect(store.update(REPO_ID, RUN_ID, { resume_thread_id: "thread-b" })).rejects.toBeDefined();
+    await expect(store.update(REPO_ID, RUN_ID, { project_id: "project-b" })).rejects.toBeDefined();
+    await expect(store.update(REPO_ID, RUN_ID, { operation_type: "start_chat" })).rejects.toBeDefined();
+  });
   test("returns undefined for a missing binding and writes a valid null binding", async () => {
     const fixture = await createFixture();
     const clock = fakeClock();

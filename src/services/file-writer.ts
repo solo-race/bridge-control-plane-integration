@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, join } from "node:path";
 import { posix } from "node:path";
 import type { WriteFileActionSchema, WriteFileInput, WriteFileResult, WriteGroupedEditChange } from "../contracts/write.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { atomicWriteFile, isNotFoundError } from "../runtime/fs-helpers.js";
 import { normalizeRepoPath } from "./ignore-engine.js";
-import { PathSandbox, validateRepoPath } from "./path-sandbox.js";
+import { isPathWithinRoot, PathSandbox, validateRepoPath } from "./path-sandbox.js";
 import { SecretScanner } from "./secret-scanner.js";
 import { WritePolicy } from "./write-policy.js";
 import type { z } from "zod";
@@ -21,6 +21,7 @@ type ExistingTarget = {
   oldContent: Buffer;
   oldText: string;
   oldSha256: string;
+  mode: number;
 };
 
 type NewTarget = {
@@ -108,7 +109,7 @@ export class FileWriter {
       return result;
     }
 
-    await atomicWriteFile(target.absolutePath, computed.nextContent);
+    await atomicWriteFile(target.absolutePath, computed.nextContent, target.exists ? target.mode : undefined);
     return result;
   }
 
@@ -157,7 +158,7 @@ export class FileWriter {
       return result;
     }
 
-    await atomicWriteFile(target.absolutePath, nextContent);
+    await atomicWriteFile(target.absolutePath, nextContent, target.mode);
     return result;
   }
 
@@ -221,7 +222,8 @@ export class FileWriter {
         absolutePath: resolved.absolutePath,
         oldContent,
         oldText,
-        oldSha256: sha256(oldContent)
+        oldSha256: sha256(oldContent),
+        mode: resolved.stat.mode
       };
     } catch (error) {
       if (!isNotFoundError(error)) {
@@ -415,8 +417,7 @@ async function assertWithinRoot(root: string, target: string): Promise<void> {
     realpath(root),
     realpath(target)
   ]);
-  const rel = relative(resolve(rootReal), resolve(targetReal));
-  if (rel !== "" && (rel.startsWith("..") || rel.includes(`..${sep}`))) {
+  if (!isPathWithinRoot(rootReal, targetReal)) {
     throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", `Path escapes approved repository: ${dirname(target)}`);
   }
 }

@@ -52,6 +52,24 @@ describe("GitService", () => {
     ]));
   });
 
+  test("retains Unicode paths in renames and fingerprints the actual file", async () => {
+    const root = await createGitFixture();
+    const path = process.platform === "win32" ? "src/说明 - 任务.ts" : "src/说明 -> 任务.ts";
+    await rename(join(root, "src/app.ts"), join(root, path));
+    await git(root, ["add", "-A"]);
+
+    const service = new GitService(root);
+    const originalFingerprint = await service.worktreeFingerprint();
+    expect((await service.status()).files).toContainEqual({
+      index: "R", worktree: " ", path, original_path: "src/app.ts"
+    });
+    expect((await service.diff({ staged: true })).files).toContainEqual({
+      path, original_path: "src/app.ts", status: "renamed", hunks: []
+    });
+    await writeFile(join(root, path), "export const app = 2;\n");
+    expect(await service.worktreeFingerprint()).not.toBe(originalFingerprint);
+  });
+
   test("validates path filters through repo-relative policy", async () => {
     const root = await createGitFixture();
 

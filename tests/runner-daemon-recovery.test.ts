@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -124,6 +124,7 @@ describe("runner daemon bounded recovery", () => {
       // Inside the backoff the daemon keeps its admission and launches nothing,
       // even though its pass cadence is a few dozen milliseconds.
       const attemptsWhileDeferred = await failingAttempts(fixture);
+      expect(attemptsWhileDeferred).toBe(1);
       const untilNextAttemptMs = nextAttemptAt - Date.now();
       expect(untilNextAttemptMs).toBeGreaterThan(250);
       await sleep(untilNextAttemptMs - 200);
@@ -742,9 +743,11 @@ async function failingAttempts(fixture: Fixture): Promise<number> {
  * read can hold the target open on Windows, which is why the rename retries.
  */
 async function replaceFile(path: string, content: string | Buffer): Promise<void> {
+  const mode = process.platform === "win32" ? undefined : (await stat(path)).mode & 0o777;
   for (let attempt = 0; ; attempt += 1) {
     const temporaryPath = `${path}.${process.pid}.${attempt}.tmp`;
     await writeFile(temporaryPath, content);
+    if (mode !== undefined) await chmod(temporaryPath, mode);
     try {
       await rename(temporaryPath, path);
       return;

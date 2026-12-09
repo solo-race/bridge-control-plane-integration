@@ -1,4 +1,20 @@
+import { spawn } from "node:child_process";
+import { access } from "node:fs/promises";
+import { constants } from "node:fs";
 import process from "node:process";
+
+export async function ensureReadableConfig(path) {
+  try {
+    await access(path, constants.R_OK);
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      globalThis.console.error(`Config not found: ${path}. Copy config.example.json and set GPT_REPO_CONFIG to the copy.`);
+    } else {
+      globalThis.console.error(`Cannot read config ${path}: ${error.message}`);
+    }
+    process.exit(1);
+  }
+}
 
 export function createConnectorRuntime(options = {}) {
   const output = options.output ?? process.stdout;
@@ -8,8 +24,16 @@ export function createConnectorRuntime(options = {}) {
   const children = new Set();
   let shuttingDown = false;
 
+  function start(command, args, label, { onLine, ...spawnOptions } = {}) {
+    if (shuttingDown) return;
+    // pnpm and tsx launch through wrappers. On POSIX their descendants need
+    // the same shutdown signal even if the tracked wrapper has already exited.
+    const processGroup = process.platform !== "win32";
+    return track(spawn(command, args, { ...spawnOptions, detached: processGroup }), label, { onLine, processGroup });
+  }
+
   function track(child, label, trackOptions = {}) {
-    const state = { child, exited: false };
+    const state = { child, exited: false, processGroup: trackOptions.processGroup };
     children.add(state);
     prefixOutput(child.stdout, label, output, trackOptions.onLine);
     prefixOutput(child.stderr, label, output, trackOptions.onLine);
@@ -51,13 +75,24 @@ export function createConnectorRuntime(options = {}) {
 
   function signalChildren(signal) {
     for (const state of children) {
-      if (!state.exited) {
+      if (state.processGroup && state.child.pid !== undefined) {
+        try {
+          process.kill(-state.child.pid, signal);
+        } catch (error) {
+          if (error.code === "ESRCH") {
+            children.delete(state);
+          } else {
+            reportError(`Failed to signal child process group ${state.child.pid}: ${error.message}`);
+          }
+        }
+      } else if (!state.processGroup && !state.exited) {
         state.child.kill(signal);
       }
     }
   }
 
   return {
+    start,
     shutdown,
     terminateAndExit,
     track
@@ -73,8 +108,9 @@ function prefixOutput(stream, label, output, onLine) {
     onLine?.(line);
     output.write(`[${label}] ${line}\n`);
   };
+  stream.setEncoding("utf8");
   stream.on("data", (chunk) => {
-    buffer += chunk.toString();
+    buffer += chunk;
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? "";
     for (const line of lines) {

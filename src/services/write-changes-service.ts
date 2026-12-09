@@ -22,6 +22,7 @@ type TargetSnapshot = {
   absolutePath: string;
   existed: boolean;
   oldContent?: Buffer;
+  mode?: number;
   missingParentPaths: string[];
 };
 
@@ -129,6 +130,7 @@ export class WriteChangesService {
         absolutePath: resolved.absolutePath,
         existed: true,
         oldContent: await readFile(resolved.absolutePath),
+        mode: resolved.stat.mode,
         missingParentPaths: []
       };
     } catch (error) {
@@ -244,7 +246,7 @@ async function rollbackAppliedPaths(
   for (const snapshot of snapshotsToRestore) {
     try {
       if (snapshot.existed && snapshot.oldContent) {
-        await atomicWriteFile(snapshot.absolutePath, snapshot.oldContent);
+        await atomicWriteFile(snapshot.absolutePath, snapshot.oldContent, snapshot.mode);
       } else {
         await unlink(snapshot.absolutePath);
       }

@@ -21,6 +21,7 @@ type DoctorIo = {
 };
 
 const execFileAsync = promisify(execFile);
+const probeOptions = { timeout: 3_000, killSignal: "SIGKILL" } as const;
 
 export async function runDoctor(configPath: string, io: DoctorIo): Promise<number> {
   const checks = { ...defaultDoctorChecks(), ...io.doctorChecks };
@@ -31,10 +32,10 @@ export async function runDoctor(configPath: string, io: DoctorIo): Promise<numbe
     io.stdout(`FAIL ${message}`);
   };
 
-  if (typeof fetch === "function" && Number.parseInt(process.versions.node.split(".")[0] ?? "0", 10) >= 18) {
-    io.stdout(`PASS Node.js ${process.versions.node} supports global fetch`);
+  if (typeof fetch === "function" && Number.parseInt(process.versions.node.split(".")[0] ?? "0", 10) >= 20) {
+    io.stdout(`PASS Node.js ${process.versions.node} satisfies the Node.js 20+ runtime requirement`);
   } else {
-    fail(`Node.js ${process.versions.node} does not support global fetch; use Node.js 18 or newer`);
+    fail(`Node.js ${process.versions.node} does not satisfy the runtime requirement; use Node.js 20 or newer`);
   }
 
   io.stdout(`INFO config path: ${configPath}`);
@@ -75,7 +76,7 @@ export async function runDoctor(configPath: string, io: DoctorIo): Promise<numbe
   await checkGitStatus(io, checks);
 
   if (configRepoCount === 0 && !hasFail) {
-    io.stdout("WARN config has no repositories; add one before using npm run connect");
+    io.stdout("WARN config has no repositories; add one before using pnpm run connect");
   }
 
   return hasFail ? 1 : 0;
@@ -106,9 +107,9 @@ async function checkNgrok(io: DoctorIo, checks: DoctorChecks): Promise<void> {
   try {
     io.stdout(await checks.ngrokInstalled()
       ? "PASS ngrok installed"
-      : "WARN ngrok not found; npm run connect needs ngrok or an existing HTTPS tunnel");
-  } catch {
-    io.stdout("WARN ngrok check failed");
+      : "WARN ngrok not found; pnpm run connect needs ngrok or an existing HTTPS tunnel");
+  } catch (error) {
+    io.stdout(`WARN ngrok check failed: ${probeFailure(error)}`);
   }
 }
 
@@ -117,8 +118,8 @@ async function checkNgrokTunnel(io: DoctorIo, checks: DoctorChecks): Promise<voi
     io.stdout(await checks.hasActiveNgrokTunnel()
       ? "PASS active ngrok HTTPS tunnel detected"
       : "INFO no active ngrok tunnel detected");
-  } catch {
-    io.stdout("INFO no active ngrok tunnel detected");
+  } catch (error) {
+    io.stdout(`WARN ngrok local API check failed: ${probeFailure(error)}`);
   }
 }
 
@@ -127,8 +128,8 @@ async function checkPort8787(io: DoctorIo, checks: DoctorChecks): Promise<void> 
     io.stdout(await checks.isPortInUse(8787)
       ? "WARN port 8787 is already in use; the MCP server or another process may already be running"
       : "PASS port 8787 is available");
-  } catch {
-    io.stdout("WARN port 8787 check failed");
+  } catch (error) {
+    io.stdout(`WARN port 8787 check failed: ${probeFailure(error)}`);
   }
 }
 
@@ -137,8 +138,8 @@ async function checkGitStatus(io: DoctorIo, checks: DoctorChecks): Promise<void>
     io.stdout(await checks.isGitWorktreeDirty(io.cwd)
       ? "WARN git worktree dirty"
       : "PASS git worktree clean");
-  } catch {
-    io.stdout("WARN git status unavailable");
+  } catch (error) {
+    io.stdout(`WARN git status unavailable: ${probeFailure(error)}`);
   }
 }
 
@@ -146,15 +147,24 @@ function defaultDoctorChecks(): DoctorChecks {
   return {
     ngrokInstalled: async () => {
       try {
-        await execFileAsync("ngrok", ["version"], { env: { PATH: process.env.PATH ?? "" } });
+        await execFileAsync("ngrok", ["version"], probeOptions);
         return true;
-      } catch {
-        return false;
+      } catch (error) {
+        if (isNotFoundError(error)) return false;
+        throw error;
       }
     },
     hasActiveNgrokTunnel: async () => {
-      const response = await fetch("http://127.0.0.1:4040/api/tunnels");
-      if (!response.ok) return false;
+      let response: Response;
+      try {
+        response = await fetch("http://127.0.0.1:4040/api/tunnels", { signal: AbortSignal.timeout(1_000) });
+      } catch (error) {
+        if (error instanceof Error && (error.cause as NodeJS.ErrnoException | undefined)?.code === "ECONNREFUSED") {
+          return false;
+        }
+        throw error;
+      }
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const payload = await response.json() as { tunnels?: Array<{ public_url?: unknown }> };
       return (payload.tunnels ?? []).some((tunnel) =>
         typeof tunnel.public_url === "string" && tunnel.public_url.startsWith("https://")
@@ -164,18 +174,27 @@ function defaultDoctorChecks(): DoctorChecks {
     isGitWorktreeDirty: async (cwd) => {
       const { stdout } = await execFileAsync("git", ["status", "--porcelain"], {
         cwd,
-        env: { PATH: process.env.PATH ?? "" }
+        ...probeOptions
       });
       return stdout.trim().length > 0;
     }
   };
 }
 
+function probeFailure(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const { code, killed, cause } = error as Error & { code?: string | number; killed?: boolean };
+  if (killed) return "probe timed out";
+  if (typeof code === "number") return `command exited with code ${code}`;
+  return (cause as NodeJS.ErrnoException | undefined)?.code || error.message;
+}
+
 function isPortInUse(port: number): Promise<boolean> {
-  return new Promise((resolvePort) => {
+  return new Promise((resolvePort, reject) => {
     const server = createServer();
     server.once("error", (error: NodeJS.ErrnoException) => {
-      resolvePort(error.code === "EADDRINUSE");
+      if (error.code === "EADDRINUSE") resolvePort(true);
+      else reject(error);
     });
     server.once("listening", () => {
       server.close(() => resolvePort(false));

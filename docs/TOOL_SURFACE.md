@@ -343,10 +343,24 @@ validation before writing any artifact.
 under `.chatgpt/codex-runs/`. It does not start an agent, send credentials,
 stage, commit, push, or deploy.
 
+For `runner: { "mode": "queued", "requested_runner": "codex_app_server" }`,
+set the optional `runner.model` and/or `runner.reasoning_effort` to override
+the Codex App Server settings for that task. The values are stored in the
+manifest and sent for both new sessions and sessions continued with
+`runner.resume_from_run_id`. Omit either value to preserve its existing
+behavior. Invalid settings fail rather than falling back to a different
+model. These settings do not change native Permission Profile inheritance.
+Use a Control Plane fork build that supports both `codex_submit_task`
+options before setting them.
+
 ### `repo_agent_runs`
 
 **Read-only.** Lists bounded run state or reads one selected run with sanitized
-events and current structured questions. When a local runner daemon publishes
+events and current structured questions. For a bound Codex run, the optional
+`control_plane_status` is the last recorded upstream operation status.
+`effective_status` still reports the bridge's local lifecycle and verification;
+an upstream status update alone does not advance the local lifecycle revision.
+When a local runner daemon publishes
 supervisor evidence for the repository, the same response reports its readiness,
 liveness, upstream worker status, heartbeat, last scan, and active run. It does
 not return raw logs, prompt text, source content, provider thread ids,

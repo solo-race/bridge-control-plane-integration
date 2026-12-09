@@ -39,7 +39,7 @@ type ControlPlaneUpdateMutexHandle = {
 
 type ControlPlaneMutableFields = Pick<
   AgentRunnerControlPlaneState,
-  "operation_id" | "project_id" | "last_external_status" | "projection"
+  "operation_id" | "project_id" | "last_external_status" | "projection" | "resume_thread_id" | "thread_name"
 >;
 
 export type ControlPlaneStateCreateInput = Partial<ControlPlaneMutableFields> & {
@@ -48,7 +48,8 @@ export type ControlPlaneStateCreateInput = Partial<ControlPlaneMutableFields> & 
   schema_version?: 1;
   provider?: "codex_app_server";
   client_request_id?: string;
-  operation_type?: "start_chat";
+  operation_type?: AgentRunnerControlPlaneState["operation_type"];
+  resume_from_run_id?: string;
   created_at?: string;
   updated_at?: string;
 };
@@ -58,7 +59,8 @@ export type ControlPlaneStateUpdateInput = Partial<ControlPlaneMutableFields> & 
   run_id: string;
   provider?: "codex_app_server";
   client_request_id?: string;
-  operation_type?: "start_chat";
+  operation_type?: AgentRunnerControlPlaneState["operation_type"];
+  resume_from_run_id?: string;
   schema_version?: 1;
   created_at?: string;
   updated_at?: string;
@@ -67,7 +69,8 @@ export type ControlPlaneStateUpdateInput = Partial<ControlPlaneMutableFields> & 
 export type ControlPlaneStatePatch = Partial<ControlPlaneMutableFields> & {
   provider?: "codex_app_server";
   client_request_id?: string;
-  operation_type?: "start_chat";
+  operation_type?: AgentRunnerControlPlaneState["operation_type"];
+  resume_from_run_id?: string;
   schema_version?: 1;
   created_at?: string;
   updated_at?: string;
@@ -221,7 +224,10 @@ export class ControlPlaneStateStore {
       run_id: input.run_id,
       provider: "codex_app_server",
       client_request_id: input.client_request_id ?? expectedClientRequestId,
-      operation_type: "start_chat",
+      operation_type: input.operation_type ?? (input.resume_from_run_id === undefined ? "start_chat" : "send_message"),
+      ...(input.resume_from_run_id === undefined ? {} : { resume_from_run_id: input.resume_from_run_id }),
+      ...(input.resume_thread_id === undefined ? {} : { resume_thread_id: input.resume_thread_id }),
+      ...(input.thread_name === undefined ? {} : { thread_name: input.thread_name }),
       operation_id: input.operation_id ?? null,
       project_id: input.project_id ?? null,
       last_external_status: input.last_external_status ?? null,
@@ -598,8 +604,8 @@ function validateCreateInput(input: ControlPlaneStateCreateInput): void {
   if (input.provider !== undefined && input.provider !== "codex_app_server") {
     throw invalidState("Control-plane provider is immutable and must be codex_app_server.");
   }
-  if (input.operation_type !== undefined && input.operation_type !== "start_chat") {
-    throw invalidState("Control-plane operation type is immutable and must be start_chat.");
+  if (input.operation_type !== undefined && input.operation_type !== "start_chat" && input.operation_type !== "send_message") {
+    throw invalidState("Control-plane operation type is invalid.");
   }
 }
 
@@ -608,9 +614,6 @@ function validateUpdateInput(input: ControlPlaneStateUpdateInput): void {
   validateLookupIdentity(input.repo_id, input.run_id);
   if (input.provider !== undefined && input.provider !== "codex_app_server") {
     throw invalidState("Control-plane provider is immutable and must be codex_app_server.");
-  }
-  if (input.operation_type !== undefined && input.operation_type !== "start_chat") {
-    throw invalidState("Control-plane operation type is immutable and must be start_chat.");
   }
   if (input.schema_version !== undefined && input.schema_version !== 1) {
     throw invalidState("Control-plane schema version is immutable.");
@@ -628,7 +631,6 @@ function assertStateIdentity(
     state.repo_id !== repoId
     || state.run_id !== runId
     || state.provider !== "codex_app_server"
-    || state.operation_type !== "start_chat"
     || state.client_request_id !== expectedClientRequestId
   ) {
     throw invalidState("Runner control-plane state identity does not match the selected run.", path);
@@ -642,6 +644,8 @@ function assertUpdateIdentity(
   const expectedClientRequestId = clientRequestId(input.repo_id, input.run_id);
   if (
     input.client_request_id !== undefined && input.client_request_id !== current.client_request_id
+    || input.operation_type !== undefined && input.operation_type !== current.operation_type
+    || input.resume_from_run_id !== undefined && input.resume_from_run_id !== current.resume_from_run_id
     || input.created_at !== undefined && input.created_at !== current.created_at
   ) {
     throw invalidState("Runner control-plane immutable identity cannot change.");
@@ -661,9 +665,7 @@ function assertMonotonicBinding(
   if (!isMonotonicNullableBinding(current.project_id, next.project_id)) {
     throw invalidState("Control-plane project_id cannot be cleared or changed.");
   }
-  if (!isMonotonicProjection(current.projection, next.projection)) {
-    throw invalidState("Control-plane projection binding cannot be cleared or changed.");
-  }
+  assertThreadAndProjectionBindings(current, next);
 }
 
 function assertSubmissionBindingTransition(
@@ -677,6 +679,19 @@ function assertSubmissionBindingTransition(
     || next.project_id === null
   ) {
     throw invalidState("Control-plane submission binding is not an exact unbound-to-bound transition.");
+  }
+  assertThreadAndProjectionBindings(current, next);
+}
+
+function assertThreadAndProjectionBindings(
+  current: AgentRunnerControlPlaneState,
+  next: AgentRunnerControlPlaneState
+): void {
+  if (current.resume_thread_id !== undefined && (next.resume_thread_id !== current.resume_thread_id || next.project_id !== current.project_id)) {
+    throw invalidState("Control-plane continuation thread and project cannot change.");
+  }
+  if (current.thread_name !== undefined && next.thread_name !== current.thread_name) {
+    throw invalidState("The assigned thread name cannot change.");
   }
   if (!isMonotonicProjection(current.projection, next.projection)) {
     throw invalidState("Control-plane projection binding cannot be cleared or changed.");
@@ -717,7 +732,9 @@ function pickMutableFields(input: ControlPlaneStateUpdateInput): Partial<Control
     ...(input.operation_id === undefined ? {} : { operation_id: input.operation_id }),
     ...(input.project_id === undefined ? {} : { project_id: input.project_id }),
     ...(input.last_external_status === undefined ? {} : { last_external_status: input.last_external_status }),
-    ...(input.projection === undefined ? {} : { projection: input.projection })
+    ...(input.projection === undefined ? {} : { projection: input.projection }),
+    ...(input.resume_thread_id === undefined ? {} : { resume_thread_id: input.resume_thread_id }),
+    ...(input.thread_name === undefined ? {} : { thread_name: input.thread_name })
   };
 }
 
@@ -732,6 +749,9 @@ const CREATE_FIELDS = new Set([
   "provider",
   "client_request_id",
   "operation_type",
+  "resume_from_run_id",
+  "resume_thread_id",
+  "thread_name",
   "operation_id",
   "project_id",
   "last_external_status",
@@ -747,6 +767,9 @@ const UPDATE_FIELDS = new Set([
   "provider",
   "client_request_id",
   "operation_type",
+  "resume_from_run_id",
+  "resume_thread_id",
+  "thread_name",
   "operation_id",
   "project_id",
   "last_external_status",

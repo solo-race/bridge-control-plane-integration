@@ -83,7 +83,7 @@ const DelegationRunnerExecutableSchema = z.string().min(1).max(4096).refine(
   "delegation_runner.control_plane.executable must not contain NUL, CR, or LF"
 );
 
-const DelegationRunnerRepoIdSchema = z.string().min(1).max(200).refine(
+export const DelegationRunnerRepoIdSchema = z.string().min(1).max(200).refine(
   (value) => !hasControlCharacters(value),
   "delegation_runner.repos entries must not contain NUL, CR, or LF"
 );
@@ -129,6 +129,7 @@ export type RepoReaderConfig = {
 };
 export type DelegationRunnerConfigDocument = z.input<typeof DelegationRunnerConfigSchema>;
 export type DelegationRunnerConfig = z.output<typeof DelegationRunnerConfigSchema>;
+export type RepoReaderConfigDocument = z.input<typeof RepoReaderConfigSchema>;
 /** Parsed project configuration with every schema default applied. */
 export type ValidatedRepoReaderConfig = z.output<typeof RepoReaderConfigSchema>;
 

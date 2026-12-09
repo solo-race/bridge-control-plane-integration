@@ -1,4 +1,5 @@
-import { mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -39,5 +40,19 @@ describe("CLI entrypoint detection", () => {
 
   test("rejects a missing entry path", () => {
     expect(isDirectCliEntry(pathToFileURL(resolve("dist", "cli", "local-tool.js")).href)).toBe(false);
+  });
+
+  test.skipIf(process.platform === "win32")("runs the task CLI through a package-bin symlink", async () => {
+    const sandbox = await mkdtemp(join(tmpdir(), "gpt-repo-cli-entrypoint-"));
+    try {
+      const alias = join(sandbox, "run codex task.ts");
+      await symlink(resolve("src", "cli", "run-codex-task.ts"), alias);
+
+      const result = spawnSync(process.execPath, ["--import", "tsx", alias, "--invalid"], { encoding: "utf8" });
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain("Unknown option: --invalid");
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
   });
 });

@@ -46,6 +46,7 @@
     "check:config": "node dist/cli/connect-gpt.js check",
     "doctor": "pnpm run build && node dist/cli/connect-gpt.js doctor",
     "build": "tsup src/server.ts --format esm --dts --clean --external typescript && tsup src/cli/connect-gpt.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/local-tool.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/stdio-mcp.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/run-codex-task.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/run-codex-cancel.ts --format esm --out-dir dist/cli --external typescript && tsup src/runner/main.ts --format esm --out-dir dist/runner --external typescript",
+    "prepack": "pnpm run build",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
@@ -55,7 +56,9 @@
     "verify:dist": "pnpm run build && node scripts/smoke-dist-server.mjs && node scripts/smoke-dist-local.mjs && node scripts/smoke-dist-stdio.mjs && node scripts/smoke-dist-run-codex-task.mjs && node scripts/smoke-dist-run-codex-cancel.mjs && node scripts/smoke-dist-run-codex-runner.mjs"
   },
   "dependencies": {
+    "@modelcontextprotocol/node": "2.1.2",
     "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/server": "2.4.0",
     "express": "^5.1.0",
     "ignore": "^7.0.5",
     "typescript": "^5.9.3",

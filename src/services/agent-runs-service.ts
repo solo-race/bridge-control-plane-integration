@@ -4,6 +4,7 @@ import {
 } from "../delegation/artifact-contracts.js";
 import { createHash } from "node:crypto";
 import { DelegationRunStore, runPaths, type DelegationRunRecord } from "../delegation/run-store.js";
+import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationInteractionStore } from "../delegation/interaction-store.js";
 import {
   AgentRunsInputSchema,
@@ -46,6 +47,7 @@ type AgentRunsRuntimeOptions = AgentRunsServiceOptions & {
 
 export class AgentRunsService {
   private readonly store: DelegationRunStore;
+  private readonly controlPlane: ControlPlaneStateStore;
   private readonly eventReader: AgentRunEventsReader;
   private readonly interactions: DelegationInteractionStore;
   private readonly runtimeReader: AgentRunRuntimeReader;
@@ -60,6 +62,7 @@ export class AgentRunsService {
     options: AgentRunsRuntimeOptions = {}
   ) {
     this.store = new DelegationRunStore(root);
+    this.controlPlane = new ControlPlaneStateStore(root);
     this.eventReader = new AgentRunEventsReader(sandbox);
     this.interactions = new DelegationInteractionStore(root);
     this.runtimeReader = new AgentRunRuntimeReader(root, options);
@@ -291,6 +294,7 @@ export class AgentRunsService {
     if (manifestVersion === 3 && resultMd) warnings.push("DELEGATION_V3_LEGACY_RESULT_IGNORED");
     const effectiveStatus: AgentRunEffectiveStatus = status?.status ?? record.runner.mode;
     const runner = publicAgentRunnerMetadata(record.runner, warnings);
+    const controlPlane = await this.readPublicControlPlane(record, warnings);
     const runtime = record.runner.mode === "queued"
       ? await this.runtimeReader.read(record, status, warnings)
       : undefined;
@@ -299,6 +303,7 @@ export class AgentRunsService {
         run_id: record.run_id,
         ...(status ? { revision: status.revision } : {}),
         ...(title ? { title } : {}),
+        ...controlPlane,
         manifest_version: manifestVersion,
         runner,
         effective_status: effectiveStatus,
@@ -321,6 +326,38 @@ export class AgentRunsService {
       ...(status ? { status } : {}),
       record
     };
+  }
+
+  private async readPublicControlPlane(
+    record: DelegationRunRecord,
+    warnings: string[]
+  ): Promise<Pick<AgentRunSummary, "thread_name" | "control_plane_status">> {
+    if (record.manifest.schema_version !== 3 || record.runner.mode !== "queued"
+      || record.runner.requested_runner !== "codex_app_server") return {};
+    try {
+      const state = await this.controlPlane.read(record.repo_id, record.run_id);
+      if (state === undefined || state.operation_id === null) return {};
+      if (state.resume_from_run_id !== record.runner.resume_from_run_id) {
+        warnings.push("AGENT_RUN_CONTROL_PLANE_STATE_INVALID");
+        return {};
+      }
+      const projection = state.last_external_status === null ? {} : { control_plane_status: state.last_external_status };
+      if (state.thread_name === undefined) return projection;
+      // The worker names a new thread before starting its first turn. A queued
+      // start request alone is not evidence that the named session exists.
+      if (state.resume_thread_id === undefined && ![
+        "started", "running", "first_message_received", "waiting_for_approval",
+        "waiting_for_user_input", "completed"
+      ].includes(state.last_external_status ?? "")) return projection;
+      if (sanitizeAgentRunScalar(state.thread_name, 200) !== state.thread_name) {
+        warnings.push("AGENT_RUN_THREAD_NAME_OMITTED");
+        return projection;
+      }
+      return { ...projection, thread_name: state.thread_name };
+    } catch {
+      warnings.push("AGENT_RUN_CONTROL_PLANE_STATE_INVALID");
+      return {};
+    }
   }
 
   private async readTrustedStatus(record: DelegationRunRecord, warnings: string[]): Promise<AgentRunnerStatus | undefined> {

@@ -23,6 +23,10 @@ export function renderDelegationPromptV3(input: {
     "",
     `Run ID: ${runId}`,
     `Task kind: ${task.task_kind}`,
+    ...(task.runner.resume_from_run_id === undefined ? [] : [
+      `Prior conversation: ${task.runner.resume_from_run_id}.`,
+      "Prior conversation is reference context only. This run has its own authorization, acceptance criteria, baseline and result path; do not reuse or edit an earlier run’s artifacts."
+    ]),
     "",
     ...renderFrame(task, productBinding),
     renderLineage(task),

@@ -9,11 +9,11 @@ $projectRoot = 'D:\ChatGPTCodexBridge\gpt-repo-mcp'
 
     RuntimePath = 'C:\Program Files\nodejs\node.exe'
 
-    RuntimeArguments = '"D:\ChatGPTCodexBridge\gpt-repo-mcp\node_modules\tsx\dist\cli.mjs" "D:\ChatGPTCodexBridge\gpt-repo-mcp\src\server.ts"'
+    RuntimeArguments = '--env-file="D:\ChatGPTCodexBridge\gpt-repo-mcp\.env" "D:\ChatGPTCodexBridge\gpt-repo-mcp\dist\server.js"'
 
     Port = 8787
 
-    Endpoint = 'http://127.0.0.1:8787/mcp'
+    Endpoint = 'http://127.0.0.1:8787/t/[token]/mcp'
 
     RuntimeDirectory = 'D:\ChatGPTCodexBridge\gpt-repo-mcp\.runtime'
 }

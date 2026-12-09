@@ -13,6 +13,7 @@ const scenario = scenarioFilePath && existsSync(scenarioFilePath)
   : process.env.FAKE_CONTROL_PLANE_SCENARIO || "valid";
 const executionMode = process.env.CODEX_MCP_EXECUTION_MODE;
 const launchLogPath = process.env.FAKE_CONTROL_PLANE_LAUNCH_LOG;
+const environmentLogPath = process.env.FAKE_CONTROL_PLANE_ENVIRONMENT_LOG;
 const callLogPath = process.env.FAKE_CONTROL_PLANE_CALL_LOG;
 const idempotencyStatePath = process.env.FAKE_CONTROL_PLANE_IDEMPOTENCY_STATE;
 const interruptMode = process.env.FAKE_CONTROL_PLANE_INTERRUPT_MODE;
@@ -27,6 +28,15 @@ let operationSequence = durableIdempotency.operationSequence;
 let lostAckEmitted = durableIdempotency.lostAckEmitted;
 
 if (launchLogPath) appendFileSync(launchLogPath, `${process.pid}\n`, "utf8");
+if (environmentLogPath) {
+  const environment = {
+    executionMode,
+    permissionMode: process.env.CODEX_MCP_PERMISSION_MODE ?? null,
+    logPath: process.env.CODEX_CONTROL_PLANE_MCP_LOG ?? null,
+    instructionsFile: process.env.CODEX_MCP_INSTRUCTIONS_FILE ?? null
+  };
+  writeFileSync(environmentLogPath, `${JSON.stringify(environment)}\n`, "utf8");
+}
 
 const stableTools = [
   "codex_health_summary",
@@ -85,15 +95,15 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
         return toolError("INVALID_ARGUMENT", "Preflight translation was invalid.");
       }
       if (scenario === "preflight-not-ready" || scenario === "degraded-preflight-not-ready") {
-        return toolSuccess({
+        return { ...toolSuccess({
           ok: false,
           status: "failed",
           cwd: args.cwd,
           projectId: "canonical-project",
-          checks: [{ name: "allowed_root", status: "error", message: "Repository is not ready." }],
+          checks: [{ name: "account", status: "error", message: "Codex account is not authenticated." }],
           nextRecommendedAction: "repair_repository",
           pollRecommended: false
-        });
+        }), isError: true };
       }
       if (scenario === "preflight-redacted-cwd") {
         return toolSuccess({
@@ -151,6 +161,9 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
         return toolSuccess(malformed);
       }
       const operation = operations.get(args.operation_id) || operationFromCallLog(args.operation_id);
+      if (["resume-completed", "resume-lost-ack"].includes(scenario) && operation.operationId === "operation-1") {
+        return toolSuccess(operationWithStatus({ ...operation, threadId: "thread-resume", chatId: "thread-resume", turnId: "turn-source" }, "completed"));
+      }
       if (scenario === "status-client-request-mismatch") {
         return toolSuccess({ ...operation, clientRequestId: "gpt-repo:foreign:2026-08-28T140000Z-foreign" });
       }
@@ -221,16 +234,22 @@ function submit(args) {
   const allowedKeys = new Set([
     "operation_type",
     "thread_mode",
+    "chat_id",
     "client_request_id",
     "project_id",
     "cwd",
     "agent_id",
-    "message"
+    "title",
+    "message",
+    "model",
+    "reasoning_effort"
   ]);
   if (Object.keys(args).some((key) => !allowedKeys.has(key))) {
     return toolError("INVALID_ARGUMENT", "Submit contained unrestricted arguments.");
   }
-  if (args.operation_type !== "start_chat" || args.thread_mode !== "new_thread") {
+  const resume = args.operation_type === "send_message" && args.thread_mode === "continue_thread" && typeof args.chat_id === "string";
+  const newThread = args.operation_type === "start_chat" && args.thread_mode === "new_thread" && args.chat_id === undefined;
+  if ((resume && args.title !== undefined) || (args.title !== undefined && typeof args.title !== "string") || (!resume && !newThread)) {
     return toolError("INVALID_ARGUMENT", "Submit operation semantics were invalid.");
   }
   if (args.project_id !== args.cwd || typeof args.project_id !== "string") {
@@ -252,6 +271,7 @@ function submit(args) {
   if (!operation) {
     operationSequence += 1;
     operation = validOperation(`operation-${operationSequence}`, identity);
+    if (resume) Object.assign(operation, { operationType: "send_message", threadId: args.chat_id, chatId: args.chat_id });
     if (scenario === "malformed-submit") delete operation.clientRequestId;
     if (scenario === "submit-project-mismatch" || scenario === "submit-lost-ack-project-mismatch") {
       operation.projectId = "foreign-project";
@@ -259,7 +279,7 @@ function submit(args) {
     operations.set(operation.operationId, operation);
     writeDurableIdempotencyState();
   }
-  if (lostAckScenario(scenario) && !lostAckEmitted) {
+  if ((lostAckScenario(scenario) || (scenario === "resume-lost-ack" && resume)) && !lostAckEmitted) {
     lostAckEmitted = true;
     writeDurableIdempotencyState();
     process.exit(23);

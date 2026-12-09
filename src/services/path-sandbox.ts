@@ -1,6 +1,6 @@
+import type { Stats } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
-import { join, relative, resolve, sep } from "node:path";
-import { posix } from "node:path";
+import { isAbsolute, join, posix, relative, sep } from "node:path";
 import { isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { normalizeRepoPath } from "./ignore-engine.js";
@@ -13,7 +13,7 @@ export type BoundaryClassification =
 export class PathSandbox {
   constructor(private readonly root: string) {}
 
-  async resolve(repoPath: string): Promise<{ repoPath: string; absolutePath: string; stat: Awaited<ReturnType<typeof lstat>> }> {
+  async resolve(repoPath: string): Promise<{ repoPath: string; absolutePath: string; stat: Stats }> {
     const normalized = validateRepoPath(repoPath);
     if (isDelegationControlArtifact(normalized)) {
       throw internalArtifactBlocked();
@@ -25,7 +25,7 @@ export class PathSandbox {
       lstat(absolutePath)
     ]);
 
-    if (!isWithin(rootReal, targetReal)) {
+    if (!isPathWithinRoot(rootReal, targetReal)) {
       throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", `Path escapes approved repository: ${normalized}`);
     }
     const realRepoPath = normalizeRepoPath(relative(rootReal, targetReal));
@@ -78,7 +78,7 @@ export function validateRepoPath(repoPath: string): string {
   return normalized === "." ? "." : normalized.replace(/^\.\//, "");
 }
 
-function isWithin(rootPath: string, targetPath: string): boolean {
-  const rel = relative(resolve(rootPath), resolve(targetPath));
-  return rel === "" || (!rel.startsWith("..") && !rel.includes(`..${sep}`));
+export function isPathWithinRoot(rootPath: string, targetPath: string): boolean {
+  const rel = relative(rootPath, targetPath);
+  return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`);
 }

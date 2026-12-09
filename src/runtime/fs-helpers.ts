@@ -1,15 +1,22 @@
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
 export async function atomicWriteJson(path: string, value: unknown): Promise<void> {
   await atomicWriteFile(path, Buffer.from(`${JSON.stringify(value, null, 2)}\n`, "utf8"));
 }
 
-export async function atomicWriteFile(path: string, content: Buffer | string): Promise<void> {
+export async function atomicWriteFile(path: string, content: Buffer | string, existingMode?: number): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   const tempPath = `${path}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   try {
-    await writeFile(tempPath, content);
+    if (existingMode !== undefined && process.platform !== "win32") {
+      const mode = existingMode & 0o777;
+      await writeFile(tempPath, content, { mode });
+      // Preserve the original rwx bits even under a stricter process umask.
+      await chmod(tempPath, mode);
+    } else {
+      await writeFile(tempPath, content);
+    }
     await rename(tempPath, path);
   } catch (error) {
     await rm(tempPath, { force: true }).catch(() => undefined);

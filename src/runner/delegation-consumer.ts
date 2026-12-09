@@ -1,6 +1,7 @@
 import { hostname } from "node:os";
 import {
   AgentRunnerAttemptSchema,
+  TERMINAL_RUNNER_STATUSES,
   type AgentRunnerAttempt,
   type AgentRunnerControlPlaneProjection,
   type AgentRunnerControlPlaneState,
@@ -22,6 +23,7 @@ import {
   type CancelIntentRecord
 } from "../delegation/cancel-intent-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
+import { readResumeSourceBinding } from "../delegation/resume-source.js";
 import { DelegationInteractionStore } from "../delegation/interaction-store.js";
 import {
   DelegationRunStore,
@@ -45,6 +47,7 @@ import {
 } from "../delegation/runtime-accounting.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { RootRegistry } from "../services/root-registry.js";
 import { AgentRunRuntimeReader } from "../services/agent-run-runtime-reader.js";
 import { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
@@ -174,16 +177,6 @@ export type DelegationConsumerOptions = {
   now?: () => Date;
 };
 
-const TERMINAL_STATUSES = new Set<AgentRunnerStatus["status"]>([
-  "completed",
-  "failed",
-  "blocked_policy",
-  "blocked_verification",
-  "timed_out",
-  "canceled",
-  "committed"
-]);
-
 /**
  * Longest part of an upstream polling recommendation that may pass without
  * re-running the caller's idle hook. Slicing keeps a lease heartbeat, and the
@@ -199,6 +192,8 @@ type SubmittedOperationBinding = {
   operationId: string;
   clientRequestId: string;
   projectId: string;
+  operationType: AgentRunnerControlPlaneState["operation_type"];
+  resumeThreadId?: string;
   completionRecorded: boolean;
 };
 
@@ -280,7 +275,7 @@ export class DelegationConsumer {
         const observed = await this.readSelectedStatus(selected, true);
         const observedStatus = observed.existingStatus;
         if (observedStatus !== undefined && observedStatus.status !== "pending") {
-          if (TERMINAL_STATUSES.has(observedStatus.status)) {
+          if (TERMINAL_RUNNER_STATUSES.has(observedStatus.status)) {
             throw policyBlocked(
               "terminal_status",
               "Delegation run cannot be claimed because its existing runner status is terminal."
@@ -296,7 +291,7 @@ export class DelegationConsumer {
       const current = await this.readSelectedStatus(selected, true);
       const existingStatus = current.existingStatus;
       if (existingStatus !== undefined && existingStatus.status !== "pending") {
-        if (TERMINAL_STATUSES.has(existingStatus.status)) {
+        if (TERMINAL_RUNNER_STATUSES.has(existingStatus.status)) {
           throw policyBlocked(
             "terminal_status",
             "Delegation run cannot be claimed because its existing runner status is terminal."
@@ -340,7 +335,7 @@ export class DelegationConsumer {
     const current = await this.readSelectedStatus(selected, true);
     const existingStatus = current.existingStatus;
     if (existingStatus === undefined || existingStatus.status !== "claimed") {
-      if (existingStatus !== undefined && TERMINAL_STATUSES.has(existingStatus.status)) {
+      if (existingStatus !== undefined && TERMINAL_RUNNER_STATUSES.has(existingStatus.status)) {
         throw policyBlocked(
           "terminal_status",
           "Delegation run cannot be submitted because its existing runner status is terminal."
@@ -366,7 +361,7 @@ export class DelegationConsumer {
           "Delegation submission reconciliation requires an existing claimed or active runner state."
         );
       }
-      if (TERMINAL_STATUSES.has(existingStatus.status)) {
+      if (TERMINAL_RUNNER_STATUSES.has(existingStatus.status)) {
         throw policyBlocked("terminal_status", "Delegation run is not eligible for submission reconciliation.");
       }
       if (!["claimed", "running", "awaiting_input"].includes(existingStatus.status)) {
@@ -397,7 +392,7 @@ export class DelegationConsumer {
         // encounter a foreign lease. This read only classifies the failure;
         // no lifecycle or recovery mutation is permitted without ownership.
         const observed = await this.readSelectedStatus(selected, true).catch(() => undefined);
-        if (observed?.existingStatus !== undefined && TERMINAL_STATUSES.has(observed.existingStatus.status)) {
+        if (observed?.existingStatus !== undefined && TERMINAL_RUNNER_STATUSES.has(observed.existingStatus.status)) {
           throw policyBlocked("terminal_status", "Delegation run is not eligible for submission reconciliation.");
         }
       }
@@ -462,7 +457,7 @@ export class DelegationConsumer {
 
     const owned = await this.selectOwnedForSingleRun(input);
     const status = owned.existingStatus;
-    if (status === undefined || TERMINAL_STATUSES.has(status.status)) return undefined;
+    if (status === undefined || TERMINAL_RUNNER_STATUSES.has(status.status)) return undefined;
     return await this.applyLifecycleStatus(
       {
         repoId: owned.repoId,
@@ -650,7 +645,7 @@ export class DelegationConsumer {
     const adapter = this.createAdapter(context);
     try {
       await connectHealthyAdapter(adapter);
-      const operation = await readBoundOperation(adapter, context.binding);
+      const operation = await this.readAndCacheOperation(adapter, context);
       return !TERMINAL_OPERATION_STATUSES.has(operation.status);
     } finally {
       await adapter.close();
@@ -666,6 +661,7 @@ export class DelegationConsumer {
     const stateStore = new ControlPlaneStateStore(selected.root);
     const attemptStore = this.attemptsFor(selected.root);
     let state = await stateStore.read(selected.repoId, selected.runId);
+    if (state !== undefined) assertSubmissionMode(selected, state);
     const attempt = await attemptStore.read(selected.repoId, selected.runId);
     if (attempt !== undefined) {
       assertStartAttempt(attempt, selected.repoId, selected.runId);
@@ -701,9 +697,13 @@ export class DelegationConsumer {
     // plane. This leaves a validated checkpoint even if health/preflight or
     // the subsequent submit call fails.
     if (state === undefined && allowSubmit) {
+      const manifest = selected.run.manifest;
       state = await stateStore.create({
         repo_id: selected.repoId,
-        run_id: selected.runId
+        run_id: selected.runId,
+        ...(selected.run.runner.resume_from_run_id === undefined
+          ? { thread_name: generatedThreadName(manifest.schema_version === 3 ? manifest.title : undefined, selected.runId) }
+          : { resume_from_run_id: selected.run.runner.resume_from_run_id })
       });
     }
 
@@ -720,11 +720,16 @@ export class DelegationConsumer {
 
         const binding = bindingFromState(state, expectedProjectId);
         const operation = await readBoundOperation(adapter, binding);
+        if (state.project_id === null || state.last_external_status !== operation.status) {
+          await this.refreshOwnedLease(selected);
+          state = await stateStore.update(state.repo_id, state.run_id, {
+            operation_id: operation.operationId,
+            project_id: operation.projectId,
+            last_external_status: operation.status
+          });
+        }
         await this.settleRecoveryEpisode(selected, operation.status);
         const guidance = guidanceWarning(operation.nextRecommendedAction);
-        state = await updateControlPlaneState(stateStore, state, {
-          ...(state.project_id === null ? { project_id: operation.projectId } : {})
-        });
         await attemptStore.settleStart(
           selected.repoId,
           selected.runId,
@@ -738,13 +743,6 @@ export class DelegationConsumer {
           ? undefined
           : await this.attemptStopIntent(selected, binding, adapter);
         const reconciled = await this.convergeLocalSubmission(selected, status, operation, adapter);
-        const latestState = await stateStore.read(selected.repoId, selected.runId);
-        if (latestState !== undefined && latestState.last_external_status !== operation.status) {
-          await this.refreshOwnedLeaseForObservation(reconciled);
-          await updateControlPlaneState(stateStore, latestState, {
-            last_external_status: operation.status
-          });
-        }
         const warnings = (stopped?.state === "unresolved" ? [CANCEL_UNRESOLVED_WARNING] : [])
           .concat(guidance === undefined ? [] : [guidance]);
         return warnings.length === 0 ? reconciled : { ...reconciled, warnings };
@@ -758,14 +756,40 @@ export class DelegationConsumer {
       if (state === undefined) {
         throw controlPlaneBindingMissing();
       }
+      if (state.resume_from_run_id !== undefined) {
+        if (state.resume_thread_id === undefined) {
+          const source = await readResumeSourceBinding(selected.root, selected.repoId, selected.runId, state.resume_from_run_id);
+          const prior = await readBoundOperation(adapter, bindingFromState(source));
+          if (prior.status !== "completed" || prior.threadId === null || prior.projectId !== preflight.projectId) {
+            throw policyBlocked("invalid_resume_source", "The source operation must be completed and have a matching resumable Codex thread.");
+          }
+          // Checkpoint the exact target before submission. Lost acknowledgments
+          // retry the same operation request and thread, never a new thread.
+          state = await stateStore.update({
+            repo_id: selected.repoId,
+            run_id: selected.runId,
+            project_id: preflight.projectId,
+            resume_thread_id: prior.threadId,
+            ...(source.thread_name === undefined ? {} : { thread_name: source.thread_name })
+          });
+        }
+        if (state.project_id !== preflight.projectId || state.resume_thread_id === undefined) {
+          throw controlPlaneResponseInvalid("project_identity");
+        }
+      }
       await attemptStore.beginStart(
         selected.repoId,
         selected.runId,
         status.started_at ?? undefined
       );
 
-      const operation = await adapter.submit(selected.runId);
-      assertSubmittedOperation(operation, selected.repoId, selected.runId, preflight.projectId);
+      const operation = await adapter.submit(selected.runId, {
+        resumeThreadId: state.resume_thread_id,
+        threadName: state.thread_name,
+        model: selected.run.runner.model,
+        reasoning_effort: selected.run.runner.reasoning_effort
+      });
+      assertSubmittedOperation(operation, selected.repoId, selected.runId, preflight.projectId, state);
       // The upstream answered with the operation it created, which is exactly
       // the evidence a recovery episode was waiting for.
       await this.settleRecoveryEpisode(selected, operation.status);
@@ -911,7 +935,7 @@ export class DelegationConsumer {
     const adapter = this.createAdapter(context);
     try {
       await connectHealthyAdapter(adapter);
-      const operation = await readBoundOperation(adapter, context.binding);
+      const operation = await this.readAndCacheOperation(adapter, context);
       return await this.projectWaitingForUserInput(
         buildSubmittedObservation(context.selected, context.status, operation),
         adapter
@@ -1037,7 +1061,7 @@ export class DelegationConsumer {
     });
     try {
       await connectHealthyAdapter(adapter);
-      let operation = await readBoundOperation(adapter, context.binding);
+      let operation = await this.readAndCacheOperation(adapter, context);
       let observed = buildSubmittedObservation(context.selected, context.status, operation);
       let acknowledged = delivery.state === "acknowledged" || delivery.state === "consumed";
 
@@ -1092,6 +1116,7 @@ export class DelegationConsumer {
         // Keep the authoritative answer acknowledgement; the next invocation
         // will reconcile the operation without issuing a replacement answer.
       }
+      await this.cacheExternalStatus(context.selected, operation);
 
       const consumed = await this.persistConsumedReply(
         observed,
@@ -1125,7 +1150,7 @@ export class DelegationConsumer {
     const adapter = this.createAdapter(context);
     try {
       await connectHealthyAdapter(adapter);
-      const operation = await readBoundOperation(adapter, context.binding);
+      const operation = await this.readAndCacheOperation(adapter, context);
       return (await this.mapObservedOperation(
         buildSubmittedObservation(context.selected, context.status, operation),
         adapter
@@ -1153,7 +1178,7 @@ export class DelegationConsumer {
 
     try {
       await connectHealthyAdapter(adapter);
-      operation = await readBoundOperation(adapter, context.binding);
+      operation = await this.readAndCacheOperation(adapter, context);
       await this.settleRecoveryEpisode(context.selected, operation.status);
       guidance = guidanceWarning(operation.nextRecommendedAction) ?? guidance;
       observations += 1;
@@ -1228,7 +1253,7 @@ export class DelegationConsumer {
           return finish("runtime_budget_exhausted");
         }
 
-        operation = await readBoundOperation(adapter, context.binding);
+        operation = await this.readAndCacheOperation(adapter, context);
         await this.settleRecoveryEpisode(context.selected, operation.status);
         guidance = guidanceWarning(operation.nextRecommendedAction) ?? guidance;
         observations += 1;
@@ -1264,6 +1289,7 @@ export class DelegationConsumer {
 
     const selected = await this.select(input);
     const persisted = await new ControlPlaneStateStore(selected.root).read(selected.repoId, selected.runId);
+    if (persisted !== undefined) assertSubmissionMode(selected, persisted);
     const binding = persisted === undefined || persisted.operation_id === null
       ? this.submittedOperationBindings.get(key)
       : bindingFromState(persisted);
@@ -1933,24 +1959,19 @@ export class DelegationConsumer {
         if (observed.status.status === "awaiting_input") {
           throw awaitingInputRecoveryInvalid("operation_status_regression");
         }
-        await this.cacheExternalStatus(observed);
         return { observed };
       case "started":
       case "running":
       case "first_message_received":
         if (observed.status.status === "awaiting_input") {
           const resumed = await this.mapAwaitingInputToRunning(observed);
-          await this.cacheExternalStatus(resumed);
           return { observed: resumed };
         }
-        await this.cacheExternalStatus(observed);
         return { observed };
       case "waiting_for_approval":
         throw pendingInteractionProjectionInvalid("unsupported_type");
       case "waiting_for_user_input": {
         const mapped = await this.projectWaitingForUserInput(observed, adapter);
-        await this.refreshOwnedLeaseForObservation(mapped);
-        await this.cacheExternalStatus(mapped);
         return { observed: mapped, stopReason: "awaiting_input" };
       }
       case "failed":
@@ -1959,7 +1980,6 @@ export class DelegationConsumer {
       case "unknown_after_app_server_exit":
         {
           const mapped = await this.mapObservedLifecycle(observed, "failed", "failed");
-          await this.cacheExternalStatus(mapped);
           return { observed: mapped, stopReason: "failed" };
         }
       case "interrupted": {
@@ -1969,14 +1989,12 @@ export class DelegationConsumer {
         const intent = await this.loadStopIntent(observed.repoId, observed.runId);
         const statusValue = intent === undefined ? "canceled" : STOP_INTENT_STATUS[intent.reason];
         const mapped = await this.mapObservedLifecycle(observed, statusValue, statusValue);
-        await this.cacheExternalStatus(mapped);
         return { observed: mapped, stopReason: "canceled" };
       }
       case "cancelled":
       case "canceled":
         {
           const mapped = await this.mapObservedLifecycle(observed, "canceled", "canceled");
-          await this.cacheExternalStatus(mapped);
           return { observed: mapped, stopReason: "canceled" };
         }
       case "completed": {
@@ -1984,8 +2002,6 @@ export class DelegationConsumer {
         const reconciled = recoveringWaiting
           ? await this.mapAwaitingInputToRunning(observed, false)
           : observed;
-        if (recoveringWaiting) await this.refreshOwnedLeaseForObservation(reconciled);
-        await this.cacheExternalStatus(reconciled);
         const binding = this.submittedOperationBindings.get(ownershipKey(reconciled.repoId, reconciled.runId))!;
         if (binding.completionRecorded) {
           return { observed: reconciled, stopReason: "completed_observed" };
@@ -2019,14 +2035,28 @@ export class DelegationConsumer {
     }
   }
 
-  /** Keep only the bounded upstream observation cache current; local lifecycle
-   * status remains authoritative and is mapped separately below. */
-  private async cacheExternalStatus(observed: SubmittedDelegationRun): Promise<void> {
-    const store = new ControlPlaneStateStore(observed.root);
-    const current = await store.read(observed.repoId, observed.runId);
-    if (current === undefined || current.operation_id !== observed.operation.operationId) return;
-    await updateControlPlaneState(store, current, {
-      last_external_status: observed.operation.status
+  private async readAndCacheOperation(
+    adapter: CodexControlPlaneAdapter,
+    context: SubmittedObservationContext
+  ): Promise<ControlPlaneOperation> {
+    const operation = await readBoundOperation(adapter, context.binding);
+    await this.cacheExternalStatus(context.selected, operation);
+    return operation;
+  }
+
+  /** Record the identity-checked observation before local lifecycle or artifact processing. */
+  private async cacheExternalStatus(
+    selected: EligibleDelegationRun,
+    operation: ControlPlaneOperation
+  ): Promise<void> {
+    const store = new ControlPlaneStateStore(selected.root);
+    const current = await store.read(selected.repoId, selected.runId);
+    if (current === undefined || current.operation_id !== operation.operationId
+      || current.last_external_status === operation.status) return;
+    await this.refreshOwnedLease(selected);
+    await store.update(selected.repoId, selected.runId, {
+      operation_id: operation.operationId,
+      last_external_status: operation.status
     });
   }
 
@@ -2055,7 +2085,7 @@ export class DelegationConsumer {
     eventType: LifecycleEventType
   ): Promise<AgentRunnerStatus> {
     const store = new DelegationRunStore(subject.root);
-    if (TERMINAL_STATUSES.has(subject.status.status)) return subject.status;
+    if (TERMINAL_RUNNER_STATUSES.has(subject.status.status)) return subject.status;
     if (subject.status.status === statusValue) {
       if (subject.status.status === "awaiting_input") await this.refreshOwnedLease(subject);
       await store.appendEventIfAbsent({
@@ -2232,7 +2262,7 @@ export class DelegationConsumer {
         selected.run as DelegationV3RunRecord,
         existingStatus
       );
-      if (TERMINAL_STATUSES.has(existingStatus.status) && !allowTerminal) {
+      if (TERMINAL_RUNNER_STATUSES.has(existingStatus.status) && !allowTerminal) {
         throw policyBlocked(
           "terminal_status",
           "Delegation run cannot be selected because its existing runner status is terminal."
@@ -2513,39 +2543,12 @@ async function connectHealthyAdapter(adapter: CodexControlPlaneAdapter): Promise
 async function readReadyPreflight(adapter: CodexControlPlaneAdapter) {
   const preflight = await adapter.preflight();
   if (!preflight.ok || !["ok", "ready", "warning"].includes(preflight.status)) {
-    throw controlPlaneCallFailed("preflight", "Codex control-plane repository preflight is not ready.");
+    const accountBlocked = preflight.checks.some(({ name, status }) => name === "account" && status === "error");
+    throw controlPlaneCallFailed("preflight", accountBlocked
+      ? "Codex control-plane repository preflight is not ready: Codex account is not authenticated."
+      : "Codex control-plane repository preflight is not ready.");
   }
   return preflight;
-}
-
-async function updateControlPlaneState(
-  store: ControlPlaneStateStore,
-  current: AgentRunnerControlPlaneState,
-  patch: {
-    operation_id?: string | null;
-    project_id?: string | null;
-    last_external_status?: ControlPlaneOperation["status"] | null;
-  }
-): Promise<AgentRunnerControlPlaneState> {
-  const operationId = patch.operation_id === undefined ? current.operation_id : patch.operation_id;
-  const projectId = patch.project_id === undefined ? current.project_id : patch.project_id;
-  const lastExternalStatus = patch.last_external_status === undefined
-    ? current.last_external_status
-    : patch.last_external_status;
-  if (
-    operationId === current.operation_id
-    && projectId === current.project_id
-    && lastExternalStatus === current.last_external_status
-  ) {
-    return current;
-  }
-  return store.update({
-    repo_id: current.repo_id,
-    run_id: current.run_id,
-    operation_id: operationId,
-    project_id: projectId,
-    last_external_status: lastExternalStatus
-  });
 }
 
 function bindingFromState(
@@ -2560,19 +2563,38 @@ function bindingFromState(
     operationId: state.operation_id,
     clientRequestId: state.client_request_id,
     projectId,
+    operationType: state.operation_type,
+    ...(state.resume_thread_id === undefined ? {} : { resumeThreadId: state.resume_thread_id }),
     completionRecorded: false
   };
+}
+
+function generatedThreadName(title: string | undefined, runId: string): string {
+  // eslint-disable-next-line no-control-regex -- Display a single-line title without any control characters.
+  const safeTitle = redactSensitiveText(title ?? "").replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 160);
+  const timestamp = runId.slice(0, 10) + " " + runId.slice(11, 13) + ":" + runId.slice(13, 15) + ":" + runId.slice(15, 17) + "Z";
+  return (safeTitle || "Delegation task") + " [" + timestamp + "]";
+}
+
+function assertSubmissionMode(selected: EligibleDelegationRun, state: AgentRunnerControlPlaneState): void {
+  const source = selected.run.runner.resume_from_run_id;
+  if (state.resume_from_run_id !== source
+    || state.operation_type !== (source === undefined ? "start_chat" : "send_message")) {
+    throw controlPlaneOperationIdentityInvalid();
+  }
 }
 
 function assertSubmittedOperation(
   operation: ControlPlaneOperation,
   repoId: string,
   runId: string,
-  projectId: string
+  projectId: string,
+  state: AgentRunnerControlPlaneState
 ): asserts operation is ControlPlaneOperation & { projectId: string } {
   if (
     operation.clientRequestId !== `gpt-repo:${repoId}:${runId}`
-    || operation.operationType !== "start_chat"
+    || operation.operationType !== state.operation_type
+    || (state.resume_thread_id !== undefined && operation.threadId !== state.resume_thread_id)
     || operation.operationId.length === 0
     || operation.projectId === null
     || operation.projectId !== projectId
@@ -2607,7 +2629,8 @@ async function readBoundOperation(
   const operation = await adapter.getStatus(binding.operationId);
   if (
     operation.clientRequestId !== binding.clientRequestId
-    || operation.operationType !== "start_chat"
+    || operation.operationType !== binding.operationType
+    || (binding.resumeThreadId !== undefined && operation.threadId !== binding.resumeThreadId)
     || operation.projectId === null
     || operation.projectId !== binding.projectId
   ) {

@@ -83,6 +83,9 @@ export async function resolveRunnerStartup(source: RunnerStartupSource): Promise
     if (isNotFoundError(error)) {
       return { enabled: false, reason: "missing_configuration", configPath };
     }
+    if (error instanceof Error && "code" in error && (error.code === "EACCES" || error.code === "EPERM")) {
+      throw invalidConfiguration("config", "permission_denied");
+    }
     throw invalidConfiguration("config", error instanceof SyntaxError ? "invalid_json" : "unreadable_config");
   }
 

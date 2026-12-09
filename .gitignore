@@ -6,6 +6,9 @@
 .chatgpt/backlog/*.local.md
 .codex/
 
+# Codex local config
+.codex/config.toml
+
 # Dependencies
 node_modules/
 
@@ -31,6 +34,7 @@ playwright-report/
 config.local.json
 *.local.json
 *.local.json.*
+secrets*
 *secrets
 
 # OS and editor files

@@ -8,6 +8,7 @@ import type { ProductContract } from "../src/contracts/product-contract.contract
 import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
 import { AgentRunnerStatusSchema } from "../src/delegation/artifact-contracts.js";
+import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationRunStore as AgentRunnerRunStore } from "../src/delegation/run-store.js";
 import { parseCodexRunManifest } from "../src/services/codex-run-manifest.js";
 import {
@@ -184,6 +185,57 @@ describe("DelegationV3TaskService", () => {
     });
     expect(agentRun.run).not.toHaveProperty("legacy_result_path");
     expect(agentRun.run?.result_presence).not.toHaveProperty("legacy_result_md");
+  });
+
+  test("persists queued Codex model settings in the task manifest", async () => {
+    const fixture = await repoFixture(true);
+    const runner = {
+      mode: "queued",
+      requested_runner: "codex_app_server",
+      model: "provider/custom-model",
+      reasoning_effort: "high"
+    } as const;
+    const result = await taskService(fixture.root).write({ ...technicalTask(), runner });
+
+    const manifest = JSON.parse(await readFile(join(fixture.root, result.manifest_path), "utf8"));
+    expect(manifest.task.runner).toEqual(runner);
+    expect((await new AgentRunnerRunStore(fixture.root).readRun(result.run_id)).runner).toEqual(runner);
+  });
+
+  test("prepares and writes a continuation without requiring a successful local verdict or cached completion", async () => {
+    const fixture = await repoFixture(true);
+    const service = taskService(fixture.root);
+    const runner = { mode: "queued", requested_runner: "codex_app_server" } as const;
+    const source = await service.write({ ...technicalTask(), runner });
+    const repoId = "fixture";
+    const store = new AgentRunnerRunStore(fixture.root);
+    await store.writeStatus({
+      manifest_version: 3,
+      review_requirement: source.review_requirement,
+      repo_id: repoId,
+      run_id: source.run_id,
+      runner: "codex_app_server",
+      status: "blocked_verification",
+      completed_at: FIXED_NOW.toISOString(),
+      prompt_path: source.prompt_path,
+      result_json_path: source.result_json_path,
+      result_found: true,
+      validation: { status: "failed" },
+      commit: { attempted: false, allowed: false, status: "skipped" }
+    });
+    await new ControlPlaneStateStore(fixture.root).create({
+      repo_id: repoId, run_id: source.run_id, operation_id: "prior-operation",
+      project_id: "fixture-project", last_external_status: "running"
+    });
+
+    const task = {
+      ...technicalTask(),
+      title: "Continue the existing session",
+      runner: { ...runner, resume_from_run_id: source.run_id }
+    };
+    await expect(service.prepare(task)).resolves.toMatchObject({ schema_version: 3 });
+    const written = await service.write(task);
+    expect((await store.readRun(written.run_id)).runner.resume_from_run_id).toBe(source.run_id);
   });
 
   test("dry-run returns metadata without writing task artifacts", async () => {

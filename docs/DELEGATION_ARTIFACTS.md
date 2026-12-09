@@ -52,6 +52,9 @@ The current v3 contract uses:
 | `RESULT.json` | Implementation-agent evidence for changed files, connected work, technical criteria, and product criteria. |
 | `review.json` | Server-written qualitative attestation bound to the reviewed repository state. |
 
+The local Runner reads up to 128 KiB for `RESULT.json`. Its nonblank
+`summary` does not have a separate character limit.
+
 Compatible external workers may also produce bounded lifecycle, event, and
 structured interaction artifacts. These files are protocol inputs, not an
 execution API: MCP tools never use them to launch, resume, configure, or cancel
@@ -179,3 +182,42 @@ For task payloads and operational examples, see
 [Write Workflows](WRITE_WORKFLOWS.md). For tool inputs and outputs, see
 [Tool Surface](TOOL_SURFACE.md). For service and authority boundaries, see
 [Architecture](ARCHITECTURE.md).
+
+## Explicit Codex session continuation
+
+A new Delegation v3 task may opt into continuing the thread of a terminal
+Codex app-server run in the same approved repository, even if local
+verification did not pass. In the new task's runner object, set:
+
+```json
+{
+  "mode": "queued",
+  "requested_runner": "codex_app_server",
+  "resume_from_run_id": "2026-09-19T072934Z-prior-run"
+}
+```
+
+Use `repo_agent_runs` to identify the prior run. This is optional;
+omitting the field preserves the new-thread behavior. The task must still
+supply the full current authorization and acceptance contract. The prior run
+must have a durable control-plane operation binding. Before submitting, the
+runner asks the control plane to verify that operation completed and resolve
+its thread, independently of the cached status or local acceptance verdict.
+It checkpoints the exact target and uses `send_message` with
+`continue_thread` on a new operation and a new run ID. A missing source, an
+incomplete or failed upstream operation, a foreign project, or a mismatched
+thread is an explicit failure, never a fallback to a new thread. Automatically
+generated corrective or scope-amendment tasks do
+not implicitly inherit this opt-in. A resumed conversation does not reopen a
+terminal run or restore an interrupted turn. The upstream Codex history and
+control-plane database must remain available across process restarts.
+
+New Codex threads are assigned a human-readable name from the task title and
+UTC run timestamp, e.g. `SQLite migration [2026-07-13 10:00:00Z]`. The runner
+passes this name as the upstream `start_chat` title and retains it in its
+private checkpoint. `repo_agent_runs` returns the optional `thread_name` in
+both list and detail results once the named thread is known to exist. Select
+that name in the local `codex resume` picker. Continuations retain the original
+creation name; they do not rename the thread. Existing runs without a recorded
+name omit the field. Manual renaming in Codex is not synchronized back into
+this creation-name record. No raw upstream thread id is exposed.

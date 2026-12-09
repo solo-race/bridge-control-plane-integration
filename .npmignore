@@ -1,9 +1,15 @@
 .chatgpt/
 config.local.json
 *.local.json
+*.local.json.*
 .env
 .env.*
 !.env.example
+secrets*
+.runtime/
+.tmp/
+.codex/config.toml
+docs/plans-local-runtime/*.code-workspace
 .DS_Store
 coverage/
 test-results/
