@@ -1,6 +1,6 @@
 # MCP HTTP 传输迁移：Ubuntu 验收交接
 
-`feat/mcp-transport-migration` 在手机现有 checkout 上开发和提交。当前 Ubuntu 全套检查和本地 MCP Inspector 已通过。实际连接ChatGPT的验收已经进行，但未闭合。不合并、不部署。
+以下记录覆盖 `feat/mcp-transport-migration` 的开发和验收。HTTP 现在默认使用 `stateless`；显式设置 `GPT_REPO_HTTP_MODE=stateful` 可回退。旧验收操作按其测试提交记录，不代表正式 Ubuntu 服务已切换。
 
 ## ChatGPT 验收结果（2026-12-05）
 
@@ -59,7 +59,7 @@ MCP Inspector CLI 2.17.0 通过 loopback 连接一次性只读仓库。以下三
 
 Inspector 在 stateful 模式强制发出的现代 `server/discover` 仍返回 HTTP 400。自动化测试另外覆盖了旧会话在重启后失效、现代请求无需先发现即可调用；这些不是 ChatGPT 实机结果。
 
-本轮未使用已获批准的隔离入口与测试连接器，真实 ChatGPT 的握手版本、会话头、工具数量和重启行为仍待验证。确认测试入口和连接器后，按下文第 3–5 步验收；此前不更改默认模式。
+本轮未使用已获批准的隔离入口与测试连接器，真实 ChatGPT 的握手版本、会话头、工具数量和重启行为仍待验证。该阶段后续的 ChatGPT 测试结果见上节。
 
 ### 传输复核后的回归验证
 
@@ -69,8 +69,8 @@ Inspector 在 stateful 模式强制发出的现代 `server/discover` 仍返回 H
 
 ## 配置和协议范围
 
-- `GPT_REPO_HTTP_MODE=stateful`（或不设置）仍为原默认：`initialize → notifications/initialized → tools/list → tools/call`，后续请求使用返回的 `Mcp-Session-Id`。重启后旧 ID 失效；本桥返回 HTTP 400，客户端应丢弃旧 ID 并显式重新初始化。
-- `GPT_REPO_HTTP_MODE=stateless` 启用新 HTTP handler。同一 MCP URL 支持旧握手（无会话 ID）和合成验证的 `2026-07-28` 协议。现代请求可无会话地调用 `server/discover`，也可直接 `tools/list` / `tools/call`；不要求先发现。现代请求要按规范携带 `params._meta` 与 `MCP-Protocol-Version`、`Mcp-Method`，调用还需 `Mcp-Name`。不支持版本返回 HTTP 400 / `-32022`，头与正文版本不一致返回 HTTP 400 / `-32020`。不猜测无版本声明的 `server/discover`，不在两个配置模式之间自动回退。该模式的 MCP 路由对 GET、DELETE 返回 405。
+- 显式设置 `GPT_REPO_HTTP_MODE=stateful`：`initialize → notifications/initialized → tools/list → tools/call`，后续请求使用返回的 `Mcp-Session-Id`。重启后旧 ID 失效；本桥返回 HTTP 400，客户端应丢弃旧 ID 并显式重新初始化。
+- 不设置 `GPT_REPO_HTTP_MODE` 或显式设置为 `stateless` 时使用新 HTTP handler。同一 MCP URL 支持旧握手（无会话 ID）和合成验证的 `2026-07-28` 协议。现代请求可无会话地调用 `server/discover`，也可直接 `tools/list` / `tools/call`；不要求先发现。现代请求要按规范携带 `params._meta` 与 `MCP-Protocol-Version`、`Mcp-Method`，调用还需 `Mcp-Name`。不支持版本返回 HTTP 400 / `-32022`，头与正文版本不一致返回 HTTP 400 / `-32020`。不猜测无版本声明的 `server/discover`，不在两个配置模式之间自动回退。该模式的 MCP 路由对 GET、DELETE 返回 405。
 - 两种模式共用工具、仓库权限及原有路径 token / Origin 门禁。HTTP 会话不是 Codex task session；没有变更 Plane 的 run/thread、resume、Runner 或 stdio。
 
 12 月 4 日实机记录：ChatGPT POST `server/discover` 未带 MCP session，返回 HTTP 400（`invalid_session`）；随后旧 `initialize → tools/list` 成功，Inspector 可列出 46 个工具。未记录实际协商版本。另一次运行一段时间后出现 `-32603`，缺原始 HTTP 响应，不能归为同一原因。合成用例不是连接器实机证据。
@@ -130,7 +130,7 @@ git diff --check 60e5b65cb46f504c50b5ee35bf7a87766670893d HEAD
    GPT_REPO_HOST=127.0.0.1 PORT=18787 GPT_REPO_CONFIG=./config.local.json GPT_REPO_HTTP_MODE=stateless pnpm start
    ```
 
-3. 用已获批准的隔离 HTTPS 入口或 Secure MCP Tunnel，把**测试连接器**指向测试进程，按 [ChatGPT 连接说明](../CHATGPT_CONNECT.md)刷新工具目录。若用 `GPT_REPO_PUBLIC_PATH_TOKEN`，连接器须使用 `/t/<token>/mcp`，裸 `/mcp` 不通；token 不是身份认证。不要自动创建公网入口、改生产连接器或放宽门禁。比较默认模式和 stateless 的真实握手、工具列表及连续只读调用；记录出现的是 `server/discover`、旧握手还是直接调用，不假定版本或必经方法。
+3. 用已获批准的隔离 HTTPS 入口或 Secure MCP Tunnel，把**测试连接器**指向测试进程，按 [ChatGPT 连接说明](../CHATGPT_CONNECT.md)刷新工具目录。若用 `GPT_REPO_PUBLIC_PATH_TOKEN`，连接器须使用 `/t/<token>/mcp`，裸 `/mcp` 不通；token 不是身份认证。不要自动创建公网入口、改生产连接器或放宽门禁。比较显式 stateful 与 stateless 的真实握手、工具列表及连续只读调用；记录出现的是 `server/discover`、旧握手还是直接调用，不假定版本或必经方法。
 4. 在两次**独立的只读调用**间重启测试桥，保持 URL 相同。现代 stateless 不需要旧会话，应能发出新的调用；旧 stateful 应清除旧会话 ID、重新初始化后再发新请求。检查客户端和代理没有在连接失败后自动重放写入、派活或提交；验收不执行这些操作。
 5. 回报验收 SHA、两类客户端的实际握手/版本（未观察到就写未知）、是否带 session 头、工具数量、重启恢复、测试结果。失败仅记录阶段、HTTP 状态、已脱敏的 RPC 错误码及可用的 `X-Request-Id`，用该 ID 对应桥审计；不记录 token、完整 URL、会话值、请求正文。没有原始 HTTP 证据时，单独保留 `-32603` 为未归因。
 
@@ -171,4 +171,4 @@ Ubuntu 实测：旧版 `d6758d5fc2df0d08690308838d856c5a29335776` 对比新版 `
 
 ### 回退
 
-停止验收桥，去掉 `GPT_REPO_HTTP_MODE` 或设回 `stateful`，重启并让客户端重新初始化、刷新目录。仍有问题就禁用测试连接器并停止本次验收入口；现有 checkout 和生产服务保持原样。不通过 merge、自动部署或重放动作做回退。
+停止验收桥，显式设置 `GPT_REPO_HTTP_MODE=stateful`，重启并让客户端重新初始化、刷新目录。仍有问题就禁用测试连接器并停止本次验收入口；现有 checkout 和生产服务保持原样。不通过 merge、自动部署或重放动作做回退。

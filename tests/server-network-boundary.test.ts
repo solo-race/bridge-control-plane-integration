@@ -79,7 +79,7 @@ describe("server network boundary", { timeout: 25_000 }, () => {
   });
 
   test("compares the legacy and modern catalogs and preserves stateful discovery rejection", { timeout: 45_000 }, async () => {
-    const legacy = await startServer();
+    const legacy = await startServer({ GPT_REPO_HTTP_MODE: "stateful" });
     await waitForHealth(legacy);
 
     // The connector trace only recorded the method, lack of session, and 400.
@@ -135,9 +135,8 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     expect(modernTools.map(withoutSchemaDialect)).toEqual(expectedTools);
   });
 
-  test("modern stateless calls continue at the same endpoint after a restart", { timeout: 45_000 }, async () => {
-    const env = { GPT_REPO_HTTP_MODE: "stateless" };
-    const before = await startServer(env);
+  test("default HTTP mode serves modern stateless calls across restarts", { timeout: 45_000 }, async () => {
+    const before = await startServer();
     await waitForHealth(before);
 
     const first = await postModernMcp(before.port, listRootsCall(1));
@@ -145,7 +144,7 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     await expectListRoots(first, 1);
     await stopChild(before.child);
 
-    const after = await startServer({ ...env, PORT: String(before.port) });
+    const after = await startServer({ PORT: String(before.port) });
     await waitForHealth(after);
 
     // Send a new read-only request without discovery, initialize, or an old HTTP session.
@@ -154,14 +153,15 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     await expectListRoots(next, 2);
   });
 
-  test("legacy stateful calls require a new initialize after a restart", { timeout: 45_000 }, async () => {
-    const before = await startServer();
+  test("explicit stateful calls require a new initialize after a restart", { timeout: 45_000 }, async () => {
+    const env = { GPT_REPO_HTTP_MODE: "stateful" };
+    const before = await startServer(env);
     await waitForHealth(before);
     const oldHeaders = await expectLegacyInitialize(before.port, true);
     await expectListRoots(await postMcp(before.port, listRootsCall(3), oldHeaders), 3);
     await stopChild(before.child);
 
-    const after = await startServer({ PORT: String(before.port) });
+    const after = await startServer({ ...env, PORT: String(before.port) });
     await waitForHealth(after);
 
     for (const headers of [oldHeaders, { "MCP-Protocol-Version": LEGACY_PROTOCOL_VERSION }]) {
@@ -292,7 +292,7 @@ describe("server network boundary", { timeout: 25_000 }, () => {
   });
 
   test("bounds MCP sessions and releases capacity on DELETE", async () => {
-    const server = await startServer({ GPT_REPO_MAX_SESSIONS: "1" });
+    const server = await startServer({ GPT_REPO_HTTP_MODE: "stateful", GPT_REPO_MAX_SESSIONS: "1" });
     await waitForHealth(server);
 
     const first = await initializeSession(server.port);
@@ -319,7 +319,7 @@ describe("server network boundary", { timeout: 25_000 }, () => {
   });
 
   test("an initialize rejected by the transport does not consume session capacity", async () => {
-    const server = await startServer({ GPT_REPO_MAX_SESSIONS: "1" });
+    const server = await startServer({ GPT_REPO_HTTP_MODE: "stateful", GPT_REPO_MAX_SESSIONS: "1" });
     await waitForHealth(server);
 
     const rejected = await postLegacyInitialize(server.port, { Accept: "application/json" });
@@ -352,7 +352,7 @@ describe("server network boundary", { timeout: 25_000 }, () => {
   });
 
   test("audits an invalid session with safe category and request correlation", async () => {
-    const server = await startServer();
+    const server = await startServer({ GPT_REPO_HTTP_MODE: "stateful" });
     await waitForHealth(server);
 
     const response = await fetch(`http://127.0.0.1:${server.port}/mcp`, {

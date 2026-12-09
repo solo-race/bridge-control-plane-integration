@@ -158,7 +158,7 @@ process.once("SIGTERM", () => { void shutdown(); });
 type HttpMode = "stateful" | "stateless";
 
 function resolveHttpMode(env: NodeJS.ProcessEnv): HttpMode {
-  const raw = env.GPT_REPO_HTTP_MODE?.trim().toLowerCase() || "stateful";
+  const raw = env.GPT_REPO_HTTP_MODE?.trim().toLowerCase() || "stateless";
   if (raw !== "stateful" && raw !== "stateless") {
     throw new Error("GPT_REPO_HTTP_MODE must be either stateful or stateless.");
   }

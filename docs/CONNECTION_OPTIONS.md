@@ -72,7 +72,7 @@ GPT_REPO_CONFIG=./config.local.json
 GPT_REPO_HOST=127.0.0.1
 PORT=8787
 GPT_REPO_LOG_FORMAT=pretty
-GPT_REPO_HTTP_MODE=stateful
+# GPT_REPO_HTTP_MODE=stateful  # optional: legacy HTTP sessions
 GPT_REPO_MAX_SESSIONS=100
 GPT_REPO_SESSION_IDLE_TTL_MS=1800000
 ```
@@ -83,13 +83,11 @@ accepts 1–1000 and `GPT_REPO_SESSION_IDLE_TTL_MS` accepts 1000–86400000.
 DELETE closes the selected transport, and graceful process shutdown closes all
 remaining transports. These session settings do not apply in stateless mode.
 
-`GPT_REPO_HTTP_MODE` defaults to `stateful`. Set it to `stateless` for hosts that
-reinitialize the MCP server for each independent request and do not need a
-long-lived server-initiated SSE channel. Stateless mode creates a fresh MCP
-server/transport for each POST, returns no MCP session id, and rejects GET and
-DELETE with 405. This avoids retained-session buildup when a host repeatedly
-initializes without sending DELETE; keep the default stateful mode for clients
-that rely on MCP session continuity or server-initiated notifications.
+HTTP defaults to `stateless`. It supports MCP 2026-07-28 and legacy
+initialization without session IDs. Each POST is independent, and GET and
+DELETE return 405. Set `GPT_REPO_HTTP_MODE=stateful` and restart the server
+if your client requires MCP session continuity or a long-lived,
+server-initiated SSE channel. This setting does not affect stdio or the Runner.
 
 `TUNNEL_CLIENT_PROFILE=gpt-repo-local` is an example local `tunnel-client` profile label. It is not a `repo_id`, GitHub repo, ChatGPT connector name, ngrok tunnel, or MCP server name. Create or configure a local `tunnel-client` profile with that name, or replace the value with your own configured profile name.
 
