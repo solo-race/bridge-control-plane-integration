@@ -63,7 +63,7 @@ export const CodexValidationRequestSchema = z.object({
 
 export const CodexTaskRunnerSchema = z.object({
   mode: z.enum(["manual", "queued"]),
-  requested_runner: AgentRunnerNameSchema.optional(),
+  requested_runner: AgentRunnerNameSchema.exclude(["pi_rpc"]).optional(),
   max_runtime_ms: z.number().int().positive().optional()
 }).strict().superRefine((value, context) => {
   if (value.mode === "queued" && value.requested_runner === undefined) {

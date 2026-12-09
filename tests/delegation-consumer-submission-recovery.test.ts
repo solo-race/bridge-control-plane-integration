@@ -68,7 +68,7 @@ describe("DelegationConsumer submission recovery", () => {
         });
         await runStore.appendEvent({ repo_id: "fixture", run_id: runId, event_type: "started" });
       }
-      await new ControlPlaneStateStore(fixture.root).create({ repo_id: "fixture", run_id: runId });
+      await new ControlPlaneStateStore(fixture.root).create({ provider: "codex_app_server", repo_id: "fixture", run_id: runId });
       const attempt = await new DelegationAttemptStore(fixture.root).write({
         repo_id: "fixture",
         run_id: runId,
@@ -100,11 +100,11 @@ describe("DelegationConsumer submission recovery", () => {
     const owner = await claimRun(fixture, runId);
 
     const stateStore = new ControlPlaneStateStore(fixture.root);
-    await stateStore.create({ repo_id: "fixture", run_id: runId });
+    await stateStore.create({ provider: "codex_app_server", repo_id: "fixture", run_id: runId });
     // "Immediately before submit" means an attempt that started moments ago and
     // still has its budget: the start timestamp must survive the retry.
     const crashedAt = new Date(Date.now() - 60_000).toISOString();
-    await new DelegationAttemptStore(fixture.root).beginStart("fixture", runId, crashedAt);
+    await new DelegationAttemptStore(fixture.root).beginStart("fixture", runId, crashedAt, "codex_app_server");
     const stale = await makeStaleLock(fixture.root, runId);
 
     const recovered = requireBoundSubmission(
@@ -640,6 +640,7 @@ async function claimRun(fixture: Fixture, runId: string): Promise<DelegationCons
 async function prepareLegacyInFlightRun(fixture: Fixture, runId: string): Promise<DelegationConsumer> {
   const owner = await claimRun(fixture, runId);
   await new ControlPlaneStateStore(fixture.root).create({
+    provider: "codex_app_server",
     repo_id: "fixture",
     run_id: runId,
     project_id: "legacy-project"
@@ -647,7 +648,8 @@ async function prepareLegacyInFlightRun(fixture: Fixture, runId: string): Promis
   await new DelegationAttemptStore(fixture.root).beginStart(
     "fixture",
     runId,
-    "2026-09-19T14:00:00.000Z"
+    "2026-09-19T14:00:00.000Z",
+    "codex_app_server"
   );
   return owner;
 }

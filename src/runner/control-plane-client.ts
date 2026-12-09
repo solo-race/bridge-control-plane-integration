@@ -7,6 +7,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { ZodError } from "zod";
 import { RepoReaderError } from "../runtime/errors.js";
+import { redactSensitiveText } from "../runtime/result-envelope.js";
 import {
   ControlPlaneErrorResponseSchema,
   ControlPlanePreflightResponseSchema,
@@ -40,6 +41,7 @@ const INHERITED_CONTROL_PLANE_ENV_KEYS = [
   "CODEX_MCP_MAX_IMAGE_INPUT_BYTES",
   "CODEX_MCP_MAX_IMAGE_INPUT_ITEMS",
   "CODEX_MCP_PERMISSION_MODE",
+  "CODEX_MCP_PI_BINARY",
   "CODEX_MCP_STALLED_TURN_ACTION",
   "CODEX_MCP_STATE_DB",
   "CODEX_MCP_TAIL_MAX_CHARS",
@@ -288,20 +290,27 @@ function upstreamCallError(tool: ControlPlaneToolName, payload: Record<string, u
     );
   }
   const upstreamCode = parsed.data.error.code;
+  const diagnostics = {
+    tool,
+    upstream_code: upstreamCode,
+    ...(tool === "codex_submit_task"
+      ? { upstream_message: redactSensitiveText(parsed.data.error.message).slice(0, 1_000) }
+      : {})
+  };
   const notFound = upstreamCode.endsWith("_NOT_FOUND")
     || (upstreamCode === "INVALID_ARGUMENT" && /not found/i.test(parsed.data.error.message));
   if (notFound) {
     return new RepoReaderError(
       "RUNNER_CONTROL_PLANE_NOT_FOUND",
       "The requested Codex control-plane resource was not found.",
-      { diagnostics: { category: "not_found", tool, upstream_code: upstreamCode } }
+      { diagnostics: { ...diagnostics, category: "not_found" } }
     );
   }
   if (upstreamCode === "INVALID_ARGUMENT") {
     return new RepoReaderError(
       "RUNNER_CONTROL_PLANE_INVALID_REQUEST",
       "Codex control plane rejected the bounded adapter request.",
-      { diagnostics: { category: "invalid_request", tool, upstream_code: upstreamCode } }
+      { diagnostics: { ...diagnostics, category: "invalid_request" } }
     );
   }
   return new RepoReaderError(
@@ -309,7 +318,7 @@ function upstreamCallError(tool: ControlPlaneToolName, payload: Record<string, u
     "Codex control-plane MCP call failed.",
     {
       retryable: parsed.data.error.retryable ?? false,
-      diagnostics: { category: "upstream_error", tool, upstream_code: upstreamCode }
+      diagnostics: { ...diagnostics, category: "upstream_error" }
     }
   );
 }

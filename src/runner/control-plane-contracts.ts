@@ -1,5 +1,8 @@
 import { z } from "zod";
 
+export const ControlPlaneRunnerSchema = z.enum(["codex_app_server", "pi_rpc"]);
+export type ControlPlaneRunner = z.infer<typeof ControlPlaneRunnerSchema>;
+
 export const REQUIRED_CONTROL_PLANE_TOOLS = [
   "codex_health_summary",
   "codex_preflight_project_run",
@@ -114,6 +117,8 @@ const QueueStateSchema = z.object({
 
 export const ControlPlaneOperationResponseSchema = z.object({
   ok: z.literal(true),
+  runner: ControlPlaneRunnerSchema.optional(),
+  lastError: z.unknown().optional(),
   operationId: BoundedIdSchema,
   clientRequestId: BoundedIdSchema,
   operationType: z.enum(["start_chat", "send_message", "execute_plan", "steer_turn", "fork_thread"]),
@@ -153,6 +158,10 @@ export const ControlPlaneOperationResponseSchema = z.object({
 }).transform((value) => ({
   operationId: value.operationId,
   clientRequestId: value.clientRequestId,
+  // Older Codex responses omit the backend; Pi responses must identify themselves.
+  runner: value.runner ?? "codex_app_server",
+  ...(value.runner === "pi_rpc" && typeof value.lastError === "string" && value.lastError
+    ? { lastError: value.lastError.slice(0, 1_000) } : {}),
   operationType: value.operationType,
   status: value.status,
   phase: value.phase,

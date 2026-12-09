@@ -24,6 +24,7 @@ describe("AgentRunsService", () => {
     await writeQueuedV3Run(fixture.root, RUN_B, { runner: "codex_app_server" });
     const state = new ControlPlaneStateStore(fixture.root);
     await state.create({
+      provider: "codex_app_server",
       repo_id: "fixture", run_id: RUN_B, thread_name: threadName,
       operation_id: "operation-private", project_id: "project-private", last_external_status: "queued"
     });
@@ -35,6 +36,7 @@ describe("AgentRunsService", () => {
       runner: "codex_app_server", resume_from_run_id: RUN_B
     });
     await state.create({
+      provider: "codex_app_server",
       repo_id: "fixture", run_id: RUN_C, resume_from_run_id: RUN_B,
       resume_thread_id: "private-resume-thread", thread_name: threadName,
       operation_id: "operation-continuation", project_id: "project-private", last_external_status: "queued"
@@ -69,6 +71,7 @@ describe("AgentRunsService", () => {
     });
     const state = new ControlPlaneStateStore(fixture.root);
     await state.create({
+      provider: "codex_app_server",
       repo_id: "fixture",
       run_id: RUN_B,
       operation_id: "private-operation-id",

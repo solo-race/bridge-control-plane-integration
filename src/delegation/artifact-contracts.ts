@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ControlPlaneOperationStatusValueSchema } from "../runner/control-plane-contracts.js";
+import { ControlPlaneOperationStatusValueSchema, ControlPlaneRunnerSchema } from "../runner/control-plane-contracts.js";
 
 export const AGENT_RUNNER_RUNS_DIR = ".chatgpt/codex-runs";
 export const DEFAULT_AGENT_RUNNER_MAX_RUNTIME_MS = 900_000;
@@ -18,18 +18,25 @@ export const AgentRunnerNameSchema = z.enum([
   "opencode_sdk",
   "opencode_server",
   "codex_sdk",
-  "codex_app_server"
+  "codex_app_server",
+  "pi_rpc"
 ]);
 
-const CodexRunnerOptionSchema = z.string().min(1).max(500)
+const RunnerOptionSchema = z.string().min(1).max(500)
   // eslint-disable-next-line no-control-regex -- Reject control characters in runner options.
   .regex(/^[^\s\u0000-\u001f\u007f-\u009f]+$/u, "Use a single value without whitespace or control characters.");
 
 export const CodexRunnerModelOptionsShape = {
-  model: CodexRunnerOptionSchema.optional()
+  model: RunnerOptionSchema.optional()
     .describe("Codex model ID for this queued task. Omit to preserve the current model behavior."),
-  reasoning_effort: CodexRunnerOptionSchema.optional()
+  reasoning_effort: RunnerOptionSchema.optional()
     .describe("Codex reasoning effort for this queued task. Omit to preserve the current reasoning behavior.")
+};
+
+export const PiRunnerModelOptionsShape = {
+  provider: RunnerOptionSchema.optional().describe("Pi provider; supply together with model_id."),
+  model_id: RunnerOptionSchema.optional().describe("Pi model ID; supply together with provider."),
+  thinking_level: RunnerOptionSchema.optional().describe("Pi thinking level. Omit to keep the Pi default.")
 };
 
 export const AgentRunnerMetadataSchema = z.object({
@@ -37,6 +44,7 @@ export const AgentRunnerMetadataSchema = z.object({
   requested_runner: AgentRunnerNameSchema.optional(),
   resume_from_run_id: AgentRunnerRunIdSchema.optional(),
   ...CodexRunnerModelOptionsShape,
+  ...PiRunnerModelOptionsShape,
   auto_start: z.boolean().optional(),
   max_runtime_ms: z.number().int().positive().optional(),
   validation_profile: z.string().min(1).optional(),
@@ -388,7 +396,7 @@ export const AgentRunnerControlPlaneStateSchema = z.object({
   schema_version: z.literal(1),
   repo_id: BoundedControlPlaneRepositoryIdSchema,
   run_id: AgentRunnerRunIdSchema,
-  provider: z.literal("codex_app_server"),
+  provider: ControlPlaneRunnerSchema,
   client_request_id: BoundedControlPlaneIdentitySchema,
   operation_type: z.enum(["start_chat", "send_message"]),
   resume_from_run_id: AgentRunnerRunIdSchema.optional(),
@@ -409,6 +417,10 @@ export const AgentRunnerControlPlaneStateSchema = z.object({
       path: ["client_request_id"],
       message: "Control-plane client_request_id does not match the repository and run identity."
     });
+  }
+  if (value.provider === "pi_rpc" && (value.operation_type !== "start_chat"
+    || (value.operation_id !== null && value.project_id === null))) {
+    context.addIssue({ code: "custom", path: ["provider"], message: "Pi requires a new operation bound to a Control Plane project ID." });
   }
   if (value.operation_type === "start_chat" ? value.resume_from_run_id !== undefined || value.resume_thread_id !== undefined
     : value.resume_from_run_id === undefined || value.resume_from_run_id === value.run_id

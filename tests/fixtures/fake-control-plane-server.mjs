@@ -12,6 +12,8 @@ const scenario = scenarioFilePath && existsSync(scenarioFilePath)
   ? readFileSync(scenarioFilePath, "utf8").trim() || "valid"
   : process.env.FAKE_CONTROL_PLANE_SCENARIO || "valid";
 const executionMode = process.env.CODEX_MCP_EXECUTION_MODE;
+const piProject = process.env.FAKE_CONTROL_PLANE_PI_PROJECT_ID;
+const piCwd = process.env.FAKE_CONTROL_PLANE_PI_CWD;
 const launchLogPath = process.env.FAKE_CONTROL_PLANE_LAUNCH_LOG;
 const environmentLogPath = process.env.FAKE_CONTROL_PLANE_ENVIRONMENT_LOG;
 const callLogPath = process.env.FAKE_CONTROL_PLANE_CALL_LOG;
@@ -66,6 +68,7 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
   }
   switch (name) {
     case "codex_health_summary":
+      if (piProject) return toolSuccess({ ...validHealth(), overallStatus: "broken" });
       if (scenario === "health-tool-error") {
         return toolError("CODEX_STATE_BUSY", "Raw upstream detail must not be logged.", true);
       }
@@ -100,7 +103,7 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
       if (args.project_id !== args.cwd || args.workflow_kind !== "write" || args.live_probe !== false) {
         return toolError("INVALID_ARGUMENT", "Preflight translation was invalid.");
       }
-      if (scenario === "preflight-not-ready" || scenario === "degraded-preflight-not-ready") {
+      if (piProject || scenario === "preflight-not-ready" || scenario === "degraded-preflight-not-ready") {
         return { ...toolSuccess({
           ok: false,
           status: "failed",
@@ -167,6 +170,15 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
         return toolSuccess(malformed);
       }
       const operation = operations.get(args.operation_id) || operationFromCallLog(args.operation_id);
+      if (scenario === "pi-status-wrong-runner") {
+        return toolSuccess({ ...operation, runner: "codex_app_server" });
+      }
+      if (scenario === "pi-status-wrong-operation") {
+        return toolSuccess({ ...operation, operationId: "foreign-operation" });
+      }
+      if (scenario === "pi-worker-failed") {
+        return toolSuccess({ ...operationWithStatus(operation, "failed"), lastError: "Pi executable was not found." });
+      }
       if (["resume-completed", "resume-lost-ack"].includes(scenario) && operation.operationId === "operation-1") {
         return toolSuccess(operationWithStatus({ ...operation, threadId: "thread-resume", chatId: "thread-resume", turnId: "turn-source" }, "completed"));
       }
@@ -237,6 +249,7 @@ function validHealth() {
 }
 
 function submit(args) {
+  const pi = args.runner === "pi_rpc";
   const allowedKeys = new Set([
     "operation_type",
     "thread_mode",
@@ -247,8 +260,7 @@ function submit(args) {
     "agent_id",
     "title",
     "message",
-    "model",
-    "reasoning_effort"
+    ...(pi ? ["runner", "provider", "model_id", "thinking_level"] : ["model", "reasoning_effort"])
   ]);
   if (Object.keys(args).some((key) => !allowedKeys.has(key))) {
     return toolError("INVALID_ARGUMENT", "Submit contained unrestricted arguments.");
@@ -258,7 +270,17 @@ function submit(args) {
   if ((resume && args.title !== undefined) || (args.title !== undefined && typeof args.title !== "string") || (!resume && !newThread)) {
     return toolError("INVALID_ARGUMENT", "Submit operation semantics were invalid.");
   }
-  if (args.project_id !== args.cwd || typeof args.project_id !== "string") {
+  if (pi) {
+    if (!piProject || args.project_id !== piProject || args.cwd !== piCwd) {
+      return toolError("CODEX_PROJECT_NOT_FOUND", "Pi project was not found in the registry.");
+    }
+    if (!newThread || (args.provider === undefined) !== (args.model_id === undefined)) {
+      return toolError("INVALID_ARGUMENT", "Pi submission options were invalid.");
+    }
+    if (scenario === "pi-model-rejected") {
+      return toolError("INVALID_ARGUMENT", "Pi does not support this model.");
+    }
+  } else if (args.project_id !== args.cwd || typeof args.project_id !== "string") {
     return toolError("INVALID_ARGUMENT", "Submit project boundary was invalid.");
   }
   const identity = String(args.client_request_id || "");
@@ -280,6 +302,7 @@ function submit(args) {
     }
     operationSequence += 1;
     operation = validOperation(`operation-${operationSequence}`, identity);
+    if (pi) Object.assign(operation, { projectId: piProject, runner: "pi_rpc" });
     if (resume) Object.assign(operation, { operationType: "send_message", threadId: args.chat_id, chatId: args.chat_id });
     if (scenario === "malformed-submit") delete operation.clientRequestId;
     if (scenario === "submit-project-mismatch" || scenario === "submit-lost-ack-project-mismatch") {

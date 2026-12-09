@@ -46,7 +46,7 @@ export type ControlPlaneStateCreateInput = Partial<ControlPlaneMutableFields> & 
   repo_id: string;
   run_id: string;
   schema_version?: 1;
-  provider?: "codex_app_server";
+  provider: AgentRunnerControlPlaneState["provider"];
   client_request_id?: string;
   operation_type?: AgentRunnerControlPlaneState["operation_type"];
   resume_from_run_id?: string;
@@ -57,7 +57,7 @@ export type ControlPlaneStateCreateInput = Partial<ControlPlaneMutableFields> & 
 export type ControlPlaneStateUpdateInput = Partial<ControlPlaneMutableFields> & {
   repo_id: string;
   run_id: string;
-  provider?: "codex_app_server";
+  provider?: AgentRunnerControlPlaneState["provider"];
   client_request_id?: string;
   operation_type?: AgentRunnerControlPlaneState["operation_type"];
   resume_from_run_id?: string;
@@ -67,7 +67,7 @@ export type ControlPlaneStateUpdateInput = Partial<ControlPlaneMutableFields> & 
 };
 
 export type ControlPlaneStatePatch = Partial<ControlPlaneMutableFields> & {
-  provider?: "codex_app_server";
+  provider?: AgentRunnerControlPlaneState["provider"];
   client_request_id?: string;
   operation_type?: AgentRunnerControlPlaneState["operation_type"];
   resume_from_run_id?: string;
@@ -202,12 +202,12 @@ export class ControlPlaneStateStore {
   }
 
   /** Create on first write, otherwise apply an identity-bound update. */
-  async write(input: ControlPlaneStateCreateInput | ControlPlaneStateUpdateInput): Promise<AgentRunnerControlPlaneState> {
+  async write(input: ControlPlaneStateCreateInput): Promise<AgentRunnerControlPlaneState> {
     const existing = await this.read(input.repo_id, input.run_id);
     if (existing === undefined) {
-      return this.create(input as ControlPlaneStateCreateInput);
+      return this.create(input);
     }
-    return this.update(input as ControlPlaneStateUpdateInput);
+    return this.update(input);
   }
 
   private makeInitialState(input: ControlPlaneStateCreateInput): AgentRunnerControlPlaneState {
@@ -222,7 +222,7 @@ export class ControlPlaneStateStore {
       schema_version: 1,
       repo_id: input.repo_id,
       run_id: input.run_id,
-      provider: "codex_app_server",
+      provider: input.provider,
       client_request_id: input.client_request_id ?? expectedClientRequestId,
       operation_type: input.operation_type ?? (input.resume_from_run_id === undefined ? "start_chat" : "send_message"),
       ...(input.resume_from_run_id === undefined ? {} : { resume_from_run_id: input.resume_from_run_id }),
@@ -601,9 +601,6 @@ function validateCreateInput(input: ControlPlaneStateCreateInput): void {
   if (input.schema_version !== undefined && input.schema_version !== 1) {
     throw invalidState("Control-plane schema version is immutable.");
   }
-  if (input.provider !== undefined && input.provider !== "codex_app_server") {
-    throw invalidState("Control-plane provider is immutable and must be codex_app_server.");
-  }
   if (input.operation_type !== undefined && input.operation_type !== "start_chat" && input.operation_type !== "send_message") {
     throw invalidState("Control-plane operation type is invalid.");
   }
@@ -612,9 +609,6 @@ function validateCreateInput(input: ControlPlaneStateCreateInput): void {
 function validateUpdateInput(input: ControlPlaneStateUpdateInput): void {
   assertKnownFields(input, UPDATE_FIELDS);
   validateLookupIdentity(input.repo_id, input.run_id);
-  if (input.provider !== undefined && input.provider !== "codex_app_server") {
-    throw invalidState("Control-plane provider is immutable and must be codex_app_server.");
-  }
   if (input.schema_version !== undefined && input.schema_version !== 1) {
     throw invalidState("Control-plane schema version is immutable.");
   }
@@ -630,7 +624,6 @@ function assertStateIdentity(
   if (
     state.repo_id !== repoId
     || state.run_id !== runId
-    || state.provider !== "codex_app_server"
     || state.client_request_id !== expectedClientRequestId
   ) {
     throw invalidState("Runner control-plane state identity does not match the selected run.", path);
@@ -643,7 +636,8 @@ function assertUpdateIdentity(
 ): void {
   const expectedClientRequestId = clientRequestId(input.repo_id, input.run_id);
   if (
-    input.client_request_id !== undefined && input.client_request_id !== current.client_request_id
+    input.provider !== undefined && input.provider !== current.provider
+    || input.client_request_id !== undefined && input.client_request_id !== current.client_request_id
     || input.operation_type !== undefined && input.operation_type !== current.operation_type
     || input.resume_from_run_id !== undefined && input.resume_from_run_id !== current.resume_from_run_id
     || input.created_at !== undefined && input.created_at !== current.created_at

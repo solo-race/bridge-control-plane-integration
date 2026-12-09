@@ -55,10 +55,16 @@ export const OperationsPolicyConfigSchema = z.preprocess(
   OperationsPolicyConfigObjectSchema
 );
 
+export const PiProjectIdSchema = z.string().trim().min(1).max(1_024).refine(
+  (value) => !hasControlCharacters(value),
+  "pi_project_id must not contain NUL, CR, or LF"
+);
+
 export const RepoConfigSchema = z.object({
   repo_id: z.string().min(1),
   display_name: z.string().min(1),
   root: z.string().min(1),
+  pi_project_id: PiProjectIdSchema.optional(),
   allow_non_git: z.boolean().optional(),
   writes: WritePolicyConfigSchema.default(DEFAULT_WRITE_POLICY),
   operations: OperationsPolicyConfigSchema.default(DEFAULT_OPERATIONS_POLICY)
@@ -117,6 +123,7 @@ export type RepoConfig = {
   repo_id: string;
   display_name: string;
   root: string;
+  pi_project_id?: string;
   allow_non_git?: boolean;
   writes?: WritePolicyConfigDocument;
   operations?: OperationsPolicyConfigDocument;

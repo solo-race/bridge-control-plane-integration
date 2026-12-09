@@ -14,7 +14,8 @@ import {
   correlateCodexAcceptance,
   correlateCodexReviewPaths,
   correlateProductAcceptance,
-  correlateTechnicalAcceptance
+  correlateTechnicalAcceptance,
+  readReviewPathStates
 } from "./codex-review-evidence.js";
 import { applyCodexReviewReadiness, evaluateCodexTechnicalReadiness } from "./codex-review-readiness.js";
 import { parseJson, parseLegacyCodexResult, parseStructuredCodexResult } from "./codex-result-parser.js";
@@ -197,8 +198,9 @@ export class CodexResultService {
     const currentPaths = status
       ? status.files.flatMap((entry) => [entry.original_path, entry.path]).filter((path): path is string => Boolean(path))
       : gitReview.changed_paths.flatMap((entry) => [entry.original_path, entry.path]).filter((path): path is string => Boolean(path));
-    const currentClaimedPaths = codexResult.changed_files.filter((path) => currentPaths.includes(path));
-    const currentPathStates = git && modernBinding ? await git.pathStates(currentClaimedPaths) : undefined;
+    const currentPathStates = git
+      ? await readReviewPathStates(git, manifest, currentPaths, codexResult.changed_files)
+      : undefined;
     const scopeEvidence = correlateCodexReviewPaths({
       runId: input.run_id,
       manifest,
@@ -230,7 +232,7 @@ export class CodexResultService {
     });
     const worktreeFingerprint = git
       ? modernBinding
-        ? await git.contentFingerprint(scopeEvidence.attributed_paths)
+        ? await git.contentFingerprint(scopeEvidence.attributed_paths, manifest.task.runner.requested_runner === "pi_rpc")
         : await git.reviewStateFingerprint()
       : undefined;
     const reviewState = buildCodexReviewState({

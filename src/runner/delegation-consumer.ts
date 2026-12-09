@@ -48,15 +48,19 @@ import {
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
+import { GitService } from "../services/git-service.js";
+import { piBaselineDrift } from "../services/codex-review-evidence.js";
 import { RootRegistry } from "../services/root-registry.js";
 import { AgentRunRuntimeReader } from "../services/agent-run-runtime-reader.js";
 import { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
+import { readPiStoppedGitEvidence } from "./git-evidence-finalizer.js";
 import type {
   ControlPlaneAnswerAcknowledgement,
   ControlPlaneOperation,
   ControlPlanePendingInteraction,
   ControlPlanePendingInteractionStatus,
-  ControlPlanePendingInteractions
+  ControlPlanePendingInteractions,
+  ControlPlaneRunner
 } from "./control-plane-contracts.js";
 import {
   validatePendingInteractions,
@@ -114,6 +118,12 @@ export type DelegationSubmissionStop = {
 };
 
 export type DelegationSubmissionResult = SubmittedDelegationRun | DelegationSubmissionStop;
+
+type SubmitRejectionCode = "CODEX_PROJECT_NOT_FOUND" | "INVALID_ARGUMENT";
+type SubmissionRejectionCode = SubmitRejectionCode
+  | "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
+  | "PI_PROJECT_ID_NOT_CONFIGURED"
+  | "PI_BASELINE_CHANGED_BEFORE_SUBMISSION";
 
 export type PendingInteractionsObservation = {
   operationId: string;
@@ -217,10 +227,7 @@ type LifecycleSubject = {
 };
 
 /** The durable identity one recovery episode is recorded under. */
-type RecoveryEpisodeTarget = {
-  repoId: string;
-  runId: string;
-  root: string;
+type RecoveryEpisodeTarget = Pick<EligibleDelegationRun, "repoId" | "runId" | "root" | "run"> & {
   /**
    * The run's own start instant, when the caller already read the status. A
    * first-contact failure may create the attempt checkpoint itself, and that
@@ -494,7 +501,7 @@ export class DelegationConsumer {
     const store = this.attemptsFor(target.root);
     try {
       const attempt = await store.read(target.repoId, target.runId)
-        ?? await store.beginStart(target.repoId, target.runId, target.startedAt);
+        ?? await store.beginStart(target.repoId, target.runId, target.startedAt, runnerFor(target.run));
       await store.write({
         ...attempt,
         ...advanceRecoveryEpisode(attempt, { now: this.now(), code })
@@ -653,11 +660,13 @@ export class DelegationConsumer {
     const controlPlane = this.requireControlPlane();
     const stateStore = new ControlPlaneStateStore(selected.root);
     const attemptStore = this.attemptsFor(selected.root);
+    const runner = runnerFor(selected.run);
+    const pi = runner === "pi_rpc";
     let state = await stateStore.read(selected.repoId, selected.runId);
     if (state !== undefined) assertSubmissionMode(selected, state);
     const attempt = await attemptStore.read(selected.repoId, selected.runId);
     if (attempt !== undefined) {
-      assertStartAttempt(attempt, selected.repoId, selected.runId);
+      assertStartAttempt(attempt, selected.repoId, selected.runId, runner);
     }
 
     // A recorded stop intent outranks every submission decision. Closing the
@@ -671,7 +680,10 @@ export class DelegationConsumer {
     // it names.
     const hasOperationBinding = state !== undefined && state.operation_id !== null;
     const stopIntent = await this.loadStopIntent(selected.repoId, selected.runId);
-    if (stopIntent !== undefined && !hasOperationBinding && attempt === undefined) {
+    // Pi checkpoints the project just before the first submit, separately
+    // from runtime accounting (which can begin after even a connection error).
+    const mayHaveSubmitted = pi ? state?.project_id != null : attempt !== undefined;
+    if (stopIntent !== undefined && !hasOperationBinding && !mayHaveSubmitted) {
       return await this.closeStoppedUnboundRun(selected, status, stopIntent);
     }
 
@@ -694,7 +706,8 @@ export class DelegationConsumer {
       state = await stateStore.create({
         repo_id: selected.repoId,
         run_id: selected.runId,
-        ...(selected.run.runner.resume_from_run_id === undefined
+        provider: runner,
+        ...(pi ? {} : selected.run.runner.resume_from_run_id === undefined
           ? { thread_name: generatedThreadName(manifest.schema_version === 3 ? manifest.title : undefined, selected.runId) }
           : { resume_from_run_id: selected.run.runner.resume_from_run_id })
       });
@@ -707,6 +720,8 @@ export class DelegationConsumer {
       if (state?.operation_id !== null && state !== undefined) {
         let expectedProjectId = state.project_id;
         if (expectedProjectId === null) {
+          // Pi bindings always carry a project ID (enforced by the state schema),
+          // so a null one here can only be a Codex state awaiting preflight.
           const preflight = await readReadyPreflight(adapter);
           expectedProjectId = preflight.projectId;
         }
@@ -726,7 +741,8 @@ export class DelegationConsumer {
         await attemptStore.settleStart(
           selected.repoId,
           selected.runId,
-          status.started_at ?? undefined
+          status.started_at ?? undefined,
+          runner
         );
         this.rememberBinding(selected.repoId, selected.runId, state);
         // A recorded stop is delivered for a live turn only: an upstream status
@@ -745,9 +761,12 @@ export class DelegationConsumer {
         throw controlPlaneBindingMissing();
       }
 
-      let preflight;
+      let projectId: string | undefined;
       try {
-        preflight = await readReadyPreflight(adapter);
+        // Replays use the checkpointed ID even when local configuration changes.
+        projectId = pi
+          ? state?.project_id ?? this.registry.get(selected.repoId).pi_project_id
+          : (await readReadyPreflight(adapter)).projectId;
       } catch (error) {
         // A prior submission checkpoint may hide a live operation. Preflight
         // alone cannot rule it out, so only close a first-contact rejection.
@@ -761,14 +780,32 @@ export class DelegationConsumer {
         ) throw error;
         return await this.closeRejectedSubmission(selected, status, error.code);
       }
+      if (projectId === undefined) {
+        return await this.closeRejectedSubmission(selected, status, "PI_PROJECT_ID_NOT_CONFIGURED");
+      }
       if (state === undefined) {
         throw controlPlaneBindingMissing();
+      }
+      if (pi && !mayHaveSubmitted) {
+        const manifest = selected.run.manifest as DelegationRunManifestV3;
+        const git = new GitService(selected.root);
+        const [gitStatus, fingerprint, currentPathStates] = await Promise.all([
+          git.status(), git.worktreeFingerprint(), git.pathStates(manifest.baseline.initial_changed_paths, true)
+        ]);
+        const changedPaths = piBaselineDrift(manifest, currentPathStates);
+        if (gitStatus.head_sha !== manifest.baseline.head_sha
+          || fingerprint !== manifest.baseline.worktree_fingerprint
+          || changedPaths.length > 0) {
+          return await this.closeRejectedSubmission(selected, status, "PI_BASELINE_CHANGED_BEFORE_SUBMISSION");
+        }
+        await this.refreshOwnedLease(selected);
+        state = await stateStore.update(selected.repoId, selected.runId, { project_id: projectId });
       }
       if (state.resume_from_run_id !== undefined) {
         if (state.resume_thread_id === undefined) {
           const source = await readResumeSourceBinding(selected.root, selected.repoId, selected.runId, state.resume_from_run_id);
           const prior = await readBoundOperation(adapter, bindingFromState(source));
-          if (prior.status !== "completed" || prior.threadId === null || prior.projectId !== preflight.projectId) {
+          if (prior.status !== "completed" || prior.threadId === null || prior.projectId !== projectId) {
             throw policyBlocked("invalid_resume_source", "The source operation must be completed and have a matching resumable Codex thread.");
           }
           // Checkpoint the exact target before submission. Lost acknowledgments
@@ -776,19 +813,20 @@ export class DelegationConsumer {
           state = await stateStore.update({
             repo_id: selected.repoId,
             run_id: selected.runId,
-            project_id: preflight.projectId,
+            project_id: projectId,
             resume_thread_id: prior.threadId,
             ...(source.thread_name === undefined ? {} : { thread_name: source.thread_name })
           });
         }
-        if (state.project_id !== preflight.projectId || state.resume_thread_id === undefined) {
+        if (state.project_id !== projectId || state.resume_thread_id === undefined) {
           throw controlPlaneResponseInvalid("project_identity");
         }
       }
       await attemptStore.beginStart(
         selected.repoId,
         selected.runId,
-        status.started_at ?? undefined
+        status.started_at ?? undefined,
+        runner
       );
 
       let operation;
@@ -797,23 +835,20 @@ export class DelegationConsumer {
           resumeThreadId: state.resume_thread_id,
           threadName: state.thread_name,
           model: selected.run.runner.model,
-          reasoning_effort: selected.run.runner.reasoning_effort
+          reasoning_effort: selected.run.runner.reasoning_effort,
+          piProjectId: pi ? projectId : undefined,
+          provider: selected.run.runner.provider,
+          model_id: selected.run.runner.model_id,
+          thinking_level: selected.run.runner.thinking_level
         });
       } catch (error) {
-        // Control Plane looks up the stable client request id before resolving
-        // the project. This specific rejection proves there was no accepted
-        // operation to recover. Transport failures and other NOT_FOUND errors
-        // say no such thing and still go through existing reconciliation.
-        if (
-          status.status !== "claimed"
-          || !(error instanceof RepoReaderError)
-          || error.code !== "RUNNER_CONTROL_PLANE_NOT_FOUND"
-          || error.diagnostics?.tool !== "codex_submit_task"
-          || error.diagnostics?.upstream_code !== "CODEX_PROJECT_NOT_FOUND"
-        ) throw error;
-        return await this.closeRejectedSubmission(selected, status, "CODEX_PROJECT_NOT_FOUND");
+        if (status.status !== "claimed" || !(error instanceof RepoReaderError)) throw error;
+        const code = conclusiveSubmitRejection(error, runner, mayHaveSubmitted);
+        if (code === undefined) throw error;
+        const detail = error.diagnostics.upstream_message;
+        return await this.closeRejectedSubmission(selected, status, code, pi && typeof detail === "string" ? detail : undefined);
       }
-      assertSubmittedOperation(operation, selected.repoId, selected.runId, preflight.projectId, state);
+      assertSubmittedOperation(operation, selected.repoId, selected.runId, projectId, state);
       // The upstream answered with the operation it created, which is exactly
       // the evidence a recovery episode was waiting for.
       await this.settleRecoveryEpisode(selected, operation.status);
@@ -828,7 +863,8 @@ export class DelegationConsumer {
       await attemptStore.settleStart(
         selected.repoId,
         selected.runId,
-        status.started_at ?? undefined
+        status.started_at ?? undefined,
+        runner
       );
       this.rememberBinding(selected.repoId, selected.runId, state);
       // The convergence is awaited before the `finally` closes the adapter. A
@@ -1350,6 +1386,7 @@ export class DelegationConsumer {
   ): CodexControlPlaneAdapter {
     return new CodexControlPlaneAdapter({
       executablePath: controlPlane.executablePath,
+      runner: runnerFor(selected.run),
       repository: { repoId: selected.repoId, root: selected.root },
       ...(controlPlane.callTimeoutMs === undefined
         ? {}
@@ -1411,7 +1448,7 @@ export class DelegationConsumer {
     observed: SubmittedDelegationRun,
     adapter: CodexControlPlaneAdapter
   ): Promise<SubmittedDelegationRun> {
-    if (observed.operation.status === "waiting_for_approval") {
+    if (observed.operation.runner === "pi_rpc" || observed.operation.status === "waiting_for_approval") {
       throw pendingInteractionProjectionInvalid("unsupported_type");
     }
     const validation = await this.readValidatedPendingInteractions(adapter, observed.operation);
@@ -2089,10 +2126,15 @@ export class DelegationConsumer {
     statusValue: LifecycleStatusValue,
     eventType: LifecycleEventType
   ): Promise<SubmittedDelegationRun> {
+    const evidence = observed.operation.runner === "pi_rpc"
+      ? await readPiStoppedGitEvidence(observed.root, observed.run)
+      : undefined;
+    if (evidence !== undefined) await this.refreshOwnedLeaseForObservation(observed);
     const status = await this.applyLifecycleStatus(
       { ...observed, summary: controlPlaneStateSummary(observed.operation) },
       statusValue,
-      eventType
+      eventType,
+      evidence
     );
     return status === observed.status ? observed : { ...observed, status };
   }
@@ -2106,7 +2148,8 @@ export class DelegationConsumer {
   private async applyLifecycleStatus(
     subject: LifecycleSubject,
     statusValue: LifecycleStatusValue,
-    eventType: LifecycleEventType
+    eventType: LifecycleEventType,
+    evidence?: Awaited<ReturnType<typeof readPiStoppedGitEvidence>>
   ): Promise<AgentRunnerStatus> {
     const store = new DelegationRunStore(subject.root);
     if (TERMINAL_RUNNER_STATUSES.has(subject.status.status)) return subject.status;
@@ -2121,7 +2164,12 @@ export class DelegationConsumer {
     }
     const timestamp = new Date().toISOString();
     if (subject.status.status === "awaiting_input") await this.refreshOwnedLease(subject);
-    const status = await store.writeStatus(buildObservedLifecycleStatus(subject.status, statusValue, timestamp));
+    const lifecycle = buildObservedLifecycleStatus(subject.status, statusValue, timestamp);
+    const status = await store.writeStatus(evidence === undefined ? lifecycle : {
+      ...lifecycle,
+      ...evidence.fields,
+      warnings: [...new Set([...lifecycle.warnings, ...evidence.warnings])]
+    });
     if (subject.status.status === "awaiting_input") await this.refreshOwnedLease(subject);
     await store.appendEventIfAbsent({
       repo_id: subject.repoId,
@@ -2136,11 +2184,13 @@ export class DelegationConsumer {
   private async closeRejectedSubmission(
     selected: EligibleDelegationRun,
     status: AgentRunnerStatus,
-    summary: "RUNNER_CONTROL_PLANE_INVALID_REQUEST" | "CODEX_PROJECT_NOT_FOUND"
+    code: SubmissionRejectionCode,
+    detail?: string
   ): Promise<DelegationSubmissionStop> {
     const intent = await this.loadStopIntent(selected.repoId, selected.runId);
     if (intent !== undefined) return await this.closeStoppedUnboundRun(selected, status, intent);
     const subject = { repoId: selected.repoId, runId: selected.runId, root: selected.root, run: selected.run, status };
+    const summary = detail ? `${code}: ${detail}` : code;
     const failed = await this.applyLifecycleStatus({ ...subject, summary }, "failed", "failed");
     return { ...subject, status: failed, submissionStopReason: "terminal" };
   }
@@ -2565,6 +2615,7 @@ function buildSubmittedObservation(
 
 async function connectHealthyAdapter(adapter: CodexControlPlaneAdapter): Promise<void> {
   await adapter.connect();
+  if (adapter.runner === "pi_rpc") return;
   const health = await adapter.health();
   if (health.overallStatus === "broken") {
     throw controlPlaneCallFailed("health", "Codex control plane is not healthy.");
@@ -2609,10 +2660,25 @@ function generatedThreadName(title: string | undefined, runId: string): string {
 
 function assertSubmissionMode(selected: EligibleDelegationRun, state: AgentRunnerControlPlaneState): void {
   const source = selected.run.runner.resume_from_run_id;
-  if (state.resume_from_run_id !== source
+  if (state.provider !== runnerFor(selected.run)
+    || state.resume_from_run_id !== source
     || state.operation_type !== (source === undefined ? "start_chat" : "send_message")) {
     throw controlPlaneOperationIdentityInvalid();
   }
+}
+
+function conclusiveSubmitRejection(
+  error: RepoReaderError,
+  runner: ControlPlaneRunner,
+  mayHaveSubmitted: boolean
+): SubmitRejectionCode | undefined {
+  const { tool, upstream_code: code } = error.diagnostics;
+  if (tool !== "codex_submit_task") return undefined;
+  // Pi validates before its idempotency lookup; Codex resolves its project
+  // after the lookup, so its project-not-found still rules out a prior submit.
+  if (runner === "pi_rpc" && mayHaveSubmitted) return undefined;
+  if (code === "CODEX_PROJECT_NOT_FOUND" || (runner === "pi_rpc" && code === "INVALID_ARGUMENT")) return code;
+  return undefined;
 }
 
 function assertSubmittedOperation(
@@ -2636,13 +2702,13 @@ function assertSubmittedOperation(
   }
 }
 
-function assertStartAttempt(attempt: AgentRunnerAttempt, repoId: string, runId: string): void {
+function assertStartAttempt(attempt: AgentRunnerAttempt, repoId: string, runId: string, runner: ControlPlaneRunner): void {
   const parsed = AgentRunnerAttemptSchema.safeParse(attempt);
   if (
     !parsed.success
     || parsed.data.repo_id !== repoId
     || parsed.data.run_id !== runId
-    || parsed.data.provider !== "codex_app_server"
+    || parsed.data.provider !== runner
     || parsed.data.operation !== "start"
     || parsed.data.turn_index !== 0
   ) {
@@ -2723,14 +2789,8 @@ function assertEligibleRun(
       "Only queued Delegation runs can be selected by the Codex app-server consumer."
     );
   }
-  if (requestedRunner.requested_runner !== "codex_app_server") {
-    throw policyBlocked("unsupported_runner", "Delegation run requested runner is not codex_app_server.");
-  }
-  if (run.runner.mode !== "queued" || run.runner.requested_runner !== "codex_app_server") {
-    throw policyBlocked(
-      "unsupported_runner",
-      "Delegation run runner metadata is not bound to codex_app_server queued execution."
-    );
+  if (requestedRunner.requested_runner !== "codex_app_server" && requestedRunner.requested_runner !== "pi_rpc") {
+    throw policyBlocked("unsupported_runner", "Delegation run requested runner is not supported.");
   }
 }
 
@@ -2739,7 +2799,7 @@ function assertStatusBinding(
   run: DelegationV3RunRecord,
   status: AgentRunnerStatus
 ): void {
-  if (status.repo_id !== input.repoId || status.run_id !== input.runId || status.runner !== "codex_app_server") {
+  if (status.repo_id !== input.repoId || status.run_id !== input.runId || status.runner !== runnerFor(run)) {
     throw policyBlocked(
       "status_identity_mismatch",
       "Existing runner status is not bound to the selected Delegation v3 run."
@@ -2763,6 +2823,11 @@ function policyBlocked(reason: string, message: string): RepoReaderError {
   return new RepoReaderError("RUNNER_POLICY_BLOCKED", message, { diagnostics: { reason } });
 }
 
+// Callers have already selected an eligible queued manifest.
+function runnerFor(run: DelegationRunRecord): ControlPlaneRunner {
+  return run.runner.requested_runner === "pi_rpc" ? "pi_rpc" : "codex_app_server";
+}
+
 function buildClaimedStatus(
   selected: EligibleDelegationRun,
   existingStatus: AgentRunnerStatus | undefined,
@@ -2776,7 +2841,7 @@ function buildClaimedStatus(
       : "technical_only" as const,
     repo_id: selected.repoId,
     run_id: selected.runId,
-    runner: "codex_app_server" as const,
+    runner: runnerFor(selected.run),
     status: "pending" as const,
     revision: 0,
     started_at: null,
@@ -2804,7 +2869,7 @@ function buildClaimedStatus(
       : "technical_only" as const,
     repo_id: selected.repoId,
     run_id: selected.runId,
-    runner: "codex_app_server" as const,
+    runner: runnerFor(selected.run),
     status: "claimed" as const,
     revision: existingStatus === undefined ? 1 : existingStatus.revision + 1,
     started_at: existingStatus?.started_at ?? timestamp,
@@ -2863,7 +2928,9 @@ function buildObservedLifecycleStatus(
 }
 
 function controlPlaneStateSummary(operation: ControlPlaneOperation): string {
-  return `control_plane_status=${operation.status}`;
+  const status = `control_plane_status=${operation.status}`;
+  return operation.runner === "pi_rpc" && operation.status === "failed" && operation.lastError
+    ? `${status}: ${operation.lastError}` : status;
 }
 
 /**

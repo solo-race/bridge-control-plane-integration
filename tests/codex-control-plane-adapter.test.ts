@@ -122,6 +122,7 @@ describe("CodexControlPlaneAdapter", () => {
 
     for (const root of [missingRoot, fileRoot]) {
       const adapter = new CodexControlPlaneAdapter({
+        runner: "codex_app_server",
         executablePath: join(tempRoot, "unused-executable"),
         repository: { repoId: "repo-one", root },
         callTimeoutMs: 5_000
@@ -378,6 +379,7 @@ async function createAdapter(
   const { executablePath, launchLogPath, environmentLogPath, callLogPath } = await createFakeExecutable(tempRoot, scenario);
   const options = {
     executablePath,
+    runner: "codex_app_server",
     repository: { repoId, root },
     callTimeoutMs: 5_000,
     ...extraOptions

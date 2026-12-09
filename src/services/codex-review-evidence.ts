@@ -1,11 +1,35 @@
 import type { CodexParsedResult, CodexReviewResult } from "../contracts/codex-task.contract.js";
-import type { GitPathState } from "./git-service.js";
+import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
+import type { GitPathState, GitService } from "./git-service.js";
 import type { CodexRunManifest } from "./codex-run-manifest.js";
 import { effectiveForbiddenPatterns, isCodexRunArtifact, matchesAnyPattern } from "./codex-task-policy.js";
 
 type AcceptanceEntry = NonNullable<CodexParsedResult["acceptance_results"]>[number];
 type AcceptanceEvidence = CodexReviewResult["acceptance_evidence"];
 type ProductAcceptanceEvidence = CodexReviewResult["product_acceptance_evidence"];
+
+export async function readReviewPathStates(
+  git: GitService,
+  manifest: CodexRunManifest | undefined,
+  currentPaths: readonly string[],
+  claimedPaths: readonly string[]
+): Promise<GitPathState[] | undefined> {
+  if (manifest?.schema_version !== 3) return undefined;
+  // Pi compares every dirty baseline path, even if it is clean now or omitted from RESULT.json.
+  if (manifest.task.runner.requested_runner === "pi_rpc") {
+    return git.pathStates(manifest.baseline.initial_changed_paths, true);
+  }
+  if (!manifest.baseline.initial_path_states) return undefined;
+  return git.pathStates(claimedPaths.filter((path) => currentPaths.includes(path)));
+}
+
+export function piBaselineDrift(manifest: DelegationRunManifestV3, currentPathStates: readonly GitPathState[]): string[] {
+  // The manifest schema requires a complete indexed baseline for Pi.
+  const baselineStates = new Map(manifest.baseline.initial_path_states!.map((state) => [state.path, state]));
+  const currentStates = new Map(currentPathStates.map((state) => [state.path, state]));
+  const paths = initialReviewPaths(manifest, manifest.run_id);
+  return paths.filter((path) => stateChanged(baselineStates.get(path), currentStates.get(path)));
+}
 
 export function correlateCodexReviewPaths(input: {
   runId: string;
@@ -16,9 +40,7 @@ export function correlateCodexReviewPaths(input: {
 }): CodexReviewResult["scope_evidence"] {
   const currentPaths = uniqueSorted(input.currentPaths.filter((path) => !isReviewOperationalArtifact(path, input.runId)));
   const claimedPaths = uniqueSorted(input.claimedPaths.filter((path) => !isReviewOperationalArtifact(path, input.runId)));
-  const initialPaths = input.manifest?.schema_version === 2 || input.manifest?.schema_version === 3
-    ? uniqueSorted(input.manifest.baseline.initial_changed_paths.filter((path) => !isReviewOperationalArtifact(path, input.runId)))
-    : [];
+  const initialPaths = initialReviewPaths(input.manifest, input.runId);
   const initialSet = new Set(initialPaths);
   const currentSet = new Set(currentPaths);
   const claimedSet = new Set(claimedPaths);
@@ -33,6 +55,24 @@ export function correlateCodexReviewPaths(input: {
       ? input.manifest.caller_forbidden_paths
       : (input.manifest?.forbidden_paths ?? []));
 
+  if (input.manifest?.schema_version === 3 && input.manifest.task.runner.requested_runner === "pi_rpc") {
+    if (input.currentPathStates === undefined) throw new Error("Pi review requires current Git path states.");
+    const dirtyBaselineChanges = piBaselineDrift(input.manifest, input.currentPathStates);
+    const observed = uniqueSorted([...observedAfterBaseline, ...dirtyBaselineChanges]);
+    const observedSet = new Set(observed);
+    return {
+      newly_observed_paths: observed,
+      pre_existing_paths: initialPaths.filter((path) => !observedSet.has(path)),
+      attributed_paths: observed.filter((path) => claimedSet.has(path)),
+      dirty_baseline_attributed_paths: dirtyBaselineChanges.filter((path) => claimedSet.has(path)),
+      unattributed_paths: [],
+      out_of_scope_paths: allowed.length === 0 ? [] : observed.filter((path) => !matchesAnyPattern(path, allowed)),
+      forbidden_paths: observed.filter((path) => matchesAnyPattern(path, forbidden)),
+      claimed_but_not_observed: claimedPaths.filter((path) => !observedSet.has(path)),
+      observed_but_unreported: observed.filter((path) => !claimedSet.has(path)),
+      attribution_ambiguous_paths: []
+    };
+  }
   const baselineStates = input.manifest?.schema_version === 3 && input.manifest.baseline.initial_path_states
     ? new Map(input.manifest.baseline.initial_path_states.map((state) => [state.path, state]))
     : undefined;
@@ -62,6 +102,12 @@ export function correlateCodexReviewPaths(input: {
     observed_but_unreported: modernAttribution ? [] : observedAfterBaseline.filter((path) => !claimedSet.has(path)),
     attribution_ambiguous_paths: ambiguous
   };
+}
+
+function initialReviewPaths(manifest: CodexRunManifest | undefined, runId: string): string[] {
+  return manifest?.schema_version === 2 || manifest?.schema_version === 3
+    ? uniqueSorted(manifest.baseline.initial_changed_paths.filter((path) => !isReviewOperationalArtifact(path, runId)))
+    : [];
 }
 
 export function correlateTechnicalAcceptance(
@@ -205,7 +251,9 @@ function stateChanged(baseline: GitPathState | undefined, current: GitPathState 
   if (!baseline || !current) return false;
   return baseline.exists !== current.exists
     || baseline.kind !== current.kind
-    || baseline.content_sha256 !== current.content_sha256;
+    || baseline.content_sha256 !== current.content_sha256
+    || baseline.index_sha256 !== current.index_sha256
+    || baseline.executable !== current.executable;
 }
 
 function isReviewOperationalArtifact(path: string, runId: string): boolean {

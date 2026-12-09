@@ -3,12 +3,13 @@ import { realpath } from "node:fs/promises";
 import { z } from "zod";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { CodeIntelligenceConfigSchema, OperationsPolicyConfigSchema, WritePolicyConfigSchema } from "../config/schema.js";
+import { CodeIntelligenceConfigSchema, OperationsPolicyConfigSchema, PiProjectIdSchema, WritePolicyConfigSchema } from "../config/schema.js";
 
 const RepoConfigSchema = z.object({
   repo_id: z.string().min(1),
   display_name: z.string().min(1),
   root: z.string().min(1),
+  pi_project_id: PiProjectIdSchema.optional(),
   writes: WritePolicyConfigSchema.optional(),
   operations: OperationsPolicyConfigSchema.optional()
 });

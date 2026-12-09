@@ -362,7 +362,7 @@ export class DelegationGateService {
       readSafeRunArtifact(this.root, paths.resultJsonPath, MAX_RESULT_BYTES).catch(() => undefined)
     ]);
     const currentBindingFingerprint = attestation.binding.binding_version === 2
-      ? await this.git.contentFingerprint(attestation.binding.changed_paths)
+      ? await this.git.contentFingerprint(attestation.binding.changed_paths, input.manifest.task.runner.requested_runner === "pi_rpc")
       : input.legacy_review_state_fingerprint ?? await this.git.reviewStateFingerprint();
     const stateMatches = Boolean(
       promptText !== undefined

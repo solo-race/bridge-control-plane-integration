@@ -11,9 +11,6 @@ import type { RootRegistry } from "../services/root-registry.js";
 /** Hard per-pass bound on the runs inspected for one repository. */
 export const RUNNER_DISCOVERY_MAX_RUNS_PER_REPO = 50;
 
-/** Only the Codex app-server control plane is supported by this runner. */
-const SUPPORTED_RUNNER: AgentRunnerName = "codex_app_server";
-
 /**
  * Terminal lifecycle states, mirroring the consumer's selection policy. The
  * consumer keeps its set private, so the vocabulary is duplicated here rather
@@ -252,7 +249,7 @@ export class DelegationRunDiscovery {
     if (requestedRunner === undefined) {
       return { kind: "skip", reason: "malformed" };
     }
-    const supported = requestedRunner === SUPPORTED_RUNNER;
+    const supported = requestedRunner === "codex_app_server" || requestedRunner === "pi_rpc";
 
     if (status === undefined || status.status === "pending") {
       return supported
@@ -271,7 +268,7 @@ export class DelegationRunDiscovery {
     // Remaining nonterminal states are running and awaiting_input, which are
     // only recoverable while a durable control-plane operation is bound.
     const state = await new ControlPlaneStateStore(root, { now: this.now }).read(repoId, run.run_id);
-    if (state?.operation_id == null) {
+    if (state?.operation_id == null || state.provider !== requestedRunner) {
       return { kind: "skip", reason: "missing_binding" };
     }
     return { kind: "recoverable", status };

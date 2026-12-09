@@ -1,3 +1,4 @@
+import type { ControlPlaneRunner } from "../runner/control-plane-contracts.js";
 import { AgentRunnerAttemptSchema, type AgentRunnerAttempt } from "./artifact-contracts.js";
 import { readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 import { runPaths } from "./run-store.js";
@@ -49,10 +50,10 @@ export class DelegationAttemptStore {
    * control plane. Repeated calls keep the original start timestamp so the
    * runtime budget cannot be reset by a retry or process restart.
    */
-  async beginStart(repoId: string, runId: string, startedAt?: string): Promise<AgentRunnerAttempt> {
+  async beginStart(repoId: string, runId: string, startedAt: string | undefined, provider: ControlPlaneRunner): Promise<AgentRunnerAttempt> {
     const current = await this.read(repoId, runId);
     if (current !== undefined) {
-      assertStartAttempt(current, repoId, runId);
+      assertStartAttempt(current, repoId, runId, provider);
       if (current.state === "settled") {
         throw invalidAttempt();
       }
@@ -67,7 +68,7 @@ export class DelegationAttemptStore {
     return this.write({
       repo_id: repoId,
       run_id: runId,
-      provider: "codex_app_server",
+      provider,
       operation: "start",
       turn_index: 0,
       state: "in_flight",
@@ -76,14 +77,14 @@ export class DelegationAttemptStore {
   }
 
   /** Settle the initial start checkpoint while preserving its start time. */
-  async settleStart(repoId: string, runId: string, startedAt?: string): Promise<AgentRunnerAttempt> {
+  async settleStart(repoId: string, runId: string, startedAt: string | undefined, provider: ControlPlaneRunner): Promise<AgentRunnerAttempt> {
     const current = await this.read(repoId, runId);
     if (current === undefined) {
       const initialStartedAt = startedAt ?? this.timestamp();
       return this.write({
         repo_id: repoId,
         run_id: runId,
-        provider: "codex_app_server",
+        provider,
         operation: "start",
         turn_index: 0,
         state: "settled",
@@ -91,7 +92,7 @@ export class DelegationAttemptStore {
       });
     }
 
-    assertStartAttempt(current, repoId, runId);
+    assertStartAttempt(current, repoId, runId, provider);
     if (current.state === "settled") return current;
     return this.write({
       ...current,
@@ -117,11 +118,11 @@ function invalidAttempt(): RepoReaderError {
   return new RepoReaderError("RUNNER_INTERACTION_INVALID", "Runner attempt identity does not match the selected run.");
 }
 
-function assertStartAttempt(attempt: AgentRunnerAttempt, repoId: string, runId: string): void {
+function assertStartAttempt(attempt: AgentRunnerAttempt, repoId: string, runId: string, provider: ControlPlaneRunner): void {
   if (
     attempt.repo_id !== repoId
     || attempt.run_id !== runId
-    || attempt.provider !== "codex_app_server"
+    || attempt.provider !== provider
     || attempt.operation !== "start"
     || attempt.turn_index !== 0
   ) {

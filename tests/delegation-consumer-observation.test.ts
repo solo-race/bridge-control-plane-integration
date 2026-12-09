@@ -322,6 +322,7 @@ function expectedOperation(operationId: string, clientRequestId: string) {
   return {
     operationId,
     clientRequestId,
+    runner: "codex_app_server",
     operationType: "start_chat",
     status: "queued",
     phase: "queued",

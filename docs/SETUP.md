@@ -296,7 +296,7 @@ Behavior worth knowing before you start it:
   question keeps its place until you answer it with `repo_write_agent_reply`;
   scanning and lease heartbeat continue meanwhile.
 - Stopping the daemon is not cancellation. It releases only its own run leases,
-  leaves the Codex task and the central worker untouched, and never interrupts a
+  leaves the upstream task and the central worker untouched, and never interrupts a
   turn. To ask a run to stop, use `run-codex-cancel` below: it records the
   request, and the lease-holding runner process is what acts on it.
 - An unreachable control plane is never evidence about the work. A transient
@@ -322,6 +322,31 @@ Behavior worth knowing before you start it:
 - `repo_agent_runs` remains the inspection boundary: queue state, structured
   questions, the supervisor view, and `repo_write_agent_reply` keep working while
   all execution stays in the separate local process.
+
+### Queue a new Pi task
+
+Use a Pi-capable Control Plane (interface baseline `dc4f140`) for both the
+Runner's MCP client and the Worker. Set `CODEX_MCP_PI_BINARY` to the absolute
+path of a trusted Pi RPC executable in both environments. The Worker runs Pi;
+Pi tasks do not require a Codex login.
+
+In the existing Runner configuration above, set `repos[].pi_project_id` on
+the repository entry, for example `"pi_project_id": "worker-project-key"`.
+Use the exact ID in the Control Plane project registry, not the Bridge
+`repo_id`. Its registered directory must match the repository's real path.
+Keep `delegation_runner.provider` unchanged; the task chooses its backend.
+
+In the normal `repo_write_codex_task` payload for `repo_id: "my-repo"`, set:
+
+```json
+{"runner":{"mode":"queued","requested_runner":"pi_rpc"}}
+```
+
+Omit model options to keep Pi defaults. To override, add `provider` and
+`model_id` together, and/or `thinking_level` by itself. Pi supports new tasks
+only through Bridge and never falls back to Codex. Use `repo_agent_runs` with
+the returned `run_id` to check execution and `repo_codex_review` to inspect the
+validated `RESULT.json`; upstream completion alone is not acceptance.
 
 ### Manage Runner repositories
 

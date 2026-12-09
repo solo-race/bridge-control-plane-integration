@@ -411,6 +411,7 @@ describe("cancel entrypoint", () => {
     const fixture = await createFixture();
     await createRun(fixture, RUN_ID, "running");
     await new ControlPlaneStateStore(fixture.root).create({
+      provider: "codex_app_server",
       repo_id: REPO_ID,
       run_id: RUN_ID,
       operation_id: "operation-bound-cancel"

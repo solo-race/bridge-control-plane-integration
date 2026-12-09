@@ -24,6 +24,7 @@ export type FakeControlPlaneOptions = {
   name?: string;
   /** Initial upstream scenario; a test can change it later through `setScenario`. */
   scenario?: string;
+  piProject?: { id: string; cwd: string };
   statusSequence?: string[];
   statusResponseSequence?: string[];
   pollRecommended?: boolean;
@@ -67,6 +68,10 @@ export async function createFakeControlPlane(options: FakeControlPlaneOptions): 
     `FAKE_CONTROL_PLANE_LAUNCH_LOG=${launchLogPath}`,
     `FAKE_CONTROL_PLANE_CALL_LOG=${callLogPath}`,
     `FAKE_CONTROL_PLANE_IDEMPOTENCY_STATE=${idempotencyStatePath}`,
+    ...(options.piProject === undefined ? [] : [
+      `FAKE_CONTROL_PLANE_PI_PROJECT_ID=${options.piProject.id}`,
+      `FAKE_CONTROL_PLANE_PI_CWD=${options.piProject.cwd}`
+    ]),
     ...(options.statusSequence === undefined
       ? []
       : [`FAKE_CONTROL_PLANE_STATUS_SEQUENCE=${options.statusSequence.join(",")}`]),

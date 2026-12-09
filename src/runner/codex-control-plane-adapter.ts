@@ -21,11 +21,13 @@ import {
   type ControlPlanePendingInteractions,
   type ControlPlanePendingInteractionStatus,
   type ControlPlanePreflight,
+  type ControlPlaneRunner,
   type ControlPlaneToolName
 } from "./control-plane-contracts.js";
 
 export type CodexControlPlaneAdapterOptions = {
   executablePath: string;
+  runner: ControlPlaneRunner;
   repository: {
     repoId: string;
     root: string;
@@ -34,12 +36,14 @@ export type CodexControlPlaneAdapterOptions = {
 };
 
 export class CodexControlPlaneAdapter {
+  readonly runner: ControlPlaneRunner;
   private readonly client: ControlPlaneClient;
   private readonly repoId: string;
   private readonly configuredRoot: string;
   private approvedRoot: string | undefined;
 
   constructor(options: CodexControlPlaneAdapterOptions) {
+    this.runner = options.runner;
     this.repoId = validateRepoId(options.repository.repoId);
     this.configuredRoot = options.repository.root;
     this.client = new ControlPlaneClient({
@@ -70,30 +74,35 @@ export class CodexControlPlaneAdapter {
 
   async submit(
     runId: string,
-    { resumeThreadId, threadName, model, reasoning_effort }: {
+    { resumeThreadId, threadName, model, reasoning_effort, piProjectId, provider, model_id, thinking_level }: {
       resumeThreadId?: string;
       threadName?: string;
       model?: string;
       reasoning_effort?: string;
+      piProjectId?: string;
+      provider?: string;
+      model_id?: string;
+      thinking_level?: string;
     } = {}
   ): Promise<ControlPlaneOperation> {
     const root = this.requireApprovedRoot();
     const identity = controlPlaneClientRequestId(this.repoId, runId);
     const promptPath = runPaths(runId).prompt_path;
     const message = `Read and execute ${promptPath} as the authoritative task contract. Do not broaden its authorization or completion contract.`;
-    const request = resumeThreadId === undefined
+    const pi = this.runner === "pi_rpc";
+    const request = pi || resumeThreadId === undefined
       ? { operation_type: "start_chat", thread_mode: "new_thread", title: threadName }
       : { operation_type: "send_message", thread_mode: "continue_thread", chat_id: parseId(resumeThreadId, "chat_id") };
     const response = await this.callAndParse("codex_submit_task", {
       ...request,
-      model,
-      reasoning_effort,
+      ...(pi ? { runner: "pi_rpc", provider, model_id, thinking_level } : { model, reasoning_effort }),
       client_request_id: identity,
-      project_id: root,
+      project_id: pi ? piProjectId : root,
       cwd: root,
       agent_id: `gpt-repo:${this.repoId}`,
       message
     }, ControlPlaneOperationResponseSchema);
+    this.assertRunner(response, "codex_submit_task");
     if (response.clientRequestId !== identity) throw malformedResponse("codex_submit_task", ["clientRequestId"]);
     if (response.operationType !== request.operation_type) throw malformedResponse("codex_submit_task", ["operationType"]);
     if (request.chat_id !== undefined && response.threadId !== request.chat_id) {
@@ -107,6 +116,7 @@ export class CodexControlPlaneAdapter {
     const response = await this.callAndParse("codex_get_operation_status", {
       operation_id: parsedOperationId
     }, ControlPlaneOperationResponseSchema);
+    this.assertRunner(response, "codex_get_operation_status");
     if (response.operationId !== parsedOperationId) {
       throw malformedResponse("codex_get_operation_status", ["operationId"]);
     }
@@ -146,6 +156,12 @@ export class CodexControlPlaneAdapter {
 
   async close(): Promise<void> {
     await this.client.close();
+  }
+
+  private assertRunner(operation: ControlPlaneOperation, tool: ControlPlaneToolName): void {
+    if (operation.runner !== this.runner) {
+      throw malformedResponse(tool, ["runner"]);
+    }
   }
 
   private requireApprovedRoot(): string {

@@ -6,7 +6,7 @@ import {
   type DelegationRunRecord
 } from "../delegation/run-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { correlateCodexReviewPaths } from "../services/codex-review-evidence.js";
+import { correlateCodexReviewPaths, readReviewPathStates } from "../services/codex-review-evidence.js";
 import { GitService } from "../services/git-service.js";
 import type { ResultFinalizationDecision } from "./status-mapper.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
@@ -42,6 +42,18 @@ const RESULT_DETECTED_SUMMARY = "Delegation v3 RESULT.json was detected and vali
 const COMPLETED_SUMMARY = "Delegation v3 RESULT.json and Git evidence were verified.";
 const AGENT_BLOCKED_SUMMARY = "Delegation v3 RESULT.json reports blocked work.";
 
+export async function readPiStoppedGitEvidence(root: string, run: DelegationRunRecord): Promise<{
+  fields: ReturnType<typeof gitStatusFields>;
+  warnings: string[];
+}> {
+  assertV3Run(run);
+  const evidence = await captureGitEvidence(root, run, [], false);
+  return {
+    fields: gitStatusFields(run, evidence, false),
+    warnings: gitEvidenceWarnings(evidence.gateReasons)
+  };
+}
+
 export async function persistFinalizationDecision(
   input: PersistFinalizationDecisionInput
 ): Promise<AgentRunnerStatus> {
@@ -62,9 +74,7 @@ export async function persistFinalizationDecision(
       resultFound,
       warnings: [
         ...input.decision.warnings,
-        ...(gitEvidence.gateReasons.includes("git_unavailable")
-          ? gitEvidenceWarnings(["git_unavailable"])
-          : [])
+        ...gitEvidenceWarnings(gitEvidence.gateReasons)
       ],
       timestamp: new Date().toISOString(),
       gitEvidence,
@@ -150,13 +160,7 @@ async function persistTerminal(input: PersistTerminalInput): Promise<AgentRunner
     updated_at: input.timestamp,
     completed_at: input.timestamp,
     result_found: input.resultFound,
-    ...(input.gitEvidence?.status && input.gitEvidence.worktreeFingerprint !== undefined ? {
-      head_before: input.run.manifest.baseline.head_sha,
-      head_after: input.gitEvidence.status.head_sha,
-      worktree_fingerprint_before: input.run.manifest.baseline.worktree_fingerprint,
-      worktree_fingerprint_after: input.gitEvidence.worktreeFingerprint,
-      changed_paths: input.allowAttribution ? input.gitEvidence.scope.attributed_paths : []
-    } : {}),
+    ...gitStatusFields(input.run, input.gitEvidence, input.allowAttribution),
     warnings: [...new Set([...input.currentStatus.warnings, ...input.warnings])]
   });
 
@@ -170,6 +174,21 @@ async function persistTerminal(input: PersistTerminalInput): Promise<AgentRunner
     });
   }
   return status;
+}
+
+function gitStatusFields(run: DelegationV3RunRecord, evidence: GitEvidence | undefined, allowAttribution: boolean) {
+  if (!evidence?.status || evidence.worktreeFingerprint === undefined) return {};
+  const baseline = run.manifest.baseline;
+  const changedPaths = run.runner.requested_runner === "pi_rpc"
+    ? evidence.status.head_sha === baseline.head_sha ? evidence.scope.newly_observed_paths : []
+    : allowAttribution ? evidence.scope.attributed_paths : [];
+  return {
+    head_before: baseline.head_sha,
+    head_after: evidence.status.head_sha,
+    worktree_fingerprint_before: baseline.worktree_fingerprint,
+    worktree_fingerprint_after: evidence.worktreeFingerprint,
+    changed_paths: changedPaths
+  };
 }
 
 async function captureGitEvidence(
@@ -187,10 +206,8 @@ async function captureGitEvidence(
     const currentPaths = status.files
       .flatMap((entry) => [entry.original_path, entry.path])
       .filter((path): path is string => Boolean(path));
-    const currentClaimedPaths = claimedPaths.filter((path) => currentPaths.includes(path));
-    const currentPathStates = run.manifest.schema_version === 3 && run.manifest.baseline.initial_path_states
-      ? await git.pathStates(currentClaimedPaths)
-      : undefined;
+    const currentPathStates = enforceGate || run.runner.requested_runner === "pi_rpc"
+      ? await readReviewPathStates(git, run.manifest, currentPaths, claimedPaths) : undefined;
     const scope = correlateCodexReviewPaths({
       runId: run.run_id,
       manifest: run.manifest,
@@ -200,7 +217,8 @@ async function captureGitEvidence(
     });
     const gateReasons = enforceGate
       ? gitGateReasons(run.manifest.baseline.head_sha, status.head_sha, scope)
-      : [];
+      : run.runner.requested_runner === "pi_rpc" && run.manifest.baseline.head_sha !== status.head_sha
+        ? ["baseline_head_mismatch" as const] : [];
     return { status, worktreeFingerprint, scope, gateReasons };
   } catch {
     return {
@@ -270,7 +288,7 @@ function assertRunningStatus(
     || status.manifest_version !== 3
     || status.repo_id !== run.repo_id
     || status.run_id !== run.run_id
-    || status.runner !== "codex_app_server"
+    || status.runner !== run.runner.requested_runner
     || status.review_requirement !== run.manifest.review_requirement
     || status.prompt_path !== run.prompt_path
     || status.result_json_path !== run.result_json_path

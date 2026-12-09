@@ -333,16 +333,16 @@ export class AgentRunsService {
     warnings: string[]
   ): Promise<Pick<AgentRunSummary, "thread_name" | "control_plane_status">> {
     if (record.manifest.schema_version !== 3 || record.runner.mode !== "queued"
-      || record.runner.requested_runner !== "codex_app_server") return {};
+      || (record.runner.requested_runner !== "codex_app_server" && record.runner.requested_runner !== "pi_rpc")) return {};
     try {
       const state = await this.controlPlane.read(record.repo_id, record.run_id);
       if (state === undefined || state.operation_id === null) return {};
-      if (state.resume_from_run_id !== record.runner.resume_from_run_id) {
+      if (state.provider !== record.runner.requested_runner || state.resume_from_run_id !== record.runner.resume_from_run_id) {
         warnings.push("AGENT_RUN_CONTROL_PLANE_STATE_INVALID");
         return {};
       }
       const projection = state.last_external_status === null ? {} : { control_plane_status: state.last_external_status };
-      if (state.thread_name === undefined) return projection;
+      if (state.provider === "pi_rpc" || state.thread_name === undefined) return projection;
       // The worker names a new thread before starting its first turn. A queued
       // start request alone is not evidence that the named session exists.
       if (state.resume_thread_id === undefined && ![
@@ -376,6 +376,7 @@ export class AgentRunsService {
       }
       if (
         status.manifest_version !== record.manifest.schema_version
+        || (record.manifest.schema_version === 3 && record.runner.mode === "queued" && status.runner !== record.runner.requested_runner)
         || status.prompt_path !== record.prompt_path
         || status.result_json_path !== record.result_json_path
         || status.legacy_result_path !== record.legacy_result_path

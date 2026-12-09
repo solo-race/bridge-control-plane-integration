@@ -17,7 +17,7 @@ export async function readResumeSourceBinding(root: string, repoId: string, runI
     || status.repo_id !== repoId || status.run_id !== sourceRunId || status.runner !== "codex_app_server"
     || status.manifest_version !== 3 || status.review_requirement !== source.manifest.review_requirement
     || status.prompt_path !== source.prompt_path || status.result_json_path !== source.result_json_path
-    || state === undefined || state.operation_id === null || state.project_id === null
+    || state === undefined || state.provider !== "codex_app_server" || state.operation_id === null || state.project_id === null
     || state.resume_from_run_id !== source.runner.resume_from_run_id) {
     throw invalidSource();
   }

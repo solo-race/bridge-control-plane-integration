@@ -157,8 +157,8 @@ describe("DelegationRunDiscovery", () => {
     await writeStatus(roots.fixture, awaitingRunId, { status: "awaiting_input", started_at: SCAN_AT });
     await writeStatus(roots.fixture, unboundRunId, { status: "running", started_at: SCAN_AT });
     const stateStore = new ControlPlaneStateStore(roots.fixture);
-    await stateStore.create({ repo_id: "fixture", run_id: runningRunId, operation_id: "operation-running" });
-    await stateStore.create({ repo_id: "fixture", run_id: awaitingRunId, operation_id: "operation-awaiting" });
+    await stateStore.create({ provider: "codex_app_server", repo_id: "fixture", run_id: runningRunId, operation_id: "operation-running" });
+    await stateStore.create({ provider: "codex_app_server", repo_id: "fixture", run_id: awaitingRunId, operation_id: "operation-awaiting" });
 
     const outcome = (await discover(registry, ["fixture"]).scan()).repos[0]!;
 

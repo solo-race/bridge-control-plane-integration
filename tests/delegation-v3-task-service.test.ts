@@ -224,6 +224,7 @@ describe("DelegationV3TaskService", () => {
       commit: { attempted: false, allowed: false, status: "skipped" }
     });
     await new ControlPlaneStateStore(fixture.root).create({
+      provider: "codex_app_server",
       repo_id: repoId, run_id: source.run_id, operation_id: "prior-operation",
       project_id: "fixture-project", last_external_status: "running"
     });

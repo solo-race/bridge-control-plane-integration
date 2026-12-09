@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AgentRunnerNameSchema, AgentRunnerRunIdSchema, CodexRunnerModelOptionsShape } from "../delegation/artifact-contracts.js";
+import { AgentRunnerNameSchema, AgentRunnerRunIdSchema, CodexRunnerModelOptionsShape, PiRunnerModelOptionsShape } from "../delegation/artifact-contracts.js";
 import { ProductContextSnapshotSchema } from "./product-contract.contract.js";
 import { ValidationProfileSchema } from "./validation.contract.js";
 
@@ -135,6 +135,7 @@ export const DelegationRunnerV3Schema = z.object({
   requested_runner: AgentRunnerNameSchema.optional(),
   max_runtime_ms: z.number().int().positive().optional(),
   ...CodexRunnerModelOptionsShape,
+  ...PiRunnerModelOptionsShape,
   resume_from_run_id: AgentRunnerRunIdSchema.optional().describe("Explicit terminal same-repository Codex app-server run whose completed upstream thread will be continued.")
 }).strict().superRefine((value, context) => {
   if (value.mode !== "queued" || value.requested_runner !== "codex_app_server") {
@@ -146,6 +147,14 @@ export const DelegationRunnerV3Schema = z.object({
   }
   if (value.resume_from_run_id !== undefined && (value.mode !== "queued" || value.requested_runner !== "codex_app_server")) {
     context.addIssue({ code: "custom", path: ["resume_from_run_id"], message: "Session continuation requires queued codex_app_server execution." });
+  }
+  for (const field of ["provider", "model_id", "thinking_level"] as const) {
+    if (value[field] !== undefined && (value.mode !== "queued" || value.requested_runner !== "pi_rpc")) {
+      context.addIssue({ code: "custom", path: [field], message: "Pi options require queued pi_rpc execution." });
+    }
+  }
+  if ((value.provider === undefined) !== (value.model_id === undefined)) {
+    context.addIssue({ code: "custom", path: ["provider"], message: "Pi provider and model_id must be supplied together." });
   }
   if (value.mode === "queued" && value.requested_runner === undefined) {
     context.addIssue({ code: "custom", path: ["requested_runner"], message: "queued mode requires requested_runner." });
@@ -357,7 +366,9 @@ export const DelegationPathStateV3Schema = z.object({
   exists: z.boolean(),
   kind: z.enum(["file", "symlink", "missing", "other"]),
   head_blob_sha256: z.string().regex(/^[a-f0-9]{40}$/).optional(),
-  content_sha256: z.string().regex(/^[a-f0-9]{64}$/)
+  content_sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  index_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  executable: z.boolean().optional()
 }).strict();
 
 export const DelegationBaselineV3Schema = z.object({
@@ -405,6 +416,18 @@ export const DelegationRunManifestV3Schema = z.object({
   }
   if (!sameArray(value.task.forbidden_paths, value.authorization.caller_forbidden_paths)) {
     context.addIssue({ code: "custom", path: ["authorization", "caller_forbidden_paths"], message: "Manifest forbidden paths must match the normalized task." });
+  }
+  if (value.task.runner.requested_runner === "pi_rpc") {
+    const { initial_changed_paths: paths, initial_path_states: states } = value.baseline;
+    const remaining = new Set(paths);
+    if (states?.length !== paths.length
+      || states.some(({ path, index_sha256 }) => index_sha256 === undefined || !remaining.delete(path))) {
+      context.addIssue({
+        code: "custom",
+        path: ["baseline", "initial_path_states"],
+        message: "Pi manifests require an indexed snapshot of every initially changed path."
+      });
+    }
   }
   const productTask = value.task_kind === "product_slice" || value.task_kind === "product_correction";
   if (productTask && (value.review_requirement !== "product_required" || value.product_binding.kind !== "selected")) {

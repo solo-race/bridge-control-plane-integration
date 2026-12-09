@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { lstat, readlink } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, readlink, realpath } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { delegationControlArtifactGitExcludes, isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
@@ -17,6 +17,8 @@ export type GitPathState = {
   kind: "file" | "symlink" | "missing" | "other";
   head_blob_sha256?: string;
   content_sha256: string;
+  index_sha256?: string;
+  executable?: boolean;
 };
 
 export class GitService {
@@ -96,15 +98,24 @@ export class GitService {
     };
   }
 
-  async pathStates(paths: readonly string[]): Promise<GitPathState[]> {
+  async pathStates(paths: readonly string[], includeIndex = false): Promise<GitPathState[]> {
     const normalized = [...new Set(paths.map(validateRepoPath))].sort((a, b) => a.localeCompare(b));
+    if (normalized.length === 0) return [];
+    const root = await realpath(this.root);
+    const indexEntries = includeIndex ? await this.indexEntries(normalized) : undefined;
     const states: GitPathState[] = [];
-    for (const path of normalized) states.push(await this.pathState(path));
+    for (const path of normalized) {
+      const state = await this.pathState(root, path, includeIndex);
+      if (indexEntries) {
+        state.index_sha256 = createHash("sha256").update((indexEntries.get(path) ?? []).join("\0")).digest("hex");
+      }
+      states.push(state);
+    }
     return states;
   }
 
-  async contentFingerprint(paths: readonly string[]): Promise<string> {
-    const states = await this.pathStates(paths);
+  async contentFingerprint(paths: readonly string[], includeIndex = false): Promise<string> {
+    const states = await this.pathStates(paths, includeIndex);
     if (states.length === 0) return "clean";
     const hash = createHash("sha256");
     for (const state of states) hash.update(JSON.stringify(state)).update("\0");
@@ -128,33 +139,53 @@ export class GitService {
       .sort((a, b) => a.localeCompare(b));
   }
 
-  private async pathState(path: string): Promise<GitPathState> {
-    const absolute = join(this.root, path);
-    let exists = true;
+  private async indexEntries(paths: readonly string[]): Promise<Map<string, string[]>> {
+    const selected = new Set(paths);
+    const entries = new Map<string, string[]>();
+    const output = await this.gitText(["ls-files", "--stage", "-z"], STATUS_LIMIT);
+    for (const entry of output.split("\0")) {
+      const tab = entry.indexOf("\t");
+      if (tab === -1) continue;
+      const path = entry.slice(tab + 1);
+      if (!selected.has(path)) continue;
+      const stages = entries.get(path) ?? [];
+      stages.push(entry.slice(0, tab));
+      entries.set(path, stages);
+    }
+    return entries;
+  }
+
+  private async pathState(root: string, path: string, includeIndex: boolean): Promise<GitPathState> {
+    const absolute = join(root, path);
     let kind: GitPathState["kind"] = "file";
     let contentSha: string;
+    let executable: boolean | undefined;
     try {
-      const stat = await lstat(absolute);
+      // An old baseline path may now be under a symlink. Git treats the
+      // original child as absent; do not read through the replacement.
+      const parent = dirname(absolute);
+      const stat = path === "." || await realpath(parent) === parent ? await lstat(absolute) : undefined;
+      if (stat === undefined) return missingPathState(path);
       if (stat.isSymbolicLink()) {
         kind = "symlink";
         contentSha = createHash("sha256").update(await readlink(absolute)).digest("hex");
       } else if (stat.isFile()) {
+        if (includeIndex) executable = Boolean(stat.mode & 0o100);
         contentSha = await hashFile(absolute);
       } else {
         kind = "other";
         contentSha = createHash("sha256").update(`other:${stat.mode}:${stat.size}`).digest("hex");
       }
     } catch (error) {
-      if (!isNotFoundError(error)) throw error;
-      exists = false;
-      kind = "missing";
-      contentSha = createHash("sha256").update("missing").digest("hex");
+      if (!isNotFoundError(error) && (error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
+      return missingPathState(path);
     }
     return {
       path,
-      exists,
+      exists: true,
       kind,
-      content_sha256: contentSha
+      content_sha256: contentSha,
+      ...(executable === undefined ? {} : { executable })
     };
   }
 
@@ -191,6 +222,10 @@ export class GitService {
     return result.stdout;
   }
 
+}
+
+function missingPathState(path: string): GitPathState {
+  return { path, exists: false, kind: "missing", content_sha256: createHash("sha256").update("missing").digest("hex") };
 }
 
 async function hashFile(path: string): Promise<string> {

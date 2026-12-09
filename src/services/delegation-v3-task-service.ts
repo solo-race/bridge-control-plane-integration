@@ -90,7 +90,7 @@ export class DelegationV3TaskService {
     reason?: string
   ): Promise<z.infer<typeof DelegationWriteResultV3Schema>> {
     const resolved = await this.resolveTask(taskInput);
-    const baseline = await this.captureBaseline(resolved.task.run_id!);
+    const baseline = await this.captureBaseline(resolved.task.run_id!, resolved.task.runner.requested_runner === "pi_rpc");
     const effectiveForbidden = effectiveForbiddenPatterns(resolved.task.forbidden_paths);
     const paths = codexRunPaths(resolved.task.run_id!);
     const promptWithoutBaseline = renderDelegationPromptV3({
@@ -295,7 +295,7 @@ export class DelegationV3TaskService {
     };
   }
 
-  private async captureBaseline(runId: string): Promise<CodexBaseline> {
+  private async captureBaseline(runId: string, includeIndex: boolean): Promise<CodexBaseline> {
     const [status, worktreeFingerprint] = await Promise.all([
       this.git.status(),
       this.git.worktreeFingerprint()
@@ -309,7 +309,7 @@ export class DelegationV3TaskService {
       head_sha: status.head_sha,
       worktree_fingerprint: worktreeFingerprint,
       initial_changed_paths: paths,
-      initial_path_states: await this.git.pathStates(paths)
+      initial_path_states: await this.git.pathStates(paths, includeIndex)
     };
   }
 }

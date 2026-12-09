@@ -342,7 +342,7 @@ describe("DelegationConsumer stop interlock", () => {
     const claimed = await consumer.claim(input);
     if (reason !== undefined) {
       // A checkpoint from an earlier submit blocks blind local cancellation.
-      await new DelegationAttemptStore(fixture.root).beginStart(REPO_ID, runId, claimed.status.started_at ?? undefined);
+      await new DelegationAttemptStore(fixture.root).beginStart(REPO_ID, runId, claimed.status.started_at ?? undefined, "codex_app_server");
       await recordStopIntent(fixture, runId, reason);
     }
 
