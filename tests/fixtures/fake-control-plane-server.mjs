@@ -90,6 +90,9 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
       }
       return toolSuccess(validHealth());
     case "codex_preflight_project_run":
+      if (scenario === "preflight-disallowed-root") {
+        return toolError("INVALID_ARGUMENT", "cwd is outside configured allowed roots.");
+      }
       if (scenario === "malformed-preflight") return toolSuccess({ ok: true, status: "ok" });
       if (args.project_id !== args.cwd || args.workflow_kind !== "write" || args.live_probe !== false) {
         return toolError("INVALID_ARGUMENT", "Preflight translation was invalid.");
@@ -269,6 +272,9 @@ function submit(args) {
   }
   let operation = [...operations.values()].find((candidate) => candidate.clientRequestId === identity);
   if (!operation) {
+    if (scenario === "submit-project-not-found") {
+      return toolError("CODEX_PROJECT_NOT_FOUND", "Codex project was not found.");
+    }
     operationSequence += 1;
     operation = validOperation(`operation-${operationSequence}`, identity);
     if (resume) Object.assign(operation, { operationType: "send_message", threadId: args.chat_id, chatId: args.chat_id });

@@ -72,8 +72,7 @@ export async function runSingleDelegation(options: SingleRunOptions): Promise<Si
       submitted = await consumer.reconcileSubmission(input);
     }
 
-    // A recorded stop intent closed this run locally before it ever reached
-    // upstream, so there is no upstream operation to observe.
+    // Rejected or locally stopped submissions have no operation to observe.
     if ("submissionStopReason" in submitted) {
       return {
         repoId: submitted.repoId,

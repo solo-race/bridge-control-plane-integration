@@ -330,6 +330,53 @@ describe("DelegationConsumer stop delivery", () => {
 
 describe("DelegationConsumer stop interlock", () => {
   test.each([
+    [undefined, "failed"],
+    ["cancel_requested", "canceled"],
+    ["runtime_budget_exhausted", "timed_out"]
+  ] as const)("closes a rejected submission with %s intent as %s", async (reason, expectedStatus) => {
+    const fixture = await createFixture({ scenario: "submit-project-not-found" });
+    const runId = runIdFor("unbound", `project-not-found-${expectedStatus}`);
+    await writeQueuedV3Run(fixture.root, runId, { runner: "codex_app_server" });
+    const consumer = createConsumer(fixture);
+    const input = { repoId: REPO_ID, runId };
+    const claimed = await consumer.claim(input);
+    if (reason !== undefined) {
+      // A checkpoint from an earlier submit blocks blind local cancellation.
+      await new DelegationAttemptStore(fixture.root).beginStart(REPO_ID, runId, claimed.status.started_at ?? undefined);
+      await recordStopIntent(fixture, runId, reason);
+    }
+
+    const result = await progressAdmittedRun(consumer, input, {
+      signal: new AbortController().signal, onIdle: async () => undefined
+    });
+
+    expect(result).toMatchObject({ kind: "terminal", status: expectedStatus });
+    const events = await readEvents(fixture.root, runId);
+    expect(events.map(event => event.event_type)).toEqual(["claimed", expectedStatus]);
+    if (expectedStatus === "failed") expect(events.at(-1)?.summary).toBe("CODEX_PROJECT_NOT_FOUND");
+    expect((await new ControlPlaneStateStore(fixture.root).read(REPO_ID, runId))?.operation_id).toBeNull();
+    expect((await readCalls(fixture.controlPlane.callLogPath)).filter(call => call.name === "codex_submit_task")).toHaveLength(1);
+    expect(await interruptCalls(fixture)).toHaveLength(0);
+  });
+
+  test("closes a first preflight rejection without submitting", async () => {
+    const fixture = await createFixture({ scenario: "preflight-disallowed-root" });
+    const runId = runIdFor("unbound", "preflight-root");
+    await writeQueuedV3Run(fixture.root, runId, { runner: "codex_app_server" });
+    const consumer = createConsumer(fixture);
+    const input = { repoId: REPO_ID, runId };
+    const result = await progressAdmittedRun(consumer, input, {
+      signal: new AbortController().signal, onIdle: async () => undefined
+    });
+
+    expect(result).toMatchObject({ kind: "terminal", status: "failed" });
+    expect((await readEvents(fixture.root, runId)).at(-1)).toMatchObject({
+      event_type: "failed", summary: "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
+    });
+    expect((await readCalls(fixture.controlPlane.callLogPath)).some(call => call.name === "codex_submit_task")).toBe(false);
+  });
+
+  test.each([
     ["cancel_requested", "canceled"],
     ["runtime_budget_exhausted", "timed_out"]
   ] as const)(

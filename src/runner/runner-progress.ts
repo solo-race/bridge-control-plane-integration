@@ -100,8 +100,8 @@ const TERMINAL_STATUSES: Partial<Record<AgentRunnerStatus["status"], true>> = {
  *
  * A terminal status has exactly four writers: the finalization decision for a
  * completed run, the observed-lifecycle mapping for a terminal upstream status,
- * the local stop write for a recorded intent whose run provably never reached
- * upstream, and the bounded recovery-exhaustion write, which belongs to the
+ * the local terminal write when submission was rejected or a stop intent
+ * prevented submission, and the bounded recovery-exhaustion write, which belongs to the
  * daemon's recovery gate and never runs while a transient failure is still
  * inside its window. Every one of them writes once, and a terminal status is
  * never reopened.
@@ -141,9 +141,7 @@ export async function progressAdmittedRun(
   const outcome = (value: RunProgressOutcome): RunProgressOutcome =>
     passedWarnings.length === 0 ? value : { ...value, warnings: passedWarnings };
 
-  // The only pre-submit outcome is a recorded stop intent whose run provably
-  // never reached upstream: it was closed locally, so it is terminal and no
-  // operation exists to observe for it.
+  // Rejected or locally stopped submissions have no operation to observe.
   if ("submissionStopReason" in submitted) {
     return { kind: "terminal", status: submitted.status.status };
   }

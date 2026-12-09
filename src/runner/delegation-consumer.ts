@@ -103,21 +103,14 @@ export type SubmittedDelegationRun = {
   warnings?: string[];
 };
 
-/**
- * Bounded pre-submit result. The run is claimed but produced no upstream
- * operation: a recorded stop intent closed it locally through its own terminal
- * status write. The intent artifact is that transition's evidence, the run
- * provably never reached upstream (it has no submission checkpoint), and no
- * operation exists to observe. Callers must return before any operation access,
- * and nothing is written to the run beyond that terminal status.
- */
+/** Terminal submission outcome with no upstream operation to observe. */
 export type DelegationSubmissionStop = {
   repoId: string;
   runId: string;
   root: string;
   run: DelegationRunRecord;
   status: AgentRunnerStatus;
-  submissionStopReason: "stopped";
+  submissionStopReason: "stopped" | "terminal";
 };
 
 export type DelegationSubmissionResult = SubmittedDelegationRun | DelegationSubmissionStop;
@@ -752,7 +745,22 @@ export class DelegationConsumer {
         throw controlPlaneBindingMissing();
       }
 
-      const preflight = await readReadyPreflight(adapter);
+      let preflight;
+      try {
+        preflight = await readReadyPreflight(adapter);
+      } catch (error) {
+        // A prior submission checkpoint may hide a live operation. Preflight
+        // alone cannot rule it out, so only close a first-contact rejection.
+        if (
+          status.status !== "claimed"
+          || attempt !== undefined
+          || !(error instanceof RepoReaderError)
+          || error.code !== "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
+          || error.diagnostics?.tool !== "codex_preflight_project_run"
+          || error.diagnostics?.upstream_code !== "INVALID_ARGUMENT"
+        ) throw error;
+        return await this.closeRejectedSubmission(selected, status, error.code);
+      }
       if (state === undefined) {
         throw controlPlaneBindingMissing();
       }
@@ -783,12 +791,28 @@ export class DelegationConsumer {
         status.started_at ?? undefined
       );
 
-      const operation = await adapter.submit(selected.runId, {
-        resumeThreadId: state.resume_thread_id,
-        threadName: state.thread_name,
-        model: selected.run.runner.model,
-        reasoning_effort: selected.run.runner.reasoning_effort
-      });
+      let operation;
+      try {
+        operation = await adapter.submit(selected.runId, {
+          resumeThreadId: state.resume_thread_id,
+          threadName: state.thread_name,
+          model: selected.run.runner.model,
+          reasoning_effort: selected.run.runner.reasoning_effort
+        });
+      } catch (error) {
+        // Control Plane looks up the stable client request id before resolving
+        // the project. This specific rejection proves there was no accepted
+        // operation to recover. Transport failures and other NOT_FOUND errors
+        // say no such thing and still go through existing reconciliation.
+        if (
+          status.status !== "claimed"
+          || !(error instanceof RepoReaderError)
+          || error.code !== "RUNNER_CONTROL_PLANE_NOT_FOUND"
+          || error.diagnostics?.tool !== "codex_submit_task"
+          || error.diagnostics?.upstream_code !== "CODEX_PROJECT_NOT_FOUND"
+        ) throw error;
+        return await this.closeRejectedSubmission(selected, status, "CODEX_PROJECT_NOT_FOUND");
+      }
       assertSubmittedOperation(operation, selected.repoId, selected.runId, preflight.projectId, state);
       // The upstream answered with the operation it created, which is exactly
       // the evidence a recovery episode was waiting for.
@@ -2109,12 +2133,19 @@ export class DelegationConsumer {
     return status;
   }
 
-  /**
-   * Close a run that carries a recorded stop intent, no upstream operation
-   * binding, and no submission checkpoint: the run provably never reached
-   * upstream. The intent is re-verified as durable evidence before the single
-   * terminal write, and no upstream call is made or observed for the run.
-   */
+  private async closeRejectedSubmission(
+    selected: EligibleDelegationRun,
+    status: AgentRunnerStatus,
+    summary: "RUNNER_CONTROL_PLANE_INVALID_REQUEST" | "CODEX_PROJECT_NOT_FOUND"
+  ): Promise<DelegationSubmissionStop> {
+    const intent = await this.loadStopIntent(selected.repoId, selected.runId);
+    if (intent !== undefined) return await this.closeStoppedUnboundRun(selected, status, intent);
+    const subject = { repoId: selected.repoId, runId: selected.runId, root: selected.root, run: selected.run, status };
+    const failed = await this.applyLifecycleStatus({ ...subject, summary }, "failed", "failed");
+    return { ...subject, status: failed, submissionStopReason: "terminal" };
+  }
+
+  /** Close a recorded stop once local or upstream evidence rules out an operation. */
   private async closeStoppedUnboundRun(
     selected: EligibleDelegationRun,
     status: AgentRunnerStatus,
