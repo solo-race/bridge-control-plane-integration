@@ -528,6 +528,27 @@ describe("runner daemon consumer loop", () => {
     await expectNoInterrupts(fixture);
   }, TEST_TIMEOUT_MS);
 
+  test("logs only bounded Control Plane failure fields for the admitted run", async () => {
+    const fixture = await createFixture(["fixture"], { scenario: "health-tool-error" });
+    const runId = "2026-09-15T107000Z-daemon-health-error";
+    await prepareRun(fixture, "fixture", runId);
+    const errors: string[] = [];
+    const { daemon, result } = startDaemon(fixture, {}, (line) => errors.push(line));
+
+    await waitFor("the degraded upstream", async () => daemon.snapshot().upstreamStatus === "degraded");
+    daemon.requestStop("requested");
+    await result;
+
+    expect(errors.map((line) => JSON.parse(line))).toEqual([{
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
+      run_id: runId,
+      tool: "codex_health_summary",
+      category: "upstream_error",
+      upstream_code: "CODEX_STATE_BUSY"
+    }]);
+    expect(await submitIdentities(fixture)).toEqual([]);
+  }, TEST_TIMEOUT_MS);
+
   test("survives a failing upstream, keeps the admission, and backs off", async () => {
     const fixture = await createFixture(["fixture"], {
       scenario: "broken-health",
@@ -642,7 +663,8 @@ async function createGitRepo(tempRoot: string, repoId: string): Promise<RepoEntr
 
 function startDaemon(
   fixture: Fixture,
-  overrides: Partial<DelegationRunnerSettings> = {}
+  overrides: Partial<DelegationRunnerSettings> = {},
+  stderr: (line: string) => void = () => undefined
 ): { daemon: DelegationRunnerDaemon; result: Promise<RunnerDaemonResult> } {
   const startup: RunnerStartupEnabled = {
     enabled: true,
@@ -662,7 +684,7 @@ function startDaemon(
       ...overrides
     }
   };
-  const daemon = new DelegationRunnerDaemon({ startup, io: { stdout: () => undefined, stderr: () => undefined } });
+  const daemon = new DelegationRunnerDaemon({ startup, io: { stdout: () => undefined, stderr } });
   const started = { daemon, result: daemon.run() };
   startedDaemons.push(started);
   return started;

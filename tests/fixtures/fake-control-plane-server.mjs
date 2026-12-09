@@ -66,6 +66,9 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
   }
   switch (name) {
     case "codex_health_summary":
+      if (scenario === "health-tool-error") {
+        return toolError("CODEX_STATE_BUSY", "Raw upstream detail must not be logged.", true);
+      }
       if (scenario === "malformed-health") return toolSuccess({ ok: true, overallStatus: "healthy" });
       if (scenario === "degraded-health" || scenario === "degraded-preflight-not-ready") {
         return toolSuccess({

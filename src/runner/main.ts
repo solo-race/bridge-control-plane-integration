@@ -49,7 +49,7 @@ export async function runRunnerMain(argv: string[], io: RunnerMainIo = {}): Prom
       return 0;
     }
 
-    const daemon = new DelegationRunnerDaemon({ startup });
+    const daemon = new DelegationRunnerDaemon({ startup, io: { stderr } });
     const releaseSignalHandlers = directEntry ? registerStopHandlers(daemon) : undefined;
     try {
       const result = await daemon.run();

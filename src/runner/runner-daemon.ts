@@ -327,7 +327,7 @@ export class DelegationRunnerDaemon {
       }
       this.applyOutcome(outcome);
     } catch (error) {
-      await this.applyFailure(error);
+      await this.applyFailure(admitted.runId, error);
     } finally {
       this.controller.signal.removeEventListener("abort", stopProgress);
     }
@@ -519,19 +519,35 @@ export class DelegationRunnerDaemon {
     }
   }
 
-  private async applyFailure(error: unknown): Promise<void> {
-    const code = this.boundedCode(error);
-    if (code !== null && LOST_ADMISSION_CODES[code] === true) {
+  private async applyFailure(runId: string, error: unknown): Promise<void> {
+    if (!(error instanceof RepoReaderError)) {
+      this.recordWarning(WARNING_PASS_FAILED);
+      return;
+    }
+    const { code } = error;
+    if (LOST_ADMISSION_CODES[code] === true) {
       this.recordWarning(code);
       await this.releaseAdmission();
       return;
     }
-    if (code !== null && code.startsWith(CONTROL_PLANE_CODE_PREFIX)) {
+    if (code.startsWith(CONTROL_PLANE_CODE_PREFIX)) {
       this.upstreamStatus = "degraded";
       this.recordWarning(code);
+      if (code === "RUNNER_CONTROL_PLANE_CALL_FAILED") {
+        const { tool, category, upstream_code } = error.diagnostics;
+        // The upstream code is untrusted text; log only code-shaped values.
+        this.options.io?.stderr?.(JSON.stringify({
+          code,
+          run_id: runId,
+          tool: typeof tool === "string" ? tool : undefined,
+          category: typeof category === "string" ? category : undefined,
+          upstream_code: typeof upstream_code === "string" && /^[A-Z][A-Z0-9_]{0,199}$/.test(upstream_code)
+            ? upstream_code : undefined
+        }));
+      }
       return;
     }
-    this.recordWarning(code ?? WARNING_PASS_FAILED);
+    this.recordWarning(code);
   }
 
   /**
