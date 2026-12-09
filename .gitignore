@@ -4,6 +4,7 @@
 .chatgpt/operations/*.json
 .chatgpt/handoffs/*.local.md
 .chatgpt/backlog/*.local.md
+.codex/
 
 # Dependencies
 node_modules/
@@ -30,6 +31,7 @@ playwright-report/
 config.local.json
 *.local.json
 *.local.json.*
+*secrets
 
 # OS and editor files
 .DS_Store
