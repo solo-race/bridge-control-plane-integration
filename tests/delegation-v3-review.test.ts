@@ -9,6 +9,7 @@ import { DelegationV3TaskService } from "../src/services/delegation-v3-task-serv
 import { GitReviewService } from "../src/services/git-review-service.js";
 import { parseCodexRunManifest } from "../src/services/codex-run-manifest.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
+import { sha256Text } from "../src/services/codex-task-policy.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { WritePolicy } from "../src/services/write-policy.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
@@ -175,6 +176,38 @@ describe("Delegation v3 review compatibility", () => {
       next_child_kind: null
     });
     expect(review.next_tool_payloads).not.toHaveProperty("repo_write_codex_task");
+  });
+
+  test("accepts the original v3 prompt without the receipt rule but rejects other prompt changes", async () => {
+    const fixture = await reviewFixture(false);
+    const task = await taskService(fixture.root).write(technicalTask());
+    const promptPath = join(fixture.root, task.prompt_path);
+    const manifestPath = join(fixture.root, task.manifest_path);
+    const manifest = parseCodexRunManifest(JSON.parse(await readFile(manifestPath, "utf8")));
+    const currentPrompt = await readFile(promptPath, "utf8");
+    const oldPrompt = currentPrompt.replace(/^Do not list the result receipt .*\n/m, "");
+    expect(oldPrompt).not.toBe(currentPrompt);
+
+    const reviewWithPrompt = async (prompt: string) => {
+      await writeFile(promptPath, prompt);
+      await writeFile(manifestPath, JSON.stringify({
+        ...manifest,
+        prompt_sha256: sha256Text(prompt),
+        prompt_byte_count: Buffer.byteLength(prompt, "utf8")
+      }));
+      return reviewService(fixture.root).review({ repo_id: "fixture", run_id: task.run_id });
+    };
+
+    const original = await reviewWithPrompt(oldPrompt);
+    expect(original.integrity).toMatchObject({ manifest_bound: true, prompt_content_matches: true });
+
+    const modified = await reviewWithPrompt(`${oldPrompt}Extra instruction.\n`);
+    expect(modified.integrity).toMatchObject({
+      manifest_bound: false,
+      prompt_content_matches: false,
+      prompt_hash_matches: true,
+      prompt_byte_count_matches: true
+    });
   });
 
   test("attributes a claimed file that was already dirty when the run started", async () => {

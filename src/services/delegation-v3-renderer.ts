@@ -16,6 +16,7 @@ export function renderDelegationPromptV3(input: {
   productBinding: DelegationProductBindingV3;
   effectiveForbiddenPaths: readonly string[];
   audit: DelegationAuditV3;
+  includeReceiptChangeRule?: boolean;
 }): string {
   const { task, runId, paths, productBinding, effectiveForbiddenPaths, audit } = input;
   return [
@@ -49,7 +50,7 @@ export function renderDelegationPromptV3(input: {
     renderValidation(task),
     renderRunner(task),
     renderAudit(audit),
-    renderCompletion(task, paths),
+    renderCompletion(task, paths, input.includeReceiptChangeRule ?? true),
     "Do not stage, commit, push, deploy, or modify Git history.",
     "Do not edit `.chatgpt/**` except this run's authoritative `RESULT.json`.",
     ""
@@ -215,7 +216,7 @@ function renderAudit(audit: DelegationAuditV3): string {
   ].join("\n");
 }
 
-function renderCompletion(task: DelegationTaskV3, paths: ResultPaths): string {
+function renderCompletion(task: DelegationTaskV3, paths: ResultPaths, includeReceiptChangeRule: boolean): string {
   const result: DelegationResultV3 = {
     schema_version: 3,
     repo_id: task.repo_id,
@@ -243,6 +244,9 @@ function renderCompletion(task: DelegationTaskV3, paths: ResultPaths): string {
     "A completed result must report every PAC and TAC id exactly once, use `passed` for every criterion with concrete evidence, and contain no blockers or scope-extension requests.",
     "For blocked work, use `passed` for criteria already proven, `failed` for criteria disproven, and `unverified` for criteria not yet proven.",
     "A blocked result must include a blocker or a structured scope_extension_required entry.",
+    ...(includeReceiptChangeRule ? [
+      "Do not list the result receipt (`RESULT.json`) in `changed_files`; if the task made no project changes (including read-only work), set both `changed_files` and `connected_changes` to `[]`."
+    ] : []),
     "Use this exact completed-result shape:",
     "",
     "```json",

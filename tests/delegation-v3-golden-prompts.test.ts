@@ -73,6 +73,8 @@ describe("Delegation v3 golden prompt matrix", () => {
     expect(prompt).toContain("Complete logically connected work inside the authorization boundary");
     expect(prompt).toContain(`write strict JSON to \`${RESULT_JSON_PATH}\``);
     expect(prompt).toContain("RESULT.json is the only result artifact for this task.");
+    expect(prompt).toContain("Do not list the result receipt (`RESULT.json`) in `changed_files`;");
+    expect(prompt).toContain("if the task made no project changes (including read-only work), set both `changed_files` and `connected_changes` to `[]`.");
     expect(prompt).toContain("use only `passed`, `failed`, or `unverified`. Never write `verified`.");
     expect(prompt).toContain("use `passed` for every criterion with concrete evidence");
     expect(prompt).toContain("provide a separate user-facing completion response");
