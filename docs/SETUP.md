@@ -325,16 +325,18 @@ Behavior worth knowing before you start it:
 
 ### Queue a new Pi task
 
-Use a Pi-capable Control Plane (interface baseline `dc4f140`) for both the
+Use a Pi-capable Control Plane with Pi project lookup by working directory for both the
 Runner's MCP client and the Worker. Set `CODEX_MCP_PI_BINARY` to the absolute
 path of a trusted Pi RPC executable in both environments. The Worker runs Pi;
 Pi tasks do not require a Codex login.
 
-In the existing Runner configuration above, set `repos[].pi_project_id` on
-the repository entry, for example `"pi_project_id": "worker-project-key"`.
-Use the exact ID in the Control Plane project registry, not the Bridge
-`repo_id`. Its registered directory must match the repository's real path.
-Keep `delegation_runner.provider` unchanged; the task chooses its backend.
+The Runner passes the repository's real path as `cwd`. The Control Plane
+looks up that exact directory in its existing project registry; no Pi-specific
+repository mapping is required. Existing `repos[].pi_project_id` settings
+remain explicit overrides. Use the canonical Control Plane ID there if
+multiple project registrations share a directory. Upgrade the Control Plane
+before the Runner if you want to omit this setting. Keep
+`delegation_runner.provider` unchanged; the task chooses its backend.
 
 In the normal `repo_write_codex_task` payload for `repo_id: "my-repo"`, set:
 

@@ -122,7 +122,6 @@ export type DelegationSubmissionResult = SubmittedDelegationRun | DelegationSubm
 type SubmitRejectionCode = "CODEX_PROJECT_NOT_FOUND" | "INVALID_ARGUMENT";
 type SubmissionRejectionCode = SubmitRejectionCode
   | "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
-  | "PI_PROJECT_ID_NOT_CONFIGURED"
   | "PI_BASELINE_CHANGED_BEFORE_SUBMISSION";
 
 export type PendingInteractionsObservation = {
@@ -680,9 +679,11 @@ export class DelegationConsumer {
     // it names.
     const hasOperationBinding = state !== undefined && state.operation_id !== null;
     const stopIntent = await this.loadStopIntent(selected.repoId, selected.runId);
-    // Pi checkpoints the project just before the first submit, separately
-    // from runtime accounting (which can begin after even a connection error).
-    const mayHaveSubmitted = pi ? state?.project_id != null : attempt !== undefined;
+    // Pi checkpoints the request target before submit. Runtime accounting
+    // alone is not evidence: it can start after a connection error.
+    const mayHaveSubmitted = pi
+      ? state?.project_id != null || state?.pi_cwd_submission === true
+      : attempt !== undefined;
     if (stopIntent !== undefined && !hasOperationBinding && !mayHaveSubmitted) {
       return await this.closeStoppedUnboundRun(selected, status, stopIntent);
     }
@@ -763,10 +764,14 @@ export class DelegationConsumer {
 
       let projectId: string | undefined;
       try {
-        // Replays use the checkpointed ID even when local configuration changes.
-        projectId = pi
-          ? state?.project_id ?? this.registry.get(selected.repoId).pi_project_id
-          : (await readReadyPreflight(adapter)).projectId;
+        // Replays use the original target (explicit ID or cwd), not new configuration.
+        if (pi) {
+          if (!state?.pi_cwd_submission) {
+            projectId = state?.project_id ?? this.registry.get(selected.repoId).pi_project_id;
+          }
+        } else {
+          projectId = (await readReadyPreflight(adapter)).projectId;
+        }
       } catch (error) {
         // A prior submission checkpoint may hide a live operation. Preflight
         // alone cannot rule it out, so only close a first-contact rejection.
@@ -779,9 +784,6 @@ export class DelegationConsumer {
           || error.diagnostics?.upstream_code !== "INVALID_ARGUMENT"
         ) throw error;
         return await this.closeRejectedSubmission(selected, status, error.code);
-      }
-      if (projectId === undefined) {
-        return await this.closeRejectedSubmission(selected, status, "PI_PROJECT_ID_NOT_CONFIGURED");
       }
       if (state === undefined) {
         throw controlPlaneBindingMissing();
@@ -799,9 +801,12 @@ export class DelegationConsumer {
           return await this.closeRejectedSubmission(selected, status, "PI_BASELINE_CHANGED_BEFORE_SUBMISSION");
         }
         await this.refreshOwnedLease(selected);
-        state = await stateStore.update(selected.repoId, selected.runId, { project_id: projectId });
+        state = await stateStore.update(selected.repoId, selected.runId, projectId === undefined
+          ? { pi_cwd_submission: true }
+          : { project_id: projectId });
       }
       if (state.resume_from_run_id !== undefined) {
+        if (projectId === undefined) throw controlPlaneBindingMissing();
         if (state.resume_thread_id === undefined) {
           const source = await readResumeSourceBinding(selected.root, selected.repoId, selected.runId, state.resume_from_run_id);
           const prior = await readBoundOperation(adapter, bindingFromState(source));
@@ -2685,18 +2690,19 @@ function assertSubmittedOperation(
   operation: ControlPlaneOperation,
   repoId: string,
   runId: string,
-  projectId: string,
+  projectId: string | undefined,
   state: AgentRunnerControlPlaneState
 ): asserts operation is ControlPlaneOperation & { projectId: string } {
+  const projectMismatch = operation.projectId === null
+    || (projectId !== undefined && operation.projectId !== projectId);
   if (
     operation.clientRequestId !== `gpt-repo:${repoId}:${runId}`
     || operation.operationType !== state.operation_type
     || (state.resume_thread_id !== undefined && operation.threadId !== state.resume_thread_id)
     || operation.operationId.length === 0
-    || operation.projectId === null
-    || operation.projectId !== projectId
+    || projectMismatch
   ) {
-    throw operation.projectId !== projectId || operation.projectId === null
+    throw projectMismatch
       ? controlPlaneResponseInvalid("project_identity")
       : controlPlaneOperationIdentityInvalid();
   }

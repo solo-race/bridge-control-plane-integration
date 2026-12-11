@@ -39,7 +39,7 @@ type ControlPlaneUpdateMutexHandle = {
 
 type ControlPlaneMutableFields = Pick<
   AgentRunnerControlPlaneState,
-  "operation_id" | "project_id" | "last_external_status" | "projection" | "resume_thread_id" | "thread_name"
+  "operation_id" | "project_id" | "pi_cwd_submission" | "last_external_status" | "projection" | "resume_thread_id" | "thread_name"
 >;
 
 export type ControlPlaneStateCreateInput = Partial<ControlPlaneMutableFields> & {
@@ -230,6 +230,7 @@ export class ControlPlaneStateStore {
       ...(input.thread_name === undefined ? {} : { thread_name: input.thread_name }),
       operation_id: input.operation_id ?? null,
       project_id: input.project_id ?? null,
+      ...(input.pi_cwd_submission ? { pi_cwd_submission: true } : {}),
       last_external_status: input.last_external_status ?? null,
       ...(input.projection === undefined ? {} : { projection: input.projection }),
       created_at: createdAt,
@@ -725,6 +726,7 @@ function pickMutableFields(input: ControlPlaneStateUpdateInput): Partial<Control
   return {
     ...(input.operation_id === undefined ? {} : { operation_id: input.operation_id }),
     ...(input.project_id === undefined ? {} : { project_id: input.project_id }),
+    ...(input.pi_cwd_submission === undefined ? {} : { pi_cwd_submission: input.pi_cwd_submission }),
     ...(input.last_external_status === undefined ? {} : { last_external_status: input.last_external_status }),
     ...(input.projection === undefined ? {} : { projection: input.projection }),
     ...(input.resume_thread_id === undefined ? {} : { resume_thread_id: input.resume_thread_id }),
@@ -748,6 +750,7 @@ const CREATE_FIELDS = new Set([
   "thread_name",
   "operation_id",
   "project_id",
+  "pi_cwd_submission",
   "last_external_status",
   "projection",
   "created_at",
@@ -766,6 +769,7 @@ const UPDATE_FIELDS = new Set([
   "thread_name",
   "operation_id",
   "project_id",
+  "pi_cwd_submission",
   "last_external_status",
   "projection",
   "created_at",

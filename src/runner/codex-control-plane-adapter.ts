@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { ZodError, type ZodType } from "zod";
@@ -105,6 +106,10 @@ export class CodexControlPlaneAdapter {
     this.assertRunner(response, "codex_submit_task");
     if (response.clientRequestId !== identity) throw malformedResponse("codex_submit_task", ["clientRequestId"]);
     if (response.operationType !== request.operation_type) throw malformedResponse("codex_submit_task", ["operationType"]);
+    if (pi && piProjectId === undefined
+      && response.acceptedCwdSha256 !== createHash("sha256").update(root).digest("hex")) {
+      throw malformedResponse("codex_submit_task", ["acceptedCwdSha256"]);
+    }
     if (request.chat_id !== undefined && response.threadId !== request.chat_id) {
       throw malformedResponse("codex_submit_task", ["threadId"]);
     }

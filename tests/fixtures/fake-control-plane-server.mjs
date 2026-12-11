@@ -1,5 +1,6 @@
 import process from "node:process";
 import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { setTimeout } from "node:timers";
@@ -271,7 +272,7 @@ function submit(args) {
     return toolError("INVALID_ARGUMENT", "Submit operation semantics were invalid.");
   }
   if (pi) {
-    if (!piProject || args.project_id !== piProject || args.cwd !== piCwd) {
+    if (!piProject || (args.project_id !== undefined && args.project_id !== piProject) || args.cwd !== piCwd) {
       return toolError("CODEX_PROJECT_NOT_FOUND", "Pi project was not found in the registry.");
     }
     if (!newThread || (args.provider === undefined) !== (args.model_id === undefined)) {
@@ -302,7 +303,12 @@ function submit(args) {
     }
     operationSequence += 1;
     operation = validOperation(`operation-${operationSequence}`, identity);
-    if (pi) Object.assign(operation, { projectId: piProject, runner: "pi_rpc" });
+    if (pi) Object.assign(operation, {
+      projectId: piProject,
+      runner: "pi_rpc",
+      acceptedCwdSha256: createHash("sha256")
+        .update(scenario === "pi-cwd-mismatch" ? join(piCwd, "foreign") : piCwd).digest("hex")
+    });
     if (resume) Object.assign(operation, { operationType: "send_message", threadId: args.chat_id, chatId: args.chat_id });
     if (scenario === "malformed-submit") delete operation.clientRequestId;
     if (scenario === "submit-project-mismatch" || scenario === "submit-lost-ack-project-mismatch") {

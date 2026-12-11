@@ -32,7 +32,8 @@ afterEach(async () => {
 
 async function fixture(
   options: Omit<FakeControlPlaneOptions, "directory" | "piProject"> = {},
-  model: { provider?: string; model_id?: string; thinking_level?: string } = {}
+  model: { provider?: string; model_id?: string; thinking_level?: string } = {},
+  mapping: "explicit" | "by-cwd" | "unregistered" = "explicit"
 ) {
   const temp = await mkdtemp(join(tmpdir(), "pi-delegation-"));
   tempRoots.push(temp);
@@ -50,12 +51,15 @@ async function fixture(
   }
   const registry = await RootRegistry.fromConfig({
     repos: [{
-      repo_id: repoId, display_name: "Fixture", root, pi_project_id: projectId,
+      repo_id: repoId, display_name: "Fixture", root,
+      ...(mapping === "explicit" ? { pi_project_id: projectId } : {}),
       writes: { enabled: true, allowed_globs: [".chatgpt/codex-runs/**"] }
     }]
   });
   const controlPlane = await createFakeControlPlane({
-    directory: temp, recommendedPollAfterSeconds: 0, piProject: { id: projectId, cwd: root }, ...options
+    directory: temp, recommendedPollAfterSeconds: 0,
+    ...(mapping === "unregistered" ? {} : { piProject: { id: projectId, cwd: root } }),
+    ...options
   });
   const runner = { ...baseRunner, ...model };
   const written = await writeCodexTaskHandler({ ...technicalTaskInput(repoId), runner }, { registry });
@@ -84,7 +88,7 @@ test.each([
   { thinking_level: "low" },
   { provider: "fixture-provider", model_id: "fixture-model", thinking_level: "high" }
 ])("submits and verifies a Pi task without Codex login (%j)", async (model) => {
-  const f = await fixture({ statusSequence: ["running", "completed"] }, model);
+  const f = await fixture({ statusSequence: ["running", "completed"] }, model, "by-cwd");
   const scanned = await new DelegationRunDiscovery({ registry: f.registry, repoIds: [repoId] }).scan();
   expect(scanned.repos[0]?.candidates).toEqual([expect.objectContaining({ runId, kind: "queued" })]);
   const changed = ["src/app.ts", "src/restore.ts"];
@@ -103,7 +107,7 @@ test.each([
   expect(calls).toEqual([
     { name: "codex_submit_task", args: {
       runner: "pi_rpc", operation_type: "start_chat", thread_mode: "new_thread",
-      client_request_id: `gpt-repo:${repoId}:${runId}`, project_id: projectId, cwd: f.root,
+      client_request_id: `gpt-repo:${repoId}:${runId}`, cwd: f.root,
       agent_id: `gpt-repo:${repoId}`,
       message: `Read and execute ${f.manifest.prompt_path} as the authoritative task contract. Do not broaden its authorization or completion contract.`,
       ...model
@@ -192,12 +196,38 @@ test.each([
   }));
 });
 
-test("retries a lost submit receipt with the same request, then recovers by operation ID", async () => {
-  const f = await fixture({ scenario: "submit-lost-ack", statusSequence: ["running"] });
+test("does not invent a Pi mapping when the directory is not registered", async () => {
+  const f = await fixture({}, {}, "unregistered");
+  await expect(progressAdmittedRun(f.consumer(), target, progressOptions()))
+    .resolves.toEqual({ kind: "terminal", status: "failed" });
+  const calls = await f.controlPlane.readCalls();
+  expect(calls.map(({ name }) => name)).toEqual(["codex_submit_task"]);
+  expect(calls[0]?.args).not.toHaveProperty("project_id");
+  expect(await f.runs.readEvents(runId, repoId)).toContainEqual(expect.objectContaining({
+    event_type: "failed", summary: expect.stringContaining("CODEX_PROJECT_NOT_FOUND")
+  }));
+});
+
+test("rejects the Pi receipt if the resolved directory is different", async () => {
+  const f = await fixture({ scenario: "pi-cwd-mismatch" }, {}, "by-cwd");
+  const instance = f.consumer();
+  await instance.claim(target);
+  await expect(instance.submitClaimed(target)).rejects.toMatchObject({
+    code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID"
+  });
+  expect(await f.state.read(repoId, runId)).toMatchObject({ operation_id: null, project_id: null });
+});
+
+test.each(["explicit", "by-cwd"] as const)(
+  "retries a lost Pi receipt with the same request, then recovers by operation ID (%s)", async (mapping) => {
+  const f = await fixture({ scenario: "submit-lost-ack", statusSequence: ["running"] }, {}, mapping);
   const first = f.consumer();
   await first.claim(target);
   await expect(first.submitClaimed(target)).rejects.toBeDefined();
-  expect(await f.state.read(repoId, runId)).toMatchObject({ operation_id: null, project_id: projectId });
+  expect(await f.state.read(repoId, runId)).toMatchObject({
+    operation_id: null, project_id: mapping === "explicit" ? projectId : null,
+    ...(mapping === "by-cwd" ? { pi_cwd_submission: true } : {})
+  });
   await first.close();
   // A live operation may have edited the workspace before the receipt arrived.
   await writeFile(join(f.root, "src/app.ts"), "export const value = 3;\n");

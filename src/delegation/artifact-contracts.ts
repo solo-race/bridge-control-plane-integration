@@ -405,6 +405,7 @@ export const AgentRunnerControlPlaneStateSchema = z.object({
   thread_name: z.string().min(1).max(200).refine((value) => !/[\x00-\x1f\x7f]/.test(value)).optional(),
   operation_id: BoundedControlPlaneIdentitySchema.nullable(),
   project_id: BoundedControlPlaneIdentitySchema.nullable(),
+  pi_cwd_submission: z.literal(true).optional(),
   last_external_status: ControlPlaneOperationStatusValueSchema.nullable(),
   projection: AgentRunnerControlPlaneProjectionSchema.optional(),
   created_at: BoundedIsoTimestampSchema,
@@ -421,6 +422,9 @@ export const AgentRunnerControlPlaneStateSchema = z.object({
   if (value.provider === "pi_rpc" && (value.operation_type !== "start_chat"
     || (value.operation_id !== null && value.project_id === null))) {
     context.addIssue({ code: "custom", path: ["provider"], message: "Pi requires a new operation bound to a Control Plane project ID." });
+  }
+  if (value.pi_cwd_submission && value.provider !== "pi_rpc") {
+    context.addIssue({ code: "custom", path: ["pi_cwd_submission"], message: "Only Pi submits by cwd." });
   }
   if (value.operation_type === "start_chat" ? value.resume_from_run_id !== undefined || value.resume_thread_id !== undefined
     : value.resume_from_run_id === undefined || value.resume_from_run_id === value.run_id
