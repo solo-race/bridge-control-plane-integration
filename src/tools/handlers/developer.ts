@@ -93,7 +93,10 @@ export const searchHandler: ToolHandler = async (input, context) => safeTool<Sea
   const repo = context.registry.get(args.repo_id);
   const result = await new SearchService(new PathSandbox(repo.root)).search(args);
   audit({ tool: "repo_search", repo_id: args.repo_id, counts: { results: result.returned_count }, truncated: result.truncated });
-  return createSuccessEnvelope(result, `Returned ${result.returned_count} search results.`);
+  const summary = result.truncated
+    ? `Returned ${result.returned_count} search results so far; continue with next_cursor.`
+    : `Returned ${result.returned_count} search results.`;
+  return createSuccessEnvelope(result, summary);
 });
 
 export const fetchFileHandler: ToolHandler = async (input, context) => safeTool<FetchFileOptions & RepoInput>("repo_fetch_file", input, async (args) => {
