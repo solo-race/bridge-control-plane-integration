@@ -329,10 +329,92 @@ test("records partial Pi edits on Worker failure without inventing a result", as
   await expect(readFile(join(f.root, f.manifest.result_json_path))).rejects.toMatchObject({ code: "ENOENT" });
 });
 
+const followUpId = "2026-07-19T000001Z-pi-follow-up";
+
+function writeFollowUp(f: Awaited<ReturnType<typeof fixture>>, runner: "pi_rpc" | "codex_app_server" = "pi_rpc") {
+  return writeCodexTaskHandler({
+    ...technicalTaskInput(repoId),
+    title: "Follow up in Pi",
+    run_id: followUpId,
+    runner: { mode: "queued", requested_runner: runner, resume_from_run_id: runId }
+  }, { registry: f.registry });
+}
+
+test.each([
+  ["by-cwd", "completed", false],
+  ["explicit", "interrupted", true],
+  ["by-cwd", "failed", false]
+] as const)("continues an accepted Pi run (%s, %s, lost ack: %s)", async (mapping, terminal, lostAck) => {
+  const f = await fixture({ statusSequence: [terminal] }, {}, mapping);
+  const first = f.consumer();
+  await progressAdmittedRun(first, target, progressOptions());
+  await first.close();
+  const sourceState = await f.state.read(repoId, runId);
+  const sourceStatus = await f.runs.readStatus(runId);
+  expect(sourceState?.last_external_status).toBe(terminal);
+
+  await expect(writeFollowUp(f)).resolves.toMatchObject({ structuredContent: { run_id: followUpId } });
+  const next = { repoId, runId: followUpId };
+  if (lostAck) await f.controlPlane.setScenario("resume-lost-ack");
+  const second = f.consumer();
+  await second.claim(next);
+  if (lostAck) {
+    await expect(second.submitClaimed(next)).rejects.toMatchObject({ code: "RUNNER_CONTROL_PLANE_PROCESS_EXITED" });
+    expect(await f.state.read(repoId, followUpId)).toMatchObject({
+      operation_id: null, project_id: projectId, resume_thread_id: "pi:operation-1"
+    });
+    await second.close();
+    await f.consumer().reconcileSubmission(next);
+  } else {
+    await second.submitClaimed(next);
+  }
+  const state = await f.state.read(repoId, followUpId);
+  expect(state).toMatchObject({
+    provider: "pi_rpc", operation_type: "send_message", resume_from_run_id: runId,
+    project_id: projectId, resume_thread_id: "pi:operation-1", operation_id: "operation-2"
+  });
+  expect(state).not.toHaveProperty("pi_cwd_submission");
+  const calls = await f.controlPlane.readCalls();
+  const submissions = calls.filter(({ name, args }) =>
+    name === "codex_submit_task" && args.client_request_id === `gpt-repo:${repoId}:${followUpId}`);
+  expect(submissions).toHaveLength(lostAck ? 2 : 1);
+  expect(submissions[0]?.args).toMatchObject({
+    runner: "pi_rpc", operation_type: "send_message", thread_mode: "continue_thread",
+    chat_id: "pi:operation-1", cwd: f.root, project_id: projectId, timeout_seconds: 900,
+    message: expect.stringContaining(`${followUpId}/PROMPT.md`)
+  });
+  expect(submissions[0]?.args).not.toHaveProperty("title");
+  if (lostAck) expect(submissions[1]).toEqual(submissions[0]);
+  expect(JSON.parse(await readFile(f.controlPlane.idempotencyStatePath, "utf8")).operations).toHaveLength(2);
+  expect(await f.state.read(repoId, runId)).toEqual(sourceState);
+  expect(await f.runs.readStatus(runId)).toEqual(sourceStatus);
+});
+
+test("does not let a different runner use a Pi run ID", async () => {
+  const f = await fixture({ statusSequence: ["completed"] });
+  await progressAdmittedRun(f.consumer(), target, progressOptions());
+
+  await expect(writeFollowUp(f, "codex_app_server")).resolves.toMatchObject({ isError: true });
+  expect((await f.controlPlane.readCalls()).filter(({ name }) => name === "codex_submit_task")).toHaveLength(1);
+});
+
+test("does not submit a continuation when the source Pi prompt was never accepted", async () => {
+  const f = await fixture({ scenario: "pi-worker-failed" });
+  const instance = f.consumer();
+  await progressAdmittedRun(instance, target, progressOptions());
+  await expect(writeFollowUp(f)).resolves.toMatchObject({ structuredContent: { run_id: followUpId } });
+  const next = { repoId, runId: followUpId };
+  await instance.claim(next);
+  await expect(instance.submitClaimed(next)).rejects.toMatchObject({
+    code: "RUNNER_POLICY_BLOCKED", diagnostics: { reason: "invalid_resume_source" }
+  });
+  expect((await f.controlPlane.readCalls()).filter(({ name }) => name === "codex_submit_task")).toHaveLength(1);
+});
+
 test.each([
   { provider: "fixture-provider" },
   { model_id: "fixture-model" },
-  { resume_from_run_id: runId },
+  { resume_from_run_id: "pi:operation-1" },
   { model: "codex-model" },
   { reasoning_effort: "high" },
   { mode: "manual" },

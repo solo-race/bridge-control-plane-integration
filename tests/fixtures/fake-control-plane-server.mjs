@@ -180,9 +180,9 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
         return toolSuccess({ ...operation, operationId: "foreign-operation" });
       }
       if (scenario === "pi-worker-failed") {
-        return toolSuccess({ ...operationWithStatus(operation, "failed"), lastError: "Pi executable was not found." });
+        return toolSuccess({ ...operationWithStatus(operation, "failed"), turnId: null, lastError: "Pi executable was not found." });
       }
-      if (["resume-completed", "resume-lost-ack"].includes(scenario) && operation.operationId === "operation-1") {
+      if (["resume-completed", "resume-lost-ack"].includes(scenario) && operation.runner !== "pi_rpc" && operation.operationId === "operation-1") {
         return toolSuccess(operationWithStatus({ ...operation, threadId: "thread-resume", chatId: "thread-resume", turnId: "turn-source" }, "completed"));
       }
       if (scenario === "status-client-request-mismatch") {
@@ -277,7 +277,9 @@ function submit(args) {
     if (!piProject || (args.project_id !== undefined && args.project_id !== piProject) || args.cwd !== piCwd) {
       return toolError("CODEX_PROJECT_NOT_FOUND", "Pi project was not found in the registry.");
     }
-    if (!newThread || (args.provider === undefined) !== (args.model_id === undefined)) {
+    if ((args.provider === undefined) !== (args.model_id === undefined)
+      || (resume && (args.project_id !== piProject || ![...operations.values()].some((operation) =>
+        operation.runner === "pi_rpc" && operation.operationType === "start_chat" && operation.threadId === args.chat_id)))) {
       return toolError("INVALID_ARGUMENT", "Pi submission options were invalid.");
     }
     if (args.timeout_seconds !== undefined
@@ -312,6 +314,8 @@ function submit(args) {
     if (pi) Object.assign(operation, {
       projectId: piProject,
       runner: "pi_rpc",
+      threadId: `pi:${operation.operationId}`,
+      chatId: `pi:${operation.operationId}`,
       acceptedCwdSha256: createHash("sha256")
         .update(scenario === "pi-cwd-mismatch" ? join(piCwd, "foreign") : piCwd).digest("hex")
     });
@@ -637,7 +641,8 @@ function operationWithStatus(operation, status, nextRecommendedAction) {
   return {
     ...operation,
     threadId: waiting ? operation.threadId || "thread-1" : operation.threadId,
-    turnId: waiting ? operation.turnId || "turn-1" : operation.turnId,
+    turnId: operation.runner === "pi_rpc" ? `pi:${operation.operationId}`
+      : waiting ? operation.turnId || "turn-1" : operation.turnId,
     status,
     phase: status,
     nextRecommendedAction: nextRecommendedAction ?? (status === "completed" ? "none" : "observe_operation"),

@@ -419,12 +419,11 @@ export const AgentRunnerControlPlaneStateSchema = z.object({
       message: "Control-plane client_request_id does not match the repository and run identity."
     });
   }
-  if (value.provider === "pi_rpc" && (value.operation_type !== "start_chat"
-    || (value.operation_id !== null && value.project_id === null))) {
-    context.addIssue({ code: "custom", path: ["provider"], message: "Pi requires a new operation bound to a Control Plane project ID." });
+  if (value.provider === "pi_rpc" && value.operation_id !== null && value.project_id === null) {
+    context.addIssue({ code: "custom", path: ["project_id"], message: "Pi requires an operation bound to a Control Plane project ID." });
   }
-  if (value.pi_cwd_submission && value.provider !== "pi_rpc") {
-    context.addIssue({ code: "custom", path: ["pi_cwd_submission"], message: "Only Pi submits by cwd." });
+  if (value.pi_cwd_submission && (value.provider !== "pi_rpc" || value.operation_type !== "start_chat")) {
+    context.addIssue({ code: "custom", path: ["pi_cwd_submission"], message: "Only a new Pi chat can submit by cwd alone." });
   }
   if (value.operation_type === "start_chat" ? value.resume_from_run_id !== undefined || value.resume_thread_id !== undefined
     : value.resume_from_run_id === undefined || value.resume_from_run_id === value.run_id

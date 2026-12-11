@@ -343,6 +343,11 @@ validation before writing any artifact.
 under `.chatgpt/codex-runs/`. It does not start an agent, send credentials,
 stage, commit, push, or deploy.
 
+To continue a Codex or Pi conversation, set `runner.resume_from_run_id` to
+the prior Delegation run ID from `repo_agent_runs` in the same repository
+and use the same `requested_runner`. See
+[session continuation](DELEGATION_ARTIFACTS.md#explicit-codex-and-pi-session-continuation).
+
 For `runner: { "mode": "queued", "requested_runner": "codex_app_server" }`,
 set the optional `runner.model` and/or `runner.reasoning_effort` to override
 the Codex App Server settings for that task. The values are stored in the

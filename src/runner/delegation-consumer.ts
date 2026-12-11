@@ -704,13 +704,15 @@ export class DelegationConsumer {
     // the subsequent submit call fails.
     if (state === undefined && allowSubmit) {
       const manifest = selected.run.manifest;
+      const resumeFrom = selected.run.runner.resume_from_run_id;
       state = await stateStore.create({
         repo_id: selected.repoId,
         run_id: selected.runId,
         provider: runner,
-        ...(pi ? {} : selected.run.runner.resume_from_run_id === undefined
-          ? { thread_name: generatedThreadName(manifest.schema_version === 3 ? manifest.title : undefined, selected.runId) }
-          : { resume_from_run_id: selected.run.runner.resume_from_run_id })
+        ...(resumeFrom === undefined ? {} : { resume_from_run_id: resumeFrom }),
+        ...(pi || resumeFrom !== undefined ? {} : {
+          thread_name: generatedThreadName(manifest.schema_version === 3 ? manifest.title : undefined, selected.runId)
+        })
       });
     }
 
@@ -800,21 +802,30 @@ export class DelegationConsumer {
           || changedPaths.length > 0) {
           return await this.closeRejectedSubmission(selected, status, "PI_BASELINE_CHANGED_BEFORE_SUBMISSION");
         }
-        await this.refreshOwnedLease(selected);
-        state = await stateStore.update(selected.repoId, selected.runId, projectId === undefined
-          ? { pi_cwd_submission: true }
-          : { project_id: projectId });
+        if (state.operation_type === "start_chat") {
+          await this.refreshOwnedLease(selected);
+          state = await stateStore.update(selected.repoId, selected.runId, projectId === undefined
+            ? { pi_cwd_submission: true }
+            : { project_id: projectId });
+        }
       }
       if (state.resume_from_run_id !== undefined) {
-        if (projectId === undefined) throw controlPlaneBindingMissing();
         if (state.resume_thread_id === undefined) {
-          const source = await readResumeSourceBinding(selected.root, selected.repoId, selected.runId, state.resume_from_run_id);
+          const source = await readResumeSourceBinding(selected.root, selected.repoId, selected.runId, state.resume_from_run_id, runner);
           const prior = await readBoundOperation(adapter, bindingFromState(source));
-          if (prior.status !== "completed" || prior.threadId === null || prior.projectId !== projectId) {
-            throw policyBlocked("invalid_resume_source", "The source operation must be completed and have a matching resumable Codex thread.");
+          const resumable = pi
+            ? TERMINAL_OPERATION_STATUSES.has(prior.status) && prior.turnId !== null
+            : prior.status === "completed";
+          if (!resumable || prior.threadId === null || prior.projectId === null
+            || (projectId !== undefined && prior.projectId !== projectId)) {
+            throw policyBlocked("invalid_resume_source", pi
+              ? "The source Pi operation must be terminal with an accepted prompt and a matching project."
+              : "The source operation must be completed and have a matching resumable Codex thread.");
           }
+          projectId = prior.projectId;
           // Checkpoint the exact target before submission. Lost acknowledgments
           // retry the same operation request and thread, never a new thread.
+          await this.refreshOwnedLease(selected);
           state = await stateStore.update({
             repo_id: selected.repoId,
             run_id: selected.runId,

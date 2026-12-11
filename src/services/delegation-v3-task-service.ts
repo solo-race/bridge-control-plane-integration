@@ -184,8 +184,10 @@ export class DelegationV3TaskService {
     warnings: string[];
   }> {
     const runId = input.run_id ?? createCodexRunId(input.title, this.now());
-    const resumeFrom = input.runner?.resume_from_run_id;
-    if (resumeFrom !== undefined) await readResumeSourceBinding(this.root, input.repo_id, runId, resumeFrom);
+    const runner = input.runner;
+    if (runner?.resume_from_run_id !== undefined) {
+      await readResumeSourceBinding(this.root, input.repo_id, runId, runner.resume_from_run_id, runner.requested_runner);
+    }
     if (input.lineage) {
       const child = await this.lineage.resolveChild(input, runId);
       const audit = await this.auditWithHistoricalDrift(child.task, child.productBinding, child.governanceMode);

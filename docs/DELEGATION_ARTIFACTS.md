@@ -183,34 +183,39 @@ For task payloads and operational examples, see
 [Tool Surface](TOOL_SURFACE.md). For service and authority boundaries, see
 [Architecture](ARCHITECTURE.md).
 
-## Explicit Codex session continuation
+## Explicit Codex and Pi session continuation
 
-A new Delegation v3 task may opt into continuing the thread of a terminal
-Codex app-server run in the same approved repository, even if local
-verification did not pass. In the new task's runner object, set:
+A new Delegation v3 task can continue a terminal run in the same approved
+repository using the same runner (`codex_app_server` or `pi_rpc`), even if
+local verification did not pass. For example, to continue Pi, set:
 
 ```json
 {
   "mode": "queued",
-  "requested_runner": "codex_app_server",
+  "requested_runner": "pi_rpc",
   "resume_from_run_id": "2026-09-19T072934Z-prior-run"
 }
 ```
 
-Use `repo_agent_runs` to identify the prior run. This is optional;
-omitting the field preserves the new-thread behavior. The task must still
-supply the full current authorization and acceptance contract. The prior run
-must have a durable control-plane operation binding. Before submitting, the
-runner asks the control plane to verify that operation completed and resolve
-its thread, independently of the cached status or local acceptance verdict.
-It checkpoints the exact target and uses `send_message` with
-`continue_thread` on a new operation and a new run ID. A missing source, an
-incomplete or failed upstream operation, a foreign project, or a mismatched
-thread is an explicit failure, never a fallback to a new thread. Automatically
-generated corrective or scope-amendment tasks do
-not implicitly inherit this opt-in. A resumed conversation does not reopen a
-terminal run or restore an interrupted turn. The upstream Codex history and
-control-plane database must remain available across process restarts.
+Use the `run_id` from `repo_agent_runs`, not a native session ID or file
+path. Omitting the field starts a new conversation. The new task must still
+supply its full authorization and acceptance contract. The prior run needs a
+durable control-plane operation binding. Codex requires a completed upstream
+operation; Pi requires a terminal upstream operation that accepted its prompt
+and has saved session history. A timed-out or canceled Pi turn can qualify
+if it saved history.
+
+The runner verifies the upstream operation, checkpoints the original thread
+and project, and submits a new operation under a new run ID. An unavailable
+or mismatched session fails rather than starting a new conversation.
+Automatically generated corrective or scope-amendment tasks do not inherit
+this opt-in. Continuing a conversation does not reopen a terminal run or
+recover output that was never saved.
+
+For Pi, both the runner and `cd <repository> && pi --resume` use the same
+native history. Close the interactive Pi session before queueing a continuation,
+and wait for the runner's Pi operation to stop before using `pi --resume`
+again. Don't write to the same session from both at once.
 
 New Codex threads are assigned a human-readable name from the task title and
 UTC run timestamp, e.g. `SQLite migration [2026-07-13 10:00:00Z]`. The runner

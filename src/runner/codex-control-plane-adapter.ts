@@ -93,7 +93,7 @@ export class CodexControlPlaneAdapter {
     const promptPath = runPaths(runId).prompt_path;
     const message = `Read and execute ${promptPath} as the authoritative task contract. Do not broaden its authorization or completion contract.`;
     const pi = this.runner === "pi_rpc";
-    const request = pi || resumeThreadId === undefined
+    const request = resumeThreadId === undefined
       ? { operation_type: "start_chat", thread_mode: "new_thread", title: threadName }
       : { operation_type: "send_message", thread_mode: "continue_thread", chat_id: parseId(resumeThreadId, "chat_id") };
     const response = await this.callAndParse("codex_submit_task", {

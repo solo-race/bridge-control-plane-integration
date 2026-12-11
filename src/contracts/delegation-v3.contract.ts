@@ -136,7 +136,7 @@ export const DelegationRunnerV3Schema = z.object({
   max_runtime_ms: z.number().int().positive().optional(),
   ...CodexRunnerModelOptionsShape,
   ...PiRunnerModelOptionsShape,
-  resume_from_run_id: AgentRunnerRunIdSchema.optional().describe("Explicit terminal same-repository Codex app-server run whose completed upstream thread will be continued.")
+  resume_from_run_id: AgentRunnerRunIdSchema.optional().describe("Prior terminal Delegation run ID in the same repository and with the same runner (codex_app_server or pi_rpc).")
 }).strict().superRefine((value, context) => {
   if (value.mode !== "queued" || value.requested_runner !== "codex_app_server") {
     for (const field of ["model", "reasoning_effort"] as const) {
@@ -145,8 +145,9 @@ export const DelegationRunnerV3Schema = z.object({
       }
     }
   }
-  if (value.resume_from_run_id !== undefined && (value.mode !== "queued" || value.requested_runner !== "codex_app_server")) {
-    context.addIssue({ code: "custom", path: ["resume_from_run_id"], message: "Session continuation requires queued codex_app_server execution." });
+  if (value.resume_from_run_id !== undefined && (value.mode !== "queued"
+    || (value.requested_runner !== "codex_app_server" && value.requested_runner !== "pi_rpc"))) {
+    context.addIssue({ code: "custom", path: ["resume_from_run_id"], message: "Session continuation requires queued codex_app_server or pi_rpc execution." });
   }
   for (const field of ["provider", "model_id", "thinking_level"] as const) {
     if (value[field] !== undefined && (value.mode !== "queued" || value.requested_runner !== "pi_rpc")) {
