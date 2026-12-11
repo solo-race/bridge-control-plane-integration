@@ -42,7 +42,7 @@ type V3RunOptions = {
 };
 
 export type QueuedV3RunOptions = V3RunOptions & {
-  runner?: "opencode_sdk" | "opencode_server" | "codex_sdk" | "codex_app_server";
+  runner?: "opencode_sdk" | "opencode_server" | "codex_sdk" | "codex_app_server" | "pi_rpc";
   max_runtime_ms?: number;
   resume_from_run_id?: string;
   model?: string;

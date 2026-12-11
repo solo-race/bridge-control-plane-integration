@@ -125,6 +125,7 @@ export const ControlPlaneOperationResponseSchema = z.object({
   status: ControlPlaneOperationStatusValueSchema,
   phase: z.string().min(1).max(200),
   projectId: NullableIdSchema,
+  cwd: z.unknown().optional(),
   acceptedCwdSha256: Sha256Schema.optional(),
   chatId: NullableIdSchema,
   threadId: NullableIdSchema,
@@ -132,6 +133,11 @@ export const ControlPlaneOperationResponseSchema = z.object({
   turn_id: OptionalTurnIdAliasSchema,
   workflowId: NullableIdSchema,
   queueState: QueueStateSchema.optional(),
+  steerState: z.object({
+    accepted: z.boolean(),
+    targetThreadId: BoundedIdSchema,
+    targetTurnId: BoundedIdSchema
+  }).optional(),
   nextRecommendedAction: z.string().min(1).max(200),
   recommendedPollAfterSeconds: z.number().int().nonnegative().max(86_400),
   pollRecommended: z.boolean()
@@ -167,12 +173,14 @@ export const ControlPlaneOperationResponseSchema = z.object({
   status: value.status,
   phase: value.phase,
   projectId: value.projectId,
+  ...(typeof value.cwd === "string" && value.cwd.length <= 32_768 ? { cwd: value.cwd } : {}),
   ...(value.acceptedCwdSha256 === undefined ? {} : { acceptedCwdSha256: value.acceptedCwdSha256 }),
   chatId: value.chatId,
   threadId: value.threadId,
   turnId: value.turnId ?? (typeof value.turn_id === "string" ? value.turn_id : null),
   workflowId: value.workflowId,
   ...(value.queueState === undefined ? {} : { queueState: value.queueState }),
+  ...(value.steerState === undefined ? {} : { steerState: value.steerState }),
   nextRecommendedAction: value.nextRecommendedAction,
   recommendedPollAfterSeconds: value.recommendedPollAfterSeconds,
   pollRecommended: value.pollRecommended

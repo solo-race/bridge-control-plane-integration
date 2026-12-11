@@ -103,6 +103,7 @@ describe("tool catalog contracts", () => {
       "repo_write_codex_task",
       "repo_agent_runs",
       "repo_write_agent_reply",
+      "repo_steer_codex_turn",
       "repo_codex_review",
       "repo_write_codex_review",
       "repo_write_integration_review",
@@ -182,6 +183,7 @@ describe("tool catalog contracts", () => {
       "repo_cleanup_paths",
       "repo_write_codex_task",
       "repo_write_agent_reply",
+      "repo_steer_codex_turn",
       "repo_write_codex_review",
       "repo_write_integration_review",
       "repo_prepare_patchset",
@@ -335,7 +337,7 @@ describe("tool catalog contracts", () => {
   test("internal registry composes exact packages without changing the canonical surface", () => {
     expect(toolRegistry).toBe(toolCatalog);
     expect(toolRegistry.map((tool) => tool.name)).toEqual(CANONICAL_TOOL_ORDER);
-    expect(new Set(CANONICAL_TOOL_ORDER).size).toBe(46);
+    expect(new Set(CANONICAL_TOOL_ORDER).size).toBe(47);
     expect([...CANONICAL_TOOL_ORDER].sort()).toEqual(Object.keys(toolContracts).sort());
 
     expect(toolsForPackage("developer").map((tool) => tool.name)).toEqual([
@@ -364,7 +366,7 @@ describe("tool catalog contracts", () => {
       "repo_write_changes",
       "repo_write_handoff"
     ]);
-    expect(toolsForPackage("delegation")).toHaveLength(7);
+    expect(toolsForPackage("delegation")).toHaveLength(8);
     expect(toolsForPackage("patchsets")).toHaveLength(4);
     expect(toolsForPackage("advanced_operations")).toHaveLength(6);
     expect(toolsForPackage("diagnostics_and_discovery")).toHaveLength(4);
@@ -2122,6 +2124,28 @@ describe("tool catalog contracts", () => {
         },
         {
           "annotations": {
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": false,
+            "readOnlyHint": false,
+          },
+          "description": "Use this when the user approves steering the bound Codex turn within scope. Accepted is not delivered.",
+          "inputKeys": [
+            "message",
+            "repo_id",
+            "run_id",
+          ],
+          "name": "repo_steer_codex_turn",
+          "outputKeys": [
+            "delivery",
+            "ok",
+            "operationId",
+            "status",
+          ],
+          "title": "Steer the current Codex turn",
+        },
+        {
+          "annotations": {
             "destructiveHint": false,
             "idempotentHint": true,
             "openWorldHint": false,
@@ -2628,6 +2652,7 @@ describe("tool catalog contracts", () => {
       "semanticReviewHandler",
       "shipReviewHandler",
       "startWorkSessionHandler",
+      "steerCodexTurnHandler",
       "symbolContextHandler",
       "taskInventoryHandler",
       "treeHandler",

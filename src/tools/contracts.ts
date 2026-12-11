@@ -5,6 +5,7 @@ import { ChangePlanInputSchema, ChangePlanResultSchema } from "../contracts/chan
 import { CodeIndexInputSchema, CodeIndexResultSchema } from "../contracts/code-index.contract.js";
 import { CleanupPathsInputSchema, CleanupPathsResultSchema } from "../contracts/cleanup.contract.js";
 import { CodexReviewInputSchema, CodexReviewResultSchema } from "../contracts/codex-task.contract.js";
+import { CodexSteerInputSchema, CodexSteerResultSchema } from "../contracts/codex-steer.contract.js";
 import { CodexReviewWriteInputSchema, CodexReviewWriteResultSchema } from "../contracts/codex-review-attestation.contract.js";
 import {
   DelegationPreparedResultV3Schema,
@@ -170,6 +171,10 @@ export const toolContracts = {
   repo_write_agent_reply: {
     input: AgentReplyInputSchema,
     output: AgentReplyResultSchema
+  },
+  repo_steer_codex_turn: {
+    input: CodexSteerInputSchema,
+    output: CodexSteerResultSchema
   },
   repo_codex_review: {
     input: CodexReviewInputSchema,

@@ -9,8 +9,8 @@ function registrationConfig(tool: ToolDefinition) {
   return {
     title: tool.title,
     description: tool.description,
-    // Preserve the SDK's raw-shape semantics. The tool handler applies the full contract.
-    inputSchema: z.object(tool.inputSchema.shape),
+    // Preserve the legacy raw-shape semantics except where the caller must not supply a target.
+    inputSchema: tool.name === "repo_steer_codex_turn" ? tool.inputSchema : z.object(tool.inputSchema.shape),
     outputSchema: z.object(tool.outputSchema.shape),
     annotations: tool.annotations
   };

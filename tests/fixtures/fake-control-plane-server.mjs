@@ -173,6 +173,21 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
         return toolSuccess(malformed);
       }
       const operation = operations.get(args.operation_id) || operationFromCallLog(args.operation_id);
+      if (scenario.startsWith("steer-") && operation.operationType !== "steer_turn") {
+        if (scenario === "steer-queued") return toolSuccess(operation);
+        const cwd = scenario === "steer-foreign-cwd" ? join(operation.cwd, "foreign") : operation.cwd;
+        // For these fixtures Plane redacts the first absolute fragment, then
+        // leaves a suffix such as " checkout/foreign" (no new absolute path).
+        const [fragment, ...suffix] = cwd.split(" ");
+        const cwdRef = [`[redacted-path:${basename(fragment)}:${createHash("sha256").update(fragment).digest("hex").slice(0, 10)}]`, ...suffix].join(" ");
+        return toolSuccess(operationWithStatus({
+          ...operation,
+          cwd: cwdRef,
+          threadId: "thread-1",
+          turnId: "turn-1",
+          projectId: scenario === "steer-foreign-project" ? "foreign-project" : operation.projectId
+        }, scenario === "steer-ended" ? "completed" : "running"));
+      }
       if (scenario === "pi-status-wrong-runner") {
         return toolSuccess({ ...operation, runner: "codex_app_server" });
       }
@@ -252,6 +267,7 @@ function validHealth() {
 }
 
 function submit(args) {
+  if (args.operation_type === "steer_turn") return submitSteer(args);
   const pi = args.runner === "pi_rpc";
   const allowedKeys = new Set([
     "operation_type",
@@ -311,6 +327,7 @@ function submit(args) {
     }
     operationSequence += 1;
     operation = validOperation(`operation-${operationSequence}`, identity);
+    operation.cwd = args.cwd;
     if (pi) Object.assign(operation, {
       projectId: piProject,
       runner: "pi_rpc",
@@ -331,6 +348,33 @@ function submit(args) {
     lostAckEmitted = true;
     writeDurableIdempotencyState();
     process.exit(23);
+  }
+  return toolSuccess(operation);
+}
+
+function submitSteer(args) {
+  if (scenario === "steer-stale") {
+    return toolError("CODEX_TURN_NOT_FOUND", "Raw stale turn detail.");
+  }
+  const existing = [...operations.values()].find((operation) => operation.clientRequestId === args.client_request_id);
+  if (existing) return toolSuccess(existing);
+  if (args.thread_id !== "thread-1" || args.expected_turn_id !== "turn-1") {
+    return toolError("INVALID_ARGUMENT", "Incorrect steer target.");
+  }
+  const acked = scenario === "steer-delivered";
+  const status = acked ? "completed" : scenario === "steer-worker-stale" ? "failed" : "queued";
+  const operation = {
+    ...operationWithStatus(validOperation(`operation-${++operationSequence}`, args.client_request_id), status),
+    operationType: "steer_turn",
+    threadId: args.thread_id,
+    turnId: args.expected_turn_id,
+    steerState: { accepted: acked, targetThreadId: args.thread_id, targetTurnId: args.expected_turn_id }
+  };
+  operations.set(operation.operationId, operation);
+  writeDurableIdempotencyState();
+  if (scenario === "steer-lost-ack") process.exit(23);
+  if (scenario === "steer-malformed-receipt") {
+    return toolSuccess({ ...operation, steerState: { ...operation.steerState, targetTurnId: "replacement-turn" } });
   }
   return toolSuccess(operation);
 }

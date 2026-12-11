@@ -1,6 +1,6 @@
 # Tools And Workflows
 
-GPT Repo MCP exposes 46 focused repository tools to ChatGPT. You normally do
+GPT Repo MCP exposes 47 focused repository tools to ChatGPT. You normally do
 not need to call them by name. Describe the outcome you want, and ChatGPT uses
 the connector's instructions and tool descriptions to choose an appropriate
 workflow.
@@ -76,7 +76,7 @@ automatic push, automatic deployment, force operations, or branch management.
 | Validate and review | Approved checks, diagnosis, semantic review, ship review, and Git evidence | 7 |
 | Complete or recover | Local Git completion, recovery, cleanup, and operation history | 8 |
 | Transactional patchsets | Prepare, apply, review, and roll back a bounded change set | 4 |
-| External-agent coordination | Prepare tasks, inspect results, answer questions, and record reviews | 7 |
+| External-agent coordination | Prepare tasks, inspect results, answer questions, steer Codex, and record reviews | 8 |
 
 ## Access And Policy
 
@@ -376,6 +376,25 @@ environment values, or the daemon's publisher identity.
 **Writes a bounded local reply artifact.** Answers the exact current structured
 questions for an external run. It cannot change scope, supply commands, select
 models, or resume the external process.
+
+### `repo_steer_codex_turn`
+
+**Approval-required write.** Send `repo_id`, `run_id`, and `message` to steer an
+active queued Delegation v3 Codex run within its original scope. The repository
+must permit writes to the run's prompt path and be enabled in
+`delegation_runner.repos`; the Bridge uses the configured
+`delegation_runner.control_plane.executable` in client mode against the same
+Control Plane as the runner. It resolves the exact bound turn itself; it does
+not accept caller-provided thread or turn IDs. Pi, stale turns and mismatched
+bindings are rejected without starting another turn or changing the run.
+
+The receipt contains the steer `operationId`, Control Plane `status`, and
+`delivery`: `accepted` means queued or starting, `delivered` requires a
+Control Plane acknowledgement from Codex, and `unconfirmed` means delivery
+is not established. Inspect the steer operation in Control Plane to follow
+delivery. Identical messages for the same bound turn use the same Control
+Plane idempotency key; the Bridge does not automatically resend on an
+uncertain receipt or switch to a subsequent turn.
 
 ### `repo_codex_review`
 

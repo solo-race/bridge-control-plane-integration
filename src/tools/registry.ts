@@ -40,6 +40,7 @@ export const CANONICAL_TOOL_ORDER = [
   "repo_write_codex_task",
   "repo_agent_runs",
   "repo_write_agent_reply",
+  "repo_steer_codex_turn",
   "repo_codex_review",
   "repo_write_codex_review",
   "repo_write_integration_review",

@@ -1047,6 +1047,28 @@ describe("MCP contract", () => {
           },
           {
             "annotations": {
+              "destructiveHint": true,
+              "idempotentHint": false,
+              "openWorldHint": false,
+              "readOnlyHint": false,
+            },
+            "description": "Use this when the user approves steering the bound Codex turn within scope. Accepted is not delivered.",
+            "inputKeys": [
+              "message",
+              "repo_id",
+              "run_id",
+            ],
+            "name": "repo_steer_codex_turn",
+            "outputKeys": [
+              "delivery",
+              "ok",
+              "operationId",
+              "status",
+            ],
+            "title": "Steer the current Codex turn",
+          },
+          {
+            "annotations": {
               "destructiveHint": false,
               "idempotentHint": true,
               "openWorldHint": false,

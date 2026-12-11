@@ -1,4 +1,5 @@
 import { DEFAULT_AGENT_RUNNER_MAX_RUNTIME_MS } from "../../delegation/artifact-contracts.js";
+import { steerCodexRun } from "../../runner/steer-codex-run.js";
 import { AgentReplyService } from "../../services/agent-reply-service.js";
 import { AgentRunsService } from "../../services/agent-runs-service.js";
 import { CodexResultService } from "../../services/codex-result-service.js";
@@ -15,6 +16,7 @@ import type { AgentReplyInput } from "../../contracts/agent-reply.contract.js";
 import type { AgentRunsInput } from "../../contracts/agent-runs.contract.js";
 import type { CodexReviewWriteInput } from "../../contracts/codex-review-attestation.contract.js";
 import type { CodexReviewInput } from "../../contracts/codex-task.contract.js";
+import type { CodexSteerInput } from "../../contracts/codex-steer.contract.js";
 import type { DelegationTaskV3ToolInput, DelegationTaskV3WriteToolInput } from "../../contracts/delegation-v3.contract.js";
 import type { IntegrationReviewWriteInput } from "../../contracts/integration-review.contract.js";
 import { safeTool, type ToolHandler } from "../handler-support.js";
@@ -49,6 +51,12 @@ export const writeAgentReplyHandler: ToolHandler = async (input, context) => saf
   }).write(args);
   audit({ tool: "repo_write_agent_reply", repo_id: args.repo_id, paths: [result.written_path], counts: { answers: args.answers.length }, warnings: result.warnings });
   return createSuccessEnvelope(result, `Wrote structured reply for agent run ${result.run_id}, turn ${result.turn_index}.`);
+});
+
+export const steerCodexTurnHandler: ToolHandler = async (input, context) => safeTool<CodexSteerInput>("repo_steer_codex_turn", input, async (args) => {
+  const receipt = await steerCodexRun(context.registry, args);
+  audit({ tool: "repo_steer_codex_turn", repo_id: args.repo_id });
+  return createSuccessEnvelope({ ok: true, ...receipt }, `Codex steer: ${receipt.delivery} (Control Plane status: ${receipt.status}).`);
 });
 
 export const codexReviewHandler: ToolHandler = async (input, context) => safeTool<CodexReviewInput>("repo_codex_review", input, async (args) => {
