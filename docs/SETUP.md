@@ -335,7 +335,10 @@ looks up that exact directory in its existing project registry; no Pi-specific
 repository mapping is required. Existing `repos[].pi_project_id` settings
 remain explicit overrides. Use the canonical Control Plane ID there if
 multiple project registrations share a directory. Upgrade the Control Plane
-before the Runner if you want to omit this setting. Keep
+before the Bridge if you want to omit this setting. Deploy the same new Bridge
+build to the HTTP server and the local Runner before queuing new Pi work: older
+HTTP servers cannot read the new Runner's cwd submission checkpoint. This does
+not require a ChatGPT connector metadata refresh. Keep
 `delegation_runner.provider` unchanged; the task chooses its backend.
 
 In the normal `repo_write_codex_task` payload for `repo_id: "my-repo"`, set:
