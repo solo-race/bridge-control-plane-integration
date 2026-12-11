@@ -101,7 +101,7 @@ export class ControlPlaneClient {
   }
 
   async call(tool: ControlPlaneToolName, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-    if (this.state === "exited") throw processExitedError();
+    if (this.state === "exited") throw processExitedError(false);
     if (this.state !== "connected" || !this.client) {
       throw new RepoReaderError(
         "RUNNER_CONTROL_PLANE_CALL_FAILED",
@@ -327,11 +327,11 @@ function upstreamCallError(tool: ControlPlaneToolName, payload: Record<string, u
   );
 }
 
-function processExitedError(): RepoReaderError {
+function processExitedError(dispatched?: false): RepoReaderError {
   return new RepoReaderError(
     "RUNNER_CONTROL_PLANE_PROCESS_EXITED",
     "The Codex control-plane MCP process exited unexpectedly.",
-    { retryable: true, diagnostics: { category: "process_exit" } }
+    { retryable: true, diagnostics: { category: "process_exit", ...(dispatched === false ? { dispatched } : {}) } }
   );
 }
 

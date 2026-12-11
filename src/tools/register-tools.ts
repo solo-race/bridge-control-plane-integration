@@ -9,8 +9,8 @@ function registrationConfig(tool: ToolDefinition) {
   return {
     title: tool.title,
     description: tool.description,
-    // Preserve the legacy raw-shape semantics except where the caller must not supply a target.
-    inputSchema: tool.name === "repo_steer_codex_turn" ? tool.inputSchema : z.object(tool.inputSchema.shape),
+    // Raw shapes retain legacy stripping; opt-in tools preserve the schema's unknown-key policy.
+    inputSchema: tool.preserveInputSchema ? tool.inputSchema : z.object(tool.inputSchema.shape),
     outputSchema: z.object(tool.outputSchema.shape),
     annotations: tool.annotations
   };

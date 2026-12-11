@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { ZodError, type ZodType } from "zod";
+import type { CodexSteerReceipt } from "../contracts/codex-steer.contract.js";
 import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
 import { runPaths } from "../delegation/run-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
@@ -34,12 +35,6 @@ export type CodexControlPlaneAdapterOptions = {
     root: string;
   };
   callTimeoutMs?: number;
-};
-
-export type ControlPlaneSteerReceipt = {
-  operationId: string;
-  status: ControlPlaneOperation["status"];
-  delivery: "accepted" | "delivered" | "unconfirmed";
 };
 
 export class CodexControlPlaneAdapter {
@@ -139,7 +134,7 @@ export class CodexControlPlaneAdapter {
   async steerTurn(
     target: ControlPlaneOperation & { projectId: string; threadId: string; turnId: string },
     message: string
-  ): Promise<ControlPlaneSteerReceipt> {
+  ): Promise<CodexSteerReceipt> {
     this.requireApprovedRoot();
     if (this.runner !== "codex_app_server" || target.runner !== this.runner) {
       throw new RepoReaderError("RUNNER_STEER_REJECTED", "Only an active Codex turn supports steering.");
@@ -149,36 +144,55 @@ export class CodexControlPlaneAdapter {
       target.clientRequestId, target.operationId, target.projectId, target.threadId, target.turnId, message
     ])).digest("hex");
     const clientRequestId = `gpt-repo:steer:${digest}`;
+    const threadId = parseId(target.threadId, "thread_id");
+    const turnId = parseId(target.turnId, "expected_turn_id");
+    let response: ControlPlaneOperation;
     try {
-      const response = await this.callAndParse("codex_submit_task", {
+      response = await this.callAndParse("codex_submit_task", {
         operation_type: "steer_turn",
-        thread_id: target.threadId,
-        expected_turn_id: target.turnId,
+        thread_id: threadId,
+        expected_turn_id: turnId,
         message: `Apply the following steering only within the original Delegation task's authorization scope, exclusions, and completion contract. It does not grant new authorization.\n\n${message}`,
         client_request_id: clientRequestId,
         agent_id: `gpt-repo:${this.repoId}`
       }, ControlPlaneOperationResponseSchema);
-      if (response.runner !== this.runner || response.operationType !== "steer_turn"
-        || response.operationId === target.operationId || response.clientRequestId !== clientRequestId
-        || response.projectId !== target.projectId || response.threadId !== target.threadId || response.turnId !== target.turnId
-        || response.steerState?.targetThreadId !== target.threadId || response.steerState.targetTurnId !== target.turnId) {
-        throw malformedResponse("codex_submit_task", ["steerState"]);
-      }
-      const pending = ["queued", "starting_app_server", "starting_turn"].includes(response.status);
-      return {
-        operationId: response.operationId,
-        status: response.status,
-        delivery: pending ? "accepted" : response.steerState.accepted ? "delivered" : "unconfirmed"
-      };
     } catch (error) {
       // Plane checks the exact target again before queueing. Do not forward
       // its raw error text, retry the write, or fall back to a new turn.
-      if (error instanceof RepoReaderError
-        && (error.diagnostics.upstream_code === "CODEX_TURN_NOT_FOUND" || error.diagnostics.upstream_code === "INVALID_ARGUMENT")) {
-        throw new RepoReaderError("RUNNER_STEER_REJECTED", "Control Plane rejected the steer: the bound Codex turn is no longer an eligible target.");
+      if (error instanceof RepoReaderError) {
+        const { category, dispatched, upstream_code } = error.diagnostics;
+        if (category === "not_connected" || dispatched === false) throw error;
+        if (upstream_code === "CODEX_TURN_NOT_FOUND" || upstream_code === "INVALID_ARGUMENT") {
+          throw new RepoReaderError("RUNNER_STEER_REJECTED", "Control Plane rejected the steer: the bound Codex turn is no longer an eligible target.");
+        }
       }
       throw new RepoReaderError("RUNNER_STEER_RECEIPT_UNKNOWN", "Steer receipt is unconfirmed. Inspect Control Plane before attempting another steer; the Bridge did not resend it.");
     }
+
+    const steerState = response.steerState;
+    const mismatches = Object.entries({
+      runner: response.runner !== this.runner,
+      operationType: response.operationType !== "steer_turn",
+      operationId: response.operationId === target.operationId,
+      clientRequestId: response.clientRequestId !== clientRequestId,
+      projectId: response.projectId !== target.projectId,
+      threadId: response.threadId !== threadId,
+      turnId: response.turnId !== turnId,
+      steerState: steerState === undefined,
+      "steerState.targetThreadId": steerState !== undefined && steerState.targetThreadId !== threadId,
+      "steerState.targetTurnId": steerState !== undefined && steerState.targetTurnId !== turnId
+    }).filter(([, mismatch]) => mismatch).map(([field]) => field);
+    if (mismatches.length > 0) {
+      throw new RepoReaderError("RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+        `Control Plane returned a mismatched steer receipt (${mismatches.join(", ")}); delivery is not established. Inspect Control Plane before attempting another steer.`,
+        { diagnostics: { category: "receipt_identity", tool: "codex_submit_task", paths: mismatches } });
+    }
+    const pending = ["queued", "starting_app_server", "starting_turn"].includes(response.status);
+    return {
+      operationId: response.operationId,
+      status: response.status,
+      delivery: pending ? "accepted" : steerState?.accepted ? "delivered" : "unconfirmed"
+    };
   }
 
   async listPendingInteractions(

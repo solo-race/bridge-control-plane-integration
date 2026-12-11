@@ -29,6 +29,7 @@ export type ToolDefinition = {
   title: string;
   description: string;
   inputSchema: ToolContract["input"];
+  preserveInputSchema?: boolean;
   outputSchema: ToolContract["output"];
   annotations: ToolAnnotationSet;
   package: ToolPackage;

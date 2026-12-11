@@ -53,6 +53,7 @@ import { piBaselineDrift } from "../services/codex-review-evidence.js";
 import { RootRegistry } from "../services/root-registry.js";
 import { AgentRunRuntimeReader } from "../services/agent-run-runtime-reader.js";
 import { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
+import { matchesBoundOperation, matchesSubmissionMode, runnerFor, statusBindingMismatch, type OperationBinding } from "./delegation-binding.js";
 import { readPiStoppedGitEvidence } from "./git-evidence-finalizer.js";
 import type {
   ControlPlaneAnswerAcknowledgement,
@@ -190,12 +191,7 @@ type DelegationV3RunRecord = DelegationRunRecord & {
   manifest: DelegationRunManifestV3;
 };
 
-type SubmittedOperationBinding = {
-  operationId: string;
-  clientRequestId: string;
-  projectId: string;
-  operationType: AgentRunnerControlPlaneState["operation_type"];
-  resumeThreadId?: string;
+type SubmittedOperationBinding = OperationBinding & {
   completionRecorded: boolean;
 };
 
@@ -1870,7 +1866,7 @@ export class DelegationConsumer {
     }
     assertStatusBinding(
       { repoId: observed.repoId, runId: observed.runId },
-      observed.run as DelegationV3RunRecord,
+      observed.run,
       currentStatus
     );
 
@@ -2361,7 +2357,7 @@ export class DelegationConsumer {
     if (existingStatus !== undefined) {
       assertStatusBinding(
         { repoId: selected.repoId, runId: selected.runId },
-        selected.run as DelegationV3RunRecord,
+        selected.run,
         existingStatus
       );
       if (TERMINAL_RUNNER_STATUSES.has(existingStatus.status) && !allowTerminal) {
@@ -2680,10 +2676,7 @@ function generatedThreadName(title: string | undefined, runId: string): string {
 }
 
 function assertSubmissionMode(selected: EligibleDelegationRun, state: AgentRunnerControlPlaneState): void {
-  const source = selected.run.runner.resume_from_run_id;
-  if (state.provider !== runnerFor(selected.run)
-    || state.resume_from_run_id !== source
-    || state.operation_type !== (source === undefined ? "start_chat" : "send_message")) {
+  if (!matchesSubmissionMode(selected.run, state)) {
     throw controlPlaneOperationIdentityInvalid();
   }
 }
@@ -2746,13 +2739,7 @@ async function readBoundOperation(
   binding: SubmittedOperationBinding
 ): Promise<ControlPlaneOperation> {
   const operation = await adapter.getStatus(binding.operationId);
-  if (
-    operation.clientRequestId !== binding.clientRequestId
-    || operation.operationType !== binding.operationType
-    || (binding.resumeThreadId !== undefined && operation.threadId !== binding.resumeThreadId)
-    || operation.projectId === null
-    || operation.projectId !== binding.projectId
-  ) {
+  if (!matchesBoundOperation(operation, binding)) {
     throw controlPlaneOperationIdentityInvalid();
   }
   return operation;
@@ -2818,36 +2805,17 @@ function assertEligibleRun(
 
 function assertStatusBinding(
   input: DelegationRunSelectionInput,
-  run: DelegationV3RunRecord,
+  run: DelegationRunRecord,
   status: AgentRunnerStatus
 ): void {
-  if (status.repo_id !== input.repoId || status.run_id !== input.runId || status.runner !== runnerFor(run)) {
-    throw policyBlocked(
-      "status_identity_mismatch",
-      "Existing runner status is not bound to the selected Delegation v3 run."
-    );
-  }
-  if (
-    status.manifest_version !== 3
-    || status.review_requirement !== run.manifest.review_requirement
-    || status.prompt_path !== run.prompt_path
-    || status.result_json_path !== run.result_json_path
-    || status.legacy_result_path !== undefined
-  ) {
-    throw policyBlocked(
-      "status_binding_mismatch",
-      "Existing runner status is not bound to the selected Delegation v3 run."
-    );
+  const mismatch = statusBindingMismatch(input, run, status);
+  if (mismatch) {
+    throw policyBlocked(mismatch, "Existing runner status is not bound to the selected Delegation v3 run.");
   }
 }
 
 function policyBlocked(reason: string, message: string): RepoReaderError {
   return new RepoReaderError("RUNNER_POLICY_BLOCKED", message, { diagnostics: { reason } });
-}
-
-// Callers have already selected an eligible queued manifest.
-function runnerFor(run: DelegationRunRecord): ControlPlaneRunner {
-  return run.runner.requested_runner === "pi_rpc" ? "pi_rpc" : "codex_app_server";
 }
 
 function buildClaimedStatus(

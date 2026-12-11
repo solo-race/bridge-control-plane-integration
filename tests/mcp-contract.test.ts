@@ -1943,7 +1943,8 @@ describe("MCP contract", () => {
     }
   });
 
-  test("representative calls for every tool match their output schema", async () => {
+  // This case initializes a Git fixture and exercises the full catalog serially.
+  test("representative calls for every tool match their output schema", { timeout: 30_000 }, async () => {
     const { client, close, head } = await connectFixtureServer();
     try {
       const calls = {

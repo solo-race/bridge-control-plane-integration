@@ -16,3 +16,4 @@ export const CodexSteerResultSchema = z.object({
 }).strict();
 
 export type CodexSteerInput = z.infer<typeof CodexSteerInputSchema>;
+export type CodexSteerReceipt = Omit<z.infer<typeof CodexSteerResultSchema>, "ok">;

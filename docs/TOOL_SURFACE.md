@@ -382,9 +382,11 @@ models, or resume the external process.
 **Approval-required write.** Send `repo_id`, `run_id`, and `message` to steer an
 active queued Delegation v3 Codex run within its original scope. The repository
 must permit writes to the run's prompt path and be enabled in
-`delegation_runner.repos`; the Bridge uses the configured
+`delegation_runner.repos`; the Bridge uses the absolute path configured in
 `delegation_runner.control_plane.executable` in client mode against the same
-Control Plane as the runner. It resolves the exact bound turn itself; it does
+Control Plane as the runner. For an enabled repository, a missing or relative
+executable yields `RUNNER_CONFIG_INVALID` at tool call time.
+The Bridge resolves the exact bound turn itself; it does
 not accept caller-provided thread or turn IDs. Pi, stale turns and mismatched
 bindings are rejected without starting another turn or changing the run.
 

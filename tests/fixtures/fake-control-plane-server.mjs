@@ -176,13 +176,9 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
       if (scenario.startsWith("steer-") && operation.operationType !== "steer_turn") {
         if (scenario === "steer-queued") return toolSuccess(operation);
         const cwd = scenario === "steer-foreign-cwd" ? join(operation.cwd, "foreign") : operation.cwd;
-        // For these fixtures Plane redacts the first absolute fragment, then
-        // leaves a suffix such as " checkout/foreign" (no new absolute path).
-        const [fragment, ...suffix] = cwd.split(" ");
-        const cwdRef = [`[redacted-path:${basename(fragment)}:${createHash("sha256").update(fragment).digest("hex").slice(0, 10)}]`, ...suffix].join(" ");
         return toolSuccess(operationWithStatus({
           ...operation,
-          cwd: cwdRef,
+          cwd,
           threadId: "thread-1",
           turnId: "turn-1",
           projectId: scenario === "steer-foreign-project" ? "foreign-project" : operation.projectId
@@ -373,9 +369,10 @@ function submitSteer(args) {
   operations.set(operation.operationId, operation);
   writeDurableIdempotencyState();
   if (scenario === "steer-lost-ack") process.exit(23);
-  if (scenario === "steer-malformed-receipt") {
+  if (scenario === "steer-mismatched-receipt") {
     return toolSuccess({ ...operation, steerState: { ...operation.steerState, targetTurnId: "replacement-turn" } });
   }
+  if (scenario === "steer-malformed-receipt") return toolSuccess({ ...operation, status: 7 });
   return toolSuccess(operation);
 }
 

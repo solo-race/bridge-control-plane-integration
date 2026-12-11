@@ -6,8 +6,10 @@ import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { createMcpServer } from "../src/register.js";
+import { matchesPlaneCwd } from "../src/runner/control-plane-cwd.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { RootRegistry } from "../src/services/root-registry.js";
+import type { WritePolicyConfig } from "../src/services/write-policy.js";
 import { steerCodexTurnHandler } from "../src/tools/handlers/delegation.js";
 import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 import { createFakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
@@ -16,6 +18,8 @@ const repoId = "fixture";
 const runId = "2026-09-16T100000Z-steer";
 const message = "Check the existing edge case before finishing.";
 const callTimeoutMs = 10_000;
+// Binding and steering launch separate fake Plane processes.
+const planeTestTimeoutMs = 30_000;
 const request = { repo_id: repoId, run_id: runId, message };
 const paths = runPaths(runId);
 const roots: string[] = [];
@@ -53,7 +57,7 @@ test("steers only the bound turn; queued is not delivered and duplicate submissi
   const state = JSON.parse(await readFile(fixture.controlPlane.idempotencyStatePath, "utf8"));
   expect(state.operations.map(({ operationType }: { operationType: string }) => operationType)).toEqual(["start_chat", "steer_turn"]);
   expect(await snapshotRun(fixture.root)).toEqual(before);
-});
+}, planeTestTimeoutMs);
 
 test.each([
   ["steer-delivered", "completed", "delivered"],
@@ -62,20 +66,42 @@ test.each([
   const fixture = await prepare(scenario);
   const result = await steerCodexTurnHandler(request, fixture);
   expect(result.structuredContent).toEqual({ ok: true, operationId: "operation-2", status, delivery });
-});
+}, planeTestTimeoutMs);
 
 test.each([
-  ["steer-stale", "RUNNER_STEER_REJECTED"],
-  ["steer-lost-ack", "RUNNER_STEER_RECEIPT_UNKNOWN"],
-  ["steer-malformed-receipt", "RUNNER_STEER_RECEIPT_UNKNOWN"]
-])("%s rejects safely without retrying or falling back to another turn", async (scenario, code) => {
+  ["steer-stale", "RUNNER_STEER_REJECTED", undefined],
+  ["steer-lost-ack", "RUNNER_STEER_RECEIPT_UNKNOWN", undefined],
+  ["steer-malformed-receipt", "RUNNER_STEER_RECEIPT_UNKNOWN", undefined],
+  ["steer-mismatched-receipt", "RUNNER_CONTROL_PLANE_RESPONSE_INVALID", ["steerState.targetTurnId"]]
+] as const)("%s rejects safely without retrying or falling back to another turn", async (scenario, code, paths) => {
   const fixture = await prepare(scenario);
   const result = await steerCodexTurnHandler(request, fixture);
   expect(result).toMatchObject({ isError: true, structuredContent: { error: { code, retryable: false } } });
+  if (paths) {
+    expect(result).toMatchObject({ structuredContent: { error: { message: expect.stringContaining(paths.join(", ")) } } });
+  }
   expect(JSON.stringify(result)).not.toContain("Raw stale turn detail");
+  expect(JSON.stringify(result)).not.toContain("replacement-turn");
   const calls = (await fixture.controlPlane.readCalls()).slice(fixture.priorCalls);
   expect(calls.map(({ name }) => name)).toEqual(["codex_get_operation_status", "codex_submit_task"]);
   expect(calls[1]?.args).toMatchObject({ operation_type: "steer_turn", expected_turn_id: "turn-1" });
+}, planeTestTimeoutMs);
+
+test.each([
+  ["absent", undefined, "RUNNER_POLICY_BLOCKED"],
+  ["invalid block", { enabled: true, repos: [repoId], poll_interval_ms: -1 }, "RUNNER_CONFIG_INVALID"],
+  ["relative executable", { enabled: true, repos: [repoId], control_plane: { executable: "./plane" } }, "RUNNER_CONFIG_INVALID"]
+] as const)("%s runner configuration is diagnosed on steer without affecting registry loading", async (_label, delegation_runner, code) => {
+  const dir = await mkdtemp(join(tmpdir(), "repo-steer-config-"));
+  roots.push(dir);
+  const registry = await RootRegistry.fromConfig({
+    repos: [{ repo_id: repoId, display_name: repoId, root: dir, writes: { enabled: true } }],
+    delegation_runner
+  });
+  expect(registry.get(repoId).repo_id).toBe(repoId);
+  await expect(steerCodexTurnHandler(request, { registry })).resolves.toMatchObject({
+    isError: true, structuredContent: { error: { code } }
+  });
 });
 
 test.each(["steer-ended", "steer-queued", "steer-foreign-project", "steer-foreign-cwd"])("%s is rejected before submitting", async (scenario) => {
@@ -85,21 +111,15 @@ test.each(["steer-ended", "steer-queued", "steer-foreign-project", "steer-foreig
   expect((await fixture.controlPlane.readCalls()).slice(fixture.priorCalls)).toEqual([
     { name: "codex_get_operation_status", args: { operation_id: "operation-1" } }
   ]);
-});
+}, planeTestTimeoutMs);
 
-test("verifies the full Plane cwd projection for a checkout with spaces", async () => {
-  const fixture = await prepare("steer-accepted", { checkout: "repo checkout" });
-  await expect(steerCodexTurnHandler(request, fixture)).resolves.toMatchObject({
-    structuredContent: { ok: true, delivery: "accepted" }
-  });
-  await fixture.controlPlane.setScenario("steer-foreign-cwd");
-  await expect(steerCodexTurnHandler(request, fixture)).resolves.toMatchObject({
-    isError: true, structuredContent: { error: { code: "RUNNER_STEER_REJECTED" } }
-  });
-  const calls = (await fixture.controlPlane.readCalls()).slice(fixture.priorCalls);
-  expect(calls.map(({ name }) => name)).toEqual([
-    "codex_get_operation_status", "codex_submit_task", "codex_get_operation_status"
-  ]);
+test("matches cwd projections recorded from Plane AgentSafeRedactor at 543d340", () => {
+  const root = "/tmp/approved checkout/repo";
+  expect(matchesPlaneCwd("[redacted-path:approved:8a157342e8] checkout/repo", root)).toBe(true);
+  expect(matchesPlaneCwd("[redacted-path:approved:8a157342e8] checkout/repo/foreign", root)).toBe(false);
+  expect(matchesPlaneCwd("[redacted-path:repo:0eebe88f60]", "/tmp/approved/repo.")).toBe(true);
+  expect(matchesPlaneCwd("[redacted-path:Work:7995265e3e] Tree\\repo", "C:\\Work Tree\\repo")).toBe(true);
+  expect(matchesPlaneCwd(null, root)).toBe(false);
 });
 
 test.each([
@@ -133,7 +153,7 @@ test("MCP rejects caller-supplied target fields instead of stripping them", asyn
     await client.close();
     await server.close();
   }
-});
+}, planeTestTimeoutMs);
 
 test("blocks secret candidates without contacting Plane or echoing the message", async () => {
   const fixture = await prepare("steer-accepted");
@@ -142,7 +162,7 @@ test("blocks secret candidates without contacting Plane or echoing the message",
   expect(result).toMatchObject({ isError: true, structuredContent: { error: { code: "SECRET_CANDIDATE_BLOCKED" } } });
   expect(JSON.stringify(result)).not.toContain("ZmFrZS1wcml2YXRlLWtleQ==");
   expect((await fixture.controlPlane.readCalls()).slice(fixture.priorCalls)).toEqual([]);
-});
+}, planeTestTimeoutMs);
 
 test("a locally finished run is rejected before contacting Plane", async () => {
   const fixture = await prepare("steer-accepted");
@@ -152,20 +172,44 @@ test("a locally finished run is rejected before contacting Plane", async () => {
   const result = await steerCodexTurnHandler(request, fixture);
   expect(result).toMatchObject({ isError: true, structuredContent: { error: { code: "RUNNER_STEER_REJECTED" } } });
   expect((await fixture.controlPlane.readCalls()).slice(fixture.priorCalls)).toEqual([]);
-});
+}, planeTestTimeoutMs);
+
+test("a running status with a mismatched artifact path is rejected before contacting Plane", async () => {
+  const fixture = await prepare("steer-accepted");
+  const runs = new DelegationRunStore(fixture.root);
+  const status = (await runs.readStatus(runId))!;
+  await runs.writeStatus({ ...status, result_json_path: runPaths("2026-09-16T100000Z-other").result_json_path });
+  await expect(steerCodexTurnHandler(request, fixture)).resolves.toMatchObject({
+    isError: true, structuredContent: { error: { code: "RUNNER_STEER_REJECTED" } }
+  });
+  expect((await fixture.controlPlane.readCalls()).slice(fixture.priorCalls)).toEqual([]);
+}, planeTestTimeoutMs);
+
+test.each([
+  [{ enabled: true, denied_globs: [paths.prompt_path] }, "WRITE_DENIED_GLOB"],
+  [{ enabled: true, max_bytes_per_write: 8 }, "SIZE_LIMIT_EXCEEDED"]
+])("enforces a custom write policy before contacting Plane (%s)", async (writes, code) => {
+  const fixture = await prepare("steer-accepted", { writes });
+  await expect(steerCodexTurnHandler(request, fixture)).resolves.toMatchObject({
+    isError: true, structuredContent: { error: { code } }
+  });
+  expect((await fixture.controlPlane.readCalls()).slice(fixture.priorCalls)).toEqual([]);
+}, planeTestTimeoutMs);
 
 async function prepare(
   scenario: string,
-  { runner = "codex_app_server", bind = true, writes = true, checkout = "repo" }: {
-    runner?: "codex_app_server" | "pi_rpc"; bind?: boolean; writes?: boolean; checkout?: string;
+  { runner = "codex_app_server", bind = true, writes = true }: {
+    runner?: "codex_app_server" | "pi_rpc"; bind?: boolean; writes?: boolean | WritePolicyConfig;
   } = {}
 ) {
   const dir = await mkdtemp(join(tmpdir(), "repo-steer-"));
   roots.push(dir);
-  const root = join(dir, checkout);
+  const root = join(dir, "repo");
   await mkdir(root);
   // Two IDs for the same checkout prove the manifest's repo binding is verified.
-  const repos = [repoId, "other"].map((repo_id) => ({ repo_id, display_name: repo_id, root, writes: { enabled: writes } }));
+  const repos = [repoId, "other"].map((repo_id) => ({
+    repo_id, display_name: repo_id, root, writes: typeof writes === "boolean" ? { enabled: writes } : writes
+  }));
   const controlPlane = await createFakeControlPlane({ directory: dir });
   const registry = await RootRegistry.fromConfig({
     repos,
