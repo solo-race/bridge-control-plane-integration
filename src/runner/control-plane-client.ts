@@ -11,6 +11,7 @@ import { redactSensitiveText } from "../runtime/result-envelope.js";
 import {
   ControlPlaneErrorResponseSchema,
   ControlPlanePreflightResponseSchema,
+  type ControlPlaneRunner,
   type ControlPlaneToolName
 } from "./control-plane-contracts.js";
 
@@ -53,6 +54,7 @@ const INHERITED_CONTROL_PLANE_ENV_KEYS = [
 
 export type ControlPlaneClientOptions = {
   executablePath: string;
+  runner: ControlPlaneRunner;
   callTimeoutMs?: number;
 };
 
@@ -60,6 +62,7 @@ type ConnectionState = "disconnected" | "connecting" | "connected" | "closing" |
 
 export class ControlPlaneClient {
   private readonly executablePath: string;
+  private readonly runner: ControlPlaneRunner;
   private readonly callTimeoutMs: number;
   private state: ConnectionState = "disconnected";
   private client: Client | undefined;
@@ -76,6 +79,7 @@ export class ControlPlaneClient {
       );
     }
     this.executablePath = options.executablePath;
+    this.runner = options.runner;
     this.callTimeoutMs = options.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
   }
 
@@ -161,7 +165,7 @@ export class ControlPlaneClient {
         command: executable,
         args: [],
         cwd: tmpdir(),
-        env: controlPlaneEnvironment(),
+        env: controlPlaneEnvironment(this.runner),
         stderr: "pipe"
       });
       transport.stderr?.on("data", () => undefined);
@@ -331,9 +335,12 @@ function processExitedError(): RepoReaderError {
   );
 }
 
-function controlPlaneEnvironment(): Record<string, string> {
+function controlPlaneEnvironment(runner: ControlPlaneRunner): Record<string, string> {
   const environment: Record<string, string> = {};
-  for (const key of INHERITED_CONTROL_PLANE_ENV_KEYS) {
+  const keys = runner === "pi_rpc"
+    ? [...INHERITED_CONTROL_PLANE_ENV_KEYS, "PI_CODING_AGENT_DIR", "PI_SESSION_DIR"]
+    : INHERITED_CONTROL_PLANE_ENV_KEYS;
+  for (const key of keys) {
     const value = process.env[key];
     if (value !== undefined) environment[key] = value;
   }

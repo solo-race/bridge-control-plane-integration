@@ -49,6 +49,7 @@ export class CodexControlPlaneAdapter {
     this.configuredRoot = options.repository.root;
     this.client = new ControlPlaneClient({
       executablePath: options.executablePath,
+      runner: options.runner,
       ...(options.callTimeoutMs === undefined ? {} : { callTimeoutMs: options.callTimeoutMs })
     });
   }
@@ -75,12 +76,13 @@ export class CodexControlPlaneAdapter {
 
   async submit(
     runId: string,
-    { resumeThreadId, threadName, model, reasoning_effort, piProjectId, provider, model_id, thinking_level }: {
+    { resumeThreadId, threadName, model, reasoning_effort, piProjectId, timeout_seconds, provider, model_id, thinking_level }: {
       resumeThreadId?: string;
       threadName?: string;
       model?: string;
       reasoning_effort?: string;
       piProjectId?: string;
+      timeout_seconds?: number;
       provider?: string;
       model_id?: string;
       thinking_level?: string;
@@ -96,7 +98,7 @@ export class CodexControlPlaneAdapter {
       : { operation_type: "send_message", thread_mode: "continue_thread", chat_id: parseId(resumeThreadId, "chat_id") };
     const response = await this.callAndParse("codex_submit_task", {
       ...request,
-      ...(pi ? { runner: "pi_rpc", provider, model_id, thinking_level } : { model, reasoning_effort }),
+      ...(pi ? { runner: "pi_rpc", timeout_seconds, provider, model_id, thinking_level } : { model, reasoning_effort }),
       client_request_id: identity,
       project_id: pi ? piProjectId : root,
       cwd: root,

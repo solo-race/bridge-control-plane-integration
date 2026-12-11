@@ -32,7 +32,7 @@ afterEach(async () => {
 
 async function fixture(
   options: Omit<FakeControlPlaneOptions, "directory" | "piProject"> = {},
-  model: { provider?: string; model_id?: string; thinking_level?: string } = {},
+  runnerOptions: { provider?: string; model_id?: string; thinking_level?: string; max_runtime_ms?: number } = {},
   mapping: "explicit" | "by-cwd" | "unregistered" = "explicit"
 ) {
   const temp = await mkdtemp(join(tmpdir(), "pi-delegation-"));
@@ -61,7 +61,7 @@ async function fixture(
     ...(mapping === "unregistered" ? {} : { piProject: { id: projectId, cwd: root } }),
     ...options
   });
-  const runner = { ...baseRunner, ...model };
+  const runner = { ...baseRunner, ...runnerOptions };
   const written = await writeCodexTaskHandler({ ...technicalTaskInput(repoId), runner }, { registry });
   expect(written).not.toHaveProperty("isError");
   expect(written.structuredContent).toMatchObject(toolTarget);
@@ -107,6 +107,8 @@ test.each([
   expect(calls).toEqual([
     { name: "codex_submit_task", args: {
       runner: "pi_rpc", operation_type: "start_chat", thread_mode: "new_thread",
+      timeout_seconds: 900,
+      title: "Preserve coherent delegation [2026-07-19 00:00:00Z]",
       client_request_id: `gpt-repo:${repoId}:${runId}`, cwd: f.root,
       agent_id: `gpt-repo:${repoId}`,
       message: `Read and execute ${f.manifest.prompt_path} as the authoritative task contract. Do not broaden its authorization or completion contract.`,
@@ -129,6 +131,23 @@ test.each([
   expect(review.structuredContent).toMatchObject({
     result_found: true, result_source: "RESULT.json", codex_result: { changed_files: changed }
   });
+});
+
+test.each([
+  [1_200_000, 900],
+  [450_001, 451],
+  [1, 1]
+])("transmits the effective Pi budget for %i ms as %i seconds", async (max_runtime_ms, seconds) => {
+  const f = await fixture({}, { max_runtime_ms });
+  const instance = f.consumer();
+  await instance.claim(target);
+  await expect(instance.submitClaimed(target)).resolves.toMatchObject({
+    operation: { runner: "pi_rpc", status: "queued" }
+  });
+
+  expect(await f.controlPlane.readCalls()).toEqual([
+    { name: "codex_submit_task", args: expect.objectContaining({ timeout_seconds: seconds }) }
+  ]);
 });
 
 test("keeps upstream execution separate from missing RESULT.json and records actual paths", async () => {

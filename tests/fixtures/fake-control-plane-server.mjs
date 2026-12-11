@@ -36,7 +36,9 @@ if (environmentLogPath) {
     executionMode,
     permissionMode: process.env.CODEX_MCP_PERMISSION_MODE ?? null,
     logPath: process.env.CODEX_CONTROL_PLANE_MCP_LOG ?? null,
-    instructionsFile: process.env.CODEX_MCP_INSTRUCTIONS_FILE ?? null
+    instructionsFile: process.env.CODEX_MCP_INSTRUCTIONS_FILE ?? null,
+    piAgentDir: process.env.PI_CODING_AGENT_DIR ?? null,
+    piSessionDir: process.env.PI_SESSION_DIR ?? null
   };
   writeFileSync(environmentLogPath, `${JSON.stringify(environment)}\n`, "utf8");
 }
@@ -261,7 +263,7 @@ function submit(args) {
     "agent_id",
     "title",
     "message",
-    ...(pi ? ["runner", "provider", "model_id", "thinking_level"] : ["model", "reasoning_effort"])
+    ...(pi ? ["runner", "timeout_seconds", "provider", "model_id", "thinking_level"] : ["model", "reasoning_effort"])
   ]);
   if (Object.keys(args).some((key) => !allowedKeys.has(key))) {
     return toolError("INVALID_ARGUMENT", "Submit contained unrestricted arguments.");
@@ -277,6 +279,10 @@ function submit(args) {
     }
     if (!newThread || (args.provider === undefined) !== (args.model_id === undefined)) {
       return toolError("INVALID_ARGUMENT", "Pi submission options were invalid.");
+    }
+    if (args.timeout_seconds !== undefined
+      && (!Number.isInteger(args.timeout_seconds) || args.timeout_seconds < 1 || args.timeout_seconds > 7200)) {
+      return toolError("INVALID_ARGUMENT", "Pi timeout must be a positive integer at most 7200.");
     }
     if (scenario === "pi-model-rejected") {
       return toolError("INVALID_ARGUMENT", "Pi does not support this model.");

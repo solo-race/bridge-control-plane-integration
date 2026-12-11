@@ -136,10 +136,10 @@ describe("CodexControlPlaneAdapter", () => {
   });
 
   it("submits a new-thread operation with deterministic repo/run identity and authoritative prompt path", async () => {
-    const { adapter } = await createAdapter("valid", {}, "repo-one");
+    const { adapter, callLogPath } = await createAdapter("valid", {}, "repo-one");
     await adapter.connect();
 
-    const first = await adapter.submit(RUN_ONE);
+    const first = await adapter.submit(RUN_ONE, { timeout_seconds: 900 });
     const retry = await adapter.submit(RUN_ONE);
     const differentRun = await adapter.submit(RUN_TWO);
 
@@ -149,6 +149,9 @@ describe("CodexControlPlaneAdapter", () => {
     expect(retry.clientRequestId).toBe(first.clientRequestId);
     expect(differentRun.clientRequestId).not.toBe(first.clientRequestId);
     expect(differentRun.operationId).not.toBe(first.operationId);
+    const firstCall = JSON.parse((await readFile(callLogPath, "utf8")).split("\n")[0]!);
+    expect(firstCall).toMatchObject({ name: "codex_submit_task" });
+    expect(firstCall.args).not.toHaveProperty("timeout_seconds");
   });
 
   it("changes deterministic identity when the approved repository changes", async () => {
@@ -320,30 +323,38 @@ describe("CodexControlPlaneAdapter", () => {
     expect(interrupt).toMatchObject({ commandType: "codex_interrupt_turn", executionMode: "client" });
   });
 
-  it("inherits the permission mode and log path while forcing client execution mode", async () => {
+  it.each(["codex_app_server", "pi_rpc"] as const)("inherits bounded settings in client mode for %s", async (runner) => {
     const previousPermissionMode = process.env.CODEX_MCP_PERMISSION_MODE;
     const previousExecutionMode = process.env.CODEX_MCP_EXECUTION_MODE;
     const previousInstructionsFile = process.env.CODEX_MCP_INSTRUCTIONS_FILE;
     const previousLogPath = process.env.CODEX_CONTROL_PLANE_MCP_LOG;
+    const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const previousPiSessionDir = process.env.PI_SESSION_DIR;
     process.env.CODEX_MCP_PERMISSION_MODE = "inherit";
     process.env.CODEX_MCP_EXECUTION_MODE = "worker";
     process.env.CODEX_MCP_INSTRUCTIONS_FILE = "/tmp/unlisted-instructions.md";
     process.env.CODEX_CONTROL_PLANE_MCP_LOG = "/tmp/control plane logs/server.log";
+    process.env.PI_CODING_AGENT_DIR = "/tmp/pi-agent";
+    process.env.PI_SESSION_DIR = "/tmp/pi-sessions";
     try {
-      const { adapter, environmentLogPath } = await createAdapter("valid");
+      const { adapter, environmentLogPath } = await createAdapter("valid", { runner });
       await adapter.connect();
 
       expect(JSON.parse(await readFile(environmentLogPath, "utf8"))).toEqual({
         executionMode: "client",
         permissionMode: "inherit",
         logPath: "/tmp/control plane logs/server.log",
-        instructionsFile: null
+        instructionsFile: null,
+        piAgentDir: runner === "pi_rpc" ? "/tmp/pi-agent" : null,
+        piSessionDir: runner === "pi_rpc" ? "/tmp/pi-sessions" : null
       });
     } finally {
       setEnvironment("CODEX_MCP_PERMISSION_MODE", previousPermissionMode);
       setEnvironment("CODEX_MCP_EXECUTION_MODE", previousExecutionMode);
       setEnvironment("CODEX_MCP_INSTRUCTIONS_FILE", previousInstructionsFile);
       setEnvironment("CODEX_CONTROL_PLANE_MCP_LOG", previousLogPath);
+      setEnvironment("PI_CODING_AGENT_DIR", previousPiAgentDir);
+      setEnvironment("PI_SESSION_DIR", previousPiSessionDir);
     }
   });
 

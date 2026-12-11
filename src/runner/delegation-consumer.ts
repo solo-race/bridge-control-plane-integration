@@ -836,12 +836,17 @@ export class DelegationConsumer {
 
       let operation;
       try {
+        const piBudget = pi ? await this.runtimeReaderFor(selected.root).read(selected.run, status, []) : undefined;
+        const manifest = selected.run.manifest;
         operation = await adapter.submit(selected.runId, {
           resumeThreadId: state.resume_thread_id,
-          threadName: state.thread_name,
+          threadName: pi
+            ? generatedThreadName(manifest.schema_version === 3 ? manifest.title : undefined, selected.runId)
+            : state.thread_name,
           model: selected.run.runner.model,
           reasoning_effort: selected.run.runner.reasoning_effort,
           piProjectId: pi ? projectId : undefined,
+          timeout_seconds: piBudget === undefined ? undefined : Math.ceil(piBudget.effective_max_runtime_ms / 1_000),
           provider: selected.run.runner.provider,
           model_id: selected.run.runner.model_id,
           thinking_level: selected.run.runner.thinking_level
