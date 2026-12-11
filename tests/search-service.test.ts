@@ -87,9 +87,20 @@ describe("SearchService", () => {
     expect(second.truncated).toBe(true);
     expect(second.next_cursor).toEqual(expect.any(String));
     expect(second.next_cursor).not.toBe(first.next_cursor);
+  });
 
-    const legacy = await service.search({ query: "export", include_globs: ["src/**/*.ts"], max_results: 2, cursor: "2" });
-    expect(legacy).toEqual(second);
+  test.each(["2", "", "v2:not-json"])("repo_search rejects invalid cursor %j", async (cursor) => {
+    const fixture = await createRepoFixture();
+    const registry = await RootRegistry.fromConfig({
+      repos: [{ repo_id: "fixture", display_name: "Fixture", root: fixture.root }]
+    });
+
+    const response = await invokeTool("repo_search", { repo_id: "fixture", query: "export", cursor }, { registry });
+
+    expect(response).toMatchObject({
+      isError: true,
+      structuredContent: { error: { code: "VALIDATION_ERROR", message: "Invalid search cursor." } }
+    });
   });
 
   test("repo_search resumes an empty directory page and paginates later matches without rescanning earlier files", async ({ onTestFinished }) => {
@@ -115,6 +126,7 @@ describe("SearchService", () => {
         repo_id: "fixture", query: "needle", max_results: 1, context_lines: 1, cursor
       }, { registry });
       expect(response.isError).toBeUndefined();
+      expect(response.structuredContent).toHaveProperty("warnings", []);
       return { page: SearchResponseSchema.parse(response.structuredContent), summary: response.content[0] };
     };
 

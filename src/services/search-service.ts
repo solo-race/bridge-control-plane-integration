@@ -21,8 +21,7 @@ export type SearchOptions = {
 const ScanCursorSchema = z.object({
   treeCursor: z.string().optional(),
   pending: z.object({ path: z.string(), line: z.number().int().nonnegative() }).optional(),
-  matchedCount: z.number().int().nonnegative(),
-  skip: z.number().int().nonnegative().default(0)
+  matchedCount: z.number().int().nonnegative()
 });
 type ScanCursor = z.infer<typeof ScanCursorSchema>;
 
@@ -37,7 +36,7 @@ export class SearchService {
     const contextLines = Math.min(options.context_lines ?? 0, 5);
     const matcher = createMatcher(options);
     const cursor = parseCursor(options.cursor);
-    let { matchedCount, skip } = cursor;
+    let { matchedCount } = cursor;
     const tree = await new RepoTreeService(this.sandbox).tree({
       include_files: true,
       respect_default_excludes: true,
@@ -51,13 +50,13 @@ export class SearchService {
       before: string[];
       after: string[];
     }> = [];
-    const page = (next?: ScanCursor) => ({
+    const page = (next?: Pick<ScanCursor, "treeCursor" | "pending">) => ({
       results: matches,
       matched_count: matchedCount,
       returned_count: matches.length,
       truncated: next !== undefined,
-      next_cursor: next ? encodeCursor(next) : undefined,
-      warnings: [] as string[]
+      next_cursor: next ? encodeCursor({ ...next, matchedCount }) : undefined,
+      warnings: []
     });
 
     for (const [entryIndex, entry] of tree.entries.entries()) {
@@ -89,16 +88,10 @@ export class SearchService {
           const previous = tree.entries[entryIndex - 1];
           return page({
             treeCursor: previous ? encodeTreeCursor(previous.path) : cursor.treeCursor,
-            pending: { path: entry.path, line: index },
-            matchedCount,
-            skip
+            pending: { path: entry.path, line: index }
           });
         }
         matchedCount += 1;
-        if (skip > 0) {
-          skip -= 1;
-          continue;
-        }
         matches.push({
           path: entry.path,
           line: index + 1,
@@ -110,7 +103,7 @@ export class SearchService {
       }
     }
 
-    return page(tree.next_cursor ? { treeCursor: tree.next_cursor, matchedCount, skip } : undefined);
+    return page(tree.next_cursor ? { treeCursor: tree.next_cursor } : undefined);
   }
 }
 
@@ -150,13 +143,15 @@ function encodeCursor(cursor: ScanCursor): string {
 }
 
 function parseCursor(cursor?: string): ScanCursor {
-  if (cursor?.startsWith("v2:")) {
-    try {
-      return ScanCursorSchema.parse(JSON.parse(Buffer.from(cursor.slice(3), "base64url").toString("utf8")));
-    } catch {
-      throw new RepoReaderError("VALIDATION_ERROR", "Invalid search cursor.");
-    }
+  if (cursor === undefined) {
+    return { matchedCount: 0 };
   }
-  const offset = Number.parseInt(cursor ?? "", 10);
-  return { matchedCount: 0, skip: Number.isSafeInteger(offset) && offset > 0 ? offset : 0 };
+  if (!cursor.startsWith("v2:")) {
+    throw new RepoReaderError("VALIDATION_ERROR", "Invalid search cursor.");
+  }
+  try {
+    return ScanCursorSchema.parse(JSON.parse(Buffer.from(cursor.slice(3), "base64url").toString("utf8")));
+  } catch {
+    throw new RepoReaderError("VALIDATION_ERROR", "Invalid search cursor.");
+  }
 }
