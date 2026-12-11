@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, open, writeFile, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { invokeTool } from "../src/runtime/direct-invoker.js";
+import { FILE_RANGE_CHUNK_BYTES } from "../src/services/file-range-reader.js";
 import { FileReader } from "../src/services/file-reader.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { RootRegistry } from "../src/services/root-registry.js";
@@ -143,13 +144,23 @@ describe("repo_fetch_file line ranges", () => {
     };
   }
 
-  test("returns early lines from a large file without exhausting the scan budget", async () => {
+  test("returns early lines from a large file without exhausting the scan budget", async ({ onTestFinished }) => {
     const { root, fetch } = await setup();
     const path = "large.txt";
     const text = `first\r\n你好\n${"tail\n".repeat(500_000)}`;
     await writeFile(join(root, path), text);
 
+    const handle = await open(join(root, path), "r");
+    const prototype = Object.getPrototypeOf(handle) as FileHandle;
+    await handle.close();
+    const read = vi.spyOn(prototype, "read");
+    onTestFinished(() => { read.mockRestore(); });
+
     const result = await fetch({ path, start_line: 1, end_line: 2, max_bytes: 12 });
+
+    // One binary probe and one range chunk: the rest of the file is not read.
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(read).toHaveBeenLastCalledWith(expect.any(Buffer), 0, FILE_RANGE_CHUNK_BYTES, 0);
 
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toMatchObject({
@@ -165,7 +176,9 @@ describe("repo_fetch_file line ranges", () => {
   test("can skip more than 128,000 bytes and handles CRLF split across chunks", async () => {
     const { root, fetch } = await setup();
     const path = "deep.txt";
-    const text = `${"x".repeat(163_832)}\n你好\r\nlast\n`;
+    const prefix = "\n你好\r";
+    const boundary = (Math.ceil(128_000 / FILE_RANGE_CHUNK_BYTES) + 1) * FILE_RANGE_CHUNK_BYTES;
+    const text = `${"x".repeat(boundary - Buffer.byteLength(prefix))}${prefix}\nlast\n`;
     await writeFile(join(root, path), text);
     const wholeFileHash = createHash("sha256").update(text).digest("hex");
 
@@ -191,6 +204,39 @@ describe("repo_fetch_file line ranges", () => {
     });
   });
 
+  test("preserves a bare CR at a chunk boundary and counts the joining LF", async () => {
+    const { root, fetch } = await setup();
+    const path = "bare-cr.txt";
+    const text = `${"x".repeat(FILE_RANGE_CHUNK_BYTES - 1)}\rX\nnext`;
+    await writeFile(join(root, path), text);
+
+    await expect(fetch({ path, end_line: 2, max_bytes: Buffer.byteLength(text) })).resolves.toMatchObject({
+      structuredContent: { text, end_line: 2 }
+    });
+    await expect(fetch({ path, end_line: 2, max_bytes: Buffer.byteLength(text) - 1 })).resolves.toMatchObject({
+      isError: true,
+      structuredContent: { error: { message: expect.stringContaining("Requested lines exceed max_bytes") } }
+    });
+  });
+
+  test("checks the returned byte count after redaction or UTF-8 replacement", async () => {
+    const { root, fetch } = await setup();
+    const path = "expanded.txt";
+    for (const [raw, maxBytes, redacted] of [
+      ["token=abcd", 10, "token=[REDACTED_SECRET]"],
+      [Buffer.from([0xff]), 1, "\ufffd"]
+    ] as const) {
+      await writeFile(join(root, path), raw);
+      await expect(fetch({ path, end_line: 1, max_bytes: maxBytes })).resolves.toMatchObject({
+        isError: true,
+        structuredContent: { error: { message: expect.stringContaining("Requested lines exceed max_bytes") } }
+      });
+      await expect(fetch({ path, end_line: 1, max_bytes: Buffer.byteLength(redacted) })).resolves.toMatchObject({
+        structuredContent: { text: redacted }
+      });
+    }
+  });
+
   test("distinguishes an overlong selected line from a scan that cannot reach the requested line", async () => {
     const { root, fetch } = await setup();
     const path = "long-line.txt";
@@ -214,7 +260,9 @@ describe("repo_fetch_file line ranges", () => {
   test("does not expose a private key body when its markers are outside the requested lines", async () => {
     const { root, fetch } = await setup();
     const path = "notes.txt";
-    await writeFile(join(root, path), `${"x".repeat(16_376)}-----BEGIN PRIVATE KEY-----\nbody\n-----END PRIVATE KEY-----\n${"tail\n".repeat(500_000)}`);
+    const marker = "-----BEGIN OPENSSH PRIVATE KEY-----";
+    const padding = "x".repeat(FILE_RANGE_CHUNK_BYTES - marker.length + 1);
+    await writeFile(join(root, path), `${padding}${marker}\nbody\n-----END OPENSSH PRIVATE KEY-----\n${"tail\n".repeat(500_000)}`);
 
     const result = await fetch({ path, start_line: 2, end_line: 2 });
 
