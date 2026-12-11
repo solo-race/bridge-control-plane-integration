@@ -73,6 +73,8 @@ All tool errors return:
 | `RUNNER_DAEMON_ACTIVE` | A live runner daemon or supervisor publisher already owns the repository's supervisor state, or another writer currently holds its bounded publication mutex. |
 | `RUNNER_RUN_ID_INVALID` | A runner run id or runner manifest was invalid, mismatched its directory, or referenced non-canonical run artifact paths. |
 | `RUNNER_CONFIG_INVALID` | The delegation runner configuration is missing required settings or is invalid for the requested operation. Runner startup or a tool call that uses this configuration (such as `repo_steer_codex_turn`) may be rejected. |
+| `RUNNER_STEER_REJECTED` | The selected run is not eligible for steering, its active turn does not match the binding, or Control Plane rejected the target. |
+| `RUNNER_STEER_RECEIPT_UNKNOWN` | The Bridge could not confirm the steer receipt and did not resend the message. Inspect Control Plane before attempting another steer. |
 | `WORK_SESSION_REPO_MISMATCH` | Requested work-session state belongs to a different repository id. |
 | `GIT_ERROR` | A git operation failed. |
 | `INTERNAL_ERROR` | An unexpected failure was sanitized before returning to the caller. |

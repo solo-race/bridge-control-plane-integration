@@ -1,25 +1,22 @@
 import { DelegationAttemptStore } from "../delegation/attempt-store.js";
-import { DEFAULT_AGENT_RUNNER_MAX_RUNTIME_MS, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
+import type { AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { DelegationInteractionStore } from "../delegation/interaction-store.js";
 import { attemptRuntimeChargeMs, CHARGEABLE_RUNTIME_STATUSES } from "../delegation/runtime-accounting.js";
 import type { DelegationRunRecord } from "../delegation/run-store.js";
 import { describeAgentRuntimeBudget, type DelegationRuntimeBudget } from "../delegation/runtime-budget.js";
 
 export type AgentRunRuntimeReaderOptions = {
-  repository_max_runtime_ms?: number;
   now?: () => Date;
 };
 
 export class AgentRunRuntimeReader {
   private readonly attempts: DelegationAttemptStore;
   private readonly interactions: DelegationInteractionStore;
-  private readonly repositoryMaxRuntimeMs: number;
   private readonly now: () => Date;
 
   constructor(root: string, options: AgentRunRuntimeReaderOptions = {}) {
     this.attempts = new DelegationAttemptStore(root);
     this.interactions = new DelegationInteractionStore(root);
-    this.repositoryMaxRuntimeMs = options.repository_max_runtime_ms ?? DEFAULT_AGENT_RUNNER_MAX_RUNTIME_MS;
     this.now = options.now ?? (() => new Date());
   }
 
@@ -57,13 +54,7 @@ export class AgentRunRuntimeReader {
       warnings.push("AGENT_RUN_RUNTIME_INVALID");
     }
 
-    if (
-      record.runner.max_runtime_ms !== undefined
-      && record.runner.max_runtime_ms > this.repositoryMaxRuntimeMs
-    ) warnings.push("AGENT_RUN_RUNTIME_CLAMPED");
-
     return describeAgentRuntimeBudget(
-      this.repositoryMaxRuntimeMs,
       record.runner.max_runtime_ms,
       activeRuntimeMs,
       persistedMaxRuntimeMs

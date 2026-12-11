@@ -72,9 +72,9 @@ const ResultPresenceSchema = z.object({
 
 const AgentRunRuntimeSchema = z.object({
   requested_max_runtime_ms: z.number().int().positive().nullable(),
-  effective_max_runtime_ms: z.number().int().positive(),
+  effective_max_runtime_ms: z.number().int().positive().nullable(),
   active_runtime_ms: z.number().int().nonnegative(),
-  remaining_runtime_ms: z.number().int().nonnegative()
+  remaining_runtime_ms: z.number().int().nonnegative().nullable()
 }).strict();
 
 const AgentRunnerSupervisorPublicStateSchema = z.object({

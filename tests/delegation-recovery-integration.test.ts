@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { runCodexCancelCli } from "../src/cli/run-codex-cancel.js";
 import {
   AgentRunnerEventSchema,
   AgentRunnerLockSchema,
@@ -239,10 +240,45 @@ describe("delegation recovery integration", () => {
   });
 
   describe("runtime budget and stop evidence", () => {
-    test("spends its budget, honors a budget stop, and reaches timed_out", async () => {
+    test("observes a still-running task without a budget after more than 15 minutes", async () => {
       const fixture = await createFixture({
         scenario: "operation-status-running",
         recommendedPollAfterSeconds: 0
+      });
+      const runId = runIdFor("budget", "unlimited");
+      await prepareRun(fixture, runId);
+      const first = createConsumer(fixture);
+      await prepareBoundRun(runId, first);
+      await crashRunner(fixture, runId);
+      const laterClock = clockAheadBy(OFFSET_MS);
+      const restarted = createConsumer(fixture, laterClock);
+      const controller = new AbortController();
+      let idleCount = 0;
+
+      await expect(progressAdmittedRun(restarted, { repoId: REPO_ID, runId }, {
+        signal: controller.signal,
+        onIdle: async () => {
+          if (++idleCount === 2) controller.abort();
+        }
+      })).resolves.toEqual({ kind: "stopped" });
+
+      expect(await readBudget(fixture, runId, laterClock)).toMatchObject({
+        active_runtime_ms: expect.any(Number),
+        effective_max_runtime_ms: null,
+        remaining_runtime_ms: null
+      });
+      expect((await readAttempt(fixture, runId))?.runtime_active_ms).toBeGreaterThan(900_000);
+      expect(await readStatus(fixture, runId)).toMatchObject({ status: "running", completed_at: null });
+      expect(await readIntent(fixture, runId)).toBeUndefined();
+      expect(await interruptCalls(fixture)).toHaveLength(0);
+      expect(await submitIdentities(fixture)).toEqual([clientRequestId(runId)]);
+    }, TEST_TIMEOUT_MS);
+
+    test("spends its budget, honors a budget stop, and reaches timed_out", async () => {
+      const fixture = await createFixture({
+        scenario: "operation-status-starting_turn",
+        recommendedPollAfterSeconds: 0,
+        pollRecommended: false
       });
       const runId = runIdFor("budget", "spent");
       await prepareRun(fixture, runId, { maxRuntimeMs: BUDGET_MS });
@@ -252,7 +288,7 @@ describe("delegation recovery integration", () => {
       // The elapsed time is injected: hours pass between the two process
       // instances without anything waiting.
       const laterClock = clockAheadBy(OFFSET_MS);
-      await recordStopIntent(fixture, runId, "runtime_budget_exhausted", laterClock);
+      expect(await readIntent(fixture, runId)).toBeUndefined();
       await crashRunner(fixture, runId);
       const restarted = createConsumer(fixture, laterClock);
 
@@ -261,10 +297,13 @@ describe("delegation recovery integration", () => {
         throw new Error(`Expected a bound submission, but the run was closed pre-submit (${delivered.submissionStopReason}).`);
       }
       expect(delivered.status.status).toBe("running");
-      expect(await interruptCalls(fixture)).toHaveLength(1);
+      expect(await interruptCalls(fixture)).toHaveLength(0);
+      expect(await readIntent(fixture, runId)).toMatchObject({ state: "requested", interrupt_attempts: 0 });
 
       // The same instance then polls past the whole budget: the charge is capped
-      // at the effective budget and the run is not terminal yet.
+      // at the effective budget. Now the operation names its own turn, so the
+      // one interrupt is safe to send, but is not evidence of termination.
+      await fixture.controlPlane.setScenario("operation-status-running-bound-turn");
       const spent = await restarted.pollSubmitted({ repoId: REPO_ID, runId }, { signal: idleSignal(), onIdle: idle });
       expect(spent.stopReason).toBe("runtime_budget_exhausted");
       expect(await readStatus(fixture, runId)).toMatchObject({ status: "running", completed_at: null });
@@ -281,7 +320,10 @@ describe("delegation recovery integration", () => {
       });
       // The exhausted budget never sent a second interrupt: the stop was already
       // delivered, and only upstream evidence ends the run.
-      expect(await interruptCalls(fixture)).toHaveLength(1);
+      expect(await interruptCalls(fixture)).toEqual([{
+        name: "codex_interrupt_turn",
+        args: { operation_id: "operation-1", thread_id: "thread-1", turn_id: "turn-1" }
+      }]);
 
       await fixture.controlPlane.setScenario("operation-status-interrupted");
       const outcome = await progressAdmittedRun(
@@ -297,6 +339,7 @@ describe("delegation recovery integration", () => {
       expect(await readIntent(fixture, runId)).toMatchObject({
         state: "acked",
         reason: "runtime_budget_exhausted",
+        single_attempt: true,
         interrupt_attempts: 1
       });
       const settled = await readAttempt(fixture, runId);
@@ -309,6 +352,57 @@ describe("delegation recovery integration", () => {
       expect(await interruptCalls(fixture)).toHaveLength(1);
     }, TEST_TIMEOUT_MS);
 
+    test("does not resend an unacknowledged automatic budget interrupt after restart", async () => {
+      const fixture = await createFixture({
+        scenario: "operation-status-running-bound-turn",
+        pollRecommended: false,
+        interruptAckStatus: "failed"
+      });
+      const runId = runIdFor("budget", "no-stop-retry");
+      await prepareRun(fixture, runId, { maxRuntimeMs: BUDGET_MS });
+      let offsetMs = 0;
+      const now = () => new Date(Date.now() + offsetMs);
+      const first = createConsumer(fixture, now);
+      await prepareBoundRun(runId, first);
+      offsetMs = OFFSET_MS;
+      await expect(first.pollSubmitted({ repoId: REPO_ID, runId })).resolves.toMatchObject({
+        stopReason: "runtime_budget_exhausted",
+        status: { status: "running", completed_at: null },
+        warnings: [CANCEL_UNRESOLVED_WARNING]
+      });
+      expect(await readIntent(fixture, runId)).toMatchObject({
+        state: "unresolved",
+        reason: "runtime_budget_exhausted",
+        interrupt_attempts: 1
+      });
+      await crashRunner(fixture, runId);
+      const restarted = createConsumer(fixture, now);
+      await expect(restarted.reconcileSubmission({ repoId: REPO_ID, runId })).resolves.toMatchObject({
+        warnings: [CANCEL_UNRESOLVED_WARNING]
+      });
+      expect(await interruptCalls(fixture)).toHaveLength(1);
+
+      const args = ["--config", fixture.configPath, "--repo", REPO_ID, "--run", runId];
+      const stdout = vi.fn<(line: string) => void>();
+      const stderr = vi.fn<(line: string) => void>();
+      await expect(runCodexCancelCli(args, { stdout, stderr })).resolves.toBe(0);
+      const output = JSON.parse(stdout.mock.calls[0]![0]);
+      expect(output).toMatchObject({ cancel_state: "requested", reason: "cancel_requested" });
+
+      await restarted.reconcileSubmission({ repoId: REPO_ID, runId });
+      expect(await interruptCalls(fixture)).toHaveLength(2);
+      expect(await readIntent(fixture, runId)).toMatchObject({ reason: "cancel_requested", interrupt_attempts: 1 });
+      await expect(runCodexCancelCli(args, { stdout, stderr })).resolves.toBe(0);
+      expect(JSON.parse(stdout.mock.calls[1]![0])).toEqual(output);
+      expect(stderr).not.toHaveBeenCalled();
+      expect(await readIntent(fixture, runId)).toMatchObject({ interrupt_attempts: 1 });
+      expect(JSON.parse(await readFile(join(fixture.root, cancelIntentPath(runId)), "utf8"))).toMatchObject({
+        reason: "runtime_budget_exhausted",
+        state: "unresolved",
+        interrupt_attempts: 1
+      });
+    }, TEST_TIMEOUT_MS);
+
     test("does not charge a parked interval and reaches its terminal from upstream evidence", async () => {
       const fixture = await createFixture({
         scenario: "operation-status-running",
@@ -317,7 +411,7 @@ describe("delegation recovery integration", () => {
       });
       const runId = runIdFor("parked", "terminal");
       const first = createConsumer(fixture);
-      await prepareRun(fixture, runId);
+      await prepareRun(fixture, runId, { maxRuntimeMs: 20 * 60_000 });
       await prepareBoundRun(runId, first);
 
       // One bounded observation charges the running interval, then the run parks.
@@ -331,6 +425,7 @@ describe("delegation recovery integration", () => {
       const attemptPathForRun = join(fixture.root, attemptPath(runId));
       const attemptBytes = await readFile(attemptPathForRun, "utf8");
       const budgetWhileParked = await readBudget(fixture, runId, parkedAt);
+      expect(budgetWhileParked.remaining_runtime_ms).toBeGreaterThan(0);
       await recordStopIntent(fixture, runId, "runtime_budget_exhausted", parkedAt);
       await crashRunner(fixture, runId);
 
@@ -361,7 +456,7 @@ describe("delegation recovery integration", () => {
       expect(await readStatus(fixture, runId)).toMatchObject({ status: "timed_out", completed_at: expect.any(String) });
       expect(eventTypes(await readEvents(fixture, runId))).toEqual(["claimed", "started", "input_requested", "timed_out"]);
       expect(await readFile(attemptPathForRun, "utf8")).toBe(attemptBytes);
-      expect(await readBudget(fixture, runId, parkedAt)).toMatchObject({ remaining_runtime_ms: expect.any(Number) });
+      expect(await readBudget(fixture, runId, parkedAt)).toEqual(budgetWhileParked);
       expect(await readIntent(fixture, runId)).toMatchObject({ state: "acked", interrupt_attempts: 1 });
       expect(await submitIdentities(fixture)).toEqual([clientRequestId(runId)]);
       expect(await interruptCalls(fixture)).toHaveLength(1);

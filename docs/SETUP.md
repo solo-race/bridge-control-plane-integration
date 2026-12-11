@@ -489,14 +489,18 @@ Recording the request is the whole local effect:
 
 What the lease-holding runner does with a recorded intent:
 
-- A run with a bound operation sends one bounded `codex_interrupt_turn` for that
-  operation, never more than three attempts, and only for the run whose intent
-  was recorded. The acknowledgement is kept as durable evidence (`state:
+- A run with a bound operation sends a bounded `codex_interrupt_turn` only
+  for that operation: up to three attempts for manual cancellation, or at most
+  one for an expired runtime budget. For a Codex budget stop the Bridge waits
+  until the operation reports its own thread and turn, then targets both IDs.
+  The acknowledgement is kept as durable evidence (`state:
   "acked"` with its `command_id`); an acknowledgement is transport evidence, not
   termination, so the run stays observed either way.
 - An intent whose attempts were spent without an acknowledgement becomes
-  `unresolved` and reports the bounded `RUNNER_CANCEL_UNRESOLVED` diagnostic. No
-  further interrupt is sent, and the run still ends only on upstream evidence.
+  `unresolved` and reports the bounded `RUNNER_CANCEL_UNRESOLVED` diagnostic. It
+  is not retried automatically, and the run still ends only on upstream evidence.
+  An operator can still request manual cancellation after an unresolved
+  automatic budget interrupt.
 - The terminal is the recorded reason's: an interrupted turn records `canceled`
   for `cancel_requested` and `timed_out` for `runtime_budget_exhausted`, while an
   observed upstream completion or failure keeps its existing mapping.
@@ -506,6 +510,25 @@ What the lease-holding runner does with a recorded intent:
   is instead re-converged onto its operation and ends only on upstream
   evidence, and a run with a recorded intent never consumes a public reply.
   Nothing is deleted: the intent and the operation binding stay as evidence.
+
+### Runner time limits
+
+Omit `runner.max_runtime_ms` to run without a Bridge runtime cutoff.
+An explicit budget counts active runtime, not time awaiting input, and
+restarting the runner does not refresh it. The disconnect recovery window,
+RPC deadlines, and leases are independent of the runtime budget.
+
+When a run is taking longer than expected, check `repo_agent_runs` and
+existing runner logs first. If there is no new progress, an operator can
+use the approval-required `repo_steer_codex_turn` once to ask what is
+done and what is blocking progress. Silence alone does not stop a run;
+the Bridge does not send scheduled steers.
+
+On Control Plane `f60036c`, omitting `timeout_seconds` still gives Pi a
+300-second whole-operation deadline. With an explicit budget the Bridge
+sends the Pi budget in seconds, rounded up and capped at the Plane's
+7,200-second maximum. For Codex, the Plane's 300-second default bounds
+individual start/resume RPCs, not an already-running turn.
 
 ### Clear A Repository's Admission Block
 

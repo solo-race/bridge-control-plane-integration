@@ -186,6 +186,7 @@ export type DelegationConsumerOptions = {
  * detection of a takeover, independent of the recommended wait length.
  */
 export const POLL_IDLE_SLICE_MS = 1_000;
+const MAX_PI_TIMEOUT_SECONDS = 7_200;
 
 type DelegationV3RunRecord = DelegationRunRecord & {
   manifest: DelegationRunManifestV3;
@@ -369,6 +370,7 @@ export class DelegationConsumer {
       if (
         existingStatus.status === "awaiting_input"
         && await this.loadStopIntent(current.repoId, current.runId) === undefined
+        && await this.remainingRuntimeMs(current, existingStatus) !== 0
         && await this.hasPendingAnswerRecovery(current, input)
       ) {
         return await this.consumePendingReply(input);
@@ -674,12 +676,15 @@ export class DelegationConsumer {
     // idempotently, and the bound path delivers the stop against the operation
     // it names.
     const hasOperationBinding = state !== undefined && state.operation_id !== null;
-    const stopIntent = await this.loadStopIntent(selected.repoId, selected.runId);
     // Pi checkpoints the request target before submit. Runtime accounting
     // alone is not evidence: it can start after a connection error.
     const mayHaveSubmitted = pi
       ? state?.project_id != null || state?.pi_cwd_submission === true
       : attempt !== undefined;
+    let stopIntent = await this.loadStopIntent(selected.repoId, selected.runId);
+    if (!hasOperationBinding && stopIntent === undefined && await this.remainingRuntimeMs(selected, status) === 0) {
+      stopIntent = await this.requestRuntimeStop(selected);
+    }
     if (stopIntent !== undefined && !hasOperationBinding && !mayHaveSubmitted) {
       return await this.closeStoppedUnboundRun(selected, status, stopIntent);
     }
@@ -747,9 +752,13 @@ export class DelegationConsumer {
         // A recorded stop is delivered for a live turn only: an upstream status
         // that is already terminal is exactly the evidence the stop was waiting
         // for, and it must reach the mapping path untouched.
-        const stopped = TERMINAL_OPERATION_STATUSES.has(operation.status)
-          ? undefined
-          : await this.attemptStopIntent(selected, binding, adapter);
+        let stopped;
+        if (!TERMINAL_OPERATION_STATUSES.has(operation.status)) {
+          if (stopIntent === undefined && await this.remainingRuntimeMs(selected, status) === 0) {
+            await this.requestRuntimeStop(selected, binding.operationId);
+          }
+          stopped = await this.attemptStopIntent(selected, operation, adapter);
+        }
         const reconciled = await this.convergeLocalSubmission(selected, status, operation, adapter);
         const warnings = (stopped?.state === "unresolved" ? [CANCEL_UNRESOLVED_WARNING] : [])
           .concat(guidance === undefined ? [] : [guidance]);
@@ -843,7 +852,9 @@ export class DelegationConsumer {
 
       let operation;
       try {
-        const piBudget = pi ? await this.runtimeReaderFor(selected.root).read(selected.run, status, []) : undefined;
+        const piBudget = pi
+          ? (await this.runtimeReaderFor(selected.root).read(selected.run, status, [])).effective_max_runtime_ms
+          : null;
         const manifest = selected.run.manifest;
         operation = await adapter.submit(selected.runId, {
           resumeThreadId: state.resume_thread_id,
@@ -853,7 +864,7 @@ export class DelegationConsumer {
           model: selected.run.runner.model,
           reasoning_effort: selected.run.runner.reasoning_effort,
           piProjectId: pi ? projectId : undefined,
-          timeout_seconds: piBudget === undefined ? undefined : Math.ceil(piBudget.effective_max_runtime_ms / 1_000),
+          timeout_seconds: piBudget === null ? undefined : Math.min(MAX_PI_TIMEOUT_SECONDS, Math.ceil(piBudget / 1_000)),
           provider: selected.run.runner.provider,
           model_id: selected.run.runner.model_id,
           thinking_level: selected.run.runner.thinking_level
@@ -1289,24 +1300,26 @@ export class DelegationConsumer {
         if (options.signal?.aborted) {
           return finish("stop_requested");
         }
-        if (!operation.pollRecommended) {
+        const remainingMs = await this.remainingRuntimeMs(context.selected, status);
+        if (!operation.pollRecommended && remainingMs !== 0) {
           return finish("poll_not_recommended");
         }
-
-        const remainingMs = await this.remainingRuntimeMs(context.selected, status);
-        if (remainingMs <= 0) {
-          return finish("runtime_budget_exhausted");
+        if (remainingMs === 0 && await this.loadStopIntent(context.selected.repoId, context.selected.runId) === undefined) {
+          await this.requestRuntimeStop(context.selected, context.binding.operationId);
         }
 
-        const delayMs = operation.recommendedPollAfterSeconds * 1_000;
-        if (delayMs >= remainingMs) {
-          return finish("runtime_budget_exhausted");
-        }
         // The stop is delivered before the wait, never after it: a long upstream
         // recommendation must not postpone the bounded interrupt this intent is
         // allowed to send. An acknowledged or unresolved intent sends nothing.
-        const attemptedStopIntent = await this.attemptStopIntent(context.selected, context.binding, adapter);
+        const attemptedStopIntent = await this.attemptStopIntent(context.selected, operation, adapter);
         stopWarnings = attemptedStopIntent?.state === "unresolved" ? [CANCEL_UNRESOLVED_WARNING] : undefined;
+        if (remainingMs === 0 && (attemptedStopIntent?.state !== "requested" || !operation.pollRecommended)) {
+          return finish("runtime_budget_exhausted");
+        }
+        const recommendedDelayMs = operation.recommendedPollAfterSeconds * 1_000;
+        const delayMs = remainingMs === null || remainingMs === 0
+          ? recommendedDelayMs
+          : Math.min(recommendedDelayMs, remainingMs);
         // The durable runtime checkpoint and lease liveness both run before the
         // wait: a long recommendation must neither lose the runtime it already
         // consumed nor starve the caller's heartbeat.
@@ -1325,11 +1338,6 @@ export class DelegationConsumer {
         if (options.signal?.aborted) {
           return finish("stop_requested");
         }
-        const remainingAfterDelayMs = await this.remainingRuntimeMs(context.selected, status);
-        if (remainingAfterDelayMs <= 0) {
-          return finish("runtime_budget_exhausted");
-        }
-
         operation = await this.readAndCacheOperation(adapter, context);
         await this.settleRecoveryEpisode(context.selected, operation.status);
         guidance = guidanceWarning(operation.nextRecommendedAction) ?? guidance;
@@ -1428,7 +1436,7 @@ export class DelegationConsumer {
   private async remainingRuntimeMs(
     selected: EligibleDelegationRun,
     status: AgentRunnerStatus
-  ): Promise<number> {
+  ): Promise<number | null> {
     const budget = await this.runtimeReaderFor(selected.root).read(selected.run, status, []);
     return budget.remaining_runtime_ms;
   }
@@ -1451,10 +1459,9 @@ export class DelegationConsumer {
     const now = this.now();
     const budget = await this.runtimeReaderFor(selected.root).read(selected.run, status, []);
     const unchargedMs = attemptRuntimeChargeMs(attempt, now.getTime()) - attempt.runtime_active_ms;
-    const remainingBeforeMs = Math.max(
-      0,
-      budget.effective_max_runtime_ms - (budget.active_runtime_ms - unchargedMs)
-    );
+    const remainingBeforeMs = budget.effective_max_runtime_ms === null
+      ? null
+      : Math.max(0, budget.effective_max_runtime_ms - (budget.active_runtime_ms - unchargedMs));
     await accrueAttemptRuntime(attemptStore, selected.repoId, selected.runId, {
       now,
       remainingMs: remainingBeforeMs
@@ -1940,7 +1947,9 @@ export class DelegationConsumer {
       turn_index: projection.turn_index,
       // The durable checkpoint never records more than the effective budget:
       // a conservative offline charge keeps the run exhausted, not over-booked.
-      active_runtime_ms: Math.min(runtime.active_runtime_ms, runtime.effective_max_runtime_ms),
+      active_runtime_ms: runtime.effective_max_runtime_ms === null
+        ? runtime.active_runtime_ms
+        : Math.min(runtime.active_runtime_ms, runtime.effective_max_runtime_ms),
       last_consumed_reply_turn_index: existing?.last_consumed_reply_turn_index ?? null,
       created_at: existing?.created_at ?? projection.created_at,
       ...(existing?.max_runtime_ms === undefined
@@ -2225,7 +2234,8 @@ export class DelegationConsumer {
       repoId: selected.repoId,
       runId: selected.runId,
       reason: intent.reason,
-      operationId: intent.operation_id
+      operationId: intent.operation_id,
+      singleAttempt: intent.single_attempt
     });
     const written = await this.applyLifecycleStatus(
       {
@@ -2256,30 +2266,48 @@ export class DelegationConsumer {
     return await new CancelIntentStore(this.registry.get(repoId).root, this.now).read(repoId, runId);
   }
 
+  private async requestRuntimeStop(selected: EligibleDelegationRun, operationId?: string): Promise<CancelIntentRecord> {
+    await this.refreshOwnedLease(selected);
+    return await new CancelIntentStore(selected.root, this.now).requestCancel({
+      repoId: selected.repoId,
+      runId: selected.runId,
+      reason: "runtime_budget_exhausted",
+      operationId,
+      singleAttempt: true
+    });
+  }
+
   /**
    * Deliver a recorded stop to the bound upstream turn. One bounded attempt is
    * charged before the call and the acknowledgement persisted after it: an
    * acknowledgement is transport evidence, never termination. A failed delivery
-   * keeps the run observed, and the durable attempt budget is what stops the
-   * sending — at `MAX_INTERRUPT_ATTEMPTS` without an acknowledgement the intent
-   * becomes `unresolved` and no interrupt is ever sent for it again. Returns the
-   * intent as it stands after the attempt.
+   * keeps the run observed. An automatic budget stop permits one dispatch;
+   * other intents retain `MAX_INTERRUPT_ATTEMPTS`. Once the limit is reached
+   * without acknowledgement, the intent becomes `unresolved` and never sends again.
    */
   private async attemptStopIntent(
     selected: EligibleDelegationRun,
-    binding: SubmittedOperationBinding,
+    operation: ControlPlaneOperation,
     adapter: CodexControlPlaneAdapter
   ): Promise<CancelIntentRecord | undefined> {
     const store = new CancelIntentStore(selected.root, this.now);
     const intent = await store.read(selected.repoId, selected.runId);
     if (intent === undefined || intent.state !== "requested") return intent;
-    if (intent.interrupt_attempts >= MAX_INTERRUPT_ATTEMPTS) {
+    await this.refreshOwnedLease(selected);
+    const maxAttempts = intent.single_attempt ? 1 : MAX_INTERRUPT_ATTEMPTS;
+    if (intent.interrupt_attempts >= maxAttempts) {
       return await store.markUnresolved(selected.repoId, selected.runId);
     }
+    let target;
+    if (intent.single_attempt && operation.runner === "codex_app_server") {
+      // Without explicit IDs Plane may interrupt a newer turn on the same
+      // thread. Wait for the observed operation to name its own turn.
+      if (operation.threadId === null || operation.turnId === null) return intent;
+      target = { threadId: operation.threadId, turnId: operation.turnId };
+    }
     const attempted = await store.recordInterruptAttempt(selected.repoId, selected.runId);
-    await this.refreshOwnedLease(selected);
     try {
-      const acknowledgement = await adapter.interrupt(binding.operationId);
+      const acknowledgement = await adapter.interrupt(operation.operationId, target);
       if (acknowledgement.status !== "failed") {
         return await store.markAcknowledged(selected.repoId, selected.runId, {
           commandId: acknowledgement.commandId
@@ -2289,7 +2317,7 @@ export class DelegationConsumer {
       // A rejected, unsupported, or unanswered interrupt says nothing about the
       // upstream turn: the run stays observed either way.
     }
-    return attempted.interrupt_attempts >= MAX_INTERRUPT_ATTEMPTS
+    return attempted.interrupt_attempts >= maxAttempts
       ? await store.markUnresolved(selected.repoId, selected.runId)
       : attempted;
   }

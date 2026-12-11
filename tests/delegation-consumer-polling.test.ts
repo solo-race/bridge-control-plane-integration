@@ -11,6 +11,7 @@ import {
   type AgentRunnerStatus
 } from "../src/delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
+import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
@@ -231,38 +232,38 @@ describe("DelegationConsumer polling", () => {
     expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 1);
   });
 
-  test("returns runtime_budget_exhausted before a delayed second status", async () => {
+  test("checks for fresh terminal evidence at the budget instead of cancelling before a delayed poll", async () => {
     const maxRuntimeMs = 10_000;
     const fixture = await createFixture("valid", {
-      statusSequence: ["queued", "running"],
+      statusSequence: ["queued", "completed"],
       recommendedPollAfterSeconds: 60
     });
     const runId = "2026-08-28T160005Z-poll-budget";
-    const prepared = await prepareSubmitted(fixture, runId, maxRuntimeMs);
-    await resetStartedAt(fixture.root, runId);
+    let clock: number | undefined;
+    const prepared = await prepareSubmitted(fixture, runId, maxRuntimeMs, () => new Date(clock ?? Date.now()));
+    const attempt = await new DelegationAttemptStore(fixture.root).read("fixture", runId);
+    if (attempt === undefined) throw new Error("Expected an active attempt.");
+    const deadlineMs = Date.parse(attempt.started_at) + maxRuntimeMs;
+    clock = deadlineMs - 50;
     const beforeLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
     const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
     const beforeCalls = await readCalls(fixture.callLogPath);
 
-    const pollStartedAt = Date.now();
-    const polled = await pollSubmitted(prepared.consumer, runId);
-    const elapsedMs = Date.now() - pollStartedAt;
+    const polled = await prepared.consumer.pollSubmitted({ repoId: "fixture", runId }, {
+      onIdle: async () => { clock = deadlineMs; }
+    });
 
-    expect(polled.stopReason).toBe("runtime_budget_exhausted");
-    expect(polled.observations).toBe(1);
-    expect(elapsedMs).toBeLessThan(maxRuntimeMs / 2);
-
+    expect(polled.stopReason).toBe("completed_observed");
+    expect(polled.observations).toBe(2);
     const status = await readStatus(fixture.root, runId);
     expect(status.status).toBe("running");
-    expect(status.started_at).not.toBeNull();
-    expect(maxRuntimeMs - (Date.now() - Date.parse(status.started_at!))).toBeGreaterThan(0);
     expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toMatchObject({
       lock: beforeLifecycle.lock,
-      status: beforeLifecycle.status,
-      events: beforeLifecycle.events
+      status: beforeLifecycle.status
     });
     expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
-    expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 1);
+    expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2);
+    expect((await readCalls(fixture.callLogPath)).some(({ name }) => name === "codex_interrupt_turn")).toBe(false);
     expectNoInteractionCalls(await readCalls(fixture.callLogPath));
     expect((await readEvents(fixture.root, runId)).some(({ event_type }) => event_type === "timed_out")).toBe(false);
   });
@@ -483,13 +484,14 @@ async function createFixture(scenario = "valid", options: FakeExecutableOptions 
   return { root, registry, ...executable };
 }
 
-function createConsumer(fixture: Fixture): DelegationConsumer {
+function createConsumer(fixture: Fixture, now?: () => Date): DelegationConsumer {
   const consumer = new DelegationConsumer({
     registry: fixture.registry,
     controlPlane: {
       executablePath: fixture.executablePath,
       callTimeoutMs: 5_000
-    }
+    },
+    now
   });
   consumers.push(consumer);
   return consumer;
@@ -498,14 +500,15 @@ function createConsumer(fixture: Fixture): DelegationConsumer {
 async function prepareSubmitted(
   fixture: Fixture,
   runId: string,
-  maxRuntimeMs?: number
+  maxRuntimeMs?: number,
+  now?: () => Date
 ): Promise<PreparedRun> {
   const manifest = await writeQueuedV3Run(fixture.root, runId, {
     runner: "codex_app_server",
     ...(maxRuntimeMs === undefined ? {} : { max_runtime_ms: maxRuntimeMs })
   });
   await writeFile(join(fixture.root, manifest.result_json_path), "RESULT fixture bytes, intentionally not parsed\n", "utf8");
-  const consumer = createConsumer(fixture);
+  const consumer = createConsumer(fixture, now);
   await consumer.claim({ repoId: "fixture", runId });
   await consumer.submitClaimed({ repoId: "fixture", runId });
   return { fixture, consumer };

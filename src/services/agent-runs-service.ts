@@ -39,9 +39,7 @@ const MAX_STATUS_BYTES = 256 * 1024;
 
 type LoadedSummary = { summary: AgentRunSummary; status?: AgentRunnerStatus; record: DelegationRunRecord };
 
-export type AgentRunsServiceOptions = AgentRunRuntimeReaderOptions;
-
-type AgentRunsRuntimeOptions = AgentRunsServiceOptions & {
+type AgentRunsRuntimeOptions = AgentRunRuntimeReaderOptions & {
   sleep?: (milliseconds: number) => Promise<void>;
 };
 

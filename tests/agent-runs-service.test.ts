@@ -8,7 +8,7 @@ import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-st
 import { DelegationSupervisorStore as AgentRunnerSupervisorStore } from "../src/delegation/supervisor-store.js";
 import { AgentRunsInputSchema, AgentRunsResultSchema } from "../src/contracts/agent-runs.contract.js";
 import { RepoReaderError } from "../src/runtime/errors.js";
-import { AgentRunsService, type AgentRunsServiceOptions } from "../src/services/agent-runs-service.js";
+import { AgentRunsService } from "../src/services/agent-runs-service.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
 import { runnerStatusBinding, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
@@ -135,22 +135,6 @@ describe("AgentRunsService", () => {
     expect(() => AgentRunsResultSchema.parse(result)).not.toThrow();
   });
 
-  test("keeps legacy service options compatible while wait support remains opt-in", async () => {
-    const fixture = await createRepoFixture();
-    const legacyOptions: AgentRunsServiceOptions = { repository_max_runtime_ms: 60_000 };
-
-    const result = await new AgentRunsService(fixture.root, new PathSandbox(fixture.root), legacyOptions)
-      .read({ repo_id: "fixture" });
-
-    expect(result).toMatchObject({
-      ok: true,
-      repo_id: "fixture",
-      mode: "list",
-      runs: [],
-      warnings: []
-    });
-  });
-
   test("returns the supervisor-bound list revision even before a runs directory exists", async () => {
     const fixture = await createRepoFixture();
     await new AgentRunnerSupervisorStore(fixture.root).write({
@@ -230,13 +214,14 @@ describe("AgentRunsService", () => {
     ]);
     expect(all.runs?.find((run) => run.run_id === RUN_A)?.runtime).toBeUndefined();
     expect(all.runs?.find((run) => run.run_id === RUN_B)?.runtime).toMatchObject({
+      effective_max_runtime_ms: null,
       active_runtime_ms: 0,
-      remaining_runtime_ms: 900_000
+      remaining_runtime_ms: null
     });
     expect(queued.runs?.map((run) => run.run_id)).toEqual([RUN_B]);
   });
 
-  test("reports effective, consumed, and remaining runtime including an active turn", async () => {
+  test("uses the smaller persisted runtime budget while charging the active turn", async () => {
     const fixture = await createRepoFixture();
     await writeRun(fixture.root, RUN_B, {
       mode: "queued",
@@ -264,7 +249,7 @@ describe("AgentRunsService", () => {
       provider: "codex_sdk",
       thread_id: "private-thread",
       turn_index: 1,
-      max_runtime_ms: 30_000,
+      max_runtime_ms: 20_000,
       active_runtime_ms: 5_000,
       last_consumed_reply_turn_index: null,
       created_at: "2026-07-13T10:00:00.000Z"
@@ -279,16 +264,14 @@ describe("AgentRunsService", () => {
       started_at: "2026-07-13T10:00:00.000Z"
     });
 
-    const result = await new AgentRunsService(fixture.root, new PathSandbox(fixture.root), {
-      repository_max_runtime_ms: 60_000,
-      now
-    }).read({ repo_id: "fixture", run_id: RUN_B });
+    const result = await new AgentRunsService(fixture.root, new PathSandbox(fixture.root), { now })
+      .read({ repo_id: "fixture", run_id: RUN_B });
 
     expect(result.run?.runtime).toEqual({
       requested_max_runtime_ms: 30_000,
-      effective_max_runtime_ms: 30_000,
+      effective_max_runtime_ms: 20_000,
       active_runtime_ms: 15_000,
-      remaining_runtime_ms: 15_000
+      remaining_runtime_ms: 5_000
     });
     expect(JSON.stringify(result)).not.toContain("private-thread");
   });
@@ -326,10 +309,8 @@ describe("AgentRunsService", () => {
       started_at: "2026-07-13T10:00:00.000Z"
     });
 
-    const result = await new AgentRunsService(fixture.root, new PathSandbox(fixture.root), {
-      repository_max_runtime_ms: 60_000,
-      now
-    }).read({ repo_id: "fixture", run_id: RUN_B });
+    const result = await new AgentRunsService(fixture.root, new PathSandbox(fixture.root), { now })
+      .read({ repo_id: "fixture", run_id: RUN_B });
 
     expect(result.run?.runtime).toMatchObject({
       effective_max_runtime_ms: 30_000,
@@ -338,25 +319,22 @@ describe("AgentRunsService", () => {
     });
   });
 
-  test("clamps an oversized task request to the repository limit", async () => {
+  test("preserves an explicit budget above the former default", async () => {
     const fixture = await createRepoFixture();
     await writeRun(fixture.root, RUN_B, {
       mode: "queued",
       requested_runner: "codex_sdk",
-      max_runtime_ms: 90_000
+      max_runtime_ms: 1_800_000
     });
 
-    const result = await new AgentRunsService(fixture.root, new PathSandbox(fixture.root), {
-      repository_max_runtime_ms: 60_000
-    }).read({ repo_id: "fixture", run_id: RUN_B });
+    const result = await service(fixture.root).read({ repo_id: "fixture", run_id: RUN_B });
 
     expect(result.run?.runtime).toEqual({
-      requested_max_runtime_ms: 90_000,
-      effective_max_runtime_ms: 60_000,
+      requested_max_runtime_ms: 1_800_000,
+      effective_max_runtime_ms: 1_800_000,
       active_runtime_ms: 0,
-      remaining_runtime_ms: 60_000
+      remaining_runtime_ms: 1_800_000
     });
-    expect(result.run?.warnings).toContain("AGENT_RUN_RUNTIME_CLAMPED");
   });
 
   test("reads selected detail with cursor-paged redacted events", async () => {

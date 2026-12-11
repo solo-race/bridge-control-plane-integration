@@ -94,7 +94,7 @@ export const CodexTaskInputSchema = RepoInputSchema.extend({
   validation: CodexValidationRequestSchema.optional()
     .describe("Safe structured verification request. Only allowlisted repo validation profiles and separate test paths are accepted."),
   runner: CodexTaskRunnerSchema.default({ mode: "manual" })
-    .describe("Durable handoff mode only. queued requires an allowlisted runner name; max_runtime_ms may only lower the repository hard limit; this tool never starts a runner."),
+    .describe("Durable handoff mode only. queued requires an allowlisted runner name; max_runtime_ms is an optional Bridge runtime budget; this tool never starts a runner."),
   parent_run_id: CodexRunIdSchema.optional()
     .describe("Optional completed Codex run to use as the bounded parent of a corrective child; at most two children are allowed."),
   verification_commands: z.array(z.string().min(1).max(1_000).refine((value) => !value.includes("\0"), "NUL characters are not allowed."))

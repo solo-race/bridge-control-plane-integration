@@ -76,7 +76,7 @@ automatic push, automatic deployment, force operations, or branch management.
 | Validate and review | Approved checks, diagnosis, semantic review, ship review, and Git evidence | 7 |
 | Complete or recover | Local Git completion, recovery, cleanup, and operation history | 8 |
 | Transactional patchsets | Prepare, apply, review, and roll back a bounded change set | 4 |
-| External-agent coordination | Prepare tasks, inspect results, answer questions, steer Codex, and record reviews | 8 |
+| External-agent coordination | Prepare tasks, inspect results, answer questions, steer Codex or Pi, and record reviews | 8 |
 
 ## Access And Policy
 
@@ -337,11 +337,19 @@ and lifecycle.
 scope, preservation rules, exclusions, acceptance criteria, and approved
 validation before writing any artifact.
 
+Delegation v3 limits `assignment` to 4,000 characters and
+`relevant_context` to 2,000. Reference long specifications by repository
+path rather than pasting them into the task.
+
 ### `repo_write_codex_task`
 
 **Writes local task artifacts.** Creates a structured task and review binding
 under `.chatgpt/codex-runs/`. It does not start an agent, send credentials,
 stage, commit, push, or deploy.
+
+Queued tasks have no Bridge runtime cutoff unless `runner.max_runtime_ms`
+is set. This does not disable Control Plane timeouts; see
+[runner time limits](SETUP.md#runner-time-limits).
 
 To continue a Codex or Pi conversation, set `runner.resume_from_run_id` to
 the prior Delegation run ID from `repo_agent_runs` in the same repository
@@ -380,23 +388,30 @@ models, or resume the external process.
 ### `repo_steer_codex_turn`
 
 **Approval-required write.** Send `repo_id`, `run_id`, and `message` to steer an
-active queued Delegation v3 Codex run within its original scope. The repository
-must permit writes to the run's prompt path and be enabled in
+active queued Delegation v3 Codex App Server or Pi RPC run within its original
+scope. The repository must permit writes to the run's prompt path and be enabled in
 `delegation_runner.repos`; the Bridge uses the absolute path configured in
 `delegation_runner.control_plane.executable` in client mode against the same
 Control Plane as the runner. For an enabled repository, a missing or relative
 executable yields `RUNNER_CONFIG_INVALID` at tool call time.
-The Bridge resolves the exact bound turn itself; it does
-not accept caller-provided thread or turn IDs. Pi, stale turns and mismatched
-bindings are rejected without starting another turn or changing the run.
+The Bridge resolves the runner, thread, and current turn from the original
+run's binding; callers cannot select a different runner or supply thread, turn,
+or model settings. Pi requires a running turn whose prompt has started.
+Stale turns and mismatched bindings are rejected without starting another turn.
 
-The receipt contains the steer `operationId`, Control Plane `status`, and
-`delivery`: `accepted` means queued or starting, `delivered` requires a
-Control Plane acknowledgement from Codex, and `unconfirmed` means delivery
-is not established. Inspect the steer operation in Control Plane to follow
-delivery. Identical messages for the same bound turn use the same Control
-Plane idempotency key; the Bridge does not automatically resend on an
-uncertain receipt or switch to a subsequent turn.
+The receipt contains the steer operation's own `operationId`, its native
+Control Plane `status`, and `delivery`. For Codex, `accepted` means queued or
+starting, and `delivered` requires acknowledgement from Codex. For Pi, the
+Bridge checks `steerState.targetThreadId` and `steerState.targetTurnId` in the native
+receipt because the steer operation's top-level `turnId` is null. The Bridge
+returns Pi's native `steerState`; a pending submission or a Pi acknowledgement
+with disposition `queued` or `handled` only counts as `accepted`, never
+`delivered`. In either case, `unconfirmed` means delivery is not established.
+
+Identical messages for the same bound turn use the same Control Plane
+idempotency key. If the receipt is unconfirmed, inspect the steer operation in
+Control Plane before trying again. The Bridge does not poll, automatically
+resend, switch runners, or fall back to a new turn.
 
 ### `repo_codex_review`
 

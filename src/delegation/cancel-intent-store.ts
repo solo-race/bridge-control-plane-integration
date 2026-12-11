@@ -38,6 +38,8 @@ const CancelIntentRecordSchema = z.object({
   updated_at: z.string().max(64).datetime(),
   operation_id: ControlPlaneIdSchema.nullable(),
   command_id: ControlPlaneIdSchema.nullable(),
+  // Automatic budget expiry sends at most one interrupt, even across restart.
+  single_attempt: z.literal(true).optional(),
   // Delivered-attempt evidence. Both fields are defaulted so every artifact
   // written before they existed keeps parsing unchanged.
   interrupt_attempts: z.number().int().min(0).default(0),
@@ -61,12 +63,14 @@ const CancelIntentRecordSchema = z.object({
  * status ends the run.
  */
 export type CancelIntentRecord = z.infer<typeof CancelIntentRecordSchema>;
+type StoredCancelIntent = { path: string; record: CancelIntentRecord };
 
 export type CancelIntentRequestInput = {
   repoId: string;
   runId: string;
   reason: CancelIntentReason;
   operationId?: string | null;
+  singleAttempt?: true;
 };
 
 export type CancelIntentAcknowledgementInput = {
@@ -78,8 +82,24 @@ export class CancelIntentStore {
   constructor(private readonly root: string, private readonly now: () => Date = () => new Date()) {}
 
   async read(repoId: string, runId: string): Promise<CancelIntentRecord | undefined> {
+    return (await this.readActive(repoId, runId))?.record;
+  }
+
+  private async readActive(repoId: string, runId: string): Promise<StoredCancelIntent | undefined> {
     validateIdentity(repoId, runId);
-    const raw = await readSafeRunArtifact(this.root, cancelIntentPath(runId), MAX_CANCEL_INTENT_BYTES);
+    const path = cancelIntentPath(runId);
+    const record = await this.readAt(repoId, runId, path);
+    if (record === undefined) return undefined;
+    if (record.single_attempt && record.state === "unresolved") {
+      const manualPath = manualCancelIntentPath(runId);
+      const manual = await this.readAt(repoId, runId, manualPath);
+      if (manual !== undefined) return { path: manualPath, record: manual };
+    }
+    return { path, record };
+  }
+
+  private async readAt(repoId: string, runId: string, path: string): Promise<CancelIntentRecord | undefined> {
+    const raw = await readSafeRunArtifact(this.root, path, MAX_CANCEL_INTENT_BYTES);
     if (raw === undefined) return undefined;
     let value: unknown;
     try {
@@ -96,8 +116,8 @@ export class CancelIntentStore {
 
   /**
    * Record stop intent for one run. The first request wins: an intent that
-   * already exists is returned unchanged, so a repeated request is idempotent
-   * and never rewrites the artifact.
+   * already exists is returned unchanged. An operator can record one new
+   * manual intent after an unresolved automatic intent, without rewriting it.
    */
   async requestCancel(input: CancelIntentRequestInput): Promise<CancelIntentRecord> {
     validateIdentity(input.repoId, input.runId);
@@ -119,17 +139,25 @@ export class CancelIntentStore {
       updated_at: timestamp,
       operation_id: operationId,
       command_id: null,
+      ...(input.singleAttempt ? { single_attempt: true } : {}),
       interrupt_attempts: 0,
       acknowledged_at: null
     });
     await assertSafeRunDirectory(this.root, runDirectory(record.run_id));
-    const path = cancelIntentPath(record.run_id);
+    const existing = await this.createOrRead(record, cancelIntentPath(record.run_id));
+    if (input.reason === "cancel_requested" && existing.single_attempt && existing.state === "unresolved") {
+      return await this.createOrRead(record, manualCancelIntentPath(record.run_id));
+    }
+    return existing;
+  }
+
+  private async createOrRead(record: CancelIntentRecord, path: string): Promise<CancelIntentRecord> {
     try {
       await writeExclusiveJson(`${this.root}/${path}`, record);
       return record;
     } catch (error) {
       if (!isAlreadyExistsError(error)) throw error;
-      const existing = await this.read(input.repoId, input.runId);
+      const existing = await this.readAt(record.repo_id, record.run_id, path);
       if (existing === undefined) {
         throw invalidCancelIntent("Cancel intent already exists with unreadable content.");
       }
@@ -144,9 +172,9 @@ export class CancelIntentStore {
    * intent is never charged twice.
    */
   async recordInterruptAttempt(repoId: string, runId: string): Promise<CancelIntentRecord> {
-    const current = await this.readRequired(repoId, runId);
+    const { path, record: current } = await this.readRequired(repoId, runId);
     if (current.state !== "requested") return current;
-    return await this.writeTransition(parseRecord({
+    return await this.writeTransition(path, parseRecord({
       ...current,
       interrupt_attempts: current.interrupt_attempts + 1,
       updated_at: this.monotonicTimestamp(current)
@@ -163,13 +191,13 @@ export class CancelIntentStore {
     runId: string,
     acknowledgement: CancelIntentAcknowledgementInput
   ): Promise<CancelIntentRecord> {
-    const current = await this.readRequired(repoId, runId);
+    const { path, record: current } = await this.readRequired(repoId, runId);
     if (current.state !== "requested") return current;
     if (!ControlPlaneIdSchema.safeParse(acknowledgement.commandId).success) {
       throw invalidCancelIntent("Cancel intent command identity is invalid.");
     }
     const timestamp = this.monotonicTimestamp(current);
-    return await this.writeTransition(parseRecord({
+    return await this.writeTransition(path, parseRecord({
       ...current,
       state: "acked",
       command_id: acknowledgement.commandId,
@@ -184,24 +212,24 @@ export class CancelIntentStore {
    * terminal evidence appears.
    */
   async markUnresolved(repoId: string, runId: string): Promise<CancelIntentRecord> {
-    const current = await this.readRequired(repoId, runId);
+    const { path, record: current } = await this.readRequired(repoId, runId);
     if (current.state !== "requested") return current;
-    return await this.writeTransition(parseRecord({
+    return await this.writeTransition(path, parseRecord({
       ...current,
       state: "unresolved",
       updated_at: this.monotonicTimestamp(current)
     }));
   }
 
-  private async readRequired(repoId: string, runId: string): Promise<CancelIntentRecord> {
-    const record = await this.read(repoId, runId);
-    if (record === undefined) throw invalidCancelIntent("Cancel intent artifact is missing.");
-    return record;
+  private async readRequired(repoId: string, runId: string): Promise<StoredCancelIntent> {
+    const active = await this.readActive(repoId, runId);
+    if (active === undefined) throw invalidCancelIntent("Cancel intent artifact is missing.");
+    return active;
   }
 
   /** Replace the artifact in place; every other recorded field is untouched. */
-  private async writeTransition(record: CancelIntentRecord): Promise<CancelIntentRecord> {
-    await writeSafeRunJson(this.root, cancelIntentPath(record.run_id), record);
+  private async writeTransition(path: string, record: CancelIntentRecord): Promise<CancelIntentRecord> {
+    await writeSafeRunJson(this.root, path, record);
     return record;
   }
 
@@ -222,6 +250,10 @@ export class CancelIntentStore {
 
 export function cancelIntentPath(runId: string): string {
   return `${runDirectory(runId)}/runner.cancel.json`;
+}
+
+function manualCancelIntentPath(runId: string): string {
+  return `${runDirectory(runId)}/runner.cancel.manual.json`;
 }
 
 function runDirectory(runId: string): string {

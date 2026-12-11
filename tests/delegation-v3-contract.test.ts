@@ -5,6 +5,7 @@ import {
   DelegationRunManifestV3Schema,
   DelegationTaskV3InputSchema,
   DelegationTaskV3Schema,
+  DelegationTaskV3ToolInputSchema,
   DelegationTaskV3WriteToolInputSchema,
   DelegationWriteResultV3Schema,
   type DelegationTaskV3Input
@@ -182,6 +183,20 @@ function productManifest() {
 }
 
 describe("Delegation v3 contracts", () => {
+  test.each([
+    ["assignment", 4_000],
+    ["relevant_context", 2_000]
+  ] as const)("validates the %s input at its %d-character boundary", (field, max) => {
+    const input = technicalInput();
+    for (const schema of [DelegationTaskV3InputSchema, DelegationTaskV3ToolInputSchema, DelegationTaskV3WriteToolInputSchema]) {
+      expect(schema.safeParse({ ...input, [field]: "x".repeat(max) }).success).toBe(true);
+      const oversized = schema.safeParse({ ...input, [field]: "x".repeat(max + 1) });
+      expect(oversized.error?.issues).toContainEqual(
+        expect.objectContaining({ code: "too_big", maximum: max, path: [field] })
+      );
+    }
+  });
+
   test("normalizes every task kind with an explicit outcome frame", () => {
     for (const input of [productInput("product_slice"), productInput("product_correction"), technicalInput(), securityInput()]) {
       const task = normalizeDelegationTaskV3(input);

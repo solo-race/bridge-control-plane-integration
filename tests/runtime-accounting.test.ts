@@ -16,7 +16,7 @@ import { AgentRunRuntimeReader } from "../src/services/agent-run-runtime-reader.
 import { runnerStatusBinding, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const REPO_ID = "fixture";
-const REPOSITORY_MAX_RUNTIME_MS = 900_000;
+const FIXTURE_RUNTIME_BUDGET_MS = 900_000;
 const T0 = Date.parse("2026-09-16T10:00:00.000Z");
 const HOUR_MS = 3_600_000;
 
@@ -53,11 +53,11 @@ describe("runtime accounting", () => {
     await writeStatus(fixture, "running", iso(T0 - HOUR_MS));
 
     const restarted = await readBudget(fixture, T0);
-    expect(restarted).toMatchObject({ active_runtime_ms: 600_000, remaining_runtime_ms: REPOSITORY_MAX_RUNTIME_MS - 600_000 });
+    expect(restarted).toMatchObject({ active_runtime_ms: 600_000, remaining_runtime_ms: FIXTURE_RUNTIME_BUDGET_MS - 600_000 });
 
     const afterRestart = await readBudget(fixture, T0 + 30_000);
     expect(afterRestart.active_runtime_ms).toBe(630_000);
-    expect(afterRestart.remaining_runtime_ms).toBe(REPOSITORY_MAX_RUNTIME_MS - 630_000);
+    expect(afterRestart.remaining_runtime_ms).toBe(FIXTURE_RUNTIME_BUDGET_MS - 630_000);
   });
 
   test("caps a multi-hour offline interval at the remaining budget and never resets it", async () => {
@@ -82,11 +82,11 @@ describe("runtime accounting", () => {
     const backwards = await readBudget(fixture, T0 - 60_000);
     expect(backwards.active_runtime_ms).toBe(0);
 
-    const unchanged = await accrue(fixture, T0 - 60_000, REPOSITORY_MAX_RUNTIME_MS);
+    const unchanged = await accrue(fixture, T0 - 60_000, FIXTURE_RUNTIME_BUDGET_MS);
     expect(unchanged).toMatchObject({ runtime_active_ms: 0 });
     expect(unchanged?.runtime_active_at).toBeUndefined();
 
-    const forward = await accrue(fixture, T0 + 10_000, REPOSITORY_MAX_RUNTIME_MS);
+    const forward = await accrue(fixture, T0 + 10_000, FIXTURE_RUNTIME_BUDGET_MS);
     expect(forward).toMatchObject({ runtime_active_ms: 10_000, runtime_active_at: iso(T0 + 10_000) });
   });
 
@@ -132,7 +132,7 @@ describe("runtime accounting", () => {
     expect(attemptRuntimeChargeMs(attempt, T0 + 5_000)).toBe(6_000);
     expect((await readBudget(fixture, T0 + 5_000)).active_runtime_ms).toBe(6_000);
 
-    const accrued = await accrue(fixture, T0 + 5_000, REPOSITORY_MAX_RUNTIME_MS);
+    const accrued = await accrue(fixture, T0 + 5_000, FIXTURE_RUNTIME_BUDGET_MS);
     expect(accrued).toMatchObject({ runtime_active_ms: 6_000, runtime_active_at: iso(T0 + 5_000) });
   });
 
@@ -155,7 +155,7 @@ describe("runtime accounting", () => {
       provider: "codex_app_server",
       thread_id: "thread-1",
       turn_index: 1,
-      max_runtime_ms: REPOSITORY_MAX_RUNTIME_MS,
+      max_runtime_ms: FIXTURE_RUNTIME_BUDGET_MS,
       active_runtime_ms: 240_000,
       last_consumed_reply_turn_index: null,
       created_at: iso(T0 - 900_000)
@@ -179,7 +179,7 @@ describe("runtime accounting", () => {
       provider: "codex_app_server",
       thread_id: "thread-1",
       turn_index: 1,
-      max_runtime_ms: REPOSITORY_MAX_RUNTIME_MS,
+      max_runtime_ms: FIXTURE_RUNTIME_BUDGET_MS,
       active_runtime_ms: 120_000,
       last_consumed_reply_turn_index: null,
       created_at: iso(T0)
@@ -246,7 +246,7 @@ type Fixture = {
   maxRuntimeMs: number;
 };
 
-async function createFixture(runId: string, maxRuntimeMs = REPOSITORY_MAX_RUNTIME_MS): Promise<Fixture> {
+async function createFixture(runId: string, maxRuntimeMs = FIXTURE_RUNTIME_BUDGET_MS): Promise<Fixture> {
   const tempRoot = await mkdtemp(join(tmpdir(), "runtime-accounting-"));
   tempRoots.push(tempRoot);
   const root = join(tempRoot, "approved repo");
@@ -301,10 +301,8 @@ async function readBudget(fixture: Fixture, nowMs: number): Promise<DelegationRu
   const runs = new DelegationRunStore(fixture.root);
   const record = await runs.readRun(fixture.runId);
   const status = await runs.readStatus(fixture.runId);
-  return new AgentRunRuntimeReader(fixture.root, {
-    now: () => new Date(nowMs),
-    repository_max_runtime_ms: REPOSITORY_MAX_RUNTIME_MS
-  }).read(record, status, []);
+  return new AgentRunRuntimeReader(fixture.root, { now: () => new Date(nowMs) })
+    .read(record, status, []);
 }
 
 async function accrue(

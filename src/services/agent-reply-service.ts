@@ -3,7 +3,7 @@ import { DelegationInteractionStore, interactionPaths } from "../delegation/inte
 import { DelegationRunStore, runPaths } from "../delegation/run-store.js";
 import { AgentReplyInputSchema, type AgentReplyInput, type AgentReplyResult } from "../contracts/agent-reply.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { AgentRunsService, type AgentRunsServiceOptions } from "./agent-runs-service.js";
+import { AgentRunsService } from "./agent-runs-service.js";
 import { PathSandbox } from "./path-sandbox.js";
 
 export class AgentReplyService {
@@ -13,12 +13,11 @@ export class AgentReplyService {
 
   constructor(
     root: string,
-    private readonly sandbox: PathSandbox,
-    agentRunsOptions: AgentRunsServiceOptions = {}
+    private readonly sandbox: PathSandbox
   ) {
     this.runs = new DelegationRunStore(root);
     this.interactions = new DelegationInteractionStore(root);
-    this.agentRuns = new AgentRunsService(root, sandbox, agentRunsOptions);
+    this.agentRuns = new AgentRunsService(root, sandbox);
   }
 
   async write(rawInput: AgentReplyInput): Promise<AgentReplyResult> {

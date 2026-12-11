@@ -42,9 +42,13 @@ export async function steerCodexRun(
   if (run.repo_id !== repoId) {
     throw rejected("Delegation run does not belong to the selected repository.");
   }
-  if (run.manifest.schema_version !== 3 || run.runner.mode !== "queued" || run.runner.requested_runner !== "codex_app_server") {
-    throw rejected("Only queued Delegation v3 Codex runs support steering; Pi and manual runs do not.");
+  const requestedRunner = run.runner.requested_runner;
+  if (run.manifest.schema_version !== 3 || run.runner.mode !== "queued"
+    || (requestedRunner !== "codex_app_server" && requestedRunner !== "pi_rpc")) {
+    throw rejected("Only queued Delegation v3 Codex or Pi runs support steering.");
   }
+  const pi = requestedRunner === "pi_rpc";
+  const backend = pi ? "Pi" : "Codex";
 
   const [status, state, stopping] = await Promise.all([
     runs.readStatus(runId),
@@ -52,22 +56,22 @@ export async function steerCodexRun(
     new CancelIntentStore(repo.root).read(repoId, runId)
   ]);
   if (status && statusBindingMismatch({ repoId, runId }, run, status)) {
-    throw rejected("Runner status does not match the selected Codex run.");
+    throw rejected(`Runner status does not match the selected ${backend} run.`);
   }
   if (stopping || (status?.status !== "running" && status?.status !== "awaiting_input")) {
-    throw rejected("The Codex run is not active: it has not started, is stopping, or has already ended.");
+    throw rejected(`The ${backend} run is not active: it has not started, is stopping, or has already ended.`);
   }
   if (!state?.operation_id || !state.project_id) {
-    throw rejected("The Codex run does not have a bound Control Plane operation yet.");
+    throw rejected(`The ${backend} run does not have a bound Control Plane operation yet.`);
   }
   if (!matchesSubmissionMode(run, state)) {
-    throw rejected("Control Plane operation binding does not match the selected Codex run.");
+    throw rejected(`Control Plane operation binding does not match the selected ${backend} run.`);
   }
 
   const adapter = new CodexControlPlaneAdapter({
     executablePath: controlPlane.executable,
     callTimeoutMs: controlPlane.call_timeout_ms,
-    runner: "codex_app_server",
+    runner: requestedRunner,
     repository: { repoId, root: repo.root }
   });
   try {
@@ -82,11 +86,14 @@ export async function steerCodexRun(
     })
       || !matchesPlaneCwd(operation.cwd, repo.root)
       || (state.projection && (operation.threadId !== state.projection.thread_id || operation.turnId !== state.projection.turn_id))) {
-      throw rejected("Control Plane operation or turn identity does not match the selected Codex run.");
+      throw rejected(`Control Plane operation or turn identity does not match the selected ${backend} run.`);
     }
     const { threadId, turnId } = operation;
-    if (!threadId || !turnId || !ACTIVE_TURN_STATUSES.has(operation.status)) {
-      throw rejected("The bound Codex turn has not started or is no longer active.");
+    const active = pi
+      ? operation.status === "running" && operation.runnerState?.promptDisposition === "started"
+      : ACTIVE_TURN_STATUSES.has(operation.status);
+    if (!threadId || !turnId || !active) {
+      throw rejected(`The bound ${backend} turn has not started or is no longer active.`);
     }
     return await adapter.steerTurn({ ...operation, projectId: state.project_id, threadId, turnId }, message);
   } finally {

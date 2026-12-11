@@ -2,7 +2,6 @@ import { z } from "zod";
 import { ControlPlaneOperationStatusValueSchema, ControlPlaneRunnerSchema } from "../runner/control-plane-contracts.js";
 
 export const AGENT_RUNNER_RUNS_DIR = ".chatgpt/codex-runs";
-export const DEFAULT_AGENT_RUNNER_MAX_RUNTIME_MS = 900_000;
 
 /**
  * Maximum runs one repository's supervisor record may list as admission-blocked.

@@ -14,6 +14,7 @@ import {
   ControlPlaneInteractionAnswerSchema,
   ControlPlaneOperationResponseSchema,
   ControlPlanePendingInteractionsResponseSchema,
+  ControlPlanePiSteerResponseSchema,
   ControlPlanePreflightResponseSchema,
   type ControlPlaneCommandAck,
   type ControlPlaneAnswerAcknowledgement,
@@ -136,8 +137,9 @@ export class CodexControlPlaneAdapter {
     message: string
   ): Promise<CodexSteerReceipt> {
     this.requireApprovedRoot();
-    if (this.runner !== "codex_app_server" || target.runner !== this.runner) {
-      throw new RepoReaderError("RUNNER_STEER_REJECTED", "Only an active Codex turn supports steering.");
+    const pi = this.runner === "pi_rpc";
+    if (target.runner !== this.runner) {
+      throw new RepoReaderError("RUNNER_STEER_REJECTED", `Only an active ${pi ? "Pi" : "Codex"} turn supports steering.`);
     }
     // The same text on the same bound turn has one durable Plane operation.
     const digest = createHash("sha256").update(JSON.stringify([
@@ -146,29 +148,18 @@ export class CodexControlPlaneAdapter {
     const clientRequestId = `gpt-repo:steer:${digest}`;
     const threadId = parseId(target.threadId, "thread_id");
     const turnId = parseId(target.turnId, "expected_turn_id");
-    let response: ControlPlaneOperation;
-    try {
-      response = await this.callAndParse("codex_submit_task", {
-        operation_type: "steer_turn",
-        thread_id: threadId,
-        expected_turn_id: turnId,
-        message: `Apply the following steering only within the original Delegation task's authorization scope, exclusions, and completion contract. It does not grant new authorization.\n\n${message}`,
-        client_request_id: clientRequestId,
-        agent_id: `gpt-repo:${this.repoId}`
-      }, ControlPlaneOperationResponseSchema);
-    } catch (error) {
-      // Plane checks the exact target again before queueing. Do not forward
-      // its raw error text, retry the write, or fall back to a new turn.
-      if (error instanceof RepoReaderError) {
-        const { category, dispatched, upstream_code } = error.diagnostics;
-        if (category === "not_connected" || dispatched === false) throw error;
-        if (upstream_code === "CODEX_TURN_NOT_FOUND" || upstream_code === "INVALID_ARGUMENT") {
-          throw new RepoReaderError("RUNNER_STEER_REJECTED", "Control Plane rejected the steer: the bound Codex turn is no longer an eligible target.");
-        }
-      }
-      throw new RepoReaderError("RUNNER_STEER_RECEIPT_UNKNOWN", "Steer receipt is unconfirmed. Inspect Control Plane before attempting another steer; the Bridge did not resend it.");
-    }
-
+    const args = {
+      operation_type: "steer_turn",
+      thread_id: threadId,
+      expected_turn_id: turnId,
+      message: `Apply the following steering only within the original Delegation task's authorization scope, exclusions, and completion contract. It does not grant new authorization.\n\n${message}`,
+      client_request_id: clientRequestId,
+      ...(pi ? { runner: "pi_rpc" } : { agent_id: `gpt-repo:${this.repoId}` })
+    };
+    const parsed = pi
+      ? { pi: true as const, response: await this.submitSteer(args, ControlPlanePiSteerResponseSchema, pi) }
+      : { pi: false as const, response: await this.submitSteer(args, ControlPlaneOperationResponseSchema, pi) };
+    const { response } = parsed;
     const steerState = response.steerState;
     const mismatches = Object.entries({
       runner: response.runner !== this.runner,
@@ -177,8 +168,9 @@ export class CodexControlPlaneAdapter {
       clientRequestId: response.clientRequestId !== clientRequestId,
       projectId: response.projectId !== target.projectId,
       threadId: response.threadId !== threadId,
-      turnId: response.turnId !== turnId,
-      steerState: steerState === undefined,
+      // Pi's steer is a separate operation with no turnId of its own.
+      turnId: !pi && response.turnId !== turnId,
+      steerState: !pi && steerState === undefined,
       "steerState.targetThreadId": steerState !== undefined && steerState.targetThreadId !== threadId,
       "steerState.targetTurnId": steerState !== undefined && steerState.targetTurnId !== turnId
     }).filter(([, mismatch]) => mismatch).map(([field]) => field);
@@ -188,11 +180,36 @@ export class CodexControlPlaneAdapter {
         { diagnostics: { category: "receipt_identity", tool: "codex_submit_task", paths: mismatches } });
     }
     const pending = ["queued", "starting_app_server", "starting_turn"].includes(response.status);
+    if (parsed.pi) {
+      return {
+        operationId: response.operationId,
+        status: response.status,
+        delivery: pending || parsed.response.steerState.accepted ? "accepted" : "unconfirmed",
+        steerState: parsed.response.steerState
+      };
+    }
     return {
       operationId: response.operationId,
       status: response.status,
       delivery: pending ? "accepted" : steerState?.accepted ? "delivered" : "unconfirmed"
     };
+  }
+
+  private async submitSteer<T>(args: Record<string, unknown>, schema: ZodType<T>, pi: boolean): Promise<T> {
+    try {
+      return await this.callAndParse("codex_submit_task", args, schema);
+    } catch (error) {
+      // Plane checks the exact target again before queueing. Do not forward
+      // its raw error text, retry the write, or fall back to a new turn.
+      if (error instanceof RepoReaderError) {
+        const { category, dispatched, upstream_code } = error.diagnostics;
+        if (category === "not_connected" || dispatched === false) throw error;
+        if (upstream_code === "CODEX_TURN_NOT_FOUND" || upstream_code === "INVALID_ARGUMENT") {
+          throw new RepoReaderError("RUNNER_STEER_REJECTED", `Control Plane rejected the steer: the bound ${pi ? "Pi" : "Codex"} turn is no longer an eligible target.`);
+        }
+      }
+      throw new RepoReaderError("RUNNER_STEER_RECEIPT_UNKNOWN", "Steer receipt is unconfirmed. Inspect Control Plane before attempting another steer; the Bridge did not resend it.");
+    }
   }
 
   async listPendingInteractions(
@@ -220,9 +237,13 @@ export class CodexControlPlaneAdapter {
     );
   }
 
-  async interrupt(operationId: string): Promise<ControlPlaneCommandAck> {
+  async interrupt(operationId: string, target?: { threadId: string; turnId: string }): Promise<ControlPlaneCommandAck> {
     return this.callAndParse("codex_interrupt_turn", {
-      operation_id: parseId(operationId, "operation_id")
+      operation_id: parseId(operationId, "operation_id"),
+      ...(target === undefined ? {} : {
+        thread_id: parseId(target.threadId, "thread_id"),
+        turn_id: parseId(target.turnId, "turn_id")
+      })
     }, ControlPlaneCommandAckSchema);
   }
 

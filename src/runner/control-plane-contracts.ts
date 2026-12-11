@@ -115,7 +115,19 @@ const QueueStateSchema = z.object({
   ...(workerId === undefined ? {} : { workerId })
 }));
 
-export const ControlPlaneOperationResponseSchema = z.object({
+const SteerTargetStateSchema = z.object({
+  accepted: z.boolean(),
+  targetThreadId: BoundedIdSchema,
+  targetTurnId: BoundedIdSchema
+});
+
+export const PiSteerStateSchema = SteerTargetStateSchema.extend({
+  outcome: z.enum(["pending", "accepted", "not_sent", "rejected", "unknown"]),
+  disposition: z.enum(["queued", "handled"]).nullable(),
+  clientUserMessageId: z.null()
+});
+
+const ControlPlaneOperationFieldsSchema = z.object({
   ok: z.literal(true),
   runner: ControlPlaneRunnerSchema.optional(),
   lastError: z.unknown().optional(),
@@ -133,11 +145,7 @@ export const ControlPlaneOperationResponseSchema = z.object({
   turn_id: OptionalTurnIdAliasSchema,
   workflowId: NullableIdSchema,
   queueState: QueueStateSchema.optional(),
-  steerState: z.object({
-    accepted: z.boolean(),
-    targetThreadId: BoundedIdSchema,
-    targetTurnId: BoundedIdSchema
-  }).optional(),
+  runnerState: z.object({ promptDisposition: z.string().min(1).max(100).optional() }).optional(),
   nextRecommendedAction: z.string().min(1).max(200),
   recommendedPollAfterSeconds: z.number().int().nonnegative().max(86_400),
   pollRecommended: z.boolean()
@@ -162,7 +170,9 @@ export const ControlPlaneOperationResponseSchema = z.object({
       message: "turnId and turn_id must identify the same turn."
     });
   }
-}).transform((value) => ({
+});
+
+const projectControlPlaneOperation = (value: z.output<typeof ControlPlaneOperationFieldsSchema>) => ({
   operationId: value.operationId,
   clientRequestId: value.clientRequestId,
   // Older Codex responses omit the backend; Pi responses must identify themselves.
@@ -180,10 +190,24 @@ export const ControlPlaneOperationResponseSchema = z.object({
   turnId: value.turnId ?? (typeof value.turn_id === "string" ? value.turn_id : null),
   workflowId: value.workflowId,
   ...(value.queueState === undefined ? {} : { queueState: value.queueState }),
-  ...(value.steerState === undefined ? {} : { steerState: value.steerState }),
+  ...(value.runnerState === undefined ? {} : { runnerState: value.runnerState }),
   nextRecommendedAction: value.nextRecommendedAction,
   recommendedPollAfterSeconds: value.recommendedPollAfterSeconds,
   pollRecommended: value.pollRecommended
+});
+
+export const ControlPlaneOperationResponseSchema = ControlPlaneOperationFieldsSchema.safeExtend({
+  steerState: SteerTargetStateSchema.optional()
+}).transform((value) => ({
+  ...projectControlPlaneOperation(value),
+  ...(value.steerState === undefined ? {} : { steerState: value.steerState })
+}));
+
+export const ControlPlanePiSteerResponseSchema = ControlPlaneOperationFieldsSchema.safeExtend({
+  steerState: PiSteerStateSchema
+}).transform((value) => ({
+  ...projectControlPlaneOperation(value),
+  steerState: value.steerState
 }));
 
 const PendingInteractionQuestionSchema = z.object({

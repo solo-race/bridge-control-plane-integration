@@ -585,15 +585,15 @@ describe("DelegationConsumer question projection", () => {
       operation: "start",
       turn_index: 0,
       state: "settled",
-      started_at: "2026-09-05T09:00:00.000Z",
-      updated_at: "2026-09-05T09:15:00.000Z"
+      started_at: new Date(Date.now() - 1_800_000).toISOString(),
+      updated_at: new Date().toISOString()
     });
 
     await consumer.projectPendingInteractions({ repoId: "fixture", runId });
 
     const session = await new DelegationInteractionStore(fixture.root).readSession("fixture", runId);
-    expect(session?.active_runtime_ms).toBeGreaterThan(0);
-    expect(session?.active_runtime_ms).toBeLessThanOrEqual(900_000);
+    expect(session?.active_runtime_ms).toBeGreaterThanOrEqual(1_800_000);
+    expect(session).not.toHaveProperty("max_runtime_ms");
   });
 });
 

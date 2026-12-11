@@ -4,7 +4,7 @@ import { ProductContextSnapshotSchema } from "./product-contract.contract.js";
 import { ValidationProfileSchema } from "./validation.contract.js";
 
 const MAX_TITLE = 160;
-const MAX_ASSIGNMENT = 1_500;
+const MAX_ASSIGNMENT = 4_000;
 const MAX_CONTEXT = 2_000;
 const MAX_OUTCOME_TEXT = 1_500;
 const MAX_SHORT_TEXT = 500;
@@ -133,7 +133,7 @@ export const DelegationValidationRequestV3Schema = z.object({
 export const DelegationRunnerV3Schema = z.object({
   mode: z.enum(["manual", "queued"]),
   requested_runner: AgentRunnerNameSchema.optional(),
-  max_runtime_ms: z.number().int().positive().optional(),
+  max_runtime_ms: z.number().int().positive().optional().describe("Optional Bridge runtime budget in milliseconds. Omit to run without a Bridge runtime cutoff; the runner may have its own timeout."),
   ...CodexRunnerModelOptionsShape,
   ...PiRunnerModelOptionsShape,
   resume_from_run_id: AgentRunnerRunIdSchema.optional().describe("Prior terminal Delegation run ID in the same repository and with the same runner (codex_app_server or pi_rpc).")

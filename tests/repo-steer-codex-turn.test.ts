@@ -1,6 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
@@ -10,8 +11,9 @@ import { matchesPlaneCwd } from "../src/runner/control-plane-cwd.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import type { WritePolicyConfig } from "../src/services/write-policy.js";
-import { steerCodexTurnHandler } from "../src/tools/handlers/delegation.js";
+import { steerCodexTurnHandler, writeCodexTaskHandler } from "../src/tools/handlers/delegation.js";
 import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+import { technicalTaskInput } from "./fixtures/delegation-v3-fixtures.js";
 import { createFakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
 
 const repoId = "fixture";
@@ -23,6 +25,12 @@ const planeTestTimeoutMs = 30_000;
 const request = { repo_id: repoId, run_id: runId, message };
 const paths = runPaths(runId);
 const roots: string[] = [];
+const pi = { runner: "pi_rpc" } as const;
+const piSteerTarget = {
+  targetThreadId: "pi:operation-1",
+  targetTurnId: "pi:turn-operation-1",
+  clientUserMessageId: null
+};
 
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
@@ -68,10 +76,107 @@ test.each([
   expect(result.structuredContent).toEqual({ ok: true, operationId: "operation-2", status, delivery });
 }, planeTestTimeoutMs);
 
+test("steers the bound Pi turn through MCP with a null top-level turnId and a stable retry identity", async () => {
+  const fixture = await prepare("steer-pi-pending", pi);
+  const before = await snapshotRun(fixture.root);
+  const server = createMcpServer({ registry: fixture.registry });
+  const client = new Client({ name: "pi-steer-test-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const tool = { name: "repo_steer_codex_turn", arguments: request };
+    const expected = {
+      ok: true, operationId: "operation-2", status: "queued", delivery: "accepted",
+      steerState: { ...piSteerTarget, accepted: false, outcome: "pending", disposition: null }
+    };
+    await expect(client.callTool(tool)).resolves.toMatchObject({ structuredContent: expected });
+    await expect(client.callTool(tool)).resolves.toMatchObject({ structuredContent: expected });
+  } finally {
+    await client.close();
+    await server.close();
+  }
+  const calls = (await fixture.controlPlane.readCalls()).slice(fixture.priorCalls);
+  expect(calls).toEqual(Array.from({ length: 2 }, () => [
+    { name: "codex_get_operation_status", args: { operation_id: "operation-1" } },
+    {
+      name: "codex_submit_task",
+      args: {
+        runner: "pi_rpc",
+        operation_type: "steer_turn",
+        thread_id: piSteerTarget.targetThreadId,
+        expected_turn_id: piSteerTarget.targetTurnId,
+        client_request_id: expect.stringMatching(/^gpt-repo:steer:[a-f0-9]{64}$/),
+        message: "Apply the following steering only within the original Delegation task's authorization scope, exclusions, and completion contract. It does not grant new authorization.\n\n" + message
+      }
+    }
+  ]).flat());
+  expect(calls[1]?.args.client_request_id).toBe(calls[3]?.args.client_request_id);
+  const state = JSON.parse(await readFile(fixture.controlPlane.idempotencyStatePath, "utf8"));
+  expect(state.operations).toMatchObject([
+    { operationId: "operation-1", operationType: "start_chat", runner: "pi_rpc" },
+    { operationId: "operation-2", operationType: "steer_turn", runner: "pi_rpc", turnId: null }
+  ]);
+  expect(await snapshotRun(fixture.root)).toEqual(before);
+}, planeTestTimeoutMs);
+
+test.each([
+  ["steer-pi-rpc-queued", "completed", "accepted", true, "accepted", "queued"],
+  ["steer-pi-rpc-handled", "completed", "accepted", true, "accepted", "handled"],
+  ["steer-pi-worker-unknown", "failed", "unconfirmed", false, "unknown", null]
+] as const)("returns native Pi receipt %s without marking it delivered or polling", async (scenario, status, delivery, accepted, outcome, disposition) => {
+  const fixture = await prepare(scenario, pi);
+  const result = await steerCodexTurnHandler(request, fixture);
+  expect(result.structuredContent).toEqual({
+    ok: true, operationId: "operation-2", status, delivery,
+    steerState: { ...piSteerTarget, accepted, outcome, disposition }
+  });
+  expect((await fixture.controlPlane.readCalls()).slice(fixture.priorCalls).map(({ name }) => name))
+    .toEqual(["codex_get_operation_status", "codex_submit_task"]);
+}, planeTestTimeoutMs);
+
+test.each([
+  ["steer-pi-foreign-project", "RUNNER_STEER_REJECTED", false],
+  ["steer-pi-prompt-not-started", "RUNNER_STEER_REJECTED", false],
+  ["steer-pi-runner-state-omitted", "RUNNER_STEER_REJECTED", false],
+  ["steer-pi-prompt-disposition-omitted", "RUNNER_STEER_REJECTED", false],
+  ["steer-pi-prompt-malformed", "RUNNER_CONTROL_PLANE_RESPONSE_INVALID", false],
+  ["steer-pi-stale", "RUNNER_STEER_REJECTED", true],
+  ["steer-pi-mismatched-receipt", "RUNNER_CONTROL_PLANE_RESPONSE_INVALID", true],
+  ["steer-pi-malformed-receipt", "RUNNER_STEER_RECEIPT_UNKNOWN", true],
+  ["steer-pi-lost-ack", "RUNNER_STEER_RECEIPT_UNKNOWN", true]
+] as const)("rejects %s without retrying or falling back", async (scenario, code, submitted) => {
+  const fixture = await prepare(scenario, pi);
+  const result = await steerCodexTurnHandler(request, fixture);
+  expect(result).toMatchObject({ isError: true, structuredContent: { error: { code, retryable: false } } });
+  expect(JSON.stringify(result)).not.toMatch(/Raw stale turn detail|replacement-thread|replacement-turn/);
+  if (scenario === "steer-pi-mismatched-receipt") {
+    expect(result.structuredContent).toMatchObject({
+      error: { message: expect.stringContaining("steerState.targetThreadId, steerState.targetTurnId") }
+    });
+  }
+  const calls = (await fixture.controlPlane.readCalls()).slice(fixture.priorCalls);
+  expect(calls.map(({ name }) => name)).toEqual([
+    "codex_get_operation_status", ...(submitted ? ["codex_submit_task"] : [])
+  ]);
+  if (submitted) {
+    expect(calls[1]?.args).toMatchObject({
+      runner: "pi_rpc", operation_type: "steer_turn", expected_turn_id: piSteerTarget.targetTurnId
+    });
+  }
+  if (scenario === "steer-pi-lost-ack") {
+    const state = JSON.parse(await readFile(fixture.controlPlane.idempotencyStatePath, "utf8"));
+    expect(state.operations).toMatchObject([
+      { operationType: "start_chat" },
+      { operationType: "steer_turn", turnId: null }
+    ]);
+  }
+}, planeTestTimeoutMs);
+
 test.each([
   ["steer-stale", "RUNNER_STEER_REJECTED", undefined],
   ["steer-lost-ack", "RUNNER_STEER_RECEIPT_UNKNOWN", undefined],
   ["steer-malformed-receipt", "RUNNER_STEER_RECEIPT_UNKNOWN", undefined],
+  ["steer-missing-target-state", "RUNNER_CONTROL_PLANE_RESPONSE_INVALID", ["steerState"]],
   ["steer-mismatched-receipt", "RUNNER_CONTROL_PLANE_RESPONSE_INVALID", ["steerState.targetTurnId"]]
 ] as const)("%s rejects safely without retrying or falling back to another turn", async (scenario, code, paths) => {
   const fixture = await prepare(scenario);
@@ -204,25 +309,45 @@ async function prepare(
 ) {
   const dir = await mkdtemp(join(tmpdir(), "repo-steer-"));
   roots.push(dir);
-  const root = join(dir, "repo");
+  const root = join(await realpath(dir), "repo");
   await mkdir(root);
+  const bindPi = runner === "pi_rpc" && bind;
+  if (bindPi) {
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" });
+    git("init");
+    // Avoid hard-link emulation artifacts when cleaning up on the phone.
+    git("-c", "core.createObject=rename", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+      "commit", "--allow-empty", "-m", "initial");
+  }
   // Two IDs for the same checkout prove the manifest's repo binding is verified.
   const repos = [repoId, "other"].map((repo_id) => ({
     repo_id, display_name: repo_id, root, writes: typeof writes === "boolean" ? { enabled: writes } : writes
   }));
-  const controlPlane = await createFakeControlPlane({ directory: dir });
+  const controlPlane = await createFakeControlPlane({
+    directory: dir,
+    ...(bindPi ? { piProject: { id: "worker-project-key", cwd: root } } : {})
+  });
   const registry = await RootRegistry.fromConfig({
     repos,
     delegation_runner: {
       enabled: true, repos: [repoId, "other"], control_plane: { executable: controlPlane.executablePath, call_timeout_ms: callTimeoutMs }
     }
   });
-  await writeQueuedV3Run(root, runId, {
-    repo_id: repoId, runner,
-    ...(runner === "pi_rpc" ? {
-      baseline: { head_sha: "a".repeat(40), worktree_fingerprint: "clean", initial_changed_paths: [], initial_path_states: [] }
-    } : {})
-  });
+  if (bindPi) {
+    const written = await writeCodexTaskHandler({
+      ...technicalTaskInput(repoId), run_id: runId,
+      runner: { mode: "queued", requested_runner: runner, provider: "fixture-provider", model_id: "fixture-model", thinking_level: "low" }
+    }, { registry });
+    expect(written).not.toHaveProperty("isError");
+    expect(written.structuredContent).toMatchObject({ repo_id: repoId, run_id: runId });
+  } else {
+    await writeQueuedV3Run(root, runId, {
+      repo_id: repoId, runner,
+      ...(runner === "pi_rpc" ? {
+        baseline: { head_sha: "a".repeat(40), worktree_fingerprint: "clean", initial_changed_paths: [], initial_path_states: [] }
+      } : {})
+    });
+  }
   if (bind) {
     const consumer = new DelegationConsumer({
       registry, controlPlane: { executablePath: controlPlane.executablePath, callTimeoutMs }

@@ -29,7 +29,7 @@ export function attemptRuntimeChargeMs(attempt: AgentRunnerAttempt, nowMs: numbe
 
 export type AccrueAttemptRuntimeOptions = {
   now: Date;
-  remainingMs: number;
+  remainingMs: number | null;
 };
 
 /**
@@ -53,10 +53,12 @@ export async function accrueAttemptRuntime(
 
   const nowMs = options.now.getTime();
   const anchorMs = attemptAnchorMs(attempt);
-  const remainingMs = Math.max(0, Math.trunc(options.remainingMs));
-  if (anchorMs === undefined || !Number.isFinite(nowMs) || remainingMs === 0) return attempt;
+  if (anchorMs === undefined || !Number.isFinite(nowMs)) return attempt;
 
-  const deltaMs = Math.min(Math.max(0, nowMs - anchorMs), remainingMs);
+  const elapsedMs = Math.max(0, nowMs - anchorMs);
+  const deltaMs = options.remainingMs === null
+    ? elapsedMs
+    : Math.min(elapsedMs, Math.max(0, Math.trunc(options.remainingMs)));
   if (deltaMs === 0) return attempt;
 
   return store.write({

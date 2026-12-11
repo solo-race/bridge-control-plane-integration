@@ -91,12 +91,10 @@ const TERMINAL_STATUSES: Partial<Record<AgentRunnerStatus["status"], true>> = {
  * Drive one admitted run through exactly the accepted single-run phases: claim
  * or reconcile, observe, and finalize through the shared result finalizer.
  *
- * On its own initiative this never interrupts a Codex task and never submits
- * replacement work: a stop request only bounds how far the current phase may
- * advance before it returns. A recorded stop intent is different, because the
- * run's own operator asked for it: the consumer delivers it upstream through
- * `codex_interrupt_turn` and records the terminal the recorded reason claims
- * once upstream reports the turn ended.
+ * A daemon stop signal only bounds this progression pass; it does not
+ * interrupt the turn or submit replacement work. A durable stop intent
+ * (manual cancellation or an expired explicit runtime budget) is different:
+ * the consumer delivers it upstream and waits for terminal evidence.
  *
  * A terminal status has exactly four writers: the finalization decision for a
  * completed run, the observed-lifecycle mapping for a terminal upstream status,

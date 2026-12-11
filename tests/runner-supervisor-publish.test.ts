@@ -927,7 +927,7 @@ function repoOf(fixture: Fixture, repoId: string): RepoEntry {
 }
 
 function service(root: string): AgentRunsService {
-  return new AgentRunsService(root, new PathSandbox(root), { repository_max_runtime_ms: 60_000 });
+  return new AgentRunsService(root, new PathSandbox(root));
 }
 
 async function readSupervisor(fixture: Fixture, repoId: string): Promise<AgentRunnerSupervisorState | undefined> {

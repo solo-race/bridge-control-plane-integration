@@ -107,7 +107,6 @@ test.each([
   expect(calls).toEqual([
     { name: "codex_submit_task", args: {
       runner: "pi_rpc", operation_type: "start_chat", thread_mode: "new_thread",
-      timeout_seconds: 900,
       title: "Preserve coherent delegation [2026-07-19 00:00:00Z]",
       client_request_id: `gpt-repo:${repoId}:${runId}`, cwd: f.root,
       agent_id: `gpt-repo:${repoId}`,
@@ -134,7 +133,8 @@ test.each([
 });
 
 test.each([
-  [1_200_000, 900],
+  [1_200_000, 1_200],
+  [7_200_001, 7_200],
   [450_001, 451],
   [1, 1]
 ])("transmits the effective Pi budget for %i ms as %i seconds", async (max_runtime_ms, seconds) => {
@@ -380,10 +380,11 @@ test.each([
   expect(submissions).toHaveLength(lostAck ? 2 : 1);
   expect(submissions[0]?.args).toMatchObject({
     runner: "pi_rpc", operation_type: "send_message", thread_mode: "continue_thread",
-    chat_id: "pi:operation-1", cwd: f.root, project_id: projectId, timeout_seconds: 900,
+    chat_id: "pi:operation-1", cwd: f.root, project_id: projectId,
     message: expect.stringContaining(`${followUpId}/PROMPT.md`)
   });
   expect(submissions[0]?.args).not.toHaveProperty("title");
+  expect(submissions[0]?.args).not.toHaveProperty("timeout_seconds");
   if (lostAck) expect(submissions[1]).toEqual(submissions[0]);
   expect(JSON.parse(await readFile(f.controlPlane.idempotencyStatePath, "utf8")).operations).toHaveLength(2);
   expect(await f.state.read(repoId, runId)).toEqual(sourceState);

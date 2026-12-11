@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
 import type { ProductContract } from "../src/contracts/product-contract.contract.js";
+import { delegationTaskSha256V3 } from "../src/services/delegation-v3-normalizer.js";
 import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
 import { AgentRunnerStatusSchema } from "../src/delegation/artifact-contracts.js";
@@ -200,6 +201,32 @@ describe("DelegationV3TaskService", () => {
     const manifest = JSON.parse(await readFile(join(fixture.root, result.manifest_path), "utf8"));
     expect(manifest.task.runner).toEqual(runner);
     expect((await new AgentRunnerRunStore(fixture.root).readRun(result.run_id)).runner).toEqual(runner);
+  });
+
+  test("persists and reloads bounded assignment and context without truncation", async () => {
+    const fixture = await repoFixture(true);
+    const assignment = "a".repeat(4_000);
+    const relevantContext = "c".repeat(2_000);
+    const result = await taskService(fixture.root).write({ ...technicalTask(), assignment, relevant_context: relevantContext });
+    const store = new AgentRunnerRunStore(fixture.root);
+    const { manifest } = await store.readRun(result.run_id);
+
+    expect(manifest.schema_version).toBe(3);
+    if (manifest.schema_version !== 3) throw new Error("Expected v3 manifest.");
+    expect(manifest.task).toMatchObject({ assignment, relevant_context: relevantContext });
+    const prompt = await readFile(join(fixture.root, result.prompt_path), "utf8");
+    expect(prompt).toContain(assignment);
+    expect(prompt).toContain(relevantContext);
+
+    for (const task of [
+      { ...manifest.task, assignment: assignment + "a" },
+      { ...manifest.task, relevant_context: relevantContext + "c" }
+    ]) {
+      await writeFile(join(fixture.root, result.manifest_path), JSON.stringify({
+        ...manifest, task, task_sha256: delegationTaskSha256V3(task)
+      }));
+      await expect(store.readRun(result.run_id)).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
+    }
   });
 
   test("prepares and writes a continuation without requiring a successful local verdict or cached completion", async () => {

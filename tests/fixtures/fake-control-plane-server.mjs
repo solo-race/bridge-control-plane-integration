@@ -173,6 +173,9 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
         return toolSuccess(malformed);
       }
       const operation = operations.get(args.operation_id) || operationFromCallLog(args.operation_id);
+      if (scenario.startsWith("steer-pi-") && operation.runner === "pi_rpc" && operation.operationType !== "steer_turn") {
+        return toolSuccess(piSteerTarget(operation));
+      }
       if (scenario.startsWith("steer-") && operation.operationType !== "steer_turn") {
         if (scenario === "steer-queued") return toolSuccess(operation);
         const cwd = scenario === "steer-foreign-cwd" ? join(operation.cwd, "foreign") : operation.cwd;
@@ -204,6 +207,9 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
       }
       if (scenario === "status-operation-type-mismatch") {
         return toolSuccess({ ...operation, operationType: "send_message" });
+      }
+      if (scenario === "operation-status-running-bound-turn") {
+        return toolSuccess(operationWithStatus({ ...operation, threadId: "thread-1", turnId: "turn-1" }, "running"));
       }
       const responseVariant = configuredOperationResponseVariant(args.operation_id);
       if (responseVariant === "client_request_mismatch") {
@@ -349,6 +355,7 @@ function submit(args) {
 }
 
 function submitSteer(args) {
+  if (args.runner === "pi_rpc") return submitPiSteer(args);
   if (scenario === "steer-stale") {
     return toolError("CODEX_TURN_NOT_FOUND", "Raw stale turn detail.");
   }
@@ -372,7 +379,77 @@ function submitSteer(args) {
   if (scenario === "steer-mismatched-receipt") {
     return toolSuccess({ ...operation, steerState: { ...operation.steerState, targetTurnId: "replacement-turn" } });
   }
+  if (scenario === "steer-missing-target-state") return toolSuccess({ ...operation, steerState: undefined });
   if (scenario === "steer-malformed-receipt") return toolSuccess({ ...operation, status: 7 });
+  return toolSuccess(operation);
+}
+
+function piSteerTarget(operation) {
+  const promptDisposition = {
+    "steer-pi-prompt-not-started": "not_started",
+    "steer-pi-prompt-disposition-omitted": undefined,
+    "steer-pi-prompt-malformed": 42
+  };
+  return {
+    ...operationWithStatus(operation, "running"),
+    turnId: `pi:turn-${operation.operationId}`,
+    projectId: scenario === "steer-pi-foreign-project" ? "foreign-project" : operation.projectId,
+    runnerState: scenario === "steer-pi-runner-state-omitted" ? undefined : {
+      promptDisposition: Object.hasOwn(promptDisposition, scenario) ? promptDisposition[scenario] : "started"
+    }
+  };
+}
+
+function submitPiSteer(args) {
+  const allowed = ["runner", "operation_type", "thread_id", "expected_turn_id", "message", "client_request_id"];
+  if (Object.keys(args).length !== allowed.length || Object.keys(args).some((key) => !allowed.includes(key))
+    || !/^gpt-repo:steer:[a-f0-9]{64}$/.test(args.client_request_id)) {
+    return toolError("INVALID_ARGUMENT", "Pi steer contained invalid arguments.");
+  }
+  const existing = [...operations.values()].find((operation) => operation.clientRequestId === args.client_request_id);
+  if (existing) return toolSuccess(existing);
+  const target = [...operations.values()]
+    .filter((operation) => operation.runner === "pi_rpc" && ["start_chat", "send_message"].includes(operation.operationType))
+    .map(piSteerTarget)
+    .find((operation) => operation.threadId === args.thread_id && operation.turnId === args.expected_turn_id);
+  if (target?.runnerState?.promptDisposition !== "started" || scenario === "steer-pi-stale") {
+    return toolError("INVALID_ARGUMENT", "Raw stale turn detail.");
+  }
+  const disposition = scenario === "steer-pi-rpc-queued" ? "queued" : scenario === "steer-pi-rpc-handled" ? "handled" : null;
+  const unknown = scenario === "steer-pi-worker-unknown";
+  const operation = {
+    ...operationWithStatus(validOperation(`operation-${++operationSequence}`, args.client_request_id),
+      disposition ? "completed" : unknown ? "failed" : "queued"),
+    runner: "pi_rpc",
+    operationType: "steer_turn",
+    projectId: target.projectId,
+    threadId: target.threadId,
+    turnId: null,
+    steerState: {
+      targetThreadId: target.threadId,
+      targetTurnId: target.turnId,
+      clientUserMessageId: null,
+      accepted: disposition !== null,
+      disposition,
+      outcome: disposition ? "accepted" : unknown ? "unknown" : "pending"
+    }
+  };
+  operations.set(operation.operationId, operation);
+  writeDurableIdempotencyState();
+  if (scenario === "steer-pi-lost-ack") process.exit(23);
+  if (scenario === "steer-pi-mismatched-receipt") {
+    return toolSuccess({ ...operation, steerState: { ...operation.steerState, targetThreadId: "replacement-thread", targetTurnId: "replacement-turn" } });
+  }
+  if (scenario === "steer-pi-malformed-receipt") {
+    return toolSuccess({
+      ...operation,
+      steerState: {
+        accepted: operation.steerState.accepted,
+        targetThreadId: operation.steerState.targetThreadId,
+        targetTurnId: operation.steerState.targetTurnId
+      }
+    });
+  }
   return toolSuccess(operation);
 }
 

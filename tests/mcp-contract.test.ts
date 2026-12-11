@@ -1052,7 +1052,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": false,
             },
-            "description": "Use this when the user approves steering the bound Codex turn within scope. Accepted is not delivered.",
+            "description": "Use this when the user approves steering the bound Codex or Pi RPC turn within scope. Accepted is not delivered.",
             "inputKeys": [
               "message",
               "repo_id",
@@ -1064,8 +1064,9 @@ describe("MCP contract", () => {
               "ok",
               "operationId",
               "status",
+              "steerState",
             ],
-            "title": "Steer the current Codex turn",
+            "title": "Steer the current Codex or Pi turn",
           },
           {
             "annotations": {
