@@ -1,7 +1,9 @@
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
+import { invokeTool } from "../src/runtime/direct-invoker.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import type { ReadManyResult } from "../src/services/read-many-service.js";
-import { readManyHandler } from "../src/tools/handlers.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
 
 async function createContext() {
@@ -17,7 +19,7 @@ describe("repo_read_many", () => {
   test("rejects calls without paths or include globs", async () => {
     const { context } = await createContext();
 
-    const result = await readManyHandler({ repo_id: "fixture" }, context);
+    const result = await invokeTool("repo_read_many", { repo_id: "fixture" }, context);
 
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toEqual({
@@ -85,26 +87,62 @@ describe("repo_read_many", () => {
     expect(second.next_cursor).toBeUndefined();
   });
 
-  test("enforces max_total_bytes and keeps stable skipped reason codes", async () => {
-    const { context } = await createContext();
-
-    const result = await callReadMany({
-      repo_id: "fixture",
-      paths: ["src/app.ts", "src/controllers.ts"],
-      max_total_bytes: 70
-    }, context);
-
-    expect(result.files.map((file) => file.path)).toEqual(["src/app.ts"]);
-    expect(result.skipped).toEqual([
-      { path: "src/controllers.ts", reason: "MAX_TOTAL_BYTES_EXCEEDED" }
+  test("resumes at the first file that fits an empty page but not the current page", async () => {
+    const { fixture, context } = await createContext();
+    await Promise.all([
+      writeFile(join(fixture.root, "first.txt"), "abcd"),
+      writeFile(join(fixture.root, "second.txt"), "1234"),
+      writeFile(join(fixture.root, "after.txt"), "!")
     ]);
+    const input = {
+      repo_id: "fixture",
+      paths: ["first.txt", "second.txt", "after.txt"],
+      max_total_bytes: 5
+    };
+
+    const first = await callReadMany(input, context);
+    expect(first.files.map((file) => file.path)).toEqual(["first.txt"]);
+    expect(first.skipped).toEqual([]);
+    expect(first).toMatchObject({ truncated: true, next_cursor: "1" });
+
+    const second = await callReadMany({ ...input, cursor: first.next_cursor }, context);
+    expect(second.files.map((file) => file.path)).toEqual(["second.txt", "after.txt"]);
+    expect(second.skipped).toEqual([]);
+    expect(second.truncated).toBe(false);
+    expect(second.next_cursor).toBeUndefined();
+  });
+
+  test("skips a file too large for an empty page and advances past it", async () => {
+    const { fixture, context } = await createContext();
+    await Promise.all([
+      writeFile(join(fixture.root, "large.txt"), "123456"),
+      writeFile(join(fixture.root, "small.txt"), "!")
+    ]);
+    const input = {
+      repo_id: "fixture",
+      paths: ["large.txt", "small.txt"],
+      max_total_bytes: 5,
+      max_files: 1
+    };
+
+    const first = await callReadMany(input, context);
+    expect(first.files).toEqual([]);
+    expect(first.skipped).toEqual([{ path: "large.txt", reason: "MAX_TOTAL_BYTES_EXCEEDED" }]);
+    expect(first).toMatchObject({ truncated: true, next_cursor: "1" });
+
+    const second = await callReadMany({ ...input, cursor: first.next_cursor }, context);
+    expect(second.files.map((file) => file.path)).toEqual(["small.txt"]);
+    expect(second.skipped).toEqual([]);
+    expect(second.truncated).toBe(false);
+    expect(second.next_cursor).toBeUndefined();
   });
 });
 
 async function callReadMany(
-  input: Parameters<typeof readManyHandler>[0],
+  input: unknown,
   context: Awaited<ReturnType<typeof createContext>>["context"]
 ): Promise<ReadManyResult> {
-  const result = await readManyHandler(input, context);
+  const result = await invokeTool("repo_read_many", input, context);
+  expect(result.isError).not.toBe(true);
   return result.structuredContent as ReadManyResult;
 }
