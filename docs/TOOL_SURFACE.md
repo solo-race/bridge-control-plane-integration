@@ -118,6 +118,14 @@ or likely entry points. Results include repo-relative paths and bounded context.
 paths remain blocked, and generated files require an explicit supported
 override.
 
+For a line range, `max_bytes` limits the selected text (at most 128,000
+bytes), not the file size. The reader stops at `end_line` or EOF, with a
+separate 1,000,000-byte scan budget; exceeding either limit returns a
+`SIZE_LIMIT_EXCEEDED` error that identifies the limit. Public env templates
+still require the bounded whole-file secret check. When a range ends before
+the whole file has been read, `sha256` is empty and `total_lines` is a lower
+bound, with a warning. Use a full-file read when you need the file hash.
+
 ### `repo_read_many`
 
 **Read-only.** Reads a bounded set of selected text files in one call. Use it

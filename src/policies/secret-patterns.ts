@@ -7,9 +7,15 @@ export type SecretValueMatch = {
 const SENSITIVE_KEY =
   String.raw`(?:[A-Za-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|refresh[_-]?token|private[_-]?key|apiKey|accessToken|authToken|bearerToken|clientSecret|refreshToken|privateKey|token|secret|password|passwd|pwd)`;
 
+const PRIVATE_KEY_TYPES = ["RSA ", "EC ", "DSA ", "OPENSSH "];
+const OPTIONAL_KEY_TYPE = `(?:${PRIVATE_KEY_TYPES.join("|")})?`;
+const keyMarker = (action: string, type = OPTIONAL_KEY_TYPE) => `-----${action} ${type}PRIVATE KEY-----`;
+export const PRIVATE_KEY_MARKER = new RegExp(keyMarker("(BEGIN|END)"), "g");
+export const PRIVATE_KEY_MARKER_OVERLAP = Math.max(...PRIVATE_KEY_TYPES.map((type) => keyMarker("BEGIN", type).length)) - 1;
+
 const SECRET_VALUE_PATTERNS: ReadonlyArray<{ pattern: RegExp; valueGroup: number }> = [
   {
-    pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----/g,
+    pattern: new RegExp(String.raw`${keyMarker("BEGIN")}[\s\S]*?${keyMarker("END")}`, "g"),
     valueGroup: 0
   },
   {

@@ -139,7 +139,7 @@ export class RepoTreeService {
       entries: pagedEntries,
       excluded_summary: excludedSummary,
       truncated,
-      next_cursor: truncated && lastPath ? encodeCursor(lastPath) : undefined
+      next_cursor: truncated && lastPath ? encodeTreeCursor(lastPath) : undefined
     };
   }
 
@@ -175,7 +175,7 @@ function parseCursor(cursor?: string): ParsedCursor {
   return { kind: "legacy", remaining: Number.isFinite(parsed) && parsed > 0 ? parsed : 0 };
 }
 
-function encodeCursor(path: string): string {
+export function encodeTreeCursor(path: string): string {
   return `v2:${Buffer.from(path, "utf8").toString("base64url")}`;
 }
 

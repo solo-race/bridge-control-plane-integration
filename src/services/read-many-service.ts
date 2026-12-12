@@ -40,17 +40,22 @@ export class ReadManyService {
     const start = parseCursor(options.cursor);
     const maxFiles = Math.min(options.max_files ?? this.limits.max_files, this.limits.max_files);
     const maxTotalBytes = options.max_total_bytes ?? this.limits.max_total_bytes;
-    const window = paths.slice(start, start + maxFiles);
+    const end = Math.min(start + maxFiles, paths.length);
     const files: ReadManyResult["files"] = [];
     const skipped: ReadManyResult["skipped"] = [];
     let totalBytes = 0;
 
-    for (const path of window) {
+    let nextIndex = start;
+    for (; nextIndex < end; nextIndex += 1) {
+      const path = paths[nextIndex];
       try {
         const file = await reader.read({ path, max_bytes: options.max_bytes_per_file });
-        if (totalBytes + file.size_bytes > maxTotalBytes) {
+        if (file.size_bytes > maxTotalBytes) {
           skipped.push({ path, reason: "MAX_TOTAL_BYTES_EXCEEDED" });
           continue;
+        }
+        if (totalBytes + file.size_bytes > maxTotalBytes) {
+          break;
         }
         totalBytes += file.size_bytes;
         files.push(file);
@@ -62,7 +67,6 @@ export class ReadManyService {
       }
     }
 
-    const nextIndex = start + window.length;
     const truncated = nextIndex < paths.length;
     return {
       files,
