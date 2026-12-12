@@ -21,7 +21,7 @@ describe("package startup scripts", () => {
     expect(pkg.bin?.["gpt-repo-local"]).toBe("dist/cli/local-tool.js");
     expect(pkg.bin?.["gpt-repo-stdio"]).toBe("dist/cli/stdio-mcp.js");
     expect(pkg.engines?.node).toBe(">=20");
-    expect(pkg.packageManager).toBe("pnpm@12.4.2");
+    expect(pkg.packageManager).toBe("pnpm@12.10.1");
     expect(pkg.keywords).toEqual(
       expect.arrayContaining(["mcp", "chatgpt", "developer-tools", "repository", "local-first"])
     );
