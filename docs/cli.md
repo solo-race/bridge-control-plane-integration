@@ -1,0 +1,185 @@
+# Using `gpt-repo`
+
+Use the [checkout setup](../README.md#start-from-a-checkout) first. In each
+terminal, define the shortcut or use the absolute Node entrypoint. Run
+`gpt-repo --help` for the command groups and `gpt-repo delegate run --help`
+for backend options.
+
+## PowerShell
+
+From the workspace root:
+
+```powershell
+Push-Location bridge
+corepack pnpm install --frozen-lockfile
+corepack pnpm run build
+Pop-Location
+Push-Location control-plane
+uv sync --frozen --extra dev
+Pop-Location
+$GPT_REPO_CLI = (Resolve-Path bridge/dist/cli/connect-gpt.js).Path
+function gpt-repo { node $GPT_REPO_CLI @args }
+gpt-repo --help
+```
+
+## Local delegation
+
+Change to the target Git worktree. A nested directory selects its worktree
+root, not just that directory. Linked worktrees have separate operation IDs
+and history. There is no `--repo` or `--cwd` override. Non-worktrees are rejected.
+
+```bash
+# Foreground: no worker or registration. Pass a prompt or read it from stdin.
+printf '%s\n' 'Summarize the current diff.' | gpt-repo delegate run -
+gpt-repo delegate run --sandbox workspace-write 'Correct the typo in the README.'
+```
+
+- **Codex** (`--runner codex_app_server`) defaults to `read-only`. Use
+  `--model` and `--reasoning-effort` for per-task overrides. The local CLI does
+  not inherit the remote permission mode.
+- **Pi** uses native tools, **not the Codex sandbox**. Set `CODEX_MCP_PI_BINARY`
+  to a trusted absolute executable path and run `gpt-repo delegate run --runner pi_rpc 'Review this change.'`.
+  Use `--provider` and `--model-id` together, or `--thinking-level` independently.
+  Worktree selection scopes the queue; it does not sandbox Pi.
+- **Storage** is private to the worktree path under
+  `${XDG_STATE_HOME:-$HOME/.local/state}/codex-workspace/<worktree-id>/`.
+  Keep it outside the worktree. Prompts and responses can be sensitive.
+  The CLI does not use the Bridge config, remote database or projects registry.
+  Your usual Codex home is still used for authentication and Codex sessions.
+
+### Queue and control a task
+
+For background work, leave `gpt-repo delegate worker` running in one terminal.
+In another terminal **in the same worktree**:
+
+```bash
+gpt-repo delegate submit 'Find the tests covering CLI argument handling.'
+gpt-repo delegate list --limit 5
+# Replace the value with the operationId from submit.
+op='YOUR_OPERATION_ID'
+gpt-repo delegate status "$op"
+gpt-repo delegate wait "$op" --timeout 300
+```
+
+`submit` queues even without a worker. `wait` never starts work. Only one
+foreground `run` or `delegate worker` can own the worktree at once. A foreground
+run does not drain the queue. A timeout (1–7200 seconds, default 7200) stops
+a foreground `run`; timing out `wait` only stops waiting.
+
+While a task is active, use another terminal for the applicable action:
+
+```bash
+gpt-repo delegate pending "$op"
+# For a question with key q, use the interactionId (not the operationId):
+gpt-repo delegate reply YOUR_INTERACTION_ID '{"answers":{"q":["README.md"]}}'
+gpt-repo delegate steer "$op" 'Focus on the parser tests.'  # live Codex turn only
+gpt-repo delegate cancel "$op"                              # queued or live task
+```
+
+`pending` without an ID lists all pending interactions in this worktree.
+Match the reply to the actual question or approval request. Prompt, reply JSON
+and steering message can each be read from stdin with `-` (up to 200,000 characters).
+
+### Read the outcome
+
+For `run` and `wait`, exit 0 means completion, 1 failure or interruption,
+2 invalid input, and 124 timeout. A successful `submit` or `status` means the
+request succeeded, not that the task passed.
+
+A completed task has `sessionResult.produced: true`. Its `source` is
+`assistant`, `plan`, `tool` or `artifact`. `result` can be null even on success.
+A settled empty attempt fails with `lastError: "no_session_result"`. Errors
+and interruptions still win over partial output. A Pi command with
+`promptDisposition: "handled"` is an acknowledgement, not a task result.
+[Session delivery](../control-plane/docs/API_CONTRACT.md#session-results)
+does not certify correctness or bypass Bridge's `RESULT.json` and Git review.
+
+## Remote access
+
+Only the operator adds roots to MCP. No remote tool can register a path.
+Choose one trusted Bridge config and use it in every process. For example,
+in Bash, set the following in each terminal:
+
+```bash
+export GPT_REPO_CONFIG="$HOME/.config/gpt-repo/config.local.json"
+```
+
+Then grant read access to a specific checkout, validate, and check what a
+client can see. Use an actual Git root in place of the example path.
+
+```bash
+gpt-repo mcp add /path/to/checkout --id example --mode read
+gpt-repo mcp check
+gpt-repo mcp list
+printf '{}\n' | gpt-repo tools invoke repo_list_roots
+```
+
+`mcp add` creates the config if missing. `tools invoke` uses the same approved
+roots even when run locally. To serve them, launch `gpt-repo mcp stdio` from
+your MCP client or start `gpt-repo mcp http` (default `127.0.0.1:8787/mcp`,
+no tunnel). For [ChatGPT connections](../bridge/docs/CONNECTION_OPTIONS.md)
+expose **Bridge**, not the private Python control plane.
+
+### Opt in to remote execution
+
+A read-only repository cannot run queued Bridge tasks. For a **different**,
+trusted checkout where you intend to allow writes, use:
+
+```bash
+gpt-repo mcp add /path/to/writable-checkout --id app --mode write
+gpt-repo runner list
+gpt-repo runner add app --enable
+gpt-repo mcp check
+```
+
+`--enable` activates **all** runner members and supplies the sibling MCP
+executable if not configured. It does not start processes. Review the list
+first. Bridge needs permission to write delegation artifacts. Codex's own
+sandbox defaults to read-only; for trusted tasks that must write artifacts,
+set `CODEX_MCP_DEFAULT_SANDBOX=workspace-write` consistently for the remote
+runner and worker. This affects all tasks using that default.
+
+Start `gpt-repo plane worker` and `gpt-repo runner start` in separate terminals
+as the same user with matching runtime settings. Start or restart Bridge with
+the same config. HTTP supports the existing delegation tools. For stdio use
+`gpt-repo mcp stdio --enable-delegation` to add task prepare, write and status.
+See [runner and Pi setup](../bridge/docs/SETUP.md#run-the-delegation-runner-daemon)
+for the v3 task flow.
+
+`gpt-repo runner remove app` removes execution access only; if the list becomes
+empty, set `delegation_runner.enabled` to `false` before restarting.
+`gpt-repo mcp remove app`
+removes both grants and disables the runner when removing its last member.
+Neither cancels ongoing tasks. Restart long-lived processes after changes.
+
+## Migration
+
+| Previous entrypoint | Unified action |
+| --- | --- |
+| `gpt-repo add/remove/list/check/doctor` | `gpt-repo mcp add/remove/list/check/doctor` |
+| `gpt-repo-local catalog/invoke`, `gpt-repo-stdio` | `gpt-repo tools catalog/invoke`, `gpt-repo mcp stdio` |
+| `run-codex-runner` | `gpt-repo runner start` |
+| `run-codex-task`, `run-codex-cancel` | `gpt-repo runner run --repo ID --run RUN_ID`, `gpt-repo runner cancel --repo ID --run RUN_ID` |
+| `codex-control-plane-mcp-worker` | `gpt-repo plane worker` for Bridge; `gpt-repo delegate worker` for local prompts |
+| `codex-control-plane-mcp-admin`, `codex-control-plane-mcp-hooks` | `gpt-repo plane admin`, `gpt-repo plane hooks` (their own options) |
+| Linux `plane` service helper | [`gpt-repo plane service`](../bridge/docs/SETUP.md#ubuntu-short-local-service-commands) |
+
+- Existing binaries remain available. `runner run` progresses an approved
+  Bridge run, not a new prompt. `runner cancel` records a stop request for the
+  lease holder. For a new local prompt use `delegate run`.
+- Remote config precedence: `--config PATH`, `GPT_REPO_CONFIG`, legacy
+  `REPO_READER_CONFIG`, then `bridge/config.local.json` in the installation.
+  Keep absolute, unique repo roots. Use `mcp check` before restarting.
+- The unified runner and worker use the enabled subset of Bridge repos,
+  not a second registry. Their default database is
+  `~/.local/state/codex-workspace/bridge/<config-path-digest>/operations.sqlite3`.
+  Moving the config changes the default. Finish live work before switching;
+  to reuse an existing compatible database set the same absolute
+  `CODEX_MCP_STATE_DB` and `CODEX_HOME` on both sides. Do not assume queued
+  work from different grants will replay.
+- If the Python executables are not in the sibling `control-plane/.venv`,
+  set `CODEX_WORKSPACE_PLANE_BIN` to the absolute directory containing the
+  matching executables. Check any existing `delegation_runner.control_plane.executable`
+  separately; it must point to the matching MCP server, not the worker.
+  Standalone [Python MCP](../control-plane/README.md#central-worker-mode)
+  deployments keep their own configuration.

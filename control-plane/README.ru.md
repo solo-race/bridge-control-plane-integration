@@ -14,6 +14,11 @@
 
 Надежное управление Codex Desktop для долгих задач.
 
+В объединённом репозитории Codex workspace команду `gpt-repo delegate run 'задача'`
+можно запускать из рабочего дерева Git без регистрации в MCP. Настройка CLI
+и команды `gpt-repo plane worker` описана в корневом README. Ниже приведены
+инструкции для автономного MCP-сервера.
+
 `codex-control-plane-mcp` превращает Codex Desktop и `codex-app-server` в
 durable worker, которым MCP-клиент может управлять без хрупкой синхронной
 связки. Клиент отправляет задачу, сразу получает `operationId` или `workflowId`,

@@ -678,6 +678,28 @@ Public defaults are conservative:
 diagnostics and run repair actions with `dry_run=true` before retrying or
 interrupting work.
 
+## Session results
+
+For a settled Codex or Pi task, `codex_get_operation_status` can return
+`sessionResult` independently of `finalReport`, for example:
+
+```json
+{"status":"completed","sessionResult":{"produced":true,"source":"artifact"}}
+```
+
+Read `status` first. An explicit error or interruption takes precedence over
+partial output. A completed task needs output from the same attempt: nonblank
+assistant text, a completed plan, tool output or an artifact. The respective
+`source` values are `assistant`, `plan`, `tool` and `artifact`. No specific wording
+or JSON shape is required. A settled task without output returns
+`status="failed"`, `lastError="no_session_result"`, `produced=false` and a null
+source. Progress updates, prompt receipts and earlier turns do not qualify.
+
+Delivery is evaluated before truncation and is not a review decision.
+Do not require this field while waiting for settlement, or for control
+acknowledgements such as a message-free fork or a Pi command handled without
+starting a task.
+
 ## Structured final reports
 
 `codex_submit_task`, `codex_approve_plan`, and compatibility
@@ -709,8 +731,8 @@ Status output does not echo the raw schema. It exposes:
 - `outputSchemaState.parseStatus`
 - `outputSchemaState.structuredStatus`
 
-When a turn completes, MCP stores the final assistant message in the operation
-row. Workflow execution also copies the same report into the workflow row.
+When a turn completes with assistant text, MCP stores the report in the
+operation row. Workflow execution also copies it into the workflow row.
 
 `codex_get_operation_status` and `codex_get_workflow_status` may return:
 

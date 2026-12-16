@@ -178,9 +178,11 @@ state, decisions, risks, and remaining work.
 ## Review Work From External Agents
 
 The public GPT Repo MCP server and its tools do not include or run an
-implementation agent. The optional local `run-codex-runner` process can consume
-approved queued Delegation v3 runs and hand them to an external Codex control
-plane. If you separately operate Codex, Claude, or another agent, ChatGPT can
+implementation agent. The optional `gpt-repo runner start` process consumes
+approved queued Delegation v3 runs and hands them to the Codex control
+plane. For a local prompt outside MCP, use
+[`gpt-repo delegate run`](../../docs/cli.md#local-delegation).
+If you separately operate Codex, Claude, or another agent, ChatGPT can
 also prepare a bounded task file and later review the returned result against
 the authorized scope, current repository state, acceptance criteria, and real
 Git diff.

@@ -18,6 +18,11 @@ English | [Русский](README.ru.md)
 
 Reliable Codex Desktop automation for long tasks.
 
+In the combined Codex workspace, use `gpt-repo delegate run 'your prompt'`
+inside a Git worktree for local execution without MCP registration. The
+workspace root README covers setup and the Bridge-bound `gpt-repo plane worker`.
+The standalone MCP setup below is still supported.
+
 `codex-control-plane-mcp` turns Codex Desktop and `codex-app-server` into a
 durable worker that an MCP client can drive safely. Send a task, get an
 `operationId` or `workflowId` right away, poll until the work finishes, approve
@@ -289,6 +294,10 @@ codex_get_operation_status(operationId)
 
 Use the same `client_request_id` when a caller retries after a transport timeout.
 The retry returns the existing operation instead of creating another turn.
+
+For settled tasks, inspect [`sessionResult`](docs/API_CONTRACT.md#session-results)
+and `status`. A delivered result need not be a JSON report or even a final text
+message. A settled task with no output fails with `no_session_result`.
 
 Optionally set `model` and/or `reasoning_effort` on `codex_submit_task` when
 starting or continuing a chat. The operation stores the supplied settings and

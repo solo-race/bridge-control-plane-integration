@@ -2,6 +2,10 @@
 
 This guide gets a local GPT Repo MCP (`gpt-repo-mcp`) server configured for approved repositories. For ChatGPT Developer Mode connection steps, see [CHATGPT_CONNECT.md](CHATGPT_CONNECT.md). For tunnel choices, see [CONNECTION_OPTIONS.md](CONNECTION_OPTIONS.md).
 
+For **local task execution** without an MCP client, server or registration,
+start with the [workspace quickstart](../../README.md#run-a-local-task).
+The repository grants below apply to Bridge tools, not `gpt-repo delegate`.
+
 ## Requirements
 
 - Node.js 20 or newer
@@ -131,7 +135,10 @@ Use GPT Repo MCP. Give me a project brief for <repo_id>.
 
 ## Remove A Repository
 
-Run `pnpm run remove -- <repo_id>`. The `gpt-repo` binary is also available when the package is linked or installed. Clone-based setup should use the pnpm scripts above.
+Run `gpt-repo mcp remove <repo_id>` or `pnpm run remove -- <repo_id>`.
+This removes runner membership too and disables the runner if that was its
+last member. It does not cancel existing tasks. Restart the MCP server, runner
+and worker to apply configuration changes.
 
 ## Check Config
 
@@ -236,19 +243,20 @@ client configuration and schema discovery.
 
 ### Local Pi review from SpineCodex
 
-For local delegation, use `gpt-repo-stdio --enable-delegation`, or change
-the client example above to:
+For **MCP delegation** from a local client, use
+`gpt-repo mcp stdio --enable-delegation`, or change the client example above to:
 
 ```json
 {
   "command": "node",
-  "args": ["/opt/bridge/dist/cli/stdio-mcp.js", "--enable-delegation"],
+  "args": ["/opt/bridge/dist/cli/connect-gpt.js", "mcp", "stdio", "--enable-delegation"],
   "env": { "GPT_REPO_CONFIG": "/opt/bridge/config.local.json" }
 }
 ```
 
-Use the **same absolute config file** as `run-codex-runner --config
-/opt/bridge/config.local.json`. [Enable the runner](#run-the-delegation-runner-daemon)
+Use the **same absolute config file** for both `gpt-repo runner start` and
+`gpt-repo plane worker` via `--config /opt/bridge/config.local.json`.
+[Enable the runner](#run-the-delegation-runner-daemon)
 for the same repo ID and checkout and [configure Pi](#queue-a-new-pi-task).
 Even a read-only review needs writes for task artifacts under
 `.chatgpt/codex-runs/`. Stdio uses that existing queue; only the separate
@@ -274,12 +282,14 @@ Ubuntu acceptance, in one SpineCodex session:
 
 ## Run The Delegation Runner Daemon
 
-The optional `run-codex-runner` executable progresses approved Delegation v3
+The optional `gpt-repo runner start` command progresses approved Delegation v3
 `queued` runs for the repositories you opt in. It is a separate local process:
 no public MCP tool starts, configures, or cancels it.
 
-`pnpm run build` produces `dist/runner/main.js`. Enable and start it through the
-project configuration:
+Follow the [unified runner setup](../../docs/cli.md#opt-in-to-remote-execution)
+to grant access and start both processes. In a checkout, replace `gpt-repo`
+with `node dist/cli/connect-gpt.js` from `bridge/`. The runner configuration
+can also be edited directly:
 
 ```jsonc
 {
@@ -308,10 +318,14 @@ project configuration:
 ```
 
 ```bash
-node dist/runner/main.js --config ./config.local.json
-# or, when the package is linked or installed:
-run-codex-runner --config ./config.local.json
+# Separate terminals, same config:
+gpt-repo plane worker --config ./config.local.json
+gpt-repo runner start --config ./config.local.json
 ```
+
+For a standalone deployment, `run-codex-runner` (or `node dist/runner/main.js`)
+still accepts `--config`. Unlike the unified CLI, standalone commands do not
+automatically bind the Python worker to the Bridge config.
 
 Behavior worth knowing before you start it:
 
@@ -369,15 +383,11 @@ Runner's MCP client and the Worker. Set `CODEX_MCP_PI_BINARY` to the absolute
 path of a trusted Pi RPC executable in both environments. The Worker runs Pi;
 Pi tasks do not require a Codex login.
 
-The Runner passes the repository's real path as `cwd`. The Control Plane
-looks up that exact directory in its existing project registry; no Pi-specific
-repository mapping is required. Existing `repos[].pi_project_id` settings
-remain explicit overrides. Use the canonical Control Plane ID there if
-multiple project registrations share a directory. Upgrade the Control Plane
-before the Bridge if you want to omit this setting. Deploy the same new Bridge
-build to the HTTP server and the local Runner before queuing new Pi work: older
-HTTP servers cannot read the new Runner's cwd submission checkpoint. This does
-not require a ChatGPT connector metadata refresh. Keep
+The Runner passes the repository's real path as `cwd`. In the unified setup
+the worker binds that exact directory from the Bridge runner list. No second
+project registry is needed. The project ID defaults to `repo_id`;
+`repos[].pi_project_id` is an explicit override. For a standalone Python
+deployment, use the registered project ID and matching root. Keep
 `delegation_runner.provider` unchanged; the task chooses its backend.
 
 In the normal `repo_write_codex_task` payload for `repo_id: "my-repo"`, set:
@@ -387,8 +397,8 @@ In the normal `repo_write_codex_task` payload for `repo_id: "my-repo"`, set:
 ```
 
 Omit model options to keep Pi defaults. To override, add `provider` and
-`model_id` together, and/or `thinking_level` by itself. Pi supports new tasks
-only through Bridge and never falls back to Codex. Use `repo_agent_runs` with
+`model_id` together, and/or `thinking_level` by itself. Bridge queues new Pi
+tasks without falling back to Codex. Use `repo_agent_runs` with
 the returned `run_id` to check execution. Use `repo_codex_review` over HTTP
 to inspect the validated `RESULT.json`, or [read the report over stdio](#local-pi-review-from-spinecodex);
 upstream completion alone is not acceptance.
@@ -406,20 +416,23 @@ gpt-repo runner remove my-repo --config ./config.local.json
 
 From a checkout, replace `gpt-repo` with `node dist/cli/connect-gpt.js`. Without
 `--config`, the CLI checks `GPT_REPO_CONFIG`, then `REPO_READER_CONFIG`, then
-`./config.local.json`.
+`config.local.json` in the Bridge installation.
 
 Register the repository first (see [Add A Repository](#add-a-repository)). It
 must have `writes.enabled: true` and a write policy that allows the prompt,
 manifest, and review gate under `.chatgpt/codex-runs/<run_id>/`. The standard
 `write` mode permits those paths; `ship` mode is not required. `runner add`
-never changes permissions, and adding the same ID again is a no-op.
+never changes repository write permissions.
 
-`runner list` shows the IDs in `delegation_runner.repos`. Adding or removing an
-ID changes only that list, not the Runner's enabled state or other settings.
+`runner list` shows the IDs in `delegation_runner.repos`. By default, adding or
+removing an ID changes only that list. `gpt-repo runner add my-repo --enable`
+also enables **all** listed IDs and sets the sibling control-plane executable
+if missing. Check any existing executable path when migrating.
 `runner remove` does not unregister the repository from GPT Repo MCP, cancel
 runs, or delete task history. These commands never start or restart services.
-After a change, restart the Runner yourself to apply it. An enabled Runner
-needs at least one ID to start.
+After a change, restart the runner, worker and MCP server. An enabled runner
+needs at least one ID; set `delegation_runner.enabled` to `false` if removing
+the last member with `runner remove`.
 
 
 ### Ubuntu: short local service commands
@@ -437,7 +450,7 @@ systemd could not manage the units, not that the runner configuration failed.
 2. Create a private systemd environment file (outside Git), using the exact
    values from your working worker/client setup. At minimum set absolute
    `CODEX_HOME` and `CODEX_MCP_STATE_DB`; include the existing
-   `CODEX_ALLOWED_ROOTS`, registry/config paths, Codex binary, and
+   runtime config path, Codex binary, and
    `CODEX_MCP_PERMISSION_MODE=inherit` when your setup uses permission
    inheritance. With native Permission Profile inheritance, use the compatible
    Control Plane client and worker from the same fork. Use systemd
@@ -448,9 +461,12 @@ systemd could not manage the units, not that the runner configuration failed.
    Do not create a new state database merely to install the services.
    Keep this file owner-readable only (`chmod 600`).
 3. Stop any previously started foreground worker/runner after their current
-   work is finished. Run `node scripts/plane.mjs install /absolute/path/to/runtime.env`
-   once from `bridge/`. The worker must be on PATH (or set
-   `GPT_REPO_PLANE_WORKER` to its installed absolute executable path).
+   work is finished. Run `gpt-repo plane service install /absolute/path/to/runtime.env`
+   to install both units with the same Bridge binding. The unified CLI locates
+   the worker in the sibling environment or `CODEX_WORKSPACE_PLANE_BIN`.
+   For the standalone `node scripts/plane.mjs install` command instead, supply
+   the separate project registry/roots and put the worker on PATH or set
+   `GPT_REPO_PLANE_WORKER` to its installed absolute executable path.
    The config comes from `GPT_REPO_CONFIG`, its legacy alias, or
    `bridge/config.local.json`. The installer links `~/.local/bin/plane`; ensure that
    directory is on your shell PATH. The service uses the Node executable and

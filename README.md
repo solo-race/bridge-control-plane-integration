@@ -1,58 +1,72 @@
 # Codex workspace
 
-Bridge and the Codex control plane share a Git history so changes to both sides
-of the MCP contract can be reviewed together. They build and run separately.
+Use **`gpt-repo delegate`** to run a task in your current Git worktree.
+Use **`gpt-repo mcp`** to decide which repositories a remote client may access.
+Local delegation never registers a repository or requires an MCP server.
+
+This is one Git repository, not a pair of submodules. The [architecture](docs/architecture.md)
+keeps the two implementations and their responsibilities separate.
 
 | Module | Responsibility | License |
 | --- | --- | --- |
-| [Bridge](bridge/README.md) · TypeScript | Repository access, task scope, evidence and review | [MIT](bridge/LICENSE) |
-| [Control plane](control-plane/README.md) · Python | Codex operations, turns and worker state | [Apache-2.0](control-plane/LICENSE) |
+| [Bridge](bridge/README.md) · TypeScript | CLI routing, repository access, task scope, evidence and review | [MIT](bridge/LICENSE) |
+| [Control plane](control-plane/README.md) · Python | Codex and Pi sessions, scheduling, results and worker state | [Apache-2.0](control-plane/LICENSE) |
 
-## Local development
+## Start from a checkout
 
-Run each block from the workspace root. Each module owns its dependencies,
-lockfile and build output.
+You need Git, Node.js 24 with Corepack, Python 3.11+ and uv. From the workspace
+root, build both modules and define a Bash shortcut for this shell. No global
+install, configuration file or service is needed.
 
-**Bridge** — Node.js 24 with Corepack:
-
-```sh
-cd bridge
-corepack pnpm install --frozen-lockfile
-corepack pnpm run typecheck
-corepack pnpm run lint
-corepack pnpm test --maxWorkers=3 --testTimeout=30000
-corepack pnpm run build
+```bash
+(cd bridge && corepack pnpm install --frozen-lockfile && corepack pnpm run build)
+(cd control-plane && uv sync --frozen --extra dev)
+GPT_REPO_CLI="$PWD/bridge/dist/cli/connect-gpt.js"
+gpt-repo() { node "$GPT_REPO_CLI" "$@"; }
+gpt-repo --help
 ```
 
-**Control plane** — Python 3.11+ with uv:
+The shortcut uses an absolute path so you can change directories. In another
+shell, call `node /absolute/path/to/bridge/dist/cli/connect-gpt.js` in place of
+`gpt-repo`, or [set up the shortcut in PowerShell](docs/cli.md#powershell).
 
-```sh
-cd control-plane
-uv sync --frozen --extra dev
-uv run --frozen --extra dev python -m pytest -q
-uv run --frozen --extra dev python scripts/mcp_live_smoke.py --scenario protocol
-uv build
+## Run a local task
+
+Use a signed-in Codex installation with `codex app-server` support. If it isn't
+auto-detected, set `CODEX_BINARY_PATH` to the absolute Codex executable path.
+The first command below runs a real model, **read-only** by default.
+
+```bash
+# In the Git worktree you want to work on, including a subdirectory:
+gpt-repo delegate run 'Explain this project and identify the quickest test to run.'
+gpt-repo delegate list
 ```
 
-## Connect the modules
+The CLI prints the operation ID on stderr and a JSON result on stdout.
+For a task, check `status` and `sessionResult.produced`, not the wording or
+format of the reply. A task can finish with a plan or file change and no final
+text. Delivery is not review approval.
 
-After installing both modules, run this from the workspace root to check the
-MCP contract against the local server. It queues disposable tasks in a
-temporary database without launching a worker or a model.
+- [Local CLI guide](docs/cli.md#local-delegation): allow edits, use Pi, queue work, answer questions or cancel.
+- [Configure remote MCP access](docs/cli.md#remote-access): expose a repository, then optionally enable remote execution.
+- [Migrate existing installations](docs/cli.md#migration): command names, config, executables and state.
 
-```sh
-cd bridge
-node --import tsx scripts/smoke-control-plane.mjs
+## Verify the checkout
+
+After setup, these Linux smoke tests exercise the built CLI in unregistered
+worktrees and the Bridge MCP client against a temporary control-plane worker.
+They use local Codex and Pi fixtures, not live models.
+
+```bash
+(cd bridge && node scripts/smoke-workspace-cli.mjs && node --import tsx scripts/smoke-control-plane.mjs)
 ```
 
-The optional [Bridge runner](bridge/docs/SETUP.md#run-the-delegation-runner-daemon)
-communicates with the control plane over MCP stdio. Set
-`delegation_runner.control_plane.executable` in `bridge/config.local.json` to
-the **absolute path** of `control-plane/.venv/bin/codex-control-plane-mcp`
-(Windows: `control-plane\.venv\Scripts\codex-control-plane-mcp.exe`).
-Configure the [worker](control-plane/examples/mcp-client-configs.md#central-worker-mode) separately
-with the same state database. Building the modules does not start a worker or
-enable delegation.
+Run the module checks from the workspace root:
+
+```bash
+(cd bridge && corepack pnpm run typecheck && corepack pnpm run lint && corepack pnpm test --maxWorkers=3 --testTimeout=30000)
+(cd control-plane && uv run --frozen --extra dev python -m pytest -q && uv run --frozen --extra dev python scripts/mcp_live_smoke.py --scenario protocol && uv build)
+```
 
 ## Releases
 

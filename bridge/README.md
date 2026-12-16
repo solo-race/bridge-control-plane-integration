@@ -14,6 +14,10 @@ prepare a local commit — while you stay in the normal ChatGPT conversation.
 Your files remain in the workspace you approved. You choose whether each
 repository is read-only, writable, or ready for reviewed local commit work.
 
+For a local prompt in your current Git worktree, use
+[`gpt-repo delegate run`](../README.md#run-a-local-task). It needs neither MCP
+registration nor a tunnel. The quickstart below is for **remote MCP access**.
+
 > GPT Repo MCP is a tool-only MCP server. It does not add a custom interface to
 > ChatGPT and is not affiliated with OpenAI, ChatGPT, Anthropic, or the Model
 > Context Protocol maintainers.
@@ -108,13 +112,12 @@ For the OpenAI Secure MCP Tunnel, use `pnpm run connect:secure` and follow the
 
 ### Direct local tool invocation
 
-Builds also provide `gpt-repo-local`, a transport-free process interface over
-the same registered tool surface. It does not start the HTTP server or perform
-an MCP handshake:
+`gpt-repo tools` (also available as `gpt-repo-local`) calls the same registered
+tools without starting the HTTP server or performing an MCP handshake:
 
 ```bash
-gpt-repo-local catalog
-printf '{}\n' | gpt-repo-local invoke repo_list_roots
+gpt-repo tools catalog
+printf '{}\n' | gpt-repo tools invoke repo_list_roots
 ```
 
 `catalog` and `invoke` emit one JSON document on stdout. `invoke` reads one
@@ -127,13 +130,13 @@ policies remain in force.
 
 ### Native stdio MCP server
 
-Builds also provide `gpt-repo-stdio`, a native stdio MCP adapter for local MCP
+`gpt-repo mcp stdio` (also available as `gpt-repo-stdio`) serves local MCP
 clients such as Codex. It serves the reviewed default tool tier over MCP
 JSON-RPC on stdout and writes diagnostics to stderr, without starting an HTTP
 listener, session manager, or tunnel:
 
 ```bash
-gpt-repo-stdio
+gpt-repo mcp stdio
 # or, without a linked bin:
 node dist/cli/stdio-mcp.js
 ```
@@ -198,7 +201,11 @@ through the whole loop. Specialist tools for transactional patchsets, work
 continuity, or reviewing externally executed agent work are used only when the
 task benefits from them.
 
-Queued external-agent execution is available through the optional [`run-codex-runner`](docs/SETUP.md#run-the-delegation-runner-daemon) local process. ChatGPT and GPT Repo MCP remain authoritative for task scope and review while that runner hands approved Delegation v3 work to the [Codex control plane](../control-plane/README.md) over MCP stdio. The public MCP server and its tools remain free of implementation-agent process ownership; detailed implementation steps live under `docs/plans/`.
+For [remote execution](../docs/cli.md#opt-in-to-remote-execution), the optional
+`gpt-repo runner start` process hands approved Delegation v3 work to the
+[Codex control plane](../control-plane/README.md) over MCP stdio. ChatGPT and
+GPT Repo MCP remain authoritative for task scope and review. The public MCP
+server does not launch implementation agents.
 
 You normally do not need to select tools by name. The connector describes each
 tool to ChatGPT, and the server checks every request independently. See
