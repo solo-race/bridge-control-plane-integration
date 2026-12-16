@@ -1,9 +1,9 @@
-import { readFile } from "node:fs/promises";
-import { realpath } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { configExposureIssue } from "../config/store.js";
 import { CodeIntelligenceConfigSchema, DelegationRunnerConfigSchema, OperationsPolicyConfigSchema, PiProjectIdSchema, WritePolicyConfigSchema, type DelegationRunnerConfig } from "../config/schema.js";
 
 const RepoConfigSchema = z.object({
@@ -38,7 +38,7 @@ export class RootRegistry {
     private readonly delegationRunnerConfig: unknown
   ) {}
 
-  static async fromConfig(config: RepoReaderConfigInput): Promise<RootRegistry> {
+  static async fromConfig(config: RepoReaderConfigInput, configPath = process.env.CODEX_WORKSPACE_BRIDGE_CONFIG): Promise<RootRegistry> {
     const parsed = ConfigSchema.parse(config);
     const repos: RepoConfig[] = [];
     const unified = process.env.CODEX_WORKSPACE_BRIDGE_CONFIG !== undefined;
@@ -64,6 +64,12 @@ export class RootRegistry {
       }
       repos.push({ ...repo, root });
     }
+    if (configPath !== undefined) {
+      const exposure = await configExposureIssue(configPath, repos.map(repo => repo.root));
+      if (exposure) {
+        throw new RepoReaderError("VALIDATION_ERROR", exposure.message, { diagnostics: { reason: exposure.code } });
+      }
+    }
     return new RootRegistry(repos, {
       max_files: parsed.limits.max_files ?? DEFAULT_LIMITS.max_files,
       max_bytes_per_file: parsed.limits.max_bytes_per_file ?? DEFAULT_LIMITS.max_bytes_per_file,
@@ -73,7 +79,7 @@ export class RootRegistry {
 
   static async fromFile(configPath: string): Promise<RootRegistry> {
     const raw = await readFile(configPath, "utf8");
-    return RootRegistry.fromConfig(JSON.parse(raw));
+    return RootRegistry.fromConfig(JSON.parse(raw), configPath);
   }
 
   get delegationRunner(): DelegationRunnerConfig | undefined {

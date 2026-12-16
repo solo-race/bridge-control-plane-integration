@@ -44,6 +44,35 @@ class BridgeConfigTests(unittest.IsolatedAsyncioTestCase):
     def write_config(self) -> None:
         self.path.write_text(json.dumps(self.document), encoding="utf-8")
 
+    def test_config_must_stay_outside_every_grant_including_nonmembers(self) -> None:
+        for repo in self.repos:
+            with self.subTest(repo=repo["repo_id"]):
+                self.path = Path(repo["root"]) / "operator.json"
+                self.write_config()
+                os.environ["CODEX_WORKSPACE_BRIDGE_CONFIG"] = str(self.path)
+                with self.assertRaisesRegex(ValueError, "outside all exposed repositories"):
+                    ServerConfig.load()
+        self.assertFalse((self.home / ".local").exists())
+
+    def test_exposed_config_via_symlinks_is_also_rejected(self) -> None:
+        alias = self.home / "alias"
+        root = self.home / "other"
+        try:
+            alias.symlink_to(root, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows symlink privilege unavailable")
+            raise
+        self.repos[2]["root"] = str(alias)
+        (root / "inside.json").write_text(json.dumps(self.document), encoding="utf-8")
+        (self.home / "in.json").symlink_to(root / "inside.json")
+        (root / "out.json").symlink_to(self.path)
+        for path in (alias / "inside.json", self.home / "in.json", alias / "out.json"):
+            with self.subTest(path=path):
+                os.environ["CODEX_WORKSPACE_BRIDGE_CONFIG"] = str(path)
+                with self.assertRaisesRegex(ValueError, "outside all exposed repositories"):
+                    ServerConfig.load()
+
     def test_only_runner_members_are_bound_instead_of_ambient_projects(self) -> None:
         (self.home / "ambient.json").write_text(json.dumps([{
             "project_id": "old-registry", "root_path": str(self.home / "other"),

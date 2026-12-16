@@ -1,4 +1,4 @@
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
@@ -20,6 +20,20 @@ async function createSandbox(): Promise<string> {
 }
 
 describe("RootRegistry", () => {
+  test.skipIf(process.platform === "win32")("rejects config links into or out of an exposed root", async () => {
+    const root = await createSandbox();
+    const outside = await createSandbox();
+    const document = JSON.stringify({ repos: [{ repo_id: "one", display_name: "One", root }] });
+    for (const [target, link] of [[root, outside], [outside, root]]) {
+      const configPath = join(link, "selected.json");
+      await writeFile(join(target, "operator.json"), document);
+      await symlink(join(target, "operator.json"), configPath);
+      await expect(RootRegistry.fromFile(configPath)).rejects.toMatchObject({
+        code: "VALIDATION_ERROR", diagnostics: { reason: "CONFIG_IN_EXPOSED_ROOT" }
+      });
+    }
+  });
+
   test("rejects ambiguous grants in a shared Bridge configuration", async ({ onTestFinished }) => {
     const root = await createSandbox();
     vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", join(root, "remote.json"));

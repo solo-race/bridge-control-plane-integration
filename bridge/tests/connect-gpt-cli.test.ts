@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test, vi } from "vitest";
@@ -129,6 +129,46 @@ describe("connect-gpt config CLI", () => {
       writes: { enabled: false },
       operations: { enabled: false }
     });
+  });
+
+  test("MCP add never creates its config inside a grant, even below an aliased parent", async ({ onTestFinished }) => {
+    const cwd = await mkdtemp(join(tmpdir(), "gpt-repo-config-boundary-"));
+    onTestFinished(() => rm(cwd, { recursive: true, force: true }));
+    const repo = join(cwd, "repo");
+    const alias = join(cwd, "alias");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    await symlink(repo, alias, "junction");
+    for (const [root, parent, mode] of [[repo, alias, "read"], [alias, repo, "write"]]) {
+      const config = join(parent, "not-created", "config.json");
+      const result = await runCli(["mcp", "add", root, "--config", config, "--mode", mode], cwd);
+      expect(result).toMatchObject({ code: 1, stderr: expect.stringContaining("outside all exposed repositories") });
+      await expect(stat(join(repo, "not-created"))).rejects.toMatchObject({ code: "ENOENT" });
+    }
+    const external = join(cwd, "repo-settings", "nested", "config.json");
+    expect((await runCli(["mcp", "add", repo, "--config", external], cwd)).code).toBe(0);
+  });
+
+  test("an exposed config blocks checks and new grants but still permits revocation", async ({ onTestFinished }) => {
+    const cwd = await mkdtemp(join(tmpdir(), "gpt-repo-config-revoke-"));
+    onTestFinished(() => rm(cwd, { recursive: true, force: true }));
+    const root = join(cwd, "repo");
+    const config = join(root, "operator.json");
+    await mkdir(join(root, ".git"), { recursive: true });
+    await mkdir(join(cwd, "other", ".git"), { recursive: true });
+    await writeDoctorPackageJson(cwd);
+    const original = JSON.stringify({ repos: [{ repo_id: "repo", display_name: "Repo", root, writes: { enabled: true } }] });
+    await writeFile(config, original);
+    const run = (...args: string[]) => runCli([...args, "--config", config], cwd, {
+      ngrokInstalled: async () => true, hasActiveNgrokTunnel: async () => false,
+      isPortInUse: async () => false, isGitWorktreeDirty: async () => false
+    });
+    expect(await run("mcp", "check")).toMatchObject({ code: 1, stderr: expect.stringContaining("CONFIG_IN_EXPOSED_ROOT") });
+    expect(await run("mcp", "doctor")).toMatchObject({ code: 1, stdout: expect.stringContaining("CONFIG_IN_EXPOSED_ROOT") });
+    expect((await run("mcp", "add", "other")).code).toBe(1);
+    expect((await run("runner", "add", "repo", "--enable")).code).toBe(1);
+    await expect(readFile(config, "utf8")).resolves.toBe(original);
+    expect((await run("mcp", "remove", "repo")).code).toBe(0);
+    expect((await run("mcp", "check")).code).toBe(0);
   });
 
   test("supports add/list/remove/check flow", async () => {

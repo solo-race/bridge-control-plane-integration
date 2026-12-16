@@ -86,6 +86,24 @@ describe("runner configuration startup", () => {
     await expectNoArtifacts(sandbox);
   });
 
+  test("refuses shared runner startup if any exposed root contains the config", async ({ onTestFinished }) => {
+    const sandbox = await createSandbox("runner-config-exposure-");
+    const { configPath, executablePath, root } = sandbox;
+    vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", configPath);
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    await writeConfig(sandbox, {
+      repos: [
+        { repo_id: "fixture", display_name: "Member", root, writes: { enabled: true } },
+        { repo_id: "reader", display_name: "Nonmember", root: sandbox.sandbox }
+      ],
+      delegation_runner: { enabled: true, repos: ["fixture"], control_plane: { executable: executablePath } }
+    });
+    expect(await captureConfigError({ configPath })).toMatchObject({
+      code: "RUNNER_CONFIG_INVALID", diagnostics: { field: "config", reason: "config_in_exposed_root" }
+    });
+    await expectNoArtifacts(sandbox);
+  });
+
   test("rejects duplicate worker project overrides only for shared Bridge startup", async ({ onTestFinished }) => {
     const sandbox = await createSandbox("runner-config-project-ids-");
     const { configPath, executablePath, root } = sandbox;

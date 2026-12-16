@@ -102,8 +102,11 @@ does not certify correctness or bypass Bridge's `RESULT.json` and Git review.
 ## Remote access
 
 Only the operator adds roots to MCP. No remote tool can register a path.
-Choose one trusted Bridge config and use it in every process. For example,
-in Bash, set the following in each terminal:
+Keep the active Bridge config **outside every exposed root**, even a read-only
+one. To expose this workspace, use an external config instead of the default
+`bridge/config.local.json`. If an old grant overlaps the config, remove it
+with `mcp remove` or move the config before restarting. For example, set
+the following in every Bash terminal:
 
 ```bash
 export GPT_REPO_CONFIG="$HOME/.config/gpt-repo/config.local.json"

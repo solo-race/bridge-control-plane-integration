@@ -301,7 +301,7 @@ class ServerConfig:
         """Use Bridge runner membership, not deployment-wide project discovery."""
         if not path.is_absolute():
             raise ValueError("CODEX_WORKSPACE_BRIDGE_CONFIG must be absolute.")
-        grants = _bridge_grants(json.loads(path.read_text(encoding="utf-8")))
+        grants = _bridge_grants(json.loads(path.read_text(encoding="utf-8")), path)
         self.bind_projects({project_id: root for project_id, root in grants.values()})
         self.bridge_project_ids = {repo_id: project_id for repo_id, (project_id, _) in grants.items()}
 
@@ -319,7 +319,7 @@ class ServerConfig:
         self.kb_history_projects_root = self.projects_root / "history"
 
 
-def _bridge_grants(document: dict) -> dict[str, tuple[str, Path]]:
+def _bridge_grants(document: dict, config_path: Path) -> dict[str, tuple[str, Path]]:
     """Read only the authorization fields; Bridge owns its full config schema."""
     if not isinstance(document, dict) or not isinstance(document.get("repos"), list):
         raise ValueError("Bridge config requires a repos array.")
@@ -338,6 +338,9 @@ def _bridge_grants(document: dict) -> dict[str, tuple[str, Path]]:
 
     repos = {}
     roots: set[Path] = set()
+    # Include the config's own location as well as its target: Bridge replaces
+    # the selected directory entry on updates, even when it is a symlink.
+    config_locations = (config_path, config_path.resolve(), config_path.parent.resolve())
     for repo in document["repos"]:
         if not isinstance(repo, dict) or not isinstance(repo.get("root"), str):
             raise ValueError("Each Bridge repository requires an absolute root.")
@@ -351,6 +354,8 @@ def _bridge_grants(document: dict) -> dict[str, tuple[str, Path]]:
         if not root.is_absolute() or not root.is_dir():
             raise ValueError("Bridge roots must be absolute directories.")
         canonical = root.resolve()
+        if any(path.is_relative_to(canonical) for path in config_locations):
+            raise ValueError("The Bridge config must be outside all exposed repositories.")
         if canonical in roots:
             raise ValueError("Bridge repository roots must be unique.")
         roots.add(canonical)

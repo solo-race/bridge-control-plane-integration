@@ -6,6 +6,7 @@ import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { CODEX_RUN_DIR, codexRunPaths } from "../services/codex-run-paths.js";
 import { WritePolicy } from "../services/write-policy.js";
 import { RepoReaderConfigSchema, type RepoReaderConfig } from "./schema.js";
+import { configExposureIssue } from "./store.js";
 
 export type ConfigIssue = {
   code: string;
@@ -55,7 +56,7 @@ export function runnerRepoIssue(config: RepoReaderConfig, repoId: string): Confi
   }
 }
 
-export async function validateConfigDocument(document: unknown): Promise<{
+export async function validateConfigDocument(document: unknown, configPath: string): Promise<{
   config?: RepoReaderConfig;
   issues: ConfigIssue[];
   warnings: ConfigWarning[];
@@ -182,6 +183,8 @@ export async function validateConfigDocument(document: unknown): Promise<{
     }
   }
 
+  const exposure = await configExposureIssue(configPath, seenRoots.keys());
+  if (exposure) issues.push(exposure);
   return { config, issues, warnings };
 }
 

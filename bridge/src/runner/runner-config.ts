@@ -129,6 +129,9 @@ async function buildRegistry(config: ValidatedRepoReaderConfig): Promise<RootReg
   try {
     return await RootRegistry.fromConfig(config);
   } catch (error) {
+    if (error instanceof RepoReaderError && error.diagnostics.reason === "CONFIG_IN_EXPOSED_ROOT") {
+      throw invalidConfiguration("config", "config_in_exposed_root");
+    }
     if (error instanceof RepoReaderError && error.code === "UNKNOWN_REPO") {
       throw invalidConfiguration("repos", "unknown_repo");
     }

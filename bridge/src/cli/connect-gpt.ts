@@ -9,6 +9,7 @@ import { DEFAULT_WRITE_POLICY } from "../policies/write-defaults.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { DelegationRunnerRepoIdSchema, RepoReaderConfigSchema, type RepoReaderConfigDocument } from "../config/schema.js";
 import {
+  configExposureIssue,
   loadConfig,
   readConfigDocument,
   resolveConfigPath,
@@ -195,13 +196,12 @@ async function handleAdd(args: string[], configPath: string, io: CliIo): Promise
     throw new CliError(`Remove stale Runner membership with \`gpt-repo runner remove ${inferredId}\` before adding this repository.`);
   }
 
-  const existingRoots = await Promise.all(config.repos.map(async (repo) => ({
-    repo_id: repo.repo_id,
-    root: await canonicalizeForCompare(repo.root)
-  })));
-  if (existingRoots.some((entry) => entry.root === candidateRoot)) {
+  const existingRoots = await Promise.all(config.repos.map(repo => canonicalizeForCompare(repo.root)));
+  if (existingRoots.includes(candidateRoot)) {
     throw new CliError(`Duplicate root: "${candidateRoot}".`);
   }
+  const exposure = await configExposureIssue(configPath, [...existingRoots, candidateRoot]);
+  if (exposure) throw new CliError(exposure.message);
 
   config.repos.push({
     repo_id: inferredId,
@@ -278,7 +278,7 @@ async function readExposureConfig(configPath: string) {
 
 async function handleCheck(configPath: string, io: CliIo): Promise<number> {
   const document = await readConfigDocument(configPath);
-  const result = await validateConfigDocument(document);
+  const result = await validateConfigDocument(document, configPath);
   if (result.issues.length > 0) {
     io.stderr(`FAIL ${result.issues.length} issue(s) found.`);
     for (const issue of result.issues) {
@@ -321,6 +321,9 @@ async function handleRunner(args: string[], configPath: string, io: CliIo): Prom
     : registered ? repoIds : [...repoIds, repoId];
   if (action === "add") {
     DelegationRunnerRepoIdSchema.parse(repoId);
+    const roots = await Promise.all(config.repos.map(repo => canonicalizeForCompare(repo.root)));
+    const exposure = await configExposureIssue(configPath, roots);
+    if (exposure) throw new CliError(exposure.message);
     const projectIssue = runnerProjectIdIssue(config, nextIds);
     if (projectIssue) throw new CliError(projectIssue.message);
     for (const id of enable ? nextIds : [repoId]) {
