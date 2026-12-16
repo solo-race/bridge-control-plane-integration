@@ -1,16 +1,23 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import { EXIT_SERVER_ERROR } from "../src/cli/stdio-mcp.js";
 import { STDIO_SERVER_INSTRUCTIONS } from "../src/instructions.js";
+import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { resolveRunnerStartup } from "../src/runner/runner-config.js";
+import { DelegationRunDiscovery } from "../src/runner/runner-discovery.js";
+import { progressAdmittedRun } from "../src/runner/runner-progress.js";
 import { toolContracts } from "../src/tools/contracts.js";
 import { CANONICAL_TOOL_ORDER, toolRegistry } from "../src/tools/registry.js";
 import { STDIO_TOOL_PROFILE } from "../src/tools/stdio-tool-profile.js";
+import { technicalTaskInput } from "./fixtures/delegation-v3-fixtures.js";
+import { writeV3Result } from "./fixtures/delegation-v3-run-fixture.js";
+import { createFakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
 
 /**
  * The native stdio adapter is exercised through the tsx loader against the
@@ -58,6 +65,7 @@ describe("stdio MCP adapter", () => {
     const specialistSamples = [
       "repo_prepare_patchset",
       "repo_code_index",
+      "repo_prepare_codex_task",
       "repo_agent_runs",
       "repo_write_codex_task"
     ];
@@ -113,6 +121,104 @@ describe("stdio MCP adapter", () => {
     expect(file.path).toBe("README.md");
     expect(file.text).toContain("Fixture repository");
     expect(file.text).not.toContain("Decoy repository");
+  }, SPAWN_TIMEOUT_MS);
+
+  test("adds only the three delegation tools with --enable-delegation", async ({ onTestFinished }) => {
+    const sandbox = await mkdtemp(join(tmpdir(), "gpt-repo-stdio-"));
+    onTestFinished(() => rm(sandbox, { recursive: true, force: true }));
+    const configPath = await writeConfig(sandbox, "config.json", []);
+    const client = await connectStdioServer(configPath, "--enable-delegation");
+    const { tools } = await client.listTools();
+    const delegation = ["repo_prepare_codex_task", "repo_write_codex_task", "repo_agent_runs"];
+    expect(tools.map((tool) => tool.name)).toEqual(
+      toolRegistry.filter((tool) => tool.tier === "default" || delegation.includes(tool.name)).map((tool) => tool.name)
+    );
+    expect(tools.find((tool) => tool.name === "repo_write_codex_task")?.annotations)
+      .toMatchObject({ readOnlyHint: false, destructiveHint: true });
+  }, SPAWN_TIMEOUT_MS);
+
+  test("queues a Pi review and reads the mock worker's report in the same stdio session", async ({ onTestFinished }) => {
+    const sandbox = await realpath(await mkdtemp(join(tmpdir(), "gpt-repo-stdio-pi-")));
+    onTestFinished(() => rm(sandbox, { recursive: true, force: true }));
+    const root = join(sandbox, "repo");
+    await mkdir(join(root, "src"), { recursive: true });
+    await writeFile(join(root, "src/app.ts"), "export const value = 1;\n");
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" });
+    git("init");
+    git("add", "src");
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "initial");
+
+    const plane = await createFakeControlPlane({
+      directory: sandbox, piProject: { id: "mock-pi", cwd: root },
+      statusSequence: ["running", "completed"], recommendedPollAfterSeconds: 0
+    });
+    const configPath = join(sandbox, "config.json");
+    await writeFile(configPath, JSON.stringify({
+      repos: [{
+        repo_id: "fixture", display_name: "Fixture", root, pi_project_id: "mock-pi",
+        writes: { enabled: true, allowed_globs: [".chatgpt/codex-runs/**"] }
+      }],
+      delegation_runner: {
+        enabled: true, repos: ["fixture"], control_plane: { executable: plane.executablePath }
+      }
+    }));
+
+    const client = await connectStdioServer(configPath, "--enable-delegation");
+    const input = technicalTaskInput();
+    const task = {
+      ...input,
+      title: "Read-only Pi review",
+      assignment: "Review src/app.ts and report findings in RESULT.json without editing the source.",
+      starting_points: ["src/app.ts"],
+      authorization_scope: [`.chatgpt/codex-runs/${input.run_id}/RESULT.json`],
+      forbidden_paths: ["src/**"],
+      technical_acceptance_criteria: ["Report findings and leave all source files unchanged."],
+      validation: undefined,
+      runner: { mode: "queued", requested_runner: "pi_rpc" }
+    };
+    const preview = await client.callTool({ name: "repo_prepare_codex_task", arguments: task });
+    const prepared = toolContracts.repo_prepare_codex_task.output.parse(preview.structuredContent);
+    await expect(access(join(root, prepared.manifest_path))).rejects.toMatchObject({ code: "ENOENT" });
+
+    // The MCP host approves the side-effecting write separately from the preview.
+    const write = await client.callTool({
+      name: "repo_write_codex_task", arguments: { ...task, run_id: prepared.run_id }
+    });
+    const written = toolContracts.repo_write_codex_task.output.parse(write.structuredContent);
+    expect(written.run_id).toBe(prepared.run_id);
+    expect(await plane.readLaunches()).toEqual([]);
+
+    const startup = await resolveRunnerStartup({ configPath });
+    if (!startup.enabled) throw new Error(startup.reason);
+    const { registry, settings } = startup;
+    const scan = await new DelegationRunDiscovery({ registry, repoIds: settings.repoIds }).scan();
+    const candidate = scan.repos[0]!.candidates[0]!;
+    expect(candidate).toMatchObject({ kind: "queued", runId: written.run_id });
+    const consumer = new DelegationConsumer({ registry, controlPlane: settings.controlPlane });
+    onTestFinished(() => consumer.close());
+    const summary = "Reviewed src/app.ts: no defects found in the exported constant.";
+    const outcome = await progressAdmittedRun(consumer, candidate, {
+      signal: new AbortController().signal,
+      onIdle: async () => {
+        await writeV3Result(root, candidate.runId, { summary, changed_files: [] });
+      }
+    });
+    expect(outcome).toEqual({ kind: "terminal", status: "completed" });
+    expect((await plane.readCalls())[0]).toMatchObject({ name: "codex_submit_task", args: { runner: "pi_rpc" } });
+
+    const status = await client.callTool({
+      name: "repo_agent_runs", arguments: written.next_tool_payloads!.repo_agent_runs
+    });
+    const { run } = toolContracts.repo_agent_runs.output.parse(status.structuredContent);
+    expect(run).toMatchObject({
+      run_id: written.run_id, effective_status: "completed", result_presence: { result_json: true },
+      status: { runner: "pi_rpc", changed_paths: [] }
+    });
+    const fetched = await client.callTool({
+      name: "repo_fetch_file", arguments: { repo_id: written.repo_id, path: run!.result_json_path }
+    });
+    const report = toolContracts.repo_fetch_file.output.parse(fetched.structuredContent);
+    expect(JSON.parse(report.text)).toMatchObject({ run_id: written.run_id, summary, changed_files: [] });
   }, SPAWN_TIMEOUT_MS);
 
   test("keeps write policy enforcement in force over stdio", async () => {
@@ -266,10 +372,10 @@ describe("stdio MCP adapter", () => {
   }, SPAWN_TIMEOUT_MS);
 });
 
-async function connectStdioServer(configPath: string): Promise<Client> {
+async function connectStdioServer(configPath: string, ...args: string[]): Promise<Client> {
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: STDIO_ARGS,
+    args: [...STDIO_ARGS, ...args],
     env: { ...inheritedEnvironment(), GPT_REPO_CONFIG: configPath },
     stderr: "pipe"
   });

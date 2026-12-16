@@ -2,13 +2,14 @@
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { parseArgs } from "node:util";
 import { STDIO_SERVER_INSTRUCTIONS } from "../instructions.js";
 import { createMcpServer } from "../register.js";
 import { createRuntimeContext, resolveLocalConfigPath } from "../runtime/bootstrap.js";
 import type { RuntimeContext } from "../runtime/context.js";
 import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
-import { STDIO_TOOL_PROFILE } from "../tools/stdio-tool-profile.js";
+import { STDIO_TOOL_PROFILE, STDIO_TOOL_PROFILE_WITH_DELEGATION } from "../tools/stdio-tool-profile.js";
 import { isDirectCliEntry } from "./entrypoint.js";
 
 export const EXIT_SUCCESS = 0;
@@ -40,13 +41,14 @@ export type StdioServerHandle = {
  */
 export async function startStdioServer(
   env: NodeJS.ProcessEnv = process.env,
-  moduleUrl: string = import.meta.url
+  moduleUrl: string = import.meta.url,
+  enableDelegation = false
 ): Promise<StdioServerHandle> {
   const configPath = resolveLocalConfigPath(env, moduleUrl);
   const context = await createRuntimeContext(configPath);
   const server = createMcpServer(context, {
     instructions: STDIO_SERVER_INSTRUCTIONS,
-    tools: STDIO_TOOL_PROFILE
+    tools: enableDelegation ? STDIO_TOOL_PROFILE_WITH_DELEGATION : STDIO_TOOL_PROFILE
   });
   const transport = new StdioServerTransport();
   const reportProtocolError = (error: Error): void => {
@@ -80,10 +82,15 @@ export function waitForStdinEnd(stdin: StdinSource = process.stdin): Promise<voi
 
 export async function main(
   env: NodeJS.ProcessEnv = process.env,
-  moduleUrl: string = import.meta.url
+  moduleUrl: string = import.meta.url,
+  argv = process.argv.slice(2)
 ): Promise<number> {
   try {
-    const { server } = await startStdioServer(env, moduleUrl);
+    const { values } = parseArgs({
+      args: argv,
+      options: { "enable-delegation": { type: "boolean" } }
+    });
+    const { server } = await startStdioServer(env, moduleUrl, values["enable-delegation"]);
     await waitForStdinEnd();
     await server.close();
     return EXIT_SUCCESS;

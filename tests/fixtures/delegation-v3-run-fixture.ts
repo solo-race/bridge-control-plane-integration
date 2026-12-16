@@ -161,6 +161,7 @@ async function writeV3Run(
 }
 
 export type V3ResultOptions = {
+  summary?: string;
   status?: "completed" | "blocked";
   changed_files?: string[];
   blockers?: string[];
@@ -214,7 +215,7 @@ export async function writeV3Result(
     repo_id: manifest.repo_id,
     run_id: manifest.run_id,
     status,
-    summary: status === "completed" ? "Implemented and verified." : "Blocked with structured evidence.",
+    summary: options.summary ?? (status === "completed" ? "Implemented and verified." : "Blocked with structured evidence."),
     changed_files: changedFiles,
     connected_changes: options.connected_changes ?? changedFiles.map((path) => ({
       path,

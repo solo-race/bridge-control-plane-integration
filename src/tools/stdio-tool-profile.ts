@@ -1,15 +1,22 @@
+import type { ToolName } from "./contracts.js";
 import { toolRegistry } from "./registry.js";
 import type { ToolDefinition } from "./tool-definition.js";
 
+const delegationToolNames = new Set<ToolName>([
+  "repo_prepare_codex_task",
+  "repo_write_codex_task",
+  "repo_agent_runs"
+]);
+
 /**
- * Consumer-facing tool exposure profile for the native stdio adapter.
- *
- * This is a filtered view of the canonical registry, not a second registry:
- * the `tier` metadata already owned by each tool definition decides exposure,
- * and order is inherited from `CANONICAL_TOOL_ORDER`. Specialist-package
- * capabilities stay reachable through the MCP HTTP adapter, which registers
- * the full registry and keeps the same policy enforcement.
+ * Preserve canonical order and definitions. Opt in only to task submission
+ * and inspection, not to the entire specialist delegation package.
  */
-export const STDIO_TOOL_PROFILE: readonly ToolDefinition[] = toolRegistry.filter(
-  (tool) => tool.tier === "default"
-);
+function stdioToolProfile(enableDelegation: boolean): readonly ToolDefinition[] {
+  return toolRegistry.filter(
+    (tool) => tool.tier === "default" || (enableDelegation && delegationToolNames.has(tool.name))
+  );
+}
+
+export const STDIO_TOOL_PROFILE = stdioToolProfile(false);
+export const STDIO_TOOL_PROFILE_WITH_DELEGATION = stdioToolProfile(true);

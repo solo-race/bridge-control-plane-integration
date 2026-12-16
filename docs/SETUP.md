@@ -233,6 +233,44 @@ exactly as they do over HTTP. See
 [Inspect exact schemas](TOOL_SURFACE.md#inspect-exact-schemas) for the full
 client configuration and schema discovery.
 
+### Local Pi review from SpineCodex
+
+For local delegation, use `gpt-repo-stdio --enable-delegation`, or change
+the client example above to:
+
+```json
+{
+  "command": "node",
+  "args": ["/opt/bridge/dist/cli/stdio-mcp.js", "--enable-delegation"],
+  "env": { "GPT_REPO_CONFIG": "/opt/bridge/config.local.json" }
+}
+```
+
+Use the **same absolute config file** as `run-codex-runner --config
+/opt/bridge/config.local.json`. [Enable the runner](#run-the-delegation-runner-daemon)
+for the same repo ID and checkout and [configure Pi](#queue-a-new-pi-task).
+Even a read-only review needs writes for task artifacts under
+`.chatgpt/codex-runs/`. Stdio uses that existing queue; only the separate
+runner and Control Plane execute work. The flag adds just
+`repo_prepare_codex_task`, `repo_write_codex_task`, and `repo_agent_runs`
+to the default tools. It grants no permissions.
+
+Ubuntu acceptance, in one SpineCodex session:
+
+1. Stop the HTTP bridge and tunnel. Leave the local runner and Control Plane
+   worker running. Connect over stdio and check the three additional tools.
+2. Preview a new review with `repo_prepare_codex_task` and
+   `"runner":{"mode":"queued","requested_runner":"pi_rpc"}`. Name the files to
+   inspect, forbid source edits, and authorize only the run's `RESULT.json`
+   for the review findings. After host approval, submit the same task and
+   previewed `run_id` with `repo_write_codex_task`.
+3. Poll `repo_agent_runs` using the returned payload. Check
+   `run.status.runner` is `pi_rpc`, `run.effective_status` is `completed`, and
+   `run.result_presence.result_json` is true. Call the default `repo_fetch_file`
+   with the same `repo_id` and `path: run.result_json_path`. Return the actual
+   findings in that session and verify the run ID and no source changes.
+   A task ID or completion status alone is not a pass.
+
 ## Run The Delegation Runner Daemon
 
 The optional `run-codex-runner` executable progresses approved Delegation v3
@@ -350,8 +388,9 @@ In the normal `repo_write_codex_task` payload for `repo_id: "my-repo"`, set:
 Omit model options to keep Pi defaults. To override, add `provider` and
 `model_id` together, and/or `thinking_level` by itself. Pi supports new tasks
 only through Bridge and never falls back to Codex. Use `repo_agent_runs` with
-the returned `run_id` to check execution and `repo_codex_review` to inspect the
-validated `RESULT.json`; upstream completion alone is not acceptance.
+the returned `run_id` to check execution. Use `repo_codex_review` over HTTP
+to inspect the validated `RESULT.json`, or [read the report over stdio](#local-pi-review-from-spinecodex);
+upstream completion alone is not acceptance.
 
 ### Manage Runner repositories
 

@@ -509,7 +509,9 @@ running server, which is the authority for the reachable surface. See
 for the minimal client configuration.
 
 The built package also declares the `gpt-repo-stdio` bin for that entrypoint.
-The stdio adapter registers the reviewed default tier, while the
+The stdio adapter registers the reviewed default tier, optionally adding
+[three delegation tools](SETUP.md#local-pi-review-from-spinecodex) with
+`--enable-delegation`, while the
 HTTP adapter registers the full registry; schemas are identical either way
 because both adapters register the same canonical contracts. Configuration is
 process bootstrap state supplied by the launching client through the

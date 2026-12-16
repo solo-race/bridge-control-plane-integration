@@ -26,8 +26,8 @@ path.
   configuration at bootstrap, builds the server over the registry, and attaches
   a stdio transport; it starts no HTTP listener, session manager, or tunnel path.
 - `src/tools/stdio-tool-profile.ts` is a filtered view of the canonical registry
-  for stdio consumers, selected by existing `tier` metadata. It is not a second
-  registry or manifest.
+  for stdio consumers, selected by existing `tier` metadata and an optional
+  three-tool delegation allowlist. It is not a second registry or manifest.
 - `src/instructions.ts` contains the server-wide MCP instructions for cross-tool
   workflows and the compact stdio cross-tool invariants.
 - `src/register.ts` creates the MCP server and registers the tool set an adapter
@@ -67,15 +67,15 @@ contracts -> registry -+-> MCP registration -> HTTP/MCP transport
                                 handlers -> services -> policies
 ```
 
-The HTTP adapter registers the complete surface; the native stdio adapter
-registers the reviewed default tier of the same registry. Both read the same
-contracts, handlers, policy services, and result envelopes.
+The HTTP and stdio adapters share contracts, handlers, policy services, and
+result envelopes.
 
 Contracts define schemas. `toolContracts` assigns exactly one input and output contract to each tool and supplies the derived `ToolName` type. Package modules assign title, annotation, package, tier, optional capability requirements, and handler exactly once. The central registry rejects duplicate or missing definitions and restores the canonical public order before registration. `define-tool` is the only layer that turns Zod objects into MCP SDK `inputSchema` and `outputSchema` shapes. Package handlers resolve approved repos and call services.
 
 The HTTP runtime registers the complete 47-tool surface. The native stdio
-adapter registers the 24-tool default tier of that same registry; specialist
-tools remain reachable through the HTTP adapter and `gpt-repo-local`. The
+adapter registers the 24-tool default tier of that same registry, plus three
+tools only with [`--enable-delegation`](SETUP.md#local-pi-review-from-spinecodex).
+Other specialist tools remain available through HTTP and `gpt-repo-local`. The
 registry keeps each definition unique, preserves a stable public order, and
 rejects missing or duplicate definitions. Package and tier metadata organize
 implementation code; they are not additional user-facing tools or permissions.
