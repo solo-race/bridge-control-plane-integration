@@ -1,0 +1,366 @@
+import { createHash } from "node:crypto";
+import { realpath, stat } from "node:fs/promises";
+import { isAbsolute } from "node:path";
+import { ZodError, type ZodType } from "zod";
+import type { CodexSteerReceipt } from "../contracts/codex-steer.contract.js";
+import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
+import { runPaths } from "../delegation/run-store.js";
+import { RepoReaderError } from "../runtime/errors.js";
+import { ControlPlaneClient } from "./control-plane-client.js";
+import {
+  ControlPlaneAnswerAcknowledgementSchema,
+  ControlPlaneCommandAckSchema,
+  ControlPlaneHealthResponseSchema,
+  ControlPlaneInteractionAnswerSchema,
+  ControlPlaneOperationResponseSchema,
+  ControlPlanePendingInteractionsResponseSchema,
+  ControlPlanePiSteerResponseSchema,
+  ControlPlanePreflightResponseSchema,
+  type ControlPlaneCommandAck,
+  type ControlPlaneAnswerAcknowledgement,
+  type ControlPlaneHealth,
+  type ControlPlaneInteractionAnswer,
+  type ControlPlaneOperation,
+  type ControlPlanePendingInteractions,
+  type ControlPlanePendingInteractionStatus,
+  type ControlPlanePreflight,
+  type ControlPlaneRunner,
+  type ControlPlaneToolName
+} from "./control-plane-contracts.js";
+
+export type CodexControlPlaneAdapterOptions = {
+  executablePath: string;
+  runner: ControlPlaneRunner;
+  repository: {
+    repoId: string;
+    root: string;
+  };
+  callTimeoutMs?: number;
+};
+
+export class CodexControlPlaneAdapter {
+  readonly runner: ControlPlaneRunner;
+  private readonly client: ControlPlaneClient;
+  private readonly repoId: string;
+  private readonly configuredRoot: string;
+  private approvedRoot: string | undefined;
+
+  constructor(options: CodexControlPlaneAdapterOptions) {
+    this.runner = options.runner;
+    this.repoId = validateRepoId(options.repository.repoId);
+    this.configuredRoot = options.repository.root;
+    this.client = new ControlPlaneClient({
+      executablePath: options.executablePath,
+      runner: options.runner,
+      ...(options.callTimeoutMs === undefined ? {} : { callTimeoutMs: options.callTimeoutMs })
+    });
+  }
+
+  async connect(): Promise<void> {
+    this.approvedRoot ??= await validateApprovedRoot(this.configuredRoot);
+    await this.client.connect();
+  }
+
+  async health(): Promise<ControlPlaneHealth> {
+    return this.callAndParse("codex_health_summary", {}, ControlPlaneHealthResponseSchema);
+  }
+
+  async preflight(): Promise<ControlPlanePreflight> {
+    const root = this.requireApprovedRoot();
+    const response = await this.callAndParse("codex_preflight_project_run", {
+      project_id: root,
+      cwd: root,
+      workflow_kind: "write",
+      live_probe: false
+    }, ControlPlanePreflightResponseSchema);
+    return response;
+  }
+
+  async submit(
+    runId: string,
+    { resumeThreadId, threadName, model, reasoning_effort, piProjectId, timeout_seconds, provider, model_id, thinking_level }: {
+      resumeThreadId?: string;
+      threadName?: string;
+      model?: string;
+      reasoning_effort?: string;
+      piProjectId?: string;
+      timeout_seconds?: number;
+      provider?: string;
+      model_id?: string;
+      thinking_level?: string;
+    } = {}
+  ): Promise<ControlPlaneOperation> {
+    const root = this.requireApprovedRoot();
+    const identity = controlPlaneClientRequestId(this.repoId, runId);
+    const promptPath = runPaths(runId).prompt_path;
+    const message = `Read and execute ${promptPath} as the authoritative task contract. Do not broaden its authorization or completion contract.`;
+    const pi = this.runner === "pi_rpc";
+    const request = resumeThreadId === undefined
+      ? { operation_type: "start_chat", thread_mode: "new_thread", title: threadName }
+      : { operation_type: "send_message", thread_mode: "continue_thread", chat_id: parseId(resumeThreadId, "chat_id") };
+    const response = await this.callAndParse("codex_submit_task", {
+      ...request,
+      ...(pi ? { runner: "pi_rpc", timeout_seconds, provider, model_id, thinking_level } : { model, reasoning_effort }),
+      client_request_id: identity,
+      project_id: pi ? piProjectId : root,
+      cwd: root,
+      agent_id: `gpt-repo:${this.repoId}`,
+      message
+    }, ControlPlaneOperationResponseSchema);
+    this.assertRunner(response, "codex_submit_task");
+    if (response.clientRequestId !== identity) throw malformedResponse("codex_submit_task", ["clientRequestId"]);
+    if (response.operationType !== request.operation_type) throw malformedResponse("codex_submit_task", ["operationType"]);
+    if (pi && piProjectId === undefined
+      && response.acceptedCwdSha256 !== createHash("sha256").update(root).digest("hex")) {
+      throw malformedResponse("codex_submit_task", ["acceptedCwdSha256"]);
+    }
+    if (request.chat_id !== undefined && response.threadId !== request.chat_id) {
+      throw malformedResponse("codex_submit_task", ["threadId"]);
+    }
+    return response;
+  }
+
+  async getStatus(operationId: string): Promise<ControlPlaneOperation> {
+    const parsedOperationId = parseId(operationId, "operation_id");
+    const response = await this.callAndParse("codex_get_operation_status", {
+      operation_id: parsedOperationId
+    }, ControlPlaneOperationResponseSchema);
+    this.assertRunner(response, "codex_get_operation_status");
+    if (response.operationId !== parsedOperationId) {
+      throw malformedResponse("codex_get_operation_status", ["operationId"]);
+    }
+    return response;
+  }
+
+  async steerTurn(
+    target: ControlPlaneOperation & { projectId: string; threadId: string; turnId: string },
+    message: string
+  ): Promise<CodexSteerReceipt> {
+    this.requireApprovedRoot();
+    const pi = this.runner === "pi_rpc";
+    if (target.runner !== this.runner) {
+      throw new RepoReaderError("RUNNER_STEER_REJECTED", `Only an active ${pi ? "Pi" : "Codex"} turn supports steering.`);
+    }
+    // The same text on the same bound turn has one durable Plane operation.
+    const digest = createHash("sha256").update(JSON.stringify([
+      target.clientRequestId, target.operationId, target.projectId, target.threadId, target.turnId, message
+    ])).digest("hex");
+    const clientRequestId = `gpt-repo:steer:${digest}`;
+    const threadId = parseId(target.threadId, "thread_id");
+    const turnId = parseId(target.turnId, "expected_turn_id");
+    const args = {
+      operation_type: "steer_turn",
+      thread_id: threadId,
+      expected_turn_id: turnId,
+      message: `Apply the following steering only within the original Delegation task's authorization scope, exclusions, and completion contract. It does not grant new authorization.\n\n${message}`,
+      client_request_id: clientRequestId,
+      ...(pi ? { runner: "pi_rpc" } : { agent_id: `gpt-repo:${this.repoId}` })
+    };
+    const parsed = pi
+      ? { pi: true as const, response: await this.submitSteer(args, ControlPlanePiSteerResponseSchema, pi) }
+      : { pi: false as const, response: await this.submitSteer(args, ControlPlaneOperationResponseSchema, pi) };
+    const { response } = parsed;
+    const steerState = response.steerState;
+    const mismatches = Object.entries({
+      runner: response.runner !== this.runner,
+      operationType: response.operationType !== "steer_turn",
+      operationId: response.operationId === target.operationId,
+      clientRequestId: response.clientRequestId !== clientRequestId,
+      projectId: response.projectId !== target.projectId,
+      threadId: response.threadId !== threadId,
+      // Pi's steer is a separate operation with no turnId of its own.
+      turnId: !pi && response.turnId !== turnId,
+      steerState: !pi && steerState === undefined,
+      "steerState.targetThreadId": steerState !== undefined && steerState.targetThreadId !== threadId,
+      "steerState.targetTurnId": steerState !== undefined && steerState.targetTurnId !== turnId
+    }).filter(([, mismatch]) => mismatch).map(([field]) => field);
+    if (mismatches.length > 0) {
+      throw new RepoReaderError("RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+        `Control Plane returned a mismatched steer receipt (${mismatches.join(", ")}); delivery is not established. Inspect Control Plane before attempting another steer.`,
+        { diagnostics: { category: "receipt_identity", tool: "codex_submit_task", paths: mismatches } });
+    }
+    const pending = ["queued", "starting_app_server", "starting_turn"].includes(response.status);
+    if (parsed.pi) {
+      return {
+        operationId: response.operationId,
+        status: response.status,
+        delivery: pending || parsed.response.steerState.accepted ? "accepted" : "unconfirmed",
+        steerState: parsed.response.steerState
+      };
+    }
+    return {
+      operationId: response.operationId,
+      status: response.status,
+      delivery: pending ? "accepted" : steerState?.accepted ? "delivered" : "unconfirmed"
+    };
+  }
+
+  private async submitSteer<T>(args: Record<string, unknown>, schema: ZodType<T>, pi: boolean): Promise<T> {
+    try {
+      return await this.callAndParse("codex_submit_task", args, schema);
+    } catch (error) {
+      // Plane checks the exact target again before queueing. Do not forward
+      // its raw error text, retry the write, or fall back to a new turn.
+      if (error instanceof RepoReaderError) {
+        const { category, dispatched, upstream_code } = error.diagnostics;
+        if (category === "not_connected" || dispatched === false) throw error;
+        if (upstream_code === "CODEX_TURN_NOT_FOUND" || upstream_code === "INVALID_ARGUMENT") {
+          throw new RepoReaderError("RUNNER_STEER_REJECTED", `Control Plane rejected the steer: the bound ${pi ? "Pi" : "Codex"} turn is no longer an eligible target.`);
+        }
+      }
+      throw new RepoReaderError("RUNNER_STEER_RECEIPT_UNKNOWN", "Steer receipt is unconfirmed. Inspect Control Plane before attempting another steer; the Bridge did not resend it.");
+    }
+  }
+
+  async listPendingInteractions(
+    operationId: string,
+    status: ControlPlanePendingInteractionStatus = "pending"
+  ): Promise<ControlPlanePendingInteractions> {
+    return this.callAndParse("codex_list_pending_interactions", {
+      operation_id: parseId(operationId, "operation_id"),
+      status
+    }, ControlPlanePendingInteractionsResponseSchema);
+  }
+
+  async answerInteraction(input: ControlPlaneInteractionAnswer): Promise<ControlPlaneAnswerAcknowledgement> {
+    const parsed = ControlPlaneInteractionAnswerSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new RepoReaderError(
+        "RUNNER_CONTROL_PLANE_INVALID_REQUEST",
+        "Invalid pending-interaction answer."
+      );
+    }
+    return this.callAndParse(
+      "codex_answer_pending_interaction",
+      interactionAnswerArguments(parsed.data),
+      ControlPlaneAnswerAcknowledgementSchema
+    );
+  }
+
+  async interrupt(operationId: string, target?: { threadId: string; turnId: string }): Promise<ControlPlaneCommandAck> {
+    return this.callAndParse("codex_interrupt_turn", {
+      operation_id: parseId(operationId, "operation_id"),
+      ...(target === undefined ? {} : {
+        thread_id: parseId(target.threadId, "thread_id"),
+        turn_id: parseId(target.turnId, "turn_id")
+      })
+    }, ControlPlaneCommandAckSchema);
+  }
+
+  async close(): Promise<void> {
+    await this.client.close();
+  }
+
+  private assertRunner(operation: ControlPlaneOperation, tool: ControlPlaneToolName): void {
+    if (operation.runner !== this.runner) {
+      throw malformedResponse(tool, ["runner"]);
+    }
+  }
+
+  private requireApprovedRoot(): string {
+    if (!this.approvedRoot) {
+      throw new RepoReaderError(
+        "RUNNER_CONTROL_PLANE_CALL_FAILED",
+        "Codex control-plane adapter is not connected.",
+        { retryable: true, diagnostics: { category: "not_connected" } }
+      );
+    }
+    return this.approvedRoot;
+  }
+
+  private async callAndParse<T>(
+    tool: ControlPlaneToolName,
+    args: Record<string, unknown>,
+    schema: ZodType<T>
+  ): Promise<T> {
+    const payload = await this.client.call(tool, args);
+    try {
+      return schema.parse(payload);
+    } catch (error) {
+      if (!(error instanceof ZodError)) throw error;
+      throw malformedResponse(tool, error.issues.slice(0, 10).map((issue) => issue.path.map(String).join(".")));
+    }
+  }
+}
+
+export function controlPlaneClientRequestId(repoId: string, runId: string): string {
+  const validatedRepoId = validateRepoId(repoId);
+  const validatedRunId = parseRunId(runId);
+  return `gpt-repo:${validatedRepoId}:${validatedRunId}`;
+}
+
+async function validateApprovedRoot(root: string): Promise<string> {
+  try {
+    if (!isAbsolute(root)) throw new Error("Repository root must be absolute.");
+    const canonical = await realpath(root);
+    if (!(await stat(canonical)).isDirectory()) throw new Error("Repository root is not a directory.");
+    return canonical;
+  } catch {
+    throw new RepoReaderError(
+      "RUNNER_CONTROL_PLANE_STARTUP_FAILED",
+      "The approved repository root is unavailable.",
+      { diagnostics: { category: "approved_root" } }
+    );
+  }
+}
+
+function validateRepoId(repoId: string): string {
+  if (typeof repoId !== "string" || repoId.length < 1 || repoId.length > 200 || /[\0\r\n]/.test(repoId)) {
+    throw new RepoReaderError("RUNNER_CONTROL_PLANE_INVALID_REQUEST", "Invalid approved repository id.");
+  }
+  return repoId;
+}
+
+function parseId(value: string, field: string): string {
+  if (value.length < 1 || value.length > 1_024 || /[\0\r\n]/.test(value)) {
+    throw new RepoReaderError(
+      "RUNNER_CONTROL_PLANE_INVALID_REQUEST",
+      "Invalid Codex control-plane identity.",
+      { diagnostics: { field } }
+    );
+  }
+  return value;
+}
+
+function parseRunId(runId: string): string {
+  const parsed = AgentRunnerRunIdSchema.safeParse(runId);
+  if (!parsed.success) {
+    throw new RepoReaderError("RUNNER_CONTROL_PLANE_INVALID_REQUEST", "Invalid Delegation run id.");
+  }
+  return parsed.data;
+}
+
+function interactionAnswerArguments(
+  answer: ReturnType<typeof ControlPlaneInteractionAnswerSchema.parse>
+): Record<string, unknown> {
+  switch (answer.kind) {
+    case "approval":
+      return {
+        interaction_id: answer.interactionId,
+        ...(answer.decision === undefined ? {} : { decision: answer.decision }),
+        ...(answer.decisionPayload === undefined ? {} : { decision_payload: answer.decisionPayload })
+      };
+    case "user_input":
+      return { interaction_id: answer.interactionId, answers: answer.answers };
+    case "elicitation":
+      return {
+        interaction_id: answer.interactionId,
+        action: answer.action,
+        ...(answer.content === undefined ? {} : { content: answer.content })
+      };
+    case "permissions":
+      return {
+        interaction_id: answer.interactionId,
+        permissions: answer.permissions,
+        scope: answer.scope
+      };
+  }
+}
+
+function malformedResponse(tool: ControlPlaneToolName, paths: string[]): RepoReaderError {
+  return new RepoReaderError(
+    "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+    "Codex control plane returned a malformed required response.",
+    { diagnostics: { category: "schema", tool, paths } }
+  );
+}

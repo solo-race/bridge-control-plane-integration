@@ -1,0 +1,81 @@
+{
+  "name": "gpt-repo-mcp",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Read-mostly MCP server for controlled ChatGPT access to approved local repositories with opt-in safe file and git operations.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CAHN91/gpt-repo-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/CAHN91/gpt-repo-mcp/issues"
+  },
+  "homepage": "https://github.com/CAHN91/gpt-repo-mcp#readme",
+  "keywords": [
+    "mcp",
+    "chatgpt",
+    "developer-tools",
+    "repository",
+    "local-first"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "main": "dist/server.js",
+  "bin": {
+    "gpt-repo": "dist/cli/connect-gpt.js",
+    "connect-gpt": "dist/cli/connect-gpt.js",
+    "gpt-repo-local": "dist/cli/local-tool.js",
+    "gpt-repo-stdio": "dist/cli/stdio-mcp.js",
+    "run-codex-task": "dist/cli/run-codex-task.js",
+    "run-codex-cancel": "dist/cli/run-codex-cancel.js",
+    "run-codex-runner": "dist/runner/main.js"
+  },
+  "scripts": {
+    "dev": "tsx src/server.ts",
+    "mcp": "GPT_REPO_CONFIG=./config.local.json PORT=8787 pnpm run dev",
+    "tunnel": "ngrok http 8787 --log=stdout",
+    "connect": "node scripts/connect-dev.mjs",
+    "connect:cloudflare": "node scripts/connect-cloudflare.mjs",
+    "connect:secure": "node scripts/connect-secure.mjs",
+    "add": "node dist/cli/connect-gpt.js add",
+    "remove": "node dist/cli/connect-gpt.js remove",
+    "list": "node dist/cli/connect-gpt.js list",
+    "check:config": "node dist/cli/connect-gpt.js check",
+    "doctor": "pnpm run build && node dist/cli/connect-gpt.js doctor",
+    "build": "tsup src/server.ts --format esm --dts --clean --external typescript && tsup src/cli/connect-gpt.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/local-tool.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/stdio-mcp.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/run-codex-task.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/run-codex-cancel.ts --format esm --out-dir dist/cli --external typescript && tsup src/runner/main.ts --format esm --out-dir dist/runner --external typescript",
+    "prepack": "pnpm run build",
+    "start": "node dist/server.js",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "check:public": "node scripts/check-public.mjs",
+    "security:scan": "node scripts/oss-security-scan.mjs",
+    "test": "vitest run",
+    "verify:dist": "pnpm run build && node scripts/smoke-dist-server.mjs && node scripts/smoke-dist-local.mjs && node scripts/smoke-dist-stdio.mjs && node scripts/smoke-dist-run-codex-task.mjs && node scripts/smoke-dist-run-codex-cancel.mjs && node scripts/smoke-dist-run-codex-runner.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/server": "2.4.0",
+    "express": "^5.1.0",
+    "ignore": "^7.0.5",
+    "typescript": "^5.9.3",
+    "zod": "^4.1.12"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.1",
+    "@types/express": "^5.0.5",
+    "@types/node": "^24.10.1",
+    "eslint": "^9.39.1",
+    "tsup": "^8.5.1",
+    "tsx": "^4.20.6",
+    "typescript-eslint": "^8.48.0",
+    "vitest": "^4.0.14"
+  },
+  "overrides": {
+    "@hono/node-server": "2.0.12"
+  },
+  "packageManager": "pnpm@12.10.1"
+}

@@ -1,0 +1,40 @@
+import process from "node:process";
+
+function resolvePlatformCommand(
+  { executable, args, windowsCommandLine },
+  { platform = process.platform, comSpec = process.env.ComSpec } = {}
+) {
+  if (platform === "win32") {
+    return {
+      command: comSpec || "cmd.exe",
+      args: ["/d", "/s", "/c", windowsCommandLine]
+    };
+  }
+
+  return {
+    command: executable,
+    args
+  };
+}
+
+export function resolvePnpmDevCommand(runtime) {
+  return resolvePlatformCommand(
+    {
+      executable: "pnpm",
+      args: ["run", "dev"],
+      windowsCommandLine: "pnpm run dev"
+    },
+    runtime
+  );
+}
+
+export function resolveNgrokTunnelCommand(port, runtime) {
+  return resolvePlatformCommand(
+    {
+      executable: "ngrok",
+      args: ["http", port, "--log=stdout"],
+      windowsCommandLine: `ngrok http ${port} --log=stdout`
+    },
+    runtime
+  );
+}

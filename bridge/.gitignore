@@ -1,0 +1,55 @@
+# Local GPT Repo MCP artifacts
+.chatgpt/
+.chatgpt/backups/
+.chatgpt/operations/*.json
+.chatgpt/handoffs/*.local.md
+.chatgpt/backlog/*.local.md
+.codex/
+
+# Codex local config
+.codex/config.toml
+
+# Dependencies
+node_modules/
+
+# Build and coverage output
+dist/
+coverage/
+.nyc_output/
+
+# TypeScript and bundler caches
+*.tsbuildinfo
+.turbo/
+.vite/
+.cache/
+
+# Test artifacts
+test-results/
+playwright-report/
+
+# Environment and local config
+.env
+.env.*
+!.env.example
+config.local.json
+*.local.json
+*.local.json.*
+secrets*
+*secrets
+
+# OS and editor files
+.DS_Store
+**/.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# JavaScript runtime logs
+.runtime/
+
+# Temporary files
+.tmp/
+
+# Local workspace files
+docs/plans-local-runtime/gpt-repo-mcp-local-runtime.code-workspace

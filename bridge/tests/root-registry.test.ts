@@ -1,0 +1,73 @@
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, test } from "vitest";
+import { ZodError } from "zod";
+import { DEFAULT_LIMITS } from "../src/policies/limits.js";
+import { RootRegistry } from "../src/services/root-registry.js";
+
+const sandboxes: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(sandboxes.map((sandbox) => rm(sandbox, { recursive: true, force: true })));
+  sandboxes.length = 0;
+});
+
+async function createSandbox(): Promise<string> {
+  const sandbox = await mkdtemp(join(tmpdir(), "gpt-repo-root-registry-"));
+  sandboxes.push(sandbox);
+  return sandbox;
+}
+
+describe("RootRegistry", () => {
+  test("resolves a valid root and preserves repository metadata and limits", async () => {
+    const root = await createSandbox();
+    const repo = { repo_id: "valid", display_name: "Valid repository", root };
+    const registry = await RootRegistry.fromConfig({
+      repos: [repo],
+      limits: { max_files: 7 }
+    });
+
+    const resolvedRepo = { ...repo, root: await realpath(root) };
+    expect(registry.list()).toEqual([resolvedRepo]);
+    expect(registry.get(repo.repo_id)).toEqual(resolvedRepo);
+    expect(registry.limits).toEqual({
+      max_files: 7,
+      max_bytes_per_file: DEFAULT_LIMITS.max_bytes_per_file,
+      max_total_bytes: DEFAULT_LIMITS.max_total_bytes
+    });
+  });
+
+  test("rejects an invalid root with repository identity, guidance, and the original cause", async () => {
+    const sandbox = await createSandbox();
+    const root = join(sandbox, "missing-root");
+    const error = await RootRegistry.fromConfig({
+      repos: [
+        { repo_id: "valid", display_name: "Valid repository", root: sandbox },
+        { repo_id: "unavailable", display_name: "Unavailable repository", root },
+        { repo_id: "later", display_name: "Later repository", root: join(sandbox, "later-missing") }
+      ]
+    }).catch((error: unknown) => error);
+
+    expect(error).toBeInstanceOf(Error);
+    if (!(error instanceof Error)) {
+      throw new Error("Expected root resolution to fail");
+    }
+    expect(error.message).toContain('repo_id="unavailable"');
+    expect(error.message).toContain('display_name="Unavailable repository"');
+    expect(error.message).toContain(`root="${root}"`);
+    expect(error.message).not.toContain('repo_id="later"');
+    expect(error.message).toContain("configured root path exists and is accessible");
+    expect(error.message).toContain("WSL and the referenced distribution are running and accessible");
+    expect(error.cause).toBeInstanceOf(Error);
+    expect(error.cause).toMatchObject({ code: "ENOENT", syscall: "realpath", path: root });
+    expect(error.message).toContain((error.cause as Error).message);
+  });
+
+  test("preserves schema errors before attempting root resolution", async () => {
+    const sandbox = await createSandbox();
+    await expect(RootRegistry.fromConfig({
+      repos: [{ repo_id: "", display_name: "Invalid configuration", root: join(sandbox, "missing-root") }]
+    })).rejects.toBeInstanceOf(ZodError);
+  });
+});

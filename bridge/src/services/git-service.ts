@@ -1,0 +1,316 @@
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { lstat, readlink, realpath } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { DEFAULT_LIMITS } from "../policies/limits.js";
+import { delegationControlArtifactGitExcludes, isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
+import { isNotFoundError } from "../runtime/fs-helpers.js";
+import { validateRepoPath } from "./path-sandbox.js";
+import { runGitBounded } from "./git-exec.js";
+
+const STATUS_LIMIT = 16 * 1024 * 1024;
+const SMALL_GIT_LIMIT = 1024 * 1024;
+
+export type GitPathState = {
+  path: string;
+  exists: boolean;
+  kind: "file" | "symlink" | "missing" | "other";
+  head_blob_sha256?: string;
+  content_sha256: string;
+  index_sha256?: string;
+  executable?: boolean;
+};
+
+export class GitService {
+  constructor(private readonly root: string) {}
+
+  async status() {
+    const [branch, headSha, porcelain] = await Promise.all([
+      this.gitText(["rev-parse", "--abbrev-ref", "HEAD"], SMALL_GIT_LIMIT),
+      this.gitText(["rev-parse", "HEAD"], SMALL_GIT_LIMIT),
+      this.gitText(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", ".", ...delegationControlArtifactGitExcludes()], STATUS_LIMIT)
+    ]);
+    const files = parseStatus(porcelain)
+      .filter((file) => !isDelegationControlArtifact(file.path) && !isDelegationControlArtifact(file.original_path ?? ""));
+    const counts: Record<string, number> = {};
+    for (const file of files) {
+      const key = `${file.index}${file.worktree}`.trim() || "clean";
+      counts[key] = (counts[key] ?? 0) + 1;
+    }
+    return { branch: branch.trim(), head_sha: headSha.trim(), clean: files.length === 0, files, counts };
+  }
+
+  async diff(options: {
+    base?: string;
+    compare?: string;
+    staged?: boolean;
+    unstaged?: boolean;
+    paths?: string[];
+    max_bytes?: number;
+    context_lines?: number;
+    max_files?: number;
+  }) {
+    const requestedPaths = options.paths?.map(validateRepoPath);
+    const candidatePaths = requestedPaths ?? await this.diffPathNames(options);
+    const totalFileCount = candidatePaths.length;
+    const selectedPaths = options.max_files ? candidatePaths.slice(0, options.max_files) : candidatePaths;
+    const fileLimitTruncated = selectedPaths.length < totalFileCount;
+    if (selectedPaths.length === 0) {
+      return {
+        base: options.base, compare: options.compare, staged: options.staged, unstaged: options.unstaged,
+        files: [], total_file_count: totalFileCount, truncated: fileLimitTruncated,
+        truncation_reason: fileLimitTruncated ? "max_files" as const : undefined,
+        warnings: fileLimitTruncated ? [`Diff limited to ${selectedPaths.length} of ${totalFileCount} changed paths by max_files.`] : []
+      };
+    }
+    const args = this.diffArgs(options, false);
+    if (requestedPaths || fileLimitTruncated) {
+      const expandedPaths = await this.expandRenamePaths(selectedPaths);
+      args.push("--", ...expandedPaths);
+    } else {
+      args.push("--", ".", ...delegationControlArtifactGitExcludes());
+    }
+    const maxBytes = Math.min(options.max_bytes ?? DEFAULT_LIMITS.max_diff_bytes, DEFAULT_LIMITS.max_diff_bytes);
+    const result = await runGitBounded({
+      root: this.root,
+      args,
+      max_stdout_bytes: maxBytes,
+      allow_stdout_truncation: true
+    });
+    const files = parseDiff(result.stdout).filter(
+      (file) => !isDelegationControlArtifact(file.path) && !isDelegationControlArtifact(file.original_path ?? "")
+    );
+    const truncated = fileLimitTruncated || result.stdout_truncated;
+    const reasons = [fileLimitTruncated ? "max_files" : undefined, result.stdout_truncated ? "max_bytes" : undefined].filter(Boolean);
+    return {
+      base: options.base,
+      compare: options.compare,
+      staged: options.staged,
+      unstaged: options.unstaged,
+      files,
+      total_file_count: totalFileCount,
+      truncated,
+      truncation_reason: reasons.length === 0 ? undefined : reasons.join("+") as "max_files" | "max_bytes" | "max_files+max_bytes",
+      warnings: [
+        ...(fileLimitTruncated ? [`Diff limited to ${selectedPaths.length} of ${totalFileCount} changed paths by max_files.`] : []),
+        ...(result.stdout_truncated ? [`Diff content truncated by max_bytes (${maxBytes}); Git completed successfully.`] : [])
+      ]
+    };
+  }
+
+  async pathStates(paths: readonly string[], includeIndex = false): Promise<GitPathState[]> {
+    const normalized = [...new Set(paths.map(validateRepoPath))].sort((a, b) => a.localeCompare(b));
+    if (normalized.length === 0) return [];
+    const root = await realpath(this.root);
+    const indexEntries = includeIndex ? await this.indexEntries(normalized) : undefined;
+    const states: GitPathState[] = [];
+    for (const path of normalized) {
+      const state = await this.pathState(root, path, includeIndex);
+      if (indexEntries) {
+        state.index_sha256 = createHash("sha256").update((indexEntries.get(path) ?? []).join("\0")).digest("hex");
+      }
+      states.push(state);
+    }
+    return states;
+  }
+
+  async contentFingerprint(paths: readonly string[], includeIndex = false): Promise<string> {
+    const states = await this.pathStates(paths, includeIndex);
+    if (states.length === 0) return "clean";
+    const hash = createHash("sha256");
+    for (const state of states) hash.update(JSON.stringify(state)).update("\0");
+    return hash.digest("hex");
+  }
+
+  async reviewStateFingerprint(paths?: readonly string[]): Promise<string> {
+    const selected = paths ? [...paths] : await this.changedProjectPaths(true);
+    return this.contentFingerprint(selected);
+  }
+
+  async worktreeFingerprint(): Promise<string> {
+    return this.contentFingerprint(await this.changedProjectPaths(true));
+  }
+
+  private async changedProjectPaths(excludeChatgpt: boolean): Promise<string[]> {
+    const status = await this.status();
+    return [...new Set(status.files.flatMap((file) => [file.original_path, file.path])
+      .filter((path): path is string => Boolean(path))
+      .filter((path) => !excludeChatgpt || !path.startsWith(".chatgpt/")))]
+      .sort((a, b) => a.localeCompare(b));
+  }
+
+  private async indexEntries(paths: readonly string[]): Promise<Map<string, string[]>> {
+    const selected = new Set(paths);
+    const entries = new Map<string, string[]>();
+    const output = await this.gitText(["ls-files", "--stage", "-z"], STATUS_LIMIT);
+    for (const entry of output.split("\0")) {
+      const tab = entry.indexOf("\t");
+      if (tab === -1) continue;
+      const path = entry.slice(tab + 1);
+      if (!selected.has(path)) continue;
+      const stages = entries.get(path) ?? [];
+      stages.push(entry.slice(0, tab));
+      entries.set(path, stages);
+    }
+    return entries;
+  }
+
+  private async pathState(root: string, path: string, includeIndex: boolean): Promise<GitPathState> {
+    const absolute = join(root, path);
+    let kind: GitPathState["kind"] = "file";
+    let contentSha: string;
+    let executable: boolean | undefined;
+    try {
+      // An old baseline path may now be under a symlink. Git treats the
+      // original child as absent; do not read through the replacement.
+      const parent = dirname(absolute);
+      const stat = path === "." || await realpath(parent) === parent ? await lstat(absolute) : undefined;
+      if (stat === undefined) return missingPathState(path);
+      if (stat.isSymbolicLink()) {
+        kind = "symlink";
+        contentSha = createHash("sha256").update(await readlink(absolute)).digest("hex");
+      } else if (stat.isFile()) {
+        if (includeIndex) executable = Boolean(stat.mode & 0o100);
+        contentSha = await hashFile(absolute);
+      } else {
+        kind = "other";
+        contentSha = createHash("sha256").update(`other:${stat.mode}:${stat.size}`).digest("hex");
+      }
+    } catch (error) {
+      if (!isNotFoundError(error) && (error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
+      return missingPathState(path);
+    }
+    return {
+      path,
+      exists: true,
+      kind,
+      content_sha256: contentSha,
+      ...(executable === undefined ? {} : { executable })
+    };
+  }
+
+  private async expandRenamePaths(paths: readonly string[]): Promise<string[]> {
+    const selected = new Set(paths);
+    const status = await this.status();
+    return [...new Set(status.files.flatMap((entry) => {
+      if (selected.has(entry.path) || (entry.original_path && selected.has(entry.original_path))) {
+        return [entry.original_path, entry.path].filter((path): path is string => Boolean(path));
+      }
+      return selected.has(entry.path) ? [entry.path] : [];
+    }).concat([...selected]))].sort((left, right) => left.localeCompare(right));
+  }
+
+  private async diffPathNames(options: { base?: string; compare?: string; staged?: boolean }): Promise<string[]> {
+    const args = this.diffArgs(options, true);
+    args.push("--", ".", ...delegationControlArtifactGitExcludes());
+    const text = await this.gitText(args, STATUS_LIMIT);
+    return [...new Set(text.split("\0").filter(Boolean).filter((path) => !isDelegationControlArtifact(path)))].sort((a, b) => a.localeCompare(b));
+  }
+
+  private diffArgs(options: { base?: string; compare?: string; staged?: boolean; context_lines?: number }, namesOnly: boolean): string[] {
+    const args = ["diff", "--find-renames"];
+    if (namesOnly) args.push("--name-only", "-z");
+    else args.push(`--unified=${options.context_lines ?? 3}`);
+    if (options.staged) args.push("--cached");
+    if (options.base && options.compare) args.push(`${options.base}...${options.compare}`);
+    else if (options.base) args.push(options.base);
+    return args;
+  }
+
+  private async gitText(args: string[], maxBytes: number): Promise<string> {
+    const result = await runGitBounded({ root: this.root, args, max_stdout_bytes: maxBytes });
+    return result.stdout;
+  }
+
+}
+
+function missingPathState(path: string): GitPathState {
+  return { path, exists: false, kind: "missing", content_sha256: createHash("sha256").update("missing").digest("hex") };
+}
+
+async function hashFile(path: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(path);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex")));
+  });
+}
+
+
+type StatusFile = { path: string; original_path?: string; index: string; worktree: string };
+type DiffFile = { path: string; original_path?: string; status?: string; hunks: string[] };
+
+function parseStatus(porcelain: string): StatusFile[] {
+  const fields = porcelain.split("\0");
+  const files: StatusFile[] = [];
+  for (let offset = 0; offset < fields.length - 1; offset += 1) {
+    const entry = fields[offset];
+    const index = entry[0];
+    const worktree = entry[1];
+    const path = entry.slice(3);
+    const renamed = index === "R" || index === "C" || worktree === "R" || worktree === "C";
+    // In the NUL-delimited format Git puts the destination first.
+    files.push({ index, worktree, path, ...(renamed ? { original_path: fields[++offset] } : {}) });
+  }
+  return files;
+}
+
+function parseDiff(diff: string): DiffFile[] {
+  const files: DiffFile[] = [];
+  let current: DiffFile | undefined;
+  let currentHunk: string[] = [];
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      if (current) {
+        if (currentHunk.length) current.hunks.push(currentHunk.join("\n"));
+        files.push(current);
+      }
+      current = { path: diffHeaderPath(line), hunks: [] };
+      currentHunk = [];
+      continue;
+    }
+    if (!current) continue;
+    if (line.startsWith("rename from ")) { current.original_path = unquoteGitPath(line.slice(12)); current.status = "renamed"; continue; }
+    if (line.startsWith("rename to ")) { current.path = unquoteGitPath(line.slice(10)); current.status = "renamed"; continue; }
+    if (line.startsWith("new file mode ")) { current.status = "added"; continue; }
+    if (line.startsWith("deleted file mode ")) { current.status = "deleted"; continue; }
+    if (line.startsWith("@@")) {
+      current.status ??= "modified";
+      if (currentHunk.length) current.hunks.push(currentHunk.join("\n"));
+      currentHunk = [line];
+      continue;
+    }
+    if (currentHunk.length) currentHunk.push(line);
+  }
+  if (current) {
+    if (currentHunk.length) current.hunks.push(currentHunk.join("\n"));
+    files.push(current);
+  }
+  return files;
+}
+
+function diffHeaderPath(line: string): string {
+  const header = line.slice("diff --git ".length);
+  const quoted = / "(b\/(?:[^"\\]|\\.)*)"$/.exec(header);
+  if (quoted) return unquoteGitPath(quoted[0].slice(1)).slice(2);
+  const quotedSource = /^"(?:[^"\\]|\\.)*" b\/(.+)$/.exec(header);
+  if (quotedSource) return quotedSource[1];
+  // For identical unquoted paths, the real separator is at the midpoint,
+  // even if the filename itself contains " b/".
+  const middle = (header.length - 1) / 2;
+  if (header.startsWith("a/") && header.slice(middle, middle + 3) === " b/" &&
+      header.slice(2, middle) === header.slice(middle + 3)) return header.slice(middle + 3);
+  return /^a\/.+? b\/(.+)$/.exec(header)?.[1] ?? "unknown";
+}
+
+function unquoteGitPath(path: string): string {
+  if (!path.startsWith('"') || !path.endsWith('"')) return path;
+  const escapes: Record<string, string> = { a: "\x07", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r" };
+  const bytes = path.slice(1, -1).matchAll(/\\([0-7]{3}|.)|[^\\]+/g);
+  return Buffer.concat([...bytes].map(([token, escaped]) => {
+    if (!escaped) return Buffer.from(token);
+    return escaped.length === 3 ? Buffer.from([Number.parseInt(escaped, 8)]) : Buffer.from(escapes[escaped] ?? escaped);
+  })).toString("utf8");
+}
