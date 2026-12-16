@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
@@ -12,6 +12,7 @@ import { fileURLToPath, URL } from "node:url";
 import { planeBinary } from "../src/cli/plane-path.ts";
 import { CodexControlPlaneAdapter } from "../src/runner/codex-control-plane-adapter.ts";
 import { resolveRunnerStartup } from "../src/runner/runner-config.ts";
+import { technicalTaskInput } from "../tests/fixtures/delegation-v3-fixtures.ts";
 
 const executablePath = planeBinary("codex-control-plane-mcp", {});
 const cli = fileURLToPath(new URL("../dist/cli/connect-gpt.js", import.meta.url));
@@ -21,6 +22,7 @@ const windows = process.platform === "win32";
 const runtime = join(home, windows ? "runtime.cmd" : "runtime");
 const configPath = join(home, "bridge.json");
 const workerCwd = join(home, "worker");
+const questionRun = "2026-12-16T120001Z-contract-question";
 const repos = ["approved", "exposed-only"].map(repo_id => ({
   repo_id, display_name: repo_id, root: join(home, repo_id), allow_non_git: true, writes: { enabled: true }
 }));
@@ -119,7 +121,7 @@ async function verifyWorker(queued, environment) {
   // CODEX_WORKSPACE_BRIDGE_CONFIG or a CODEX_MCP_STATE_DB override.
   const worker = spawn(process.execPath, [cli, "plane", "worker", "--config", "../bridge.json", "--interval-seconds", "0.25"], {
     cwd: workerCwd, detached: !windows, stdio: ["ignore", "ignore", "pipe"],
-    env: { ...environment, WORKER_SMOKE_REPO: repos[0].root }
+    env: { ...environment, WORKER_SMOKE_REPO: repos[0].root, WORKER_SMOKE_QUESTION_RUN: questionRun }
   });
   await once(worker, "spawn");
   const closed = once(worker, "close");
@@ -150,6 +152,7 @@ async function verifyWorker(queued, environment) {
     }
     assert.equal(workers.size, 1, "both tasks must be delivered by the same central worker");
     process.stdout.write("Verified central worker delivery for Codex and Pi with the shared default database.\n");
+    await verifyQuestionRoundTrip(environment);
   } catch (error) {
     process.stderr.write(stderr);
     throw error;
@@ -173,4 +176,43 @@ async function verifyWorker(queued, environment) {
       }
     }
   }
+}
+
+async function verifyQuestionRoundTrip(env) {
+  const { root, repo_id } = repos[0];
+  const git = (...args) => execFileSync("git", args, { cwd: root, env });
+  git("init", "-q");
+  await writeFile(join(root, "README.md"), "# Fixture\n");
+  git("add", "README.md");
+  git("-c", "user.name=fixture", "-c", "user.email=fixture@example.org", "commit", "-qm", "base");
+
+  const ref = { repo_id, run_id: questionRun };
+  const call = (args, payload, expectedExit = 0) => {
+    const result = spawnSync(process.execPath, [cli, ...args, "--config", configPath], {
+      cwd: home, env, input: JSON.stringify(payload), encoding: "utf8", timeout: 45_000
+    });
+    if (result.error) throw result.error;
+    assert.equal(result.status, expectedExit, `${args.join(" ")}: ${result.stderr}\n${result.stdout}`);
+    return JSON.parse(result.stdout);
+  };
+  const invoke = (name, payload) => call(["tools", "invoke", name], payload).structuredContent;
+  const run = ["runner", "run", "--repo", repo_id, "--run", questionRun];
+  invoke("repo_write_codex_task", {
+    ...technicalTaskInput(repo_id), ...ref, starting_points: ["README.md"], authorization_scope: ["README.md"],
+    runner: { mode: "queued", requested_runner: "codex_app_server" }
+  });
+  assert.equal(call(run).status, "awaiting_input");
+  const { interaction } = invoke("repo_agent_runs", ref).run;
+  assert.deepEqual(interaction.questions, [{ question_id: "q-1", prompt: "Which file?" }]);
+  invoke("repo_write_agent_reply", {
+    ...ref, turn_index: interaction.turn_index, expected_question_sha256: interaction.question_sha256,
+    answers: [{ question_id: "q-1", answer: "README.md" }]
+  });
+  // A delivered response is not repository review evidence. The fixture
+  // finishes the session normally but deliberately writes no RESULT.json.
+  const settled = call(run, undefined, 1);
+  assert.equal(settled.upstreamStatus, "completed");
+  assert.equal(settled.status, "blocked_verification");
+  assert.equal(invoke("repo_codex_review", ref).result_found, false);
+  process.stdout.write("Verified remote Codex question, worker reply and independent result verification.\n");
 }

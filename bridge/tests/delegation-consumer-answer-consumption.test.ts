@@ -82,6 +82,69 @@ describe("DelegationConsumer answer consumption", () => {
     expect(metadata).not.toContain("branch-choice");
   });
 
+  test("polls a queued answer across restarts without sending it again", async () => {
+    const fixture = await createFixture("answer-worker-pending");
+    const runId = "2026-09-05T150000Z-answer-queued";
+    const consumer = await prepareWaiting(fixture, runId);
+    const question = await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+    expect(question.question.questions[0]).toMatchObject({ prompt: "Proceed?" });
+    await expect(consumer.consumePendingReply({ repoId: "fixture", runId })).rejects.toMatchObject({
+      retryable: true, diagnostics: { category: "answer_command_pending" }
+    });
+    const store = new AnswerDeliveryStore(fixture.root);
+    const intent = await store.read("fixture", runId);
+    const commandId = "cmd-codex_answer_pending_interaction";
+    expect(intent).toMatchObject({ state: "intent", worker_command_id: commandId });
+    expect(JSON.stringify(intent)).not.toContain("yes");
+    expect(await new DelegationInteractionStore(fixture.root).readSession("fixture", runId))
+      .toMatchObject({ last_consumed_reply_turn_index: null });
+    await expect(store.recordCommand(intent!, "different-command")).rejects.toThrow();
+    const before = await readCalls(fixture.callLogPath);
+    expect(before.filter(({ name }) => name === "codex_get_worker_command_status")).toHaveLength(6);
+
+    await setScenario(fixture, "answer-worker-delivered");
+    await restartAndReconcile(fixture, runId);
+    expect(await store.read("fixture", runId)).toMatchObject({ state: "consumed", worker_command_id: commandId });
+    const calls = await readCalls(fixture.callLogPath);
+    expect(calls.filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
+    expect(calls.slice(before.length).filter(({ name }) => name === "codex_get_worker_command_status"))
+      .toEqual([{ name: "codex_get_worker_command_status", args: { command_id: commandId } }]);
+  });
+
+  test("reconciles a truncated worker result using the exact answered interaction", async () => {
+    const fixture = await createFixture("answer-worker-truncated");
+    const runId = "2026-09-05T150000Z-answer-truncated";
+    const consumer = await prepareWaiting(fixture, runId);
+    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+    const consumed = await consumer.consumePendingReply({ repoId: "fixture", runId });
+    expect(consumed.status.status).toBe("running");
+    expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({ state: "consumed" });
+    const calls = await readCalls(fixture.callLogPath);
+    expect(calls.filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
+    expect(calls.slice(calls.findIndex(({ name }) => name === "codex_get_worker_command_status")))
+      .toContainEqual({ name: "codex_list_pending_interactions", args: { operation_id: "operation-1", status: "answered" } });
+  });
+
+  test.each(["wrong-receipt", "wrong-id", "wrong-type", "failed", "foreign", "conflict", "redacted"])(
+    "never consumes a worker answer on %s evidence",
+    async (scenario) => {
+      const fixture = await createFixture(`answer-worker-${scenario}`);
+      const runId = "2026-09-05T150000Z-answer-invalid-worker";
+      const consumer = await prepareWaiting(fixture, runId);
+      await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+      await expect(consumer.consumePendingReply({ repoId: "fixture", runId })).rejects.toMatchObject({
+        retryable: false, diagnostics: { category: "answer_delivery_unresolved" }
+      });
+      expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({ state: "uncertain" });
+      expect(await new DelegationInteractionStore(fixture.root).readSession("fixture", runId))
+        .toMatchObject({ last_consumed_reply_turn_index: null });
+      const calls = await readCalls(fixture.callLogPath);
+      expect(calls.filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
+      expect(calls.filter(({ name }) => name === "codex_get_worker_command_status"))
+        .toHaveLength(scenario === "wrong-receipt" ? 0 : 1);
+    }
+  );
+
   test("rejects a stale reply before creating delivery intent or calling upstream", async () => {
     const fixture = await createFixture("answer-valid");
     const runId = "2026-09-05T150001Z-answer-stale";

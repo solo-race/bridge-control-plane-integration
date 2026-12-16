@@ -123,16 +123,6 @@ function sameAnswerDeliveryTarget(
     && delivery.interaction_id === projection.interaction_id;
 }
 
-function isAuthoritativeAnswerAcknowledgement(
-  response: unknown
-): response is ControlPlaneAnswerAcknowledgement {
-  return typeof response === "object"
-    && response !== null
-    && "answered" in response
-    && response.answered === true
-    && "interaction" in response;
-}
-
 function assertAnswerAcknowledgement(
   response: ControlPlaneAnswerAcknowledgement,
   projection: AgentRunnerControlPlaneProjection,
@@ -141,17 +131,20 @@ function assertAnswerAcknowledgement(
   const interaction = response.interaction;
   if (
     interaction.status !== "answered"
+    || !interaction.terminal
     || interaction.kind !== "user_input"
+    || interaction.operationId !== undefined && interaction.operationId !== projection.operation_id
     || interaction.interactionId !== projection.interaction_id
     || interaction.threadId !== projection.thread_id
     || interaction.turnId !== projection.turn_id
   ) {
     throw answerDeliveryInvalid("acknowledgement_identity_mismatch");
   }
-  if (response.responseRedacted !== false || response.response === undefined) {
+  if (response.responseRedacted !== false || response.response === undefined || interaction.responseRedacted === true) {
     throw answerDeliveryInvalid("acknowledgement_response_unverifiable");
   }
-  if (!exactUserInputResponseMatches(response.response, expectedAnswers)) {
+  if (!exactUserInputResponseMatches(response.response, expectedAnswers)
+    || interaction.response !== undefined && !exactUserInputResponseMatches(interaction.response, expectedAnswers)) {
     throw answerDeliveryInvalid("acknowledgement_response_conflict");
   }
 }
@@ -384,7 +377,7 @@ export async function consumePendingReply(
         await markAnswerDeliveryUncertain(consumer, deliveryStore, answerEvidenceDiagnostic(evidence), observed);
       } else if (operation.status === "waiting_for_approval") {
         await markAnswerDeliveryUncertain(consumer, deliveryStore, "unsupported_type", observed);
-      } else if (operation.status === "waiting_for_user_input" && evidence === "pending") {
+      } else if (delivery.worker_command_id !== undefined || operation.status === "waiting_for_user_input" && evidence === "pending") {
         acknowledged = await deliverAnswer(
           consumer,
           adapter,
@@ -392,6 +385,7 @@ export async function consumePendingReply(
           projection,
           target.answers,
           deliveryStore,
+          delivery,
           observed
         );
       } else {
@@ -497,6 +491,7 @@ async function deliverAnswer(
   projection: AgentRunnerControlPlaneProjection,
   answers: Record<string, string>,
   deliveryStore: AnswerDeliveryStore,
+  delivery: AnswerDeliveryRecord,
   observed: SubmittedDelegationRun
 ): Promise<boolean> {
   const answer = {
@@ -505,13 +500,21 @@ async function deliverAnswer(
     answers
   };
   await consumer.refreshOwnedLease(observed);
+  let commandId = delivery.worker_command_id;
   try {
-    const response = await adapter.answerInteraction(answer);
-    if (isAuthoritativeAnswerAcknowledgement(response)) {
-      assertAnswerAcknowledgement(response, projection, answers);
-      return true;
-    }
-  } catch {
+    const response = commandId !== undefined
+      ? await adapter.waitForAnswerCommand(commandId)
+      : await adapter.answerInteraction(answer, async (id) => {
+        await consumer.refreshOwnedLease(observed);
+        await deliveryStore.recordCommand(delivery, id);
+        commandId = id;
+      });
+    assertAnswerAcknowledgement(response, projection, answers);
+    return true;
+  } catch (error) {
+    // A checkpointed command can be polled again, even after a transport
+    // outage. Keep the intent instead of poisoning a still-pending delivery.
+    if (commandId !== undefined && error instanceof RepoReaderError && error.retryable) throw error;
     // The acknowledgement may have been lost after the upstream answer
     // was committed. Reconnect and inspect the exact interaction, but do
     // not retry: the upstream answer API has no duplicate-delivery key.

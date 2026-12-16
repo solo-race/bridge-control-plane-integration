@@ -333,6 +333,8 @@ export async function readAnswerDeliveryInteraction(
   if (match === undefined) return undefined;
   if (
     match.status !== status
+    || match.terminal !== (status !== "pending")
+    || match.operationId !== undefined && match.operationId !== operation.operationId
     || match.kind !== "user_input"
     || match.threadId !== projection.thread_id
     || match.turnId !== projection.turn_id

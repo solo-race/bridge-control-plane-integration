@@ -20,6 +20,7 @@ def finish(ids, text):
 
 def codex(workspace: Path):
     ids = {}
+    question_run = os.environ.get("WORKER_SMOKE_QUESTION_RUN")
     for line in sys.stdin:
         request = json.loads(line)
         method = request.get("method")
@@ -32,6 +33,9 @@ def codex(workspace: Path):
             assert Path(params["cwd"]) == workspace
             ids = {"threadId": str(uuid.uuid4()), "turnId": str(uuid.uuid4())}
             emit(id=request["id"], result={"thread": {"id": ids["threadId"]}})
+        elif method == "thread/name/set":
+            assert params["threadId"] == ids["threadId"]
+            emit(id=request["id"], result={})
         elif method == "turn/start":
             assert Path(params["cwd"]) == workspace
             assert params["threadId"] == ids["threadId"]
@@ -39,7 +43,7 @@ def codex(workspace: Path):
             if prompt == "stall before acceptance":
                 continue
             emit(id=request["id"], result={"turn": {"id": ids["turnId"]}})
-            if prompt == "ask":
+            if prompt == "ask" or (question_run and f"/{question_run}/PROMPT.md" in prompt):
                 emit(id="question", method="item/tool/requestUserInput", params={
                     **ids, "questions": [{"id": "q", "question": "Which file?"}],
                 })
@@ -64,6 +68,8 @@ def codex(workspace: Path):
             assert params["turnId"] == ids["turnId"]
             emit(id=request["id"], result={})
         elif request["id"] == "question":
+            if question_run:
+                assert request["result"]["answers"] == {"q": {"answers": ["README.md"]}}
             finish(ids, request["result"]["answers"]["q"]["answers"][0])
         else:
             raise AssertionError(request)

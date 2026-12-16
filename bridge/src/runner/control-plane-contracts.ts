@@ -13,7 +13,8 @@ export const REQUIRED_CONTROL_PLANE_TOOLS = [
   "codex_interrupt_turn"
 ] as const;
 
-export type ControlPlaneToolName = typeof REQUIRED_CONTROL_PLANE_TOOLS[number];
+// Servers with synchronous answers need not advertise a worker command lane.
+export type ControlPlaneToolName = typeof REQUIRED_CONTROL_PLANE_TOOLS[number] | "codex_get_worker_command_status";
 
 const BoundedIdSchema = z.string()
   .min(1)
@@ -245,12 +246,20 @@ const PendingInteractionSchema = z.object({
   turn_id: OptionalTurnIdAliasSchema,
   status: PendingInteractionStatusSchema,
   terminal: z.boolean(),
-  prompt: BoundedTextSchema,
+  prompt: BoundedTextSchema.optional(),
+  promptSummary: z.object({
+    chars: z.number().int().nonnegative(),
+    sha256: z.string().regex(/^[a-f0-9]{16}$/),
+    truncated: z.boolean()
+  }).optional(),
   availableDecisions: z.array(AvailableApprovalDecisionSchema).max(50).nullable().optional(),
   questions: z.array(PendingInteractionQuestionSchema).max(50),
   response: z.unknown().optional(),
   responseRedacted: z.boolean().optional()
 }).passthrough().superRefine((value, context) => {
+  if (value.prompt === undefined && value.promptSummary === undefined) {
+    context.addIssue({ code: "custom", path: ["prompt"], message: "Expected a prompt or prompt summary." });
+  }
   if (
     value.operationId !== undefined
     && value.operation_id !== undefined
@@ -293,7 +302,8 @@ const PendingInteractionSchema = z.object({
   turnId: value.turnId ?? (typeof value.turn_id === "string" ? value.turn_id : null),
   status: value.status,
   terminal: value.terminal,
-  prompt: value.prompt,
+  // Status v2 omits the raw prompt. Only the validated questions are projected.
+  prompt: value.prompt ?? "",
   availableDecisions: value.availableDecisions ?? [],
   questions: value.questions,
   ...(value.response === undefined ? {} : { response: value.response }),
@@ -351,9 +361,8 @@ export const ControlPlanePendingInteractionsResponseSchema = z.object({
 }));
 
 /**
- * The answer tool acknowledges by returning the answered interaction itself.
- * This is deliberately distinct from the worker-command acknowledgement used
- * by interrupt: an answer response carries no command id or idempotency key.
+ * Only a direct answer or a settled worker result can supply this evidence.
+ * A queued command receipt by itself never acknowledges the answer.
  */
 export const ControlPlaneAnswerAcknowledgementSchema = z.object({
   ok: z.literal(true),
@@ -411,6 +420,18 @@ export const ControlPlaneCommandAckSchema = z.object({
   recommendedPollAfterSeconds: value.recommendedPollAfterSeconds,
   pollRecommended: value.pollRecommended
 }));
+
+export const ControlPlaneAnswerCommandStatusSchema = z.object({
+  ok: z.literal(true),
+  commandId: BoundedIdSchema,
+  commandType: z.literal("codex_answer_pending_interaction"),
+  status: z.enum(["queued", "running", "completed", "failed", "canceled", "cancelled", "timed_out"]),
+  result: z.unknown().optional(),
+  resultIncluded: z.boolean().optional(),
+  resultTruncated: z.boolean().optional(),
+  recommendedPollAfterSeconds: z.number().int().nonnegative().max(86_400),
+  pollRecommended: z.boolean()
+});
 
 export const ControlPlaneErrorResponseSchema = z.object({
   ok: z.literal(false).optional(),

@@ -288,6 +288,16 @@ describe("CodexControlPlaneAdapter", () => {
     expect(await readFile(launchLogPath, "utf8")).toBe("stopped");
   });
 
+  it("rejects a malformed summary when the raw interaction prompt is omitted", async () => {
+    const { adapter } = await createAdapter("answer-worker-bad-summary");
+    await adapter.connect();
+    const submitted = await adapter.submit(RUN_ONE);
+    await expect(adapter.listPendingInteractions(submitted.operationId)).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+      diagnostics: { paths: ["interactions.0.promptSummary.sha256"] }
+    });
+  });
+
   it("establishes bounded pending-interaction, answer, and interrupt contracts", async () => {
     const { adapter } = await createAdapter("valid");
     await adapter.connect();

@@ -236,6 +236,8 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
       return toolSuccess(pendingInteractions(args));
     case "codex_answer_pending_interaction":
       return answerPendingInteraction(args);
+    case "codex_get_worker_command_status":
+      return answerWorkerStatus(args);
     case "codex_interrupt_turn":
       return interruptTurn(name);
     default:
@@ -612,6 +614,10 @@ function answerPendingInteraction(args) {
   if (uncertainAnswerScenario(scenario)) {
     process.exit(23);
   }
+  if (scenario.startsWith("answer-worker-")) {
+    return commandAck(scenario === "answer-worker-wrong-receipt"
+      ? "codex_interrupt_turn" : "codex_answer_pending_interaction");
+  }
 
   const response = {
     answers: Object.fromEntries(Object.entries(args.answers).map(([questionId, value]) => [
@@ -640,6 +646,32 @@ function answerPendingInteraction(args) {
     interaction: answeredInteraction(interactionId, appliedResponse),
     response: appliedResponse,
     responseRedacted: false
+  });
+}
+
+function answerWorkerStatus(args) {
+  const commandType = "codex_answer_pending_interaction";
+  const commandId = `cmd-${commandType}`;
+  if (args.command_id !== commandId) return toolError("INVALID_ARGUMENT", "Wrong worker command.");
+  const pending = scenario === "answer-worker-pending";
+  const response = { answers: { "upstream-q-1": { answers: [scenario === "answer-worker-conflict" ? "no" : "yes"] } } };
+  const interaction = answeredInteraction("interaction-input", response);
+  if (scenario === "answer-worker-foreign") interaction.operationId = "other-operation";
+  if (scenario === "answer-worker-redacted") interaction.responseRedacted = true;
+  if (scenario === "answer-worker-delivered" || scenario === "answer-worker-truncated") {
+    answeredInteractions.set(interaction.interactionId, { interactionId: interaction.interactionId, response });
+    writeDurableIdempotencyState();
+  }
+  return toolSuccess({
+    ok: true,
+    commandId: scenario === "answer-worker-wrong-id" ? "cmd-other" : commandId,
+    commandType: scenario === "answer-worker-wrong-type" ? "codex_interrupt_turn" : commandType,
+    status: pending ? "running" : scenario === "answer-worker-failed" ? "failed" : "completed",
+    recommendedPollAfterSeconds: 0,
+    pollRecommended: pending,
+    resultTruncated: scenario === "answer-worker-truncated",
+    result: pending ? null : scenario === "answer-worker-truncated" ? { truncated: true }
+      : { ok: true, answered: true, interaction, response, responseRedacted: false }
   });
 }
 
@@ -1024,7 +1056,9 @@ function pendingInteraction(interactionId, method, kind, overrides = {}) {
     turnId: overrides.turnId ?? "turn-1",
     status,
     terminal: overrides.terminal ?? status !== "pending",
-    prompt: overrides.prompt ?? "Approve the command?",
+    ...(scenario.startsWith("answer-worker-")
+      ? { promptSummary: { chars: 8, sha256: scenario === "answer-worker-bad-summary" ? "invalid" : "7d2a89fa56032bf2", truncated: false } }
+      : { prompt: overrides.prompt ?? "Approve the command?" }),
     availableDecisions: overrides.availableDecisions ?? [
       { acceptWithExecpolicyAmendment: { execpolicy_amendment: [] } },
       "decline"

@@ -18,13 +18,14 @@ export type AnswerDeliveryRecord = {
   thread_id: string;
   turn_id: string;
   interaction_id: string;
+  worker_command_id?: string;
   state: AnswerDeliveryState;
   created_at: string;
   updated_at: string;
   diagnostic?: string;
 };
 
-export type AnswerDeliveryIntentInput = Omit<AnswerDeliveryRecord, "schema_version" | "state" | "created_at" | "updated_at"> & {
+export type AnswerDeliveryIntentInput = Omit<AnswerDeliveryRecord, "schema_version" | "state" | "created_at" | "updated_at" | "worker_command_id"> & {
   created_at?: string;
   updated_at?: string;
 };
@@ -86,6 +87,18 @@ export class AnswerDeliveryStore {
       }
       await writeSafeRunJson(this.root, path, record);
       return record;
+    }
+  }
+
+  /** A queue receipt identifies what to poll after restart, not proof of delivery. */
+  async recordCommand(intent: AnswerDeliveryRecord, commandId: string): Promise<void> {
+    const current = await this.require(intent.repo_id, intent.run_id);
+    if (!sameTarget(current, intent) || current.state !== "intent"
+      || current.worker_command_id !== undefined && current.worker_command_id !== commandId) {
+      throw invalidDelivery("Worker command does not match the current delivery intent.");
+    }
+    if (current.worker_command_id === undefined) {
+      await this.write({ ...current, worker_command_id: commandId });
     }
   }
 
@@ -195,6 +208,7 @@ function parseRecord(value: unknown): AnswerDeliveryRecord {
     || !isControlPlaneId(value.thread_id)
     || !isControlPlaneId(value.turn_id)
     || !isControlPlaneId(value.interaction_id)
+    || value.worker_command_id !== undefined && !isControlPlaneId(value.worker_command_id)
     || !isAnswerDeliveryState(value.state)
     || !isTimestamp(value.created_at)
     || !isTimestamp(value.updated_at)
@@ -202,7 +216,7 @@ function parseRecord(value: unknown): AnswerDeliveryRecord {
     || value.diagnostic !== undefined
       && (typeof value.diagnostic !== "string" || value.diagnostic.length < 1 || value.diagnostic.length > 500 || /[\0\r\n]/.test(value.diagnostic))
     || Object.keys(value).some((key) => ![
-      "schema_version", "repo_id", "run_id", "turn_index", "question_sha256", "operation_id", "thread_id", "turn_id", "interaction_id", "state", "created_at", "updated_at", "diagnostic"
+      "schema_version", "repo_id", "run_id", "turn_index", "question_sha256", "operation_id", "thread_id", "turn_id", "interaction_id", "worker_command_id", "state", "created_at", "updated_at", "diagnostic"
     ].includes(key))) {
     throw invalidDelivery("Answer delivery artifact is malformed.");
   }

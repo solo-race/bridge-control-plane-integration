@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { ZodError, type ZodType } from "zod";
 import type { CodexSteerReceipt } from "../contracts/codex-steer.contract.js";
 import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
@@ -9,6 +10,7 @@ import { RepoReaderError } from "../runtime/errors.js";
 import { ControlPlaneClient } from "./control-plane-client.js";
 import {
   ControlPlaneAnswerAcknowledgementSchema,
+  ControlPlaneAnswerCommandStatusSchema,
   ControlPlaneCommandAckSchema,
   ControlPlaneHealthResponseSchema,
   ControlPlaneInteractionAnswerSchema,
@@ -222,7 +224,10 @@ export class CodexControlPlaneAdapter {
     }, ControlPlanePendingInteractionsResponseSchema);
   }
 
-  async answerInteraction(input: ControlPlaneInteractionAnswer): Promise<ControlPlaneAnswerAcknowledgement> {
+  async answerInteraction(
+    input: ControlPlaneInteractionAnswer,
+    onQueued?: (commandId: string) => Promise<void>
+  ): Promise<ControlPlaneAnswerAcknowledgement> {
     const parsed = ControlPlaneInteractionAnswerSchema.safeParse(input);
     if (!parsed.success) {
       throw new RepoReaderError(
@@ -230,10 +235,42 @@ export class CodexControlPlaneAdapter {
         "Invalid pending-interaction answer."
       );
     }
-    return this.callAndParse(
-      "codex_answer_pending_interaction",
-      interactionAnswerArguments(parsed.data),
-      ControlPlaneAnswerAcknowledgementSchema
+    const tool = "codex_answer_pending_interaction";
+    const payload = await this.client.call(tool, interactionAnswerArguments(parsed.data));
+    if (!("commandId" in payload) && !("commandType" in payload)) {
+      return parseResponse(tool, payload, ControlPlaneAnswerAcknowledgementSchema);
+    }
+    const receipt = parseResponse(tool, payload, ControlPlaneCommandAckSchema);
+    if (receipt.commandType !== tool || receipt.status === "failed" || "answered" in payload) {
+      throw malformedResponse(tool, ["commandType", "status"]);
+    }
+    await onQueued?.(receipt.commandId);
+    return this.waitForAnswerCommand(receipt.commandId);
+  }
+
+  /** Only poll the recorded command. Never resubmit a pending answer. */
+  async waitForAnswerCommand(commandId: string): Promise<ControlPlaneAnswerAcknowledgement> {
+    const tool = "codex_get_worker_command_status";
+    const args = { command_id: parseId(commandId, "command_id") };
+    // Limit this invocation's polling even if the worker is offline. The
+    // caller retains the receipt so the next invocation can resume safely.
+    for (let remaining = 6; remaining > 0; remaining--) {
+      const command = await this.callAndParse(tool, args, ControlPlaneAnswerCommandStatusSchema);
+      if (command.commandId !== commandId) throw malformedResponse(tool, ["commandId"]);
+      if (command.status === "completed") {
+        if (command.resultTruncated || command.resultIncluded === false) throw malformedResponse(tool, ["result"]);
+        return parseResponse(tool, command.result, ControlPlaneAnswerAcknowledgementSchema);
+      }
+      if (command.status !== "queued" && command.status !== "running") {
+        throw new RepoReaderError("RUNNER_CONTROL_PLANE_CALL_FAILED", "The worker could not deliver the answer.");
+      }
+      if (!command.pollRecommended || remaining === 1) break;
+      await delay(Math.max(100, Math.min(2_000, command.recommendedPollAfterSeconds * 1_000)));
+    }
+    throw new RepoReaderError(
+      "RUNNER_CONTROL_PLANE_CALL_FAILED",
+      "The worker has not finished delivering the answer.",
+      { retryable: true, diagnostics: { category: "answer_command_pending" } }
     );
   }
 
@@ -273,13 +310,16 @@ export class CodexControlPlaneAdapter {
     args: Record<string, unknown>,
     schema: ZodType<T>
   ): Promise<T> {
-    const payload = await this.client.call(tool, args);
-    try {
-      return schema.parse(payload);
-    } catch (error) {
-      if (!(error instanceof ZodError)) throw error;
-      throw malformedResponse(tool, error.issues.slice(0, 10).map((issue) => issue.path.map(String).join(".")));
-    }
+    return parseResponse(tool, await this.client.call(tool, args), schema);
+  }
+}
+
+function parseResponse<T>(tool: ControlPlaneToolName, payload: unknown, schema: ZodType<T>): T {
+  try {
+    return schema.parse(payload);
+  } catch (error) {
+    if (!(error instanceof ZodError)) throw error;
+    throw malformedResponse(tool, error.issues.slice(0, 10).map((issue) => issue.path.map(String).join(".")));
   }
 }
 
