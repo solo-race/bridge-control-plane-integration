@@ -1,40 +1,53 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import process from "node:process";
+import { clearTimeout, setTimeout } from "node:timers";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, URL } from "node:url";
 import { planeBinary } from "../src/cli/plane-path.ts";
 import { CodexControlPlaneAdapter } from "../src/runner/codex-control-plane-adapter.ts";
 import { resolveRunnerStartup } from "../src/runner/runner-config.ts";
 
 const executablePath = planeBinary("codex-control-plane-mcp", {});
-const runtime = fileURLToPath(new URL("../../control-plane/tests/fixtures/local_runtime.py", import.meta.url));
+const cli = fileURLToPath(new URL("../dist/cli/connect-gpt.js", import.meta.url));
+const fixture = fileURLToPath(new URL("../../control-plane/tests/fixtures/local_runtime.py", import.meta.url));
 const home = await realpath(await mkdtemp(join(tmpdir(), "codex-contract-")));
+const windows = process.platform === "win32";
+const runtime = join(home, windows ? "runtime.cmd" : "runtime");
 const configPath = join(home, "bridge.json");
+const workerCwd = join(home, "worker");
 const repos = ["approved", "exposed-only"].map(repo_id => ({
   repo_id, display_name: repo_id, root: join(home, repo_id), allow_non_git: true, writes: { enabled: true }
 }));
 
 try {
-  // No inherited registry, credentials, logging paths or live runtime. With no
-  // worker, client-mode submissions can only enter this temporary queue.
+  // No real credentials, runtime, config or state. Exercise the implicit
+  // per-config DB with the MCP client and worker in different directories.
   for (const key of Object.keys(process.env)) {
     if (key.startsWith("CODEX_") || key.startsWith("PI_")) delete process.env[key];
   }
-  Object.assign(process.env, {
-    HOME: home, USERPROFILE: home, CODEX_HOME: join(home, ".codex"),
-    CODEX_MCP_STATE_DB: join(home, "state.sqlite3"),
+  const environment = {
+    PATH: dirname(executablePath) + delimiter + process.env.PATH,
+    ...(windows ? { SYSTEMROOT: process.env.SYSTEMROOT, COMSPEC: process.env.COMSPEC } : {}),
+    HOME: home, USERPROFILE: home, TMPDIR: home, TEMP: home, TMP: home,
     CODEX_CONTROL_PLANE_MCP_LOG: join(home, "server.log"),
-    CODEX_WORKSPACE_BRIDGE_CONFIG: configPath,
     // Even a broader standalone allowlist must not expand Bridge's runner grant.
     CODEX_ALLOWED_ROOTS: home,
     CODEX_BINARY_PATH: runtime, CODEX_MCP_PI_BINARY: runtime
-  });
-  await mkdir(process.env.CODEX_HOME);
+  };
+  Object.assign(process.env, environment, { CODEX_WORKSPACE_BRIDGE_CONFIG: configPath });
+  await mkdir(workerCwd);
+  await mkdir(join(home, ".codex"));
+  await writeFile(runtime, windows
+    ? `@echo off\r\n"${join(dirname(executablePath), "python.exe")}" "${fixture}" %*\r\n`
+    : `#!/usr/bin/env python3\n${await readFile(fixture, "utf8")}`, { mode: 0o700 });
   // Passive preflight only checks for this file's existence.
-  await writeFile(join(process.env.CODEX_HOME, "auth.json"), "{}");
+  await writeFile(join(home, ".codex", "auth.json"), "{}");
   for (const repo of repos) await mkdir(repo.root);
   await writeFile(configPath, JSON.stringify({
     repos,
@@ -47,6 +60,7 @@ try {
   assert.equal(startup.enabled, true);
   assert.deepEqual(startup.settings.repoIds, ["approved"]);
   assert.deepEqual(startup.registry.list().map(repo => repo.repo_id), ["approved", "exposed-only"]);
+  const queued = [];
   for (const [runner, label] of [["codex_app_server", "codex"], ["pi_rpc", "pi"]]) {
     const runId = `2026-12-16T120000Z-contract-${label}`;
     for (const { repo_id: repoId, root } of startup.registry.list()) {
@@ -63,6 +77,7 @@ try {
           continue;
         }
         const health = await adapter.health();
+        assert.notEqual(health.overallStatus, "broken");
         const preflight = await adapter.preflight();
         assert.equal(preflight.ok, true);
         assert.equal(preflight.projectId, repoId);
@@ -79,16 +94,83 @@ try {
         assert.equal(status.status, "queued");
         assert.equal(status.clientRequestId, operation.clientRequestId);
         assert.equal((await adapter.submit(runId)).operationId, operation.operationId);
+        queued.push({ adapter, operation });
         process.stdout.write(`Verified MCP contract ${health.contractVersion}, ${health.serverName} ${health.serverVersion}: ${runner} preflight and durable submission.\n`);
       } finally {
         await adapter.close();
       }
     }
   }
+  const configId = createHash("sha256").update(windows ? configPath.toLowerCase() : configPath).digest("hex");
+  const db = join(home, ".local", "state", "codex-workspace", "bridge", configId, "operations.sqlite3");
+  assert.ok((await stat(db)).isFile());
+  assert.equal(queued.length, 2);
+  await verifyWorker(queued, environment);
 } finally {
   await rm(home, { recursive: true, force: true });
 }
 
 function rejectedByPolicy(error) {
   return ["CODEX_PROJECT_NOT_FOUND", "INVALID_ARGUMENT"].includes(error.diagnostics?.upstream_code);
+}
+
+async function verifyWorker(queued, environment) {
+  // The CLI must resolve --config itself, without inheriting the MCP client's
+  // CODEX_WORKSPACE_BRIDGE_CONFIG or a CODEX_MCP_STATE_DB override.
+  const worker = spawn(process.execPath, [cli, "plane", "worker", "--config", "../bridge.json", "--interval-seconds", "0.25"], {
+    cwd: workerCwd, detached: !windows, stdio: ["ignore", "ignore", "pipe"],
+    env: { ...environment, WORKER_SMOKE_REPO: repos[0].root }
+  });
+  await once(worker, "spawn");
+  const closed = once(worker, "close");
+  let stderr = "";
+  worker.stderr.on("data", chunk => { stderr = (stderr + chunk).slice(-4000); });
+  try {
+    const workers = new Set();
+    for (const { adapter, operation } of queued) {
+      try {
+        await adapter.connect();
+        const deadline = Date.now() + 30_000;
+        let status;
+        do {
+          assert.equal(worker.exitCode ?? worker.signalCode, null, "worker exited before settlement");
+          status = await adapter.getStatus(operation.operationId);
+          assert.notEqual(status.queueState?.queuedReason, "config_fingerprint_mismatch");
+          if (!status.pollRecommended || status.status === "completed") break;
+          await delay(200);
+        } while (Date.now() < deadline);
+        assert.equal(status.status, "completed", JSON.stringify(status));
+        assert.equal(status.clientRequestId, operation.clientRequestId);
+        assert.equal(status.projectId, "approved");
+        assert.ok(status.threadId && status.turnId && status.queueState?.workerId);
+        workers.add(status.queueState.workerId);
+      } finally {
+        await adapter.close();
+      }
+    }
+    assert.equal(workers.size, 1, "both tasks must be delivered by the same central worker");
+    process.stdout.write("Verified central worker delivery for Codex and Pi with the shared default database.\n");
+  } catch (error) {
+    process.stderr.write(stderr);
+    throw error;
+  } finally {
+    if (windows) {
+      // Windows signals stop the CLI alone, not its Python child.
+      if (worker.exitCode === null && worker.signalCode === null) {
+        execFileSync("taskkill", ["/pid", String(worker.pid), "/t", "/f"], { stdio: "ignore" });
+      }
+      await closed;
+    } else {
+      // Let asyncio shut down the runtimes. Bound the wait even on a failed test.
+      worker.kill("SIGINT");
+      const kill = setTimeout(() => process.kill(-worker.pid, "SIGKILL"), 10_000);
+      try {
+        const [code] = await closed;
+        assert.ok(code === 0 || code === 130, `worker exit ${code}: ${stderr}`);
+        assert.doesNotMatch(stderr, /Traceback/);
+      } finally {
+        clearTimeout(kill);
+      }
+    }
+  }
 }

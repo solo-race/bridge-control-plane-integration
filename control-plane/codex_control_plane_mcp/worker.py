@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import os
+import signal
 import socket
 from contextlib import suppress
 from pathlib import Path
@@ -532,19 +533,25 @@ async def async_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--interval-seconds", type=float, default=1.0)
     args = parser.parse_args(argv)
 
-    config = ServerConfig.load(Path(__file__).resolve().parents[1])
+    try:
+        config = ServerConfig.load(Path(__file__).resolve().parents[1])
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     config.execution_mode = "observe" if args.observe else "worker"
     service = ToolService(config)
     worker = CentralWorker(service, observe=args.observe, interval_seconds=max(0.25, args.interval_seconds))
-    try:
-        await worker.run_forever()
-    except KeyboardInterrupt:
-        worker.stop()
+    with suppress(NotImplementedError):
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, worker.stop)
+    await worker.run_forever()
     return 0
 
 
 def main() -> None:
-    raise SystemExit(asyncio.run(async_main()))
+    try:
+        code = asyncio.run(async_main())
+    except KeyboardInterrupt:
+        code = 130
+    raise SystemExit(code)
 
 
 if __name__ == "__main__":  # pragma: no cover - exercised by console script / -m entrypoint

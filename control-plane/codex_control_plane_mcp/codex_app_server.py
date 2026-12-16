@@ -58,6 +58,10 @@ class CodexAppServerClient:
         self.last_error = None
         env = os.environ.copy()
         env["CODEX_HOME"] = str(self.config.codex_home)
+        if self.config.bound_projects is not None:
+            # Installed journal hooks must follow the owning workspace, even
+            # when the operator uses the implicit per-config database.
+            env["CODEX_MCP_STATE_DB"] = str(self.config.state_db_path)
         LOG.info(
             "starting codex app-server binary=%s cwd=%s codex_home=%s",
             self.config.codex_binary_path,

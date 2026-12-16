@@ -35,6 +35,8 @@ jobs:
           python -m venv ../control-plane/.venv
           ../control-plane/.venv/bin/python -m pip install ../control-plane
           node --import tsx scripts/smoke-control-plane.mjs
+      - name: Check the built CLI in unregistered Git worktrees
+        run: node scripts/smoke-workspace-cli.mjs
 
   test:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}

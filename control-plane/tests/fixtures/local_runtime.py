@@ -1,4 +1,4 @@
-"""Local CLI subprocess fixture. Implements a tiny Codex/Pi runtime, not an MCP server."""
+"""CLI and worker subprocess fixture. Implements a tiny Codex/Pi runtime, not an MCP server."""
 from __future__ import annotations
 
 import json
@@ -18,7 +18,7 @@ def finish(ids, text):
     emit(method="turn/completed", params={**ids, "turn": {"id": ids["turnId"], "status": "completed"}})
 
 
-def codex():
+def codex(workspace: Path):
     ids = {}
     for line in sys.stdin:
         request = json.loads(line)
@@ -29,11 +29,11 @@ def codex():
         elif method == "initialized":
             continue
         elif method == "thread/start":
-            assert Path(params["cwd"]) == Path.cwd()
+            assert Path(params["cwd"]) == workspace
             ids = {"threadId": str(uuid.uuid4()), "turnId": str(uuid.uuid4())}
             emit(id=request["id"], result={"thread": {"id": ids["threadId"]}})
         elif method == "turn/start":
-            assert Path(params["cwd"]) == Path.cwd()
+            assert Path(params["cwd"]) == workspace
             assert params["threadId"] == ids["threadId"]
             prompt = params["input"][0]["text"]
             if prompt == "stall before acceptance":
@@ -100,11 +100,23 @@ def pi():
 
 if __name__ == "__main__":
     assert "GIT_DIR" not in os.environ and "GIT_WORK_TREE" not in os.environ
-    assert "CODEX_WORKSPACE_BRIDGE_CONFIG" not in os.environ
-    assert "CODEX_PROJECTS_ROOT" not in os.environ and "CODEX_ALLOWED_ROOTS" not in os.environ
     assert "CODEX_MCP_PERMISSION_MODE" not in os.environ
-    assert Path(os.environ["CODEX_MCP_STATE_DB"]).is_relative_to(os.environ["XDG_STATE_HOME"])
-    if sys.argv[1:] == ["app-server"]:
-        codex()
+    if "WORKER_SMOKE_REPO" in os.environ:
+        workspace = Path(os.environ["WORKER_SMOKE_REPO"])
+        assert Path.home() == workspace.parent
+        assert Path(os.environ["CODEX_WORKSPACE_BRIDGE_CONFIG"]) == workspace.parent / "bridge.json"
+        if sys.argv[1:] == ["app-server"]:
+            assert Path(os.environ["CODEX_MCP_STATE_DB"]).is_relative_to(
+                Path.home() / ".local" / "state" / "codex-workspace" / "bridge"
+            )
+        assert "OPENAI_API_KEY" not in os.environ and "CODEX_API_KEY" not in os.environ
     else:
+        workspace = Path.cwd()
+        assert "CODEX_WORKSPACE_BRIDGE_CONFIG" not in os.environ
+        assert "CODEX_PROJECTS_ROOT" not in os.environ and "CODEX_ALLOWED_ROOTS" not in os.environ
+        assert Path(os.environ["CODEX_MCP_STATE_DB"]).is_relative_to(os.environ["XDG_STATE_HOME"])
+    if sys.argv[1:] == ["app-server"]:
+        codex(workspace)
+    else:
+        assert Path.cwd() == workspace
         pi()
