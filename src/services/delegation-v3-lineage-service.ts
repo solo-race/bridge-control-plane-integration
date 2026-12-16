@@ -38,10 +38,11 @@ import {
   lineageError,
   patternCovers,
   productCorrectionAssignment,
-  sameSet,
-  unique
+  sameSet
 } from "./delegation-v3-lineage-rules.js";
 import { sha256Text } from "./codex-task-policy.js";
+import { createRunLock } from "./run-lock.js";
+import { unique } from "./unique.js";
 
 export const MAX_DELEGATION_V3_CHILDREN = 2 as const;
 const MAX_LINEAGE_SCAN_ENTRIES = 1_000 as const;
@@ -57,7 +58,7 @@ const TERMINAL_RUNNER_STATUSES = new Set([
   "canceled",
   "committed"
 ]);
-const lineageLocks = new Map<string, Promise<void>>();
+export const withDelegationV3LineageLock = createRunLock();
 
 type LineageReviewMetadata = {
   status: "not_applicable" | "eligible" | "limit_reached" | "blocked";
@@ -631,25 +632,5 @@ export class DelegationV3LineageService {
       });
     }
     throw lineageError("Unable to construct a kind-specific Delegation v3 child payload.");
-  }
-}
-
-export async function withDelegationV3LineageLock<T>(
-  rootPath: string,
-  rootRunId: string,
-  operation: () => Promise<T>
-): Promise<T> {
-  const key = `${rootPath}\0${rootRunId}`;
-  const previous = lineageLocks.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const current = new Promise<void>((resolve) => { release = resolve; });
-  const queued = previous.then(() => current);
-  lineageLocks.set(key, queued);
-  await previous;
-  try {
-    return await operation();
-  } finally {
-    release();
-    if (lineageLocks.get(key) === queued) lineageLocks.delete(key);
   }
 }

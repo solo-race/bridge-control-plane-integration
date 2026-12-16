@@ -1,6 +1,6 @@
 import { access, readFile } from "node:fs/promises";
 import { describe, expect, test } from "vitest";
-import { toolCatalog } from "../src/tools/catalog.js";
+import { toolRegistry } from "../src/tools/registry.js";
 
 const REMOVED_TOOLS = [
   "repo_plan_review",
@@ -56,8 +56,8 @@ const REMOVED_SOURCE_FILES = [
 
 describe("canonical workflow drift guards", () => {
   test("locks the intentional 47-tool surface and removed public names", () => {
-    expect(toolCatalog).toHaveLength(47);
-    const names = toolCatalog.map(({ name }) => name);
+    expect(toolRegistry).toHaveLength(47);
+    const names = toolRegistry.map(({ name }) => name);
     for (const removed of REMOVED_TOOLS) expect(names).not.toContain(removed);
   });
 
@@ -92,7 +92,7 @@ describe("canonical workflow drift guards", () => {
 
     const toolSurface = await readFile("docs/TOOL_SURFACE.md", "utf8");
     expect(toolSurface).toContain("## Tool Groups");
-    for (const { name } of toolCatalog) {
+    for (const { name } of toolRegistry) {
       expect(toolSurface).toContain(`### \`${name}\``);
     }
 

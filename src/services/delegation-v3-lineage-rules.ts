@@ -57,10 +57,6 @@ export function sameSet(left: readonly string[], right: readonly string[]): bool
   return left.length === right.length && left.every((value) => right.includes(value));
 }
 
-export function unique(values: readonly string[]): string[] {
-  return [...new Set(values)];
-}
-
 export function productCorrectionAssignment(correction: ProductReviewCorrection): string {
   const failedEntries = correction.evidence.filter(({ verdict }) => verdict === "failed");
   const failedEvidence = failedEntries

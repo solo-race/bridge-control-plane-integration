@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
 import { RootRegistry } from "../src/services/root-registry.js";
 import type { PatchsetApplyResult, PatchsetPrepareResult, PatchsetReviewResult, PatchsetRollbackResult } from "../src/contracts/patchset.contract.js";
-import { applyPatchsetHandler, preparePatchsetHandler, reviewPatchsetHandler, rollbackPatchsetHandler } from "../src/tools/handlers.js";
+import { applyPatchsetHandler, preparePatchsetHandler, reviewPatchsetHandler, rollbackPatchsetHandler } from "../src/tools/handlers/patchsets.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
 
 const execFileAsync = promisify(execFile);

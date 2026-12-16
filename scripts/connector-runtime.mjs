@@ -3,6 +3,18 @@ import { access } from "node:fs/promises";
 import { constants } from "node:fs";
 import process from "node:process";
 
+export function envValue(primaryName, legacyName, fallback) {
+  const primary = process.env[primaryName];
+  if (primary && primary.trim() !== "") {
+    return primary;
+  }
+  const legacy = legacyName ? process.env[legacyName] : undefined;
+  if (legacy && legacy.trim() !== "") {
+    return legacy;
+  }
+  return fallback;
+}
+
 export async function ensureReadableConfig(path) {
   try {
     await access(path, constants.R_OK);

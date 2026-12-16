@@ -15,8 +15,9 @@ import { parseCodexRunManifest } from "./codex-run-manifest.js";
 import type { GitReviewService } from "./git-review-service.js";
 import type { PathSandbox } from "./path-sandbox.js";
 import type { WritePolicy } from "./write-policy.js";
+import { createRunLock } from "./run-lock.js";
 
-const reviewLocks = new Map<string, Promise<void>>();
+const withReviewLock = createRunLock();
 
 export class CodexReviewAttestationService {
   constructor(
@@ -190,22 +191,6 @@ export class CodexReviewAttestationService {
     if (input.product_verdict === "failed" && failed.length === 0) {
       throw reviewError("CODEX_REVIEW_EVIDENCE_INVALID", "Failed product verdict requires at least one failed PAC verdict.");
     }
-  }
-}
-
-async function withReviewLock<T>(root: string, runId: string, operation: () => Promise<T>): Promise<T> {
-  const key = `${root}\0${runId}`;
-  const previous = reviewLocks.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const current = new Promise<void>((resolve) => { release = resolve; });
-  const queued = previous.then(() => current);
-  reviewLocks.set(key, queued);
-  await previous;
-  try {
-    return await operation();
-  } finally {
-    release();
-    if (reviewLocks.get(key) === queued) reviewLocks.delete(key);
   }
 }
 

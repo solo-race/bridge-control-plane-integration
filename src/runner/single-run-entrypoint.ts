@@ -2,11 +2,8 @@ import type { AgentRunnerStatus, AgentRunnerEventType } from "../delegation/arti
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
 import { RootRegistry } from "../services/root-registry.js";
-import {
-  DelegationConsumer,
-  type DelegationPollStopReason,
-  type DelegationSubmissionResult
-} from "./delegation-consumer.js";
+import { DelegationConsumer } from "./delegation-consumer.js";
+import type { DelegationPollStopReason, DelegationSubmissionResult } from "./delegation-consumer-types.js";
 import type { ControlPlaneOperation } from "./control-plane-contracts.js";
 import { persistFinalizationDecision } from "./git-evidence-finalizer.js";
 import { ResultFinalizer } from "./result-finalizer.js";

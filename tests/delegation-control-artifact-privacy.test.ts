@@ -16,7 +16,7 @@ import {
   searchHandler,
   treeHandler,
   writeFileHandler
-} from "../src/tools/handlers.js";
+} from "../src/tools/handlers/developer.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
 
 const execFileAsync = promisify(execFile);

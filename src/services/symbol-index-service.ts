@@ -15,7 +15,7 @@ import {
 } from "../contracts/symbol-context.contract.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { atomicWriteJson } from "../runtime/fs-helpers.js";
+import { atomicWriteJson, isNotFoundError } from "../runtime/fs-helpers.js";
 import { readFilePrefix } from "./bounded-read.js";
 import { GitService } from "./git-service.js";
 import { PathSandbox } from "./path-sandbox.js";
@@ -293,10 +293,6 @@ function withWarnings(index: SymbolIndex, warnings: string[]): SymbolIndex {
     return index;
   }
   return { ...index, warnings: [...new Set([...index.warnings, ...warnings])].sort() };
-}
-
-function isNotFoundError(error: unknown): boolean {
-  return Boolean(error && typeof error === "object" && "code" in error && error.code === "ENOENT");
 }
 
 function dedupeBy<T>(items: T[], key: (item: T) => string): T[] {

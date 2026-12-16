@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   IntegrationReviewArtifactSchema,
@@ -10,6 +9,7 @@ import {
   type IntegrationReviewWriteResult
 } from "../contracts/integration-review.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { readFilePrefix } from "./bounded-read.js";
 import { CodexResultService } from "./codex-result-service.js";
 import { DelegationGateService } from "./delegation-gate-service.js";
 import { FileWriter } from "./file-writer.js";
@@ -21,6 +21,7 @@ import { PathSandbox } from "./path-sandbox.js";
 import { hashCanonical } from "./product-contract-service.js";
 import { SemanticReviewService } from "./semantic-review-service.js";
 import { WritePolicy } from "./write-policy.js";
+import { uniqueSorted } from "./unique.js";
 
 const INTEGRATION_ROOT = ".chatgpt/integration-reviews";
 const MAX_ARTIFACT_BYTES = 2 * 1024 * 1024;
@@ -205,7 +206,7 @@ export class IntegrationReviewService {
 
   async resolvePathset(input: { repo_id: string; integration_id: string; expected_head_sha: string }): Promise<IntegrationReviewArtifact> {
     const path = `${INTEGRATION_ROOT}/${input.integration_id}.json`;
-    const text = await readBounded(join(this.root, path), MAX_ARTIFACT_BYTES);
+    const text = await readIntegrationArtifact(join(this.root, path));
     let artifact: IntegrationReviewArtifact;
     try {
       artifact = IntegrationReviewArtifactSchema.parse(JSON.parse(text) as unknown);
@@ -243,7 +244,7 @@ export class IntegrationReviewService {
 
   private async readValidation(validationId: string, headSha: string, worktreeFingerprint: string): Promise<{ artifact_sha256: string }> {
     const path = join(this.root, ".chatgpt", "validation", validationId, "result.json");
-    const text = await readBounded(path, MAX_ARTIFACT_BYTES);
+    const text = await readIntegrationArtifact(path);
     const value = JSON.parse(text) as Record<string, unknown>;
     if (
       value.validation_id !== validationId
@@ -269,16 +270,13 @@ function createIntegrationId(now: Date): string {
   return `integration-${now.toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
 }
 
-async function readBounded(path: string, maxBytes: number): Promise<string> {
-  const text = await readFile(path, "utf8");
-  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+async function readIntegrationArtifact(path: string): Promise<string> {
+  const { buffer, truncated } = await readFilePrefix(path, MAX_ARTIFACT_BYTES);
+  const text = buffer.toString("utf8");
+  if (truncated || Buffer.byteLength(text, "utf8") > MAX_ARTIFACT_BYTES) {
     throw new RepoReaderError("SIZE_LIMIT_EXCEEDED", "Integration artifact exceeds the bounded read limit.");
   }
   return text;
-}
-
-function uniqueSorted(values: readonly string[]): string[] {
-  return [...new Set(values)].sort((left, right) => left.localeCompare(right));
 }
 
 function samePathSet(left: readonly string[], right: readonly string[]): boolean {

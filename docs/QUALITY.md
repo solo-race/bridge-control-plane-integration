@@ -8,8 +8,7 @@ architecture, clear tool surface, and conservative safety model.
 ## Architecture Invariants
 
 - Tool flow stays `contracts -> toolContracts -> package definitions -> registry -> define-tool -> package handlers -> services`.
-- `src/tools/catalog.ts` remains a thin compatibility re-export of the registry:
-  no definitions, inline Zod schemas, or policy logic.
+- Use `src/tools/registry.ts` directly for the canonical tool list and order.
 - Handlers stay thin: resolve context, create services, call services, return envelopes.
 - Filesystem access stays behind the existing sandbox, ignore, classifier, reader, writer, and policy services.
 - Mutating behavior stays separate from read services.

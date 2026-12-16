@@ -48,11 +48,7 @@ import { ValidateInputSchema, ValidateResultSchema } from "../src/contracts/vali
 import { CurrentWorkSessionInputSchema, CurrentWorkSessionResultSchema, StartWorkSessionInputSchema, StartWorkSessionResultSchema, UpdateWorkSessionInputSchema, UpdateWorkSessionResultSchema } from "../src/contracts/work-session.contract.js";
 import { RepoReaderConfigSchema } from "../src/config/schema.js";
 import { nonDestructiveMutationAnnotations, readOnlyAnnotations, safeMutationAnnotations, writeAnnotations } from "../src/tools/annotations.js";
-import { toolCatalog } from "../src/tools/catalog.js";
 import { CANONICAL_TOOL_ORDER, toolRegistry, toolsForPackage } from "../src/tools/registry.js";
-import * as handlerExports from "../src/tools/handlers.js";
-import type { ToolDefinition } from "../src/tools/catalog.js";
-import type { ToolName } from "../src/tools/contracts.js";
 import { toolContracts } from "../src/tools/contracts.js";
 import { MUTATING_TOOL_NAMES, isMutatingToolName } from "../src/tools/mutating-tools.js";
 import { createAuditEvent } from "../src/runtime/telemetry.js";
@@ -68,9 +64,9 @@ function schemaDescription(schema: unknown): string | undefined {
   return (schema as { description?: string }).description;
 }
 
-describe("tool catalog contracts", () => {
+describe("tool registry contracts", () => {
   test("all tools have required metadata and appropriate annotations", () => {
-    expect(toolCatalog.map((tool) => tool.name)).toEqual([
+    expect(toolRegistry.map((tool) => tool.name)).toEqual([
       "repo_list_roots",
       "repo_policy_explain",
       "repo_last_write",
@@ -120,7 +116,7 @@ describe("tool catalog contracts", () => {
       "repo_write_handoff"
     ]);
 
-    for (const tool of toolCatalog) {
+    for (const tool of toolRegistry) {
       expect(tool.title.length).toBeGreaterThan(0);
       expect(tool.description.startsWith("Use this when")).toBe(true);
       expect(tool.inputSchema).toBeDefined();
@@ -145,7 +141,7 @@ describe("tool catalog contracts", () => {
     const serverInstructionBytes = Buffer.byteLength(SERVER_INSTRUCTIONS, "utf8");
     const stdioInstructionBytes = Buffer.byteLength(STDIO_SERVER_INSTRUCTIONS, "utf8");
     const descriptionSourceBytes = readFileSync("src/tools/descriptions.ts").byteLength;
-    const descriptionPayloadBytes = Buffer.byteLength(toolCatalog.map((tool) => tool.description).join(" "), "utf8");
+    const descriptionPayloadBytes = Buffer.byteLength(toolRegistry.map((tool) => tool.description).join(" "), "utf8");
 
     // Each adapter delivers its own instruction set: the HTTP adapter keeps its
     // reviewed budget, and the stdio adapter contributes a compact cross-tool
@@ -158,7 +154,7 @@ describe("tool catalog contracts", () => {
     expect(serverInstructionBytes + stdioInstructionBytes).toBeLessThan(Math.floor(15_644 * 0.5));
     expect(descriptionSourceBytes).toBeLessThan(Math.floor(16_819 * 0.5));
 
-    const description = (name: string) => toolCatalog.find((tool) => tool.name === name)?.description ?? "";
+    const description = (name: string) => toolRegistry.find((tool) => tool.name === name)?.description ?? "";
     expect(description("repo_context_map")).toContain("file-level impact");
     expect(description("repo_context_map")).toContain("repo_symbol_context");
     expect(description("repo_symbol_context")).toContain("symbol-level evidence");
@@ -196,32 +192,32 @@ describe("tool catalog contracts", () => {
       "repo_write_changes",
       "repo_write_handoff"
     ]);
-    expect(MUTATING_TOOL_NAMES).toEqual(toolCatalog
+    expect(MUTATING_TOOL_NAMES).toEqual(toolRegistry
       .filter((tool) => tool.annotations.readOnlyHint === false)
       .map((tool) => tool.name));
-    const writeFile = toolCatalog.find((tool) => tool.name === "repo_write_file");
-    const policyExplain = toolCatalog.find((tool) => tool.name === "repo_policy_explain");
-    const prepareCodexTask = toolCatalog.find((tool) => tool.name === "repo_prepare_codex_task");
-    const writeCodexTask = toolCatalog.find((tool) => tool.name === "repo_write_codex_task");
-    const agentRuns = toolCatalog.find((tool) => tool.name === "repo_agent_runs");
-    const writeAgentReply = toolCatalog.find((tool) => tool.name === "repo_write_agent_reply");
-    const codexReview = toolCatalog.find((tool) => tool.name === "repo_codex_review");
-    const writeCodexReview = toolCatalog.find((tool) => tool.name === "repo_write_codex_review");
-    const writeChanges = toolCatalog.find((tool) => tool.name === "repo_write_changes");
-    const writeHandoff = toolCatalog.find((tool) => tool.name === "repo_write_handoff");
-    const stageCommit = toolCatalog.find((tool) => tool.name === "repo_write_stage_commit");
-    const recover = toolCatalog.find((tool) => tool.name === "repo_write_recover");
-    const validate = toolCatalog.find((tool) => tool.name === "repo_validate");
-    const startWorkSession = toolCatalog.find((tool) => tool.name === "repo_start_work_session");
-    const updateWorkSession = toolCatalog.find((tool) => tool.name === "repo_update_work_session");
-    const currentWorkSession = toolCatalog.find((tool) => tool.name === "repo_current_work_session");
-    const lastWrite = toolCatalog.find((tool) => tool.name === "repo_last_write");
-    const decisionMemory = toolCatalog.find((tool) => tool.name === "repo_decision_memory");
-    const contextMap = toolCatalog.find((tool) => tool.name === "repo_context_map");
-    const symbolContext = toolCatalog.find((tool) => tool.name === "repo_symbol_context");
-    const failureDiagnose = toolCatalog.find((tool) => tool.name === "repo_failure_diagnose");
-    const semanticReview = toolCatalog.find((tool) => tool.name === "repo_semantic_review");
-    const shipReview = toolCatalog.find((tool) => tool.name === "repo_ship_review");
+    const writeFile = toolRegistry.find((tool) => tool.name === "repo_write_file");
+    const policyExplain = toolRegistry.find((tool) => tool.name === "repo_policy_explain");
+    const prepareCodexTask = toolRegistry.find((tool) => tool.name === "repo_prepare_codex_task");
+    const writeCodexTask = toolRegistry.find((tool) => tool.name === "repo_write_codex_task");
+    const agentRuns = toolRegistry.find((tool) => tool.name === "repo_agent_runs");
+    const writeAgentReply = toolRegistry.find((tool) => tool.name === "repo_write_agent_reply");
+    const codexReview = toolRegistry.find((tool) => tool.name === "repo_codex_review");
+    const writeCodexReview = toolRegistry.find((tool) => tool.name === "repo_write_codex_review");
+    const writeChanges = toolRegistry.find((tool) => tool.name === "repo_write_changes");
+    const writeHandoff = toolRegistry.find((tool) => tool.name === "repo_write_handoff");
+    const stageCommit = toolRegistry.find((tool) => tool.name === "repo_write_stage_commit");
+    const recover = toolRegistry.find((tool) => tool.name === "repo_write_recover");
+    const validate = toolRegistry.find((tool) => tool.name === "repo_validate");
+    const startWorkSession = toolRegistry.find((tool) => tool.name === "repo_start_work_session");
+    const updateWorkSession = toolRegistry.find((tool) => tool.name === "repo_update_work_session");
+    const currentWorkSession = toolRegistry.find((tool) => tool.name === "repo_current_work_session");
+    const lastWrite = toolRegistry.find((tool) => tool.name === "repo_last_write");
+    const decisionMemory = toolRegistry.find((tool) => tool.name === "repo_decision_memory");
+    const contextMap = toolRegistry.find((tool) => tool.name === "repo_context_map");
+    const symbolContext = toolRegistry.find((tool) => tool.name === "repo_symbol_context");
+    const failureDiagnose = toolRegistry.find((tool) => tool.name === "repo_failure_diagnose");
+    const semanticReview = toolRegistry.find((tool) => tool.name === "repo_semantic_review");
+    const shipReview = toolRegistry.find((tool) => tool.name === "repo_ship_review");
 
     expect(policyExplain).toBeDefined();
     expect(policyExplain?.inputSchema).toBe(PolicyExplainInputSchema);
@@ -280,12 +276,12 @@ describe("tool catalog contracts", () => {
     expect(shipReview?.inputSchema).toBe(ShipReviewToolInputSchema);
     expect(shipReview?.outputSchema).toBe(ShipReviewResultSchema);
     expect(shipReview?.annotations).toEqual(readOnlyAnnotations);
-    expect(toolCatalog.some((tool) => (tool.name as string) === "repo_decision_log")).toBe(false);
+    expect(toolRegistry.some((tool) => (tool.name as string) === "repo_decision_log")).toBe(false);
     expect((toolContracts as Record<string, unknown>).repo_decision_log).toBeUndefined();
-    expect(toolCatalog.some((tool) => (tool.name as string) === "repo_plan_review")).toBe(false);
+    expect(toolRegistry.some((tool) => (tool.name as string) === "repo_plan_review")).toBe(false);
     expect((toolContracts as Record<string, unknown>).repo_plan_review).toBeUndefined();
     for (const removedTool of ["repo_git_stage", "repo_git_unstage", "repo_git_commit", "repo_next_action"]) {
-      expect(toolCatalog.some((tool) => (tool.name as string) === removedTool)).toBe(false);
+      expect(toolRegistry.some((tool) => (tool.name as string) === removedTool)).toBe(false);
       expect((toolContracts as Record<string, unknown>)[removedTool]).toBeUndefined();
     }
     expect(writeFile).toBeDefined();
@@ -324,7 +320,7 @@ describe("tool catalog contracts", () => {
     expect(currentWorkSession?.inputSchema).toBe(CurrentWorkSessionInputSchema);
     expect(currentWorkSession?.outputSchema).toBe(CurrentWorkSessionResultSchema);
     expect(currentWorkSession?.annotations).toEqual(readOnlyAnnotations);
-    const restorePaths = toolCatalog.find((tool) => tool.name === "repo_git_restore_paths");
+    const restorePaths = toolRegistry.find((tool) => tool.name === "repo_git_restore_paths");
     expect(restorePaths).toBeDefined();
     expect(restorePaths?.inputSchema).toBe(GitRestorePathsInputSchema);
     expect(restorePaths?.outputSchema).toBe(GitRestorePathsResultSchema);
@@ -335,9 +331,9 @@ describe("tool catalog contracts", () => {
   });
 
   test("internal registry composes exact packages without changing the canonical surface", () => {
-    expect(toolRegistry).toBe(toolCatalog);
     expect(toolRegistry.map((tool) => tool.name)).toEqual(CANONICAL_TOOL_ORDER);
     expect(new Set(CANONICAL_TOOL_ORDER).size).toBe(47);
+    expect(new Set(toolRegistry.map((tool) => tool.handler)).size).toBe(toolRegistry.length);
     expect([...CANONICAL_TOOL_ORDER].sort()).toEqual(Object.keys(toolContracts).sort());
 
     expect(toolsForPackage("developer").map((tool) => tool.name)).toEqual([
@@ -453,9 +449,9 @@ describe("tool catalog contracts", () => {
   });
 
   test("handoff intent is routed to repo_write_handoff description only", () => {
-    const writeFile = toolCatalog.find((tool) => tool.name === "repo_write_file");
-    const writeChanges = toolCatalog.find((tool) => tool.name === "repo_write_changes");
-    const writeHandoff = toolCatalog.find((tool) => tool.name === "repo_write_handoff");
+    const writeFile = toolRegistry.find((tool) => tool.name === "repo_write_file");
+    const writeChanges = toolRegistry.find((tool) => tool.name === "repo_write_changes");
+    const writeHandoff = toolRegistry.find((tool) => tool.name === "repo_write_handoff");
     const handoffTerms = /handoff|handoffs|resume note|session handoff/i;
 
     expect(writeFile?.description).not.toMatch(handoffTerms);
@@ -478,7 +474,7 @@ describe("tool catalog contracts", () => {
   });
 
   test("repo_git_review is read-only and does not expose no-op diff hunk input", () => {
-    const reviewTool = toolCatalog.find((tool) => tool.name === "repo_git_review");
+    const reviewTool = toolRegistry.find((tool) => tool.name === "repo_git_review");
 
     expect(reviewTool?.annotations).toEqual(readOnlyAnnotations);
     expect(Object.keys(reviewTool?.inputSchema.shape ?? {}).sort()).toEqual([
@@ -1017,7 +1013,7 @@ describe("tool catalog contracts", () => {
         args: ["--unsafe"]
       }
     }).success).toBe(false);
-    const indexTool = toolCatalog.find((tool) => tool.name === "repo_code_index");
+    const indexTool = toolRegistry.find((tool) => tool.name === "repo_code_index");
     expect(indexTool?.inputSchema.safeParse({ repo_id: "fixture", action: "status" }).success).toBe(true);
     expect(indexTool?.inputSchema.safeParse({ repo_id: "fixture", action: "start", path: "/tmp/other" }).success).toBe(false);
     expect(indexTool?.description).toContain("explicitly ask the user");
@@ -1047,7 +1043,7 @@ describe("tool catalog contracts", () => {
   });
 
   test("repo_read_many advertises exclude globs and file content output", () => {
-    const readMany = toolCatalog.find((tool) => tool.name === "repo_read_many");
+    const readMany = toolRegistry.find((tool) => tool.name === "repo_read_many");
     expect(readMany?.inputSchema.shape.exclude_globs).toBeDefined();
     expect(readMany?.inputSchema.safeParse({ repo_id: "fixture" }).success).toBe(false);
     expect(readMany?.inputSchema.safeParse({ repo_id: "fixture", paths: ["README.md"] }).success).toBe(true);
@@ -1084,7 +1080,7 @@ describe("tool catalog contracts", () => {
   });
 
   test("repo_git_diff advertises minimal first-call guidance", () => {
-    const gitDiff = toolCatalog.find((tool) => tool.name === "repo_git_diff");
+    const gitDiff = toolRegistry.find((tool) => tool.name === "repo_git_diff");
 
     expect(gitDiff?.description).toContain("Default first call should pass only repo_id");
     expect(gitDiff?.description).toContain("add filters only for a second pass");
@@ -1093,9 +1089,9 @@ describe("tool catalog contracts", () => {
   });
 
   test("every tool uses the central contract objects", () => {
-    expect(toolCatalog.map((tool) => tool.name).sort()).toEqual(Object.keys(toolContracts).sort());
+    expect(toolRegistry.map((tool) => tool.name).sort()).toEqual(Object.keys(toolContracts).sort());
 
-    for (const tool of toolCatalog) {
+    for (const tool of toolRegistry) {
       const contract = toolContracts[tool.name];
       expect(tool.inputSchema).toBe(contract.input);
       expect(tool.outputSchema).toBe(contract.output);
@@ -1158,7 +1154,7 @@ describe("tool catalog contracts", () => {
   });
 
   test("exposed tool surface shape stays stable", () => {
-    expect(toolCatalog.map((tool) => ({
+    expect(toolRegistry.map((tool) => ({
       name: tool.name,
       title: tool.title,
       description: tool.description,
@@ -2618,78 +2614,8 @@ describe("tool catalog contracts", () => {
     `);
   });
 
-  test("legacy catalog, handler, and tool-name imports preserve their complete compatibility surface", () => {
-    const legacyDefinitions: readonly ToolDefinition[] = toolCatalog;
-    const legacyNames: ToolName[] = legacyDefinitions.map((tool) => tool.name);
-
-    expect(legacyNames).toEqual(CANONICAL_TOOL_ORDER);
-    expect(Object.keys(handlerExports).sort()).toEqual([
-      "agentRunsHandler",
-      "applyPatchsetHandler",
-      "changePlanHandler",
-      "cleanupPathsHandler",
-      "codeIndexHandler",
-      "codexReviewHandler",
-      "contextMapHandler",
-      "currentWorkSessionHandler",
-      "decisionMemoryHandler",
-      "failureDiagnoseHandler",
-      "fetchFileHandler",
-      "gitDiffHandler",
-      "gitRestorePathsHandler",
-      "gitReviewHandler",
-      "gitStatusHandler",
-      "lastWriteHandler",
-      "listRootsHandler",
-      "operationLedgerHandler",
-      "policyExplainHandler",
-      "prepareCodexTaskHandler",
-      "preparePatchsetHandler",
-      "projectBriefHandler",
-      "readManyHandler",
-      "reviewPatchsetHandler",
-      "rollbackPatchsetHandler",
-      "searchHandler",
-      "semanticReviewHandler",
-      "shipReviewHandler",
-      "startWorkSessionHandler",
-      "steerCodexTurnHandler",
-      "symbolContextHandler",
-      "taskInventoryHandler",
-      "treeHandler",
-      "updateWorkSessionHandler",
-      "validateHandler",
-      "writeAgentReplyHandler",
-      "writeChangesHandler",
-      "writeCodexReviewHandler",
-      "writeCodexTaskHandler",
-      "writeCommitHandler",
-      "writeFileHandler",
-      "writeHandoffHandler",
-      "writeIntegrationReviewHandler",
-      "writeRecoverHandler",
-      "writeStageCommitHandler",
-      "writeStageHandler",
-      "writeUnstageHandler"
-    ]);
-    for (const handler of Object.values(handlerExports)) expect(handler).toBeTypeOf("function");
-  });
-
-  test("legacy catalog and handler imports are thin compatibility barrels", () => {
-    const catalogSource = readFileSync("src/tools/catalog.ts", "utf8");
-    const handlerSource = readFileSync("src/tools/handlers.ts", "utf8");
-
-    expect(catalogSource).toContain("toolRegistry as toolCatalog");
-    expect(catalogSource).not.toContain("name: \"repo_");
-    expect(handlerSource).toContain("./handlers/developer.js");
-    expect(handlerSource).toContain("./handlers/delegation.js");
-    expect(handlerSource).toContain("./handlers/patchsets.js");
-    expect(handlerSource).not.toMatch(/new\s+\w+Service\s*\(/);
-    expect(handlerSource.split(/\r?\n/).filter(Boolean).length).toBeLessThanOrEqual(10);
-  });
-
-  test("catalog does not define inline zod schemas", () => {
-    const source = readFileSync("src/tools/catalog.ts", "utf8");
+  test("registry does not define inline zod schemas", () => {
+    const source = readFileSync("src/tools/registry.ts", "utf8");
 
     expect(source).not.toMatch(/\binputSchema:\s*{/);
     expect(source).not.toMatch(/\boutputSchema:\s*{/);
@@ -2700,7 +2626,7 @@ describe("tool catalog contracts", () => {
 
 function contractSummaries(names: string[]) {
   return names.map((name) => {
-    const tool = toolCatalog.find((candidate) => candidate.name === name);
+    const tool = toolRegistry.find((candidate) => candidate.name === name);
     expect(tool, `${name} should exist`).toBeDefined();
     return {
       name,

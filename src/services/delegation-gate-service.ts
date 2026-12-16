@@ -16,6 +16,7 @@ import {
   type DelegationRunManifestV3
 } from "../contracts/delegation-v3.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { readSafeRunArtifact, writeSafeRunJson } from "../delegation/safe-artifact.js";
 import { parseCodexRunManifest } from "./codex-run-manifest.js";
 import { CODEX_RUN_DIR, codexRunPaths } from "./codex-run-paths.js";
@@ -29,6 +30,7 @@ import { matchesGlob } from "./glob-service.js";
 import { GitService, type GitPathState } from "./git-service.js";
 import { codexReviewAttestationAnySha256 } from "./codex-review-state.js";
 import type { WritePolicy } from "./write-policy.js";
+import { uniqueSorted } from "./unique.js";
 
 const MAX_DISCOVERED_RUNS = 1_000;
 const MAX_MANIFEST_BYTES = 512 * 1024;
@@ -198,7 +200,7 @@ export class DelegationGateService {
         warnings: truncated ? ["DELEGATION_GATE_DISCOVERY_TRUNCATED"] : []
       };
     } catch (error) {
-      if (isNotFound(error)) return { run_ids: [], truncated: false, warnings: [] };
+      if (isNotFoundError(error)) return { run_ids: [], truncated: false, warnings: [] };
       return { run_ids: [], truncated: true, warnings: ["DELEGATION_GATE_DISCOVERY_UNSAFE"] };
     }
   }
@@ -461,12 +463,4 @@ function emptyDecision(paths: string[]): DelegationGateDecision {
     warnings: [],
     truncated: false
   };
-}
-
-function uniqueSorted(values: readonly string[]): string[] {
-  return [...new Set(values)].sort((left, right) => left.localeCompare(right));
-}
-
-function isNotFound(error: unknown): boolean {
-  return Boolean(error && typeof error === "object" && "code" in error && (error as { code?: unknown }).code === "ENOENT");
 }

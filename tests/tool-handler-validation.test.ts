@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import type { RuntimeContext } from "../src/runtime/context.js";
-import { gitStatusHandler } from "../src/tools/handlers.js";
+import { gitStatusHandler } from "../src/tools/handlers/developer.js";
 
 describe("tool handler validation boundary", () => {
   test("validates input against the tool contract before using runtime services", async () => {

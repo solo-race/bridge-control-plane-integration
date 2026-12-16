@@ -9,7 +9,12 @@ export async function readFilePrefix(absolutePath: string, maxBytes: number): Pr
   const handle = await open(absolutePath, "r");
   try {
     const buffer = Buffer.alloc(maxBytes + 1);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    let bytesRead = 0;
+    while (bytesRead < buffer.length) {
+      const chunk = await handle.read(buffer, bytesRead, buffer.length - bytesRead, bytesRead);
+      if (chunk.bytesRead === 0) break;
+      bytesRead += chunk.bytesRead;
+    }
     return {
       buffer: buffer.subarray(0, Math.min(bytesRead, maxBytes)),
       truncated: bytesRead > maxBytes

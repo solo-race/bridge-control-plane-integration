@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import process from "node:process";
-import { createConnectorRuntime, ensureReadableConfig } from "./connector-runtime.mjs";
+import { createConnectorRuntime, ensureReadableConfig, envValue } from "./connector-runtime.mjs";
 import { resolvePnpmDevCommand } from "./platform-command.mjs";
 
 const DEFAULT_CONFIG_PATH = "./config.local.json";
@@ -48,18 +48,6 @@ function ensureRequiredEnv(name) {
     globalThis.console.error(`Missing ${name}. Add it to .env or export it before running pnpm run connect:secure.`);
     process.exit(1);
   }
-}
-
-function envValue(primaryName, legacyName, fallback) {
-  const primary = process.env[primaryName];
-  if (primary && primary.trim() !== "") {
-    return primary;
-  }
-  const legacy = legacyName ? process.env[legacyName] : undefined;
-  if (legacy && legacy.trim() !== "") {
-    return legacy;
-  }
-  return fallback;
 }
 
 function startProcesses() {

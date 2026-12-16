@@ -1,12 +1,11 @@
-import type { CodexTask, CodexTaskResult, CodexTaskWrite } from "../../contracts/codex-task.contract.js";
+import type { CodexTask } from "../../contracts/codex-task.contract.js";
 import {
-  baselineSha256,
-  effectiveForbiddenPatterns,
   numberedAcceptanceCriteria,
-  renderForbiddenPolicySection,
-  type CodexBaseline
+  renderForbiddenPolicySection
 } from "../../services/codex-task-policy.js";
-import type { CodexCorrectiveLineage } from "../../services/codex-lineage-service.js";
+import type { CodexRunManifestV2 } from "./manifest.js";
+
+type CodexCorrectiveLineage = NonNullable<CodexRunManifestV2["lineage"]>;
 
 type ResultPaths = { resultPath: string; resultJsonPath: string };
 
@@ -57,45 +56,6 @@ export function renderCodexPrompt(
     "Do not edit `.chatgpt/**` except this run's `RESULT.json` and optional `RESULT.md`.",
     ""
   ].filter((section) => section !== "").join("\n");
-}
-
-export function renderCodexManifest(input: CodexTaskWrite, prepared: CodexTaskResult, baseline: CodexBaseline): string {
-  return renderCodexManifestWithLineage(input, prepared, baseline);
-}
-
-export function renderCodexManifestWithLineage(
-  input: CodexTaskWrite,
-  prepared: CodexTaskResult,
-  baseline: CodexBaseline,
-  lineage?: CodexCorrectiveLineage
-): string {
-  return `${JSON.stringify({
-    schema_version: 2,
-    repo_id: prepared.repo_id,
-    run_id: prepared.run_id,
-    title: input.title,
-    objective: input.objective,
-    ...(input.context_summary ? { context_summary: input.context_summary } : {}),
-    prompt_path: prepared.prompt_path,
-    result_path: prepared.result_path,
-    result_json_path: prepared.result_json_path,
-    manifest_path: prepared.manifest_path,
-    inspect_first: input.inspect_first,
-    allowed_paths: input.allowed_paths,
-    caller_forbidden_paths: input.forbidden_paths,
-    effective_forbidden_paths: effectiveForbiddenPatterns(input.forbidden_paths),
-    ...(input.implementation_scope ? { implementation_scope: input.implementation_scope } : {}),
-    acceptance_criteria: numberedAcceptanceCriteria(input.acceptance_criteria),
-    ...(lineage ? { lineage } : {}),
-    runner: input.runner,
-    ...(input.validation ? { validation: input.validation } : {}),
-    verification_commands: input.verification_commands,
-    baseline,
-    baseline_sha256: baselineSha256(baseline),
-    prompt_sha256: prepared.prompt_sha256,
-    prompt_byte_count: prepared.prompt_byte_count,
-    created_at: prepared.run_id.match(/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z/)?.[0] ?? null
-  }, null, 2)}\n`;
 }
 
 function renderList(title: string, values: readonly string[]): string {

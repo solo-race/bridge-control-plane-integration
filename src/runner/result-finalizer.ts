@@ -23,8 +23,6 @@ export type InspectDelegationResultInput = {
   run: DelegationRunRecord;
 };
 
-export type FinalizeDelegationResultInput = InspectDelegationResultInput;
-
 export async function inspectDelegationResult({ root, run }: InspectDelegationResultInput): Promise<ResultInspection> {
   if (run.manifest.schema_version !== 3 || run.manifest.repo_id !== run.repo_id || run.manifest.run_id !== run.run_id) {
     return invalidResult("result_invalid");
@@ -74,14 +72,6 @@ export class ResultFinalizer {
     }
   }
 }
-
-export async function finalizeDelegationResult(
-  input: FinalizeDelegationResultInput
-): Promise<ResultFinalizationDecision> {
-  return new ResultFinalizer(input.root).finalize(input.run);
-}
-
-export const finalize = finalizeDelegationResult;
 
 function acceptanceAligned(run: DelegationRunRecord, result: DelegationResultV3): boolean {
   if (run.manifest.schema_version !== 3) return false;

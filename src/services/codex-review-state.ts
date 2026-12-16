@@ -5,7 +5,6 @@ import type {
 } from "../contracts/codex-task.contract.js";
 import {
   CodexReviewAttestationAnySchema,
-  type CodexReviewAttestation,
   type CodexReviewAttestationAny
 } from "../contracts/codex-review-attestation.contract.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
@@ -13,6 +12,7 @@ import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
 import { delegationManifestSha256V3 } from "./delegation-v3-normalizer.js";
 import { sha256Text } from "./codex-task-policy.js";
 import { hashCanonical } from "./product-contract-service.js";
+import { uniqueSorted } from "./unique.js";
 
 const MAX_REVIEW_BYTES = 128 * 1024;
 
@@ -119,18 +119,8 @@ export async function inspectCodexReviewAttestation(input: {
   return { status: "valid", ...summary, reasons: [] };
 }
 
-export function codexReviewAttestationSha256(attestation: CodexReviewAttestation): string {
-  const unsigned = { ...attestation } as Partial<CodexReviewAttestation>;
-  delete unsigned.review_sha256;
-  return hashCanonical(unsigned);
-}
-
 export function codexReviewAttestationAnySha256(attestation: CodexReviewAttestationAny): string {
   const unsigned = { ...attestation } as Partial<CodexReviewAttestationAny>;
   delete unsigned.review_sha256;
   return hashCanonical(unsigned);
-}
-
-function uniqueSorted(values: readonly string[]): string[] {
-  return [...new Set(values)].sort((left, right) => left.localeCompare(right));
 }

@@ -14,13 +14,7 @@ import { RepoReaderError } from "../runtime/errors.js";
 /** The lease is considered stale only after this implementation-owned interval. */
 export const RUNNER_LOCK_STALE_AFTER_MS = 7 * 24 * 60 * 60 * 1_000;
 
-/** The cadence intended for future lease heartbeats. Callers cannot configure it. */
-export const RUNNER_LOCK_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1_000;
-
-// Keep the longer names available to code that refers to the artifact as an
-// agent-runner lock rather than a Delegation runner lock.
 export const AGENT_RUNNER_LOCK_STALE_AFTER_MS = RUNNER_LOCK_STALE_AFTER_MS;
-export const AGENT_RUNNER_LOCK_REFRESH_INTERVAL_MS = RUNNER_LOCK_REFRESH_INTERVAL_MS;
 
 const MAX_LOCK_BYTES = 16 * 1024;
 
@@ -379,8 +373,6 @@ export class RunnerLockStore {
     }
   }
 }
-
-export { RunnerLockStore as DelegationRunnerLockStore };
 
 async function createExclusiveArtifact(root: string, path: string, value: AgentRunnerLock): Promise<void> {
   const absolute = join(root, path);

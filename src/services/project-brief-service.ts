@@ -14,6 +14,7 @@ import { DelegationDriftService } from "./delegation-drift-service.js";
 import { projectProductBrief } from "./project-product-brief.js";
 import { RepoTreeService } from "./repo-tree-service.js";
 import type { RepoConfig } from "./root-registry.js";
+import { uniqueSorted } from "./unique.js";
 
 const DEFAULT_INCLUDE: ProjectBriefInclude[] = ["package", "readme", "architecture", "scripts", "recent_git", "todos"];
 const MAX_DOCS = 5;
@@ -341,8 +342,4 @@ function summarizeMarkdown(text: string): string {
   const heading = lines.find((line) => line.startsWith("#"));
   const firstBody = lines.find((line) => !line.startsWith("#"));
   return [heading, firstBody].filter(Boolean).join(" ").slice(0, 240);
-}
-
-function uniqueSorted(values: readonly string[]): string[] {
-  return [...new Set(values)].sort((left, right) => left.localeCompare(right));
 }

@@ -5,6 +5,7 @@ import { RepoReaderError } from "../runtime/errors.js";
 import { atomicWriteFile, isNotFoundError } from "../runtime/fs-helpers.js";
 import { FileWriter } from "./file-writer.js";
 import { PathSandbox, validateRepoPath } from "./path-sandbox.js";
+import { unique } from "./unique.js";
 import { WritePolicy } from "./write-policy.js";
 
 const MAX_CHANGES_PER_PACK = 25;
@@ -186,10 +187,6 @@ function assertUniqueTargetPaths(changes: WriteChange[]): void {
     }
     seen.add(normalized);
   }
-}
-
-function unique(paths: string[]): string[] {
-  return [...new Set(paths)];
 }
 
 function totalPayloadBytes(changes: WriteChange[]): number {

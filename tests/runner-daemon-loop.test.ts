@@ -16,7 +16,7 @@ import {
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
 import { runPaths } from "../src/delegation/run-store.js";
-import { POLL_IDLE_SLICE_MS } from "../src/runner/delegation-consumer.js";
+import { POLL_IDLE_SLICE_MS } from "../src/runner/delegation-polling.js";
 import { DelegationRunnerDaemon, type RunnerDaemonResult } from "../src/runner/runner-daemon.js";
 import type { DelegationRunnerSettings, RunnerStartupEnabled } from "../src/runner/runner-config.js";
 import { GitService } from "../src/services/git-service.js";

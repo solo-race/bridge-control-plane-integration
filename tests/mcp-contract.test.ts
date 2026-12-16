@@ -10,7 +10,7 @@ import { describe, expect, test } from "vitest";
 import { SERVER_INSTRUCTIONS, createMcpServer } from "../src/register.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { nonDestructiveMutationAnnotations, readOnlyAnnotations, safeMutationAnnotations, writeAnnotations } from "../src/tools/annotations.js";
-import { toolCatalog } from "../src/tools/catalog.js";
+import { toolRegistry } from "../src/tools/registry.js";
 import { MUTATING_TOOL_NAMES, isMutatingToolName } from "../src/tools/mutating-tools.js";
 
 const execFileAsync = promisify(execFile);
@@ -52,7 +52,7 @@ describe("MCP contract", () => {
     const { client, close } = await connectFixtureServer();
     try {
       const listed = await client.listTools();
-      expect(new Set(listed.tools.map((tool) => tool.name))).toEqual(new Set(toolCatalog.map((tool) => tool.name)));
+      expect(listed.tools.map((tool) => tool.name)).toEqual(toolRegistry.map((tool) => tool.name));
 
       for (const tool of listed.tools) {
         expect(tool.title).toEqual(expect.any(String));
@@ -1845,7 +1845,7 @@ describe("MCP contract", () => {
         counts: { total: 1, passed: 1, failed: 0, skipped: 0 },
         warnings: []
       });
-      const definition = toolCatalog.find((tool) => tool.name === "repo_validate");
+      const definition = toolRegistry.find((tool) => tool.name === "repo_validate");
       expect(definition?.outputSchema.safeParse(result.structuredContent).success).toBe(true);
     } finally {
       await close();
@@ -1901,7 +1901,7 @@ describe("MCP contract", () => {
         warnings: []
       });
       for (const name of ["repo_start_work_session", "repo_update_work_session", "repo_current_work_session"]) {
-        const definition = toolCatalog.find((tool) => tool.name === name);
+        const definition = toolRegistry.find((tool) => tool.name === name);
         const result = name === "repo_start_work_session" ? started : name === "repo_update_work_session" ? updated : current;
         expect(definition?.outputSchema.safeParse(result.structuredContent).success, name).toBe(true);
       }
@@ -1932,7 +1932,7 @@ describe("MCP contract", () => {
           text: expect.stringMatching(/invalid|argument|schema/i)
         })
       ]));
-      const definition = toolCatalog.find((tool) => tool.name === "repo_prepare_codex_task");
+      const definition = toolRegistry.find((tool) => tool.name === "repo_prepare_codex_task");
       expect(definition?.description).toContain("Delegation v3");
       expect(definition?.inputSchema.safeParse({
         repo_id: "fixture",
@@ -1957,7 +1957,7 @@ describe("MCP contract", () => {
         expect(result.isError, name).toBeUndefined();
         expect(result.structuredContent, name).toBeDefined();
 
-        const definition = toolCatalog.find((tool) => tool.name === name);
+        const definition = toolRegistry.find((tool) => tool.name === name);
         expect(definition, name).toBeDefined();
         const parsed = definition!.outputSchema.safeParse(result.structuredContent);
         expect(parsed.error?.issues, name).toBeUndefined();
@@ -2021,7 +2021,7 @@ describe("MCP contract", () => {
         deleted_paths: ["docs/rollback-mcp.md"],
         counts: { restored: 1, deleted: 1, skipped: 0 }
       });
-      const definition = toolCatalog.find((tool) => tool.name === "repo_rollback_patchset");
+      const definition = toolRegistry.find((tool) => tool.name === "repo_rollback_patchset");
       expect(definition?.outputSchema.safeParse(result.structuredContent).success).toBe(true);
     } finally {
       await close();

@@ -280,8 +280,6 @@ async function assertExistingStateArtifactSafe(root: string, relativePath: strin
   }
 }
 
-export { ControlPlaneStateStore as AgentRunnerControlPlaneStateStore };
-
 export function controlPlaneStatePath(runId: string): string {
   return runPaths(runId).control_plane_path;
 }

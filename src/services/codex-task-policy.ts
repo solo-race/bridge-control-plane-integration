@@ -2,8 +2,6 @@ import { createHash } from "node:crypto";
 import type { CodexTask } from "../contracts/codex-task.contract.js";
 import { matchesGlob } from "./glob-service.js";
 
-export const LEGACY_VERIFICATION_WARNING = "CODEX_LEGACY_VERIFICATION_COMMANDS_PRESENT";
-
 export const DEFAULT_CODEX_FORBIDDEN_PATTERNS = [
   ".env*",
   ".git/**",
@@ -58,10 +56,6 @@ export function numberedAcceptanceCriteria(input: CodexTask["acceptance_criteria
     used.add(id);
     return { id, criterion };
   });
-}
-
-export function taskWarnings(input: Pick<CodexTask, "verification_commands">): string[] {
-  return input.verification_commands.length > 0 ? [LEGACY_VERIFICATION_WARNING] : [];
 }
 
 export function sha256Text(value: string): string {

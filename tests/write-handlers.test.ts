@@ -6,7 +6,7 @@ import { describe, expect, test } from "vitest";
 import { RootRegistry } from "../src/services/root-registry.js";
 import type { OperationLedgerEntry, OperationReceipt } from "../src/contracts/operation-receipt.contract.js";
 import type { WriteChangesResult, WriteFileResult } from "../src/contracts/write.contract.js";
-import { writeChangesHandler, writeFileHandler } from "../src/tools/handlers.js";
+import { writeChangesHandler, writeFileHandler } from "../src/tools/handlers/developer.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
 
 const execFileAsync = promisify(execFile);

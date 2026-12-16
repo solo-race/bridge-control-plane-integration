@@ -18,13 +18,9 @@ import {
   type CodexRunManifest,
   type CodexRunManifestV2
 } from "../src/services/codex-run-manifest.js";
-import {
-  renderCodexManifest,
-  renderCodexManifestWithLineage,
-  renderCodexPrompt
-} from "../src/legacy/codex-v2/renderer.js";
+import * as legacyRenderer from "../src/legacy/codex-v2/renderer.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
-import { prepareCodexTaskHandler, writeCodexTaskHandler } from "../src/tools/handlers.js";
+import { prepareCodexTaskHandler, writeCodexTaskHandler } from "../src/tools/handlers/delegation.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { WritePolicy } from "../src/services/write-policy.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
@@ -431,9 +427,9 @@ describe("DelegationV3TaskService", () => {
     expect(typeCompatibility).toBe(true);
     expect(CodexCorrectiveLineageSchema).toBeDefined();
     expect(CodexRunManifestV2Schema).toBeDefined();
-    expect(renderCodexPrompt).toBeTypeOf("function");
-    expect(renderCodexManifest).toBeTypeOf("function");
-    expect(renderCodexManifestWithLineage).toBeTypeOf("function");
+    expect(legacyRenderer.renderCodexPrompt).toBeTypeOf("function");
+    expect(legacyRenderer).not.toHaveProperty("renderCodexManifest");
+    expect(legacyRenderer).not.toHaveProperty("renderCodexManifestWithLineage");
     expect(codexRunPaths).toBeTypeOf("function");
     expect(prepareCodexTaskHandler).toBeTypeOf("function");
     expect(writeCodexTaskHandler).toBeTypeOf("function");

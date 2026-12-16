@@ -23,7 +23,7 @@ afterEach(async () => {
   await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
-describe("DelegationRunnerLockStore", () => {
+describe("RunnerLockStore", () => {
   test("acquires the first lease exclusively and persists a schema-valid lock", async () => {
     const fixture = await createFixture();
     const clock = fakeClock();

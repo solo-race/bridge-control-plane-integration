@@ -29,6 +29,20 @@ const RUNS = [
 const VALIDATION_ID = "validation-integration-review";
 
 describe("IntegrationReviewService", () => {
+  test("applies the integration artifact byte limit before parsing JSON", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gpt-integration-limit-"));
+    const directory = join(root, ".chatgpt", "integration-reviews");
+    await mkdir(directory, { recursive: true });
+    const input = { repo_id: "fixture", integration_id: "integration-limit", expected_head_sha: "a".repeat(40) };
+    const path = join(directory, `${input.integration_id}.json`);
+    const service = integrationService(root);
+    const atLimit = "é".repeat(1024 * 1024);
+    await writeFile(path, atLimit);
+    await expect(service.resolvePathset(input)).rejects.toMatchObject({ code: "DELEGATION_REVIEW_GATE_BLOCKED" });
+    await writeFile(path, atLimit + "!");
+    await expect(service.resolvePathset(input)).rejects.toMatchObject({ code: "SIZE_LIMIT_EXCEEDED" });
+  });
+
   test("contracts reject force, skip-review, push, and dual path sources", () => {
     const integrationBase = {
       repo_id: "fixture",

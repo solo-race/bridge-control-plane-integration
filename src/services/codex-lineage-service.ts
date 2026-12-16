@@ -2,7 +2,6 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
 import { DelegationRunStore } from "../delegation/run-store.js";
-import { RepoReaderError } from "../runtime/errors.js";
 import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
 import { parseCodexRunManifest, type CodexRunManifest, type CodexRunManifestV2 } from "./codex-run-manifest.js";
 import type { PathSandbox } from "./path-sandbox.js";
@@ -16,13 +15,12 @@ import {
   type DelegationV3ProductReviewCorrection
 } from "./delegation-v3-lineage-service.js";
 
-export const MAX_CORRECTIVE_CHILDREN = 2 as const;
+const MAX_CORRECTIVE_CHILDREN = 2 as const;
 const MAX_CORRECTIVE_SCAN_ENTRIES = 1_000 as const;
 const MAX_RESULT_BYTES = 128_000 as const;
 const TERMINAL_RUNNER_STATUSES = new Set([
   "completed", "failed", "blocked_policy", "blocked_verification", "timed_out", "canceled", "committed"
 ]);
-const lineageLocks = new Map<string, Promise<void>>();
 
 export type ReviewLoopMetadata = {
   status: "not_applicable" | "eligible" | "limit_reached" | "blocked";
@@ -43,73 +41,6 @@ export type ReviewLoopContextResult = {
   metadata: ReviewLoopMetadata;
   next_task_payload?: DelegationTaskV3ToolOutput;
 };
-
-export type CodexCorrectiveLineage = {
-  kind: "corrective";
-  parent_run_id: string;
-  root_run_id: string;
-  child_index: number;
-  max_children: 2;
-};
-
-export async function resolveCorrectiveLineage(
-  root: string,
-  sandbox: PathSandbox,
-  repoId: string,
-  parentRunId: string
-): Promise<{ lineage: CodexCorrectiveLineage; parent: CodexRunManifestV2; children_created: number }> {
-  const parent = await readV2Manifest(root, sandbox, repoId, parentRunId);
-  await assertTerminalParent(root, repoId, parent);
-  if (parent.lineage) {
-    throw lineageError("Corrective children may only be created from the baseline parent run.");
-  }
-  const childrenCreated = await countChildren(root, parentRunId);
-  if (childrenCreated >= MAX_CORRECTIVE_CHILDREN) {
-    throw lineageError("The corrective child-run limit has been reached.");
-  }
-  const rootRunId = parent.run_id;
-  return {
-    parent,
-    children_created: childrenCreated,
-    lineage: {
-      kind: "corrective",
-      parent_run_id: parent.run_id,
-      root_run_id: rootRunId,
-      child_index: childrenCreated + 1,
-      max_children: MAX_CORRECTIVE_CHILDREN
-    }
-  };
-}
-
-export async function withCorrectiveLineageLock<T>(
-  root: string,
-  parentRunId: string,
-  operation: () => Promise<T>
-): Promise<T> {
-  const key = `${root}\0${parentRunId}`;
-  const previous = lineageLocks.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const current = new Promise<void>((resolve) => { release = resolve; });
-  const queued = previous.then(() => current);
-  lineageLocks.set(key, queued);
-  await previous;
-  try {
-    return await operation();
-  } finally {
-    release();
-    if (lineageLocks.get(key) === queued) lineageLocks.delete(key);
-  }
-}
-
-export function assertCorrectiveScope(
-  parent: CodexRunManifestV2,
-  allowedPaths: readonly string[]
-): void {
-  const invalidAllowed = allowedPaths.filter((child) => !parent.allowed_paths.some((parentPattern) => patternCovers(parentPattern, child)));
-  if (invalidAllowed.length > 0) {
-    throw lineageError("Corrective child scope must preserve or narrow the parent allowed paths.", { paths: invalidAllowed });
-  }
-}
 
 export async function reviewLoopMetadata(
   root: string | undefined,
@@ -183,26 +114,6 @@ export async function reviewLoopContext(
   };
 }
 
-async function readV2Manifest(
-  root: string,
-  sandbox: PathSandbox,
-  repoId: string,
-  runId: string
-): Promise<CodexRunManifestV2> {
-  if (!AgentRunnerRunIdSchema.safeParse(runId).success) throw lineageError("Invalid parent run id.");
-  const path = manifestPath(runId);
-  const resolved = await sandbox.resolve(path);
-  if (!resolved.stat.isFile() || resolved.stat.isSymbolicLink()) throw lineageError("Parent run manifest is unavailable.");
-  const manifest = parseCodexRunManifest(JSON.parse(await readSafeRunArtifact(root, path, 512 * 1024) ?? ""));
-  if (manifest.schema_version !== 2 || manifest.repo_id !== repoId) throw lineageError("Corrective children require a matching v2 parent run.");
-  return manifest;
-}
-
-async function assertTerminalParent(root: string, repoId: string, parent: CodexRunManifestV2): Promise<void> {
-  if (await terminalParentAvailable(root, repoId, parent)) return;
-  throw lineageError("Corrective children require a terminal parent run or a valid terminal parent result.");
-}
-
 async function terminalParentAvailable(root: string, repoId: string, parent: CodexRunManifestV2): Promise<boolean> {
   const status = await new DelegationRunStore(root).readStatus(parent.run_id).catch(() => undefined);
   if (
@@ -255,19 +166,6 @@ async function countChildren(root: string, parentRunId: string): Promise<number>
   return count;
 }
 
-function patternCovers(parentPattern: string, childPattern: string): boolean {
-  if (parentPattern === childPattern) return true;
-  if (parentPattern.endsWith("/**")) {
-    const prefix = parentPattern.slice(0, -3).replace(/\/$/, "");
-    return childPattern.startsWith(`${prefix}/`);
-  }
-  return false;
-}
-
 function manifestPath(runId: string): string {
   return `.chatgpt/codex-runs/${runId}/run.json`;
-}
-
-function lineageError(message: string, diagnostics: Record<string, unknown> = {}): RepoReaderError {
-  return new RepoReaderError("RUNNER_POLICY_BLOCKED", message, { diagnostics });
 }

@@ -3,17 +3,25 @@ import { FileWriter } from "../../src/services/file-writer.js";
 import { GitService } from "../../src/services/git-service.js";
 import { PathSandbox } from "../../src/services/path-sandbox.js";
 import { codexRunPaths, createCodexRunId } from "../../src/services/codex-run-paths.js";
-import { bindPromptToBaseline, isCodexRunArtifact, sha256Text, taskWarnings } from "../../src/services/codex-task-policy.js";
-import { renderCodexManifestWithLineage, renderCodexPrompt } from "../../src/legacy/codex-v2/renderer.js";
+import {
+  baselineSha256,
+  bindPromptToBaseline,
+  effectiveForbiddenPatterns,
+  isCodexRunArtifact,
+  numberedAcceptanceCriteria,
+  sha256Text,
+  type CodexBaseline
+} from "../../src/services/codex-task-policy.js";
+import { renderCodexPrompt } from "../../src/legacy/codex-v2/renderer.js";
 import { WritePolicy } from "../../src/services/write-policy.js";
 import { RepoReaderError } from "../../src/runtime/errors.js";
-import {
-  assertCorrectiveScope,
-  resolveCorrectiveLineage,
-  withCorrectiveLineageLock,
-  type CodexCorrectiveLineage
-} from "../../src/services/codex-lineage-service.js";
-import type { CodexRunManifestV2 } from "../../src/services/codex-run-manifest.js";
+import { reviewLoopMetadata } from "../../src/services/codex-lineage-service.js";
+import { parseCodexRunManifest, type CodexRunManifestV2 } from "../../src/services/codex-run-manifest.js";
+import { readSafeRunArtifact } from "../../src/delegation/safe-artifact.js";
+import { createRunLock } from "../../src/services/run-lock.js";
+
+type CodexCorrectiveLineage = NonNullable<CodexRunManifestV2["lineage"]>;
+const withCorrectiveLineageLock = createRunLock();
 
 export class LegacyCodexV2TaskFixture {
   private readonly writer: FileWriter;
@@ -61,25 +69,41 @@ export class LegacyCodexV2TaskFixture {
         "Use codex_user_prompt directly only for chat-copy mode where you paste the rendered prompt into Codex yourself.",
         "After Codex finishes, run repo_codex_review for this run_id to verify RESULT.json, task scope, and the git diff."
       ],
-      warnings: taskWarnings(input)
+      warnings: input.verification_commands.length > 0 ? ["CODEX_LEGACY_VERIFICATION_COMMANDS_PRESENT"] : []
     };
   }
 
   async write(rawInput: CodexTaskWriteInput): Promise<CodexTaskWriteResult> {
     const input = CodexTaskWriteInputSchema.parse(rawInput) as CodexTaskWrite;
-    if (!input.parent_run_id) return this.writeTask(input);
-    return withCorrectiveLineageLock(this.root, input.parent_run_id, async () => {
-      const lineageContext = await resolveCorrectiveLineage(this.root, this.sandbox, input.repo_id, input.parent_run_id!);
-      return this.writeTask(input, lineageContext);
+    const parentRunId = input.parent_run_id;
+    if (!parentRunId) return this.writeTask(input);
+    return withCorrectiveLineageLock(this.root, parentRunId, async () => {
+      const path = codexRunPaths(parentRunId).manifestPath;
+      const resolved = await this.sandbox.resolve(path);
+      if (!resolved.stat.isFile() || resolved.stat.isSymbolicLink()) throw lineageError("Parent run manifest is unavailable.");
+      const parent = parseCodexRunManifest(JSON.parse(await readSafeRunArtifact(this.root, path, 512 * 1024) ?? ""));
+      if (parent.schema_version !== 2 || parent.repo_id !== input.repo_id || parent.run_id !== parentRunId) {
+        throw lineageError("Corrective children require a matching v2 parent run.");
+      }
+      const loop = await reviewLoopMetadata(this.root, input.repo_id, parent);
+      if (loop.status !== "eligible" || loop.next_child_index === null) {
+        throw lineageError("Parent run is not eligible for a corrective child.");
+      }
+      return this.writeTask(inheritCorrectiveTaskScope(input, parent), {
+        kind: "corrective",
+        parent_run_id: parentRunId,
+        root_run_id: parentRunId,
+        child_index: loop.next_child_index,
+        max_children: loop.max_children
+      });
     });
   }
 
   private async writeTask(
     input: CodexTaskWrite,
-    lineageContext?: { lineage: CodexCorrectiveLineage; parent: CodexRunManifestV2; children_created: number }
+    lineage?: CodexCorrectiveLineage
   ): Promise<CodexTaskWriteResult> {
-    const resolvedInput = lineageContext ? inheritCorrectiveTaskScope(input, lineageContext.parent) : input;
-    const basePrepared = this.prepareTask(resolvedInput, lineageContext?.lineage);
+    const basePrepared = this.prepareTask(input, lineage);
     const dryRun = input.dry_run ?? false;
     const baseline = await this.captureBaseline(basePrepared.run_id);
     const promptMarkdown = bindPromptToBaseline(basePrepared.prompt_markdown, baseline);
@@ -89,7 +113,7 @@ export class LegacyCodexV2TaskFixture {
       prompt_sha256: sha256Text(promptMarkdown),
       prompt_byte_count: Buffer.byteLength(promptMarkdown, "utf8")
     };
-    const manifest = renderCodexManifestWithLineage(resolvedInput, prepared, baseline, lineageContext?.lineage);
+    const manifest = renderCodexManifest(input, prepared, baseline, lineage);
     const writtenPaths: string[] = [];
     const warnings: string[] = [...prepared.warnings];
 
@@ -150,7 +174,7 @@ export class LegacyCodexV2TaskFixture {
 
 function inheritCorrectiveTaskScope(
   input: CodexTaskWrite,
-  parent: import("../../src/services/codex-run-manifest.js").CodexRunManifestV2
+  parent: CodexRunManifestV2
 ): CodexTaskWrite {
   const allowedPaths = input.allowed_paths.length > 0 ? input.allowed_paths : parent.allowed_paths;
   assertCorrectiveScope(parent, allowedPaths);
@@ -169,6 +193,64 @@ function inheritCorrectiveTaskScope(
     parent_run_id: undefined,
     run_id: input.run_id === parent.run_id ? undefined : input.run_id
   };
+}
+
+function assertCorrectiveScope(
+  parent: CodexRunManifestV2,
+  allowedPaths: readonly string[]
+): void {
+  const invalidAllowed = allowedPaths.filter((child) => !parent.allowed_paths.some((parentPattern) => patternCovers(parentPattern, child)));
+  if (invalidAllowed.length > 0) {
+    throw lineageError("Corrective child scope must preserve or narrow the parent allowed paths.", { paths: invalidAllowed });
+  }
+}
+
+function patternCovers(parentPattern: string, childPattern: string): boolean {
+  if (parentPattern === childPattern) return true;
+  if (parentPattern.endsWith("/**")) {
+    const prefix = parentPattern.slice(0, -3).replace(/\/$/, "");
+    return childPattern.startsWith(`${prefix}/`);
+  }
+  return false;
+}
+
+function lineageError(message: string, diagnostics: Record<string, unknown> = {}): RepoReaderError {
+  return new RepoReaderError("RUNNER_POLICY_BLOCKED", message, { diagnostics });
+}
+
+export function renderCodexManifest(
+  input: CodexTaskWrite,
+  prepared: CodexTaskResult,
+  baseline: CodexBaseline,
+  lineage?: CodexCorrectiveLineage
+): string {
+  return `${JSON.stringify({
+    schema_version: 2,
+    repo_id: prepared.repo_id,
+    run_id: prepared.run_id,
+    title: input.title,
+    objective: input.objective,
+    ...(input.context_summary ? { context_summary: input.context_summary } : {}),
+    prompt_path: prepared.prompt_path,
+    result_path: prepared.result_path,
+    result_json_path: prepared.result_json_path,
+    manifest_path: prepared.manifest_path,
+    inspect_first: input.inspect_first,
+    allowed_paths: input.allowed_paths,
+    caller_forbidden_paths: input.forbidden_paths,
+    effective_forbidden_paths: effectiveForbiddenPatterns(input.forbidden_paths),
+    ...(input.implementation_scope ? { implementation_scope: input.implementation_scope } : {}),
+    acceptance_criteria: numberedAcceptanceCriteria(input.acceptance_criteria),
+    ...(lineage ? { lineage } : {}),
+    runner: input.runner,
+    ...(input.validation ? { validation: input.validation } : {}),
+    verification_commands: input.verification_commands,
+    baseline,
+    baseline_sha256: baselineSha256(baseline),
+    prompt_sha256: prepared.prompt_sha256,
+    prompt_byte_count: prepared.prompt_byte_count,
+    created_at: prepared.run_id.match(/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z/)?.[0] ?? null
+  }, null, 2)}\n`;
 }
 
 export { codexRunPaths } from "../../src/services/codex-run-paths.js";

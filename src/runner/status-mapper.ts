@@ -44,5 +44,3 @@ export function mapResultInspection(inspection: ResultInspection): ResultFinaliz
     warnings: [...inspection.warnings]
   };
 }
-
-export const mapResultInspectionToStatus = mapResultInspection;

@@ -2,7 +2,7 @@ import { appendFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { RootRegistry } from "../src/services/root-registry.js";
-import { operationLedgerHandler } from "../src/tools/handlers.js";
+import { operationLedgerHandler } from "../src/tools/handlers/advanced-operations.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
 
 describe("repo_operation_ledger", () => {

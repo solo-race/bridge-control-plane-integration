@@ -4,6 +4,7 @@ import type {
   DelegationTaskV3
 } from "../contracts/delegation-v3.contract.js";
 import type { z } from "zod";
+import { unique } from "./unique.js";
 
 export type DelegationAuditV3 = z.infer<typeof DelegationAuditV3Schema>;
 
@@ -199,8 +200,4 @@ function densityScore(count: number, mediumThreshold: number, highThreshold: num
 
 function riskLevel(score: number): "low" | "medium" | "high" {
   return score >= 4 ? "high" : score >= 1 ? "medium" : "low";
-}
-
-function unique(values: readonly string[]): string[] {
-  return [...new Set(values)];
 }

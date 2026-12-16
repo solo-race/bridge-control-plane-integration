@@ -37,9 +37,8 @@ path.
 - `src/tools/tool-definition.ts` defines internal package, tier, capability, contract, annotation, and handler metadata.
 - `src/tools/packages/*` owns each tool definition exactly once in one of six internal packages.
 - `src/tools/registry.ts` validates package completeness and duplicates, then composes the canonical 47-tool order.
-- `src/tools/catalog.ts` is a thin compatibility re-export of the registry.
 - `src/tools/define-tool.ts` converts registry contract objects to MCP SDK schemas and registers metadata.
-- `src/tools/handlers/*` contains package-scoped thin adapters from tool input to services; `src/tools/handlers.ts` is a compatibility barrel.
+- `src/tools/handlers/*` contains package-scoped thin adapters from tool input to services.
 - `src/tools/handler-support.ts` centralizes input parsing, error envelopes, legacy delegation migration guidance, and HEAD guards shared by handlers.
 - `src/delegation/*` contains the public, repository-owned delegation artifact contracts and safe stores. It does not execute agents or manage external processes.
 - `src/runner/*` contains the optional local queued-delegation consumer and external runtime adapters. It is a separate process boundary and is not part of the public MCP tool handler path.

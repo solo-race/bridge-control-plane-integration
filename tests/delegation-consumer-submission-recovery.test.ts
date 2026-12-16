@@ -16,11 +16,8 @@ import {
 import { DelegationAttemptStore, attemptPath } from "../src/delegation/attempt-store.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
-import {
-  DelegationConsumer,
-  type DelegationSubmissionResult,
-  type SubmittedDelegationRun
-} from "../src/runner/delegation-consumer.js";
+import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import type { DelegationSubmissionResult, SubmittedDelegationRun } from "../src/runner/delegation-consumer-types.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 

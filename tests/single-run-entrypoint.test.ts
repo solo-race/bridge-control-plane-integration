@@ -25,7 +25,7 @@ import { RunnerLockStore } from "../src/delegation/runner-lock-store.js";
 import { runSingleDelegation } from "../src/runner/single-run-entrypoint.js";
 import { GitService } from "../src/services/git-service.js";
 import { RootRegistry } from "../src/services/root-registry.js";
-import { toolCatalog } from "../src/tools/catalog.js";
+import { toolRegistry } from "../src/tools/registry.js";
 import {
   writeQueuedV3Run,
   writeV3Result,
@@ -1154,7 +1154,7 @@ describe("single-run entrypoint", () => {
     try {
       const listed = await client.listTools();
       const names = listed.tools.map(({ name }) => name);
-      expect(new Set(names)).toEqual(new Set(toolCatalog.map((tool) => tool.name)));
+      expect(new Set(names)).toEqual(new Set(toolRegistry.map((tool) => tool.name)));
       expect(names).not.toContain("run_codex_task");
       expect(names).not.toContain("repo_run_codex_task");
       expect(names).not.toContain("repo_finalize_codex_task");

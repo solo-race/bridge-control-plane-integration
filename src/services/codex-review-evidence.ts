@@ -3,6 +3,7 @@ import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contrac
 import type { GitPathState, GitService } from "./git-service.js";
 import type { CodexRunManifest } from "./codex-run-manifest.js";
 import { effectiveForbiddenPatterns, isCodexRunArtifact, matchesAnyPattern } from "./codex-task-policy.js";
+import { uniqueSorted } from "./unique.js";
 
 type AcceptanceEntry = NonNullable<CodexParsedResult["acceptance_results"]>[number];
 type AcceptanceEvidence = CodexReviewResult["acceptance_evidence"];
@@ -261,8 +262,4 @@ function isReviewOperationalArtifact(path: string, runId: string): boolean {
   return normalized === ".chatgpt"
     || normalized.startsWith(".chatgpt/")
     || isCodexRunArtifact(normalized, runId);
-}
-
-function uniqueSorted(values: readonly string[]): string[] {
-  return [...new Set(values)].sort((left, right) => left.localeCompare(right));
 }
