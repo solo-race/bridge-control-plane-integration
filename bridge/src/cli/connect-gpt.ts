@@ -14,7 +14,7 @@ import {
   resolveConfigPath,
   writeConfigAtomic
 } from "../config/store.js";
-import { runnerRepoIssue, validateConfigDocument } from "../config/validation.js";
+import { runnerProjectIdIssue, runnerRepoIssue, validateConfigDocument } from "../config/validation.js";
 import { runDoctor, type DoctorChecks } from "./connect-gpt-doctor.js";
 import { isDirectCliEntry } from "./entrypoint.js";
 import { planeBinary } from "./plane-path.js";
@@ -312,10 +312,6 @@ async function handleRunner(args: string[], configPath: string, io: CliIo): Prom
   }
 
   const registered = repoIds.includes(repoId);
-  if (action === "add" && registered && (!enable || (config.delegation_runner?.enabled && config.delegation_runner.control_plane))) {
-    io.stdout(`repo_id=${repoId} is already configured for the Runner.`);
-    return 0;
-  }
   if (action === "remove" && !registered) {
     io.stdout(`repo_id=${repoId} is not configured for the Runner.`);
     return 0;
@@ -325,9 +321,15 @@ async function handleRunner(args: string[], configPath: string, io: CliIo): Prom
     : registered ? repoIds : [...repoIds, repoId];
   if (action === "add") {
     DelegationRunnerRepoIdSchema.parse(repoId);
+    const projectIssue = runnerProjectIdIssue(config, nextIds);
+    if (projectIssue) throw new CliError(projectIssue.message);
     for (const id of enable ? nextIds : [repoId]) {
       const issue = runnerRepoIssue(config, id);
       if (issue) throw new CliError(issue.message);
+    }
+    if (registered && (!enable || (config.delegation_runner?.enabled && config.delegation_runner.control_plane))) {
+      io.stdout(`repo_id=${repoId} is already configured for the Runner.`);
+      return 0;
     }
   }
 

@@ -386,8 +386,11 @@ Pi tasks do not require a Codex login.
 The Runner passes the repository's real path as `cwd`. In the unified setup
 the worker binds that exact directory from the Bridge runner list. No second
 project registry is needed. The project ID defaults to `repo_id`;
-`repos[].pi_project_id` is an explicit override. For a standalone Python
-deployment, use the registered project ID and matching root. Keep
+`repos[].pi_project_id` overrides it for the shared worker. Every runner member
+needs a unique project ID, even if it only runs Codex. For example, if one
+member uses its default ID `app`, another cannot set `pi_project_id` to `app`.
+Run `gpt-repo mcp check` after editing the list or overrides.
+For a standalone Python deployment, use the registered project ID and matching root. Keep
 `delegation_runner.provider` unchanged; the task chooses its backend.
 
 In the normal `repo_write_codex_task` payload for `repo_id: "my-repo"`, set:
@@ -575,10 +578,11 @@ restarting the runner does not refresh it. The disconnect recovery window,
 RPC deadlines, and leases are independent of the runtime budget.
 
 When a run is taking longer than expected, check `repo_agent_runs` and
-existing runner logs first. If there is no new progress, an operator can
-use the approval-required `repo_steer_codex_turn` once to ask what is
-done and what is blocking progress. Silence alone does not stop a run;
-the Bridge does not send scheduled steers.
+existing runner logs first. For an active Codex turn, an operator can use
+the approval-required `repo_steer_codex_turn` over HTTP to ask what is
+blocking progress. The bundled control plane does not support steering
+an active Pi turn, either via MCP or `gpt-repo delegate steer`.
+Silence alone does not stop a run; the Bridge does not send scheduled steers.
 
 On Control Plane `f60036c`, omitting `timeout_seconds` still gives Pi a
 300-second whole-operation deadline. With an explicit budget the Bridge

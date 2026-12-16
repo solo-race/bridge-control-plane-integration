@@ -7,7 +7,7 @@ import {
   type ValidatedRepoReaderConfig
 } from "../config/schema.js";
 import { readConfigDocument, resolveConfigPath } from "../config/store.js";
-import { runnerRepoIssue } from "../config/validation.js";
+import { runnerProjectIdIssue, runnerRepoIssue } from "../config/validation.js";
 import { AGENT_RUNNER_LOCK_STALE_AFTER_MS } from "../delegation/runner-lock-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
@@ -102,9 +102,14 @@ export async function resolveRunnerStartup(source: RunnerStartupSource): Promise
 
   const registry = await buildRegistry(config);
   const settings = resolveSettings(runner, source.controlPlaneExecutablePath, registry);
-  // A registered root can be downgraded after it joined the runner.
-  if (workspaceConfig !== undefined && settings.repoIds.some(id => runnerRepoIssue(config, id))) {
-    throw invalidConfiguration("repos", "artifact_writes_denied");
+  if (workspaceConfig !== undefined) {
+    if (runnerProjectIdIssue(config, settings.repoIds)) {
+      throw invalidConfiguration("repos", "duplicate_project_id");
+    }
+    // A registered root can be downgraded after it joined the runner.
+    if (settings.repoIds.some(id => runnerRepoIssue(config, id))) {
+      throw invalidConfiguration("repos", "artifact_writes_denied");
+    }
   }
   return { enabled: true, configPath, registry, settings };
 }

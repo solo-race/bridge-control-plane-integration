@@ -17,6 +17,24 @@ export type ConfigWarning = {
   message: string;
 };
 
+/** The shared worker binds one project per runner member, regardless of backend. */
+export function runnerProjectIdIssue(config: RepoReaderConfig, repoIds: Iterable<string>): ConfigIssue | undefined {
+  const members = new Set(repoIds);
+  const owners = new Map<string, string>();
+  for (const repo of config.repos) {
+    if (!members.has(repo.repo_id)) continue;
+    const projectId = repo.pi_project_id ?? repo.repo_id;
+    const owner = owners.get(projectId);
+    if (owner !== undefined && owner !== repo.repo_id) {
+      return {
+        code: "DUPLICATE_RUNNER_PROJECT_ID",
+        message: `Runner repositories "${owner}" and "${repo.repo_id}" share a control-plane project ID. Set a unique pi_project_id or remove the conflicting override.`
+      };
+    }
+    owners.set(projectId, repo.repo_id);
+  }
+}
+
 export function runnerRepoIssue(config: RepoReaderConfig, repoId: string): ConfigIssue | undefined {
   const repo = config.repos.find((entry) => entry.repo_id === repoId);
   if (!repo) {
@@ -80,6 +98,8 @@ export async function validateConfigDocument(document: unknown): Promise<{
     const issue = runnerRepoIssue(config, repoId);
     if (issue) issues.push(issue);
   }
+  const projectIssue = runnerProjectIdIssue(config, runnerIds);
+  if (projectIssue) issues.push(projectIssue);
   if (config.delegation_runner?.enabled && !runnerIds.size) {
     issues.push({ code: "RUNNER_MISSING_REPOS", message: "The enabled Runner requires at least one approved repository." });
   }

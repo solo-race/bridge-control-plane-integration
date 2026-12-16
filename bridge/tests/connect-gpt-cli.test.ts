@@ -594,6 +594,36 @@ describe("gpt-repo runner CLI", () => {
     expect(checked.stderr).toContain("RUNNER_WRITE_POLICY");
   });
 
+  test("checks effective project IDs when adding or re-enabling runner members", async ({ onTestFinished }) => {
+    const cwd = await mkdtemp(join(tmpdir(), "gpt-repo-project-ids-"));
+    onTestFinished(() => rm(cwd, { recursive: true, force: true }));
+    const configPath = join(cwd, "config.local.json");
+    const repos = ["alpha", "beta"].map(repo_id => ({
+      repo_id, display_name: repo_id, root: join(cwd, repo_id), writes: { enabled: true },
+      ...(repo_id === "beta" ? { pi_project_id: " alpha " } : {})
+    }));
+    for (const { root } of repos) await mkdir(join(root, ".git"), { recursive: true });
+    const runner = { enabled: true, repos: ["alpha"], control_plane: { executable: join(cwd, "plane") } };
+    const serialized = () => JSON.stringify({ repos, delegation_runner: runner });
+    await writeFile(configPath, serialized());
+    // A repository outside the runner is not part of the worker's project map.
+    expect((await runCli(["mcp", "check"], cwd)).code).toBe(0);
+
+    for (const members of [["alpha"], ["alpha", "beta"]]) {
+      runner.repos = members;
+      await writeFile(configPath, serialized());
+      for (const options of [[], ["--enable"]]) {
+        const added = await runCli(["runner", "add", "beta", ...options], cwd);
+        expect(added).toMatchObject({ code: 1, stderr: expect.stringMatching(/alpha.*beta.*pi_project_id/) });
+        await expect(readFile(configPath, "utf8")).resolves.toBe(serialized());
+      }
+    }
+    const checked = await runCli(["mcp", "check"], cwd);
+    expect(checked).toMatchObject({ code: 1, stderr: expect.stringContaining("DUPLICATE_RUNNER_PROJECT_ID") });
+    expect((await runCli(["runner", "remove", "alpha"], cwd)).code).toBe(0);
+    expect((await runCli(["mcp", "check"], cwd)).code).toBe(0);
+  });
+
   test("changes only Runner membership in the selected config even if another repo root is missing", async ({ onTestFinished }) => {
     const sandbox = await mkdtemp(join(tmpdir(), "connect-gpt-runner-cli-"));
     onTestFinished(() => rm(sandbox, { recursive: true, force: true }));

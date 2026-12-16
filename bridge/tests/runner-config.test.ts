@@ -1,7 +1,7 @@
 import { access, chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { AGENT_RUNNER_RUNS_DIR } from "../src/delegation/artifact-contracts.js";
 import { RepoReaderError } from "../src/runtime/errors.js";
 import { resolveRunnerStartup, type RunnerStartupSource } from "../src/runner/runner-config.js";
@@ -83,6 +83,33 @@ describe("runner configuration startup", () => {
     });
     if (!startup.enabled) throw new Error("Expected an enabled startup.");
     expect(startup.registry.get("fixture").root.replace(/\\/g, "/")).toMatch(/\/approved repo$/);
+    await expectNoArtifacts(sandbox);
+  });
+
+  test("rejects duplicate worker project overrides only for shared Bridge startup", async ({ onTestFinished }) => {
+    const sandbox = await createSandbox("runner-config-project-ids-");
+    const { configPath, executablePath, root } = sandbox;
+    const other = join(sandbox.sandbox, "other");
+    await mkdir(other);
+    const repos = [
+      { repo_id: "fixture", root, display_name: "First", pi_project_id: "shared", writes: { enabled: true } },
+      { repo_id: "other", root: other, display_name: "Second", pi_project_id: " shared ", writes: { enabled: true } }
+    ];
+    const delegation_runner = { enabled: true, repos: ["fixture", "other"], control_plane: { executable: executablePath } };
+    await writeConfig(sandbox, { repos, delegation_runner });
+    vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", undefined);
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    await expect(resolveRunnerStartup({ configPath })).resolves.toMatchObject({ enabled: true });
+
+    vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", configPath);
+    const failure = await captureConfigError({ configPath });
+    expect(failure).toMatchObject({
+      code: "RUNNER_CONFIG_INVALID", diagnostics: { field: "repos", reason: "duplicate_project_id" }
+    });
+    expect(failure.message).not.toContain("shared");
+    repos[1].pi_project_id = "distinct";
+    await writeConfig(sandbox, { repos, delegation_runner });
+    await expect(resolveRunnerStartup({ configPath })).resolves.toMatchObject({ enabled: true });
     await expectNoArtifacts(sandbox);
   });
 
