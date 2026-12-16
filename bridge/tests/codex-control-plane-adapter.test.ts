@@ -328,8 +328,10 @@ describe("CodexControlPlaneAdapter", () => {
     const previousExecutionMode = process.env.CODEX_MCP_EXECUTION_MODE;
     const previousInstructionsFile = process.env.CODEX_MCP_INSTRUCTIONS_FILE;
     const previousLogPath = process.env.CODEX_CONTROL_PLANE_MCP_LOG;
+    const previousBridgeConfig = process.env.CODEX_WORKSPACE_BRIDGE_CONFIG;
     const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
     const previousPiSessionDir = process.env.PI_SESSION_DIR;
+    process.env.CODEX_WORKSPACE_BRIDGE_CONFIG = "/tmp/bridge config.json";
     process.env.CODEX_MCP_PERMISSION_MODE = "inherit";
     process.env.CODEX_MCP_EXECUTION_MODE = "worker";
     process.env.CODEX_MCP_INSTRUCTIONS_FILE = "/tmp/unlisted-instructions.md";
@@ -345,11 +347,13 @@ describe("CodexControlPlaneAdapter", () => {
         permissionMode: "inherit",
         logPath: "/tmp/control plane logs/server.log",
         instructionsFile: null,
+        bridgeConfig: "/tmp/bridge config.json",
         piAgentDir: runner === "pi_rpc" ? "/tmp/pi-agent" : null,
         piSessionDir: runner === "pi_rpc" ? "/tmp/pi-sessions" : null
       });
     } finally {
       setEnvironment("CODEX_MCP_PERMISSION_MODE", previousPermissionMode);
+      setEnvironment("CODEX_WORKSPACE_BRIDGE_CONFIG", previousBridgeConfig);
       setEnvironment("CODEX_MCP_EXECUTION_MODE", previousExecutionMode);
       setEnvironment("CODEX_MCP_INSTRUCTIONS_FILE", previousInstructionsFile);
       setEnvironment("CODEX_CONTROL_PLANE_MCP_LOG", previousLogPath);

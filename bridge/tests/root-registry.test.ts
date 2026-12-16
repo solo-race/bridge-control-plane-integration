@@ -1,7 +1,7 @@
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { ZodError } from "zod";
 import { DEFAULT_LIMITS } from "../src/policies/limits.js";
 import { RootRegistry } from "../src/services/root-registry.js";
@@ -20,6 +20,16 @@ async function createSandbox(): Promise<string> {
 }
 
 describe("RootRegistry", () => {
+  test("rejects ambiguous grants in a shared Bridge configuration", async ({ onTestFinished }) => {
+    const root = await createSandbox();
+    vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", join(root, "remote.json"));
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const repo = { repo_id: "one", display_name: "First", root };
+    for (const other of [{ ...repo, root: await createSandbox() }, { ...repo, repo_id: "alias", root: root + "/." }]) {
+      await expect(RootRegistry.fromConfig({ repos: [repo, other] })).rejects.toThrow("unique repository IDs and roots");
+    }
+  });
+
   test("resolves a valid root and preserves repository metadata and limits", async () => {
     const root = await createSandbox();
     const repo = { repo_id: "valid", display_name: "Valid repository", root };

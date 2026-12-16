@@ -5,12 +5,14 @@ import { RepoReaderConfigSchema, type RepoReaderConfig, type RepoReaderConfigDoc
 
 export function resolveConfigPath(options: {
   cliConfigPath?: string;
+  defaultPath?: string;
   env: NodeJS.ProcessEnv;
   cwd: string;
 }): string {
   const selected = options.cliConfigPath
     ?? options.env.GPT_REPO_CONFIG
     ?? options.env.REPO_READER_CONFIG
+    ?? options.defaultPath
     ?? "./config.local.json";
   return resolve(options.cwd, selected);
 }

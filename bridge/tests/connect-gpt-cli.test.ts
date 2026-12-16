@@ -538,6 +538,62 @@ describe("connect-gpt config CLI", () => {
 });
 
 describe("gpt-repo runner CLI", () => {
+  test("MCP exposure and runner access require separate grants and are revoked together", async ({ onTestFinished }) => {
+    const cwd = await mkdtemp(join(tmpdir(), "gpt-repo-exposure-"));
+    onTestFinished(() => rm(cwd, { recursive: true, force: true }));
+    const config = join(cwd, "config.local.json");
+    const bin = join(cwd, "plane bin");
+    const run = (...args: string[]) => runCli(args, cwd, undefined, { CODEX_WORKSPACE_PLANE_BIN: bin });
+    const read = async () => JSON.parse(await readFile(config, "utf8"));
+    for (const name of ["writable", "reader"]) {
+      await mkdir(join(cwd, name, ".git"), { recursive: true });
+      expect(await run("mcp", "add", name, "--mode", name === "writable" ? "write" : "read")).toMatchObject({
+        code: 0, stdout: expect.stringContaining("next: gpt-repo mcp http")
+      });
+    }
+    const before = await read();
+    expect(before).not.toHaveProperty("delegation_runner");
+    expect((await run("mcp", "list")).stdout).toContain("writable");
+    expect((await run("mcp", "check")).code).toBe(0);
+    expect((await run("runner", "add", "reader", "--enable")).code).toBe(1);
+    expect(await read()).toEqual(before);
+
+    expect((await run("runner", "add", "writable")).code).toBe(0);
+    expect((await read()).delegation_runner).toEqual({ repos: ["writable"] });
+    expect((await run("runner", "add", "writable", "--enable")).code).toBe(0);
+    expect((await read()).delegation_runner).toEqual({
+      enabled: true,
+      repos: ["writable"],
+      control_plane: { executable: join(bin, process.platform === "win32" ? "codex-control-plane-mcp.exe" : "codex-control-plane-mcp") }
+    });
+    expect((await run("mcp", "remove", "writable")).code).toBe(0);
+    expect(await read()).toMatchObject({ repos: [before.repos[1]], delegation_runner: { enabled: false, repos: [] } });
+    expect((await run("mcp", "add", "writable")).code).toBe(0);
+    expect((await read()).delegation_runner.repos).toEqual([]);
+    expect((await run("mcp", "check")).code).toBe(0);
+  });
+
+  test("rejects stale runner access on grant and reports invalid memberships on check", async ({ onTestFinished }) => {
+    const cwd = await mkdtemp(join(tmpdir(), "gpt-repo-stale-runner-"));
+    onTestFinished(() => rm(cwd, { recursive: true, force: true }));
+    await mkdir(join(cwd, "stale", ".git"), { recursive: true });
+    const configPath = join(cwd, "config.local.json");
+    const original = JSON.stringify({ delegation_runner: { repos: ["stale"], enabled: true } });
+    await writeFile(configPath, original);
+    expect((await runCli(["mcp", "check"], cwd)).stderr).toContain("RUNNER_UNKNOWN_REPO");
+    expect((await runCli(["mcp", "add", "stale"], cwd)).stderr).toContain("Remove stale Runner membership");
+    await expect(readFile(configPath, "utf8")).resolves.toBe(original);
+    expect((await runCli(["runner", "remove", "stale"], cwd)).code).toBe(0);
+    expect((await runCli(["mcp", "check"], cwd)).stderr).toContain("RUNNER_MISSING_REPOS");
+    expect((await runCli(["mcp", "add", "stale"], cwd)).code).toBe(0);
+    const document = JSON.parse(await readFile(configPath, "utf8"));
+    document.delegation_runner.repos = ["stale", "stale"];
+    await writeFile(configPath, JSON.stringify(document));
+    const checked = await runCli(["mcp", "check"], cwd);
+    expect(checked.stderr).toContain("DUPLICATE_RUNNER_REPO");
+    expect(checked.stderr).toContain("RUNNER_WRITE_POLICY");
+  });
+
   test("changes only Runner membership in the selected config even if another repo root is missing", async ({ onTestFinished }) => {
     const sandbox = await mkdtemp(join(tmpdir(), "connect-gpt-runner-cli-"));
     onTestFinished(() => rm(sandbox, { recursive: true, force: true }));

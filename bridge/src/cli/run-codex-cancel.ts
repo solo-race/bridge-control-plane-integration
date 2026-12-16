@@ -2,13 +2,15 @@
 
 import { resolve } from "node:path";
 import { AgentRunnerRunIdSchema, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
-import { CancelIntentStore } from "../delegation/cancel-intent-store.js";
+import { CancelIntentStore, cancelIntentPath } from "../delegation/cancel-intent-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationRunStore } from "../delegation/run-store.js";
 import { RunnerLockStore } from "../delegation/runner-lock-store.js";
-import { DelegationSupervisorStore } from "../delegation/supervisor-store.js";
+import { AGENT_RUNNER_SUPERVISOR_STATE_PATH, DelegationSupervisorStore } from "../delegation/supervisor-store.js";
+import { statusBindingMismatch } from "../runner/delegation-binding.js";
 import { RootRegistry } from "../services/root-registry.js";
-import { toRepoReaderError } from "../runtime/errors.js";
+import { WritePolicy } from "../services/write-policy.js";
+import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
 import { isDirectCliEntry } from "./entrypoint.js";
 
 const USAGE = "Usage: run-codex-cancel --config <path> --repo <repo_id> --run <run_id> [--clear-admission-block]";
@@ -56,7 +58,22 @@ export async function runCodexCancelCli(
   try {
     const options = parseArguments(argv, io.cwd ?? process.cwd());
     const registry = await RootRegistry.fromFile(options.configPath);
-    const root = registry.get(options.repoId).root;
+    const repo = registry.get(options.repoId);
+    const { root } = repo;
+    // A unified cancellation may write only to a currently opted-in root. It
+    // still needs no working upstream executable, even after a worker failure.
+    const workspaceConfig = process.env.CODEX_WORKSPACE_BRIDGE_CONFIG;
+    if (workspaceConfig !== undefined) {
+      const runner = registry.delegationRunner;
+      if (workspaceConfig !== options.configPath || !runner?.enabled || !runner.repos.includes(options.repoId)) {
+        throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "This repository is not enabled for the Delegation runner.");
+      }
+      new WritePolicy(repo.writes).assertAllowed({
+        path: options.clearAdmissionBlock ? AGENT_RUNNER_SUPERVISOR_STATE_PATH : cancelIntentPath(options.runId),
+        bytes: 0,
+        action: "write"
+      });
+    }
 
     // The admission-block clear is an operator reconciliation, not a stop
     // request: it reads and writes no run artifact, reads no lease, and never
@@ -83,8 +100,11 @@ export async function runCodexCancelCli(
     }
 
     const runStore = new DelegationRunStore(root);
-    await runStore.readRun(options.runId);
+    const run = await runStore.readRun(options.runId);
     const status = await runStore.readStatus(options.runId);
+    if (workspaceConfig !== undefined && (run.repo_id !== options.repoId || (status && statusBindingMismatch(options, run, status)))) {
+      throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "The run does not match the selected repository and run ID.");
+    }
     const lease = await readLeaseState(root, options.repoId, options.runId);
 
     if (status !== undefined && TERMINAL_STATUSES[status.status] === true) {

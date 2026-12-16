@@ -2,8 +2,9 @@
 
 import { isAbsolute, resolve } from "node:path";
 import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
-import { toRepoReaderError } from "../runtime/errors.js";
-import { runSingleDelegation, type SingleRunOptions } from "../runner/single-run-entrypoint.js";
+import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
+import { resolveRunnerStartup } from "../runner/runner-config.js";
+import { runSingleDelegation } from "../runner/single-run-entrypoint.js";
 import { isDirectCliEntry } from "./entrypoint.js";
 
 const MAX_CALL_TIMEOUT_MS = 300_000;
@@ -23,7 +24,22 @@ export async function runCodexTaskCli(
   const stderr = io.stderr ?? ((line: string) => process.stderr.write(`${line}\n`));
   try {
     const options = parseArguments(argv, io.cwd ?? process.cwd());
-    const result = await runSingleDelegation(options);
+    // Unified execution uses the same validated, opt-in snapshot as the daemon.
+    // The standalone compatibility command still requires an explicit executable.
+    const startup = process.env.CODEX_WORKSPACE_BRIDGE_CONFIG === undefined ? undefined : await resolveRunnerStartup({
+      configPath: options.configPath,
+      controlPlaneExecutablePath: options.executablePath
+    });
+    if (startup && (!startup.enabled || !startup.settings.repoIds.includes(options.repoId))) {
+      throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "This repository is not enabled for the Delegation runner.");
+    }
+    const executablePath = startup?.settings.controlPlane.executablePath ?? options.executablePath;
+    if (!executablePath) throw new CliUsageError("Missing required option: --control-plane.");
+    const result = await runSingleDelegation({
+      ...options,
+      executablePath,
+      callTimeoutMs: options.callTimeoutMs ?? startup?.settings.controlPlane.callTimeoutMs
+    }, startup?.registry);
     stdout(JSON.stringify(result));
     if (result.stopReason === "completed_observed") {
       return result.status === "completed" ? 0 : 1;
@@ -44,7 +60,7 @@ export async function runCodexTaskCli(
   }
 }
 
-function parseArguments(argv: string[], cwd: string): SingleRunOptions {
+function parseArguments(argv: string[], cwd: string) {
   const values = new Map<string, string>();
   const valueOptions = new Set(["--repo", "--run", "--control-plane", "--config", "--call-timeout-ms"]);
 
@@ -90,8 +106,8 @@ function parseArguments(argv: string[], cwd: string): SingleRunOptions {
     throw new CliUsageError("Invalid value for --run.");
   }
 
-  const executablePath = requiredValue(values, "--control-plane");
-  if (!isAbsolute(executablePath)) {
+  const executablePath = values.get("--control-plane");
+  if (executablePath !== undefined && !isAbsolute(executablePath)) {
     throw new CliUsageError("Invalid value for --control-plane; an absolute path is required.");
   }
 

@@ -51,7 +51,8 @@ function unitPath(value) {
   return value.replaceAll("%", "%%");
 }
 
-export function renderPlaneUnits({ root, node, worker, config, envFile, path }) {
+export function renderPlaneUnits({ root, node, worker, config, envFile, path, unified = false }) {
+  const workspace = unified ? ["CODEX_WORKSPACE_BRIDGE_CONFIG=" + config] : [];
   const header = "[Unit]\n";
   const common = [
     "[Service]",
@@ -70,9 +71,9 @@ export function renderPlaneUnits({ root, node, worker, config, envFile, path }) 
   return {
     // The worker drains and closes its app-server on SIGINT; SIGTERM bypasses that cleanup.
     [workerUnit]: header + "Description=Codex control-plane worker" + limits + "\n" + common + "\nKillSignal=SIGINT\nExecStart="
-      + execCommand("/usr/bin/env", "CODEX_MCP_EXECUTION_MODE=worker", worker) + install,
+      + execCommand("/usr/bin/env", ...workspace, "CODEX_MCP_EXECUTION_MODE=worker", worker) + install,
     [runnerUnit]: header + "Description=GPT Repo delegation runner\nAfter=" + workerUnit + limits + "\n" + common
-      + "\nExecStart=" + execCommand(node, join(root, "dist/runner/main.js"), "--config", config) + install
+      + "\nExecStart=" + execCommand(...(unified ? ["/usr/bin/env", ...workspace] : []), node, join(root, "dist/runner/main.js"), "--config", config) + install
   };
 }
 
@@ -108,7 +109,7 @@ function install(envPath) {
   const configPath = resolve(config);
   const parsed = JSON.parse(readFileSync(configPath, "utf8"));
   const runner = parsed.delegation_runner;
-  if (runner?.enabled !== true || runner.provider !== "codex_app_server" || !runner.repos?.length) {
+  if (runner?.enabled !== true || (runner.provider ?? "codex_app_server") !== "codex_app_server" || !runner.repos?.length) {
     throw new Error("Enable delegation_runner with approved repositories before installing services.");
   }
   const executable = runner.control_plane?.executable;
@@ -119,7 +120,10 @@ function install(envPath) {
   accessSync(envFile, constants.R_OK);
   accessSync(join(root, "dist/runner/main.js"), constants.R_OK);
   const worker = locateWorker();
-  const rendered = renderPlaneUnits({ root, node: process.execPath, worker, config: configPath, envFile, path: process.env.PATH || "" });
+  const rendered = renderPlaneUnits({
+    root, node: process.execPath, worker, config: configPath, envFile, path: process.env.PATH || "",
+    unified: process.env.CODEX_WORKSPACE_BRIDGE_CONFIG === configPath
+  });
   const unitDir = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "systemd", "user");
   const cli = join(homedir(), ".local", "bin", "plane");
   const source = fileURLToPath(import.meta.url);

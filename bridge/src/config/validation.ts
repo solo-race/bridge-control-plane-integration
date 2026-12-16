@@ -1,7 +1,10 @@
 import { stat } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { realpath } from "node:fs/promises";
+import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
+import { CODEX_RUN_DIR, codexRunPaths } from "../services/codex-run-paths.js";
+import { WritePolicy } from "../services/write-policy.js";
 import { RepoReaderConfigSchema, type RepoReaderConfig } from "./schema.js";
 
 export type ConfigIssue = {
@@ -13,6 +16,26 @@ export type ConfigWarning = {
   code: string;
   message: string;
 };
+
+export function runnerRepoIssue(config: RepoReaderConfig, repoId: string): ConfigIssue | undefined {
+  const repo = config.repos.find((entry) => entry.repo_id === repoId);
+  if (!repo) {
+    return { code: "RUNNER_UNKNOWN_REPO", message: `Unknown repo_id: "${repoId}". Register it with \`gpt-repo mcp add\` first.` };
+  }
+  const policy = new WritePolicy(repo.writes);
+  const { promptPath, manifestPath, reviewGatePath } = codexRunPaths("2000-01-01T000000Z-runner-check");
+  try {
+    for (const path of [promptPath, manifestPath, reviewGatePath]) {
+      policy.assertAllowed({ path, bytes: 0, action: "write" });
+    }
+  } catch (error) {
+    if (!(error instanceof RepoReaderError)) throw error;
+    return {
+      code: "RUNNER_WRITE_POLICY",
+      message: `repo_id="${repoId}" must allow writes to Delegation artifacts under ${CODEX_RUN_DIR}: ${error.message}`
+    };
+  }
+}
 
 export async function validateConfigDocument(document: unknown): Promise<{
   config?: RepoReaderConfig;
@@ -47,9 +70,27 @@ export async function validateConfigDocument(document: unknown): Promise<{
     seenIds.add(repo.repo_id);
   }
 
+  const runnerIds = new Set<string>();
+  for (const repoId of config.delegation_runner?.repos ?? []) {
+    if (runnerIds.has(repoId)) {
+      issues.push({ code: "DUPLICATE_RUNNER_REPO", message: `Duplicate Runner repo_id "${repoId}".` });
+      continue;
+    }
+    runnerIds.add(repoId);
+    const issue = runnerRepoIssue(config, repoId);
+    if (issue) issues.push(issue);
+  }
+  if (config.delegation_runner?.enabled && !runnerIds.size) {
+    issues.push({ code: "RUNNER_MISSING_REPOS", message: "The enabled Runner requires at least one approved repository." });
+  }
+
   const seenRoots = new Map<string, string>();
   for (const [index, repo] of config.repos.entries()) {
-    const rootPath = resolve(repo.root);
+    if (!isAbsolute(repo.root)) {
+      issues.push({ code: "ROOT_NOT_ABSOLUTE", message: `Use an absolute root for repo_id "${repo.repo_id}".` });
+      continue;
+    }
+    const rootPath = repo.root;
     let stats: Awaited<ReturnType<typeof stat>>;
     try {
       stats = await stat(rootPath);

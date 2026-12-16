@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { realpath } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
@@ -39,8 +40,14 @@ export class RootRegistry {
 
   static async fromConfig(config: RepoReaderConfigInput): Promise<RootRegistry> {
     const parsed = ConfigSchema.parse(config);
-    const repos = [];
+    const repos: RepoConfig[] = [];
+    const unified = process.env.CODEX_WORKSPACE_BRIDGE_CONFIG !== undefined;
     for (const repo of parsed.repos) {
+      // The unified CLI can run anywhere. A relative remote grant would bind
+      // to a different repository every time the operator changed directory.
+      if (unified && !isAbsolute(repo.root)) {
+        throw new RepoReaderError("VALIDATION_ERROR", "The unified Bridge config requires absolute repository roots.");
+      }
       let root: string;
       try {
         root = await realpath(repo.root);
@@ -51,6 +58,9 @@ export class RootRegistry {
           "Check that the configured root path exists and is accessible. For a WSL path, ensure WSL and the referenced distribution are running and accessible.",
           { cause: error }
         );
+      }
+      if (unified && repos.some(entry => entry.repo_id === repo.repo_id || entry.root === root)) {
+        throw new RepoReaderError("VALIDATION_ERROR", "The unified Bridge config requires unique repository IDs and roots.");
       }
       repos.push({ ...repo, root });
     }

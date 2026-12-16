@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { AgentRunnerLockSchema, type AgentRunnerStatus } from "../src/delegation/artifact-contracts.js";
 import { CancelIntentStore, cancelIntentPath, type CancelIntentReason } from "../src/delegation/cancel-intent-store.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
@@ -303,6 +303,37 @@ describe("cancel intent transitions", () => {
 });
 
 describe("cancel entrypoint", () => {
+  test("unified cancellation honors current runner grants and identity without contacting the plane", async () => {
+    const fixture = await createFixture();
+    await createRun(fixture, RUN_ID, "running");
+    const run = (...flags: string[]) => runCli(fixture, [...cliArgs(fixture, RUN_ID), ...flags]);
+    const config = JSON.parse(await readFile(fixture.configPath, "utf8"));
+    delete config.delegation_runner.control_plane;
+    const save = () => writeFile(fixture.configPath, JSON.stringify(config));
+    const before = await snapshotRunDirectory(fixture.root, RUN_ID);
+    vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", fixture.configPath);
+    try {
+      expect((await run()).stderr.join()).toContain("Writes are disabled");
+      config.repos[0].writes = { enabled: true };
+      config.delegation_runner.repos = [];
+      await save();
+      expect((await run()).stderr.join()).toContain("not enabled");
+      expect((await run("--clear-admission-block")).stderr.join()).toContain("not enabled");
+      expect(await snapshotRunDirectory(fixture.root, RUN_ID)).toEqual(before);
+      config.delegation_runner.repos = [REPO_ID];
+      await save();
+      await writeQueuedV3Run(fixture.root, RUN_ID, { repo_id: "previous-id", runner: "codex_app_server" });
+      expect((await run()).stderr.join()).toContain("does not match");
+      expect(await new CancelIntentStore(fixture.root).read(REPO_ID, RUN_ID)).toBeUndefined();
+      await createRun(fixture, RUN_ID, "running");
+      expect((await run()).code).toBe(0);
+      expect((await new CancelIntentStore(fixture.root).read(REPO_ID, RUN_ID))?.state).toBe("requested");
+      expect(await fixture.controlPlane.readLaunches()).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   test("rejects an unknown repository and malformed arguments without writing artifacts", async () => {
     const fixture = await createFixture();
     await createRun(fixture, RUN_ID, "running");

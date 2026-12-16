@@ -65,7 +65,18 @@ try {
     throw new Error(`Built local invocation smoke failed.\nstdout: ${invocation.stdout}\nstderr: ${invocation.stderr}`);
   }
 
-  process.stdout.write("Built local CLI passed catalog, linked-path, and read-only invocation smoke with an occupied HTTP port.\n");
+  const unified = join(linkedPackageDirectory, "dist", "cli", "connect-gpt.js");
+  const routed = await runLocalCli(
+    ["tools", "invoke", "repo_list_roots", "--config", configPath], "{}\n", {}, unified, repoRoot
+  );
+  if (routed.exitCode !== 0 || parseSingleJson(routed.stdout, "unified invocation").structuredContent.repos[0]?.repo_id !== "fixture") {
+    throw new Error("Failed to invoke configured tools via the unified linked CLI: " + routed.stderr);
+  }
+  const runner = await runLocalCli(["runner", "start", "--config", configPath], "", {}, unified, repoRoot);
+  if (runner.exitCode !== 0 || parseSingleJson(runner.stdout, "unified runner").status !== "disabled") {
+    throw new Error("Exposure unexpectedly enabled the unified runner: " + runner.stderr);
+  }
+  process.stdout.write("Built local and unified CLI passed catalog, linked-path, invocation, and disabled-runner smoke.\n");
 } finally {
   if (occupiedServer) {
     await occupiedServer.close();
@@ -73,9 +84,9 @@ try {
   await rm(tempRoot, { recursive: true, force: true });
 }
 
-async function runLocalCli(args, input, env, cliPath = "dist/cli/local-tool.js") {
+async function runLocalCli(args, input, env, cliPath = "dist/cli/local-tool.js", cwd = process.cwd()) {
   const child = spawn(process.execPath, [cliPath, ...args], {
-    cwd: process.cwd(),
+    cwd,
     env: { ...process.env, ...env },
     stdio: ["pipe", "pipe", "pipe"]
   });

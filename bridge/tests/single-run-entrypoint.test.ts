@@ -1098,6 +1098,49 @@ describe("single-run entrypoint", () => {
     expectGitSnapshotUnchanged(beforeGit, await readGitSnapshot(fixture));
   });
 
+  test("the unified runner requires membership and uses its configured plane without an executable argument", async () => {
+    const fixture = await createFixture("valid", { statusSequence: ["completed"], recommendedPollAfterSeconds: 0 });
+    const runId = "2026-08-31T090005Z-unified-run";
+    await prepareRun(fixture, runId, { result: {} });
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const run = () => runCodexTaskCli(["--repo", "fixture", "--run", runId, "--config", fixture.configPath], {
+      stdout: line => stdout.push(line),
+      stderr: line => stderr.push(line)
+    });
+    vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", fixture.configPath + ".other");
+    try {
+      expect(await run()).toBe(1);
+      expect(stderr.at(-1)).toContain("workspace_mismatch");
+      vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", fixture.configPath);
+      expect(await run()).toBe(1);
+      expect(stderr.at(-1)).toContain("not enabled");
+      const document = JSON.parse(await readFile(fixture.configPath, "utf8"));
+      const otherRoot = join(fixture.root, "other");
+      await mkdir(otherRoot);
+      document.repos.push({ repo_id: "other", root: otherRoot, display_name: "Other", writes: { enabled: true } });
+      document.delegation_runner = { enabled: true, repos: ["other"], control_plane: { executable: fixture.executablePath } };
+      await writeFile(fixture.configPath, JSON.stringify(document));
+      expect(await run()).toBe(1);
+      expect(stderr.at(-1)).toContain("not enabled");
+      expect(await readLaunches(fixture.launchLogPath)).toHaveLength(0);
+      document.repos.pop();
+      document.delegation_runner.repos = ["fixture"];
+      document.repos[0].writes = { enabled: false };
+      await writeFile(fixture.configPath, JSON.stringify(document));
+      expect(await run()).toBe(1);
+      expect(stderr.at(-1)).toContain("artifact_writes_denied");
+      expect(await readLaunches(fixture.launchLogPath)).toHaveLength(0);
+      document.repos[0].writes = { enabled: true };
+      await writeFile(fixture.configPath, JSON.stringify(document));
+      const code = await run();
+      expect(code, stderr.at(-1)).toBe(0);
+      expect(JSON.parse(stdout[0])).toMatchObject({ repoId: "fixture", runId, status: "completed" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   test("rejects forbidden, unknown, and malformed CLI arguments without launching", async () => {
     const fixture = await createFixture("valid");
     const runId = "2026-08-31T090005Z-cli-arguments";

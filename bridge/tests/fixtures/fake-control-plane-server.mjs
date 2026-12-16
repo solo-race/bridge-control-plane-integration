@@ -37,6 +37,7 @@ if (environmentLogPath) {
     permissionMode: process.env.CODEX_MCP_PERMISSION_MODE ?? null,
     logPath: process.env.CODEX_CONTROL_PLANE_MCP_LOG ?? null,
     instructionsFile: process.env.CODEX_MCP_INSTRUCTIONS_FILE ?? null,
+    bridgeConfig: process.env.CODEX_WORKSPACE_BRIDGE_CONFIG ?? null,
     piAgentDir: process.env.PI_CODING_AGENT_DIR ?? null,
     piSessionDir: process.env.PI_SESSION_DIR ?? null
   };

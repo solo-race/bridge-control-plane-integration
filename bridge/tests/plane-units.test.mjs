@@ -34,6 +34,17 @@ describe("plane user units", () => {
     expect(runner).toContain("After=gpt-repo-plane-worker.service");
   });
 
+  it("pins the same config for the unified worker and runner after loading the service env file", () => {
+    const units = renderPlaneUnits({
+      root: "/opt/bridge", node: "/bin/node", worker: "/bin/worker", unified: true,
+      config: "/repo config/bridge.json", envFile: "/runtime.env", path: "/usr/bin"
+    });
+    for (const unit of Object.values(units)) {
+      expect(unit).toContain('ExecStart="/usr/bin/env" "CODEX_WORKSPACE_BRIDGE_CONFIG=/repo config/bridge.json"');
+    }
+    expect(units["gpt-repo-plane-runner.service"]).toContain('"--config" "/repo config/bridge.json"');
+  });
+
   it("escapes unit specifiers and command substitution syntax", () => {
     const units = renderPlaneUnits({
       root: "/home/user/%name/$project", node: "/opt/$version/node", worker: "/opt/$version/worker",

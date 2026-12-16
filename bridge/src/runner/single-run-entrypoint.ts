@@ -30,10 +30,9 @@ export type SingleRunResult = {
   upstreamStatus: ControlPlaneOperation["status"] | null;
 };
 
-export async function runSingleDelegation(options: SingleRunOptions): Promise<SingleRunResult> {
-  const registry = await RootRegistry.fromFile(options.configPath);
+export async function runSingleDelegation(options: SingleRunOptions, registry?: RootRegistry): Promise<SingleRunResult> {
   const consumer = new DelegationConsumer({
-    registry,
+    registry: registry ?? await RootRegistry.fromFile(options.configPath),
     controlPlane: {
       executablePath: options.executablePath,
       ...(options.callTimeoutMs === undefined ? {} : { callTimeoutMs: options.callTimeoutMs })
