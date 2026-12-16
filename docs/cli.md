@@ -160,6 +160,20 @@ empty, set `delegation_runner.enabled` to `false` before restarting.
 removes both grants and disables the runner when removing its last member.
 Neither cancels ongoing tasks. Restart long-lived processes after changes.
 
+### Private control-plane administration
+
+`gpt-repo plane admin print-config` generates a **private** MCP client
+configuration for the enabled runner, not a configuration for public Bridge
+clients. It uses the same Bridge config, runtime and state database as
+`plane worker`; it never grants the current directory. Use `--config PATH`
+or `GPT_REPO_CONFIG` to select the Bridge config. `plane admin init` installs
+Codex hooks unless you supply `--skip-hooks`; `plane admin doctor` checks the
+installation. None of these commands is needed for local delegation.
+
+For `plane hooks`, `--config` refers to the hook installer’s own file, not
+the Bridge config. Standalone administrators can still use
+`codex-control-plane-mcp-admin` directly with their own roots and database.
+
 ## Migration
 
 | Previous entrypoint | Unified action |
@@ -169,7 +183,7 @@ Neither cancels ongoing tasks. Restart long-lived processes after changes.
 | `run-codex-runner` | `gpt-repo runner start` |
 | `run-codex-task`, `run-codex-cancel` | `gpt-repo runner run --repo ID --run RUN_ID`, `gpt-repo runner cancel --repo ID --run RUN_ID` |
 | `codex-control-plane-mcp-worker` | `gpt-repo plane worker` for Bridge; `gpt-repo delegate worker` for local prompts |
-| `codex-control-plane-mcp-admin`, `codex-control-plane-mcp-hooks` | `gpt-repo plane admin`, `gpt-repo plane hooks` (their own options) |
+| `codex-control-plane-mcp-admin`, `codex-control-plane-mcp-hooks` | [`gpt-repo plane admin`, `gpt-repo plane hooks`](#private-control-plane-administration) |
 | Linux `plane` service helper | [`gpt-repo plane service`](../bridge/docs/SETUP.md#ubuntu-short-local-service-commands) |
 
 - Existing binaries remain available. `runner run` progresses an approved

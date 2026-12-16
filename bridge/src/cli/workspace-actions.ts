@@ -19,8 +19,8 @@ export function directPlaneAction([group, action, ...args]: string[], env: Envir
     }
     return { executable: planeBinary("codex-control-plane-mcp-local", env), args: [action, ...args], env: local };
   }
-  if (group === "plane" && (action === "admin" || action === "hooks")) {
-    return { executable: planeBinary(`codex-control-plane-mcp-${action}`, env), args, env };
+  if (group === "plane" && action === "hooks") {
+    return { executable: planeBinary("codex-control-plane-mcp-hooks", env), args, env };
   }
 }
 
@@ -56,8 +56,8 @@ export function configuredAction([group, action, ...args]: string[], configPath:
     if (action === "cancel") return bridgeAction("cli/run-codex-cancel", options, env);
   }
   if (group === "plane") {
-    if (action === "worker") {
-      return { executable: planeBinary("codex-control-plane-mcp-worker", env), args, env };
+    if (action === "worker" || action === "admin") {
+      return { executable: planeBinary(`codex-control-plane-mcp-${action}`, env), args, env };
     }
     if (action === "service") {
       const script = fileURLToPath(new URL("../../scripts/plane.mjs", import.meta.url));

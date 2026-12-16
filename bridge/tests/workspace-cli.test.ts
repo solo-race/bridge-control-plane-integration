@@ -36,11 +36,13 @@ describe("unified CLI", () => {
       executable: planeBinary("codex-control-plane-mcp-hooks", {}),
       args: ["install", "--config", "hooks.toml"]
     });
-    expect(directPlaneAction(["plane", "admin", "doctor"], {})).toMatchObject({
-      executable: planeBinary("codex-control-plane-mcp-admin", {}), args: ["doctor"]
-    });
+    expect(directPlaneAction(["plane", "admin", "doctor"], {})).toBeUndefined();
     const config = resolve("remote.json");
     const env = { CODEX_WORKSPACE_BRIDGE_CONFIG: "stale" };
+    expect(configuredAction(["plane", "admin", "doctor"], config, env)).toMatchObject({
+      executable: planeBinary("codex-control-plane-mcp-admin", {}), args: ["doctor"],
+      env: { GPT_REPO_CONFIG: config, CODEX_WORKSPACE_BRIDGE_CONFIG: config }
+    });
     for (const [group, action, path] of [
       ["mcp", "http", "server"], ["mcp", "stdio", "cli/stdio-mcp"], ["tools", "catalog", "cli/local-tool"],
       ["tools", "invoke", "cli/local-tool"], ["runner", "start", "runner/main"], ["runner", "run", "cli/run-codex-task"],
@@ -108,15 +110,18 @@ describe("unified CLI", () => {
     expect(JSON.parse(result.stdout)).toEqual({ args: ["run", prompt], cwd, stdin: "literal stdin\n" });
   });
 
-  test.skipIf(process.platform === "win32")("binds the worker to the same absolute operator config as Bridge", async () => {
-    const { cwd, env } = await fixture("worker");
-    const result = spawnSync(process.execPath, [...cli, "plane", "worker", "--config=selected config.json", "--observe"], {
-      cwd, env, input: "", encoding: "utf8", timeout: 15_000
-    });
-    expect(result.status, result.stderr).toBe(17);
-    const configPath = join(cwd, "selected config.json");
-    expect(JSON.parse(result.stdout)).toEqual({ args: ["--observe"], cwd, stdin: "", config: configPath, bridge: configPath });
-  });
+  test.skipIf(process.platform === "win32").each(["worker", "admin"] as const)(
+    "binds plane %s to the same absolute operator config as Bridge", async (action) => {
+      const { cwd, env } = await fixture(action);
+      const option = action === "worker" ? "--observe" : "print-config";
+      const result = spawnSync(process.execPath, [...cli, "plane", action, "--config=selected config.json", option], {
+        cwd, env, input: "", encoding: "utf8", timeout: 15_000
+      });
+      expect(result.status, result.stderr).toBe(17);
+      const configPath = join(cwd, "selected config.json");
+      expect(JSON.parse(result.stdout)).toEqual({ args: [option], cwd, stdin: "", config: configPath, bridge: configPath });
+    }
+  );
 
   test.skipIf(process.platform === "win32")("forwards operator signals and waits for the worker's exit code", async () => {
     const { cwd, env } = await fixture("local");
@@ -139,7 +144,7 @@ async function temporaryRoot() {
   return root;
 }
 
-async function fixture(kind: "worker" | "local") {
+async function fixture(kind: "worker" | "local" | "admin") {
   const cwd = await temporaryRoot();
   const bin = join(cwd, "installed bin");
   await mkdir(bin);
