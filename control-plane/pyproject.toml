@@ -54,6 +54,7 @@ codex-control-plane-mcp = "codex_control_plane_mcp.server:main"
 codex-control-plane-mcp-hooks = "codex_control_plane_mcp.hook_installer:main"
 codex-control-plane-mcp-admin = "codex_control_plane_mcp.admin:main"
 codex-control-plane-mcp-worker = "codex_control_plane_mcp.worker:main"
+codex-control-plane-mcp-local = "codex_control_plane_mcp.local_cli:main"
 
 [build-system]
 requires = ["setuptools>=77", "wheel"]

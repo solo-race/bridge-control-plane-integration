@@ -174,7 +174,7 @@ class ThreadLifecycleServiceMixin:
                 raise invalid_argument("Pi interrupt target does not match the operation.", field=key)
         operation_id = str(operation["operation_id"])
         if operation["status"] not in OPERATION_TERMINAL_STATUSES:
-            canceled = operation["status"] == "queued" and self.storage.cancel_queued_pi_operation(
+            canceled = operation["status"] == "queued" and self.storage.cancel_queued_operation(
                 operation_id, now=_now_iso(),
             )
             if not canceled:

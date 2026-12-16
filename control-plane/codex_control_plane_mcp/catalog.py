@@ -46,6 +46,17 @@ class ProjectChatCatalog:
         self._last_refresh_at: str | None = None
 
     def refresh(self) -> None:
+        if self.config.bound_projects is not None:
+            # A fixed execution catalog must never inherit ambient chats, aliases
+            # or additional projects from a registry, a cache or a disk scan.
+            projects = self.load_cached_projects()
+            self.projects = {project.project_id: project for project in projects}
+            self.projects_by_path_key = {project.normalized_path_key: project for project in projects}
+            self.project_aliases.clear()
+            self.chats.clear()
+            self._state_rows_by_thread.clear()
+            self._last_refresh_at = now_iso()
+            return
         started = time.monotonic()
         projects: dict[str, Project] = {}
         chats: dict[str, Chat] = {}
@@ -221,10 +232,18 @@ class ProjectChatCatalog:
         )
 
     def list_projects(self) -> list[Project]:
-        self._ensure_refreshed()
+        if self.config.bound_projects is not None:
+            self.refresh()
+        else:
+            self._ensure_refreshed()
         return sorted(self.projects.values(), key=lambda item: item.name.casefold())
 
     def load_cached_projects(self) -> list[Project]:
+        if self.config.bound_projects is not None:
+            return [
+                project for project_id in self.config.bound_projects
+                if (project := self._bound_project(project_id)) is not None
+            ]
         rows = self.storage.connection.execute(
             """
             SELECT project_id, name, path, normalized_path_key, created_at,
@@ -258,7 +277,7 @@ class ProjectChatCatalog:
         return projects
 
     def load_cached_chats(self) -> None:
-        if self.chats:
+        if self.config.bound_projects is not None or self.chats:
             return
         allowed_project_ids = set(self.projects.keys()) if self.projects else None
         rows = self.storage.connection.execute(
@@ -403,11 +422,36 @@ class ProjectChatCatalog:
         self._last_refresh_at = now_iso()
         return True
 
+    def _bound_project(self, project_id: str) -> Project | None:
+        root = (self.config.bound_projects or {}).get(project_id)
+        # Re-check on lookup, including Pi launch, rather than trusting a stale
+        # directory that may have been replaced by a link since binding.
+        if root is None or not root.is_dir() or Path(canonical_existing_path(root)) != root:
+            return None
+        return Project(
+            project_id=project_id,
+            name=root.name,
+            path=str(root),
+            normalized_path_key=path_key(root),
+            source="registry",
+        )
+
     def get_registered_project(self, project_id: str) -> Project | None:
+        if self.config.bound_projects is not None:
+            return self._bound_project(project_id)
         # Native execution needs the current registry, not a cached/discovered project.
         return next((project for project in self._projects_from_registry() if project.project_id == project_id), None)
 
     def _resolve_project_ref(self, project_ref: str | None, *, allow_refresh: bool = True) -> Project | None:
+        if self.config.bound_projects is not None:
+            # The Bridge adapter uses the exact, canonical worktree path as
+            # its Codex reference. Never resolve caller-supplied paths here.
+            ref = project_ref or ""
+            if ref not in self.config.bound_projects and Path(ref).is_absolute():
+                for project_id, root in self.config.bound_projects.items():
+                    if os.path.normcase(ref) == os.path.normcase(str(root)):
+                        return self._bound_project(project_id)
+            return self._bound_project(ref)
         ref = str(project_ref or "").strip()
         if not ref:
             return None

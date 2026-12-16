@@ -593,8 +593,8 @@ class McpDefinitionTests(unittest.TestCase):
                     with (
                         patch.object(service, "_pi_runner", runner),
                         patch.object(
-                            service.storage, "cancel_queued_pi_operation",
-                            wraps=service.storage.cancel_queued_pi_operation,
+                            service.storage, "cancel_queued_operation",
+                            wraps=service.storage.cancel_queued_operation,
                         ) as cancel,
                     ):
                         result = await service.codex_interrupt_turn({"operation_id": operation_id, "timeout_seconds": 1})

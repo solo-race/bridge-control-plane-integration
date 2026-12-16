@@ -87,7 +87,7 @@ class ConfigDefaultsTests(unittest.TestCase):
 
 
 class PackagingTests(unittest.TestCase):
-    def test_pyproject_exposes_only_the_four_control_plane_entry_points(self) -> None:
+    def test_pyproject_exposes_expected_control_plane_entry_points(self) -> None:
         pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
 
         self.assertEqual("codex-control-plane-mcp", pyproject["project"]["name"])
@@ -97,6 +97,7 @@ class PackagingTests(unittest.TestCase):
                 "codex-control-plane-mcp-hooks": "codex_control_plane_mcp.hook_installer:main",
                 "codex-control-plane-mcp-admin": "codex_control_plane_mcp.admin:main",
                 "codex-control-plane-mcp-worker": "codex_control_plane_mcp.worker:main",
+                "codex-control-plane-mcp-local": "codex_control_plane_mcp.local_cli:main",
             },
             pyproject["project"]["scripts"],
         )

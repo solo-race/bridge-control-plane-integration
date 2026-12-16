@@ -66,6 +66,26 @@ class ServerConfig:
     max_active_write_turns_per_project: int = 1
     max_app_server_pending_requests: int = 8
     pi_binary_path: Path | None = None
+    bound_projects: dict[str, Path] | None = field(default=None, init=False)
+
+    def bind_projects(self, projects: dict[str, Path]) -> None:
+        """Replace discovery with exact operator-provided IDs, even for an empty map."""
+        bound: dict[str, Path] = {}
+        seen: set[Path] = set()
+        for project_id, root in projects.items():
+            if not project_id or project_id != project_id.strip():
+                raise ValueError("Project IDs must be nonempty without surrounding whitespace.")
+            if not root.is_absolute() or not root.is_dir():
+                raise ValueError(f"Expected an absolute existing directory for {project_id}.")
+            canonical = Path(canonical_existing_path(root))
+            if not canonical.is_dir() or not canonical.samefile(root) or canonical in seen:
+                raise ValueError(f"Invalid or duplicate project root for {project_id}.")
+            if Path(project_id).is_absolute() and Path(project_id) != canonical:
+                raise ValueError("An absolute project reference must identify its own root.")
+            seen.add(canonical)
+            bound[project_id] = canonical
+        self.bound_projects = bound
+        self.allowed_roots = list(bound.values())
 
     @classmethod
     def load(cls, base_dir: Path | None = None) -> "ServerConfig":

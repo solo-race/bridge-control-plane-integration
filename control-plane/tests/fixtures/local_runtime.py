@@ -1,0 +1,110 @@
+"""Local CLI subprocess fixture. Implements a tiny Codex/Pi runtime, not an MCP server."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import uuid
+from pathlib import Path
+
+
+def emit(**payload):
+    print(json.dumps(payload), flush=True)
+
+
+def finish(ids, text):
+    if text is not None:
+        emit(method="item/completed", params={**ids, "item": {"type": "agentMessage", "text": text}})
+    emit(method="turn/completed", params={**ids, "turn": {"id": ids["turnId"], "status": "completed"}})
+
+
+def codex():
+    ids = {}
+    for line in sys.stdin:
+        request = json.loads(line)
+        method = request.get("method")
+        params = request.get("params", {})
+        if method == "initialize":
+            emit(id=request["id"], result={"userAgent": "fixture"})
+        elif method == "initialized":
+            continue
+        elif method == "thread/start":
+            assert Path(params["cwd"]) == Path.cwd()
+            ids = {"threadId": str(uuid.uuid4()), "turnId": str(uuid.uuid4())}
+            emit(id=request["id"], result={"thread": {"id": ids["threadId"]}})
+        elif method == "turn/start":
+            assert Path(params["cwd"]) == Path.cwd()
+            assert params["threadId"] == ids["threadId"]
+            prompt = params["input"][0]["text"]
+            if prompt == "stall before acceptance":
+                continue
+            emit(id=request["id"], result={"turn": {"id": ids["turnId"]}})
+            if prompt == "ask":
+                emit(id="question", method="item/tool/requestUserInput", params={
+                    **ids, "questions": [{"id": "q", "question": "Which file?"}],
+                })
+            elif prompt == "hold":
+                continue
+            elif prompt == "empty":
+                finish(ids, None)
+            elif prompt in ("artifact", "plan"):
+                item = (
+                    {"type": "fileChange", "changes": [{"path": "output.txt"}], "status": "completed"}
+                    if prompt == "artifact" else {"type": "plan", "id": "one", "text": "Only a plan"}
+                )
+                emit(method="item/completed", params={**ids, "item": item})
+                finish(ids, None)
+            else:
+                finish(ids, f"{params['sandboxPolicy']['type']}: {prompt}")
+        elif method == "turn/steer":
+            assert params["expectedTurnId"] == ids["turnId"]
+            emit(id=request["id"], result=ids)
+            finish(ids, params["input"][0]["text"])
+        elif method == "turn/interrupt":
+            assert params["turnId"] == ids["turnId"]
+            emit(id=request["id"], result={})
+        elif request["id"] == "question":
+            finish(ids, request["result"]["answers"]["q"]["answers"][0])
+        else:
+            raise AssertionError(request)
+
+
+def pi():
+    path = Path(sys.argv[-1])
+    assert sys.argv[1:-1] == ["--mode", "rpc", "--session"]
+    assert not path.is_relative_to(Path.cwd())
+    for line in sys.stdin:
+        request = json.loads(line)
+        if request["type"] == "get_state":
+            data = {"sessionFile": str(path), "isStreaming": False, "isCompacting": False, "pendingMessageCount": 0}
+        elif request["type"] == "prompt":
+            data = {"disposition": "handled" if request["message"] == "handled" else "started"}
+        elif request["type"] == "abort":
+            data = {}
+        else:
+            raise AssertionError(request)
+        emit(type="response", id=request["id"], command=request["type"], success=True, data=data)
+        if request["type"] == "abort":
+            emit(type="agent_settled", aborted=True)
+        elif request["type"] == "prompt" and request["message"] != "handled":
+            path.write_text(json.dumps({"type": "session", "id": path.stem, "cwd": str(Path.cwd())}) + "\n")
+            if request["message"] == "hold":
+                continue
+            if request["message"] != "empty":
+                emit(type="message_end", message={
+                    "role": "assistant", "content": [{"type": "text", "text": "Pi: " + request["message"]}],
+                    "stopReason": "error" if request["message"] == "failed" else "stop",
+                })
+            emit(type="agent_settled", aborted=False)
+
+
+if __name__ == "__main__":
+    assert "GIT_DIR" not in os.environ and "GIT_WORK_TREE" not in os.environ
+    assert "CODEX_WORKSPACE_BRIDGE_CONFIG" not in os.environ
+    assert "CODEX_PROJECTS_ROOT" not in os.environ and "CODEX_ALLOWED_ROOTS" not in os.environ
+    assert "CODEX_MCP_PERMISSION_MODE" not in os.environ
+    assert Path(os.environ["CODEX_MCP_STATE_DB"]).is_relative_to(os.environ["XDG_STATE_HOME"])
+    if sys.argv[1:] == ["app-server"]:
+        codex()
+    else:
+        pi()

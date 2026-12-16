@@ -456,7 +456,7 @@ class OperationLeaseStorageTests(unittest.TestCase):
             try:
                 row = _storage_operation_row("op-leased", request={"runner": "pi_rpc"})
                 storage.create_operation({**row, "lease_owner": "worker"})
-                self.assertFalse(storage.cancel_queued_pi_operation("op-leased", now=row["updated_at"]))
+                self.assertFalse(storage.cancel_queued_operation("op-leased", now=row["updated_at"]))
                 self.assertEqual("queued", storage.get_operation("op-leased")["status"])
                 self.assertFalse(storage.connection.in_transaction)
             finally:

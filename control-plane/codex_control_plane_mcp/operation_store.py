@@ -351,7 +351,7 @@ class OperationStoreMixin:
         )
         self.connection.commit()
 
-    def cancel_queued_pi_operation(self, operation_id: str, *, now: str) -> bool:
+    def cancel_queued_operation(self, operation_id: str, *, now: str) -> bool:
         cursor = self.connection.execute(
             """
             UPDATE codex_operations
