@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shlex
 import sys
 import unittest
 from pathlib import Path
@@ -29,10 +30,14 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         environment = patch.dict(os.environ, {"PI_CODING_AGENT_DIR": str(self.root / "selected-pi-agent")})
         environment.start()
         self.addCleanup(environment.stop)
-        self.binary = self.root / "pi"
-        fixture = Path(__file__).with_name("fixtures") / "pi_rpc.py"
-        self.binary.write_text(f"#!{sys.executable}\n" + fixture.read_text())
-        self.binary.chmod(0o700)
+        self.binary = self.root / ("pi.cmd" if os.name == "nt" else "pi")
+        fixture = Path(__file__).resolve().with_name("fixtures") / "pi_rpc.py"
+        if os.name == "nt":
+            self.binary.write_text(f'@echo off\n"{sys.executable}" "{fixture}" %*\n')
+        else:
+            command = shlex.join([sys.executable, str(fixture)])
+            self.binary.write_text(f'#!/bin/sh\nexec {command} "$@"\n')
+            self.binary.chmod(0o700)
         self.client = self.service("client")
         self.worker_service = self.service("worker")
         self.worker = CentralWorker(self.worker_service)
@@ -243,9 +248,20 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((self.root / "launches").exists())
 
     async def test_native_repository_work_and_same_session_followup(self) -> None:
+        await self._exercise_native_followup(self.project)
+
+    async def test_native_repository_work_and_followup_via_symlink(self) -> None:
         alias = self.root / "alias"
-        alias.symlink_to(self.project, target_is_directory=True)
+        try:
+            alias.symlink_to(self.project, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows symlink privilege unavailable")
+            raise
         self.register(alias)
+        await self._exercise_native_followup(alias)
+
+    async def _exercise_native_followup(self, cwd: Path) -> None:
         target = self.project / "sample.py"
         target.write_text("VALUE = 1\n")
         (self.project / "test_sample.py").write_text(
@@ -253,7 +269,7 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
             "class SampleTest(unittest.TestCase):\n"
             "    def test_value(self):\n        self.assertEqual(VALUE, 2)\n"
         )
-        submitted = await self.submit("edit and test", cwd=str(alias))
+        submitted = await self.submit("edit and test", cwd=str(cwd))
         await self.worker._schedule_startable_operations()
         done = await self.wait_status(submitted["operationId"], "completed")
         self.assertEqual("read VALUE = 1; changed VALUE = 2; focused test passed", done["finalReport"]["text"])
