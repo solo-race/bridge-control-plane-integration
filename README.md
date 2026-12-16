@@ -37,8 +37,8 @@ uv build
 ## Connect the modules
 
 After installing both modules, run this from the workspace root to check the
-MCP contract against the local server. It uses a temporary database and does
-not require a worker or submit a task.
+MCP contract against the local server. It queues disposable tasks in a
+temporary database without launching a worker or a model.
 
 ```sh
 cd bridge

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -67,6 +68,7 @@ class ServerConfig:
     max_app_server_pending_requests: int = 8
     pi_binary_path: Path | None = None
     bound_projects: dict[str, Path] | None = field(default=None, init=False)
+    bridge_project_ids: dict[str, str] | None = field(default=None, init=False)
 
     def bind_projects(self, projects: dict[str, Path]) -> None:
         """Replace discovery with exact operator-provided IDs, even for an empty map."""
@@ -91,8 +93,11 @@ class ServerConfig:
     def load(cls, base_dir: Path | None = None) -> "ServerConfig":
         base_dir = base_dir or Path.cwd()
         payload: dict = {}
+        bridge_path = os.environ.get("CODEX_WORKSPACE_BRIDGE_CONFIG")
         config_path = os.environ.get("CODEX_CONTROL_PLANE_MCP_CONFIG")
         if config_path:
+            if bridge_path is not None and not Path(config_path).is_absolute():
+                raise ValueError("CODEX_CONTROL_PLANE_MCP_CONFIG must be absolute when using Bridge.")
             with open(config_path, "r", encoding="utf-8-sig") as fh:
                 payload = json.load(fh)
 
@@ -100,7 +105,8 @@ class ServerConfig:
         projects_root = Path(os.environ.get("CODEX_PROJECTS_ROOT") or payload.get("projects_root") or base_dir)
         codex_binary = _discover_codex_binary(payload)
         pi_binary = os.environ.get("CODEX_MCP_PI_BINARY") or payload.get("pi_binary_path")
-        state_db = Path(os.environ.get("CODEX_MCP_STATE_DB") or payload.get("state_db_path") or (base_dir / "state" / "codex-mcp-state.sqlite3"))
+        state_path = os.environ.get("CODEX_MCP_STATE_DB") or payload.get("state_db_path")
+        state_db = Path(state_path or (base_dir / "state" / "codex-mcp-state.sqlite3"))
         allowed_raw = os.environ.get("CODEX_ALLOWED_ROOTS") or payload.get("allowed_roots")
         if isinstance(allowed_raw, str):
             allowed_roots = [Path(item) for item in allowed_raw.split(";") if item.strip()]
@@ -109,7 +115,7 @@ class ServerConfig:
         else:
             allowed_roots = [projects_root]
 
-        return cls(
+        config = cls(
             codex_home=codex_home,
             sessions_dir=Path(payload.get("sessions_dir") or codex_home / "sessions"),
             archived_sessions_dir=Path(payload.get("archived_sessions_dir") or codex_home / "archived_sessions"),
@@ -282,6 +288,84 @@ class ServerConfig:
                 8,
             ),
         )
+        if bridge_path is not None:
+            config._bind_bridge(Path(bridge_path), state_path)
+        return config
+
+    def _bind_bridge(self, path: Path, state_path: str | None) -> None:
+        """Use Bridge runner membership, not deployment-wide project discovery."""
+        if not path.is_absolute():
+            raise ValueError("CODEX_WORKSPACE_BRIDGE_CONFIG must be absolute.")
+        grants = _bridge_grants(json.loads(path.read_text(encoding="utf-8")))
+        self.bind_projects({project_id: root for project_id, root in grants.values()})
+        self.bridge_project_ids = {repo_id: project_id for repo_id, (project_id, _) in grants.items()}
+
+        # The worker and its stdio clients can start in different directories.
+        if state_path:
+            if not self.state_db_path.is_absolute():
+                raise ValueError("Bridge requires an absolute control-plane state database path.")
+        else:
+            config_id = hashlib.sha256(os.fsencode(os.path.normcase(path.resolve()))).hexdigest()
+            state_dir = Path.home() / ".local" / "state" / "codex-workspace" / "bridge" / config_id
+            state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.state_db_path = state_dir / "operations.sqlite3"
+        self.projects_root = self.state_db_path.parent
+        self.projects_registry_path = self.projects_root / "projects.json"
+        self.kb_history_projects_root = self.projects_root / "history"
+
+
+def _bridge_grants(document: dict) -> dict[str, tuple[str, Path]]:
+    """Read only the authorization fields; Bridge owns its full config schema."""
+    if not isinstance(document, dict) or not isinstance(document.get("repos"), list):
+        raise ValueError("Bridge config requires a repos array.")
+    runner = document.get("delegation_runner")
+    if not isinstance(runner, dict) or runner.get("enabled") is not True:
+        raise ValueError("Enable delegation_runner in the Bridge config first.")
+    if runner.get("provider", "codex_app_server") != "codex_app_server":
+        raise ValueError("Unsupported Bridge runner provider.")
+    members = runner.get("repos")
+    if (
+        not isinstance(members, list) or not members
+        or not all(isinstance(key, str) and 0 < len(key) <= 200 for key in members)
+        or len(set(members)) != len(members)
+    ):
+        raise ValueError("Bridge runner requires a nonempty list of unique repository IDs.")
+
+    repos = {}
+    roots: set[Path] = set()
+    for repo in document["repos"]:
+        if not isinstance(repo, dict) or not isinstance(repo.get("root"), str):
+            raise ValueError("Each Bridge repository requires an absolute root.")
+        repo_id = repo.get("repo_id")
+        if (
+            not isinstance(repo_id, str) or not repo_id or repo_id != repo_id.strip()
+            or any(ch in repo_id for ch in "\0\r\n") or repo_id in repos
+        ):
+            raise ValueError("Bridge repository IDs must be nonempty and unique.")
+        root = Path(repo["root"])
+        if not root.is_absolute() or not root.is_dir():
+            raise ValueError("Bridge roots must be absolute directories.")
+        canonical = root.resolve()
+        if canonical in roots:
+            raise ValueError("Bridge repository roots must be unique.")
+        roots.add(canonical)
+        repos[repo_id] = repo
+
+    grants: dict[str, tuple[str, Path]] = {}
+    project_ids: set[str] = set()
+    for repo_id in sorted(members):
+        repo = repos.get(repo_id)
+        if repo is None or not isinstance(repo.get("writes"), dict) or repo["writes"].get("enabled") is not True:
+            raise ValueError("Every Bridge runner repository must be registered with writes enabled.")
+        project_id = repo.get("pi_project_id", repo_id)
+        if not isinstance(project_id, str) or any(ch in project_id for ch in "\0\r\n"):
+            raise ValueError("Invalid Bridge project ID.")
+        project_id = project_id.strip()
+        if not project_id or len(project_id) > 1024 or project_id in project_ids:
+            raise ValueError("Bridge runner project IDs must be nonempty and unique.")
+        project_ids.add(project_id)
+        grants[repo_id] = project_id, Path(repo["root"])
+    return grants
 
 
 def clean_windows_path(value: str | Path | None) -> str:

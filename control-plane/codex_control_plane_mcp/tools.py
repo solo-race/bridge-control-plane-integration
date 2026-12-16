@@ -1149,7 +1149,10 @@ class ToolService:
         self._worker_owner = f"mcp:{os.getpid()}:{uuid.uuid4().hex}"
         self._config_fingerprint = _config_fingerprint(self.config)
         self._config_summary_json = json.dumps(_config_fingerprint_summary(self.config), ensure_ascii=False, sort_keys=True)
-        self._allow_cross_config_recovery = os.environ.get("CODEX_MCP_ALLOW_CROSS_CONFIG_RECOVERY") == "1"
+        # Standalone emergency recovery must not override Bridge runner grants.
+        self._allow_cross_config_recovery = (
+            self.config.bridge_project_ids is None and os.environ.get("CODEX_MCP_ALLOW_CROSS_CONFIG_RECOVERY") == "1"
+        )
         if self.config.execution_mode in {"inline", "worker"}:
             self._startup_recovery = self.storage.recover_startup_operations(now=_now_iso())
         else:
@@ -2203,7 +2206,7 @@ def _json_loads_dict(value: Any) -> dict[str, Any]:
 
 
 def _config_fingerprint_summary(config: ServerConfig) -> dict[str, Any]:
-    return {
+    summary = {
         "codexHome": str(config.codex_home),
         "sessionsDir": str(config.sessions_dir),
         "codexStateDb": str(config.codex_state_db),
@@ -2212,6 +2215,12 @@ def _config_fingerprint_summary(config: ServerConfig) -> dict[str, Any]:
         "allowedRoots": [str(root) for root in config.allowed_roots],
         **({"permissionMode": "inherit"} if config.inherit_permissions else {}),
     }
+    if config.bound_projects is not None:
+        summary["boundProjects"] = {key: str(root) for key, root in config.bound_projects.items()}
+    if config.bridge_project_ids is not None:
+        # An explicit Pi ID can survive a change in the originating Bridge ID.
+        summary["bridgeProjectIds"] = config.bridge_project_ids
+    return summary
 
 
 def _config_fingerprint(config: ServerConfig) -> str:
@@ -2223,8 +2232,9 @@ def _config_fingerprint(config: ServerConfig) -> str:
         "stateDbPath": summary.get("stateDbPath"),
         "allowedRoots": summary.get("allowedRoots"),
     }
-    if config.inherit_permissions:
-        payload["permissionMode"] = summary["permissionMode"]
+    for key in ("permissionMode", "boundProjects", "bridgeProjectIds"):
+        if key in summary:
+            payload[key] = summary[key]
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 

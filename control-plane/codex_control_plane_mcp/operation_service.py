@@ -270,6 +270,8 @@ class OperationServiceMixin:
             )
         if match is not None and match.get("active"):
             raise self._duplicate_prompt_error(match)
+        if match is not None and self.config.bound_projects is not None:
+            self.catalog.require_bound_thread(str(match.get("thread_id") or match.get("chat_id") or ""), project_id, None)
 
         duplicate_of = _optional_string((match or {}).get("prompt_submission_id"))
         similarity = float((match or {}).get("similarity") or 0) if match is not None else None
@@ -321,6 +323,9 @@ class OperationServiceMixin:
                 expected_turn_id=expected_turn_id,
                 actual_thread_id=actual_thread_id,
             )
+        if self.config.bound_projects is not None:
+            self.catalog.require_recorded_project(turn.get("project_id"), turn.get("project_path"))
+            self.catalog.require_bound_thread(thread_id, turn.get("project_id"), turn.get("project_path"))
         status = str(turn.get("status") or "")
         if status not in TURN_ACTIVE_STATUSES:
             raise invalid_argument(
@@ -338,6 +343,12 @@ class OperationServiceMixin:
         cwd: Any = None,
         project_id: str | None = None,
     ) -> dict[str, Any]:
+        if self.config.bound_projects is not None:
+            project = self.catalog.require_bound_thread(source_thread_id, project_id, cwd)
+            return {
+                "sourceKnown": True, "sourceThreadId": source_thread_id, "chatId": source_thread_id,
+                "projectId": project.project_id, "projectPath": project.path,
+            }
         explicit_cwd = _optional_string(cwd)
         project = self.catalog.get_project(project_id) if project_id else None
         resolved_project_id = project.project_id if project is not None else project_id
@@ -639,6 +650,8 @@ class OperationServiceMixin:
             generation = fork_result.get("_processGeneration") or client.process_generation
 
         result_cwd = canonical_existing_path(fork_result.get("cwd") or cwd)
+        if self.config.bound_projects is not None:
+            self.catalog.require_bound_project(project_id, result_cwd)
         if not result_cwd or not is_allowed_path(result_cwd, self.config.allowed_roots):
             raise invalid_argument("Forked thread cwd is outside the allowlist.", cwd=result_cwd or fork_result.get("cwd") or cwd)
         if not project_id:
@@ -806,6 +819,11 @@ class OperationServiceMixin:
         prompt_submission_id: str | None = None,
         dedup_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if self.config.bound_projects is not None:
+            project = self.catalog.require_bound_thread(thread_id, project_id, project_path)
+            if args.get("cwd") is not None:
+                self.catalog.require_bound_project(project.project_id, args["cwd"])
+            project_id, project_path = project.project_id, project.path
         operation_id = _optional_string(args.get("_operation_id"))
         active_turn = self._active_turn_for_thread(thread_id)
         if active_turn is not None:
@@ -958,6 +976,8 @@ class OperationServiceMixin:
         resolved_thread_id = _optional_string(args.get("_resolved_thread_id"))
         resolved_project_path = _optional_string(args.get("_resolved_project_path"))
         if resolved_thread_id and resolved_project_path:
+            if self.config.bound_projects is not None and resolved_thread_id != chat_id:
+                raise invalid_argument("The resolved thread does not match chat_id.")
             return await self._send_message_resolved(
                 chat_id=chat_id,
                 thread_id=resolved_thread_id,
@@ -970,7 +990,12 @@ class OperationServiceMixin:
             )
         project_id = args.get("project_id")
         chat = self.catalog.get_chat(chat_id, str(project_id) if project_id else None)
-        if chat is not None:
+        if self.config.bound_projects is not None:
+            project = self.catalog.require_bound_thread(chat_id, project_id, args.get("cwd"))
+            resolved_chat_id = resolved_thread_id = chat_id
+            resolved_project_id, project_path = project.project_id, project.path
+            status, confidence = "unknown", "storage"
+        elif chat is not None:
             resolved_chat_id = chat.chat_id
             resolved_thread_id = chat.thread_id
             resolved_project_id = chat.project_id
@@ -1052,7 +1077,10 @@ class OperationServiceMixin:
             return self._delegated_compatibility_write_payload("codex_start_chat", args)
         project_id = _required_string(args, "project_id")
         message = _required_string(args, "message")
-        project = self.catalog.get_project(project_id)
+        project = (
+            self.catalog.require_bound_project(project_id, args.get("cwd"))
+            if self.config.bound_projects is not None else self.catalog.get_project(project_id)
+        )
         if project is None:
             raise project_not_found(project_id)
         project_id = project.project_id
@@ -1435,6 +1463,13 @@ class OperationServiceMixin:
             self._validate_pi_submission(args, operation_type)
         elif any(args.get(key) is not None for key in PI_SELECTION_FIELDS):
             raise invalid_argument("provider, model_id and thinking_level are only supported by pi_rpc.")
+        if self.config.bound_projects is not None:
+            if "_resolved_thread_id" in args or "_resolved_project_path" in args:
+                raise invalid_argument("Internal task targets cannot be supplied by the caller.")
+            if args.get("project_id") is not None or args.get("cwd") is not None:
+                # Resolve aliases before idempotency lookup, including Pi cwd-only submissions.
+                project = self.catalog.require_bound_project(args.get("project_id"), args.get("cwd"))
+                args = {**args, "project_id": project.project_id, "cwd": project.path}
         model = _optional_string(args.get("model"))
         reasoning_effort = _optional_string(args.get("reasoning_effort"))
         if operation_type == "steer_turn" and (model is not None or reasoning_effort is not None):
@@ -1459,7 +1494,7 @@ class OperationServiceMixin:
         if explicit_client_request_id:
             existing = self.storage.get_operation_by_client_request_id(explicit_client_request_id)
             if existing is not None:
-                _require_same_operation_submission(existing, runner, operation_type, args)
+                self._require_same_submission(existing, runner, operation_type, args)
                 self._ensure_operation_scheduling(
                     existing,
                     agent_id=agent_id,
@@ -1531,6 +1566,8 @@ class OperationServiceMixin:
             initial_thread_id = _required_string(args, "thread_id")
             expected_turn_id = _required_string(args, "expected_turn_id")
             target_turn = self._validate_steer_target(thread_id=initial_thread_id, expected_turn_id=expected_turn_id)
+            if self.config.bound_projects is not None and project_id and project_id != target_turn.get("project_id"):
+                raise invalid_argument("The steer target belongs to a different project.")
             initial_chat_id = _optional_string(target_turn.get("chat_id")) or initial_thread_id
             project_id = _optional_string(target_turn.get("project_id")) or project_id
             project_path = _optional_string(target_turn.get("project_path"))
@@ -1566,6 +1603,11 @@ class OperationServiceMixin:
             project_path = canonical_existing_path(args.get("cwd") or project.path)
             if not is_allowed_path(project_path, self.config.allowed_roots):
                 raise invalid_argument("Requested cwd is outside the allowlist.", cwd=project_path)
+        elif operation_type == "send_message" and self.config.bound_projects is not None:
+            project = self.catalog.require_bound_thread(str(initial_chat_id), project_id, args.get("cwd"))
+            initial_thread_id = initial_chat_id
+            project_id, project_path = project.project_id, project.path
+            actual_args.update(project_id=project_id, cwd=project_path, chat_id=initial_chat_id)
         elif operation_type == "send_message":
             resolution = self.thread_resolver.resolve(str(initial_chat_id), project_id, refresh_catalog=True)
             if resolution is None:
@@ -1587,10 +1629,17 @@ class OperationServiceMixin:
                 workflow = self.storage.get_workflow(workflow_id)
                 if workflow is None:
                     raise invalid_argument("Codex workflow was not found.", workflow_id=workflow_id)
+                if self.config.bound_projects is not None and initial_chat_id not in (None, workflow.get("thread_id")):
+                    raise invalid_argument("The requested chat does not match the workflow thread.")
                 project_id = str(workflow.get("project_id") or "")
                 initial_chat_id = str(workflow.get("thread_id") or "")
                 initial_thread_id = initial_chat_id
-            if initial_chat_id:
+            if self.config.bound_projects is not None:
+                project = self.catalog.require_bound_thread(str(initial_chat_id or ""), project_id, args.get("cwd"))
+                project_id, project_path = project.project_id, project.path
+                initial_thread_id = initial_chat_id
+                actual_args.update(project_id=project_id, cwd=project_path, chat_id=initial_chat_id)
+            elif initial_chat_id:
                 chat = self.catalog.get_chat(initial_chat_id, project_id)
                 if chat is not None:
                     project_id = chat.project_id
@@ -1770,7 +1819,7 @@ class OperationServiceMixin:
             if not created:
                 if prompt_submission_id:
                     self.storage.update_prompt_submission(prompt_submission_id, status="failed", updated_at=_now_iso())
-                _require_same_operation_submission(
+                self._require_same_submission(
                     operation, runner, operation_type, args, resolved_pi_cwd=project_path if is_pi else None,
                 )
             self.storage._sqlite_retry(
@@ -1801,6 +1850,44 @@ class OperationServiceMixin:
         status["idempotent"] = not created
         status.update(self._dedup_metadata_for_result(dedup_metadata))
         return status
+
+    def _require_same_submission(
+        self, operation: dict[str, Any], runner: str, operation_type: str, args: dict[str, Any],
+        *, resolved_pi_cwd: str | None = None,
+    ) -> None:
+        request = _operation_request_from_row(operation)
+        if request.get("runner", "codex_app_server") != runner:
+            raise invalid_argument("This client_request_id already belongs to a different runner.")
+        if self.config.bound_projects is not None:
+            self._check_bound_dispatch(operation, request)
+            if operation_type == "start_chat" and not args.get("project_id"):
+                raise invalid_argument("A bound start_chat target is required.")
+            if args.get("project_id") not in (None, operation["project_id"]):
+                raise invalid_argument("This client request ID belongs to a different project.")
+            if (request.get("original_operation_type", operation["operation_type"]) != operation_type
+                    or any(args.get(key) != request.get(key) for key in
+                           ("thread_id", "expected_turn_id", "source_thread_id", "workflow_id"))
+                    or (operation_type == "send_message" and args.get("chat_id") != operation["thread_id"])
+                    or (operation_type == "execute_plan" and args.get("chat_id") not in (None, operation["thread_id"]))):
+                raise invalid_argument("This client request ID belongs to a different task target.")
+        if runner != "pi_rpc":
+            return
+        chat_id = _optional_string(args.get("chat_id"))
+        project_id = _optional_string(args.get("project_id"))
+        if operation_type == "start_chat":
+            same_target = chat_id is None and project_id == operation["project_id"]
+        else:
+            same_target = chat_id == operation["thread_id"] and project_id in (None, operation["project_id"])
+        requested_cwd = args.get("cwd")
+        if (
+            operation["operation_type"] != operation_type
+            or not same_target
+            or (resolved_pi_cwd is not None and resolved_pi_cwd != operation["cwd"])
+            or (requested_cwd and path_key(requested_cwd) != path_key(operation["cwd"]))
+        ):
+            raise invalid_argument("This client request ID belongs to a different Pi operation or project.")
+        if any(args.get(key) != request.get(key) for key in PI_SELECTION_FIELDS):
+            raise invalid_argument("This client request ID belongs to a different Pi selection.")
 
     def _validate_pi_submission(self, args: dict[str, Any], operation_type: str) -> None:
         if self._pi_runner is None:
@@ -1876,6 +1963,8 @@ class OperationServiceMixin:
         operation = self.storage.get_operation(operation_id)
         if operation is None:
             raise invalid_argument("Codex operation was not found.", operation_id=operation_id)
+        if self.config.bound_projects is not None:
+            self.catalog.require_recorded_project(operation.get("project_id"), operation.get("cwd"))
         if self._can_schedule_inline():
             self._schedule_recoverable_operations()
             self._schedule_operation_if_needed(operation)
@@ -1949,6 +2038,40 @@ class OperationServiceMixin:
             if not ok:
                 return
 
+    def _check_bound_dispatch(self, operation: dict[str, Any], payload: dict[str, Any]) -> None:
+        project_id, cwd = operation["project_id"], operation["cwd"]
+        self.catalog.require_recorded_project(project_id, cwd)
+        if (payload.get("project_id") not in (None, project_id)
+                or payload.get("cwd") not in (None, cwd)
+                or payload.get("_resolved_project_path") not in (None, cwd)):
+            raise invalid_argument("The queued task target no longer matches its binding.")
+        kind = operation["operation_type"]
+        if payload.get("runner") == "pi_rpc":
+            if payload.get("chat_id") != operation.get("thread_id"):
+                raise invalid_argument("The queued Pi session target changed.")
+            if kind == "send_message":
+                self._resolve_pi_submission(kind, operation["operation_id"], operation["thread_id"], project_id, cwd)
+            return
+        thread_id = operation.get("thread_id")
+        if payload.get("_resolved_thread_id") not in (None, thread_id):
+            raise invalid_argument("The queued task thread no longer matches its binding.")
+        if kind == "fork_thread":
+            thread_id = _required_string(payload, "source_thread_id")
+        elif kind == "review_start":
+            thread_id = payload.get("_review_source_thread_id") or payload.get("thread_id")
+        elif kind == "steer_turn":
+            if thread_id != payload.get("thread_id") or operation.get("turn_id") != payload.get("expected_turn_id"):
+                raise invalid_argument("The queued steer target changed.")
+        elif kind in {"send_message", "execute_plan"}:
+            if not thread_id or payload.get("chat_id") != thread_id:
+                raise invalid_argument("The queued continuation target changed.")
+            if kind == "execute_plan" and payload.get("workflow_id"):
+                workflow = self.storage.get_workflow(payload["workflow_id"])
+                if not workflow or workflow.get("thread_id") != thread_id or workflow.get("project_id") != project_id:
+                    raise invalid_argument("The queued workflow target changed.")
+        if thread_id:
+            self.catalog.require_bound_thread(thread_id, project_id, cwd)
+
     async def _run_operation(self, operation_id: str) -> None:
         operation = self.storage.acquire_operation_lease(
             operation_id,
@@ -1989,6 +2112,17 @@ class OperationServiceMixin:
         operation = self.storage.get_operation(operation_id) or operation
         heartbeat_task = asyncio.create_task(self._operation_heartbeat_loop(operation_id), name=f"codex-operation-heartbeat-{operation_id}")
         try:
+            if self.config.bound_projects is not None:
+                try:
+                    self._check_bound_dispatch(operation, payload)
+                except CodexMcpError as exc:
+                    now = _now_iso()
+                    self.storage.update_operation(
+                        operation_id, status="failed", phase="failed", last_error=str(exc),
+                        updated_at=now, completed_at=now, next_attempt_at=None,
+                    )
+                    self.storage.update_prompt_submission_by_operation(operation_id, status="failed", updated_at=now)
+                    return
             if is_pi:
                 await self._run_pi_operation(operation, payload)
             else:
@@ -2481,6 +2615,8 @@ class OperationServiceMixin:
                 turn_status = None
         response = _operation_row_to_tool(latest)
         if is_pi:
+            if self.config.bound_projects is not None and latest.get("cwd"):
+                response["acceptedCwdSha256"] = hashlib.sha256(latest["cwd"].encode("utf-8")).hexdigest()
             response["runner"] = "pi_rpc"
             response["runnerState"] = {"promptAcceptedAt": pi_state.get("promptAcceptedAt")}
             if pi_state.get("promptDisposition"):
@@ -3169,32 +3305,6 @@ def _resource_keys_value(value: Any) -> list[str]:
     if len(keys) > 50:
         raise invalid_argument("Too many resource_keys.", maxItems=50, actualItems=len(keys))
     return keys
-
-
-def _require_same_operation_submission(
-    operation: dict[str, Any], runner: str, operation_type: str, args: dict[str, Any], *, resolved_pi_cwd: str | None = None,
-) -> None:
-    request = _operation_request_from_row(operation)
-    if request.get("runner", "codex_app_server") != runner:
-        raise invalid_argument("This client_request_id already belongs to a different runner.")
-    if runner != "pi_rpc":
-        return
-    chat_id = _optional_string(args.get("chat_id"))
-    project_id = _optional_string(args.get("project_id"))
-    if operation_type == "start_chat":
-        same_target = chat_id is None and project_id == operation["project_id"]
-    else:
-        same_target = chat_id == operation["thread_id"] and project_id in (None, operation["project_id"])
-    requested_cwd = args.get("cwd")
-    if (
-        operation["operation_type"] != operation_type
-        or not same_target
-        or (resolved_pi_cwd is not None and resolved_pi_cwd != operation["cwd"])
-        or (requested_cwd and path_key(requested_cwd) != path_key(operation["cwd"]))
-    ):
-        raise invalid_argument("This client request ID belongs to a different Pi operation or project.")
-    if any(args.get(key) != request.get(key) for key in PI_SELECTION_FIELDS):
-        raise invalid_argument("This client request ID belongs to a different Pi selection.")
 
 
 def _thread_mode_value(value: Any, *, operation_type: str) -> str:

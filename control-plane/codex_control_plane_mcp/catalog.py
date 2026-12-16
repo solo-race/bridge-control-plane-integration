@@ -10,6 +10,7 @@ from typing import Any
 
 from .codex_state import CodexStateReader, CodexThreadRow
 from .config import ServerConfig, canonical_existing_path, clean_windows_path, is_allowed_path, path_key
+from .errors import invalid_argument, project_not_found, thread_not_found
 from .hook_history import HOOK_HISTORY_PREFIX, HookHistoryReader, HookThreadRecord
 from .kb_history import KbHistoryReader, KbThreadRecord
 from .logging_utils import get_logger
@@ -441,6 +442,55 @@ class ProjectChatCatalog:
             return self._bound_project(project_id)
         # Native execution needs the current registry, not a cached/discovered project.
         return next((project for project in self._projects_from_registry() if project.project_id == project_id), None)
+
+    def require_bound_project(self, project_id: str | None, cwd: str | None) -> Project:
+        """Resolve an exact binding, never a descendant, ambient alias or cwd fallback."""
+        if project_id is not None and (not isinstance(project_id, str) or not project_id):
+            raise invalid_argument("Expected a nonempty project_id.")
+        if cwd is not None and (not isinstance(cwd, str) or not Path(cwd).is_absolute()):
+            raise invalid_argument("Expected an absolute project cwd.")
+        if not project_id and not cwd:
+            raise invalid_argument("A bound project_id or cwd is required.")
+        project = self._resolve_project_ref(project_id or cwd)
+        if project is None:
+            raise project_not_found(project_id or str(cwd))
+        if cwd is not None and os.path.normcase(cwd) != os.path.normcase(project.path):
+            raise invalid_argument("Requested cwd does not match the bound project root.")
+        return project
+
+    def require_recorded_project(self, project_id: str | None, cwd: str | None) -> Project:
+        # Stored identities are not aliases. Neither a reassigned ID nor a
+        # re-exposed path under another ID authorizes historical work.
+        project = self._bound_project(project_id) if project_id else None
+        if project is None or not cwd or os.path.normcase(cwd) != os.path.normcase(project.path):
+            raise invalid_argument("The recorded project binding is no longer valid.")
+        return project
+
+    def require_bound_thread(self, thread_id: str, project_id: str | None, cwd: str | None) -> Project:
+        """Only a locally recorded thread may confer a target, never a caller's hint."""
+        if not thread_id or thread_id.startswith("pi:"):
+            raise thread_not_found(thread_id)
+        turn = self.storage.get_latest_tracked_turn_for_thread(thread_id)
+        if turn:
+            owner, root = turn.get("project_id"), turn.get("project_path")
+        else:
+            # A message-free fork or a thread/start interrupted before turn/start
+            # has no tracked turn. A queued send must not prove its own ownership.
+            origin = self.storage.connection.execute(
+                """SELECT project_id, cwd FROM codex_operations
+                   WHERE thread_id = ? AND operation_type IN ('start_chat', 'fork_thread')
+                   ORDER BY created_at DESC LIMIT 1""",
+                (thread_id,),
+            ).fetchone()
+            if origin is None:
+                raise thread_not_found(thread_id)
+            owner, root = origin["project_id"], origin["cwd"]
+        project = self.require_recorded_project(owner, root)
+        if project_id is not None or cwd is not None:
+            requested = self.require_bound_project(project_id, cwd)
+            if requested.project_id != project.project_id:
+                raise invalid_argument("The thread belongs to a different project.")
+        return project
 
     def _resolve_project_ref(self, project_ref: str | None, *, allow_refresh: bool = True) -> Project | None:
         if self.config.bound_projects is not None:

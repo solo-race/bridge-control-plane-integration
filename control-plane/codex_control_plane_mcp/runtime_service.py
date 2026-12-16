@@ -158,6 +158,8 @@ class RuntimeServiceMixin:
         include_account = bool(args.get("include_account", True))
         timeout_seconds = _bounded_int(args.get("timeout_seconds", 2), 1, 30)
         cwd = _optional_string(args.get("cwd")) or str(self.config.projects_root)
+        if self.config.bound_projects is not None:
+            cwd = self.catalog.require_bound_project(None, cwd).path
         if not is_allowed_path(cwd, self.config.allowed_roots):
             raise invalid_argument("cwd is outside configured allowed roots.", cwd=redact_text(cwd, max_chars=300))
         cache_key = json.dumps(
@@ -505,7 +507,10 @@ class RuntimeServiceMixin:
         requested_project_id = _optional_string(args.get("project_id"))
         project_id = requested_project_id
         cwd = _optional_string(args.get("cwd"))
-        if project_id and not cwd:
+        if self.config.bound_projects is not None:
+            project = self.catalog.require_bound_project(args.get("project_id"), args.get("cwd"))
+            project_id, cwd = project.project_id, project.path
+        elif project_id and not cwd:
             project = self.catalog.get_project(project_id)
             if project is None:
                 raise project_not_found(project_id)
