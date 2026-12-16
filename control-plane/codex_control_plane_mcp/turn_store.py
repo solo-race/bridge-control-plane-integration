@@ -344,13 +344,11 @@ class TurnStoreMixin:
                 )
                 ON CONFLICT(turn_id, item_id) DO UPDATE SET
                   text=tracked_plan_items.text || excluded.text,
-                  status=CASE
-                    WHEN tracked_plan_items.status = 'completed' THEN tracked_plan_items.status
-                    ELSE 'in_progress'
-                  END,
+                  status='in_progress',
                   updated_at=excluded.updated_at,
                   sequence=MAX(tracked_plan_items.sequence, excluded.sequence),
                   payload_json=excluded.payload_json
+                WHERE tracked_plan_items.status != 'completed'
                 """,
                 row,
             )
@@ -358,6 +356,8 @@ class TurnStoreMixin:
         return inserted
 
     def upsert_tracked_plan_item(self, row: dict[str, Any]) -> None:
+        # A completed plan can be refreshed by another completed result, not
+        # erased by a replayed preview or an empty completion notification.
         self.connection.execute(
             """
             INSERT INTO tracked_plan_items(
@@ -377,8 +377,10 @@ class TurnStoreMixin:
               completed_at=COALESCE(excluded.completed_at, tracked_plan_items.completed_at),
               sequence=MAX(tracked_plan_items.sequence, excluded.sequence),
               payload_json=excluded.payload_json
+            WHERE tracked_plan_items.status != 'completed'
+               OR (excluded.status = 'completed' AND :has_text)
             """,
-            row,
+            {**row, "has_text": bool((row.get("text") or "").strip())},
         )
         self.connection.commit()
 

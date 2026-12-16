@@ -43,6 +43,8 @@ class SessionTrackingTests(unittest.TestCase):
         self.event("item/completed", item={"type": "agentMessage", "text": "other"}, turnId="other")
         self.event("item/completed", item={"type": "agentMessage", "text": "foreign"}, threadId="other")
         self.event("item/completed", item={"type": "plan", "text": "foreign", "turnId": "other"})
+        self.event("turn/plan/updated", plan={"threadId": "another", "status": "completed", "text": "foreign"})
+        self.event("item/completed", item={"type": "plan", "status": "inProgress", "text": "preview"})
         self.event("item/completed", item={"type": "userMessage", "text": "prompt"})
         self.event("item/agentMessage/delta", delta="preview", item={"type": "agentMessage", "text": "preview"})
         self.event("item/started", item={"type": "agentMessage", "text": "still streaming"})
@@ -89,6 +91,13 @@ class SessionTrackingTests(unittest.TestCase):
         self.event("turn/diff/updated", diff="diff --git a/x b/x\n+text")
         self.event("turn/completed")
         self.assertEqual({"produced": True, "source": "artifact"}, self.status()["sessionResult"])
+
+    def test_late_preview_does_not_hide_the_completed_plan_on_a_live_client(self) -> None:
+        self.event("item/completed", item={"id": "finished", "type": "plan", "text": "actual plan"})
+        self.event("item/plan/delta", itemId="preview", delta="not yet ready")
+        self.event("turn/completed")
+        self.assertEqual("finished", self.status()["latestPlan"]["itemId"])
+        self.assertEqual("plan", self.status()["sessionResult"]["source"])
 
     def test_migration_restores_only_assistant_output_from_legacy_transcript_cache(self) -> None:
         # The previous importer put the last message (even a user prompt) in
@@ -205,6 +214,52 @@ class SessionRecoveryTests(unittest.TestCase):
         self.assertEqual("completed", valid["status"])
         self.assertEqual("work", valid["finalReport"]["text"])
 
+    def test_completed_plan_from_running_snapshot_survives_turn_settlement(self) -> None:
+        tracker = TurnTracker(self.service.storage)
+        tracker.record_thread_snapshot({"id": "thread", "turns": [{
+            "id": "snapshot", "status": "inProgress", "items": [
+                {"type": "plan", "id": "p", "status": "completed", "text": "the actual plan"},
+            ],
+        }]})
+        self.assertEqual("running", self.status("snapshot")["status"])
+        tracker.record_event({"method": "turn/completed", "params": {"threadId": "thread", "turnId": "snapshot"}})
+        status = self.status("snapshot")
+        self.assertEqual("completed", status["status"])
+        self.assertEqual({"produced": True, "source": "plan"}, status["sessionResult"])
+        self.assertEqual("the actual plan", status["turnStatus"]["latestPlan"]["text"])
+
+    def test_completed_plan_cannot_be_replaced_by_late_partial_or_blank_events(self) -> None:
+        tracker = TurnTracker(self.service.storage)
+        for turn, method, update in (
+            ("delta", "item/plan/delta", {"itemId": "p", "delta": "stale fragment"}),
+            ("partial", "turn/plan/updated", {"itemId": "p", "plan": "partial"}),
+            ("blank", "item/completed", {"item": {"id": "p", "type": "plan", "text": " \n\t"}}),
+        ):
+            with self.subTest(turn=turn):
+                ids = {"threadId": "thread", "turnId": turn}
+                tracker.record_event({"method": "item/completed", "params": {
+                    **ids, "item": {"id": "p", "type": "plan", "text": "stable plan"},
+                }})
+                tracker.record_event({"method": method, "params": {**ids, **update}})
+                tracker.record_event({"method": "turn/completed", "params": ids})
+                status = self.status(turn)
+                self.assertEqual("completed", status["status"])
+                self.assertEqual("plan", status["sessionResult"]["source"])
+                plan = status["turnStatus"]["latestPlan"]
+                self.assertEqual("completed", plan["status"])
+                self.assertEqual("stable plan", plan["text"])
+
+    def test_blank_plan_does_not_promote_earlier_or_late_deltas_to_results(self) -> None:
+        tracker = TurnTracker(self.service.storage)
+        ids = {"threadId": "thread", "turnId": "preview", "itemId": "p"}
+        tracker.record_event({"method": "item/plan/delta", "params": {**ids, "delta": "early"}})
+        tracker.record_event({"method": "item/completed", "params": {
+            **ids, "item": {"type": "plan", "text": "  "},
+        }})
+        tracker.record_event({"method": "item/plan/delta", "params": {**ids, "delta": "late"}})
+        tracker.record_event({"method": "turn/completed", "params": ids})
+        self.assertEqual("no_session_result", self.status("preview")["lastError"])
+
     def test_hook_stop_recovers_only_nonblank_same_turn_results(self) -> None:
         for turn, output, error in (
             ("empty", " " * 1000, None), ("answer", "not JSON", None), ("failed", "partial", "runtime failed"),
@@ -216,6 +271,84 @@ class SessionRecoveryTests(unittest.TestCase):
         self.assertEqual("no_session_result", self.status("empty")["lastError"])
         self.assertEqual("not JSON", self.status("answer")["finalReport"]["text"])
         self.assertEqual("failed", self.status("failed")["status"])
+
+    def test_trusted_history_failure_overrides_completed_turn_and_cached_report(self) -> None:
+        tracker = TurnTracker(self.service.storage)
+        for turn, failure in (("hook", "failed"), ("kb", "failed"), ("partial", "interrupted")):
+            with self.subTest(turn=turn):
+                ids = {"threadId": "thread", "turnId": turn}
+                if turn == "partial":
+                    tracker.record_event({"method": "item/completed", "params": {
+                        **ids, "item": {"type": "agentMessage", "text": "looks complete"},
+                    }})
+                tracker.record_event({"method": "turn/completed", "params": ids})
+                if turn == "partial":
+                    self.assertEqual("looks complete", self.status(turn)["finalReport"]["text"])
+                elif turn == "kb":
+                    self.assertEqual("no_session_result", self.status(turn)["lastError"])
+                if turn == "hook":
+                    record_payload({
+                        "hook_event_name": "Stop", "thread_id": "thread", "turn_id": turn, "cwd": str(self.root),
+                        "error": "runtime failed", "last_assistant_message": "partial",
+                    }, state_db=self.config.state_db_path)
+                else:
+                    _write_kb_turn(self.config.kb_history_projects_root, self.root, "thread", turn,
+                                   [("assistant", "partial")], status=failure)
+                for _ in range(2):
+                    status = self.status(turn)
+                    self.assertEqual(failure, status["status"])
+                    self.assertEqual(failure, status["turnStatus"]["status"])
+                    self.assertNotEqual("no_session_result", status["lastError"])
+                    self.assertTrue(status["sessionResult"]["produced"])
+                    self.assertNotIn("finalReport", status)
+                    self.assertIsNone(self.service.storage.get_operation(turn)["final_report_json"])
+
+    def test_history_error_waits_for_live_completion_even_if_hook_arrives_first(self) -> None:
+        fake = FakeAppServer(self.service.storage)
+        self.service._app_server = fake
+        fake.tracker.register_turn(turn_id="live", thread_id="thread", chat_id=None, project_id=None, project_path=None)
+        record_payload({
+            "hook_event_name": "Stop", "thread_id": "thread", "turn_id": "live", "cwd": str(self.root),
+            "error": "runtime failed", "last_assistant_message": "partial",
+        }, state_db=self.config.state_db_path)
+        active = self.status("live")
+        self.assertEqual("running", active["status"])
+        self.assertNotIn("sessionResult", active)
+        fake.tracker.record_event({"method": "turn/completed", "params": {"threadId": "thread", "turnId": "live"}})
+        status = self.status("live")
+        self.assertEqual("failed", status["status"])
+        self.assertEqual("runtime failed", status["lastError"])
+        self.assertTrue(status["sessionResult"]["produced"])
+        self.assertNotIn("finalReport", status)
+
+    def test_early_history_success_does_not_hide_failed_secondary_history(self) -> None:
+        tracker = TurnTracker(self.service.storage, hook_history_enabled=False)
+        tracker.register_turn(turn_id="both", thread_id="thread", chat_id=None, project_id=None, project_path=None)
+        record_payload({
+            "hook_event_name": "Stop", "thread_id": "thread", "turn_id": "both", "cwd": str(self.root),
+            "last_assistant_message": "partial output",
+        }, state_db=self.config.state_db_path)
+        _write_kb_turn(self.config.kb_history_projects_root, self.root, "thread", "both",
+                       [("assistant", "more partial output")], status="aborted")
+        status = self.status("both")
+        self.assertEqual("aborted", status["status"])
+        self.assertTrue(status["sessionResult"]["produced"])
+        self.assertNotIn("finalReport", status)
+
+    def test_registration_never_reassigns_or_erases_an_early_hook_failure(self) -> None:
+        tracker = TurnTracker(self.service.storage)
+        for turn, thread, expected in (("own", "thread", "failed"), ("other", "foreign", "completed")):
+            with self.subTest(turn=turn):
+                record_payload({
+                    "hook_event_name": "Stop", "thread_id": thread, "turn_id": turn, "cwd": str(self.root),
+                    "error": "runtime failed", "last_assistant_message": "partial",
+                }, state_db=self.config.state_db_path)
+                tracker.register_turn(turn_id=turn, thread_id="thread", chat_id=None, project_id=None, project_path=None)
+                tracker.record_event({"method": "turn/completed", "params": {"threadId": "thread", "turn": {
+                    "id": turn, "items": [{"type": "agentMessage", "text": "result"}],
+                }}})
+                self.assertEqual(expected, self.status(turn)["status"])
+                self.assertEqual(thread, self.service.storage.get_hook_turn(turn)["thread_id"])
 
     def test_live_settlement_and_storage_only_poll_agree(self) -> None:
         fake = FakeAppServer(self.service.storage)

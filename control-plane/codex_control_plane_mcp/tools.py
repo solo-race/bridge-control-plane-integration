@@ -99,6 +99,7 @@ from .status_assembler import normalize_public_status_payload
 from .thread_resolver import ThreadResolver
 from .transcript_importer import import_transcript_to_tracking
 from .transcripts import parse_transcript
+from .turn_tracker import latest_plan_item as _latest_plan
 from .turn_tracker import progress_event_to_tool, turn_progress_status_fields, visible_turn_last_error
 
 
@@ -2115,7 +2116,9 @@ def _fallback_terminal_should_replace_live(live: dict[str, Any] | None, fallback
     if live_status in {"waiting_for_approval", "waiting_for_user_input"} or live.get("pendingInteractions"):
         return False
     if _turn_status_has_trusted_terminal_evidence(live) and live_status != "unknown_after_app_server_exit":
-        return False
+        # A Stop hook or transcript may contain the failure reason missing
+        # from a generic turn/completed event. Never reverse that correction.
+        return live_status == "completed" and fallback["status"] in TURN_COMPLETION_OBSERVED_STATUSES - {"completed"}
     if live_source == "live" and live_status in TURN_ACTIVE_STATUSES:
         return False
     return live_source != "live" or live_status in {"unknown", "unknown_after_app_server_exit", "ready"}
@@ -3011,13 +3014,6 @@ def _plan_row_to_tool(row: dict[str, Any], max_chars: int) -> dict[str, Any]:
         "planQuality": classify_plan_artifact(raw_text, row.get("payload_json")),
         **plan_quality_payload(raw_text, row.get("payload_json")),
     }
-
-
-def _latest_plan(plans: list[dict[str, Any]]) -> dict[str, Any] | None:
-    completed = [plan for plan in plans if plan.get("status") == "completed"]
-    if completed:
-        return completed[-1]
-    return plans[-1] if plans else None
 
 
 def _operation_failed(operation: dict[str, Any] | None) -> bool:

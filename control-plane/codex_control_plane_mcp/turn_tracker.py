@@ -157,7 +157,7 @@ class TurnTracker:
         if current and current["thread_id"] != thread_id:
             return
         params = _payload_params(payload)
-        for nested in (params.get("turn"), params.get("item")):
+        for nested in (params.get("turn"), params.get("item"), params.get("plan")):
             if isinstance(nested, dict) and (
                 nested.get("threadId", thread_id) != thread_id or nested.get("turnId", turn_id) != turn_id
             ):
@@ -329,30 +329,33 @@ class TurnTracker:
                 continue
             if raw_item.get("turnId", turn_id) != turn_id or raw_item.get("threadId", thread_id) != thread_id:
                 continue
-            if _normalize_status(raw_item.get("status")) in FAILURE_STATUSES | ACTIVE_STATUSES:
+            item_status = _normalize_status(raw_item.get("status"))
+            if item_status in FAILURE_STATUSES | ACTIVE_STATUSES:
                 continue
-            if status in TERMINAL_STATUSES or raw_item.get("status") == "completed":
+            # An individual item may settle before its parent turn. A later
+            # turn/completed notification need not repeat any items.
+            completed = status in TERMINAL_STATUSES or item_status == "completed"
+            if completed:
                 result_source = execution_output_source(raw_item) or result_source
             text = raw_item.get("text")
             if not nonblank(text):
                 continue
-            if raw_item.get("type") in {"agentMessage", "assistantMessage"} and (
-                status in TERMINAL_STATUSES or raw_item.get("status") == "completed"
-            ):
+            if raw_item.get("type") in {"agentMessage", "assistantMessage"} and completed:
                 assistant = text
             if raw_item.get("type") != "plan":
                 continue
             item_id = str(raw_item.get("id") or f"{turn_id}-plan")
+            completed_at = _ms_to_iso(raw_item.get("completedAt") or raw_turn.get("completedAt")) or received_at
             self.storage.upsert_tracked_plan_item(
                 {
                     "item_id": item_id,
                     "turn_id": turn_id,
                     "thread_id": thread_id,
-                    "status": "completed" if status in TERMINAL_STATUSES else "in_progress",
+                    "status": "completed" if completed else "in_progress",
                     "text": text,
                     "created_at": _ms_to_iso(raw_turn.get("startedAt")) or received_at,
                     "updated_at": received_at,
-                    "completed_at": _ms_to_iso(raw_turn.get("completedAt")) if status in TERMINAL_STATUSES else None,
+                    "completed_at": completed_at if completed else None,
                     "sequence": 0,
                     "payload_json": json.dumps(raw_item, ensure_ascii=False),
                 }
@@ -412,7 +415,7 @@ class TurnTracker:
         ]
         raw_plans = self.storage.get_tracked_turn_plans(turn_id)
         plans = [_plan_to_tool(row, message_max_chars) for row in raw_plans]
-        latest_plan = plans[-1] if plans else None
+        latest_plan = latest_plan_item(plans)
         completed_at, completed_corrected = _safe_turn_timestamp(turn.get("completed_at"))
         updated_at, updated_corrected = _safe_turn_timestamp(turn.get("updated_at"))
         started_at, started_corrected = _safe_turn_timestamp(turn.get("started_at"))
@@ -581,7 +584,7 @@ class TurnTracker:
         text = item.get("text")
         if not isinstance(text, str):
             return
-        completed = method == "item/completed" and _normalize_status(item.get("status")) not in FAILURE_STATUSES
+        completed = method == "item/completed" and _normalize_status(item.get("status")) not in FAILURE_STATUSES | ACTIVE_STATUSES
         self.storage.upsert_tracked_plan_item(
             {
                 "item_id": str(item.get("id") or params.get("itemId") or f"{turn_id}-plan"),
@@ -633,7 +636,13 @@ class TurnTracker:
     ) -> None:
         if not self.hook_history_enabled:
             return
+        current = self.storage.get_hook_turn(turn_id)
+        if current and current["thread_id"] != thread_id:
+            return
         self._upsert_hook_thread(thread_id=thread_id, project_path=project_path, timestamp=timestamp)
+        # A Stop hook can arrive before the app-server start acknowledgement.
+        if current and keep_settled_turn(current, status):
+            status = current["status"]
         self.storage.upsert_hook_turn(
             {
                 "turn_id": turn_id,
@@ -699,6 +708,8 @@ class TurnTracker:
         if not self.hook_history_enabled:
             return
         current = self.storage.get_hook_turn(turn_id) or {}
+        if current and (current["thread_id"] != thread_id or keep_settled_turn(current, status)):
+            return
         self.storage.upsert_hook_turn(
             {
                 "turn_id": turn_id,
@@ -1370,6 +1381,13 @@ def visible_turn_last_error(turn: dict[str, Any]) -> str | None:
     if turn.get("status") == "completed" and last_error in (WAITING_FOR_CLIENT_ERROR, "Waiting for OpenClaw response."):
         return None
     return last_error
+
+
+def latest_plan_item(plans: list[dict[str, Any]]) -> dict[str, Any] | None:
+    for plan in reversed(plans):
+        if plan.get("status") == "completed":
+            return plan
+    return plans[-1] if plans else None
 
 
 def _plan_to_tool(row: dict[str, Any], max_chars: int) -> dict[str, Any]:

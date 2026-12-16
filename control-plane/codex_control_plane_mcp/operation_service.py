@@ -1304,14 +1304,14 @@ class OperationServiceMixin:
             raise turn_not_found(turn_id)
 
         # Keep an active app-server authoritative. History can recover a missing
-        # terminal event, but may only contribute output from this same turn.
+        # terminal event. Check both histories: a failed attempt wins over a
+        # generic completion even when the latter was the first record found.
         for fallback in (hook, kb):
             if fallback and _fallback_terminal_should_replace_live(status, fallback):
                 status = fallback
                 if live:
                     status["source"] = "storage+" + fallback["source"]
                     _mark_recovered_terminal_evidence(status)
-                break
         if _turn_status_has_trusted_terminal_evidence(status):
             if live and status is not live:
                 # A Stop event can lack text even though the app server already
@@ -2939,6 +2939,8 @@ class OperationServiceMixin:
             next_status = "failed" if turn_state == "failed" else turn_state
             next_phase = next_status
             completed_at = turn_status.get("completedAt") or turn_status.get("completed_at") or completed_at or _now_iso()
+            if last_error == NO_SESSION_RESULT:
+                last_error = None
             last_error = turn_status.get("lastError") or turn_status.get("last_error") or last_error
             latest_report_hash = None
             final_report_json = None
@@ -3012,6 +3014,7 @@ class OperationServiceMixin:
                 final_message=final_message,
                 last_assistant_message=final_message,
                 result_source=status["sessionResult"]["source"],
+                last_error=status.get("lastError"),
                 clear_last_error=str(status.get("status") or "") == "completed",
             )
 
@@ -3165,9 +3168,14 @@ class OperationServiceMixin:
         if not hook_thread_id or (thread_id and thread_id != hook_thread_id):
             return None
         summary = self.catalog.hook_history.parse_thread(hook_thread_id)
-        return self._history_turn_status(
+        status = self._history_turn_status(
             summary, turn_id, hook_thread_id, source="hook_history", last_messages=last_messages, message_max_chars=message_max_chars,
         )
+        if status and status["status"] == "failed":
+            hook = self.storage.get_hook_turn(turn_id)
+            if hook and hook["thread_id"] == hook_thread_id and hook.get("last_error"):
+                status["lastError"] = redact_text(hook["last_error"], max_chars=2000)
+        return status
 
     def _kb_turn_status(
         self,
