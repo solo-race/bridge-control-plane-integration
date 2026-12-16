@@ -107,6 +107,40 @@ for line in sys.stdin:
             emit("message_update", assistantMessageEvent={"type": "text_delta", "delta": "fixture progress"})
             if message == "cancel":
                 continue
+            if message.startswith("receipt "):
+                match message:
+                    case "receipt blank":
+                        assistant("  \t  ")
+                    case "receipt empty":
+                        emit("message_end", message={"role": "assistant", "content": []})
+                    case "receipt no response":
+                        emit("message_end", message={"role": "user", "content": message})
+                    case "receipt ignored":
+                        emit("message_end", message={"role": "assistant", "content": [
+                            {"type": "thinking", "thinking": "thought"},
+                            {"type": "toolCall", "name": "read"},
+                        ]})
+                        emit("tool_execution_end", result={"content": []}, isError=False)
+                        emit("tool_execution_end", result={"content": [{"text": "Oops"}]}, isError=True)
+                    case "receipt earlier":
+                        assistant("Not JSON, but a result.")
+                        assistant("   ")
+                    case "receipt tool":
+                        emit("tool_execution_end", result={"content": [{"type": "text", "text": "ok"}]}, isError=False)
+                    case "receipt tool result":
+                        emit("message_end", message={"role": "toolResult", "content": [{"type": "image", "data": "ok"}]})
+                    case "receipt failed":
+                        assistant("partial", stopReason="error", errorMessage="model failed")
+                        assistant("more")
+                    case "receipt aborted":
+                        assistant("partial", stopReason="aborted")
+                    case "receipt declared failure":
+                        assistant('{"status":"failed","ok":false}')
+                    case _:
+                        raise AssertionError(message)
+                emit("agent_end", messages=[{"role": "assistant", "content": [{"text": "old output"}]}])
+                emit("agent_settled", aborted=False)
+                continue
             text = None
             if message == "edit and test":
                 emit("extension_ui_request", id="info", method="notify", message="Starting work")

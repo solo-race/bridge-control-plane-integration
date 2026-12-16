@@ -98,6 +98,7 @@ class TranscriptTurn:
     sandbox_policy: dict[str, Any] | None = None
     source_line_start: int | None = None
     source_line_end: int | None = None
+    result_source: str | None = None
 
 
 @dataclass(slots=True)

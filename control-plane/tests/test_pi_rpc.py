@@ -99,6 +99,7 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("fixture progress", running["progressEvents"][0]["text"])
         self.assertFalse(running.get("finalReport"))
         self.assertNotIn("terminalEvidence", running["turnStatus"])
+        self.assertNotIn("sessionResult", running)
         self.assertEqual({f"thread:{first['chatId']}:active-turn", f"pi-project:{self.project_id}:write"}, {
             lock["lock_key"] for lock in self.worker_service.storage.list_resource_locks(operation_id=operation)
         })
@@ -335,6 +336,7 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
             await self.worker._schedule_startable_operations()
             done = await self.wait_status(submitted["operationId"], status)
             self.assertEqual("handled", done["runnerState"]["promptDisposition"])
+            self.assertNotIn("sessionResult", done)
             self.assertTrue(done["runnerState"]["promptAcceptedAt"])
             self.assertFalse(done.get("finalReport"))
             self.assertNotIn("terminalEvidence", done["turnStatus"])
@@ -359,6 +361,49 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         failed = await self.wait_status(following["operationId"], "failed")
         self.assertIn("persisted Pi session is missing", failed["lastError"])
         self.assertEqual(["handled rebind"], [c["message"] for c in self.commands() if c["type"] == "prompt"])
+
+    async def test_settled_result_is_scoped_to_current_prompt_not_preview_or_prior_session(self) -> None:
+        first = await self.submit("previous result")
+        await self.worker._schedule_startable_operations()
+        previous = await self.wait_status(first["operationId"], "completed")
+        self.assertEqual({"produced": True, "source": "assistant"}, previous["sessionResult"])
+        for case in ("blank", "empty", "no response", "ignored"):
+            with self.subTest(case=case):
+                queued = await self.submit("receipt " + case, operation_type="send_message", chat_id=first["chatId"])
+                await self.worker._schedule_startable_operations()
+                result = await self.wait_status(queued["operationId"], "failed")
+                self.assertEqual("no_session_result", result["lastError"])
+                self.assertEqual({"produced": False, "source": None}, result["sessionResult"])
+                self.assertTrue(result["turnStatus"]["terminalEvidence"]["trusted"])
+                self.assertEqual("failed", result["queueState"]["queueStatus"])
+                self.assertFalse(result.get("finalReport"))
+                self.assertEqual("fixture progress", result["progressEvents"][0]["text"])
+        self.assertEqual(previous["sessionResult"], (await self.status(first["operationId"]))["sessionResult"])
+
+    async def test_results_survive_blank_last_message_or_tool_only_delivery_but_not_runtime_failure(self) -> None:
+        for case, status, source, report in (
+            ("earlier", "completed", "assistant", "Not JSON, but a result."),
+            ("declared failure", "completed", "assistant", '{"status":"failed","ok":false}'),
+            ("tool", "completed", "tool", None),
+            ("tool result", "completed", "tool", None),
+            ("failed", "failed", "assistant", None),
+            ("aborted", "interrupted", "assistant", None),
+        ):
+            with self.subTest(case=case):
+                queued = await self.submit("receipt " + case)
+                await self.worker._schedule_startable_operations()
+                settled = await self.wait_status(queued["operationId"], status)
+                self.assertEqual({"produced": True, "source": source}, settled["sessionResult"])
+                self.assertEqual(report, settled.get("finalReport", {}).get("text"))
+                if status == "failed":
+                    self.assertEqual("model failed", settled["lastError"])
+                # A new client must get the durable result, even with no preview.
+                result = await self.service("client").call("codex_get_operation_status", {
+                    "operation_id": queued["operationId"], "progress_events": 0,
+                })
+                self.assertEqual(settled["sessionResult"], result["sessionResult"])
+                self.assertEqual(status, result["status"])
+                self.assertFalse(result.get("progressEvents"))
 
     async def test_long_result_uses_normal_report_truncation(self) -> None:
         submitted = await self.submit("long result")

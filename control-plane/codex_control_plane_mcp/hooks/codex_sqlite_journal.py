@@ -49,7 +49,7 @@ def record_payload(payload: dict[str, Any], *, state_db: Path, max_text_chars: i
         return {"recorded": False, "message": "Codex Control Plane hook history skipped event without thread id."}
     timestamp = _timestamp(payload)
     text_items = _text_items(payload, event=event, max_text_chars=max_text_chars)
-    status = _turn_status(event)
+    status = "failed" if event == "Stop" and payload.get("error") else _turn_status(event)
     turn_id = context["turn_id"]
     storage = McpStorage(state_db)
     storage.connect()
@@ -173,7 +173,7 @@ def _text_items(payload: dict[str, Any], *, event: str, max_text_chars: int) -> 
         return items
     if event == "Stop":
         text = _text_value(payload.get("last_assistant_message"))
-        if text:
+        if text.strip():
             items.append({"role": "assistant", "text_kind": "final_answer", "text": _limit(_redact(text), max_text_chars)})
         return items
     if event in {"PreCompact", "PostCompact"}:

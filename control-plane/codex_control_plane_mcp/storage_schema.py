@@ -13,6 +13,20 @@ class StorageSchemaMixin:
         self._add_column_if_missing("tracked_turns", "process_generation", "INTEGER")
         self._add_column_if_missing("tracked_turns", "last_event_seq", "INTEGER NOT NULL DEFAULT 0")
         self._add_column_if_missing("tracked_turns", "last_assistant_message", "TEXT")
+        if self._add_column_if_missing("tracked_turns", "result_source", "TEXT"):
+            # Earlier transcript imports cached the last message regardless
+            # of its role. Repair that once, before an app-server refresh can
+            # copy a user prompt into final_message.
+            self.connection.execute(
+                """
+                UPDATE tracked_turns SET last_assistant_message = (
+                    SELECT text FROM tracked_turn_messages AS messages
+                    WHERE messages.turn_id = tracked_turns.turn_id AND messages.thread_id = tracked_turns.thread_id
+                      AND role = 'assistant' AND trim(text, char(9, 10, 13, 32)) != ''
+                    ORDER BY id DESC LIMIT 1
+                ) WHERE source = 'transcript'
+                """
+            )
         self._add_column_if_missing("codex_workflows", "execution_client_request_id", "TEXT")
         self._add_column_if_missing("codex_workflows", "app_server_generation", "INTEGER")
         self._add_column_if_missing("codex_workflows", "workflow_kind", "TEXT NOT NULL DEFAULT 'plan_then_execute'")
@@ -348,10 +362,12 @@ class StorageSchemaMixin:
             """
         )
 
-    def _add_column_if_missing(self, table: str, column: str, declaration: str) -> None:
+    def _add_column_if_missing(self, table: str, column: str, declaration: str) -> bool:
         columns = {
             str(row["name"])
             for row in self.connection.execute(f"PRAGMA table_info({table})").fetchall()
         }
         if column not in columns:
             self.connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+            return True
+        return False

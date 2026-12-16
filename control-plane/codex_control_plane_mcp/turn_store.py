@@ -13,6 +13,7 @@ class TurnStoreMixin:
             "process_generation": row.get("process_generation"),
             "last_event_seq": int(row.get("last_event_seq") or 0),
             "last_assistant_message": row.get("last_assistant_message"),
+            "result_source": None,
             "clear_last_error": int(bool(row.get("clear_last_error"))),
             **row,
         }
@@ -21,13 +22,13 @@ class TurnStoreMixin:
             INSERT INTO tracked_turns(
               turn_id, thread_id, chat_id, project_id, project_path, status,
               started_at, updated_at, completed_at, first_message_at,
-              final_message, last_assistant_message, last_error, accepted_at, request_id,
+              final_message, last_assistant_message, result_source, last_error, accepted_at, request_id,
               process_generation, last_event_seq, source
             )
             VALUES(
               :turn_id, :thread_id, :chat_id, :project_id, :project_path, :status,
               :started_at, :updated_at, :completed_at, :first_message_at,
-              :final_message, :last_assistant_message, :last_error, :accepted_at, :request_id,
+              :final_message, :last_assistant_message, :result_source, :last_error, :accepted_at, :request_id,
               :process_generation, :last_event_seq, :source
             )
             ON CONFLICT(turn_id) DO UPDATE SET
@@ -42,6 +43,7 @@ class TurnStoreMixin:
               first_message_at=COALESCE(tracked_turns.first_message_at, excluded.first_message_at),
               final_message=COALESCE(excluded.final_message, tracked_turns.final_message),
               last_assistant_message=COALESCE(excluded.last_assistant_message, tracked_turns.last_assistant_message),
+              result_source=COALESCE(excluded.result_source, tracked_turns.result_source),
               accepted_at=COALESCE(tracked_turns.accepted_at, excluded.accepted_at),
               request_id=COALESCE(excluded.request_id, tracked_turns.request_id),
               process_generation=COALESCE(excluded.process_generation, tracked_turns.process_generation),
@@ -65,6 +67,7 @@ class TurnStoreMixin:
         completed_at: str | None = None,
         final_message: str | None = None,
         last_assistant_message: str | None = None,
+        result_source: str | None = None,
         last_error: str | None = None,
         clear_last_error: bool = False,
     ) -> None:
@@ -76,6 +79,7 @@ class TurnStoreMixin:
               completed_at = COALESCE(?, completed_at),
               final_message = COALESCE(?, final_message),
               last_assistant_message = COALESCE(?, last_assistant_message),
+              result_source = COALESCE(?, result_source),
               last_error = CASE
                 WHEN ? THEN NULL
                 ELSE COALESCE(?, last_error)
@@ -88,6 +92,7 @@ class TurnStoreMixin:
                 completed_at,
                 final_message,
                 last_assistant_message,
+                result_source,
                 int(clear_last_error),
                 last_error,
                 turn_id,
@@ -95,7 +100,7 @@ class TurnStoreMixin:
         )
         self.connection.commit()
 
-    def record_tracked_turn_message(self, row: dict[str, Any]) -> bool:
+    def record_tracked_turn_message(self, row: dict[str, Any], *, attributed: bool = True) -> bool:
         cursor = self.connection.execute(
             """
             INSERT OR IGNORE INTO tracked_turn_messages(
@@ -112,16 +117,17 @@ class TurnStoreMixin:
         inserted = cursor.rowcount > 0
         if inserted:
             event_id = cursor.lastrowid
+            assistant = row["text"] if attributed and row["role"] == "assistant" and row["text"].strip() else None
             self.connection.execute(
                 """
                 UPDATE tracked_turns SET
                   updated_at = COALESCE(:created_at, updated_at),
                   first_message_at = COALESCE(first_message_at, :created_at),
-                  last_assistant_message = :text,
+                  last_assistant_message = COALESCE(:assistant, last_assistant_message),
                   last_event_seq = MAX(last_event_seq, :event_id)
-                WHERE turn_id = :turn_id
+                WHERE turn_id = :turn_id AND thread_id = :thread_id
                 """,
-                {**row, "event_id": event_id},
+                {**row, "event_id": event_id, "assistant": assistant},
             )
         self.connection.commit()
         return inserted
@@ -192,7 +198,7 @@ class TurnStoreMixin:
         return int(row["count"] if row is not None else 0)
 
     def record_tracked_turn_progress_event(self, row: dict[str, Any]) -> bool:
-        payload = {"severity": "info", "metadata_json": "{}", "truncated": 0, **row}
+        payload = {"severity": "info", "metadata_json": "{}", "truncated": 0, "result_source": None, **row}
         cursor = self.connection.execute(
             """
             INSERT OR IGNORE INTO tracked_turn_progress_events(
@@ -213,8 +219,9 @@ class TurnStoreMixin:
                 """
                 UPDATE tracked_turns SET
                   updated_at = COALESCE(:created_at, updated_at),
+                  result_source = COALESCE(:result_source, result_source),
                   last_event_seq = MAX(last_event_seq, :event_id)
-                WHERE turn_id = :turn_id
+                WHERE turn_id = :turn_id AND thread_id = :thread_id
                 """,
                 {**payload, "event_id": event_id},
             )

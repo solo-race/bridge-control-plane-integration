@@ -4,6 +4,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -1914,6 +1915,20 @@ def _validate_output_schema(value: Any) -> tuple[dict[str, Any] | None, dict[str
     }
 
 
+def _report_value_supported(value: Any, depth: int = 0) -> bool:
+    # Optional JSON must survive recursive status normalization, SQLite and
+    # standard UTF-8 JSON serialization. Otherwise keep the original text.
+    if depth > 64:
+        return False
+    if isinstance(value, dict):
+        return all(_report_value_supported(k, depth + 1) and _report_value_supported(v, depth + 1) for k, v in value.items())
+    if isinstance(value, list):
+        return all(_report_value_supported(item, depth + 1) for item in value)
+    if isinstance(value, str):
+        return not re.search(r"[\ud800-\udfff]", value)
+    return not isinstance(value, float) or math.isfinite(value)
+
+
 def _extract_structured_report(text: str | None) -> tuple[dict[str, Any] | None, str]:
     raw = _optional_string(text)
     if not raw:
@@ -1926,9 +1941,9 @@ def _extract_structured_report(text: str | None) -> tuple[dict[str, Any] | None,
     for candidate in candidates:
         try:
             parsed = json.loads(candidate)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             continue
-        if isinstance(parsed, dict):
+        if isinstance(parsed, dict) and _report_value_supported(parsed):
             return parsed, "valid_json"
     return None, "plain_text"
 
@@ -1966,6 +1981,9 @@ def _report_for_status(stored: dict[str, Any], *, message_max_chars: int) -> dic
     report["text"] = truncated
     report["summary"] = truncated
     report["truncated"] = bool(budget.get("truncated"))
+    if report["truncated"] and report.get("structured") is not None:
+        report["structured"] = None
+        report["structuredTruncated"] = True
     report["originalChars"] = budget.get("original_chars")
     report["returnedChars"] = budget.get("returned_chars")
     report.setdefault("structuredStatus", "parsed" if isinstance(report.get("structured"), dict) else "not_available")
@@ -2089,10 +2107,12 @@ def _fallback_terminal_should_replace_live(live: dict[str, Any] | None, fallback
         return False
     if not isinstance(live, dict):
         return True
-    if _turn_status_has_trusted_terminal_evidence(live):
-        return False
     live_source = str(live.get("source") or "")
     live_status = str(live.get("status") or "").strip().lower()
+    if live_status in {"waiting_for_approval", "waiting_for_user_input"} or live.get("pendingInteractions"):
+        return False
+    if _turn_status_has_trusted_terminal_evidence(live) and live_status != "unknown_after_app_server_exit":
+        return False
     if live_source == "live" and live_status in TURN_ACTIVE_STATUSES:
         return False
     return live_source != "live" or live_status in {"unknown", "unknown_after_app_server_exit", "ready"}
@@ -2561,10 +2581,14 @@ def _operation_next_action(payload: dict[str, Any]) -> str:
     if status == "completed":
         if payload.get("operationType") == "fork_thread" and not payload.get("turnId"):
             return "read_forked_thread"
-        return "read_final_report"
+        if payload.get("finalReport"):
+            return "read_final_report"
+        if (payload.get("sessionResult") or {}).get("source") == "plan":
+            return "read_plan_artifact"
+        return "inspect_session_result" if payload.get("sessionResult") else "none"
     if status == "orphaned" and (payload.get("turnId") or payload.get("threadId")):
         return "poll_history"
-    if status in {"failed", "orphaned", "cancelled", "canceled", "interrupted", "unknown_after_app_server_exit"}:
+    if status in OPERATION_TERMINAL_STATUSES:
         return "inspect_diagnostics"
     return "poll_operation_status"
 
@@ -2986,6 +3010,10 @@ def _latest_plan(plans: list[dict[str, Any]]) -> dict[str, Any] | None:
     return plans[-1] if plans else None
 
 
+def _operation_failed(operation: dict[str, Any] | None) -> bool:
+    return operation is not None and operation.get("status") in OPERATION_TERMINAL_STATUSES - {"completed"}
+
+
 def _derive_workflow_phase(
     workflow: dict[str, Any],
     *,
@@ -3001,6 +3029,13 @@ def _derive_workflow_phase(
             return "waiting_for_user_input", "waiting_for_user_input", workflow.get("last_error")
         return "waiting_for_approval", "waiting_for_approval", workflow.get("last_error")
 
+    # The worker may have timed out or been interrupted before late output
+    # was observed. The owning operation's failure takes precedence.
+    operation = execution_operation if execution_turn or execution_operation else plan_operation
+    if _operation_failed(operation):
+        phase = "orphaned_after_app_server_exit" if operation["status"] == "unknown_after_app_server_exit" else "failed"
+        return phase, operation["status"], operation.get("lastError") or workflow.get("last_error")
+
     if execution_turn is not None:
         execution_status = str(execution_turn.get("status") or "unknown")
         if execution_status == "completed":
@@ -3013,14 +3048,15 @@ def _derive_workflow_phase(
 
     if execution_operation is not None:
         operation_status = str(execution_operation.get("status") or "unknown")
-        if operation_status in {"failed", "cancelled", "canceled", "interrupted", "unknown_after_app_server_exit"}:
-            phase = "orphaned_after_app_server_exit" if operation_status == "unknown_after_app_server_exit" else "failed"
-            return phase, operation_status, execution_operation.get("lastError") or workflow.get("last_error")
         if operation_status == "completed":
             return "completed", "completed", None
         return "executing", operation_status if operation_status != "unknown" else "executing", None
 
     plan_status = str((plan_turn or {}).get("status") or "unknown")
+    if plan_status in {"failed", "aborted", "cancelled", "canceled", "interrupted"}:
+        return "failed", plan_status, (plan_turn or {}).get("lastError") or workflow.get("last_error")
+    if plan_status == "unknown_after_app_server_exit":
+        return "orphaned_after_app_server_exit", "orphaned_after_app_server_exit", (plan_turn or {}).get("lastError") or workflow.get("last_error")
     if latest_plan is not None and latest_plan.get("status") == "completed":
         quality = str(latest_plan.get("planQuality") or latest_plan.get("quality") or classify_plan_text(latest_plan.get("markdown") or latest_plan.get("text")))
         if quality == "valid_plan":
@@ -3028,17 +3064,8 @@ def _derive_workflow_phase(
         if quality in {"blocker", "refusal"}:
             return "failed", "failed", "Plan turn completed with a blocker/refusal instead of an executable plan."
         return "plan_needs_review", "plan_needs_review", None
-    if plan_status in {"failed", "aborted", "cancelled", "canceled", "interrupted"}:
-        return "failed", plan_status, (plan_turn or {}).get("lastError") or workflow.get("last_error")
-    if plan_status == "unknown_after_app_server_exit":
-        return "orphaned_after_app_server_exit", "orphaned_after_app_server_exit", (plan_turn or {}).get("lastError") or workflow.get("last_error")
     if plan_status == "completed" and latest_plan is None:
         return "failed", "failed", "Plan turn completed but no structured plan item was captured."
-    if plan_operation is not None:
-        operation_status = str(plan_operation.get("status") or "unknown")
-        if operation_status in {"failed", "cancelled", "canceled", "interrupted", "unknown_after_app_server_exit"}:
-            phase = "orphaned_after_app_server_exit" if operation_status == "unknown_after_app_server_exit" else "failed"
-            return phase, operation_status, plan_operation.get("lastError") or workflow.get("last_error")
     return "planning", plan_status if plan_status not in {"unknown", ""} else "planning", None
 
 
@@ -3054,8 +3081,9 @@ def _derive_review_workflow_phase(
             return "waiting_for_user_input", "waiting_for_user_input", workflow.get("last_error")
         return "waiting_for_approval", "waiting_for_approval", workflow.get("last_error")
 
-    if _optional_string(workflow.get("final_report_json")):
-        return "completed", "completed", None
+    if _operation_failed(review_operation):
+        phase = "orphaned" if review_operation["status"] == "unknown_after_app_server_exit" else "failed"
+        return phase, review_operation["status"], review_operation.get("lastError") or workflow.get("last_error")
 
     if review_turn is not None:
         turn_status = str(review_turn.get("status") or "unknown")
@@ -3073,10 +3101,6 @@ def _derive_review_workflow_phase(
         operation_status = str(review_operation.get("status") or "unknown")
         if operation_status == "completed":
             return "completed", "completed", None
-        if operation_status == "unknown_after_app_server_exit":
-            return "orphaned", "unknown_after_app_server_exit", review_operation.get("lastError") or workflow.get("last_error")
-        if operation_status in {"failed", "aborted", "cancelled", "canceled", "interrupted", "orphaned"}:
-            return "failed", operation_status, review_operation.get("lastError") or workflow.get("last_error")
         if operation_status == "starting_thread":
             return "starting_thread", "starting_thread", None
         if operation_status == "starting_review":
@@ -3091,7 +3115,7 @@ def _derive_review_workflow_phase(
     return phase, status, workflow.get("last_error")
 
 
-def _next_workflow_action(phase: str) -> str:
+def _next_workflow_action(phase: str, *, has_report: bool) -> str:
     if phase == "plan_ready":
         return "execute_plan"
     if phase == "plan_needs_review":
@@ -3105,17 +3129,17 @@ def _next_workflow_action(phase: str) -> str:
     if phase == "executing":
         return "wait_execution"
     if phase == "completed":
-        return "read_final_report"
+        return "read_final_report" if has_report else "inspect_session_result"
     if phase in {"orphaned_after_app_server_exit", "failed"}:
         return "inspect_diagnostics"
     return "wait_plan"
 
 
-def _next_review_workflow_action(phase: str, status: str) -> str:
+def _next_review_workflow_action(phase: str, status: str, *, has_report: bool) -> str:
     if phase in {"waiting_for_approval", "waiting_for_user_input"}:
         return "answer_pending_interaction"
     if phase == "completed" or status == "completed":
-        return "read_review_report"
+        return "read_review_report" if has_report else "inspect_session_result"
     if phase in {"failed", "orphaned"} or status in {"failed", "unknown_after_app_server_exit", "orphaned", "interrupted", "cancelled", "canceled"}:
         return "inspect_diagnostics"
     return "wait_review"
@@ -3342,13 +3366,6 @@ def _last_message_by_role(messages: list[TranscriptMessage], role: str) -> Trans
     for message in reversed(messages):
         if message.role == role:
             return message
-    return None
-
-
-def turns_last_assistant(messages: list[TranscriptMessage], turn_id: str) -> str | None:
-    for message in reversed(messages):
-        if message.turn_id == turn_id and message.role == "assistant":
-            return message.text
     return None
 
 

@@ -8,6 +8,7 @@ from typing import Any, Iterable
 
 from .config import clean_windows_path
 from .models import TranscriptMessage, TranscriptSummary, TranscriptTurn
+from .session_result import has_output, nonblank
 
 
 TRUNCATE_CHARS = 4000
@@ -282,18 +283,30 @@ def parse_transcript(
                         turn.status = "running"
                     continue
 
-                if payload_type == "task_complete":
-                    turn = ensure_turn(str(payload.get("turn_id") or payload.get("turnId") or current_turn_id or ""), timestamp)
-                    if turn:
-                        turn.status = "completed"
-                        turn.completed_at = timestamp if isinstance(timestamp, str) else None
-                        turn.source_line_end = line_no
-                    continue
-
-                if payload_type in {"turn_aborted", "error"}:
+                if payload_type in {"task_complete", "turn_aborted", "error"}:
                     turn = ensure_turn(current_turn_id, timestamp)
                     if turn:
-                        turn.status = "failed" if payload_type == "error" else "aborted"
+                        if turn.status not in {"failed", "aborted"}:
+                            outcome = {"task_complete": "completed", "turn_aborted": "aborted", "error": "failed"}[payload_type]
+                            turn.status = "failed" if payload.get("error") or payload.get("success") is False else outcome
+                        turn.completed_at = timestamp if isinstance(timestamp, str) else None
+                        turn.source_line_end = line_no
+                    # A compacted rollout may retain only the terminal message.
+                    if payload_type != "task_complete" or not nonblank(payload.get("last_agent_message")):
+                        continue
+                    payload_type = "agent_message"
+                    payload = {"message": payload["last_agent_message"]}
+
+                # Retain the fact of a result even when callers omit tool output.
+                turn = turns.get(current_turn_id)
+                if turn and payload.get("success") is not False and not payload.get("error"):
+                    if payload_type in {"function_call_output", "custom_tool_call_output", "tool_search_output", "mcp_tool_call_end"}:
+                        if has_output(payload.get("output")) or has_output(payload.get("result")):
+                            turn.result_source = "tool"
+                    elif payload_type == "exec_command_end" and payload.get("exit_code") == 0 and nonblank(payload.get("aggregated_output")):
+                        turn.result_source = "tool"
+                    elif payload_type == "patch_apply_end" and payload.get("success") and payload.get("changes"):
+                        turn.result_source = "artifact"
 
                 if payload_type == "message":
                     role = str(payload.get("role") or "event")
@@ -321,7 +334,7 @@ def parse_transcript(
                 if payload_type in {"user_message", "agent_message"}:
                     role = "user" if payload_type == "user_message" else "assistant"
                     text = _payload_text(payload) or ""
-                    if messages and messages[-1].role == role and messages[-1].text == text:
+                    if messages and messages[-1].turn_id == current_turn_id and messages[-1].role == role and messages[-1].text == text:
                         continue
                     messages.append(
                         TranscriptMessage(

@@ -232,15 +232,35 @@ class McpDefinitionTests(unittest.TestCase):
                             break
                         await asyncio.sleep(0.01)
                     self.assertEqual("turn-review", active["reviewTurnId"])
-                    _write_transcript(
-                        sessions / "rollout-review-history.jsonl",
-                        "thread-new",
-                        project,
-                        [
-                            ("user", "Review the current code changes."),
-                            ("assistant", "Review report: no blocking issues."),
-                        ],
-                    )
+                    history = sessions / "rollout-review-history.jsonl"
+                    extra = [
+                        {"timestamp": "2026-05-25T00:00:04Z", "type": "event_msg",
+                         "payload": {"type": "task_complete", "turn_id": "thread-new-turn"}},
+                        {"timestamp": "2026-05-25T00:00:05Z", "type": "turn_context", "payload": {"turn_id": "turn-review"}},
+                        {"timestamp": "2026-05-25T00:00:06Z", "type": "event_msg",
+                         "payload": {"type": "agent_message", "message": "Review report: no blocking issues."}},
+                    ]
+                    request = {"workflow_id": started["workflowId"]}
+                    stale = [("assistant", "Review report: old result")]
+                    _write_transcript(history, "thread-new", project, stale, extra)
+                    fake.process.returncode = 0
+                    incomplete = await service.call("codex_get_workflow_status", request)
+                    self.assertEqual("reviewing", incomplete["phase"])
+                    self.assertEqual("turn-review", incomplete["reviewTurnId"])
+                    self.assertIsNone(incomplete["finalReport"])
+
+                    extra.extend([
+                        {"timestamp": "2026-05-25T00:00:07Z", "type": "event_msg",
+                         "payload": {"type": "task_complete", "turn_id": "turn-review"}},
+                        {"timestamp": "2026-05-25T00:00:08Z", "type": "event_msg",
+                         "payload": {"type": "task_complete", "turn_id": "later", "last_agent_message": "Foreign report"}},
+                    ])
+                    _write_transcript(history, "thread-new", project, stale, extra)
+                    fake.process.returncode = None
+                    live = await service.call("codex_get_workflow_status", request)
+                    self.assertEqual("reviewing", live["phase"])
+                    self.assertIsNone(live["finalReport"])
+                    fake.process.returncode = 0
                     return await service.call(
                         "codex_get_workflow_status",
                         {"workflow_id": started["workflowId"], "last_messages": 5, "message_max_chars": 4000},
@@ -252,12 +272,45 @@ class McpDefinitionTests(unittest.TestCase):
 
         self.assertEqual("completed", completed["phase"])
         self.assertEqual("read_review_report", completed["nextRecommendedAction"])
-        self.assertEqual("thread-new-turn", completed["reviewTurnId"])
+        self.assertEqual("turn-review", completed["reviewTurnId"])
         self.assertEqual("Review report: no blocking issues.", completed["finalReport"]["text"])
         self.assertEqual("completed", completed["reviewOperation"]["status"])
-        self.assertEqual("thread-new-turn", completed["reviewOperation"]["turnId"])
-        self.assertEqual("thread-new-turn", completed["reviewOperation"]["reviewState"]["reviewTurnId"])
+        self.assertEqual("turn-review", completed["reviewOperation"]["turnId"])
+        self.assertEqual("turn-review", completed["reviewOperation"]["reviewState"]["reviewTurnId"])
         self.assertEqual("completed", completed["reviewTurn"]["status"])
+
+    def test_empty_review_fails_even_with_stale_cached_report(self) -> None:
+        async def scenario() -> None:
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                project = root / "Project"
+                project.mkdir()
+                service = ToolService(_search_service_config(root, root / ".codex" / "state_5.sqlite"))
+                fake = FakeAppServer(service.storage, first_message=None)
+                service._app_server = fake
+                try:
+                    started = await service.call("codex_start_review_workflow", {
+                        "project_id": project_id_for_path(str(project)), "target_type": "uncommitted_changes",
+                    })
+                    request = {"workflow_id": started["workflowId"]}
+                    for _ in range(50):
+                        active = await service.call("codex_get_workflow_status", request)
+                        if active.get("reviewTurnId"):
+                            break
+                        await asyncio.sleep(0.01)
+                    service.storage.update_workflow(started["workflowId"], final_report_json='{"turnId":"old","text":"old"}')
+                    fake.tracker.record_event({"method": "turn/completed", "params": {
+                        "threadId": active["reviewThreadId"], "turnId": active["reviewTurnId"],
+                    }})
+                    result = await service.call("codex_get_workflow_status", request)
+                    self.assertEqual("failed", result["phase"])
+                    self.assertEqual("no_session_result", result["lastError"])
+                    self.assertEqual("failed", result["reviewOperation"]["status"])
+                    self.assertIsNone(result["finalReport"])
+                finally:
+                    await service.close()
+
+        asyncio.run(scenario())
 
     def test_review_workflow_review_start_error_fails_workflow(self) -> None:
         async def scenario() -> tuple[dict, dict, list[dict]]:

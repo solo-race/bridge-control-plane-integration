@@ -7,6 +7,7 @@ from typing import Any
 
 from .models import TranscriptMessage, TranscriptSummary
 from .plan_quality import extract_proposed_plan, plan_hash_for_text
+from .session_result import keep_settled_turn
 from .transcripts import parse_transcript
 
 
@@ -38,11 +39,18 @@ def import_transcript_summary_to_tracking(storage: Any, summary: TranscriptSumma
     plans_imported = 0
     for message in summary.messages:
         turn_id = message.turn_id or ""
-        if not turn_id or message.role not in {"user", "assistant", "system"}:
+        if not turn_id or message.thread_id != thread_id or message.role not in {"user", "assistant", "system"}:
             continue
         messages_by_turn.setdefault(turn_id, []).append(message)
 
+    turns_imported = 0
     for turn_id, turn in summary.turns.items():
+        tracked = storage.get_tracked_turn(turn_id)
+        if turn.thread_id != thread_id or (tracked and tracked["thread_id"] != thread_id):
+            continue
+        if keep_settled_turn(tracked, turn.status):
+            continue
+        turns_imported += 1
         turn_messages = messages_by_turn.get(turn_id, [])
         assistant_messages = [message for message in turn_messages if message.role == "assistant" and (message.text or "").strip()]
         final_message = assistant_messages[-1].text if turn.status == "completed" and assistant_messages else None
@@ -61,6 +69,7 @@ def import_transcript_summary_to_tracking(storage: Any, summary: TranscriptSumma
                 "first_message_at": turn_messages[0].created_at if turn_messages else turn.started_at,
                 "final_message": final_message,
                 "last_assistant_message": last_assistant,
+                "result_source": "assistant" if last_assistant else turn.result_source,
                 "last_error": None,
                 "source": "transcript",
                 "last_event_seq": turn.source_line_end or turn.source_line_start or 0,
@@ -125,7 +134,7 @@ def import_transcript_summary_to_tracking(storage: Any, summary: TranscriptSumma
     return {
         "imported": True,
         "threadId": thread_id,
-        "turnsImported": len(summary.turns),
+        "turnsImported": turns_imported,
         "messagesImported": messages_imported,
         "plansImported": plans_imported,
         "parseErrors": summary.parse_errors,

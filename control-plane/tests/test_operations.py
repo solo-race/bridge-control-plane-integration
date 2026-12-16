@@ -2100,6 +2100,7 @@ class McpDefinitionTests(unittest.TestCase):
                                 "threadId": "thread-steer",
                                 "turnId": "turn-steer",
                                 "status": "completed",
+                                "turn": {"id": "turn-steer", "items": [{"type": "agentMessage", "text": "clarification applied"}]},
                             },
                         },
                         received_at="2026-05-25T00:00:02+00:00",

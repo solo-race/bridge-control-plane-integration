@@ -117,6 +117,7 @@ CREATE TABLE IF NOT EXISTS tracked_turns(
   first_message_at TEXT,
   final_message TEXT,
   last_assistant_message TEXT,
+  result_source TEXT,
   last_error TEXT,
   accepted_at TEXT,
   request_id TEXT,

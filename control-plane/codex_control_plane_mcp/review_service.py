@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 from . import tools as _tools
+from .transcript_importer import import_transcript_summary_to_tracking
 
 globals().update(_tools.__dict__)
 
@@ -569,44 +572,36 @@ class ReviewServiceMixin:
             if pending_thread_id
             else []
         )
-        workflow_for_report = dict(workflow)
-        if review_thread_id:
-            workflow_for_report["review_thread_id"] = review_thread_id
-            workflow_for_report["thread_id"] = review_thread_id
-        if review_turn_id:
-            workflow_for_report["review_turn_id"] = review_turn_id
-        final_report = self._review_workflow_final_report(
-            workflow_for_report,
-            review_turn=review_turn,
-            message_max_chars=message_max_chars,
-        )
-        workflow = self.storage.get_workflow(workflow_id) or workflow
-        refreshed_review_turn_id = _optional_string(workflow.get("review_turn_id"))
-        if refreshed_review_turn_id and refreshed_review_turn_id != review_turn_id:
-            review_turn_id = refreshed_review_turn_id
-            review_thread_id = _optional_string(workflow.get("review_thread_id")) or _optional_string(workflow.get("thread_id")) or review_thread_id
+        if (
+            review_thread_id and review_turn_id and not pending_interactions
+            and not _turn_status_has_trusted_terminal_evidence(review_turn)
+            and (review_operation or {}).get("status") not in OPERATION_TERMINAL_STATUSES
+            and self._recover_review_turn_from_history(review_thread_id, review_turn_id)
+        ):
+            # Reconcile through the normal turn and operation paths. The
+            # presence (or format) of a review report cannot finish a task.
             review_turn = self._turn_status_or_none(
-                review_turn_id,
-                review_thread_id,
-                last_messages=last_messages,
-                message_max_chars=message_max_chars,
+                review_turn_id, review_thread_id, last_messages=last_messages, message_max_chars=message_max_chars,
             )
-        if review_operation_id:
-            review_operation_row = self.storage.get_operation(review_operation_id)
-            review_operation = (
-                self._operation_status_payload(review_operation_row, last_messages=last_messages, message_max_chars=message_max_chars)
-                if review_operation_row is not None
-                else None
-            )
+            if review_operation_row is not None:
+                review_operation = self._operation_status_payload(
+                    review_operation_row, last_messages=last_messages, message_max_chars=message_max_chars,
+                )
         phase, status, last_error = _derive_review_workflow_phase(
             workflow,
             review_turn=review_turn,
             review_operation=review_operation,
             pending_interactions=pending_interactions,
         )
+        final_report = None
+        if phase == "completed":
+            final_report = self._review_workflow_final_report(
+                workflow, review_turn=review_turn, message_max_chars=message_max_chars,
+            )
+            workflow = self.storage.get_workflow(workflow_id) or workflow
         now = _now_iso()
         completed_at = workflow.get("completed_at")
-        if status in {"completed", "failed", "unknown_after_app_server_exit", "interrupted", "cancelled", "canceled"} and not completed_at:
+        if status in OPERATION_TERMINAL_STATUSES and not completed_at:
             completed_at = now
         if not read_only and (phase != workflow.get("phase") or status != workflow.get("status") or last_error != workflow.get("last_error")):
             self.storage.update_workflow(
@@ -639,7 +634,7 @@ class ReviewServiceMixin:
         )
         workflow_operation_queue_state = _workflow_operation_queue_state(review_operation)
         next_recommended_action = _workflow_action_with_queue_pressure(
-            _next_review_workflow_action(phase, status),
+            _next_review_workflow_action(phase, status, has_report=bool(final_report)),
             workflow_operation_queue_state,
         )
         result = {
@@ -673,7 +668,7 @@ class ReviewServiceMixin:
             "updatedAt": workflow.get("updated_at"),
             "completedAt": completed_at,
             "clientRequestId": workflow.get("client_request_id"),
-            "latestReportHash": workflow.get("latest_report_hash"),
+            "latestReportHash": workflow.get("latest_report_hash") if final_report else None,
             "reviewTarget": review_target,
             "reviewDelivery": workflow.get("review_delivery"),
             "reviewOperation": review_operation,
@@ -690,7 +685,7 @@ class ReviewServiceMixin:
             "pendingInteractions": pending_interactions,
             "nextRecommendedAction": next_recommended_action,
             "recommendedPollAfterSeconds": _review_workflow_poll_seconds(phase, status),
-            "pollRecommended": status not in {"completed", "failed", "unknown_after_app_server_exit", "interrupted", "cancelled", "canceled"},
+            "pollRecommended": status not in OPERATION_TERMINAL_STATUSES,
             "appServerGeneration": self._app_server.process_generation if self._app_server is not None else workflow.get("app_server_generation"),
             "source": source,
             "stalenessSeconds": staleness,
@@ -706,6 +701,8 @@ class ReviewServiceMixin:
         review_turn: dict[str, Any] | None,
         message_max_chars: int,
     ) -> dict[str, Any] | None:
+        if not review_turn or review_turn.get("status") != "completed":
+            return None
         workflow_id = str(workflow["workflow_id"])
         stored: dict[str, Any] | None = None
         try:
@@ -714,8 +711,8 @@ class ReviewServiceMixin:
                 stored = loaded
         except json.JSONDecodeError:
             stored = None
-        final_text = _optional_string((review_turn or {}).get("finalMessage")) or _optional_string((review_turn or {}).get("final_message"))
-        if review_turn is not None and str(review_turn.get("status") or "") == "completed" and final_text:
+        final_text = self._settled_report_text(review_turn)
+        if final_text:
             report_hash, report_json = _stored_final_report_json(
                 final_text=final_text,
                 thread_id=review_turn.get("threadId") or workflow.get("review_thread_id") or workflow.get("thread_id"),
@@ -736,120 +733,31 @@ class ReviewServiceMixin:
                 stored = None
             if stored is not None:
                 return _report_for_status(stored, message_max_chars=message_max_chars)
-        if stored is not None:
+        if stored and stored.get("turnId") == review_turn["turnId"] and stored.get("threadId") == review_turn["threadId"]:
             return _report_for_status(stored, message_max_chars=message_max_chars)
-        history_report = self._review_history_final_report(workflow, message_max_chars=message_max_chars)
-        if history_report is not None:
-            return history_report
         return None
 
-    def _review_history_final_report(self, workflow: dict[str, Any], *, message_max_chars: int) -> dict[str, Any] | None:
-        review_thread_id = _optional_string(workflow.get("review_thread_id")) or _optional_string(workflow.get("thread_id"))
-        if not review_thread_id:
-            return None
+    def _recover_review_turn_from_history(self, thread_id: str, turn_id: str) -> bool:
+        """Recover only the acknowledged review attempt, never the thread tail."""
+        process = getattr(self._app_server, "process", None)
+        if process is not None and process.returncode is None:
+            return False
         try:
             self.catalog.refresh()
-            chat = self.catalog.get_chat(review_thread_id)
-        except Exception as exc:  # pragma: no cover - defensive fallback path
-            LOG.debug("review history fallback catalog refresh failed workflow_id=%s error=%s", workflow.get("workflow_id"), exc)
-            return None
-        if chat is None:
-            return None
-        try:
-            summary, source_info = self._load_chat_summary(
-                chat,
-                archived=chat.archived,
-                include_tool_calls=False,
-                include_tool_outputs=False,
-                include_command_outputs=False,
-                include_reasoning=False,
+            chat = self.catalog.get_chat(thread_id)
+            if chat is None:
+                return False
+            summary, source = self._load_chat_summary(
+                chat, archived=chat.archived, include_tool_calls=False, include_tool_outputs=False,
+                include_command_outputs=False, include_reasoning=False,
             )
-        except Exception as exc:  # pragma: no cover - defensive fallback path
-            LOG.debug("review history fallback parse failed workflow_id=%s error=%s", workflow.get("workflow_id"), exc)
-            return None
-        message = _last_message_by_role(summary.messages, "assistant")
-        final_text = _optional_string(message.text if message else None)
-        if not message or not final_text:
-            return None
-        workflow_id = str(workflow["workflow_id"])
-        actual_turn_id = _optional_string(message.turn_id) or _optional_string(workflow.get("review_turn_id"))
-        report_hash, report_json = _stored_final_report_json(
-            final_text=final_text,
-            thread_id=review_thread_id,
-            turn_id=actual_turn_id,
-            source=source_info.get("source") or chat.source or "transcript",
-            schema_hash=None,
-        )
-        now = _now_iso()
-        workflow_updates: dict[str, Any] = {
-            "latest_report_hash": report_hash,
-            "final_report_json": report_json,
-            "updated_at": now,
-        }
-        if actual_turn_id:
-            workflow_updates["review_turn_id"] = actual_turn_id
-        self.storage.update_workflow(workflow_id, **workflow_updates)
-        if report_hash != workflow.get("latest_report_hash"):
-            self.storage.record_workflow_event(
-                workflow_id,
-                event_type="review_report_loaded_from_history",
-                message="Review final report loaded from thread history.",
-                details={"threadId": review_thread_id, "turnId": actual_turn_id, "source": source_info.get("source")},
-                created_at=now,
-            )
-        if actual_turn_id:
-            self.storage.upsert_tracked_turn(
-                {
-                    "turn_id": actual_turn_id,
-                    "thread_id": review_thread_id,
-                    "chat_id": review_thread_id,
-                    "project_id": workflow.get("project_id") or chat.project_id,
-                    "project_path": chat.project_path,
-                    "status": "completed",
-                    "started_at": message.created_at,
-                    "updated_at": message.created_at or now,
-                    "completed_at": message.created_at or now,
-                    "first_message_at": message.created_at,
-                    "final_message": final_text,
-                    "last_error": None,
-                    "clear_last_error": True,
-                    "source": "transcript",
-                }
-            )
-            self.storage.record_tracked_turn_message(
-                {
-                    "event_hash": hashlib.sha256(
-                        f"review-history:{review_thread_id}:{actual_turn_id}:{message.message_id or final_text}".encode("utf-8")
-                    ).hexdigest(),
-                    "turn_id": actual_turn_id,
-                    "thread_id": review_thread_id,
-                    "role": "assistant",
-                    "text": final_text,
-                    "created_at": message.created_at or now,
-                    "sequence": 0,
-                    "event_type": "review_history_final_report",
-                    "payload_json": "{}",
-                }
-            )
-        operation_id = _optional_string(workflow.get("review_operation_id")) or _optional_string(workflow.get("current_operation_id"))
-        operation = self.storage.get_operation(operation_id) if operation_id else None
-        if operation is not None and str(operation.get("status") or "") not in {"failed", "unknown_after_app_server_exit", "interrupted", "cancelled", "canceled"}:
-            self.storage.update_operation(
-                str(operation["operation_id"]),
-                status="completed",
-                phase="completed",
-                thread_id=review_thread_id,
-                turn_id=actual_turn_id or operation.get("turn_id"),
-                latest_report_hash=report_hash,
-                final_report_json=report_json,
-                last_error=None,
-                updated_at=now,
-                completed_at=message.created_at or now,
-                next_attempt_at=None,
-            )
-        try:
-            stored = json.loads(report_json)
-        except json.JSONDecodeError:
-            return None
-        return _report_for_status(stored, message_max_chars=message_max_chars)
-
+        except Exception as exc:
+            LOG.debug("review history fallback failed thread_id=%s error=%s", thread_id, exc)
+            return False
+        if source.get("source") != "transcript" or summary.thread_id != thread_id:
+            return False
+        turn = summary.turns.get(turn_id)
+        if not turn or turn.status not in TURN_TERMINAL_STATUSES or not turn.completed_at:
+            return False
+        attempt = replace(summary, turns={turn_id: turn})
+        return bool(import_transcript_summary_to_tracking(self.storage, attempt)["turnsImported"])

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from . import tools as _tools
+from .session_result import NO_SESSION_RESULT, assistant_text, session_result, tracked_result
 
 globals().update(_tools.__dict__)
 
@@ -152,6 +153,16 @@ class OperationServiceMixin:
         if turn_id:
             turn = self.storage.get_tracked_turn(turn_id)
             if turn is not None:
+                # Turn lifecycle can finish before the first operation poll.
+                # Do not resume an empty or explicitly failed attempt as a
+                # completed historical match in that interval.
+                if turn["status"] == "completed":
+                    if row.get("status") in OPERATION_TERMINAL_STATUSES - {"completed"}:
+                        return row["status"]
+                    if not turn.get("completed_at"):
+                        return "running"
+                    if not tracked_result(turn, self.storage.get_tracked_turn_plans(turn_id))["produced"]:
+                        return "failed"
                 return str(turn.get("status") or row.get("status") or "unknown")
         operation_id = _optional_string(row.get("operation_id"))
         if operation_id:
@@ -1234,6 +1245,10 @@ class OperationServiceMixin:
         return response
 
     def codex_get_turn_status(self, args: dict[str, Any]) -> dict[str, Any]:
+        status, _ = self._turn_status_with_history_text(args)
+        return status
+
+    def _turn_status_with_history_text(self, args: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
         turn_id = _required_string(args, "turn_id")
         thread_id = args.get("thread_id")
         thread_id = str(thread_id).strip() if thread_id not in (None, "") else None
@@ -1248,62 +1263,70 @@ class OperationServiceMixin:
             progress_events=progress_events,
             progress_max_chars=progress_max_chars,
         )
-        lookup_thread_id = thread_id or (str(live.get("thread_id")) if live and live.get("thread_id") else None)
+        if live and thread_id and thread_id != live["threadId"]:
+            raise turn_not_found(turn_id)
+        lookup_thread_id = thread_id or (live or {}).get("threadId")
         hook = self._hook_turn_status(turn_id, lookup_thread_id, last_messages=last_messages, message_max_chars=message_max_chars)
-        kb = self._kb_turn_status(turn_id, lookup_thread_id, last_messages=last_messages, message_max_chars=message_max_chars)
-        if live is None:
-            if hook is not None:
-                return self._attach_agent_guidance(
-                    normalize_public_status_payload(
-                        self._attach_progress_status(hook, turn_id, progress_events=progress_events, progress_max_chars=progress_max_chars),
-                        surface="turn_status",
-                    ),
-                    surface="turn_status",
-                )
-            if kb is None:
-                raise turn_not_found(turn_id)
-            return self._attach_agent_guidance(
-                normalize_public_status_payload(
-                    self._attach_progress_status(kb, turn_id, progress_events=progress_events, progress_max_chars=progress_max_chars),
-                    surface="turn_status",
-                ),
-                surface="turn_status",
+        kb = self._kb_turn_status(
+            turn_id, lookup_thread_id or (hook or {}).get("threadId"),
+            last_messages=last_messages, message_max_chars=message_max_chars,
+        )
+        status = live or hook or kb
+        if status is None:
+            raise turn_not_found(turn_id)
+
+        # Keep an active app-server authoritative. History can recover a missing
+        # terminal event, but may only contribute output from this same turn.
+        for fallback in (hook, kb):
+            if fallback and _fallback_terminal_should_replace_live(status, fallback):
+                status = fallback
+                if live:
+                    status["source"] = "storage+" + fallback["source"]
+                    _mark_recovered_terminal_evidence(status)
+                break
+        if _turn_status_has_trusted_terminal_evidence(status):
+            if live and status is not live:
+                # A Stop event can lack text even though the app server already
+                # recorded a tool result, plan or earlier assistant item.
+                row = self.storage.get_tracked_turn(turn_id)
+                if row and row["thread_id"] == status["threadId"]:
+                    live["sessionResult"] = tracked_result(row, self.storage.get_tracked_turn_plans(turn_id))
+                    live["_rawFinalMessage"] = assistant_text(row)
+            result = next(
+                (candidate["sessionResult"] for candidate in (status, live, hook, kb)
+                 if candidate and candidate.get("sessionResult", {}).get("produced")),
+                session_result(None),
             )
-        live_status = str(live.get("status") or "unknown")
-        live_unknown = live_status in {"unknown", "unknown_after_app_server_exit"}
-        live_active = live_status in TURN_ACTIVE_STATUSES or live_status in {"starting", "ready"}
-        if hook is not None:
-            if _fallback_terminal_should_replace_live(live, hook):
-                hook["source"] = "storage+hook_history"
-                _mark_recovered_terminal_evidence(hook)
-                self._persist_recovered_turn_terminal(turn_id, hook)
-                return self._attach_agent_guidance(
-                    normalize_public_status_payload(
-                        self._attach_progress_status(hook, turn_id, progress_events=progress_events, progress_max_chars=progress_max_chars),
-                        surface="turn_status",
-                    ),
-                    surface="turn_status",
-                )
-            if not live.get("last_messages") and hook.get("last_messages"):
-                live = _merge_turn_messages(live, hook, source="app_server+hook_history")
-        if kb is not None:
-            if _fallback_terminal_should_replace_live(live, kb):
-                kb["source"] = "storage+kb_history"
-                _mark_recovered_terminal_evidence(kb)
-                self._persist_recovered_turn_terminal(turn_id, kb)
-                return self._attach_agent_guidance(
-                    normalize_public_status_payload(
-                        self._attach_progress_status(kb, turn_id, progress_events=progress_events, progress_max_chars=progress_max_chars),
-                        surface="turn_status",
-                    ),
-                    surface="turn_status",
-                )
-            if not live.get("last_messages") and kb.get("last_messages"):
-                live = _merge_turn_messages(live, kb, source="app_server+kb_history")
-        if live_active:
-            live["completion_observed"] = False
-            live["completionObserved"] = False
-        return self._attach_agent_guidance(normalize_public_status_payload(live, surface="turn_status"), surface="turn_status")
+            if status["status"] == "completed" and not status.get("finalMessage"):
+                for candidate in (live, hook, kb):
+                    text = (candidate or {}).get("_rawFinalMessage")
+                    if text:
+                        status["_rawFinalMessage"] = text
+                        status["final_message"] = status["finalMessage"] = _truncate_text(text, message_max_chars)[0]
+                        result = session_result("assistant")
+                        break
+            recovered_output = result["produced"] and not status.get("sessionResult", {}).get("produced")
+            status["sessionResult"] = result
+            if live and (status is not live or recovered_output):
+                self._persist_recovered_turn_terminal(turn_id, status)
+            if status["status"] == "completed" and not result["produced"]:
+                status["status"] = "failed"
+                status["lastError"] = NO_SESSION_RESULT
+        else:
+            status.pop("sessionResult", None)
+            status["completion_observed"] = status["completionObserved"] = False
+            if status["status"] == "completed":
+                status["status"] = "running"
+        # History can be the only copy of a recovered turn. Pass the full
+        # value to the report writer, never through the public status object.
+        history_text = status.pop("_rawFinalMessage", None)
+        if not status.get("last_messages"):
+            for fallback in (hook, kb):
+                if fallback and fallback.get("last_messages"):
+                    status = _merge_turn_messages(status, fallback, source="app_server+" + fallback["source"])
+                    break
+        status = self._attach_progress_status(status, turn_id, progress_events=progress_events, progress_max_chars=progress_max_chars)
+        return self._attach_agent_guidance(normalize_public_status_payload(status, surface="turn_status"), surface="turn_status"), history_text
 
     async def codex_execute_plan(self, args: dict[str, Any]) -> dict[str, Any]:
         if self._should_delegate_compatibility_write("codex_execute_plan", args):
@@ -2343,6 +2366,7 @@ class OperationServiceMixin:
             )
             if result.settled:
                 state["settledAt"] = _now_iso()
+                state["sessionResult"] = session_result(result.result_source)
             self._finish_pi_operation(operation, state, result.status, text=result.text, error=result.error)
         except asyncio.CancelledError:
             self._finish_pi_operation(operation, state, "failed", error="Worker stopped during the Pi turn; it was not retried.")
@@ -2415,6 +2439,7 @@ class OperationServiceMixin:
         thread_id = _optional_string(latest.get("thread_id"))
         is_pi = _operation_request_from_row(latest).get("runner") == "pi_rpc"
         turn_status: dict[str, Any] | None = None
+        history_text = None
         if is_pi:
             pi_state = _safe_json_dict(latest.get("result_json"))
             turn_status = {
@@ -2425,6 +2450,8 @@ class OperationServiceMixin:
                 "updatedAt": latest["updated_at"],
             }
             if pi_state.get("settledAt"):
+                if "sessionResult" in pi_state:
+                    turn_status["sessionResult"] = pi_state["sessionResult"]
                 turn_status["terminalEvidence"] = {
                     "source": "pi_rpc.agent_settled", "observedAt": pi_state["settledAt"], "trusted": True,
                 }
@@ -2435,7 +2462,7 @@ class OperationServiceMixin:
                 turn_status["latestProgressAt"] = progress["observedAt"]
         elif turn_id:
             try:
-                turn_status = self.codex_get_turn_status(
+                turn_status, history_text = self._turn_status_with_history_text(
                     {
                         "turn_id": turn_id,
                         "thread_id": thread_id,
@@ -2586,6 +2613,8 @@ class OperationServiceMixin:
         else:
             response["dedupState"] = {"state": "not_recorded", "deduplicated": False}
         response["turnStatus"] = turn_status
+        if turn_status and "sessionResult" in turn_status and response["status"] in OPERATION_TERMINAL_STATUSES:
+            response["sessionResult"] = turn_status["sessionResult"]
         response["reconciliationState"] = _operation_reconciliation_state(latest, turn_status)
         response["latestMessages"] = (turn_status or {}).get("latestMessages") or (turn_status or {}).get("last_messages") or []
         if turn_status and "progressEvents" in turn_status:
@@ -2605,6 +2634,7 @@ class OperationServiceMixin:
             latest,
             turn_status=turn_status,
             message_max_chars=message_max_chars,
+            history_text=history_text,
         )
         if final_report is not None:
             response["finalReport"] = final_report
@@ -2658,12 +2688,25 @@ class OperationServiceMixin:
             ]
         return self._attach_agent_guidance(normalize_public_status_payload(response, surface="operation_status"), surface="operation_status")
 
+    def _settled_report_text(self, status: dict[str, Any] | None) -> str | None:
+        """Hash and persist actual output, never a poller's shortened preview."""
+        if not status or status.get("status") != "completed":
+            return None
+        preview = _optional_string(status.get("finalMessage")) or _optional_string(status.get("final_message"))
+        if not preview:
+            return None
+        turn = self.storage.get_tracked_turn(status["turnId"])
+        if turn and turn["thread_id"] == status["threadId"]:
+            return _optional_string(assistant_text(turn)) or preview
+        return preview
+
     def _operation_final_report(
         self,
         operation: dict[str, Any],
         *,
         turn_status: dict[str, Any] | None,
         message_max_chars: int,
+        history_text: str | None = None,
     ) -> dict[str, Any] | None:
         request_payload = _operation_request_from_row(operation)
         if _is_plan_mode_operation_request(request_payload):
@@ -2677,10 +2720,10 @@ class OperationServiceMixin:
             stored = None
         output_schema_state = request_payload.get("_output_schema_state") if isinstance(request_payload.get("_output_schema_state"), dict) else None
         schema_hash = _optional_string((output_schema_state or {}).get("schemaHash")) or _optional_string(request_payload.get("output_schema_hash"))
-        final_text = _optional_string((turn_status or {}).get("finalMessage")) or _optional_string((turn_status or {}).get("final_message"))
-        if not _turn_status_has_trusted_terminal_evidence(turn_status):
+        if not _turn_status_has_trusted_terminal_evidence(turn_status) or operation.get("status") != "completed":
             return None
-        if turn_status is not None and str(turn_status.get("status") or "") == "completed" and final_text:
+        final_text = _optional_string(history_text) or self._settled_report_text(turn_status)
+        if final_text:
             report_hash, report_json = _stored_final_report_json(
                 final_text=final_text,
                 thread_id=(turn_status or {}).get("threadId") or operation.get("thread_id"),
@@ -2702,7 +2745,7 @@ class OperationServiceMixin:
                 stored = None
             if stored is not None:
                 return _report_for_status(stored, message_max_chars=message_max_chars)
-        if stored is None:
+        if not stored or stored.get("threadId") != operation.get("thread_id") or stored.get("turnId") != operation.get("turn_id"):
             return None
         return _report_for_status(stored, message_max_chars=message_max_chars)
 
@@ -2733,7 +2776,9 @@ class OperationServiceMixin:
         turn_state = str(turn_status.get("status") or "")
         current_status = str(operation.get("status") or "")
         trusted_terminal = _turn_status_has_trusted_terminal_evidence(turn_status)
-        turn_active = turn_state in TURN_ACTIVE_STATUSES or turn_state in {"starting", "ready"}
+        if current_status in {"failed", "aborted", "cancelled", "canceled", "interrupted"} and operation.get("last_error") != NO_SESSION_RESULT:
+            # A late snapshot cannot undo a recorded runtime failure or cancellation.
+            return operation
         next_status = current_status
         next_phase = str(operation.get("phase") or current_status or "unknown")
         completed_at = operation.get("completed_at")
@@ -2758,7 +2803,9 @@ class OperationServiceMixin:
             next_status = "failed" if turn_state == "failed" else turn_state
             next_phase = next_status
             completed_at = turn_status.get("completedAt") or turn_status.get("completed_at") or completed_at or _now_iso()
-            last_error = turn_status.get("last_error") or last_error
+            last_error = turn_status.get("lastError") or turn_status.get("last_error") or last_error
+            latest_report_hash = None
+            final_report_json = None
         elif turn_state == "unknown_after_app_server_exit" and trusted_terminal:
             next_status = "unknown_after_app_server_exit"
             next_phase = "unknown_after_app_server_exit"
@@ -2819,7 +2866,7 @@ class OperationServiceMixin:
         if not evidence.get("trusted"):
             return
         completed_at = _optional_string(status.get("completedAt")) or _optional_string(status.get("completed_at")) or _optional_string(evidence.get("observedAt"))
-        final_message = _optional_string(status.get("finalMessage")) or _optional_string(status.get("final_message"))
+        final_message = status.get("_rawFinalMessage")
         with suppress(Exception):
             self.storage.update_tracked_turn_status(
                 turn_id,
@@ -2828,6 +2875,7 @@ class OperationServiceMixin:
                 completed_at=completed_at,
                 final_message=final_message,
                 last_assistant_message=final_message,
+                result_source=status["sessionResult"]["source"],
                 clear_last_error=str(status.get("status") or "") == "completed",
             )
 
@@ -2902,7 +2950,7 @@ class OperationServiceMixin:
             for message in self.storage.get_last_tracked_turn_messages(turn_id, last_messages)
             if _optional_string(message.get("text"))
         ]
-        final_message = _truncate_text(turn.get("final_message"), message_max_chars)[0]
+        final_message = _truncate_text(assistant_text(turn), message_max_chars)[0]
         status_value = _turn_status_with_final_message(turn["status"], final_message)
         terminal_evidence = _terminal_evidence_from_status(
             status_value,
@@ -2914,7 +2962,8 @@ class OperationServiceMixin:
         if not completion_observed or status_value != "completed":
             final_message = None
         last_error = visible_turn_last_error(turn)
-        plans = [_plan_row_to_tool(row, message_max_chars) for row in self.storage.get_tracked_turn_plans(turn_id)]
+        raw_plans = self.storage.get_tracked_turn_plans(turn_id)
+        plans = [_plan_row_to_tool(row, message_max_chars) for row in raw_plans]
         latest_plan = _latest_plan(plans)
         result = {
             "ok": True,
@@ -2959,6 +3008,8 @@ class OperationServiceMixin:
             "appServerGeneration": turn.get("process_generation"),
             "stalenessSeconds": _min_staleness([turn.get("updated_at")]),
         }
+        if completion_observed:
+            result["sessionResult"] = tracked_result(turn, raw_plans)
         return self._attach_progress_status(result, turn_id, progress_events=progress_events, progress_max_chars=progress_max_chars)
 
     def _hook_turn_status(
@@ -2975,68 +3026,12 @@ class OperationServiceMixin:
         if hook_uri is None:
             return None
         hook_thread_id = self.catalog.hook_history.thread_id_from_uri(hook_uri)
-        if not hook_thread_id:
+        if not hook_thread_id or (thread_id and thread_id != hook_thread_id):
             return None
         summary = self.catalog.hook_history.parse_thread(hook_thread_id)
-        turn = summary.turns.get(turn_id)
-        if turn is None:
-            return None
-        messages = [
-            {
-                "role": message.role,
-                "created_at": message.created_at,
-                "text": _truncate_text(message.text, message_max_chars)[0],
-            }
-            for message in summary.messages
-            if message.turn_id == turn_id and message.role == "assistant" and _optional_string(message.text)
-        ][-last_messages:]
-        chat = self.catalog.get_chat(summary.thread_id or hook_thread_id)
-        final_message = _truncate_text(turns_last_assistant(summary.messages, turn_id), message_max_chars)[0]
-        terminal_evidence = _terminal_evidence_from_status(
-            turn.status,
-            source="hook_stop",
-            observed_at=turn.completed_at,
-            method="hook_stop",
+        return self._history_turn_status(
+            summary, turn_id, hook_thread_id, source="hook_history", last_messages=last_messages, message_max_chars=message_max_chars,
         )
-        completion_observed = bool(terminal_evidence.get("trusted"))
-        if not completion_observed or turn.status != "completed":
-            final_message = None
-        plans = [_plan_row_to_tool(row, message_max_chars) for row in self.storage.get_tracked_turn_plans(turn_id)]
-        latest_plan = _latest_plan(plans)
-        return {
-            "ok": True,
-            "thread_id": summary.thread_id or hook_thread_id,
-            "threadId": summary.thread_id or hook_thread_id,
-            "turn_id": turn_id,
-            "turnId": turn_id,
-            "chat_id": (chat.chat_id if chat else (summary.thread_id or hook_thread_id)),
-            "chatId": (chat.chat_id if chat else (summary.thread_id or hook_thread_id)),
-            "project_id": chat.project_id if chat else None,
-            "projectId": chat.project_id if chat else None,
-            "status": turn.status,
-            "completion_observed": completion_observed,
-            "completionObserved": completion_observed,
-            "terminalEvidence": terminal_evidence,
-            "started_at": turn.started_at,
-            "startedAt": turn.started_at,
-            "updated_at": turn.completed_at or summary.updated_at,
-            "updatedAt": turn.completed_at or summary.updated_at,
-            "completed_at": turn.completed_at,
-            "completedAt": turn.completed_at,
-            "last_messages": messages,
-            "latestMessages": messages,
-            "hasMore": self.storage.count_hook_messages(turn_id=turn_id) > len(messages),
-            "lastEventSeq": None,
-            "final_message": final_message,
-            "finalMessage": final_message,
-            "plans": plans,
-            "latestPlan": latest_plan,
-            "pending_interactions": [],
-            "pendingInteractions": [],
-            "source": "hook_history",
-            "appServerGeneration": None,
-            "stalenessSeconds": _min_staleness([turn.completed_at, summary.updated_at]),
-        }
 
     def _kb_turn_status(
         self,
@@ -3047,7 +3042,7 @@ class OperationServiceMixin:
         message_max_chars: int,
     ) -> dict[str, Any] | None:
         thread_dir = self.catalog.kb_history.locate_thread_dir(thread_id) if thread_id else None
-        if thread_dir is None:
+        if thread_dir is None and not thread_id:
             matches = list(self.catalog.kb_history.root.glob(f"*/threads/*/{turn_id}.json"))
             if matches:
                 thread_dir = matches[0].parent
@@ -3060,39 +3055,56 @@ class OperationServiceMixin:
             include_command_outputs=False,
             include_reasoning=False,
         )
+        return self._history_turn_status(
+            summary, turn_id, thread_id or thread_dir.name, source="kb_history",
+            last_messages=last_messages, message_max_chars=message_max_chars,
+        )
+
+    def _history_turn_status(
+        self, summary: TranscriptSummary, turn_id: str, thread_id: str, *, source: str, last_messages: int, message_max_chars: int,
+    ) -> dict[str, Any] | None:
         turn = summary.turns.get(turn_id)
-        if turn is None:
+        if turn is None or turn.thread_id != thread_id or summary.thread_id != thread_id:
             return None
+        assistant = [
+            message for message in summary.messages
+            if message.thread_id == thread_id and message.turn_id == turn_id
+            and message.role == "assistant" and _optional_string(message.text)
+        ]
         messages = [
             {
                 "role": message.role,
                 "created_at": message.created_at,
                 "text": _truncate_text(message.text, message_max_chars)[0],
             }
-            for message in summary.messages
-            if message.turn_id == turn_id and message.role == "assistant" and _optional_string(message.text)
-        ][-last_messages:]
-        chat = self.catalog.get_chat(summary.thread_id or thread_dir.name)
-        final_message = messages[-1]["text"] if messages else None
+            for message in assistant[-last_messages:]
+        ]
+        chat = self.catalog.get_chat(thread_id)
+        hook = source == "hook_history"
         terminal_evidence = _terminal_evidence_from_status(
             turn.status,
-            source="transcript_terminal",
+            source="hook_stop" if hook else "transcript_terminal",
             observed_at=turn.completed_at,
-            method="transcript_terminal_record",
+            method="hook_stop" if hook else "transcript_terminal_record",
         )
         completion_observed = bool(terminal_evidence.get("trusted"))
-        if not completion_observed or turn.status != "completed":
-            final_message = None
-        plans = [_plan_row_to_tool(row, message_max_chars) for row in self.storage.get_tracked_turn_plans(turn_id)]
+        final_message = messages[-1]["text"] if messages and completion_observed and turn.status == "completed" else None
+        raw_plans = [row for row in self.storage.get_tracked_turn_plans(turn_id) if row["thread_id"] == thread_id]
+        plans = [_plan_row_to_tool(row, message_max_chars) for row in raw_plans]
         latest_plan = _latest_plan(plans)
+        result = tracked_result({
+            "thread_id": thread_id,
+            "final_message": assistant[-1].text if assistant else None,
+            "result_source": turn.result_source,
+        }, raw_plans)
         return {
             "ok": True,
-            "thread_id": summary.thread_id or thread_dir.name,
-            "threadId": summary.thread_id or thread_dir.name,
+            "thread_id": thread_id,
+            "threadId": thread_id,
             "turn_id": turn_id,
             "turnId": turn_id,
-            "chat_id": (chat.chat_id if chat else (summary.thread_id or thread_dir.name)),
-            "chatId": (chat.chat_id if chat else (summary.thread_id or thread_dir.name)),
+            "chat_id": (chat.chat_id if chat else thread_id),
+            "chatId": (chat.chat_id if chat else thread_id),
             "project_id": chat.project_id if chat else None,
             "projectId": chat.project_id if chat else None,
             "status": turn.status,
@@ -3107,7 +3119,7 @@ class OperationServiceMixin:
             "completedAt": turn.completed_at,
             "last_messages": messages,
             "latestMessages": messages,
-            "hasMore": False,
+            "hasMore": self.storage.count_hook_messages(turn_id=turn_id) > len(messages) if hook else len(assistant) > len(messages),
             "lastEventSeq": None,
             "final_message": final_message,
             "finalMessage": final_message,
@@ -3115,7 +3127,9 @@ class OperationServiceMixin:
             "latestPlan": latest_plan,
             "pending_interactions": [],
             "pendingInteractions": [],
-            "source": "kb_history",
+            "source": source,
+            "sessionResult": result,
+            "_rawFinalMessage": assistant[-1].text if final_message else None,
             "appServerGeneration": None,
             "stalenessSeconds": _min_staleness([turn.completed_at, summary.updated_at]),
         }

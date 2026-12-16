@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .session_result import NO_SESSION_RESULT, has_output, nonblank
+
 
 class PiRpcError(Exception):
     pass
@@ -19,6 +21,7 @@ class PiTurnResult:
     text: str = ""
     error: str | None = None
     settled: bool = False
+    result_source: str | None = None
 
 
 @dataclass(slots=True)
@@ -285,7 +288,9 @@ class PiRpcRunner:
         text = preview = ""
         last_update = float("-inf")
         loop = asyncio.get_running_loop()
-        final_message = False
+        # Only events emitted for this prompt are evidence. The session on
+        # disk and agent_end may include earlier turns, especially on resume.
+        result_source = None
         settled = False
         aborted = False
         error = None
@@ -321,30 +326,42 @@ class PiRpcRunner:
                         if loop.time() - last_update >= 0.25:
                             on_progress(preview)
                             last_update = loop.time()
+                case "tool_execution_end":
+                    if not record.get("isError") and has_output(record.get("result")):
+                        result_source = result_source or "tool"
                 case "message_end":
-                    assistant = record.get("message")
-                    if not isinstance(assistant, dict) or assistant.get("role") != "assistant":
+                    message_end = record.get("message")
+                    if not isinstance(message_end, dict):
                         continue
-                    blocks = assistant.get("content")
+                    if message_end.get("role") == "toolResult" and has_output(message_end):
+                        result_source = result_source or "tool"
+                    if message_end.get("role") != "assistant":
+                        continue
+                    blocks = message_end.get("content")
                     if not isinstance(blocks, list):
                         raise PiRpcError("Pi RPC sent invalid assistant content.")
-                    text = "".join(
+                    response = "".join(
                         block["text"] for block in blocks
                         if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
                     )
-                    final_message = True
-                    stop_reason = assistant.get("stopReason")
-                    detail = assistant.get("errorMessage")
-                    error = (detail[:500] if isinstance(detail, str) and detail else "Pi reported a model error.") if stop_reason == "error" else None
+                    if nonblank(response):
+                        text = response
+                        result_source = "assistant"
+                    stop_reason = message_end.get("stopReason")
+                    if stop_reason == "error":
+                        detail = message_end.get("errorMessage")
+                        error = detail[:500] if nonblank(detail) else "Pi reported a model error."
+                    elif stop_reason == "aborted":
+                        aborted = True
                 case "agent_settled":
                     if not isinstance(record.get("aborted"), bool):
                         raise PiRpcError("Pi RPC sent invalid terminal run state.")
                     settled = True
-                    aborted = record["aborted"]
+                    aborted = aborted or record["aborted"]
         if aborted:
-            return PiTurnResult("interrupted", text, settled=True)
+            return PiTurnResult("interrupted", text, settled=True, result_source=result_source)
         if extension_error or error:
-            return PiTurnResult("failed", text, extension_error or error, settled=True)
-        if not final_message:
-            return PiTurnResult("failed", error="Pi RPC settled without an assistant result.", settled=True)
-        return PiTurnResult("completed", text, settled=True)
+            return PiTurnResult("failed", text, extension_error or error, settled=True, result_source=result_source)
+        if result_source is None:
+            return PiTurnResult("failed", error=NO_SESSION_RESULT, settled=True)
+        return PiTurnResult("completed", text, settled=True, result_source=result_source)

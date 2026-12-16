@@ -802,7 +802,10 @@ class WorkflowServiceMixin:
             else None
         )
         plan_rows = self.storage.get_tracked_turn_plans(plan_turn_id) if plan_turn_id else []
-        if not read_only and plan_turn_id and not plan_rows and str((plan_turn or {}).get("status") or "") == "completed":
+        if (
+            not read_only and plan_turn_id and not plan_rows and not _operation_failed(plan_operation)
+            and (plan_turn or {}).get("status") == "completed"
+        ):
             fallback_plan = self._fallback_plan_text_for_completed_turn(
                 turn_id=plan_turn_id,
                 thread_id=thread_id,
@@ -864,13 +867,6 @@ class WorkflowServiceMixin:
             workflow = self.storage.get_workflow(workflow_id) or workflow
 
         pending_interactions = self._pending_interactions_for_context(thread_id=thread_id, turn_id=None, status="pending", limit=20) if thread_id else []
-        final_report = self._workflow_final_report(
-            workflow,
-            execution_turn=execution_turn,
-            message_max_chars=message_max_chars,
-            read_only=read_only,
-        )
-        workflow = self.storage.get_workflow(workflow_id) or workflow
         phase, status, last_error = _derive_workflow_phase(
             workflow,
             plan_turn=plan_turn,
@@ -880,6 +876,15 @@ class WorkflowServiceMixin:
             plan_operation=plan_operation,
             execution_operation=execution_operation,
         )
+        final_report = None
+        if phase == "completed":
+            final_report = self._workflow_final_report(
+                workflow,
+                execution_turn=execution_turn,
+                message_max_chars=message_max_chars,
+                read_only=read_only,
+            )
+            workflow = self.storage.get_workflow(workflow_id) or workflow
         if (
             workflow_observation.get("recoverableCandidateFound")
             and not execution_turn_id
@@ -892,7 +897,7 @@ class WorkflowServiceMixin:
         now = _now_iso()
         completed_at = workflow.get("completed_at")
         timestamp_source = "workflow_row" if completed_at else None
-        if status in {"completed", "failed", "orphaned_after_app_server_exit"} and not completed_at:
+        if phase in {"completed", "failed", "orphaned_after_app_server_exit"} and not completed_at:
             fallback_candidates = [
                 (execution_operation or {}).get("completedAt") if isinstance(execution_operation, dict) else None,
                 (plan_operation or {}).get("completedAt") if isinstance(plan_operation, dict) else None,
@@ -953,7 +958,7 @@ class WorkflowServiceMixin:
             execution_operation if execution_operation is not None else plan_operation
         )
         next_recommended_action = _workflow_action_with_queue_pressure(
-            _next_workflow_action(phase),
+            _next_workflow_action(phase, has_report=bool(final_report)),
             workflow_operation_queue_state,
         )
         result = {
@@ -989,7 +994,7 @@ class WorkflowServiceMixin:
             "executionClientRequestId": workflow.get("execution_client_request_id"),
             "latestPlanItemId": workflow.get("latest_plan_item_id") or plan_updates.get("latest_plan_item_id"),
             "latestPlanHash": workflow.get("latest_plan_hash") or plan_updates.get("latest_plan_hash"),
-            "latestReportHash": latest_report_hash,
+            "latestReportHash": latest_report_hash if final_report else None,
             "workflowRetryState": _workflow_retry_state(workflow, metadata),
             "planOperation": plan_operation,
             "executionOperation": execution_operation,
@@ -1187,33 +1192,12 @@ class WorkflowServiceMixin:
         max_chars: int,
     ) -> str | None:
         stored_turn = self.storage.get_tracked_turn(turn_id)
-        candidates: list[Any] = [
-            (stored_turn or {}).get("final_message"),
-            (turn_status or {}).get("finalMessage"),
-            (turn_status or {}).get("final_message"),
-        ]
-        for message in (turn_status or {}).get("latestMessages") or (turn_status or {}).get("last_messages") or []:
-            if isinstance(message, dict) and message.get("role") == "assistant":
-                candidates.append(message.get("text"))
-        if thread_id:
-            try:
-                chat = self.codex_get_chat(
-                    {
-                        "chat_id": thread_id,
-                        "message_limit": 20,
-                        "message_max_chars": max(4000, min(max_chars, 50_000)),
-                    }
-                )
-            except Exception:
-                chat = {}
-            for message in chat.get("messages") or []:
-                if isinstance(message, dict) and message.get("role") == "assistant":
-                    candidates.append(message.get("text"))
-        for candidate in reversed(candidates):
-            text = _optional_string(candidate)
-            if text:
-                return _truncate_text(text, max_chars)[0]
-        return None
+        if stored_turn and thread_id and stored_turn["thread_id"] != thread_id:
+            return None
+        # Thread history and progress previews may belong to a different
+        # attempt. Only the settled turn's assistant output can be a fallback.
+        text = _optional_string((stored_turn or {}).get("final_message")) or _optional_string((turn_status or {}).get("finalMessage"))
+        return _truncate_text(text, max_chars)[0] if text else None
 
     def _workflow_final_report(
         self,
@@ -1237,8 +1221,8 @@ class WorkflowServiceMixin:
         request_payload = _operation_request_from_row(execution_operation) if execution_operation is not None else {}
         output_schema_state = request_payload.get("_output_schema_state") if isinstance(request_payload.get("_output_schema_state"), dict) else None
         schema_hash = _optional_string((output_schema_state or {}).get("schemaHash")) or _optional_string(request_payload.get("output_schema_hash"))
-        final_text = _optional_string((execution_turn or {}).get("finalMessage")) or _optional_string((execution_turn or {}).get("final_message"))
-        if execution_turn is not None and str(execution_turn.get("status") or "") == "completed" and final_text:
+        final_text = self._settled_report_text(execution_turn)
+        if final_text:
             report_hash, report_json = _stored_final_report_json(
                 final_text=final_text,
                 thread_id=execution_turn.get("threadId") or workflow.get("thread_id"),
@@ -1260,7 +1244,10 @@ class WorkflowServiceMixin:
             if stored is not None:
                 return _report_for_status(stored, message_max_chars=message_max_chars)
 
-        if stored is None:
+        if (
+            not stored or not execution_turn or execution_turn.get("status") != "completed"
+            or stored.get("turnId") != execution_turn.get("turnId") or stored.get("threadId") != execution_turn.get("threadId")
+        ):
             return None
         return _report_for_status(stored, message_max_chars=message_max_chars)
 

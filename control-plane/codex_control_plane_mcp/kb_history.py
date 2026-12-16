@@ -101,7 +101,7 @@ class KbHistoryReader:
                 turn_id=turn_id,
                 thread_id=thread_id,
                 started_at=turn_created_at,
-                completed_at=turn_updated_at if status == "completed" else None,
+                completed_at=turn_updated_at if status in {"completed", "failed", "aborted", "interrupted"} else None,
                 status=status,
                 model=str(environment.get("model") or "") or None,
                 approval_policy=str(environment.get("permission_mode") or "") or None,
@@ -112,7 +112,15 @@ class KbHistoryReader:
 
             raw_messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
             for raw_message in sorted((item for item in raw_messages if isinstance(item, dict)), key=_message_sort_key):
+                if raw_message.get("turn_id", turn_id) != turn_id or raw_message.get("thread_id", thread_id) != thread_id:
+                    continue
                 role = _message_role(raw_message.get("role"))
+                if (
+                    role == "tool" and raw_message.get("type") in {"tool_result", "tool_output"}
+                    and isinstance(raw_message.get("text"), str) and raw_message["text"].strip()
+                    and not raw_message.get("isError")
+                ):
+                    turn.result_source = "tool"
                 if not _include_role(
                     role,
                     include_tool_calls=include_tool_calls,

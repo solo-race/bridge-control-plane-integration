@@ -12,12 +12,14 @@ from .config import path_key
 from .pending_interactions import interaction_row_to_tool
 from .statuses import TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES, TURN_TERMINAL_STATUSES
 from .plan_quality import classify_plan_artifact, plan_quality_payload
+from .session_result import assistant_text, execution_output_source, keep_settled_turn, nonblank, tracked_result
 from .storage import McpStorage
 
 
 ACTIVE_STATUSES = TURN_ACTIVE_STATUSES
 COMPLETION_OBSERVED_STATUSES = TURN_COMPLETION_OBSERVED_STATUSES
 TERMINAL_STATUSES = TURN_TERMINAL_STATUSES
+FAILURE_STATUSES = COMPLETION_OBSERVED_STATUSES - {"completed"}
 DEFAULT_HOOK_JOURNAL_TEXT_LIMIT = 20_000
 DEFAULT_PROGRESS_TEXT_LIMIT = 20_000
 WAITING_FOR_CLIENT_ERROR = "Waiting for MCP client response."
@@ -82,6 +84,8 @@ class TurnTracker:
         process_generation: int | None = None,
     ) -> dict[str, Any]:
         current = self.storage.get_tracked_turn(turn_id)
+        if current and current["thread_id"] != thread_id:
+            raise ValueError("Turn is already bound to another thread.")
         effective_status = str((current or {}).get("status") or status)
         if effective_status not in TERMINAL_STATUSES:
             effective_status = status
@@ -150,8 +154,17 @@ class TurnTracker:
             return
 
         current = self.storage.get_tracked_turn(turn_id)
+        if current and current["thread_id"] != thread_id:
+            return
+        params = _payload_params(payload)
+        for nested in (params.get("turn"), params.get("item")):
+            if isinstance(nested, dict) and (
+                nested.get("threadId", thread_id) != thread_id or nested.get("turnId", turn_id) != turn_id
+            ):
+                return
+        if isinstance(params.get("turn"), dict) and params["turn"].get("id", turn_id) != turn_id:
+            return
         if current is None:
-            params = _payload_params(payload)
             raw_turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
             self.storage.upsert_tracked_turn(
                 {
@@ -172,13 +185,17 @@ class TurnTracker:
             )
             current = self.storage.get_tracked_turn(turn_id)
 
-        self._record_plan_event(payload, thread_id=thread_id, turn_id=turn_id, received_at=received_at)
+        # An unrecognized lifecycle id may be shown as progress on the active
+        # thread, but cannot supply the active attempt's delivery evidence.
+        attributed = payload_turn_id == turn_id
+        if attributed:
+            self._record_plan_event(payload, thread_id=thread_id, turn_id=turn_id, received_at=received_at)
         self._record_progress_event(payload, thread_id=thread_id, turn_id=turn_id, received_at=received_at)
 
         message = _assistant_message(payload, turn_id=turn_id, thread_id=thread_id, received_at=received_at)
         if message is not None:
-            inserted = self.storage.record_tracked_turn_message(message)
-            if inserted:
+            inserted = self.storage.record_tracked_turn_message(message, attributed=attributed)
+            if inserted and attributed:
                 self._mirror_assistant_message(message, received_at=received_at)
             if inserted:
                 current_status = str((current or {}).get("status") or "")
@@ -193,15 +210,18 @@ class TurnTracker:
         status = _event_status(payload)
         if status:
             current_after_message = self.storage.get_tracked_turn(turn_id) or current or {}
-            final_message = None
+            if keep_settled_turn(current_after_message, status):
+                return
+            final_message = result_source = None
             if status in TERMINAL_STATUSES:
-                final_message = (
-                    message["text"]
-                    if message is not None
-                    else str(current_after_message.get("last_assistant_message") or "")
-                )
-                final_message = final_message if final_message.strip() else None
-            failure_status = status in {"failed", "aborted", "cancelled", "canceled"}
+                if not attributed:
+                    return
+                raw_turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+                if status == "completed" and (raw_turn.get("error") or params.get("error")):
+                    status = "failed"
+                final_message, result_source = self._record_turn_items(raw_turn, thread_id, turn_id, status, received_at)
+                final_message = final_message or current_after_message.get("last_assistant_message")
+            failure_status = status in FAILURE_STATUSES
             last_error = _event_error(payload) if failure_status else None
             self.storage.update_tracked_turn_status(
                 turn_id,
@@ -209,7 +229,8 @@ class TurnTracker:
                 updated_at=received_at,
                 completed_at=received_at if status in TERMINAL_STATUSES else None,
                 final_message=final_message,
-                last_assistant_message=(message["text"] if message is not None else None),
+                last_assistant_message=final_message,
+                result_source=result_source,
                 last_error=last_error,
                 clear_last_error=status in TERMINAL_STATUSES and not failure_status,
             )
@@ -247,10 +268,19 @@ class TurnTracker:
             if not isinstance(raw_turn, dict):
                 continue
             turn_id = str(raw_turn.get("id") or raw_turn.get("turnId") or "")
-            if not turn_id:
+            if not turn_id or raw_turn.get("threadId", thread_id) != thread_id or raw_turn.get("turnId", turn_id) != turn_id:
                 continue
             status = _normalize_status(raw_turn.get("status") or "unknown")
-            current = self.storage.get_tracked_turn(turn_id)
+            if status == "completed" and raw_turn.get("error"):
+                status = "failed"
+            current = self.storage.get_tracked_turn(turn_id) or {}
+            if current and current["thread_id"] != thread_id:
+                continue
+            if keep_settled_turn(current, status):
+                continue
+            assistant, result_source = self._record_turn_items(raw_turn, thread_id, turn_id, status, received_at)
+            last_assistant = assistant or current.get("last_assistant_message")
+            final_message = last_assistant if status == "completed" else current.get("final_message")
             self.storage.upsert_tracked_turn(
                 {
                     "turn_id": turn_id,
@@ -263,8 +293,9 @@ class TurnTracker:
                     "updated_at": received_at,
                     "completed_at": _ms_to_iso(raw_turn.get("completedAt")) or (current or {}).get("completed_at"),
                     "first_message_at": (current or {}).get("first_message_at"),
-                    "final_message": (current or {}).get("final_message"),
-                    "last_assistant_message": (current or {}).get("last_assistant_message"),
+                    "final_message": final_message,
+                    "last_assistant_message": last_assistant,
+                    "result_source": result_source,
                     "last_error": _snapshot_turn_error(raw_turn) or (current or {}).get("last_error"),
                     "clear_last_error": status in TERMINAL_STATUSES and _snapshot_turn_error(raw_turn) is None,
                     "source": "app_server",
@@ -280,34 +311,53 @@ class TurnTracker:
                 status=status,
                 updated_at=received_at,
                 completed_at=_ms_to_iso(raw_turn.get("completedAt")) or (current or {}).get("completed_at"),
-                final_message=(current or {}).get("final_message"),
+                final_message=final_message,
                 last_error=_snapshot_turn_error(raw_turn) or (current or {}).get("last_error"),
                 clear_last_error=status in TERMINAL_STATUSES and _snapshot_turn_error(raw_turn) is None,
             )
-            items = raw_turn.get("items")
-            if not isinstance(items, list):
+
+    def _record_turn_items(
+        self, raw_turn: dict[str, Any], thread_id: str, turn_id: str, status: str, received_at: str,
+    ) -> tuple[str | None, str | None]:
+        """Snapshots and terminal notifications can be the only copy of an item."""
+        items = raw_turn.get("items")
+        assistant = result_source = None
+        if not isinstance(items, list):
+            return None, None
+        for raw_item in items:
+            if not isinstance(raw_item, dict):
                 continue
-            for raw_item in items:
-                if not isinstance(raw_item, dict) or raw_item.get("type") != "plan":
-                    continue
-                text = raw_item.get("text")
-                if not isinstance(text, str):
-                    continue
-                item_id = str(raw_item.get("id") or f"{turn_id}-plan")
-                self.storage.upsert_tracked_plan_item(
-                    {
-                        "item_id": item_id,
-                        "turn_id": turn_id,
-                        "thread_id": thread_id,
-                        "status": "completed" if status in TERMINAL_STATUSES else "in_progress",
-                        "text": text,
-                        "created_at": _ms_to_iso(raw_turn.get("startedAt")) or received_at,
-                        "updated_at": received_at,
-                        "completed_at": _ms_to_iso(raw_turn.get("completedAt")) if status in TERMINAL_STATUSES else None,
-                        "sequence": 0,
-                        "payload_json": json.dumps(raw_item, ensure_ascii=False),
-                    }
-                )
+            if raw_item.get("turnId", turn_id) != turn_id or raw_item.get("threadId", thread_id) != thread_id:
+                continue
+            if _normalize_status(raw_item.get("status")) in FAILURE_STATUSES | ACTIVE_STATUSES:
+                continue
+            if status in TERMINAL_STATUSES or raw_item.get("status") == "completed":
+                result_source = execution_output_source(raw_item) or result_source
+            text = raw_item.get("text")
+            if not nonblank(text):
+                continue
+            if raw_item.get("type") in {"agentMessage", "assistantMessage"} and (
+                status in TERMINAL_STATUSES or raw_item.get("status") == "completed"
+            ):
+                assistant = text
+            if raw_item.get("type") != "plan":
+                continue
+            item_id = str(raw_item.get("id") or f"{turn_id}-plan")
+            self.storage.upsert_tracked_plan_item(
+                {
+                    "item_id": item_id,
+                    "turn_id": turn_id,
+                    "thread_id": thread_id,
+                    "status": "completed" if status in TERMINAL_STATUSES else "in_progress",
+                    "text": text,
+                    "created_at": _ms_to_iso(raw_turn.get("startedAt")) or received_at,
+                    "updated_at": received_at,
+                    "completed_at": _ms_to_iso(raw_turn.get("completedAt")) if status in TERMINAL_STATUSES else None,
+                    "sequence": 0,
+                    "payload_json": json.dumps(raw_item, ensure_ascii=False),
+                }
+            )
+        return assistant, result_source
 
     async def wait_first_message(self, turn_id: str, timeout_seconds: int) -> tuple[dict[str, Any] | None, bool]:
         messages = self.storage.get_last_tracked_turn_messages(turn_id, 1)
@@ -349,18 +399,19 @@ class TurnTracker:
             for message in self.storage.get_last_tracked_turn_messages(turn_id, last_messages)
         ]
         message_count = self.storage.count_tracked_turn_messages(turn_id)
-        final_message = _truncate(turn.get("final_message"), message_max_chars)
+        final_message = _truncate(assistant_text(turn), message_max_chars)
         status = _status_with_final_message(turn["status"], final_message)
         completion_observed = status in COMPLETION_OBSERVED_STATUSES
         terminal_evidence = _terminal_evidence(turn, status)
-        if not terminal_evidence.get("trusted"):
+        if not terminal_evidence.get("trusted") or status != "completed":
             final_message = None
         last_error = visible_turn_last_error(turn)
         pending_interactions = [
             interaction_row_to_tool(row)
             for row in self.storage.list_pending_interactions(turn_id=turn_id, status="pending", limit=20)
         ]
-        plans = [_plan_to_tool(row, message_max_chars) for row in self.storage.get_tracked_turn_plans(turn_id)]
+        raw_plans = self.storage.get_tracked_turn_plans(turn_id)
+        plans = [_plan_to_tool(row, message_max_chars) for row in raw_plans]
         latest_plan = plans[-1] if plans else None
         completed_at, completed_corrected = _safe_turn_timestamp(turn.get("completed_at"))
         updated_at, updated_corrected = _safe_turn_timestamp(turn.get("updated_at"))
@@ -403,6 +454,8 @@ class TurnTracker:
             "appServerGeneration": turn.get("process_generation"),
             "stalenessSeconds": _staleness_seconds(turn.get("updated_at")),
         }
+        if terminal_evidence.get("trusted"):
+            result["sessionResult"] = tracked_result(turn, raw_plans)
         result.update(turn_progress_status_fields(self.storage, turn_id, progress_events=progress_events, progress_max_chars=progress_max_chars))
         return result
 
@@ -528,7 +581,7 @@ class TurnTracker:
         text = item.get("text")
         if not isinstance(text, str):
             return
-        completed = method == "item/completed"
+        completed = method == "item/completed" and _normalize_status(item.get("status")) not in FAILURE_STATUSES
         self.storage.upsert_tracked_plan_item(
             {
                 "item_id": str(item.get("id") or params.get("itemId") or f"{turn_id}-plan"),
@@ -548,6 +601,16 @@ class TurnTracker:
         event = _progress_event(payload, thread_id=thread_id, turn_id=turn_id, received_at=received_at, max_chars=self.hook_history_max_text_chars)
         if event is None:
             return
+        if _extract_turn_id(payload) == turn_id:
+            params = _payload_params(payload)
+            method = payload.get("method")
+            item = params.get("item")
+            if method == "turn/diff/updated" and nonblank(params.get("diff")):
+                event["result_source"] = "artifact"
+            elif method == "item/completed" and isinstance(item, dict):
+                event["result_source"] = execution_output_source(item)
+            elif method == "item/commandExecution/completed":
+                event["result_source"] = execution_output_source({**params, "type": "commandExecution"})
         self.storage.record_tracked_turn_progress_event(event)
 
     def _resolve_first_message(self, turn_id: str, message: dict[str, Any] | None) -> None:
@@ -751,7 +814,9 @@ def _assistant_message(payload: dict[str, Any], *, turn_id: str, thread_id: str,
     if item_type not in {"agentMessage", "assistantMessage"}:
         return None
     text = item.get("text")
-    if not isinstance(text, str):
+    if payload.get("method") not in {"item/created", "item/completed"}:
+        return None
+    if not nonblank(text) or _normalize_status(item.get("status")) in FAILURE_STATUSES | ACTIVE_STATUSES:
         return None
     created_at = str(params.get("createdAt") or params.get("created_at") or received_at)
     return {
