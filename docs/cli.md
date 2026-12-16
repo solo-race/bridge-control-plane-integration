@@ -43,6 +43,9 @@ gpt-repo delegate run --sandbox workspace-write 'Correct the typo in the README.
   Worktree selection scopes the queue; it does not sandbox Pi.
 - **Storage** is private to the worktree path under
   `${XDG_STATE_HOME:-$HOME/.local/state}/codex-workspace/<worktree-id>/`.
+  The ID includes the path and filesystem identities of the worktree and its
+  Git directory. Switching branches keeps the queue. Replacing a checkout at
+  the same path starts a separate queue and stops the previous local worker.
   Keep it outside the worktree. Prompts and responses can be sensitive.
   The CLI does not use the Bridge config, remote database or projects registry.
   Your usual Codex home is still used for authentication and Codex sessions.

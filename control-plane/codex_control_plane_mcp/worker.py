@@ -46,6 +46,9 @@ class CentralWorker:
         LOG.info("central worker started worker_id=%s role=%s", self.worker_id, role)
         try:
             while not self._stop.is_set():
+                checkout = self.service.config.local_worktree
+                if checkout is not None and not checkout.is_current():
+                    raise RuntimeError("Local Git worktree changed; stopping the delegation worker.")
                 last_error: str | None = None
                 try:
                     if not self.observe:

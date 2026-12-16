@@ -870,6 +870,8 @@ class OperationServiceMixin:
                     updated_at=_now_iso(),
                     app_server_generation=client.process_generation,
                 )
+            if self.config.bound_projects is not None:
+                self.catalog.require_recorded_project(project_id, project_path)
             result = await client.turn_start(
                 thread_id=thread_id,
                 input_items=_turn_start_input_items(message, args),
@@ -1176,6 +1178,9 @@ class OperationServiceMixin:
                 )
             if args.get("title"):
                 await client.thread_name_set(thread_id, str(args["title"]))
+            # A checkout may have been replaced during asynchronous thread setup.
+            if self.config.bound_projects is not None:
+                self.catalog.require_recorded_project(project_id, cwd)
             result = await client.turn_start(
                 thread_id=thread_id,
                 input_items=_turn_start_input_items(message, args),
@@ -2481,6 +2486,10 @@ class OperationServiceMixin:
         def selected(selection: dict[str, str]) -> None:
             state["prePromptSelection"] = selection
 
+        def before_prompt() -> None:
+            if self.config.bound_projects is not None:
+                self.catalog.require_recorded_project(operation["project_id"], operation["cwd"])
+
         try:
             self.storage.update_operation(operation_id, status="starting_turn", phase="starting_turn", updated_at=_now_iso())
             cwd = self._registered_pi_project_path(operation["project_id"], bound_cwd=operation["cwd"])
@@ -2497,6 +2506,7 @@ class OperationServiceMixin:
                 model_id=payload.get("model_id"),
                 thinking_level=payload.get("thinking_level"),
                 on_selection=selected,
+                before_prompt=before_prompt,
             )
             if result.settled:
                 state["settledAt"] = _now_iso()

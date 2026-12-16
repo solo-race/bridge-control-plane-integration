@@ -6,6 +6,10 @@ import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .local_workspace import LocalWorktree
 
 
 DEFAULT_CODEX_HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
@@ -68,6 +72,7 @@ class ServerConfig:
     max_app_server_pending_requests: int = 8
     pi_binary_path: Path | None = None
     bound_projects: dict[str, Path] | None = field(default=None, init=False)
+    local_worktree: LocalWorktree | None = field(default=None, init=False)
     bridge_project_ids: dict[str, str] | None = field(default=None, init=False)
 
     def bind_projects(self, projects: dict[str, Path]) -> None:

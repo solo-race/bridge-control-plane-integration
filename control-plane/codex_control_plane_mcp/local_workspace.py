@@ -1,8 +1,10 @@
 """Worktree-scoped local execution, independent of all MCP registries."""
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 from .catalog import project_id_for_path
@@ -10,22 +12,52 @@ from .config import ServerConfig, _discover_codex_binary
 from .errors import invalid_argument
 
 
-def current_worktree() -> Path:
+def _checkout_key(root: Path, git_dir: Path) -> str:
+    # HEAD, the index and directory mtimes change during ordinary work. Pin
+    # the directories themselves, including the private Git dir of a linked
+    # worktree, rather than using a branch, commit or path alone.
+    digest = hashlib.sha256(os.fsencode(os.path.normcase(root)))
+    marker = root / ".git"
+    if marker.is_file():
+        digest.update(marker.read_bytes())  # Git may have redirected this worktree.
+    else:
+        git_dir = marker
+    for path in (root, git_dir):
+        info = path.stat()
+        digest.update(f"\0{info.st_dev}:{info.st_ino}:{getattr(info, 'st_birthtime', '')}".encode())
+    return digest.hexdigest()
+
+
+@dataclass(frozen=True)
+class LocalWorktree:
+    root: Path
+    git_dir: Path
+    key: str
+
+    def is_current(self) -> bool:
+        try:
+            return self.key == _checkout_key(self.root, self.git_dir)
+        except OSError:
+            return False
+
+
+def current_worktree() -> LocalWorktree:
     cwd = Path.cwd().resolve()
     # A parent Git process can export GIT_DIR, GIT_WORK_TREE, config overrides, etc.
     # They must not turn a command in one checkout into a grant for another.
     result = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
+        ["git", "rev-parse", "--show-toplevel", "--absolute-git-dir"],
         env={key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
         capture_output=True,
         timeout=10,
     )
-    if result.returncode or not result.stdout:
+    paths = os.fsdecode(result.stdout).splitlines()
+    if result.returncode or len(paths) != 2:
         raise invalid_argument("Run local delegation inside a Git worktree.")
-    root = Path(os.fsdecode(result.stdout).removesuffix("\n")).resolve(strict=True)
+    root, git_dir = (Path(path).resolve(strict=True) for path in paths)
     if not cwd.is_relative_to(root) or not (root / ".git").exists():
         raise invalid_argument("Git did not identify the current workspace.")
-    return root
+    return LocalWorktree(root, git_dir, _checkout_key(root, git_dir))
 
 
 def _absolute_env(name: str) -> Path | None:
@@ -39,10 +71,11 @@ def _absolute_env(name: str) -> Path | None:
 
 
 def local_config(*, execution_mode: str = "client") -> ServerConfig:
-    root = current_worktree()
+    checkout = current_worktree()
+    root = checkout.root
     project_id = project_id_for_path(str(root))
     state_home = _absolute_env("XDG_STATE_HOME") or Path.home() / ".local" / "state"
-    state = (state_home / "codex-workspace" / project_id).resolve()
+    state = (state_home / "codex-workspace" / checkout.key).resolve()
     if state.is_relative_to(root):
         raise invalid_argument("Set XDG_STATE_HOME to an absolute directory outside the worktree.")
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -66,4 +99,5 @@ def local_config(*, execution_mode: str = "client") -> ServerConfig:
         execution_mode=execution_mode,
     )
     config.bind_projects({project_id: root})
+    config.local_worktree = checkout
     return config

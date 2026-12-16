@@ -174,6 +174,46 @@ class BoundOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["threadId"], fake.thread_resume_calls[0]["thread_id"])
         self.assertEqual(str(self.first), fake.turn_start_calls[0]["cwd"])
 
+    async def test_codex_rechecks_binding_after_starting_or_resuming_thread(self) -> None:
+        fake = self.use_fake_server()
+        fake.tracker.register_turn(
+            turn_id="original", thread_id="thread", chat_id="thread",
+            project_id="first", project_path=str(self.first), status="completed",
+        )
+
+        async def revoke(*args, **kwargs):
+            self.config.bind_projects({})
+            return {"threadId": "thread-new"}
+
+        for method, args in (
+            ("thread_start", {"operation_type": "start_chat", "project_id": "first"}),
+            ("thread_resume", {"operation_type": "send_message", "chat_id": "thread"}),
+        ):
+            self.config.bind_projects({"first": self.first})
+            with self.subTest(method=method), patch.object(fake, method, side_effect=revoke) as setup:
+                submitted = self.service.codex_submit_task({**args, "message": method})
+                await self.service._run_operation(submitted["operationId"])
+                setup.assert_awaited_once()
+                self.assertEqual([], fake.turn_start_calls)
+
+    async def test_pi_rechecks_binding_after_session_setup(self) -> None:
+        submitted = self.service.codex_submit_task({
+            "operation_type": "start_chat", "runner": "pi_rpc", "cwd": str(self.first), "message": "start",
+        })
+
+        async def revoke(path):
+            self.config.bind_projects({})
+            return {}
+
+        runner = self.service._pi_runner
+        with patch.object(runner, "_start"), patch.object(runner, "_turn") as send, patch(
+            "codex_control_plane_mcp.pi_rpc._Session.check_idle", side_effect=revoke,
+        ) as setup:
+            await self.service._run_operation(submitted["operationId"])
+            setup.assert_awaited_once()
+            send.assert_not_awaited()
+        self.assertEqual("failed", self.service.storage.get_operation(submitted["operationId"])["status"])
+
     async def test_worker_rechecks_thread_owner_after_queueing(self) -> None:
         fake = self.use_fake_server()
         fake.tracker.register_turn(

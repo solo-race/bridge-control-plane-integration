@@ -429,6 +429,9 @@ class ProjectChatCatalog:
         # directory that may have been replaced by a link since binding.
         if root is None or not root.is_dir() or Path(canonical_existing_path(root)) != root:
             return None
+        checkout = self.config.local_worktree
+        if checkout is not None and (checkout.root != root or not checkout.is_current()):
+            return None
         return Project(
             project_id=project_id,
             name=root.name,

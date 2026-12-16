@@ -111,16 +111,23 @@ class LocalWorkspaceTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, self.env, clear=True))
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
 
-    def test_root_nested_linked_worktree_and_foreign_git_overrides(self) -> None:
-        nested = self.repo / "subdir"
-        nested.mkdir()
-        other = self.root / "linked"
+    def commit(self) -> None:
         subprocess.run(
             ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.org",
              "commit", "--allow-empty", "-qm", "fixture"],
             cwd=self.repo, check=True,
         )
-        subprocess.run(["git", "worktree", "add", "--detach", "-q", str(other)], cwd=self.repo, check=True)
+
+    def linked_worktree(self) -> Path:
+        self.commit()
+        linked = self.root / "linked"
+        subprocess.run(["git", "worktree", "add", "--detach", "-q", str(linked)], cwd=self.repo, check=True)
+        return linked
+
+    def test_root_nested_linked_worktree_and_foreign_git_overrides(self) -> None:
+        nested = self.repo / "subdir"
+        nested.mkdir()
+        other = self.linked_worktree()
         with chdir(other):
             linked = local_config()
         with chdir(self.repo):
@@ -144,6 +151,51 @@ class LocalWorkspaceTests(unittest.TestCase):
             for settings in ({"XDG_STATE_HOME": str(self.repo)}, {"CODEX_MCP_PI_BINARY": "./pi"}):
                 with patch.dict(os.environ, settings), self.assertRaises(CodexMcpError):
                     local_config()
+
+    def test_checkout_keeps_queue_across_commits_but_not_git_directory_replacement(self) -> None:
+        with chdir(self.repo):
+            first = local_config()
+        task = self.cli("submit", "from checkout A", "--sandbox", "workspace-write")["operationId"]
+        self.commit()
+        subprocess.run(["git", "checkout", "-q", "-b", "new-branch"], cwd=self.repo, check=True)
+        self.assertEqual(self.cli("status", task)["status"], "queued")
+        (self.repo / ".git").rename(self.root / "previous-git")
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        self.assertEqual(self.cli("list")["operations"], [])
+        self.assertFalse(self.cli("status", task, code=2)["ok"])
+        # The worker's pre-dispatch check must also reject a stale in-memory binding.
+        catalog = ProjectChatCatalog(first, McpStorage(first.state_db_path))
+        project_id = project_id_for_path(str(self.repo))
+        self.assertIsNone(catalog.get_registered_project(project_id))
+        with self.assertRaises(CodexMcpError):
+            catalog.require_recorded_project(project_id, str(self.repo))
+
+    def test_replacing_a_linked_worktree_does_not_inherit_its_queue(self) -> None:
+        linked = self.linked_worktree()
+        task = self.cli("submit", "linked", "--runner", "pi_rpc", cwd=linked)["operationId"]
+        linked.rename(self.root / "old-linked")
+        subprocess.run(["git", "init", "-q", str(linked)], check=True)
+        self.assertEqual(self.cli("list", cwd=linked)["operations"], [])
+        self.assertFalse(self.cli("wait", task, cwd=linked, code=2)["ok"])
+
+    @unittest.skipIf(os.name == "nt", "Windows locks the running worker's current directory")
+    def test_live_worker_stops_when_its_checkout_is_replaced(self) -> None:
+        active = self.cli("submit", "hold", "--sandbox", "workspace-write")["operationId"]
+        worker = self.start("worker")
+        self.poll("status", active, until=lambda status: status.get("turnId"))
+        # The previous write owns the project lock, so this one must remain queued.
+        queued = self.cli("submit", "from checkout A", "--sandbox", "workspace-write")["operationId"]
+        self.assertEqual(self.cli("status", queued)["status"], "queued")
+        old = self.repo.rename(self.root / "old")
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        stdout, stderr = worker.communicate(timeout=10)
+        self.assertEqual(worker.returncode, 1, (stdout, stderr))
+        self.assertIn("worktree changed", json.loads(stdout)["error"]["message"])
+        self.assertEqual(self.cli("list")["operations"], [])
+        self.assertFalse(self.cli("status", queued, code=2)["ok"])
+        self.repo.rename(self.root / "replacement")
+        old.rename(self.repo)
+        self.assertEqual(self.cli("status", queued)["status"], "queued")
 
     def cli(self, *args, cwd=None, stdin=None, code=0):
         result = subprocess.run(

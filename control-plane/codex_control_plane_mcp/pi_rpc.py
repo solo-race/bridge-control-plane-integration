@@ -196,6 +196,7 @@ class PiRpcRunner:
         on_accepted: Callable[[str], None],
         on_progress: Callable[[str], None],
         on_selection: Callable[[dict[str, str]], None],
+        before_prompt: Callable[[], None],
         provider: str | None = None,
         model_id: str | None = None,
         thinking_level: str | None = None,
@@ -235,6 +236,7 @@ class PiRpcRunner:
                 if session.cancel_requested:
                     result = PiTurnResult("interrupted")
                 else:
+                    before_prompt()
                     result = await self._turn(session, path, operation_id, message, on_accepted, on_progress)
                 # Remember a saved session even if its file disappears during the turn.
                 session.persisted = persisted or path.is_file()
