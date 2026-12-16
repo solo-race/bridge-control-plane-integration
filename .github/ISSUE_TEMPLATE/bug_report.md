@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Report a reproducible MCP/Codex control-plane problem
+about: Report a reproducible Bridge or control-plane problem
 title: "[Bug]: "
 labels: bug
 ---
@@ -14,9 +14,9 @@ labels: bug
 ## Environment
 
 - OS:
-- Python:
+- Module and version:
+- Node.js or Python version:
 - Codex Desktop / Codex CLI version:
-- `codex-control-plane-mcp` version:
 - MCP client:
 
 ## Reproduction
@@ -27,5 +27,5 @@ labels: bug
 
 ## Diagnostics
 
-Attach redacted output from `codex_health_summary` or `codex_collect_diagnostics`.
+For control-plane issues, attach redacted output from `codex_health_summary` or `codex_collect_diagnostics`.
 Do not include secrets, private prompts, API keys, or full transcripts.

@@ -144,9 +144,9 @@ Patchsets, delegation, standalone semantic review, failure diagnosis, code index
 
 ## Queued Delegation Runtime Boundary
 
-Delegation v3 artifacts remain the repository-owned source of truth for task identity, authorization, acceptance criteria, lineage, and review evidence. Queued execution does not move implementation-agent process control into the public MCP server. An optional local runner process consumes eligible queued runs and communicates with an external Codex control plane through a narrow adapter; the external control plane owns Codex operation, thread, turn, queue-slot, and app-server runtime state.
+Delegation v3 artifacts remain the repository-owned source of truth for task identity, authorization, acceptance criteria, lineage, and review evidence. Queued execution does not move implementation-agent process control into the public MCP server. An optional local runner process consumes eligible queued runs and communicates with the [Codex control plane](../../control-plane/README.md) over MCP stdio through a narrow adapter. The control plane owns Codex operation, thread, turn, queue-slot, and app-server runtime state.
 
-The integration is intentionally asymmetric: GPT Repo MCP defines what work is authorized and later verifies repository evidence, while the external runtime decides only how to execute the authorized Codex turn. Runtime status is normalized back into bounded Delegation lifecycle artifacts. Upstream completion alone is not sufficient for GPT Repo completion; strict `RESULT.json` evidence and the existing review path remain authoritative. The external control-plane implementation is neither vendored nor modified by this repository.
+The integration is intentionally asymmetric: GPT Repo MCP defines what work is authorized and later verifies repository evidence, while the external runtime decides only how to execute the authorized Codex turn. Runtime status is normalized back into bounded Delegation lifecycle artifacts. Upstream completion alone is not sufficient for GPT Repo completion; strict `RESULT.json` evidence and the existing review path remain authoritative. The two modules share Git history but build and run independently.
 
 ## Multi-Run Integration Review
 

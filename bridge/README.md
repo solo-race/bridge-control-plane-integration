@@ -2,7 +2,6 @@
 
 **Let ChatGPT work from your repo — safely.**
 
-[![CI](https://github.com/CAHN91/gpt-repo-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/CAHN91/gpt-repo-mcp/actions/workflows/ci.yml)
 ![Node.js >=20](https://img.shields.io/badge/Node.js-%3E%3D20-339933)
 [![License: MIT](https://img.shields.io/badge/License-MIT-111111)](LICENSE)
 ![Writes opt-in](https://img.shields.io/badge/Writes-opt--in-157f53)
@@ -61,10 +60,11 @@ automatic push, or automatic deployment.
 
 ### 1. Install
 
+Start at the workspace root and stay in `bridge/` for the remaining commands.
+
 ```bash
-git clone https://github.com/CAHN91/gpt-repo-mcp.git
-cd gpt-repo-mcp
-pnpm install
+cd bridge
+pnpm install --frozen-lockfile
 pnpm run build
 cp config.example.json config.local.json
 ```
@@ -198,7 +198,7 @@ through the whole loop. Specialist tools for transactional patchsets, work
 continuity, or reviewing externally executed agent work are used only when the
 task benefits from them.
 
-Queued external-agent execution is available through the optional [`run-codex-runner`](docs/SETUP.md#run-the-delegation-runner-daemon) local process. ChatGPT and GPT Repo MCP remain authoritative for task scope and review while that runner hands approved Delegation v3 work to an external Codex control plane. The public MCP server and its tools remain free of implementation-agent process ownership; detailed implementation steps live under `docs/plans/`.
+Queued external-agent execution is available through the optional [`run-codex-runner`](docs/SETUP.md#run-the-delegation-runner-daemon) local process. ChatGPT and GPT Repo MCP remain authoritative for task scope and review while that runner hands approved Delegation v3 work to the [Codex control plane](../control-plane/README.md) over MCP stdio. The public MCP server and its tools remain free of implementation-agent process ownership; detailed implementation steps live under `docs/plans/`.
 
 You normally do not need to select tools by name. The connector describes each
 tool to ChatGPT, and the server checks every request independently. See

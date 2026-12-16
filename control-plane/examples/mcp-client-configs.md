@@ -82,9 +82,9 @@ changes.
     "codex-control-plane-mcp": {
       "command": "py",
       "args": ["-m", "codex_control_plane_mcp.server"],
-      "cwd": "C:\\Users\\you\\Projects\\codex-control-plane-mcp",
+      "cwd": "C:\\Users\\you\\Projects\\codex-workspace\\control-plane",
       "env": {
-        "CODEX_CONTROL_PLANE_MCP_CONFIG": "C:\\Users\\you\\Projects\\codex-control-plane-mcp\\examples\\codex-control-plane-mcp.config.json",
+        "CODEX_CONTROL_PLANE_MCP_CONFIG": "C:\\Users\\you\\Projects\\codex-workspace\\control-plane\\examples\\codex-control-plane-mcp.config.json",
         "PYTHONUTF8": "1",
         "PYTHONIOENCODING": "utf-8"
       }
@@ -130,7 +130,7 @@ Client config:
       "args": [],
       "env": {
         "CODEX_MCP_EXECUTION_MODE": "client",
-        "CODEX_MCP_STATE_DB": "C:\\Users\\you\\Projects\\codex-control-plane-mcp\\state\\codex-mcp-state.sqlite3",
+        "CODEX_MCP_STATE_DB": "C:\\Users\\you\\Projects\\codex-workspace\\control-plane\\state\\codex-mcp-state.sqlite3",
         "CODEX_PROJECTS_ROOT": "C:\\Users\\you\\Projects",
         "CODEX_ALLOWED_ROOTS": "C:\\Users\\you\\Projects",
         "PYTHONUTF8": "1",
@@ -145,9 +145,9 @@ Worker command:
 
 ```powershell
 $env:CODEX_MCP_EXECUTION_MODE = "worker"
-$env:CODEX_MCP_STATE_DB = "C:\\Users\\you\\Projects\\codex-control-plane-mcp\\state\\codex-mcp-state.sqlite3"
-$env:CODEX_PROJECTS_ROOT = "C:\\Users\\you\\Projects"
-$env:CODEX_ALLOWED_ROOTS = "C:\\Users\\you\\Projects"
+$env:CODEX_MCP_STATE_DB = "C:\Users\you\Projects\codex-workspace\control-plane\state\codex-mcp-state.sqlite3"
+$env:CODEX_PROJECTS_ROOT = "C:\Users\you\Projects"
+$env:CODEX_ALLOWED_ROOTS = "C:\Users\you\Projects"
 codex-control-plane-mcp-worker
 ```
 

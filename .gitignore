@@ -1,0 +1,12 @@
+# Local files created when working from the workspace root
+/.env
+/.env.*
+/.codex/
+/.chatgpt/
+/.vscode/
+/.idea/
+/.DS_Store
+/node_modules/
+/.venv/
+/state/
+/logs/

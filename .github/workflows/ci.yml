@@ -5,7 +5,37 @@ on:
   push:
     branches: [main]
 
+defaults:
+  run:
+    working-directory: control-plane
+
 jobs:
+  bridge:
+    name: Bridge / Node.js 24
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bridge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run typecheck
+      - run: pnpm run lint
+      - run: pnpm test --maxWorkers=3 --testTimeout=30000
+      - run: pnpm run build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Check Bridge against the local control plane
+        run: |
+          python -m venv ../control-plane/.venv
+          ../control-plane/.venv/bin/python -m pip install ../control-plane
+          node --import tsx scripts/smoke-control-plane.mjs
+
   test:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}

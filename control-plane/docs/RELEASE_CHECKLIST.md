@@ -4,7 +4,8 @@ Use this checklist before tagging a public release or pushing a public snapshot.
 
 ## Public hygiene
 
-Run before release:
+Run these checks from the `control-plane/` module directory. The public
+snapshot must not include the sibling Bridge module.
 
 ```powershell
 git status --short --ignored
@@ -26,7 +27,7 @@ history.
 
 ## Automated checks
 
-Run from the repository root:
+Run from `control-plane/`:
 
 ```powershell
 python -m pytest -q

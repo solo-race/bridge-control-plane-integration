@@ -2,6 +2,8 @@
 
 ## Setup
 
+Run these commands from the workspace’s `bridge/` directory.
+
 ```bash
 pnpm install
 cp config.example.json config.local.json

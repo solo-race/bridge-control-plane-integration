@@ -1,4 +1,4 @@
-name: Publish to MCP Registry
+name: Publish control plane to MCP Registry
 
 on:
   workflow_dispatch:
@@ -6,6 +6,10 @@ on:
 permissions:
   contents: read
   id-token: write
+
+defaults:
+  run:
+    working-directory: control-plane
 
 jobs:
   publish:
@@ -26,5 +30,5 @@ jobs:
       - name: Authenticate to MCP Registry
         run: ./mcp-publisher login github-oidc
 
-      - name: Publish to MCP Registry
+      - name: Publish control plane to MCP Registry
         run: ./mcp-publisher publish

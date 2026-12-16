@@ -130,11 +130,10 @@ uvx codex-control-plane-mcp
 python -m pip install "codex-control-plane-mcp @ git+https://github.com/aresyn/codex-control-plane-mcp.git"
 ```
 
-Для локальной разработки:
+Для локальной разработки начните в корне репозитория Codex Workspace:
 
 ```powershell
-git clone https://github.com/aresyn/codex-control-plane-mcp.git
-cd codex-control-plane-mcp
+cd control-plane
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -e ".[dev]"

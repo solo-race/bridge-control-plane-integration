@@ -4,9 +4,10 @@ Thanks for helping improve `codex-control-plane-mcp`.
 
 ## Development setup
 
+From the root of the Codex workspace:
+
 ```powershell
-git clone https://github.com/aresyn/codex-control-plane-mcp.git
-cd codex-control-plane-mcp
+cd control-plane
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -e ".[dev]"

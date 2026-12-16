@@ -59,10 +59,11 @@ After ngrok is installed and connected to your account, use the normal quickstar
 
 ## Install
 
+Start at the workspace root and stay in `bridge/` for the remaining commands.
+
 ```bash
-git clone https://github.com/CAHN91/gpt-repo-mcp.git
-cd gpt-repo-mcp
-pnpm install
+cd bridge
+pnpm install --frozen-lockfile
 ```
 
 ## Build
@@ -73,7 +74,7 @@ and runner entrypoints.
 
 ### Install the CLI from a local archive
 
-From the checkout, run `pnpm pack` after installing dependencies. Packing runs
+From `bridge/`, run `pnpm pack` after installing dependencies. Packing runs
 the build so the archive includes the CLI entrypoints. Install it in the
 project that will call the CLI, for example:
 
@@ -448,10 +449,10 @@ systemd could not manage the units, not that the runner configuration failed.
    Keep this file owner-readable only (`chmod 600`).
 3. Stop any previously started foreground worker/runner after their current
    work is finished. Run `node scripts/plane.mjs install /absolute/path/to/runtime.env`
-   once from the checked-out repository. The worker must be on PATH (or set
+   once from `bridge/`. The worker must be on PATH (or set
    `GPT_REPO_PLANE_WORKER` to its installed absolute executable path).
-   The config comes from `GPT_REPO_CONFIG`, its legacy alias, or the checkout's
-   `config.local.json`. The installer links `~/.local/bin/plane`; ensure that
+   The config comes from `GPT_REPO_CONFIG`, its legacy alias, or
+   `bridge/config.local.json`. The installer links `~/.local/bin/plane`; ensure that
    directory is on your shell PATH. The service uses the Node executable and
    PATH captured at install time (unless the environment file overrides PATH);
    it does not source interactive shell startup files.
