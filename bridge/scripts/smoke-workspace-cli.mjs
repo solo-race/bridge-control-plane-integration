@@ -3,33 +3,35 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import process from "node:process";
-import { URL } from "node:url";
+import { fileURLToPath, URL } from "node:url";
 import manifest from "../package.json" with { type: "json" };
 
 const home = await realpath(await mkdtemp(join(tmpdir(), "gpt-repo-cli-")));
-const cli = join(home, "gpt-repo");
+const cli = fileURLToPath(new URL("../../gpt-repo", import.meta.url));
+const installed = join(home, "installed-gpt-repo");
 const repo = join(home, "main worktree");
 const nested = join(repo, "src");
 const linked = join(home, "linked");
 const runtime = join(home, "fixture");
 const config = join(home, "bridge.json");
 const env = {
-  PATH: process.env.PATH, HOME: home, XDG_STATE_HOME: join(home, "state"),
+  PATH: home + delimiter + process.env.PATH, HOME: home, XDG_STATE_HOME: join(home, "state"),
   GPT_REPO_CONFIG: config, CODEX_MCP_STATE_DB: join(home, "remote.sqlite"),
   CODEX_BINARY_PATH: runtime, CODEX_MCP_PI_BINARY: runtime
 };
 
-function run(cwd, args, input = "", code = 0) {
-  const result = spawnSync(cli, args, { cwd, env, input, encoding: "utf8", timeout: 30_000 });
+function run(cwd, args, input = "", code = 0, executable = cli) {
+  const result = spawnSync(executable, args, { cwd, env, input, encoding: "utf8", timeout: 30_000 });
   if (result.error) throw result.error;
   assert.equal(result.status, code, `${args.join(" ")}: ${result.stderr}\n${result.stdout}`);
   return result.stdout;
 }
 
 try {
-  await symlink(new URL("../" + manifest.bin["gpt-repo"], import.meta.url), cli);
+  await symlink(new URL("../" + manifest.bin["gpt-repo"], import.meta.url), installed);
+  await symlink(cli, join(home, "gpt-repo"));
   const source = await readFile(new URL("../../control-plane/tests/fixtures/local_runtime.py", import.meta.url), "utf8");
   await writeFile(runtime, "#!/usr/bin/env python3\n" + source, { mode: 0o700 });
   await mkdir(nested, { recursive: true });
@@ -38,12 +40,12 @@ try {
   git("-c", "user.name=fixture", "-c", "user.email=fixture@example.org", "commit", "--allow-empty", "-qm", "base");
   git("worktree", "add", "--detach", "-q", linked);
 
-  for (const [cwd, root, other, runner, prefix] of [
-    [nested, repo, linked, "codex_app_server", "readOnly"],
-    [linked, linked, repo, "pi_rpc", "Pi"]
+  for (const [cwd, root, other, runner, prefix, executable] of [
+    [nested, repo, linked, "codex_app_server", "readOnly", "gpt-repo"],
+    [linked, linked, repo, "pi_rpc", "Pi", installed]
   ]) {
     const args = ["delegate", "run", "-", "--runner", runner, "--timeout", "15"];
-    const delivered = JSON.parse(run(cwd, args, "plain text"));
+    const delivered = JSON.parse(run(cwd, args, "plain text", 0, executable));
     assert.equal(delivered.status, "completed");
     assert.equal(delivered.result, prefix + ": plain text");
     assert.equal(delivered.sessionResult.produced, true);

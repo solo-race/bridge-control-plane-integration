@@ -1,7 +1,8 @@
 # Using `gpt-repo`
 
-Use the [checkout setup](../README.md#start-from-a-checkout) first. In each
-terminal, define the shortcut or use the absolute Node entrypoint. Run
+Use the [checkout setup](../README.md#start-from-a-checkout) first. Run the
+launcher as `./gpt-repo` at the workspace root, by its absolute path from
+another checkout, or by name when the launcher is on your `PATH`. Run
 `gpt-repo --help` for the command groups and `gpt-repo delegate run --help`
 for backend options.
 
@@ -17,10 +18,11 @@ Pop-Location
 Push-Location control-plane
 uv sync --frozen --extra dev
 Pop-Location
-$GPT_REPO_CLI = (Resolve-Path bridge/dist/cli/connect-gpt.js).Path
-function gpt-repo { node $GPT_REPO_CLI @args }
-gpt-repo --help
+node .\gpt-repo --help
 ```
+
+From another worktree, use `node C:\path\to\codex-workspace\gpt-repo` in
+place of `gpt-repo` in the examples below.
 
 ## Local delegation
 

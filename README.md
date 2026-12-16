@@ -15,20 +15,19 @@ keeps the two implementations and their responsibilities separate.
 ## Start from a checkout
 
 You need Git, Node.js 24 with Corepack, Python 3.11+ and uv. From the workspace
-root, build both modules and define a Bash shortcut for this shell. No global
-install, configuration file or service is needed.
+root, build both modules and run the launcher. No global install, configuration
+file or service is needed for local delegation.
 
 ```bash
 (cd bridge && corepack pnpm install --frozen-lockfile && corepack pnpm run build)
 (cd control-plane && uv sync --frozen --extra dev)
-GPT_REPO_CLI="$PWD/bridge/dist/cli/connect-gpt.js"
-gpt-repo() { node "$GPT_REPO_CLI" "$@"; }
-gpt-repo --help
+./gpt-repo --help
 ```
 
-The shortcut uses an absolute path so you can change directories. In another
-shell, call `node /absolute/path/to/bridge/dist/cli/connect-gpt.js` in place of
-`gpt-repo`, or [set up the shortcut in PowerShell](docs/cli.md#powershell).
+From another worktree, use `/path/to/codex-workspace/gpt-repo` in place of
+`gpt-repo`. To run the examples by name, use `export PATH="$PWD:$PATH"`
+from the workspace root in your current shell. On Windows, use
+[`node .\gpt-repo` in PowerShell](docs/cli.md#powershell).
 
 ## Run a local task
 
