@@ -23,6 +23,30 @@ describe("result envelope", () => {
     expect(result.structuredContent.error.message).not.toContain("sk-secret");
   });
 
+  test("redacts Unix and Windows paths without altering URLs", () => {
+    const url = "https://example.org/root/docs/C:/example?next=/root/docs";
+    const result = createErrorEnvelope(new Error(
+      `Open '/root/Private Files/config.json', C:/missing/config.json or "D:\\My Work\\config.json". See ${url}`
+    ));
+
+    expect(result.structuredContent.error.message).toBe(
+      `Open '[REDACTED_PATH]', [REDACTED_PATH] or "[REDACTED_PATH]". See ${url}`
+    );
+    expect(result.content[0]?.text).toBe(`INTERNAL_ERROR: ${result.structuredContent.error.message}`);
+  });
+
+  test("redacts a drive path resolved relative to a POSIX checkout", () => {
+    const result = createErrorEnvelope(new Error("open '/mnt/work space/bridge/C:/missing/config.json'"));
+    expect(result.structuredContent.error.message).toBe("open '[REDACTED_PATH]'");
+  });
+
+  test("bounds the public error message after redaction", () => {
+    const result = createErrorEnvelope(new Error(`/root/config.json ${"x".repeat(10_000)}`));
+    expect(result.structuredContent.error.message).toMatch(/^\[REDACTED_PATH\] x+/);
+    expect(result.structuredContent.error.message.length).toBeLessThanOrEqual(2_000);
+    expect(result.content[0]?.text).toBe(`INTERNAL_ERROR: ${result.structuredContent.error.message}`);
+  });
+
   test("exposes only safe allowlisted diagnostics in errors", () => {
     const result = createErrorEnvelope(new RepoReaderError("WRITE_FIND_NOT_FOUND", "find text was not found in src/c.ts.", {
       diagnostics: {

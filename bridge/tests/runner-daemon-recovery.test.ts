@@ -351,10 +351,6 @@ describe("runner daemon bounded recovery", () => {
     expect(failed).toMatchObject({ status: "failed" });
     expect(failed.revision).toBe(running.revision + 1);
     expect(failed.completed_at).not.toBeNull();
-    // Exactly one terminal event, and its only payload is the bounded code.
-    const failedEvents = (await readEvents(fixture, runId)).filter((event) => event.event_type === "failed");
-    expect(failedEvents).toHaveLength(1);
-    expect(failedEvents[0]!.summary).toBe(RUNNER_RECOVERY_EXHAUSTED);
 
     // The decision is published through the bounded warning channel, and the
     // binding plus the episode stay exactly as they were: the upstream
@@ -382,6 +378,10 @@ describe("runner daemon bounded recovery", () => {
     second.daemon.requestStop("requested");
     await second.result;
 
+    // The status is written before its event. Read the completed event log after shutdown.
+    const failedEvents = (await readEvents(fixture, runId)).filter((event) => event.event_type === "failed");
+    expect(failedEvents).toHaveLength(1);
+    expect(failedEvents[0]!.summary).toBe(RUNNER_RECOVERY_EXHAUSTED);
     expect(await submitIdentities(fixture)).toEqual([`gpt-repo:${REPO_ID}:${runId}`]);
     await expectNoInterrupts(fixture);
     await expectMissingArtifact(join(root, runPaths(runId).lock_path));

@@ -416,6 +416,9 @@ describe("local tool protocol", () => {
       structuredContent: { error: { code: "INTERNAL_ERROR" } }
     });
     expect(stderr.text()).not.toContain("C:/missing");
+    expect(stdout.text()).not.toContain("C:/missing");
+    expect(stderr.text()).toContain("[REDACTED_PATH]");
+    expect(stdout.text()).toContain("[REDACTED_PATH]");
   });
 });
 

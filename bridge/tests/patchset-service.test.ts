@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { access, chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
+import { FileWriter } from "../src/services/file-writer.js";
 import { PatchsetService } from "../src/services/patchset-service.js";
 import { OperationsPolicy } from "../src/services/operations-policy.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
@@ -270,8 +271,7 @@ describe("PatchsetService", () => {
     })).rejects.toMatchObject({ code: "PATCHSET_NOT_APPLIED" });
   });
 
-  // chmod cannot revoke directory write access on Windows, so this injected write failure is posix-only.
-  test.skipIf(process.platform === "win32")("apply restores already written files after an unexpected write failure", async () => {
+  test("apply restores already written files after an unexpected write failure", async () => {
     const fixture = await createRepoFixture();
     const service = createService(fixture.root);
     const originalGuide = "# Guide\nSearchable docs\n";
@@ -294,14 +294,22 @@ describe("PatchsetService", () => {
       ]
     });
 
-    await chmod(join(fixture.root, "src"), 0o555);
+    const failure = new Error("Second write failed");
+    const write = FileWriter.prototype.write;
+    const writer = vi.spyOn(FileWriter.prototype, "write").mockImplementation(async function (this: FileWriter, input) {
+      if (!input.dry_run && input.path === "src/app.ts") {
+        expect(await readFile(join(fixture.root, "docs", "guide.md"), "utf8")).toBe("# Changed\n");
+        throw failure;
+      }
+      return write.call(this, input);
+    });
     try {
       await expect(service.apply({
         repo_id: "fixture",
         patchset_id: prepared.patchset_id
-      })).rejects.toBeTruthy();
+      })).rejects.toBe(failure);
     } finally {
-      await chmod(join(fixture.root, "src"), 0o755);
+      writer.mockRestore();
     }
 
     await expect(readFile(join(fixture.root, "docs", "guide.md"), "utf8")).resolves.toBe(originalGuide);

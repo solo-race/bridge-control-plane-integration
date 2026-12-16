@@ -25,10 +25,18 @@ export type ErrorEnvelope = {
   content: ToolContent[];
 };
 
+const MAX_ERROR_MESSAGE_CHARS = 2_000;
+const pathPrefix = /(?:\/(?:Users|home|private|root|var|tmp)\/|[A-Za-z]:[\\/])/;
+// Node quotes filesystem paths, including spaces. On POSIX it may have
+// resolved a drive-letter path relative to the caller's working directory.
+const quotedPath = new RegExp(`(["'\`])(?:${pathPrefix.source}|/[^\r\n"'\`]*/[A-Za-z]:/)[^\r\n"'\`]*\\1`, "g");
+// Consume the full URL before considering bare paths in its query or fragment.
+const urlOrBarePath = new RegExp(`(https?://[^\\s"'\`]+)|(?<![\\w./-])${pathPrefix.source}[^\\s"'\`]+`, "g");
+
 export function redactSensitiveText(value: string): string {
   return redactSecretValues(value)
-    .replace(/(?:\/Users|\/home|\/private|\/var|\/tmp)\/[^\s"'`]+/g, "[REDACTED_PATH]")
-    .replace(/[A-Za-z]:\\[^\s"'`]+/g, "[REDACTED_PATH]");
+    .replace(quotedPath, "$1[REDACTED_PATH]$1")
+    .replace(urlOrBarePath, (_, url) => url ?? "[REDACTED_PATH]");
 }
 
 export function createSuccessEnvelope<T>(
@@ -56,7 +64,7 @@ export function createErrorEnvelope(error: RepoReaderError | Error | {
         diagnostics: error.diagnostics
       });
 
-  const message = redactSensitiveText(normalized.message);
+  const message = redactSensitiveText(normalized.message).slice(0, MAX_ERROR_MESSAGE_CHARS);
   const diagnostics = sanitizeDiagnostics(normalized.diagnostics);
   return {
     isError: true,
