@@ -137,14 +137,12 @@ From GitHub:
 python -m pip install "codex-control-plane-mcp @ git+https://github.com/aresyn/codex-control-plane-mcp.git"
 ```
 
-For local development, start at the root of the Codex workspace:
+For local development in the merged checkout, run these at the workspace root
+to use its shared `.venv/`:
 
 ```powershell
-cd control-plane
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -e ".[dev]"
-python -m pytest -q
+uv sync --locked --package codex-control-plane-mcp --extra dev
+uv run --locked --package codex-control-plane-mcp --extra dev python -m pytest -q control-plane/tests
 ```
 
 ## MCP client config
@@ -872,11 +870,10 @@ positioning, see [docs/PUBLICATION_GUIDE.md](docs/PUBLICATION_GUIDE.md).
 
 ## Packaging
 
-Build locally:
+Build from the workspace root:
 
 ```powershell
-python -m pip install build
-python -m build
+uv build --package codex-control-plane-mcp --out-dir control-plane/dist
 ```
 
 The wheel includes the MCP server, the hook installer, the admin helper, and the

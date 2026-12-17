@@ -6,6 +6,9 @@ from codex_control_plane_mcp import __version__
 from tests.helpers import *
 
 
+CONTROL_PLANE_ROOT = Path(__file__).resolve().parents[1]
+
+
 class ConfigDefaultsTests(unittest.TestCase):
     def test_public_defaults_are_base_dir_scoped_without_private_path_literals(self) -> None:
         keys = [
@@ -42,7 +45,7 @@ class ConfigDefaultsTests(unittest.TestCase):
                 else:
                     os.environ[key] = value
 
-        source = Path("codex_control_plane_mcp/config.py").read_text(encoding="utf-8")
+        source = (CONTROL_PLANE_ROOT / "codex_control_plane_mcp" / "config.py").read_text(encoding="utf-8")
         self.assertNotIn("C:\\Users\\", source)
         self.assertNotIn("D:\\", source)
 
@@ -88,7 +91,7 @@ class ConfigDefaultsTests(unittest.TestCase):
 
 class PackagingTests(unittest.TestCase):
     def test_pyproject_exposes_expected_control_plane_entry_points(self) -> None:
-        pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+        pyproject = tomllib.loads((CONTROL_PLANE_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
         self.assertEqual("codex-control-plane-mcp", pyproject["project"]["name"])
         self.assertEqual(

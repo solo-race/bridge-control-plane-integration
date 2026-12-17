@@ -4,6 +4,6 @@ import("./bridge/dist/cli/connect-gpt.js").then(async ({ runConnectGptCli }) => 
   process.exitCode = await runConnectGptCli(process.argv.slice(2));
 }, (error) => {
   if (error.code !== "ERR_MODULE_NOT_FOUND") throw error;
-  console.error("Bridge is not built or its dependencies are missing. In bridge/, run corepack pnpm install --frozen-lockfile && corepack pnpm run build.");
+  console.error("Bridge is not built or its dependencies are missing. From the repository root, run corepack pnpm install --frozen-lockfile && corepack pnpm --dir bridge run build.");
   process.exitCode = 1;
 });

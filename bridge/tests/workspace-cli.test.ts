@@ -21,7 +21,7 @@ afterEach(async () => {
 describe("unified CLI", () => {
   test("routes every local action to one fixed executable outside the checkout", () => {
     const env = { GPT_REPO_CONFIG: "untrusted.json", CODEX_WORKSPACE_BRIDGE_CONFIG: "remote.json", CODEX_MCP_STATE_DB: "remote.db" };
-    const expected = resolve("../control-plane/.venv", process.platform === "win32" ? "Scripts/codex-control-plane-mcp-local.exe" : "bin/codex-control-plane-mcp-local");
+    const expected = resolve("../.venv", process.platform === "win32" ? "Scripts/codex-control-plane-mcp-local.exe" : "bin/codex-control-plane-mcp-local");
     for (const action of delegateActions) {
       const plan = directPlaneAction(["delegate", action, "--", "--config", "literal"], env);
       expect(plan).toEqual({ executable: expected, args: [action, "--", "--config", "literal"], env: {} });

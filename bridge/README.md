@@ -64,11 +64,12 @@ automatic push, or automatic deployment.
 
 ### 1. Install
 
-Start at the workspace root and stay in `bridge/` for the remaining commands.
+Install from the workspace root, then stay in `bridge/` for the remaining commands.
+Use `corepack pnpm` in place of `pnpm` if the pnpm shim is not on your PATH.
 
 ```bash
+corepack pnpm install --frozen-lockfile
 cd bridge
-pnpm install --frozen-lockfile
 pnpm run build
 cp config.example.json config.local.json
 ```

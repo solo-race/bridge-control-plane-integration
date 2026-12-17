@@ -8,8 +8,7 @@ The repository grants below apply to Bridge tools, not `gpt-repo delegate`.
 
 ## Requirements
 
-- Node.js 20 or newer
-- pnpm
+- Node.js 24 with Corepack for the merged workspace checkout
 - git
 - ngrok for the built-in `pnpm run connect` convenience tunnel, or another HTTPS tunnel for manual setup
 - ChatGPT account with Developer Mode access
@@ -63,11 +62,12 @@ After ngrok is installed and connected to your account, use the normal quickstar
 
 ## Install
 
-Start at the workspace root and stay in `bridge/` for the remaining commands.
+Install from the workspace root, then stay in `bridge/` for the remaining commands.
+Use `corepack pnpm` in place of `pnpm` if the pnpm shim is not on your PATH.
 
 ```bash
+corepack pnpm install --frozen-lockfile
 cd bridge
-pnpm install --frozen-lockfile
 ```
 
 ## Build

@@ -12,15 +12,18 @@ keeps the two implementations and their responsibilities separate.
 | [Bridge](bridge/README.md) · TypeScript | CLI routing, repository access, task scope, evidence and review | [MIT](bridge/LICENSE) |
 | [Control plane](control-plane/README.md) · Python | Codex and Pi sessions, scheduling, results and worker state | [Apache-2.0](control-plane/LICENSE) |
 
+See the [workspace license notice](LICENSE) for the original upstreams and attribution.
+
 ## Start from a checkout
 
-You need Git, Node.js 24 with Corepack, Python 3.11+ and uv. From the workspace
-root, build both modules and run the launcher. No global install, configuration
-file or service is needed for local delegation.
+You need Git, Node.js 24 with Corepack, Python 3.11+ and uv. Run these commands
+from the workspace root. The locked dependencies are installed into the root
+`node_modules/` and `.venv/`, and Bridge builds into `bridge/dist/`.
 
 ```bash
-(cd bridge && corepack pnpm install --frozen-lockfile && corepack pnpm run build)
-(cd control-plane && uv sync --frozen --extra dev)
+corepack pnpm install --frozen-lockfile
+uv sync --locked --package codex-control-plane-mcp --extra dev
+corepack pnpm --dir bridge run build
 ./gpt-repo --help
 ```
 
@@ -63,8 +66,12 @@ They use local Codex and Pi fixtures, not live models.
 Run the module checks from the workspace root:
 
 ```bash
-(cd bridge && corepack pnpm run typecheck && corepack pnpm run lint && corepack pnpm test --maxWorkers=3 --testTimeout=30000)
-(cd control-plane && uv run --frozen --extra dev python -m pytest -q && uv run --frozen --extra dev python scripts/mcp_live_smoke.py --scenario protocol && uv build)
+corepack pnpm --dir bridge run typecheck
+corepack pnpm --dir bridge run lint
+corepack pnpm --dir bridge test --maxWorkers=3 --testTimeout=30000
+uv run --locked --package codex-control-plane-mcp --extra dev python -m pytest -q control-plane/tests
+uv run --locked --package codex-control-plane-mcp --extra dev python control-plane/scripts/mcp_live_smoke.py --scenario protocol
+uv build --package codex-control-plane-mcp --out-dir control-plane/dist
 ```
 
 ## Releases

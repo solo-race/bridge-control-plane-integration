@@ -11,13 +11,9 @@ for backend options.
 From the workspace root:
 
 ```powershell
-Push-Location bridge
 corepack pnpm install --frozen-lockfile
-corepack pnpm run build
-Pop-Location
-Push-Location control-plane
-uv sync --frozen --extra dev
-Pop-Location
+uv sync --locked --package codex-control-plane-mcp --extra dev
+corepack pnpm --dir bridge run build
 node .\gpt-repo --help
 ```
 
@@ -199,7 +195,11 @@ the Bridge config. Standalone administrators can still use
   to reuse an existing compatible database set the same absolute
   `CODEX_MCP_STATE_DB` and `CODEX_HOME` on both sides. Do not assume queued
   work from different grants will replay.
-- If the Python executables are not in the sibling `control-plane/.venv`,
+- For an existing checkout, stop any running local workers and move the old
+  `bridge/node_modules/` and `control-plane/.venv/` out of the module
+  directories before following the [root setup](../README.md#start-from-a-checkout).
+  Recreate the Python environment rather than moving it into place.
+- If the Python executables are not in the root `.venv/`,
   set `CODEX_WORKSPACE_PLANE_BIN` to the absolute directory containing the
   matching executables. Check any existing `delegation_runner.control_plane.executable`
   separately; it must point to the matching MCP server, not the worker.

@@ -59,6 +59,7 @@ type PackageJson = {
   scripts?: Record<string, unknown>;
   dependencies?: Record<string, unknown>;
   devDependencies?: Record<string, unknown>;
+  packageManager?: unknown;
   type?: unknown;
 };
 
@@ -117,7 +118,7 @@ export class ProjectBriefService {
       product_brief: productBrief,
       project_type: projectType,
       languages: detectLanguages(filePaths),
-      package_managers: detectPackageManagers(filePaths),
+      package_managers: detectPackageManagers(filePaths, packageJson),
       scripts,
       key_docs: docs,
       likely_entrypoints: likelyEntrypoints,
@@ -262,10 +263,14 @@ function languageByExtension(extension: string): string | undefined {
   }[extension];
 }
 
-function detectPackageManagers(filePaths: string[]): string[] {
+function detectPackageManagers(filePaths: string[], packageJson: PackageJson | undefined): string[] {
   const managers = [];
   if (filePaths.includes("package-lock.json")) managers.push("npm");
-  if (filePaths.includes("pnpm-lock.yaml")) managers.push("pnpm");
+  const declaredManager = packageJson?.packageManager;
+  // A pnpm workspace member may declare pnpm while keeping its lockfile at the workspace root.
+  if (filePaths.includes("pnpm-lock.yaml") || (typeof declaredManager === "string" && /^pnpm@.+/.test(declaredManager))) {
+    managers.push("pnpm");
+  }
   if (filePaths.includes("yarn.lock")) managers.push("yarn");
   if (filePaths.includes("bun.lockb") || filePaths.includes("bun.lock")) managers.push("bun");
   if (filePaths.includes("pyproject.toml")) managers.push("python");

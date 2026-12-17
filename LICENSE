@@ -1,0 +1,18 @@
+Licenses for Bridge + Control Plane Integration
+
+The upstream modules retain their original licenses. This notice does not
+relicense either module or the upstream code incorporated into this repository.
+
+Bridge (bridge/)
+  MIT License (SPDX: MIT)
+  Copyright (c) 2026 Promptiva AB
+  Full license text: bridge/LICENSE
+  Upstream: https://github.com/CAHN91/gpt-repo-mcp
+
+Control Plane (control-plane/)
+  Apache License, Version 2.0 (SPDX: Apache-2.0)
+  Copyright 2026 OpenClaw Codex MCP contributors
+  Full license text: control-plane/LICENSE
+  Upstream: https://github.com/aresyn/codex-control-plane-mcp
+
+Third-party dependencies are subject to their own licenses.

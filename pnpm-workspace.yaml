@@ -1,0 +1,14 @@
+packages:
+  - bridge
+
+nodeLinker: hoisted
+
+# Prefer Bridge’s ignore version at the root over ESLint’s older transitive version.
+catalog:
+  ignore: ^7.0.5
+
+overrides:
+  '@hono/node-server': 2.0.12
+
+allowBuilds:
+  esbuild: true

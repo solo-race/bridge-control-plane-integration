@@ -8,7 +8,7 @@ type PlaneBinary = "codex-control-plane-mcp" | "codex-control-plane-mcp-local"
 export function planeBinary(name: PlaneBinary, env: NodeJS.ProcessEnv): string {
   const windows = process.platform === "win32";
   const directory = env.CODEX_WORKSPACE_PLANE_BIN
-    ?? fileURLToPath(new URL(`../../../control-plane/.venv/${windows ? "Scripts" : "bin"}/`, import.meta.url));
+    ?? fileURLToPath(new URL(`../../../.venv/${windows ? "Scripts" : "bin"}/`, import.meta.url));
   if (!isAbsolute(directory)) {
     throw new Error("CODEX_WORKSPACE_PLANE_BIN must be an absolute directory.");
   }

@@ -2,10 +2,12 @@
 
 ## Setup
 
-Run these commands from the workspace’s `bridge/` directory.
+Install from the workspace root, then stay in `bridge/` for the remaining commands.
+Use `corepack pnpm` in place of `pnpm` if the pnpm shim is not on your PATH.
 
 ```bash
-pnpm install
+corepack pnpm install --frozen-lockfile
+cd bridge
 cp config.example.json config.local.json
 ```
 

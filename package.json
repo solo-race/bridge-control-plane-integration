@@ -1,0 +1,8 @@
+{
+  "name": "bridge-control-plane-integration",
+  "private": true,
+  "packageManager": "pnpm@12.10.1",
+  "dependencies": {
+    "ignore": "catalog:"
+  }
+}

@@ -5,37 +5,31 @@ on:
   push:
     branches: [main]
 
-defaults:
-  run:
-    working-directory: control-plane
-
 jobs:
   bridge:
     name: Bridge / Node.js 24
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: bridge
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - run: corepack enable
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm run typecheck
-      - run: pnpm run lint
-      - run: pnpm test --maxWorkers=3 --testTimeout=30000
-      - run: pnpm run build
-      - uses: actions/setup-python@v5
+      - run: corepack pnpm install --frozen-lockfile
+      - run: corepack pnpm --dir bridge run typecheck
+      - run: corepack pnpm --dir bridge run lint
+      - run: corepack pnpm --dir bridge test --maxWorkers=3 --testTimeout=30000
+      - run: corepack pnpm --dir bridge run build
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: latest-known
+          require-checksums: true
           python-version: "3.13"
+      - run: uv sync --locked --package codex-control-plane-mcp
       - name: Check Bridge against the local control plane
-        run: |
-          python -m venv ../control-plane/.venv
-          ../control-plane/.venv/bin/python -m pip install ../control-plane
-          node --import tsx scripts/smoke-control-plane.mjs
+        working-directory: bridge
+        run: node --import tsx scripts/smoke-control-plane.mjs
       - name: Check the built CLI in unregistered Git worktrees
+        working-directory: bridge
         run: node scripts/smoke-workspace-cli.mjs
 
   test:
@@ -51,22 +45,21 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: latest-known
+          require-checksums: true
           python-version: ${{ matrix.python-version }}
 
-      - name: Install
-        run: python -m pip install -e ".[dev]"
-
       - name: Unit and contract tests
-        run: python -m pytest -q
+        run: uv run --locked --package codex-control-plane-mcp --extra dev python -m pytest -q control-plane/tests
 
       - name: Compile
-        run: python -m compileall -q codex_control_plane_mcp tests scripts
+        run: uv run --locked --package codex-control-plane-mcp --extra dev python -m compileall -q control-plane/codex_control_plane_mcp control-plane/tests control-plane/scripts
 
       - name: MCP protocol smoke
-        run: python scripts/mcp_live_smoke.py --scenario protocol
+        run: uv run --locked --package codex-control-plane-mcp --extra dev python control-plane/scripts/mcp_live_smoke.py --scenario protocol
 
   build:
     name: Build package
@@ -75,13 +68,12 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: latest-known
+          require-checksums: true
           python-version: "3.13"
 
-      - name: Install build backend
-        run: python -m pip install build
-
       - name: Build wheel and sdist
-        run: python -m build
+        run: uv build --package codex-control-plane-mcp --out-dir control-plane/dist

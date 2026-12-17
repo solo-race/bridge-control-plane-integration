@@ -7,8 +7,9 @@ configuration fields are now rejected.
 ## Before upgrading
 
 1. Keep a copy of your current `config.local.json`.
-2. Update the checkout and run `pnpm install --frozen-lockfile`.
-3. Run `pnpm run build`.
+2. Update the checkout and run `corepack pnpm install --frozen-lockfile` from
+   the workspace root.
+3. Change to `bridge/` and run `corepack pnpm run build`.
 4. Run `pnpm run check:config` and remove any unsupported configuration fields
    it reports.
 5. Refresh the GPT Repo MCP connector in ChatGPT so it receives the current

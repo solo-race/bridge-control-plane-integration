@@ -18,10 +18,12 @@ package from GPT Repo MCP.
 
 ## Verification
 
-Run from a clean checkout:
+Start at the root of a clean workspace checkout. Use `corepack pnpm` in place
+of `pnpm` if the pnpm shim is not on your PATH.
 
 ```bash
-pnpm install --frozen-lockfile
+corepack pnpm install --frozen-lockfile
+cd bridge
 pnpm run typecheck
 pnpm test
 pnpm run lint

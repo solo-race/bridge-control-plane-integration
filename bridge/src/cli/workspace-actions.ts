@@ -76,7 +76,7 @@ export async function runAction(command: Command, cwd: string): Promise<number> 
     for (const signal of signals) process.on(signal, forward);
     child.once("error", (error) => {
       if ("code" in error && error.code === "ENOENT" && command.executable !== process.execPath) {
-        reject(new Error(`Missing ${command.executable}. Run uv sync in control-plane/ or set CODEX_WORKSPACE_PLANE_BIN.`));
+        reject(new Error(`Missing ${command.executable}. Run uv sync --locked --package codex-control-plane-mcp from the repository root or set CODEX_WORKSPACE_PLANE_BIN.`));
       } else {
         reject(error);
       }
