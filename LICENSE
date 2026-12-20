@@ -16,3 +16,10 @@ Control Plane (control-plane/)
   Upstream: https://github.com/aresyn/codex-control-plane-mcp
 
 Third-party dependencies are subject to their own licenses.
+
+Original integration material
+  MIT + NO CLAUDE License (SPDX: LicenseRef-MITNC-1.0)
+  Copyright (c) 2026 solo-race
+  Full license text and scope: LICENSE.MITNC
+  Applies only to original integration material owned and licensable by
+  solo-race; upstream and third-party license terms remain unaffected.
