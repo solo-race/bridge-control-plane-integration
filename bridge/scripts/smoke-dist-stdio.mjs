@@ -1,12 +1,13 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
+import { URL } from "node:url";
 
 const PROTOCOL_VERSION = "2025-06-18";
-const STDIO_PROFILE_TOOL_COUNT = 24;
+const STDIO_PROFILE_TOOL_COUNT = 26;
 const RESPONSE_TIMEOUT_MS = 10_000;
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
@@ -25,6 +26,7 @@ try {
     limits: {}
   }), "utf8");
   await writeFile(join(repoRoot, "index.md"), "# Fixture repository\n", "utf8");
+  await copyFile(new URL("../tests/fixtures/document-review/report.pdf", import.meta.url), join(repoRoot, "report.pdf"));
 
   const stdioCliPath = join(process.cwd(), "dist", "cli", "stdio-mcp.js");
   const stdioCliSource = await readFile(stdioCliPath, "utf8");
@@ -98,6 +100,17 @@ try {
   if (call.error || !Array.isArray(repos) || repos[0]?.repo_id !== "fixture") {
     fail(`Built stdio MCP repo_list_roots call failed: ${JSON.stringify(call.result ?? call.error)}`);
   }
+  client.send({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: { name: "repo_review_document", arguments: { repo_id: "fixture", path: "report.pdf", limit: 1 } }
+  });
+  const review = await client.awaitMessage((message) => message.id === 4, "PDF review");
+  const document = review.result?.structuredContent;
+  if (review.error || document?.items?.[0]?.text !== "First page" || document.next_start !== 2) {
+    fail(`Built stdio MCP PDF review failed: ${JSON.stringify(review.result ?? review.error)}`);
+  }
   client.assertProtocolOnlyStdout();
 
   child.stdin.end();
@@ -107,7 +120,7 @@ try {
   }
   client.assertProtocolOnlyStdout();
 
-  process.stdout.write("Built stdio MCP server passed handshake, 24-tool list, repo_list_roots call, and stdin-termination exit smoke with an occupied HTTP port.\n");
+  process.stdout.write("Built stdio MCP server passed handshake, tool listing, repository listing, PDF review, and stdin-termination exit smoke with an occupied HTTP port.\n");
 } finally {
   if (child && child.exitCode === null && child.signalCode === null) {
     child.kill();

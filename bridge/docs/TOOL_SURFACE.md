@@ -1,6 +1,6 @@
 # Tools And Workflows
 
-GPT Repo MCP exposes 47 focused repository tools to ChatGPT. You normally do
+GPT Repo MCP exposes 49 focused repository tools to ChatGPT. You normally do
 not need to call them by name. Describe the outcome you want, and ChatGPT uses
 the connector's instructions and tool descriptions to choose an appropriate
 workflow.
@@ -125,6 +125,37 @@ separate 1,000,000-byte scan budget; exceeding either limit returns a
 still require the bounded whole-file secret check. When a range ends before
 the whole file has been read, `sha256` is empty and `total_lines` is a lower
 bound, with a warning. Use a full-file read when you need the file hash.
+
+### `repo_preview_image`
+
+**Read-only.** Previews one PNG or JPEG (`.png`, `.jpg`, `.jpeg`) as native
+MCP image content, with dimensions, MIME type, and byte count in the result
+metadata. Pass `repo_id` and a repo-relative `path`. Images are limited to
+1 MiB and 16 million pixels; animated PNGs are not supported.
+
+The preview uses the same approved repositories and path policy as text
+reads. `override_default_excludes: true` allows a default-excluded image,
+but does not bypass secret-path or internal-artifact restrictions. This
+tool does not download arbitrary files or change text reads.
+
+### `repo_review_document`
+
+**Read-only.** Extracts reviewable text from a PDF (`.pdf`), Word document
+(`.docx`), or Excel workbook (`.xlsx`) in an approved repository. Pass `repo_id`
+and a repo-relative `path`. Results are numbered PDF pages, Word body
+paragraphs, or Excel rows. For Excel, select a worksheet with the 1-based
+`sheet` option (default 1); the result identifies the sheet and total sheet count.
+
+`start` is 1-based (default 1); `limit` defaults to 10 and accepts up to 50.
+Continue with `next_start` until it is `null`. Input is limited to 8 MiB and
+each item to 4,000 characters. Truncated items are marked in the result.
+
+This tool applies the same approved-root, secret-path, and default-exclude
+rules as image preview, including the explicit `override_default_excludes`
+option. It redacts detected secrets from extracted text. It does not download
+the file, preserve page layout, perform OCR, run macros, or evaluate Excel
+formulas. Excel results use stored values, which can be missing or stale for
+formula cells. Legacy `.doc` and `.xls` are not supported.
 
 ### `repo_read_many`
 

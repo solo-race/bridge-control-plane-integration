@@ -74,6 +74,8 @@ describe("tool registry contracts", () => {
       "repo_tree",
       "repo_search",
       "repo_fetch_file",
+      "repo_preview_image",
+      "repo_review_document",
       "repo_read_many",
       "repo_context_map",
       "repo_symbol_context",
@@ -332,7 +334,7 @@ describe("tool registry contracts", () => {
 
   test("internal registry composes exact packages without changing the canonical surface", () => {
     expect(toolRegistry.map((tool) => tool.name)).toEqual(CANONICAL_TOOL_ORDER);
-    expect(new Set(CANONICAL_TOOL_ORDER).size).toBe(47);
+    expect(new Set(CANONICAL_TOOL_ORDER).size).toBe(49);
     expect(new Set(toolRegistry.map((tool) => tool.handler)).size).toBe(toolRegistry.length);
     expect([...CANONICAL_TOOL_ORDER].sort()).toEqual(Object.keys(toolContracts).sort());
 
@@ -343,6 +345,8 @@ describe("tool registry contracts", () => {
       "repo_tree",
       "repo_search",
       "repo_fetch_file",
+      "repo_preview_image",
+      "repo_review_document",
       "repo_read_many",
       "repo_context_map",
       "repo_symbol_context",
@@ -1170,7 +1174,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": true,
           },
-          "description": "Use this when listing approved repositories. It does not read repository contents.",
+          "description": "Use this when listing approved repositories without reading files.",
           "inputKeys": [],
           "name": "repo_list_roots",
           "outputKeys": [
@@ -1236,7 +1240,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": true,
           },
-          "description": "Use this when inspecting bounded historical write and operation receipts. Prefer repo_last_write for only the latest operation.",
+          "description": "Use this when inspecting receipt history. Prefer repo_last_write for the latest write.",
           "inputKeys": [
             "after_operation_id",
             "cursor",
@@ -1260,7 +1264,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": true,
           },
-          "description": "Use this when locating directories and likely files by repository structure. Use repo_fetch_file to read contents.",
+          "description": "Use this when browsing repository paths.",
           "inputKeys": [
             "cursor",
             "include_dependencies",
@@ -1317,7 +1321,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": true,
           },
-          "description": "Use this when reading one known file or line range. Do not use it for broad repository review.",
+          "description": "Use this when reading text from one file or line range.",
           "inputKeys": [
             "end_line",
             "max_bytes",
@@ -1340,6 +1344,59 @@ describe("tool registry contracts", () => {
             "warnings",
           ],
           "title": "Fetch one file",
+        },
+        {
+          "annotations": {
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false,
+            "readOnlyHint": true,
+          },
+          "description": "Use this when viewing a PNG or JPEG.",
+          "inputKeys": [
+            "override_default_excludes",
+            "path",
+            "repo_id",
+          ],
+          "name": "repo_preview_image",
+          "outputKeys": [
+            "height",
+            "mime_type",
+            "path",
+            "size_bytes",
+            "warnings",
+            "width",
+          ],
+          "title": "Preview a PNG or JPEG image",
+        },
+        {
+          "annotations": {
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false,
+            "readOnlyHint": true,
+          },
+          "description": "Use this when reviewing PDF pages, DOCX paragraphs, or XLSX rows as text.",
+          "inputKeys": [
+            "limit",
+            "override_default_excludes",
+            "path",
+            "repo_id",
+            "sheet",
+            "start",
+          ],
+          "name": "repo_review_document",
+          "outputKeys": [
+            "format",
+            "items",
+            "next_start",
+            "path",
+            "sheet",
+            "sheet_count",
+            "unit",
+            "warnings",
+          ],
+          "title": "Read PDF, Word, or Excel text",
         },
         {
           "annotations": {

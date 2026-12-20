@@ -15,6 +15,8 @@ export const CANONICAL_TOOL_ORDER = [
   "repo_tree",
   "repo_search",
   "repo_fetch_file",
+  "repo_preview_image",
+  "repo_review_document",
   "repo_read_many",
   "repo_context_map",
   "repo_symbol_context",

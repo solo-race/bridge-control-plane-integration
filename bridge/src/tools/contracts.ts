@@ -15,6 +15,7 @@ import {
 } from "../contracts/delegation-v3.contract.js";
 import { ContextMapInputSchema, ContextMapResultSchema } from "../contracts/context-map.contract.js";
 import { DecisionLogInputSchema, DecisionLogResultSchema } from "../contracts/decision.contract.js";
+import { DocumentReviewInputSchema, DocumentReviewResultSchema } from "../contracts/document-review.contract.js";
 import { FetchFileInputSchema, FileContentSchema, ReadManyInputSchema, ReadManyResultSchema } from "../contracts/file.contract.js";
 import { FailureDiagnoseInputSchema, FailureDiagnoseResultSchema } from "../contracts/failure-diagnose.contract.js";
 import { GitCommitInputSchema, GitCommitResultSchema, GitRecoverInputSchema, GitRecoverResultSchema, GitRestorePathsInputSchema, GitRestorePathsResultSchema, GitStageCommitInputSchema, GitStageCommitResultSchema, GitStageInputSchema, GitStageResultSchema, GitUnstageInputSchema, GitUnstageResultSchema } from "../contracts/git-operations.contract.js";
@@ -22,6 +23,7 @@ import { GitDiffInputSchema, GitDiffResultSchema, GitStatusInputSchema, GitStatu
 import { GitReviewInputSchema, GitReviewResultSchema } from "../contracts/git-review.contract.js";
 import { HandoffInputSchema, HandoffResultSchema } from "../contracts/handoff.contract.js";
 import { IntegrationReviewWriteInputSchema, IntegrationReviewWriteResultSchema } from "../contracts/integration-review.contract.js";
+import { ImagePreviewInputSchema, ImagePreviewResultSchema } from "../contracts/image-preview.contract.js";
 import { LastWriteInputSchema, LastWriteResultSchema } from "../contracts/operation-receipt.contract.js";
 import { OperationLedgerInputSchema, OperationLedgerResultSchema } from "../contracts/operation-ledger.contract.js";
 import { PatchsetApplyInputSchema, PatchsetApplyResultSchema, PatchsetPrepareInputSchema, PatchsetPrepareResultSchema, PatchsetReviewInputSchema, PatchsetReviewResultSchema, PatchsetRollbackInputSchema, PatchsetRollbackResultSchema } from "../contracts/patchset.contract.js";
@@ -71,6 +73,14 @@ export const toolContracts = {
   repo_fetch_file: {
     input: FetchFileInputSchema,
     output: FileContentSchema
+  },
+  repo_preview_image: {
+    input: ImagePreviewInputSchema,
+    output: ImagePreviewResultSchema
+  },
+  repo_review_document: {
+    input: DocumentReviewInputSchema,
+    output: DocumentReviewResultSchema
   },
   repo_read_many: {
     input: ReadManyInputSchema,

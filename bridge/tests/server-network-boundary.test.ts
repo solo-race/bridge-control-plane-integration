@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { createConnection, createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, test } from "vitest";
 import { resolveServerHost } from "../src/runtime/network-boundary.js";
+import { PNG_FIXTURE } from "./fixtures/bitmap-previews.js";
 
 const children = new Set<ChildProcess>();
 const LEGACY_PROTOCOL_VERSION = "2025-03-26";
@@ -151,6 +152,50 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     const next = await postModernMcp(before.port, listRootsCall(2));
     expect(next.headers.get("mcp-session-id")).toBeNull();
     await expectListRoots(next, 2);
+  });
+
+  test("stateless HTTP returns native images and document review text", async () => {
+    const server = await startServer({}, {
+      "preview.png": Buffer.from(PNG_FIXTURE, "base64"),
+      "word.docx": await readFile(new URL("./fixtures/document-review/word.docx", import.meta.url))
+    });
+    await waitForHealth(server);
+
+    const response = await postModernMcp(server.port, {
+      id: 1,
+      method: "tools/call",
+      params: { name: "repo_preview_image", arguments: { repo_id: "fixture", path: "preview.png" } }
+    });
+    expect(response.status).toBe(200);
+    expect(await readMcpResponse(response)).toMatchObject({
+      id: 1,
+      result: {
+        resultType: "complete",
+        content: [
+          { type: "text", text: expect.any(String) },
+          { type: "image", mimeType: "image/png", data: PNG_FIXTURE }
+        ],
+        structuredContent: { path: "preview.png", mime_type: "image/png", width: 2, height: 1 }
+      }
+    });
+
+    const review = await postModernMcp(server.port, {
+      id: 2,
+      method: "tools/call",
+      params: { name: "repo_review_document", arguments: { repo_id: "fixture", path: "word.docx", limit: 1 } }
+    });
+    expect(review.status).toBe(200);
+    expect(await readMcpResponse(review)).toMatchObject({
+      id: 2,
+      result: {
+        resultType: "complete",
+        content: [{ type: "text", text: expect.stringContaining("world & friends") }],
+        structuredContent: {
+          path: "word.docx", format: "docx", unit: "paragraph",
+          items: [{ index: 1, text: "Hello\tworld & friends", truncated: false }], next_start: 2
+        }
+      }
+    });
   });
 
   test("explicit stateful calls require a new initialize after a restart", { timeout: 45_000 }, async () => {
@@ -552,11 +597,18 @@ async function readMcpResponse(response: Response): Promise<unknown> {
   return response.json();
 }
 
-async function startServer(extraEnv: Record<string, string> = {}) {
+async function startServer(extraEnv: Record<string, string> = {}, files: Record<string, Buffer> = {}) {
   const fixtureRoot = await mkdtemp(join(tmpdir(), "gpt-repo-network-boundary-"));
   const configPath = join(fixtureRoot, "config.json");
+  const repoRoot = join(fixtureRoot, "repo");
   const port = extraEnv.PORT === undefined ? await freePort() : Number(extraEnv.PORT);
-  await writeFile(configPath, JSON.stringify({ repos: [], limits: {} }), "utf8");
+  const repos = [];
+  if (Object.keys(files).length) {
+    await mkdir(repoRoot);
+    await Promise.all(Object.entries(files).map(([path, data]) => writeFile(join(repoRoot, path), data)));
+    repos.push({ repo_id: "fixture", display_name: "Fixture", root: repoRoot });
+  }
+  await writeFile(configPath, JSON.stringify({ repos, limits: {} }), "utf8");
   let output = "";
   const child = spawn(process.execPath, ["--import", "tsx", "src/server.ts"], {
     cwd: process.cwd(),

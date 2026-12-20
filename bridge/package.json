@@ -24,6 +24,9 @@
     "node": ">=20"
   },
   "main": "dist/server.js",
+  "imports": {
+    "#document-pdf-worker": "./src/services/document-review/pdf-worker.mjs"
+  },
   "bin": {
     "gpt-repo": "dist/cli/connect-gpt.js",
     "connect-gpt": "dist/cli/connect-gpt.js",
@@ -61,13 +64,17 @@
     "@modelcontextprotocol/server": "2.4.0",
     "express": "^5.1.0",
     "ignore": "catalog:",
+    "pdfjs-dist": "4.10.38",
+    "saxes": "6.0.0",
     "typescript": "^5.9.3",
+    "yauzl": "3.4.0",
     "zod": "^4.1.12"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.1",
     "@types/express": "^5.0.5",
     "@types/node": "^24.10.1",
+    "@types/yauzl": "^3.4.0",
     "eslint": "^9.39.1",
     "tsup": "^8.5.1",
     "tsx": "^4.20.6",

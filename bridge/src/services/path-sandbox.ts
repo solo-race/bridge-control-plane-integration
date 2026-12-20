@@ -13,7 +13,7 @@ export type BoundaryClassification =
 export class PathSandbox {
   constructor(private readonly root: string) {}
 
-  async resolve(repoPath: string): Promise<{ repoPath: string; absolutePath: string; stat: Stats }> {
+  async resolve(repoPath: string): Promise<{ repoPath: string; realRepoPath: string; absolutePath: string; stat: Stats }> {
     const normalized = validateRepoPath(repoPath);
     if (isDelegationControlArtifact(normalized)) {
       throw internalArtifactBlocked();
@@ -36,7 +36,7 @@ export class PathSandbox {
       throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Unsupported file type: ${normalized}`);
     }
 
-    return { repoPath: normalized, absolutePath: targetReal, stat };
+    return { repoPath: normalized, realRepoPath, absolutePath: targetReal, stat };
   }
 
   async classifyBoundary(repoPath: string): Promise<BoundaryClassification> {

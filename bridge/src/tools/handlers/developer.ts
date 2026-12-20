@@ -1,5 +1,6 @@
 import { ChangePlanService } from "../../services/change-plan-service.js";
 import { ContextMapService } from "../../services/context-map-service.js";
+import { reviewDocument } from "../../services/document-review/index.js";
 import { FailureDiagnoseService } from "../../services/failure-diagnose-service.js";
 import { FileReader } from "../../services/file-reader.js";
 import { FileWriter } from "../../services/file-writer.js";
@@ -7,6 +8,7 @@ import { GitOperationsService } from "../../services/git-operations-service.js";
 import { GitReviewService } from "../../services/git-review-service.js";
 import { GitService } from "../../services/git-service.js";
 import { HandoffService } from "../../services/handoff-service.js";
+import { ImagePreview } from "../../services/image-preview.js";
 import { OperationReceiptService } from "../../services/operation-receipt-service.js";
 import { OperationsPolicy } from "../../services/operations-policy.js";
 import { PathSandbox } from "../../services/path-sandbox.js";
@@ -26,9 +28,11 @@ import { createSuccessEnvelope } from "../../runtime/result-envelope.js";
 import { audit } from "../../runtime/telemetry.js";
 import type { ChangePlanInput } from "../../contracts/change-plan.contract.js";
 import type { ContextMapInput } from "../../contracts/context-map.contract.js";
+import type { DocumentReviewInput } from "../../contracts/document-review.contract.js";
 import type { GitRecoverInput, GitStageCommitInput } from "../../contracts/git-operations.contract.js";
 import type { GitReviewInput } from "../../contracts/git-review.contract.js";
 import type { HandoffInput } from "../../contracts/handoff.contract.js";
+import type { ImagePreviewInput } from "../../contracts/image-preview.contract.js";
 import type { LastWriteInput } from "../../contracts/operation-receipt.contract.js";
 import type { PolicyExplainInput } from "../../contracts/policy.contract.js";
 import type { ProjectBriefInput } from "../../contracts/project.contract.js";
@@ -104,6 +108,31 @@ export const fetchFileHandler: ToolHandler = async (input, context) => safeTool<
   const result = await new FileReader(new PathSandbox(repo.root)).read(args);
   audit({ tool: "repo_fetch_file", repo_id: args.repo_id, paths: [result.path], counts: { bytes: result.size_bytes }, truncated: result.truncated, warnings: result.warnings });
   return createSuccessEnvelope(result, `Read ${result.path}.`, { warnings: result.warnings });
+});
+
+export const previewImageHandler: ToolHandler = async (input, context) => safeTool<ImagePreviewInput>("repo_preview_image", input, async (args) => {
+  const repo = context.registry.get(args.repo_id);
+  const { buffer, metadata } = await new ImagePreview(new PathSandbox(repo.root)).read(args);
+  audit({ tool: "repo_preview_image", repo_id: args.repo_id, paths: [metadata.path], counts: { bytes: metadata.size_bytes }, warnings: metadata.warnings });
+  const envelope = createSuccessEnvelope(metadata, `Previewed ${metadata.path} (${metadata.width} × ${metadata.height}).`, { warnings: metadata.warnings });
+  return {
+    ...envelope,
+    content: [...envelope.content, { type: "image", mimeType: metadata.mime_type, data: buffer.toString("base64") }]
+  };
+});
+
+export const reviewDocumentHandler: ToolHandler = async (input, context) => safeTool<DocumentReviewInput>("repo_review_document", input, async (args) => {
+  const repo = context.registry.get(args.repo_id);
+  const result = await reviewDocument(new PathSandbox(repo.root), args);
+  audit({
+    tool: "repo_review_document", repo_id: args.repo_id, paths: [result.path],
+    counts: { items: result.items.length }, truncated: result.next_start !== null || result.items.some((item) => item.truncated),
+    warnings: result.warnings
+  });
+  return {
+    ...createSuccessEnvelope(result, `Read ${result.path}.`),
+    content: [{ type: "text", text: JSON.stringify(result) }]
+  };
 });
 
 export const readManyHandler: ToolHandler = async (input, context) => safeTool<ReadManyInput>("repo_read_many", input, async (args) => {

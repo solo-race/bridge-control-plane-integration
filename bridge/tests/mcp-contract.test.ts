@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -12,6 +12,7 @@ import { RootRegistry } from "../src/services/root-registry.js";
 import { nonDestructiveMutationAnnotations, readOnlyAnnotations, safeMutationAnnotations, writeAnnotations } from "../src/tools/annotations.js";
 import { toolRegistry } from "../src/tools/registry.js";
 import { MUTATING_TOOL_NAMES, isMutatingToolName } from "../src/tools/mutating-tools.js";
+import { JPEG_FIXTURE, PNG_FIXTURE } from "./fixtures/bitmap-previews.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -97,7 +98,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": true,
             },
-            "description": "Use this when listing approved repositories. It does not read repository contents.",
+            "description": "Use this when listing approved repositories without reading files.",
             "inputKeys": [],
             "name": "repo_list_roots",
             "outputKeys": [
@@ -163,7 +164,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": true,
             },
-            "description": "Use this when inspecting bounded historical write and operation receipts. Prefer repo_last_write for only the latest operation.",
+            "description": "Use this when inspecting receipt history. Prefer repo_last_write for the latest write.",
             "inputKeys": [
               "after_operation_id",
               "cursor",
@@ -187,7 +188,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": true,
             },
-            "description": "Use this when locating directories and likely files by repository structure. Use repo_fetch_file to read contents.",
+            "description": "Use this when browsing repository paths.",
             "inputKeys": [
               "cursor",
               "include_dependencies",
@@ -244,7 +245,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": true,
             },
-            "description": "Use this when reading one known file or line range. Do not use it for broad repository review.",
+            "description": "Use this when reading text from one file or line range.",
             "inputKeys": [
               "end_line",
               "max_bytes",
@@ -267,6 +268,59 @@ describe("MCP contract", () => {
               "warnings",
             ],
             "title": "Fetch one file",
+          },
+          {
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true,
+            },
+            "description": "Use this when viewing a PNG or JPEG.",
+            "inputKeys": [
+              "override_default_excludes",
+              "path",
+              "repo_id",
+            ],
+            "name": "repo_preview_image",
+            "outputKeys": [
+              "height",
+              "mime_type",
+              "path",
+              "size_bytes",
+              "warnings",
+              "width",
+            ],
+            "title": "Preview a PNG or JPEG image",
+          },
+          {
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true,
+            },
+            "description": "Use this when reviewing PDF pages, DOCX paragraphs, or XLSX rows as text.",
+            "inputKeys": [
+              "limit",
+              "override_default_excludes",
+              "path",
+              "repo_id",
+              "sheet",
+              "start",
+            ],
+            "name": "repo_review_document",
+            "outputKeys": [
+              "format",
+              "items",
+              "next_start",
+              "path",
+              "sheet",
+              "sheet_count",
+              "unit",
+              "warnings",
+            ],
+            "title": "Read PDF, Word, or Excel text",
           },
           {
             "annotations": {
@@ -1944,10 +1998,198 @@ describe("MCP contract", () => {
     }
   });
 
+  test("bitmap previews preserve PNG and JPEG bytes without changing source reads", async () => {
+    const { client, close, root } = await connectFixtureServer();
+    try {
+      for (const [path, mimeType, data] of [
+        ["preview.png", "image/png", PNG_FIXTURE],
+        ["preview.JPG", "image/jpeg", JPEG_FIXTURE],
+        ["preview.jpeg", "image/jpeg", JPEG_FIXTURE]
+      ]) {
+        const bytes = Buffer.from(data, "base64");
+        await writeFile(join(root, path), bytes);
+        const args = { repo_id: "fixture", path };
+        const result = await client.callTool({ name: "repo_preview_image", arguments: args });
+        expect(result.isError).toBeUndefined();
+        expect(result.structuredContent).toEqual({
+          path, mime_type: mimeType, size_bytes: bytes.length, width: 2, height: 1, warnings: []
+        });
+        expect(result.content).toEqual([
+          { type: "text", text: expect.any(String) },
+          { type: "image", mimeType, data }
+        ]);
+
+        const source = await client.callTool({ name: "repo_fetch_file", arguments: args });
+        expect(source.isError).toBe(true);
+        expect(source.structuredContent).toMatchObject({ error: { code: "BINARY_FILE_REJECTED" } });
+      }
+    } finally {
+      await close();
+    }
+  });
+
+  test("bitmap previews enforce read policy, format, and limits", async () => {
+    const { client, close, root } = await connectFixtureServer();
+    try {
+      const preview = (path: string, args?: Record<string, unknown>) =>
+        client.callTool({ name: "repo_preview_image", arguments: { repo_id: "fixture", path, ...args } });
+      const png = Buffer.from(PNG_FIXTURE, "base64");
+      const oversizedDimensions = Buffer.from(png);
+      oversizedDimensions.writeUInt32BE(16_000_001, 16);
+      const internalDir = ".chatgpt/codex-runs/run";
+      await Promise.all([internalDir, "dist", "secrets", "directory.png"].map(
+        (path) => mkdir(join(root, path), { recursive: true })
+      ));
+      await Promise.all([
+        ["valid.png", png],
+        ["pretend.png", "not a bitmap"],
+        ["mismatch.jpeg", png],
+        ["truncated.png", png.subarray(0, -1)],
+        ["huge.png", oversizedDimensions],
+        ["large.png", Buffer.alloc(1024 * 1024 + 1)],
+        ["dist/preview.png", png],
+        ["secrets/preview.png", png],
+        [`${internalDir}/runner.session.json.tmp-preview.png`, png]
+      ].map(([path, bytes]) => writeFile(join(root, String(path)), bytes)));
+      await Promise.all([
+        symlink(tmpdir(), join(root, "outside"), "dir"),
+        symlink(join(root, "secrets"), join(root, "secret-alias"), "dir"),
+        symlink(join(root, "dist"), join(root, "dist-alias"), "dir")
+      ]);
+
+      for (const [path, code, options] of [
+        ["valid.png", "UNKNOWN_REPO", { repo_id: "unapproved" }],
+        ["../valid.png", "PATH_TRAVERSAL_REJECTED", {}],
+        [join(root, "valid.png"), "ABSOLUTE_PATH_REJECTED", {}],
+        ["outside", "SYMLINK_ESCAPE_REJECTED", {}],
+        ["README.md", "UNSUPPORTED_FILE_TYPE", {}],
+        ["directory.png", "UNSUPPORTED_FILE_TYPE", {}],
+        ["pretend.png", "UNSUPPORTED_FILE_TYPE", {}],
+        ["mismatch.jpeg", "UNSUPPORTED_FILE_TYPE", {}],
+        ["truncated.png", "UNSUPPORTED_FILE_TYPE", {}],
+        ["huge.png", "SIZE_LIMIT_EXCEEDED", {}],
+        ["large.png", "SIZE_LIMIT_EXCEEDED", {}],
+        ["dist/preview.png", "DEFAULT_EXCLUDE_BLOCKED", {}],
+        ["dist-alias/preview.png", "DEFAULT_EXCLUDE_BLOCKED", {}],
+        ["secret-alias/preview.png", "SECRET_CANDIDATE_BLOCKED", { override_default_excludes: true }],
+        [`${internalDir}/runner.session.json.tmp-preview.png`, "INTERNAL_ARTIFACT_BLOCKED", { override_default_excludes: true }]
+      ] as const) {
+        const blocked = await preview(path, options);
+        expect(blocked.isError, path).toBe(true);
+        expect(blocked.structuredContent, path).toMatchObject({ error: { code } });
+        expect(blocked.content, path).toEqual([{ type: "text", text: expect.any(String) }]);
+      }
+      const allowed = await preview("dist/preview.png", { override_default_excludes: true });
+      expect(allowed.isError).toBeUndefined();
+      expect(allowed.structuredContent).toMatchObject({ warnings: [expect.stringContaining("override")] });
+      expect(allowed.content).toContainEqual({ type: "image", mimeType: "image/png", data: PNG_FIXTURE });
+
+      const extra = await preview("valid.png", { max_bytes: 1_000_000 });
+      expect(extra.isError).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
+  test("document review returns paginated text for PDF, Word and Excel", { timeout: 20_000 }, async () => {
+    const { client, close, root } = await connectFixtureServer();
+    try {
+      await Promise.all(["report.pdf", "word.docx", "spreadsheet.xlsx"].map((name) => copyDocument(root, name)));
+      const review = async (path: string, options = {}) => {
+        const result = await client.callTool({
+          name: "repo_review_document", arguments: { repo_id: "fixture", path, ...options }
+        });
+        expect(result.isError, path).toBeUndefined();
+        expect(result.content).toEqual([{ type: "text", text: JSON.stringify(result.structuredContent) }]);
+        return result.structuredContent;
+      };
+      expect(await review("report.pdf", { limit: 1 })).toEqual({
+        path: "report.pdf", format: "pdf", unit: "page", warnings: [],
+        items: [{ index: 1, text: "First page", truncated: false }], next_start: 2
+      });
+      expect(await review("report.pdf", { start: 2 })).toMatchObject({
+        items: [{ index: 2, text: "X".repeat(4000), truncated: true }, { index: 3, text: "", truncated: false }],
+        next_start: null
+      });
+      expect(await review("word.docx", { limit: 1 })).toMatchObject({
+        format: "docx", unit: "paragraph", items: [{ index: 1, text: "Hello\tworld & friends", truncated: false }],
+        next_start: 2
+      });
+      expect(await review("word.docx", { start: 2 })).toMatchObject({
+        items: [{ index: 2, text: "Table text; password=[REDACTED_SECRET]", truncated: false }], next_start: null
+      });
+      expect(await review("spreadsheet.xlsx")).toMatchObject({
+        items: [], next_start: null, sheet: { index: 1, name: "Skip" }, sheet_count: 2
+      });
+      expect(await review("spreadsheet.xlsx", { sheet: 2, limit: 1 })).toMatchObject({
+        format: "xlsx", unit: "row", sheet: { index: 2, name: "Selected" }, sheet_count: 2,
+        items: [{ index: 2, text: "A2: rich shared\tC2: 42", truncated: false }], next_start: 8
+      });
+      expect(await review("spreadsheet.xlsx", { sheet: 2, start: 8 })).toMatchObject({
+        items: [{ index: 8, text: "A8: Inline", truncated: false }, { index: 100, text: "A100: 11", truncated: false }],
+        next_start: null
+      });
+      for (const path of ["report.pdf", "word.docx", "spreadsheet.xlsx"]) {
+        const source = await client.callTool({ name: "repo_fetch_file", arguments: { repo_id: "fixture", path } });
+        expect(source.structuredContent).toMatchObject({ error: { code: "BINARY_FILE_REJECTED" } });
+      }
+    } finally {
+      await close();
+    }
+  });
+
+  test("document review enforces policy, bounds, and supported formats", async () => {
+    const { client, close, root } = await connectFixtureServer();
+    try {
+      const review = (path: string, options = {}) => client.callTool({
+        name: "repo_review_document", arguments: { repo_id: "fixture", path, ...options }
+      });
+      await Promise.all(["dist", "secrets"].map((dir) => mkdir(join(root, dir))));
+      await Promise.all([
+        copyDocument(root, "word.docx", "dist/word.docx"),
+        copyDocument(root, "word.docx", "secrets/word.docx"),
+        copyDocument(root, "word-dtd.docx"),
+        copyDocument(root, "spreadsheet-external.xlsx"),
+        copyDocument(root, "spreadsheet.xlsx"),
+        symlink(join(root, "secrets"), join(root, "secret-alias"), "dir"),
+        writeFile(join(root, "malformed.pdf"), "not a PDF"),
+        writeFile(join(root, "large.docx"), Buffer.alloc(8 * 1024 * 1024 + 1))
+      ]);
+      for (const [path, code, options] of [
+        ["dist/word.docx", "DEFAULT_EXCLUDE_BLOCKED", {}],
+        ["secret-alias/word.docx", "SECRET_CANDIDATE_BLOCKED", { override_default_excludes: true }],
+        ["../word.docx", "PATH_TRAVERSAL_REJECTED", {}],
+        ["word.docx", "UNKNOWN_REPO", { repo_id: "unapproved" }],
+        ["README.md", "UNSUPPORTED_FILE_TYPE", {}],
+        ["malformed.pdf", "UNSUPPORTED_FILE_TYPE", {}],
+        ["word-dtd.docx", "UNSUPPORTED_FILE_TYPE", {}],
+        ["spreadsheet-external.xlsx", "UNSUPPORTED_FILE_TYPE", { sheet: 2 }],
+        ["large.docx", "SIZE_LIMIT_EXCEEDED", {}],
+        ["dist/word.docx", "VALIDATION_ERROR", { override_default_excludes: true, sheet: 1 }],
+        ["spreadsheet.xlsx", "VALIDATION_ERROR", { sheet: 3 }]
+      ] as const) {
+        const result = await review(path, options);
+        expect(result.isError, path).toBe(true);
+        expect(result.structuredContent, path).toMatchObject({ error: { code } });
+      }
+      expect((await review("dist/word.docx", { override_default_excludes: true })).structuredContent).toMatchObject({
+        warnings: [expect.stringContaining("override")],
+        items: expect.arrayContaining([expect.objectContaining({ index: 1 })])
+      });
+      for (const options of [{ limit: 51 }, { start: 0 }, { sheet: 0 }, { download: true }]) {
+        expect((await review("spreadsheet.xlsx", options)).isError).toBe(true);
+      }
+    } finally {
+      await close();
+    }
+  });
+
   // This case initializes a Git fixture and exercises the full catalog serially.
   test("representative calls for every tool match their output schema", { timeout: 30_000 }, async () => {
-    const { client, close, head } = await connectFixtureServer();
+    const { client, close, head, root } = await connectFixtureServer();
     try {
+      await writeFile(join(root, "preview.png"), PNG_FIXTURE, "base64");
+      await copyDocument(root, "word.docx");
       const calls = {
         ...representativeCalls(head),
         repo_write_codex_review: await representativeReviewWriteArgs(client)
@@ -1962,7 +2204,8 @@ describe("MCP contract", () => {
         const parsed = definition!.outputSchema.safeParse(result.structuredContent);
         expect(parsed.error?.issues, name).toBeUndefined();
         expect(result.content, name).toEqual([
-          expect.objectContaining({ type: "text", text: expect.any(String) })
+          expect.objectContaining({ type: "text", text: expect.any(String) }),
+          ...(name === "repo_preview_image" ? [{ type: "image", mimeType: "image/png", data: PNG_FIXTURE }] : [])
         ]);
       }
     } finally {
@@ -2028,6 +2271,10 @@ describe("MCP contract", () => {
     }
   });
 });
+
+function copyDocument(root: string, fixture: string, path = fixture) {
+  return copyFile(new URL(`./fixtures/document-review/${fixture}`, import.meta.url), join(root, path));
+}
 
 function sha256(text: string): string {
   return createHash("sha256").update(text).digest("hex");
@@ -2120,6 +2367,8 @@ function representativeCalls(head: string): Record<string, Record<string, unknow
   repo_tree: { repo_id: "fixture", path: ".", max_depth: 2, page_size: 10 },
   repo_search: { repo_id: "fixture", query: "Fixture", max_results: 5 },
   repo_fetch_file: { repo_id: "fixture", path: "README.md", start_line: 1, end_line: 5 },
+  repo_preview_image: { repo_id: "fixture", path: "preview.png" },
+  repo_review_document: { repo_id: "fixture", path: "word.docx" },
   repo_read_many: { repo_id: "fixture", paths: ["README.md", "src/app.ts"], max_files: 2 },
   repo_symbol_context: { repo_id: "fixture", paths: ["src/app.ts"], max_files: 20 },
   repo_code_index: { repo_id: "fixture", action: "status" },
@@ -2266,6 +2515,7 @@ async function connectFixtureServer() {
   return {
     client,
     head,
+    root,
     close: async () => {
       await client.close();
       await server.close();

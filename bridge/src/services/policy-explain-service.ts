@@ -74,7 +74,7 @@ export class PolicyExplainService {
 
   private explainRead(path: string | undefined, pathError: RepoReaderError | undefined): Decision {
     if (!path) {
-      return allowed("GENERAL_READ_POLICY", "Read tools are enabled for approved repositories and enforce default excludes, secret-candidate blocking, binary-file blocking, and size limits.", [], [
+      return allowed("GENERAL_READ_POLICY", "Read tools are enabled for approved repositories and enforce default excludes, secret-candidate blocking, file type checks, and size limits.", [], [
         "There is no per-repo read allowlist in config; reads are constrained by approved roots, default excludes, path sandboxing, secret checks, file type checks, and size limits."
       ]);
     }
@@ -88,12 +88,12 @@ export class PolicyExplainService {
     }
     const matchedDefaultExcludes = matchingGlobs(path, [...DEFAULT_EXCLUDES]);
     if (matchedDefaultExcludes.length > 0) {
-      return blocked("DEFAULT_EXCLUDE_BLOCKED", `${path} is blocked by default read excludes unless repo_fetch_file uses override_default_excludes.`, matchedDefaultExcludes, [
-        "Generated/default-excluded files can only be fetched with repo_fetch_file and override_default_excludes: true.",
+      return blocked("DEFAULT_EXCLUDE_BLOCKED", `${path} is blocked by default read excludes unless the relevant tool uses override_default_excludes.`, matchedDefaultExcludes, [
+        "Use override_default_excludes: true with repo_fetch_file, repo_preview_image, or repo_review_document.",
         "Search, tree, and read_many respect default excludes by default."
       ]);
     }
-    return allowed("ALLOWED", `${path} is readable if it exists, is a regular UTF-8 text file, stays within size limits, and does not contain blocked secret values.`, [], []);
+    return allowed("ALLOWED", `${path} can be read if it is a regular file that passes the selected tool's checks: UTF-8 text, PNG/JPEG, or PDF/DOCX/XLSX.`, [], []);
   }
 
   private explainWrite(path: string | undefined, pathError: RepoReaderError | undefined, policy: WritePolicy): Decision {
