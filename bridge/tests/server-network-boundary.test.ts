@@ -99,6 +99,7 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     const listed = await postModernMcp(stateless.port, { id: 2, method: "tools/list" });
     expect(listed.headers.get("mcp-session-id")).toBeNull();
     const modernTools = await readToolsList(listed);
+    expect(modernTools).toContainEqual(expect.objectContaining({ name: "repo_git_ahead_behind" }));
 
     const called = await postModernMcp(stateless.port, {
       id: 3,

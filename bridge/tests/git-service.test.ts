@@ -10,6 +10,29 @@ import { GitService } from "../src/services/git-service.js";
 const execFileAsync = promisify(execFile);
 
 describe("GitService", () => {
+  test("counts divergent commits against a cached origin ref without a configured remote", async () => {
+    const root = await createGitFixture();
+    const service = new GitService(root);
+    await git(root, ["branch", "-m", "main"]);
+    await git(root, ["switch", "-c", "tracking-fixture"]);
+    await git(root, ["commit", "--allow-empty", "-m", "Remote one"]);
+    await git(root, ["commit", "--allow-empty", "-m", "Remote two"]);
+    await git(root, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    await git(root, ["switch", "main"]);
+    await git(root, ["commit", "--allow-empty", "-m", "Local one"]);
+
+    const counts = { origin_ref: "refs/remotes/origin/main", ahead: 1, behind: 2 };
+    expect(await service.aheadBehind()).toEqual(counts);
+    await expect(service.aheadBehind("missing")).rejects.toMatchObject({ code: "GIT_ERROR" });
+
+    await git(root, ["switch", "--detach"]);
+    await expect(service.aheadBehind()).rejects.toMatchObject({
+      code: "GIT_ERROR",
+      message: expect.stringContaining("specify origin_branch")
+    });
+    expect(await service.aheadBehind("main")).toEqual(counts);
+  });
+
   test("parses porcelain status including rename paths", async () => {
     const root = await createGitFixture();
     await rename(join(root, "src", "app.ts"), join(root, "src", "main.ts"));

@@ -1,6 +1,6 @@
 # Tools And Workflows
 
-GPT Repo MCP exposes 49 focused repository tools to ChatGPT. You normally do
+GPT Repo MCP exposes 50 focused repository tools to ChatGPT. You normally do
 not need to call them by name. Describe the outcome you want, and ChatGPT uses
 the connector's instructions and tool descriptions to choose an appropriate
 workflow.
@@ -73,7 +73,7 @@ automatic push, automatic deployment, force operations, or branch management.
 | Access and policy | Repository discovery and effective-policy explanation | 2 |
 | Understand and plan | Tree, search, reads, context, indexing, briefs, inventory, decisions, and planning | 11 |
 | Edit and continue | Direct writes, work sessions, handoffs, and latest-write evidence | 7 |
-| Validate and review | Approved checks, diagnosis, semantic review, ship review, and Git evidence | 7 |
+| Validate and review | Approved checks, diagnosis, semantic review, ship review, and Git evidence | 8 |
 | Complete or recover | Local Git completion, recovery, cleanup, and operation history | 8 |
 | Transactional patchsets | Prepare, apply, review, and roll back a bounded change set | 4 |
 | External-agent coordination | Prepare tasks, inspect results, answer questions, steer Codex or Pi, and record reviews | 8 |
@@ -273,6 +273,15 @@ When the work is ready, it can return the exact safe local completion payload.
 
 **Read-only.** Shows bounded repository status, branch, HEAD, staged paths,
 unstaged paths, and untracked paths without changing Git.
+
+### `repo_git_ahead_behind`
+
+**Read-only; HTTP MCP only.** Counts commits unique to local `HEAD` (`ahead`)
+and to the cached `refs/remotes/origin/<branch>` (`behind`). Pass `repo_id`
+and optionally `origin_branch` (for example, `main`). The default is the
+current local branch name; detached HEAD requires an explicit branch.
+A missing cached ref returns an error. The tool never fetches or uses GitHub
+credentials, so the result can differ from the live remote.
 
 ### `repo_git_diff`
 

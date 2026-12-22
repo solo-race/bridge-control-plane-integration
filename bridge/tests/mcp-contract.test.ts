@@ -568,6 +568,26 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": true,
             },
+            "description": "Use this when you need ahead/behind counts for local HEAD versus a cached origin branch, without fetching or calling GitHub.",
+            "inputKeys": [
+              "origin_branch",
+              "repo_id",
+            ],
+            "name": "repo_git_ahead_behind",
+            "outputKeys": [
+              "ahead",
+              "behind",
+              "origin_ref",
+            ],
+            "title": "Compare local HEAD with cached origin",
+          },
+          {
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true,
+            },
             "description": "Use this when raw Git diff content is requested. Default first call should pass only repo_id; add filters only for a second pass.",
             "inputKeys": [
               "base",
@@ -2190,6 +2210,7 @@ describe("MCP contract", () => {
     try {
       await writeFile(join(root, "preview.png"), PNG_FIXTURE, "base64");
       await copyDocument(root, "word.docx");
+      await execFileAsync("git", ["update-ref", "refs/remotes/origin/main", head], { cwd: root, env: { PATH: process.env.PATH ?? "" } });
       const calls = {
         ...representativeCalls(head),
         repo_write_codex_review: await representativeReviewWriteArgs(client)
@@ -2376,6 +2397,7 @@ function representativeCalls(head: string): Record<string, Record<string, unknow
   repo_semantic_review: { repo_id: "fixture", max_findings: 10, max_files: 20 },
   repo_ship_review: { repo_id: "fixture", max_findings: 10, max_files: 20 },
   repo_git_status: { repo_id: "fixture" },
+  repo_git_ahead_behind: { repo_id: "fixture", origin_branch: "main" },
   repo_git_diff: { repo_id: "fixture" },
   repo_git_review: { repo_id: "fixture" },
   repo_git_restore_paths: { repo_id: "fixture", paths: ["docs/write-dry-run.md"], expected_head_sha: head, dry_run: true },

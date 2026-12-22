@@ -1,5 +1,6 @@
 import { DecisionLogService } from "../../services/decision-log-service.js";
 import { FailureDiagnoseService } from "../../services/failure-diagnose-service.js";
+import { GitService } from "../../services/git-service.js";
 import { OperationsPolicy } from "../../services/operations-policy.js";
 import { PathSandbox } from "../../services/path-sandbox.js";
 import { SemanticReviewService } from "../../services/semantic-review-service.js";
@@ -8,6 +9,7 @@ import { createSuccessEnvelope } from "../../runtime/result-envelope.js";
 import { audit } from "../../runtime/telemetry.js";
 import type { DecisionLogInput } from "../../contracts/decision.contract.js";
 import type { FailureDiagnoseInput } from "../../contracts/failure-diagnose.contract.js";
+import type { GitAheadBehindInput } from "../../contracts/git.contract.js";
 import type { SemanticReviewInput } from "../../contracts/semantic-review.contract.js";
 import type { TaskInventoryInput } from "../../contracts/task.contract.js";
 import { safeTool, type ToolHandler } from "../handler-support.js";
@@ -24,6 +26,13 @@ export const semanticReviewHandler: ToolHandler = async (input, context) => safe
   const result = await new SemanticReviewService(repo.root, new PathSandbox(repo.root)).review(args);
   audit({ tool: "repo_semantic_review", repo_id: args.repo_id, paths: result.reviewed_paths, counts: { findings: result.findings.length, blocking: result.summary.blocking }, truncated: result.truncated, warnings: result.warnings });
   return createSuccessEnvelope(result, `Returned ${result.findings.length} semantic findings; ${result.summary.blocking} are high-confidence ship blockers.`);
+});
+
+export const gitAheadBehindHandler: ToolHandler = async (input, context) => safeTool<GitAheadBehindInput>("repo_git_ahead_behind", input, async (args) => {
+  const repo = context.registry.get(args.repo_id);
+  const result = await new GitService(repo.root).aheadBehind(args.origin_branch);
+  audit({ tool: "repo_git_ahead_behind", repo_id: args.repo_id, counts: { ahead: result.ahead, behind: result.behind } });
+  return createSuccessEnvelope(result, `HEAD is ${result.ahead} ahead and ${result.behind} behind cached ${result.origin_ref}.`);
 });
 
 export const taskInventoryHandler: ToolHandler = async (input, context) => safeTool<TaskInventoryInput>("repo_task_inventory", input, async (args) => {

@@ -3,6 +3,17 @@ import { RepoInputSchema } from "./repo.contract.js";
 
 export const GitStatusInputSchema = RepoInputSchema;
 
+export const GitAheadBehindInputSchema = RepoInputSchema.extend({
+  origin_branch: z.string().min(1).optional().describe("Branch name on origin, such as main. Defaults to the current local branch name; required for detached HEAD.")
+});
+export type GitAheadBehindInput = z.infer<typeof GitAheadBehindInputSchema>;
+
+export const GitAheadBehindResultSchema = z.object({
+  origin_ref: z.string().describe("Cached local remote-tracking ref used for comparison."),
+  ahead: z.number().int().nonnegative().describe("Commits reachable only from local HEAD."),
+  behind: z.number().int().nonnegative().describe("Commits reachable only from the cached origin ref.")
+});
+
 export const GitDiffInputSchema = RepoInputSchema.extend({
   base: z.string().optional().describe("Second-pass refinement for comparing from a specific base ref. Omit on the first diff call."),
   compare: z.string().optional().describe("Second-pass refinement for comparing to a specific ref. Omit on the first diff call."),

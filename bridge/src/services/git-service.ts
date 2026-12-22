@@ -4,6 +4,7 @@ import { lstat, readlink, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { delegationControlArtifactGitExcludes, isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
+import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { validateRepoPath } from "./path-sandbox.js";
 import { runGitBounded } from "./git-exec.js";
@@ -38,6 +39,21 @@ export class GitService {
       counts[key] = (counts[key] ?? 0) + 1;
     }
     return { branch: branch.trim(), head_sha: headSha.trim(), clean: files.length === 0, files, counts };
+  }
+
+  async aheadBehind(originBranch?: string) {
+    // Partial clones must not fetch missing objects to answer this local query.
+    const env = { PATH: process.env.PATH ?? "", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" };
+    const branch = originBranch ?? (await this.gitText(["branch", "--show-current"], SMALL_GIT_LIMIT, env)).replace(/\n$/, "");
+    if (!branch) {
+      throw new RepoReaderError("GIT_ERROR", "HEAD is detached; specify origin_branch to compare against.");
+    }
+
+    const originRef = `refs/remotes/origin/${branch}`;
+    const originSha = (await this.gitText(["show-ref", "--verify", "--hash", "--", originRef], SMALL_GIT_LIMIT, env)).trim();
+    const counts = await this.gitText(["rev-list", "--left-right", "--count", `HEAD...${originSha}`, "--"], SMALL_GIT_LIMIT, env);
+    const [ahead, behind] = counts.trim().split(/\s+/).map(Number);
+    return { origin_ref: originRef, ahead, behind };
   }
 
   async diff(options: {
@@ -217,8 +233,8 @@ export class GitService {
     return args;
   }
 
-  private async gitText(args: string[], maxBytes: number): Promise<string> {
-    const result = await runGitBounded({ root: this.root, args, max_stdout_bytes: maxBytes });
+  private async gitText(args: string[], maxBytes: number, env?: NodeJS.ProcessEnv): Promise<string> {
+    const result = await runGitBounded({ root: this.root, args, max_stdout_bytes: maxBytes, env });
     return result.stdout;
   }
 

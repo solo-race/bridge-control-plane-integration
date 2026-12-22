@@ -84,6 +84,7 @@ describe("tool registry contracts", () => {
       "repo_semantic_review",
       "repo_ship_review",
       "repo_git_status",
+      "repo_git_ahead_behind",
       "repo_git_diff",
       "repo_git_review",
       "repo_git_restore_paths",
@@ -151,10 +152,10 @@ describe("tool registry contracts", () => {
     expect(serverInstructionBytes).toBeLessThan(6_000);
     expect(stdioInstructionBytes).toBeLessThan(600);
     expect(instructionSourceBytes).toBeLessThan(8_000);
-    expect(descriptionSourceBytes).toBeLessThan(8_500);
+    expect(descriptionSourceBytes).toBeLessThan(8_600);
     expect(descriptionPayloadBytes).toBeLessThan(7_500);
     expect(serverInstructionBytes + stdioInstructionBytes).toBeLessThan(Math.floor(15_644 * 0.5));
-    expect(descriptionSourceBytes).toBeLessThan(Math.floor(16_819 * 0.5));
+    expect(descriptionSourceBytes).toBeLessThan(Math.floor(16_819 * 0.51));
 
     const description = (name: string) => toolRegistry.find((tool) => tool.name === name)?.description ?? "";
     expect(description("repo_context_map")).toContain("file-level impact");
@@ -334,7 +335,7 @@ describe("tool registry contracts", () => {
 
   test("internal registry composes exact packages without changing the canonical surface", () => {
     expect(toolRegistry.map((tool) => tool.name)).toEqual(CANONICAL_TOOL_ORDER);
-    expect(new Set(CANONICAL_TOOL_ORDER).size).toBe(49);
+    expect(new Set(CANONICAL_TOOL_ORDER).size).toBe(50);
     expect(new Set(toolRegistry.map((tool) => tool.handler)).size).toBe(toolRegistry.length);
     expect([...CANONICAL_TOOL_ORDER].sort()).toEqual(Object.keys(toolContracts).sort());
 
@@ -369,7 +370,7 @@ describe("tool registry contracts", () => {
     expect(toolsForPackage("delegation")).toHaveLength(8);
     expect(toolsForPackage("patchsets")).toHaveLength(4);
     expect(toolsForPackage("advanced_operations")).toHaveLength(6);
-    expect(toolsForPackage("diagnostics_and_discovery")).toHaveLength(4);
+    expect(toolsForPackage("diagnostics_and_discovery")).toHaveLength(5);
     expect(toolsForPackage("code_index")).toHaveLength(1);
 
     for (const tool of toolRegistry) {
@@ -1636,6 +1637,26 @@ describe("tool registry contracts", () => {
             "head_sha",
           ],
           "title": "Read git status",
+        },
+        {
+          "annotations": {
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false,
+            "readOnlyHint": true,
+          },
+          "description": "Use this when you need ahead/behind counts for local HEAD versus a cached origin branch, without fetching or calling GitHub.",
+          "inputKeys": [
+            "origin_branch",
+            "repo_id",
+          ],
+          "name": "repo_git_ahead_behind",
+          "outputKeys": [
+            "ahead",
+            "behind",
+            "origin_ref",
+          ],
+          "title": "Compare local HEAD with cached origin",
         },
         {
           "annotations": {

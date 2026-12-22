@@ -65,6 +65,7 @@ describe("stdio MCP adapter", () => {
     const specialistSamples = [
       "repo_prepare_patchset",
       "repo_code_index",
+      "repo_git_ahead_behind",
       "repo_prepare_codex_task",
       "repo_agent_runs",
       "repo_write_codex_task"

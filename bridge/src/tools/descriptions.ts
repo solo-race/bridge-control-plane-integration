@@ -16,6 +16,7 @@ export const descriptions = {
   repo_semantic_review: "Use this when current changes need standalone evidence-based semantic risk review. Use repo_ship_review for combined final readiness.",
   repo_ship_review: "Use this when combined final readiness across Git, validation, semantic, and delegation gates is needed before ship. Compact is default; detail=full adds granular expert evidence and payloads.",
   repo_git_status: "Use this when checking branch, HEAD, cleanliness, or changed-file status. It does not read file contents.",
+  repo_git_ahead_behind: "Use this when you need ahead/behind counts for local HEAD versus a cached origin branch, without fetching or calling GitHub.",
   repo_git_diff: "Use this when raw Git diff content is requested. Default first call should pass only repo_id; add filters only for a second pass.",
   repo_git_review: "Use this when reviewing current Git state or planning commit and recovery without mutation. Compact is default; detail=full adds granular and dry-run payloads.",
   repo_git_restore_paths: "Use this when explicitly restoring reviewed unstaged tracked paths. Prefer repo_write_recover for normal composite recovery.",

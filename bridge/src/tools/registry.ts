@@ -25,6 +25,7 @@ export const CANONICAL_TOOL_ORDER = [
   "repo_semantic_review",
   "repo_ship_review",
   "repo_git_status",
+  "repo_git_ahead_behind",
   "repo_git_diff",
   "repo_git_review",
   "repo_git_restore_paths",

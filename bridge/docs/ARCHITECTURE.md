@@ -36,7 +36,7 @@ path.
 - `src/tools/contracts.ts` is the single tool-name to contract map; `ToolName` is derived from its keys.
 - `src/tools/tool-definition.ts` defines internal package, tier, capability, contract, annotation, and handler metadata.
 - `src/tools/packages/*` owns each tool definition exactly once in one of six internal packages.
-- `src/tools/registry.ts` validates package completeness and duplicates, then composes the canonical 49-tool order.
+- `src/tools/registry.ts` validates package completeness and duplicates, then composes the canonical 50-tool order.
 - `src/tools/define-tool.ts` converts registry contract objects to MCP SDK schemas and registers metadata.
 - `src/tools/handlers/*` contains package-scoped thin adapters from tool input to services.
 - `src/tools/handler-support.ts` centralizes input parsing, error envelopes, legacy delegation migration guidance, and HEAD guards shared by handlers.
@@ -71,7 +71,7 @@ result envelopes.
 
 Contracts define schemas. `toolContracts` assigns exactly one input and output contract to each tool and supplies the derived `ToolName` type. Package modules assign title, annotation, package, tier, optional capability requirements, and handler exactly once. The central registry rejects duplicate or missing definitions and restores the canonical public order before registration. `define-tool` is the only layer that turns Zod objects into MCP SDK `inputSchema` and `outputSchema` shapes. Package handlers resolve approved repos and call services.
 
-The HTTP runtime registers the complete 49-tool surface. The native stdio
+The HTTP runtime registers the complete 50-tool surface. The native stdio
 adapter registers the 26-tool default tier of that same registry, plus three
 tools only with [`--enable-delegation`](SETUP.md#local-pi-review-from-spinecodex).
 Other specialist tools remain available through HTTP and `gpt-repo-local`. The
@@ -172,7 +172,7 @@ direction, or create next-tool payloads. A passed product review already
 provides checkpoint evidence, so no separate checkpoint file, write tool,
 database, or dashboard is required.
 
-A dedicated workflow-drift regression suite protects the intentional 49-tool
+A dedicated workflow-drift regression suite protects the intentional 50-tool
 surface, canonical documentation, and the authority separation between work
 sessions, explicit-goal planning, run evidence, integration approval, and
 Git/ship review.
