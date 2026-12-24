@@ -6,6 +6,7 @@ import type {
 } from "../contracts/delegation-v3.contract.js";
 import type { z } from "zod";
 
+type LegacyTemplate = "initial" | "receipt";
 type ResultPaths = { resultJsonPath: string };
 type DelegationAuditV3 = z.infer<typeof DelegationAuditV3Schema>;
 
@@ -16,7 +17,7 @@ export function renderDelegationPromptV3(input: {
   productBinding: DelegationProductBindingV3;
   effectiveForbiddenPaths: readonly string[];
   audit: DelegationAuditV3;
-  includeReceiptChangeRule?: boolean;
+  legacyTemplate?: LegacyTemplate;
 }): string {
   const { task, runId, paths, productBinding, effectiveForbiddenPaths, audit } = input;
   return [
@@ -47,11 +48,13 @@ export function renderDelegationPromptV3(input: {
       ? [renderCriteria("Product Acceptance Criteria", task.product_alignment.product_acceptance_criteria)]
       : []),
     renderCriteria("Technical Acceptance Criteria", task.technical_acceptance_criteria),
-    renderValidation(task),
+    renderValidation(task, input.legacyTemplate),
     renderRunner(task),
     renderAudit(audit),
-    renderCompletion(task, paths, input.includeReceiptChangeRule ?? true),
-    "Do not stage, commit, push, deploy, or modify Git history.",
+    renderCompletion(task, paths, input.legacyTemplate),
+    input.legacyTemplate
+      ? "Do not stage, commit, push, deploy, or modify Git history."
+      : "Follow the task, repository instructions and runtime permissions for local Git operations, including staging and commits. This handoff does not authorize pushing or deploying.",
     "Do not edit `.chatgpt/**` except this run's authoritative `RESULT.json`.",
     ""
   ].filter((section) => section !== "").join("\n");
@@ -172,7 +175,7 @@ function renderCriteria(title: string, values: readonly { id: string; criterion:
   ].join("\n");
 }
 
-function renderValidation(task: DelegationTaskV3): string {
+function renderValidation(task: DelegationTaskV3, legacyTemplate?: LegacyTemplate): string {
   if (!task.validation) return "";
   return [
     "## Structured Validation",
@@ -180,7 +183,9 @@ function renderValidation(task: DelegationTaskV3): string {
     `- profile: ${task.validation.profile}`,
     ...task.validation.test_paths.map((path) => `- test_path: ${path}`),
     "",
-    "Use the repository's safe validation workflow. Do not construct or execute an arbitrary shell command.",
+    legacyTemplate
+      ? "Use the repository's safe validation workflow. Do not construct or execute an arbitrary shell command."
+      : "Run the requested validation using the repository's workflow and the tools available in the agent runtime.",
     ""
   ].join("\n");
 }
@@ -216,7 +221,7 @@ function renderAudit(audit: DelegationAuditV3): string {
   ].join("\n");
 }
 
-function renderCompletion(task: DelegationTaskV3, paths: ResultPaths, includeReceiptChangeRule: boolean): string {
+function renderCompletion(task: DelegationTaskV3, paths: ResultPaths, legacyTemplate?: LegacyTemplate): string {
   const result: DelegationResultV3 = {
     schema_version: 3,
     repo_id: task.repo_id,
@@ -244,9 +249,12 @@ function renderCompletion(task: DelegationTaskV3, paths: ResultPaths, includeRec
     "A completed result must report every PAC and TAC id exactly once, use `passed` for every criterion with concrete evidence, and contain no blockers or scope-extension requests.",
     "For blocked work, use `passed` for criteria already proven, `failed` for criteria disproven, and `unverified` for criteria not yet proven.",
     "A blocked result must include a blocker or a structured scope_extension_required entry.",
-    ...(includeReceiptChangeRule ? [
+    ...(legacyTemplate !== "initial" ? [
       "Do not list the result receipt (`RESULT.json`) in `changed_files`; if the task made no project changes (including read-only work), set both `changed_files` and `connected_changes` to `[]`."
     ] : []),
+    ...(legacyTemplate ? [] : [
+      "Report both committed and uncommitted project changes in `changed_files`, including both paths of a rename."
+    ]),
     "Use this exact completed-result shape:",
     "",
     "```json",
@@ -256,8 +264,10 @@ function renderCompletion(task: DelegationTaskV3, paths: ResultPaths, includeRec
     "Do not create alternate result artifacts; RESULT.json is the only result artifact for this task.",
     "After RESULT.json is valid, provide a separate user-facing completion response in the agent chat.",
     "Follow the active AGENTS.md communication and language rules.",
-    "Explain what was completed, what became better in practice, whether the user must act, and any meaningful remaining limitation.",
-    "Do not copy the technical RESULT.json evidence into the chat response. Do not list changed files, commands, PAC/TAC evidence, schemas, artifacts, or internal implementation terms unless the user explicitly asks or needs them to make a decision.",
+    ...(legacyTemplate ? [
+      "Explain what was completed, what became better in practice, whether the user must act, and any meaningful remaining limitation.",
+      "Do not copy the technical RESULT.json evidence into the chat response. Do not list changed files, commands, PAC/TAC evidence, schemas, artifacts, or internal implementation terms unless the user explicitly asks or needs them to make a decision."
+    ] : []),
     ""
   ].join("\n");
 }

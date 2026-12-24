@@ -10,6 +10,7 @@ type CheckStatus = CodexTechnicalReadiness["checks"][keyof CodexTechnicalReadine
 
 export function applyCodexReviewReadiness(input: {
   integrity: CodexReviewResult["integrity"];
+  baselineVerified: boolean;
   scope: CodexReviewResult["scope_evidence"];
   acceptance: CodexReviewResult["acceptance_evidence"];
   technicalAcceptance: CodexReviewResult["technical_acceptance_evidence"];
@@ -26,6 +27,7 @@ export function applyCodexReviewReadiness(input: {
 } {
   const technicalReadiness = evaluateCodexTechnicalReadiness({
     integrity: input.integrity,
+    baselineVerified: input.baselineVerified,
     scope: input.scope,
     technicalAcceptance: input.technicalAcceptance,
     status: input.status,
@@ -53,6 +55,7 @@ export function applyCodexReviewReadiness(input: {
 
 export function evaluateCodexTechnicalReadiness(input: {
   integrity: CodexReviewResult["integrity"];
+  baselineVerified?: boolean;
   scope: CodexReviewResult["scope_evidence"];
   technicalAcceptance: CodexReviewResult["technical_acceptance_evidence"];
   status: CodexParsedResult["status"] | undefined;
@@ -76,9 +79,9 @@ export function evaluateCodexTechnicalReadiness(input: {
     : Boolean(input.manifest.validation);
   const checks: CodexTechnicalReadiness["checks"] = {
     integrity: input.integrity.manifest_bound ? "passed" : "failed",
-    baseline: input.integrity.head_matches_baseline === true
+    baseline: input.baselineVerified === true
       ? "passed"
-      : input.integrity.head_matches_baseline === false ? "failed" : "incomplete",
+      : input.baselineVerified === false ? "failed" : "incomplete",
     authorization: input.manifest.schema_version === 3
       ? input.integrity.authorization_matches === true ? "passed" : "failed"
       : input.integrity.manifest_bound ? "passed" : "failed",

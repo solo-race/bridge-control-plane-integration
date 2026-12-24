@@ -147,6 +147,33 @@ describe("Delegation v3 lineage", () => {
     expect(childPrompt.indexOf("## Lineage")).toBeLessThan(childPrompt.indexOf("## Assignment"));
   });
 
+  test("baselines a corrective child on reported commits but refuses unreported or unauthorized parent commits", async () => {
+    const { root } = await lineageFixture();
+    const service = taskService(root);
+    const parent = await service.write(rootTask({ authorization_scope: ["src/**"] }));
+    const input = { repo_id: "fixture", run_id: parent.run_id };
+    await writeFile(join(root, "src/app.ts"), "export const partial = true;\n");
+    await execFileAsync("git", ["commit", "-m", "partial work", "--", "src/app.ts"], { cwd: root });
+    await writeV3Result(root, parent.run_id, { status: "blocked" });
+    expect((await reviewService(root).review(input)).review_loop?.status).toBe("blocked");
+
+    await writeV3Result(root, parent.run_id, { status: "blocked", changed_files: ["src/app.ts"] });
+    const review = await reviewService(root).review(input);
+    const payload = childPayload(review.next_tool_payloads?.repo_write_codex_task);
+    const child = await service.write({ ...payload, run_id: CHILD_ONE_ID });
+    const manifest = await readV3Manifest(root, child.manifest_path);
+    expect(manifest.baseline.head_sha).toBe(review.git_review?.head_sha);
+    expect(manifest.baseline.initial_changed_paths).not.toContain("src/app.ts");
+
+    await writeFile(join(root, "docs/guide.md"), "# Unauthorized\n");
+    await execFileAsync("git", ["commit", "-m", "unauthorized", "--", "docs/guide.md"], { cwd: root });
+    await writeV3Result(root, parent.run_id, { status: "blocked", changed_files: ["src/app.ts", "docs/guide.md"] });
+    expect((await reviewService(root).review(input)).review_loop?.status).toBe("blocked");
+    await expect(service.write({ ...payload, run_id: CHILD_TWO_ID })).rejects.toMatchObject({
+      code: "RUNNER_POLICY_BLOCKED", message: expect.stringContaining("authorized commits")
+    });
+  });
+
   test("creates a scope-amendment child only from exact structured parent RESULT.json evidence", async () => {
     const fixture = await lineageFixture();
     const service = taskService(fixture.root);

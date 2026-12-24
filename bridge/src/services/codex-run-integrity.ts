@@ -47,20 +47,20 @@ export function evaluateCodexRunIntegrity(
   const productBindingMatches = manifest.product_binding.kind === "not_required"
     ? true
     : hashCanonical(manifest.product_binding.snapshot) === manifest.product_binding.snapshot_sha256;
-  const renderExpectedPrompt = (includeReceiptChangeRule: boolean) => bindPromptToBaseline(renderDelegationPromptV3({
+  const renderExpectedPrompt = (legacyTemplate?: "initial" | "receipt") => bindPromptToBaseline(renderDelegationPromptV3({
     task: manifest.task,
     runId: manifest.run_id,
     paths,
     productBinding: manifest.product_binding,
     effectiveForbiddenPaths: manifest.authorization.effective_forbidden_paths,
     audit: manifest.delegation_audit,
-    includeReceiptChangeRule
+    legacyTemplate
   }), manifest.baseline);
   const promptHashMatches = prompt === undefined ? false : sha256Text(prompt) === manifest.prompt_sha256;
   const promptByteCountMatches = prompt === undefined ? false : Buffer.byteLength(prompt, "utf8") === manifest.prompt_byte_count;
-  // Runs prepared before the receipt rule must still match their original template exactly.
+  // Previously prepared runs must still match one complete historical template.
   const promptContentMatches = prompt !== undefined
-    && (prompt === renderExpectedPrompt(true) || prompt === renderExpectedPrompt(false));
+    && (prompt === renderExpectedPrompt() || prompt === renderExpectedPrompt("receipt") || prompt === renderExpectedPrompt("initial"));
   const manifestBound = policyMatches
     && authorizationMatches
     && baselineMatches

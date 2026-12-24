@@ -8,7 +8,12 @@ protocol; use the direct workflow described in the
 GPT Repo MCP supports delegation through repository-owned files and explicit
 review tools. The protocol lets a manual or external implementation agent work
 against a bounded task while the MCP server retains authority over validation,
-review, staging, and local commit preparation.
+review, and its own Git operations.
+
+The task, repository instructions, and agent runtime govern local staging,
+commits, and validation commands. Configure the agent's sandbox accordingly.
+The Bridge runner does not stage or commit automatically, and handing off a
+task does not authorize a push or deployment.
 
 Writing a task with runner mode `queued` records handoff intent only. The
 public MCP server does not execute agents, schedule implementation work, load
@@ -27,7 +32,8 @@ provider credentials, or supervise external processes.
    evidence, and technical readiness.
 5. Record the required state-bound product or technical verdict with
    `repo_write_codex_review`.
-6. Use the normal ship review and its exact stage-commit or recovery payload.
+6. Use the normal ship review and, for remaining changes, its exact stage-commit
+   or recovery payload.
    For several related runs in one dirty worktree, use the separately
    authorized integration-review path described below.
 
@@ -111,10 +117,16 @@ Review authority applies to exact repository state, not to an agent's claim:
 - task manifests bind repository identity, run identity, prompt content,
   authorization, baseline HEAD, and relevant contract hashes;
 - modern v3 runs fingerprint paths that were already dirty at task creation;
+- the runner checks the baseline before submission. During the run, HEAD can
+  advance through descendant commits. Report every project path touched by
+  those commits (including both sides of renames and later reversions) and
+  any uncommitted work in `RESULT.json`;
+- for queued runs, review and child creation check an advanced HEAD against
+  the runner's recorded final HEAD;
 - review attributes only connected changes inside the effective authorized
   scope;
-- a HEAD change or byte change inside the attributed pathset makes the review
-  stale;
+- after review, a HEAD change or a byte change inside the attributed pathset
+  makes the review stale;
 - unrelated work outside a modern run's attributed pathset does not stale that
   run; and
 - older v3 artifacts without initial path states use conservative

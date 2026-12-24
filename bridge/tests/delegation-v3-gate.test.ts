@@ -13,6 +13,8 @@ import { GitOperationsService } from "../src/services/git-operations-service.js"
 import { GitReviewService } from "../src/services/git-review-service.js";
 import { OperationsPolicy } from "../src/services/operations-policy.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
+import { SemanticReviewService } from "../src/services/semantic-review-service.js";
+import { ShipReviewService } from "../src/services/ship-review-service.js";
 import { WritePolicy } from "../src/services/write-policy.js";
 import { parseCodexRunManifest } from "../src/services/codex-run-manifest.js";
 import { writeV3Result } from "./fixtures/delegation-v3-run-fixture.js";
@@ -90,6 +92,30 @@ describe("RNV-03C shared delegation gate", () => {
       expected_staged_paths: ["src/app.ts"],
       dry_run: true
     })).resolves.toMatchObject({ committed_paths: ["src/app.ts"] });
+  });
+
+  test("ship review checks the attested run even when its work is already committed", async () => {
+    const { root } = await gateFixture("enforce");
+    await writeTechnicalRun(root, RUN_A);
+    await changeAndResult(root, RUN_A, "export const localCommit = true;\n");
+    await git(root, ["commit", "-m", "agent work", "--", "src/app.ts"]);
+    await attestTechnical(root, RUN_A);
+    const review = await codexReview(root).review({ repo_id: "fixture", run_id: RUN_A });
+    const payload = review.next_tool_payloads?.repo_ship_review;
+    if (!payload) throw new Error("Expected ship review payload.");
+    const ship = new ShipReviewService({
+      gitReview: gitReview(root),
+      semanticReview: new SemanticReviewService(root, new PathSandbox(root)),
+      failureDiagnose: { async diagnose() { throw new Error("Unexpected failure diagnosis."); } }
+    });
+    const result = await ship.review(payload);
+    expect(result.git_review.delegation_gate.status).toBe("passed");
+    expect(result.ship_readiness.reasons).not.toContain("DELEGATION_GATE_RUN_MISMATCH");
+    expect(result.next_tool_payloads.repo_write_stage_commit).toBeUndefined();
+    expect(result.next_tool_payloads.repo_write_commit).toBeUndefined();
+
+    await git(root, ["commit", "--allow-empty", "-m", "later work"]);
+    expect((await ship.review(payload)).ship_readiness.reasons).toContain("DELEGATION_REVIEW_STATE_CHANGED");
   });
 
   test("a valid attestation permits composite stage-and-commit through both gate checks", async () => {

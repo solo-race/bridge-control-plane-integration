@@ -18,6 +18,8 @@ import {
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { parseCodexRunManifest } from "./codex-run-manifest.js";
 import { GitService } from "./git-service.js";
+import { readDelegationCommitPaths } from "./delegation-v3-commits.js";
+import { correlateCodexReviewPaths, readReviewPathStates } from "./codex-review-evidence.js";
 import { matchesGlob } from "./glob-service.js";
 import { evaluateCodexRunIntegrity } from "./codex-run-integrity.js";
 import { codexRunPaths } from "./codex-run-paths.js";
@@ -125,8 +127,8 @@ export class DelegationV3LineageService {
     if (runId === root.run_id) throw lineageError("A child run id must differ from its root run id.");
 
     await this.assertStoredLineageBinding(parent, root);
-    await this.assertTerminalParent(parent);
-    await this.assertNoUnauthorizedCurrentChanges(parent);
+    const parentResult = await this.assertTerminalParent(parent);
+    await this.assertNoUnauthorizedCurrentChanges(parent, parentResult);
     const childrenCreated = await this.countChildren(root.run_id);
     if (childrenCreated >= MAX_DELEGATION_V3_CHILDREN) {
       throw lineageError("The shared Delegation v3 child-run limit has been reached.", {
@@ -180,7 +182,7 @@ export class DelegationV3LineageService {
         ? manifest
         : await this.readManifest(repoId, rootRunId);
       await this.assertStoredLineageBinding(manifest, root);
-      await this.assertNoUnauthorizedCurrentChanges(manifest);
+      await this.assertNoUnauthorizedCurrentChanges(manifest, result);
     } catch {
       return {
         metadata: {
@@ -438,18 +440,36 @@ export class DelegationV3LineageService {
     }
   }
 
-  private async assertNoUnauthorizedCurrentChanges(parent: DelegationRunManifestV3): Promise<void> {
+  private async assertNoUnauthorizedCurrentChanges(parent: DelegationRunManifestV3, result?: DelegationResultV3): Promise<void> {
     const status = await this.git.status();
-    if (status.head_sha !== parent.baseline.head_sha) {
-      throw lineageError("Delegation v3 child creation requires the parent baseline HEAD to remain current.", {
+    const committedPaths = await readDelegationCommitPaths(this.rootPath, this.git, parent, status.head_sha);
+    if (!committedPaths) {
+      throw lineageError("Delegation v3 child creation requires the parent baseline or verified final HEAD.", {
         expected_head_sha: parent.baseline.head_sha,
         actual_head_sha: status.head_sha
       });
     }
-    const preExisting = new Set(parent.baseline.initial_changed_paths);
-    const newlyObserved = [...new Set(status.files
+    const dirtyPaths = status.files
       .flatMap(({ original_path, path }) => [original_path, path])
-      .filter((path): path is string => typeof path === "string")
+      .filter((path): path is string => typeof path === "string");
+    if (committedPaths.length) {
+      const currentPaths = dirtyPaths.concat(committedPaths);
+      const claimedPaths = result?.changed_files ?? [];
+      const scope = correlateCodexReviewPaths({
+        runId: parent.run_id,
+        manifest: parent,
+        currentPaths,
+        committedPaths,
+        claimedPaths,
+        currentPathStates: await readReviewPathStates(this.git, parent, currentPaths, claimedPaths)
+      });
+      if (scope.observed_but_unreported.length || scope.attribution_ambiguous_paths.length
+        || scope.out_of_scope_paths.length || scope.forbidden_paths.length) {
+        throw lineageError("Delegation v3 child creation requires authorized commits attributable to the parent RESULT.json.");
+      }
+    }
+    const preExisting = new Set(parent.baseline.initial_changed_paths);
+    const newlyObserved = [...new Set(dirtyPaths
       .filter((path) => !path.startsWith(".chatgpt/"))
       .filter((path) => !preExisting.has(path)))];
     const unauthorized = newlyObserved.filter((path) =>
@@ -478,8 +498,9 @@ export class DelegationV3LineageService {
     }
   }
 
-  private async assertTerminalParent(parent: DelegationRunManifestV3): Promise<void> {
-    if (await this.readResult(parent)) return;
+  private async assertTerminalParent(parent: DelegationRunManifestV3): Promise<DelegationResultV3 | undefined> {
+    const receipt = await this.readResult(parent);
+    if (receipt) return receipt.result;
     const status = await new DelegationRunStore(this.rootPath).readStatus(parent.run_id).catch(() => undefined);
     if (
       status

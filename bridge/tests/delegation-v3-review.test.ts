@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
 import type { ProductContract } from "../src/contracts/product-contract.contract.js";
+import { DelegationRunStore } from "../src/delegation/run-store.js";
+import { persistFinalizationDecision } from "../src/runner/git-evidence-finalizer.js";
 import { CodexResultService } from "../src/services/codex-result-service.js";
 import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
 import { GitReviewService } from "../src/services/git-review-service.js";
@@ -13,6 +15,7 @@ import { sha256Text } from "../src/services/codex-task-policy.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { WritePolicy } from "../src/services/write-policy.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
+import { runnerStatusBinding, writeV3Result } from "./fixtures/delegation-v3-run-fixture.js";
 
 const execFileAsync = promisify(execFile);
 const FIXED_NOW = new Date("2026-07-18T23:30:00.000Z");
@@ -102,6 +105,60 @@ function technicalTask() {
 }
 
 describe("Delegation v3 review compatibility", () => {
+  test("reviews committed manual work and rejects unreported commits", async () => {
+    const { root } = await reviewFixture(false);
+    const task = await taskService(root).write(technicalTask());
+    const input = { repo_id: "fixture", run_id: task.run_id };
+    await writeFile(join(root, "src/app.ts"), "export const committed = true;\n");
+    await execFileAsync("git", ["commit", "-m", "implementation", "--", "src/app.ts"], { cwd: root });
+    await writeV3Result(root, task.run_id, { changed_files: ["src/app.ts"] });
+    const review = await reviewService(root).review(input);
+    expect(review.integrity.head_matches_baseline).toBe(false);
+    expect(review.technical_readiness.status).toBe("passed");
+    expect(review.warnings).not.toContain("CODEX_BASELINE_HEAD_MISMATCH");
+    expect(review.review_state).toMatchObject({
+      status: "available", head_sha: review.git_review?.head_sha, changed_paths: ["src/app.ts"]
+    });
+
+    await writeV3Result(root, task.run_id);
+    const unreported = await reviewService(root).review(input);
+    expect(unreported.scope_evidence.observed_but_unreported).toEqual(["src/app.ts"]);
+    expect(unreported.technical_readiness.checks.change_attribution).toBe("failed");
+  });
+
+  test("queued review accepts only the HEAD captured by finalization", async () => {
+    const { root } = await reviewFixture(false);
+    const task = await taskService(root).write({
+      ...technicalTask(), runner: { mode: "queued", requested_runner: "codex_app_server" }
+    });
+    const input = { repo_id: "fixture", run_id: task.run_id };
+    const store = new DelegationRunStore(root);
+    const run = await store.readRun(task.run_id);
+    await store.writeStatus({
+      ...input,
+      ...runnerStatusBinding(task.run_id, 3),
+      runner: "codex_app_server",
+      status: "running",
+      result_found: false,
+      validation: { status: "missing", profile: null, artifact_path: null },
+      commit: { attempted: false, allowed: false, status: "skipped", commit_sha: null }
+    });
+    await writeFile(join(root, "src/app.ts"), "export const value = 1;\n");
+    await execFileAsync("git", ["commit", "-m", "agent", "--", "src/app.ts"], { cwd: root });
+    const result = await writeV3Result(root, task.run_id, { changed_files: ["src/app.ts"] });
+    expect((await reviewService(root).review(input)).technical_readiness.checks.baseline).toBe("failed");
+    await persistFinalizationDecision({
+      root, run, decision: { status: "completion_eligible", result, warnings: [] }
+    });
+    expect((await reviewService(root).review(input)).technical_readiness.status).toBe("passed");
+    await writeFile(join(root, "src/app.ts"), "export const value = 2;\n");
+    await execFileAsync("git", ["commit", "-m", "later", "--", "src/app.ts"], { cwd: root });
+    const stale = await reviewService(root).review(input);
+    expect(stale.technical_readiness.checks.baseline).toBe("failed");
+    expect(stale.warnings).toContain("CODEX_BASELINE_HEAD_MISMATCH");
+    expect(stale.review_loop?.status).toBe("blocked");
+  });
+
   test("verifies v3 integrity and PAC/TAC evidence but suppresses ship payloads pending attestation", async () => {
     const fixture = await reviewFixture(true);
     const task = await taskService(fixture.root).write(productTask());
@@ -178,14 +235,22 @@ describe("Delegation v3 review compatibility", () => {
     expect(review.next_tool_payloads).not.toHaveProperty("repo_write_codex_task");
   });
 
-  test("accepts the original v3 prompt without the receipt rule but rejects other prompt changes", async () => {
+  test("accepts both historical v3 prompts but rejects other prompt changes", async () => {
     const fixture = await reviewFixture(false);
     const task = await taskService(fixture.root).write(technicalTask());
     const promptPath = join(fixture.root, task.prompt_path);
     const manifestPath = join(fixture.root, task.manifest_path);
     const manifest = parseCodexRunManifest(JSON.parse(await readFile(manifestPath, "utf8")));
     const currentPrompt = await readFile(promptPath, "utf8");
-    const oldPrompt = currentPrompt.replace(/^Do not list the result receipt .*\n/m, "");
+    const receiptPrompt = currentPrompt
+      .replace(/^Report both committed and uncommitted .*\n/m, "")
+      .replace(/\nFollow the task, repository instructions .*$/m, [
+        "Explain what was completed, what became better in practice, whether the user must act, and any meaningful remaining limitation.",
+        "Do not copy the technical RESULT.json evidence into the chat response. Do not list changed files, commands, PAC/TAC evidence, schemas, artifacts, or internal implementation terms unless the user explicitly asks or needs them to make a decision.",
+        "",
+        "Do not stage, commit, push, deploy, or modify Git history."
+      ].join("\n"));
+    const oldPrompt = receiptPrompt.replace(/^Do not list the result receipt .*\n/m, "");
     expect(oldPrompt).not.toBe(currentPrompt);
 
     const reviewWithPrompt = async (prompt: string) => {
@@ -198,6 +263,8 @@ describe("Delegation v3 review compatibility", () => {
       return reviewService(fixture.root).review({ repo_id: "fixture", run_id: task.run_id });
     };
 
+    const receipt = await reviewWithPrompt(receiptPrompt);
+    expect(receipt.integrity).toMatchObject({ manifest_bound: true, prompt_content_matches: true });
     const original = await reviewWithPrompt(oldPrompt);
     expect(original.integrity).toMatchObject({ manifest_bound: true, prompt_content_matches: true });
 

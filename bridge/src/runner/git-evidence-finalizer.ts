@@ -180,7 +180,7 @@ function gitStatusFields(run: DelegationV3RunRecord, evidence: GitEvidence | und
   if (!evidence?.status || evidence.worktreeFingerprint === undefined) return {};
   const baseline = run.manifest.baseline;
   const changedPaths = run.runner.requested_runner === "pi_rpc"
-    ? evidence.status.head_sha === baseline.head_sha ? evidence.scope.newly_observed_paths : []
+    ? evidence.gateReasons.includes("baseline_head_mismatch") ? [] : evidence.scope.newly_observed_paths
     : allowAttribution ? evidence.scope.attributed_paths : [];
   return {
     head_before: baseline.head_sha,
@@ -203,22 +203,23 @@ async function captureGitEvidence(
       git.status(),
       git.worktreeFingerprint()
     ]);
+    const committedPaths = await git.committedPathsSince(run.manifest.baseline.head_sha, status.head_sha);
     const currentPaths = status.files
       .flatMap((entry) => [entry.original_path, entry.path])
-      .filter((path): path is string => Boolean(path));
+      .filter((path): path is string => Boolean(path))
+      .concat(committedPaths ?? []);
     const currentPathStates = enforceGate || run.runner.requested_runner === "pi_rpc"
       ? await readReviewPathStates(git, run.manifest, currentPaths, claimedPaths) : undefined;
     const scope = correlateCodexReviewPaths({
       runId: run.run_id,
       manifest: run.manifest,
       currentPaths,
+      committedPaths,
       claimedPaths,
       currentPathStates
     });
-    const gateReasons = enforceGate
-      ? gitGateReasons(run.manifest.baseline.head_sha, status.head_sha, scope)
-      : run.runner.requested_runner === "pi_rpc" && run.manifest.baseline.head_sha !== status.head_sha
-        ? ["baseline_head_mismatch" as const] : [];
+    const gateReasons = enforceGate ? gitGateReasons(scope) : [];
+    if (committedPaths === undefined) gateReasons.push("baseline_head_mismatch");
     return { status, worktreeFingerprint, scope, gateReasons };
   } catch {
     return {
@@ -228,13 +229,8 @@ async function captureGitEvidence(
   }
 }
 
-function gitGateReasons(
-  baselineHead: string,
-  currentHead: string,
-  scope: ScopeEvidence
-): GitEvidenceGateReason[] {
+function gitGateReasons(scope: ScopeEvidence): GitEvidenceGateReason[] {
   const reasons: GitEvidenceGateReason[] = [];
-  if (baselineHead !== currentHead) reasons.push("baseline_head_mismatch");
   if (scope.unattributed_paths.length > 0) reasons.push("unattributed_paths");
   if (scope.out_of_scope_paths.length > 0) reasons.push("out_of_scope_paths");
   if (scope.forbidden_paths.length > 0) reasons.push("forbidden_paths");

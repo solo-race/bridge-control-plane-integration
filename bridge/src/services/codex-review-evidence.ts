@@ -36,10 +36,13 @@ export function correlateCodexReviewPaths(input: {
   runId: string;
   manifest?: CodexRunManifest;
   currentPaths: readonly string[];
+  committedPaths?: readonly string[];
   claimedPaths: readonly string[];
   currentPathStates?: readonly GitPathState[];
 }): CodexReviewResult["scope_evidence"] {
-  const currentPaths = uniqueSorted(input.currentPaths.filter((path) => !isReviewOperationalArtifact(path, input.runId)));
+  // Run artifacts are expected on disk, but must never be hidden in commits.
+  const committed = new Set(input.committedPaths);
+  const currentPaths = uniqueSorted(input.currentPaths.filter((path) => committed.has(path) || !isReviewOperationalArtifact(path, input.runId)));
   const claimedPaths = uniqueSorted(input.claimedPaths.filter((path) => !isReviewOperationalArtifact(path, input.runId)));
   const initialPaths = initialReviewPaths(input.manifest, input.runId);
   const initialSet = new Set(initialPaths);
@@ -59,19 +62,21 @@ export function correlateCodexReviewPaths(input: {
   if (input.manifest?.schema_version === 3 && input.manifest.task.runner.requested_runner === "pi_rpc") {
     if (input.currentPathStates === undefined) throw new Error("Pi review requires current Git path states.");
     const dirtyBaselineChanges = piBaselineDrift(input.manifest, input.currentPathStates);
-    const observed = uniqueSorted([...observedAfterBaseline, ...dirtyBaselineChanges]);
+    const attributable = uniqueSorted([...observedAfterBaseline, ...dirtyBaselineChanges]);
+    const observed = uniqueSorted([...attributable, ...committed]);
     const observedSet = new Set(observed);
     return {
       newly_observed_paths: observed,
       pre_existing_paths: initialPaths.filter((path) => !observedSet.has(path)),
-      attributed_paths: observed.filter((path) => claimedSet.has(path)),
+      attributed_paths: attributable.filter((path) => claimedSet.has(path)),
       dirty_baseline_attributed_paths: dirtyBaselineChanges.filter((path) => claimedSet.has(path)),
       unattributed_paths: [],
       out_of_scope_paths: allowed.length === 0 ? [] : observed.filter((path) => !matchesAnyPattern(path, allowed)),
       forbidden_paths: observed.filter((path) => matchesAnyPattern(path, forbidden)),
       claimed_but_not_observed: claimedPaths.filter((path) => !observedSet.has(path)),
       observed_but_unreported: observed.filter((path) => !claimedSet.has(path)),
-      attribution_ambiguous_paths: []
+      attribution_ambiguous_paths: preExisting.filter((path) =>
+        committed.has(path) && claimedSet.has(path) && !dirtyBaselineChanges.includes(path))
     };
   }
   const baselineStates = input.manifest?.schema_version === 3 && input.manifest.baseline.initial_path_states
@@ -88,19 +93,20 @@ export function correlateCodexReviewPaths(input: {
   const attributed = uniqueSorted([...newlyAttributed, ...dirtyBaselineAttributed]);
   const modernAttribution = Boolean(baselineStates && currentStates);
   const effectiveAttributed = modernAttribution ? attributed : observedAfterBaseline;
+  const checkedPaths = uniqueSorted([...effectiveAttributed, ...committed]);
 
   return {
-    newly_observed_paths: modernAttribution ? attributed : observedAfterBaseline,
+    newly_observed_paths: effectiveAttributed,
     pre_existing_paths: preExisting,
-    attributed_paths: modernAttribution ? attributed : observedAfterBaseline,
+    attributed_paths: effectiveAttributed,
     dirty_baseline_attributed_paths: dirtyBaselineAttributed,
     unattributed_paths: modernAttribution
-      ? currentPaths.filter((path) => !initialSet.has(path) && !claimedSet.has(path))
+      ? observedAfterBaseline.filter((path) => !committed.has(path) && !claimedSet.has(path))
       : [],
-    out_of_scope_paths: allowed.length === 0 ? [] : effectiveAttributed.filter((path) => !matchesAnyPattern(path, allowed)),
-    forbidden_paths: effectiveAttributed.filter((path) => matchesAnyPattern(path, forbidden)),
+    out_of_scope_paths: allowed.length === 0 ? [] : checkedPaths.filter((path) => !matchesAnyPattern(path, allowed)),
+    forbidden_paths: checkedPaths.filter((path) => matchesAnyPattern(path, forbidden)),
     claimed_but_not_observed: claimedPaths.filter((path) => !currentSet.has(path)),
-    observed_but_unreported: modernAttribution ? [] : observedAfterBaseline.filter((path) => !claimedSet.has(path)),
+    observed_but_unreported: checkedPaths.filter((path) => !claimedSet.has(path)),
     attribution_ambiguous_paths: ambiguous
   };
 }

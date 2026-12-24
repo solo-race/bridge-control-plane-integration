@@ -79,7 +79,11 @@ describe("Delegation v3 golden prompt matrix", () => {
     expect(prompt).toContain("use `passed` for every criterion with concrete evidence");
     expect(prompt).toContain("provide a separate user-facing completion response");
     expect(prompt).toContain("Follow the active AGENTS.md communication and language rules.");
-    expect(prompt).toContain("Do not copy the technical RESULT.json evidence into the chat response.");
+    expect(prompt).toContain("runtime permissions for local Git operations, including staging and commits");
+    expect(prompt).toContain("Report both committed and uncommitted project changes");
+    expect(prompt).not.toContain("Do not stage, commit");
+    expect(prompt).not.toContain("Do not construct or execute an arbitrary shell command");
+    expect(prompt).not.toContain("Do not list changed files");
     expect(prompt).not.toContain("Then print the same concise outcome summary in the agent chat.");
     expect(prompt).not.toContain("RESULT.md");
     expect(prompt).not.toContain("## Inspect First");

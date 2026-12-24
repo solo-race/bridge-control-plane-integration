@@ -4,7 +4,7 @@ import type { SemanticReviewInput, SemanticReviewResult } from "../contracts/sem
 import type { ShipReviewReason, ShipReviewResult, ShipReviewToolInput } from "../contracts/ship-review.contract.js";
 
 export type ShipReviewDependencies = {
-  gitReview: { review(input: GitReviewInput): Promise<GitReviewResult> };
+  gitReview: { review(input: GitReviewInput & { run_id?: string }): Promise<GitReviewResult> };
   semanticReview: { review(input: SemanticReviewInput): Promise<SemanticReviewResult> };
   failureDiagnose: { diagnose(input: FailureDiagnoseInput): Promise<FailureDiagnoseResult> };
 };
@@ -35,6 +35,7 @@ export class ShipReviewService {
     const [gitReview, semanticReview] = await Promise.all([
       this.dependencies.gitReview.review({
         repo_id: input.repo_id,
+        ...(input.run_id ? { run_id: input.run_id } : {}),
         mode: "commit_plan",
         detail,
         paths: input.paths,

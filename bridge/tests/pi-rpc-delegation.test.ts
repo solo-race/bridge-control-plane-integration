@@ -317,14 +317,20 @@ test("does not mark Pi canceled until its bound operation ends", async () => {
   ]);
 });
 
-test("records partial Pi edits on Worker failure without inventing a result", async () => {
+test("records committed and partial Pi edits on Worker failure without inventing a result", async () => {
   const f = await fixture({ statusSequence: ["running", "failed"] });
   await expect(progressAdmittedRun(f.consumer(), target, {
     ...progressOptions(),
-    onIdle: () => writeFile(join(f.root, "src/restore.ts"), "export const value = 1;\n")
+    onIdle: async () => {
+      await writeFile(join(f.root, "src/app.ts"), "export const value = 3;\n");
+      execFileSync("git", [
+        "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "app", "--", "src/app.ts"
+      ], { cwd: f.root });
+      await writeFile(join(f.root, "src/restore.ts"), "export const value = 1;\n");
+    }
   })).resolves.toEqual({ kind: "terminal", status: "failed" });
   expect(await f.runs.readStatus(runId)).toMatchObject({
-    status: "failed", changed_paths: ["src/restore.ts"], result_found: false
+    status: "failed", changed_paths: ["src/app.ts", "src/restore.ts"], result_found: false
   });
   await expect(readFile(join(f.root, f.manifest.result_json_path))).rejects.toMatchObject({ code: "ENOENT" });
 });

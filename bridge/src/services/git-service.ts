@@ -41,6 +41,19 @@ export class GitService {
     return { branch: branch.trim(), head_sha: headSha.trim(), clean: files.length === 0, files, counts };
   }
 
+  async committedPathsSince(base: string, head: string): Promise<string[] | undefined> {
+    if (base === head) return [];
+    // Any commit reachable only from the baseline means HEAD rewrote or left its history.
+    const env = { PATH: process.env.PATH ?? "", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" };
+    if (await this.gitText(["rev-list", "-1", `${head}..${base}`, "--"], SMALL_GIT_LIMIT, env)) return undefined;
+    // Inspect each commit, not just the net diff: a later revert must not hide a path.
+    const paths = await this.gitText([
+      "log", "--format=", "--no-show-signature", "--name-only", "--no-renames", "--diff-merges=first-parent",
+      "-z", `${base}..${head}`, "--"
+    ], STATUS_LIMIT, env);
+    return [...new Set(paths.split("\0").filter(Boolean))].sort();
+  }
+
   async aheadBehind(originBranch?: string) {
     // Partial clones must not fetch missing objects to answer this local query.
     const env = { PATH: process.env.PATH ?? "", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" };

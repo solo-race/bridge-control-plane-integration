@@ -29,6 +29,7 @@ import { SecretScanner } from "./secret-scanner.js";
 import { codexRunPaths } from "./codex-run-paths.js";
 import { reviewLoopContext } from "./codex-lineage-service.js";
 import { GitService } from "./git-service.js";
+import { readDelegationCommitPaths } from "./delegation-v3-commits.js";
 import { buildCodexReviewState, inspectCodexReviewAttestation } from "./codex-review-state.js";
 import {
   buildDelegationV3ProductEvidence,
@@ -191,13 +192,24 @@ export class CodexResultService {
       ...(modernBinding ? { paths: codexResult.changed_files } : {}),
       ...(input.max_files ? { max_files: input.max_files } : {})
     });
+    let committedPaths: string[] | undefined;
+    let baselineVerified = false;
     if (manifest?.schema_version === 2 || manifest?.schema_version === 3) {
       integrity.head_matches_baseline = gitReview.head_sha === manifest.baseline.head_sha;
-      if (!integrity.head_matches_baseline) warnings.push("CODEX_BASELINE_HEAD_MISMATCH");
+      if (manifest.schema_version === 3 && this.root && git) {
+        if (status?.head_sha === gitReview.head_sha) {
+          committedPaths = await readDelegationCommitPaths(this.root, git, manifest, gitReview.head_sha);
+        }
+        baselineVerified = committedPaths !== undefined;
+      } else {
+        baselineVerified = integrity.head_matches_baseline;
+      }
+      if (!baselineVerified) warnings.push("CODEX_BASELINE_HEAD_MISMATCH");
     }
-    const currentPaths = status
-      ? status.files.flatMap((entry) => [entry.original_path, entry.path]).filter((path): path is string => Boolean(path))
-      : gitReview.changed_paths.flatMap((entry) => [entry.original_path, entry.path]).filter((path): path is string => Boolean(path));
+    const currentPaths = (status?.files ?? gitReview.changed_paths)
+      .flatMap((entry) => [entry.original_path, entry.path])
+      .filter((path): path is string => Boolean(path))
+      .concat(committedPaths ?? []);
     const currentPathStates = git
       ? await readReviewPathStates(git, manifest, currentPaths, codexResult.changed_files)
       : undefined;
@@ -205,6 +217,7 @@ export class CodexResultService {
       runId: input.run_id,
       manifest,
       currentPaths,
+      committedPaths,
       claimedPaths: codexResult.changed_files,
       currentPathStates
     });
@@ -213,6 +226,7 @@ export class CodexResultService {
     const productAcceptanceEvidence = correlateProductAcceptance(manifest, codexResult);
     const readiness = applyCodexReviewReadiness({
       integrity,
+      baselineVerified,
       scope: scopeEvidence,
       acceptance: acceptanceEvidence,
       technicalAcceptance: technicalAcceptanceEvidence,
