@@ -109,7 +109,7 @@ describe("local tool protocol", () => {
     const useBuiltCli = await access(builtCli).then(() => true, () => false);
     const child = useBuiltCli
       ? spawn(process.execPath, [builtCli, "catalog"], { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] })
-      : spawn(process.execPath, [resolve(process.cwd(), "node_modules", "tsx", "dist", "cli.mjs"), sourceCli, "catalog"], { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] });
+      : spawn(process.execPath, ["--import", "tsx", sourceCli, "catalog"], { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] });
     let stderr = "";
     child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
     child.stdout.destroy();
