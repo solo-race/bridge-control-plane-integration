@@ -8,6 +8,7 @@ import type { RootRegistry } from "../services/root-registry.js";
 import { SecretScanner } from "../services/secret-scanner.js";
 import { WritePolicy } from "../services/write-policy.js";
 import { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
+import { readSteeringRuntime } from "./steering-runtime.js";
 import { matchesPlaneCwd } from "./control-plane-cwd.js";
 import { matchesBoundOperation, matchesSubmissionMode, statusBindingMismatch } from "./delegation-binding.js";
 
@@ -72,11 +73,20 @@ export async function steerCodexRun(
     executablePath: controlPlane.executable,
     callTimeoutMs: controlPlane.call_timeout_ms,
     runner: requestedRunner,
+    // Older runs and same-environment deployments need no private binding.
+    routing: await readSteeringRuntime(registry, repoId, state.operation_id).catch(() => undefined),
     repository: { repoId, root: repo.root }
   });
   try {
     await adapter.connect();
-    const operation = await adapter.getStatus(state.operation_id);
+    const operation = await adapter.getStatus(state.operation_id).catch((error: unknown) => {
+      if (error instanceof RepoReaderError && error.code === "RUNNER_CONTROL_PLANE_NOT_FOUND") {
+        throw new RepoReaderError(error.code,
+          "codex_get_operation_status could not find the bound operation. No steer was sent. Check that Bridge and the runner use the same Plane database and config.",
+          { diagnostics: error.diagnostics });
+      }
+      throw error;
+    });
     if (!matchesBoundOperation(operation, {
       operationId: state.operation_id,
       clientRequestId: state.client_request_id,

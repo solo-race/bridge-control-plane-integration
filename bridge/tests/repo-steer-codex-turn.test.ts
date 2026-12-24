@@ -172,6 +172,20 @@ test.each([
   }
 }, planeTestTimeoutMs);
 
+test("a missing bound operation identifies the lookup and never submits a steer", async () => {
+  const fixture = await prepare("steer-operation-missing");
+  const result = await steerCodexTurnHandler(request, fixture);
+  expect(result.structuredContent).toMatchObject({
+    error: {
+      code: "RUNNER_CONTROL_PLANE_NOT_FOUND",
+      message: expect.stringContaining("codex_get_operation_status could not find the bound operation. No steer was sent.")
+    }
+  });
+  expect((await fixture.controlPlane.readCalls()).slice(fixture.priorCalls)).toEqual([
+    { name: "codex_get_operation_status", args: { operation_id: "operation-1" } }
+  ]);
+}, planeTestTimeoutMs);
+
 test.each([
   ["steer-stale", "RUNNER_STEER_REJECTED", undefined],
   ["steer-lost-ack", "RUNNER_STEER_RECEIPT_UNKNOWN", undefined],

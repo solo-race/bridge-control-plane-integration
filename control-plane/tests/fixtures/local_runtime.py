@@ -47,7 +47,8 @@ def codex(workspace: Path):
                 emit(id="question", method="item/tool/requestUserInput", params={
                     **ids, "questions": [{"id": "q", "question": "Which file?"}],
                 })
-            elif prompt == "hold":
+            elif prompt == "hold" or (os.environ.get("WORKER_SMOKE_STEER_RUN") and
+                                      f"/{os.environ['WORKER_SMOKE_STEER_RUN']}/PROMPT.md" in prompt):
                 continue
             elif prompt == "empty":
                 finish(ids, None)

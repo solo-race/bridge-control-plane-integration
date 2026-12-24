@@ -7,6 +7,7 @@ import type { CodexSteerReceipt } from "../contracts/codex-steer.contract.js";
 import { AgentRunnerRunIdSchema, type AgentRunnerMetadata } from "../delegation/artifact-contracts.js";
 import { runPaths } from "../delegation/run-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import type { PlaneRouting } from "./steering-runtime.js";
 import { ControlPlaneClient } from "./control-plane-client.js";
 import {
   ControlPlaneAnswerAcknowledgementSchema,
@@ -38,6 +39,7 @@ export type CodexControlPlaneAdapterOptions = {
     root: string;
   };
   callTimeoutMs?: number;
+  routing?: PlaneRouting;
 };
 
 export class CodexControlPlaneAdapter {
@@ -54,6 +56,7 @@ export class CodexControlPlaneAdapter {
     this.client = new ControlPlaneClient({
       executablePath: options.executablePath,
       runner: options.runner,
+      routing: options.routing,
       ...(options.callTimeoutMs === undefined ? {} : { callTimeoutMs: options.callTimeoutMs })
     });
   }

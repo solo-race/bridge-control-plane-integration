@@ -602,6 +602,18 @@ blocking progress. The bundled control plane does not support steering
 an active Pi turn, either via MCP or `gpt-repo delegate steer`.
 Silence alone does not stop a run; the Bridge does not send scheduled steers.
 
+`repo_agent_runs` reports the runner's last observation. Steering instead
+looks up the bound operation in Plane before sending anything. Run Bridge and
+the runner under the same account with the same Bridge config. On submission
+or recovery the runner records the Plane database and configuration selectors
+for the current operation in `~/.local/state/codex-workspace/steering/`, outside
+exposed repositories. This lets a separately started Bridge reach the same
+worker even when only the runner inherits the service environment.
+For older runs or when this private directory is unavailable, start Bridge
+with the same Plane settings as the runner, especially `CODEX_MCP_STATE_DB`
+and `CODEX_WORKSPACE_BRIDGE_CONFIG`. If `codex_get_operation_status` cannot
+find the operation, no steer was sent.
+
 Omitting `timeout_seconds` gives remote Pi tasks a 300-second whole-operation
 deadline. With an explicit budget the Bridge sends the Pi budget in seconds,
 rounded up. For Codex, the Plane's 300-second default bounds

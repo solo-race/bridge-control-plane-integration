@@ -35,7 +35,8 @@ export class RootRegistry {
     private readonly repos: RepoConfig[],
     readonly limits: Required<RepoReaderConfig["limits"]>,
     readonly codeIntelligence: RepoReaderConfig["code_intelligence"],
-    private readonly delegationRunnerConfig: unknown
+    private readonly delegationRunnerConfig: unknown,
+    readonly configPath: string | undefined
   ) {}
 
   static async fromConfig(config: RepoReaderConfigInput, configPath = process.env.CODEX_WORKSPACE_BRIDGE_CONFIG): Promise<RootRegistry> {
@@ -74,7 +75,7 @@ export class RootRegistry {
       max_files: parsed.limits.max_files ?? DEFAULT_LIMITS.max_files,
       max_bytes_per_file: parsed.limits.max_bytes_per_file ?? DEFAULT_LIMITS.max_bytes_per_file,
       max_total_bytes: parsed.limits.max_total_bytes ?? DEFAULT_LIMITS.max_total_bytes
-    }, parsed.code_intelligence, parsed.delegation_runner);
+    }, parsed.code_intelligence, parsed.delegation_runner, configPath);
   }
 
   static async fromFile(configPath: string): Promise<RootRegistry> {

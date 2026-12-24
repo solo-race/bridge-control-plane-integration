@@ -18,6 +18,7 @@ import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { GitService } from "../services/git-service.js";
 import { piBaselineDrift } from "../services/codex-review-evidence.js";
 import type { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
+import { recordSteeringRuntime } from "./steering-runtime.js";
 import { runnerFor } from "./delegation-binding.js";
 import type { ControlPlaneOperation, ControlPlaneRunner } from "./control-plane-contracts.js";
 import {
@@ -410,6 +411,9 @@ async function convergeLocalSubmission(
   operation: ControlPlaneOperation,
   adapter: CodexControlPlaneAdapter
 ): Promise<SubmittedDelegationRun> {
+  // Steering is optional: a private state directory unavailable to this account
+  // must not turn an already accepted submission into a failed run.
+  await recordSteeringRuntime(consumer.registry, selected.repoId, operation.operationId).catch(() => undefined);
   const observed = buildSubmittedObservation(selected, status, operation);
   if (status.status === "awaiting_input") {
     const mapped = await mapObservedOperation(consumer, observed, adapter);

@@ -152,7 +152,7 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
     case "codex_submit_task":
       return submit(args);
     case "codex_get_operation_status": {
-      if (args.operation_id === "missing") {
+      if (args.operation_id === "missing" || scenario === "steer-operation-missing") {
         return toolError("INVALID_ARGUMENT", "Codex operation was not found.");
       }
       if (args.operation_id === "invalid") {

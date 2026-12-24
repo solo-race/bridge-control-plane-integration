@@ -100,7 +100,7 @@ export async function resolveRunnerStartup(source: RunnerStartupSource): Promise
     return { enabled: false, reason: "disabled", configPath };
   }
 
-  const registry = await buildRegistry(config);
+  const registry = await buildRegistry(config, configPath);
   const settings = resolveSettings(runner, source.controlPlaneExecutablePath, registry);
   if (workspaceConfig !== undefined) {
     if (runnerProjectIdIssue(config, settings.repoIds)) {
@@ -125,9 +125,9 @@ function parseConfigDocument(document: unknown): ValidatedRepoReaderConfig {
   }
 }
 
-async function buildRegistry(config: ValidatedRepoReaderConfig): Promise<RootRegistry> {
+async function buildRegistry(config: ValidatedRepoReaderConfig, configPath: string): Promise<RootRegistry> {
   try {
-    return await RootRegistry.fromConfig(config);
+    return await RootRegistry.fromConfig(config, configPath);
   } catch (error) {
     if (error instanceof RepoReaderError && error.diagnostics.reason === "CONFIG_IN_EXPOSED_ROOT") {
       throw invalidConfiguration("config", "config_in_exposed_root");

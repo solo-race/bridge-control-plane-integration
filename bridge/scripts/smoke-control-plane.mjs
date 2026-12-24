@@ -11,6 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, URL } from "node:url";
 import { planeBinary } from "../src/cli/plane-path.ts";
 import { CodexControlPlaneAdapter } from "../src/runner/codex-control-plane-adapter.ts";
+import { DelegationConsumer } from "../src/runner/delegation-consumer.ts";
 import { resolveRunnerStartup } from "../src/runner/runner-config.ts";
 import { technicalTaskInput } from "../tests/fixtures/delegation-v3-fixtures.ts";
 
@@ -23,6 +24,7 @@ const runtime = join(home, windows ? "runtime.cmd" : "runtime");
 const configPath = join(home, "bridge.json");
 const workerCwd = join(home, "worker");
 const questionRun = "2026-12-16T120001Z-contract-question";
+const steerRun = "2026-12-16T120002Z-contract-steer";
 const repos = ["approved", "exposed-only"].map(repo_id => ({
   repo_id, display_name: repo_id, root: join(home, repo_id), allow_non_git: true, writes: { enabled: true }
 }));
@@ -108,6 +110,7 @@ try {
   assert.ok((await stat(db)).isFile());
   assert.equal(queued.length, 2);
   await verifyWorker(queued, environment);
+  await verifyWorker([], { ...environment, CODEX_MCP_STATE_DB: join(dirname(db), "service.sqlite3") });
 } finally {
   await rm(home, { recursive: true, force: true });
 }
@@ -121,13 +124,17 @@ async function verifyWorker(queued, environment) {
   // CODEX_WORKSPACE_BRIDGE_CONFIG or a CODEX_MCP_STATE_DB override.
   const worker = spawn(process.execPath, [cli, "plane", "worker", "--config", "../bridge.json", "--interval-seconds", "0.25"], {
     cwd: workerCwd, detached: !windows, stdio: ["ignore", "ignore", "pipe"],
-    env: { ...environment, WORKER_SMOKE_REPO: repos[0].root, WORKER_SMOKE_QUESTION_RUN: questionRun }
+    env: { ...environment, WORKER_SMOKE_REPO: repos[0].root, WORKER_SMOKE_QUESTION_RUN: questionRun, WORKER_SMOKE_STEER_RUN: steerRun }
   });
   await once(worker, "spawn");
   const closed = once(worker, "close");
   let stderr = "";
   worker.stderr.on("data", chunk => { stderr = (stderr + chunk).slice(-4000); });
   try {
+    if (!queued.length) {
+      await verifySteering(environment);
+      return;
+    }
     const workers = new Set();
     for (const { adapter, operation } of queued) {
       try {
@@ -175,6 +182,62 @@ async function verifyWorker(queued, environment) {
         clearTimeout(kill);
       }
     }
+  }
+}
+
+async function verifySteering(environment) {
+  const { repo_id, root } = repos[0];
+  const ref = { repo_id, run_id: steerRun };
+  const selection = { repoId: repo_id, runId: steerRun };
+  // A separately launched Bridge has the same config, not the systemd
+  // worker/runner EnvironmentFile. Only the runner has the DB override.
+  const clientEnv = { ...environment };
+  delete clientEnv.CODEX_MCP_STATE_DB;
+  const invoke = (name, payload) => {
+    const result = spawnSync(process.execPath, [cli, "tools", "invoke", name, "--config", configPath], {
+      cwd: home, env: clientEnv, input: JSON.stringify(payload), encoding: "utf8", timeout: 45_000
+    });
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    return JSON.parse(result.stdout).structuredContent;
+  };
+  invoke("repo_write_codex_task", {
+    ...technicalTaskInput(repo_id), ...ref, starting_points: ["README.md"], authorization_scope: ["README.md"],
+    runner: { mode: "queued", requested_runner: "codex_app_server" }
+  });
+  process.env.CODEX_MCP_STATE_DB = environment.CODEX_MCP_STATE_DB;
+  const { registry, settings } = await resolveRunnerStartup({ configPath });
+  const consumer = new DelegationConsumer({ registry, controlPlane: settings.controlPlane });
+  try {
+    await consumer.claim(selection);
+    const submitted = await consumer.submitClaimed(selection);
+    const deadline = Date.now() + 30_000;
+    let observed = submitted;
+    while (observed.operation.status !== "running" && Date.now() < deadline) {
+      await delay(300);
+      observed = await consumer.reconcileSubmission(selection);
+    }
+    assert.equal(invoke("repo_agent_runs", ref).run.control_plane_status, "running");
+    const receipt = invoke("repo_steer_codex_turn", { ...ref, message: "Finish now." });
+    assert.notEqual(receipt.operationId, submitted.operation.operationId);
+    const adapter = new CodexControlPlaneAdapter({ executablePath, runner: "codex_app_server", repository: { repoId: repo_id, root } });
+    try {
+      await adapter.connect();
+      let steer;
+      do {
+        steer = await adapter.getStatus(receipt.operationId);
+        if (steer.steerState?.accepted) break;
+        await delay(200);
+      } while (Date.now() < deadline);
+      assert.equal(steer.steerState?.accepted, true, JSON.stringify(steer));
+      assert.equal(steer.steerState.targetTurnId, observed.operation.turnId);
+    } finally {
+      await adapter.close();
+    }
+    process.stdout.write("Verified separate Bridge steering reaches the runner's live Codex turn.\n");
+  } finally {
+    await consumer.close();
+    delete process.env.CODEX_MCP_STATE_DB;
   }
 }
 
