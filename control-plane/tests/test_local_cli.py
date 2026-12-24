@@ -229,7 +229,15 @@ class LocalWorkspaceTests(unittest.TestCase):
 
         def stop():
             if process.poll() is None:
-                process.terminate()
+                if os.name == "nt":
+                    # Terminate the worker and its runtime.cmd/Python descendants
+                    # before TemporaryDirectory removes the checkout.
+                    subprocess.run(
+                        ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                        check=True, capture_output=True, timeout=10,
+                    )
+                else:
+                    process.terminate()
             process.communicate(timeout=10)
 
         self.addCleanup(stop)
