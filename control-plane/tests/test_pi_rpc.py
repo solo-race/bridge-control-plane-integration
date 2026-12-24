@@ -21,7 +21,8 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        # Use the same canonical path as the RPC session directory on Windows.
+        self.root = Path(tmp.name).resolve()
         self.project = self.root / "Project"
         self.project.mkdir()
         self.project_id = project_id_for_path(str(self.project))
