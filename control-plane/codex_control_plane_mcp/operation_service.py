@@ -1899,6 +1899,9 @@ class OperationServiceMixin:
             raise invalid_argument("The pi_rpc runner is not enabled on this control plane.")
         if operation_type not in {"start_chat", "send_message"}:
             raise invalid_argument("pi_rpc only supports start_chat and send_message.")
+        seconds = args.get("timeout_seconds", DEFAULT_TOOL_START_TIMEOUT_SECONDS)
+        if type(seconds) is not int or seconds < 1:
+            raise invalid_argument("Pi timeout_seconds must be a positive integer.")
         unsupported = [
             key for key in (
                 "sandbox", "approval_policy", "model", "reasoning_effort", "collaboration_mode",
@@ -2499,7 +2502,7 @@ class OperationServiceMixin:
                 cwd=Path(cwd),
                 resume=operation["operation_type"] == "send_message",
                 message=payload["message"],
-                timeout=_bounded_int(payload.get("timeout_seconds", DEFAULT_TOOL_START_TIMEOUT_SECONDS), 1, 7200),
+                timeout=payload.get("timeout_seconds", DEFAULT_TOOL_START_TIMEOUT_SECONDS),
                 on_accepted=accepted,
                 on_progress=progress,
                 provider=payload.get("provider"),

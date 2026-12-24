@@ -32,9 +32,10 @@ printf '%s\n' 'Summarize the current diff.' | gpt-repo delegate run -
 gpt-repo delegate run --sandbox workspace-write 'Correct the typo in the README.'
 ```
 
-- **Codex** (`--runner codex_app_server`) defaults to `read-only`. Use
-  `--model` and `--reasoning-effort` for per-task overrides. The local CLI does
-  not inherit the remote permission mode.
+- **Codex** (`--runner codex_app_server`) defaults to `--sandbox read-only`.
+  Select `workspace-write` for workspace edits or `danger-full-access` to run
+  without the Codex sandbox. Use `--model` and `--reasoning-effort` for per-task
+  overrides. The local CLI does not inherit the remote permission mode.
 - **Pi** uses native tools, **not the Codex sandbox**. Set `CODEX_MCP_PI_BINARY`
   to a trusted absolute executable path and run `gpt-repo delegate run --runner pi_rpc 'Review this change.'`.
   Use `--provider` and `--model-id` together, or `--thinking-level` independently.
@@ -64,8 +65,9 @@ gpt-repo delegate wait "$op" --timeout 300
 
 `submit` queues even without a worker. `wait` never starts work. Only one
 foreground `run` or `delegate worker` can own the worktree at once. A foreground
-run does not drain the queue. A timeout (1–7200 seconds, default 7200) stops
-a foreground `run`; timing out `wait` only stops waiting.
+run does not drain the queue. `--timeout` takes a positive number of seconds
+(default 7200). A timeout stops a foreground `run`; timing out `wait` only
+stops waiting. For Pi, `submit --timeout` sets the queued execution deadline.
 
 While a task is active, use another terminal for the applicable action:
 
@@ -139,9 +141,10 @@ gpt-repo mcp check
 `--enable` activates **all** runner members and supplies the sibling MCP
 executable if not configured. It does not start processes. Review the list
 first. Bridge needs permission to write delegation artifacts. Codex's own
-sandbox defaults to read-only; for trusted tasks that must write artifacts,
-set `CODEX_MCP_DEFAULT_SANDBOX=workspace-write` consistently for the remote
-runner and worker. This affects all tasks using that default.
+sandbox defaults to read-only. For a queued Codex task that needs to write
+artifacts, set `runner.sandbox` to `workspace-write` in its task payload.
+To change the default for all such tasks, set
+`CODEX_MCP_DEFAULT_SANDBOX=workspace-write` for the remote runner and worker.
 
 Start `gpt-repo plane worker` and `gpt-repo runner start` in separate terminals
 as the same user with matching runtime settings. Start or restart Bridge with

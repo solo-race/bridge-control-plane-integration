@@ -25,11 +25,15 @@ const RunnerOptionSchema = z.string().min(1).max(500)
   // eslint-disable-next-line no-control-regex -- Reject control characters in runner options.
   .regex(/^[^\s\u0000-\u001f\u007f-\u009f]+$/u, "Use a single value without whitespace or control characters.");
 
-export const CodexRunnerModelOptionsShape = {
+export const CodexRunnerOptionsShape = {
   model: RunnerOptionSchema.optional()
     .describe("Codex model ID for this queued task. Omit to preserve the current model behavior."),
   reasoning_effort: RunnerOptionSchema.optional()
-    .describe("Codex reasoning effort for this queued task. Omit to preserve the current reasoning behavior.")
+    .describe("Codex reasoning effort for this queued task. Omit to preserve the current reasoning behavior."),
+  sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional()
+    .describe("Requested Codex sandbox for this task. Omit for runtime defaults. Does not change repository authorization."),
+  approval_policy: z.enum(["never", "on-request", "on-failure", "untrusted"]).optional()
+    .describe("Requested Codex approval policy for this task. Omit for runtime defaults.")
 };
 
 export const PiRunnerModelOptionsShape = {
@@ -42,7 +46,7 @@ export const AgentRunnerMetadataSchema = z.object({
   mode: z.enum(["manual", "queued"]).default("manual"),
   requested_runner: AgentRunnerNameSchema.optional(),
   resume_from_run_id: AgentRunnerRunIdSchema.optional(),
-  ...CodexRunnerModelOptionsShape,
+  ...CodexRunnerOptionsShape,
   ...PiRunnerModelOptionsShape,
   auto_start: z.boolean().optional(),
   max_runtime_ms: z.number().int().positive().optional(),

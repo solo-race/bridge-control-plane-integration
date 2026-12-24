@@ -44,12 +44,15 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                               help="Codex (default) or native Pi tools (not sandboxed by Codex)")
         command.add_argument("--model", help="Codex model")
         command.add_argument("--reasoning-effort", help="Codex reasoning effort")
-        command.add_argument("--sandbox", choices=("read-only", "workspace-write"), help="Codex only; default read-only")
+        command.add_argument("--sandbox", choices=("read-only", "workspace-write", "danger-full-access"),
+                              help="Codex only; default read-only")
         command.add_argument("--provider", help="Pi provider; supply with --model-id")
         command.add_argument("--model-id", help="Pi model; supply with --provider")
         command.add_argument("--thinking-level", help="Pi thinking level")
         if name == "run":
             command.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="foreground deadline in seconds")
+        else:
+            command.add_argument("--timeout", type=int, help="Pi execution deadline in seconds")
     listing = actions.add_parser("list", help="list recent workspace operations")
     listing.add_argument("--limit", type=int, default=20)
     for name, help_text in (
@@ -70,8 +73,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     reply.add_argument("answer", nargs="?", help='JSON, e.g. {"decision":"decline"}; omit or use - for stdin')
     actions.add_parser("worker", help="serve this worktree's queue until stopped")
     args = parser.parse_args(argv)
-    if not 1 <= getattr(args, "timeout", 1) <= DEFAULT_TIMEOUT:
-        raise invalid_argument(f"--timeout must be between 1 and {DEFAULT_TIMEOUT} seconds.")
+    if getattr(args, "timeout", None) is not None:
+        if args.timeout < 1:
+            raise invalid_argument("--timeout must be a positive number of seconds.")
+        if args.action == "submit" and args.runner != "pi_rpc":
+            raise invalid_argument("Only Pi submissions use an execution timeout.")
     if not 1 <= getattr(args, "limit", 1) <= 200:
         raise invalid_argument("--limit must be between 1 and 200.")
     return args
@@ -97,7 +103,7 @@ def _submit(service: ToolService, args: argparse.Namespace) -> dict[str, Any]:
         "message": _text(args.prompt),
         "runner": args.runner,
         **{key: getattr(args, key) for key in options if getattr(args, key) is not None},
-        **({"timeout_seconds": DEFAULT_TIMEOUT} if args.runner == "pi_rpc" else {}),
+        **({"timeout_seconds": args.timeout or DEFAULT_TIMEOUT} if args.runner == "pi_rpc" else {}),
     })
 
 

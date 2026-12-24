@@ -326,7 +326,7 @@ def _bridge_grants(document: dict, config_path: Path) -> dict[str, tuple[str, Pa
     runner = document.get("delegation_runner")
     if not isinstance(runner, dict) or runner.get("enabled") is not True:
         raise ValueError("Enable delegation_runner in the Bridge config first.")
-    if runner.get("provider", "codex_app_server") != "codex_app_server":
+    if runner.get("provider", "codex_app_server") not in ("codex_app_server", "pi_rpc"):
         raise ValueError("Unsupported Bridge runner provider.")
     members = runner.get("repos")
     if (

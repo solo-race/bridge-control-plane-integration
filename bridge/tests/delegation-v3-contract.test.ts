@@ -213,11 +213,16 @@ describe("Delegation v3 contracts", () => {
   });
 
   test.each([
+    [{ mode: "manual", sandbox: "read-only" }, "sandbox"],
+    [{ mode: "queued", requested_runner: "pi_rpc", sandbox: "workspace-write" }, "sandbox"],
+    [{ mode: "queued", requested_runner: "pi_rpc", approval_policy: "never" }, "approval_policy"],
+    [{ mode: "queued", requested_runner: "codex_app_server", sandbox: "unrestricted" }, "sandbox"],
+    [{ mode: "queued", requested_runner: "codex_app_server", approval_policy: "allow" }, "approval_policy"],
     [{ mode: "manual", model: "custom-model" }, "model"],
     [{ mode: "queued", requested_runner: "codex_sdk", reasoning_effort: "high" }, "reasoning_effort"],
     [{ mode: "queued", requested_runner: "codex_app_server", model: "" }, "model"],
     [{ mode: "queued", requested_runner: "codex_app_server", reasoning_effort: " high " }, "reasoning_effort"]
-  ])("rejects unusable runner model settings (%j)", (runner, field) => {
+  ])("rejects unusable runner settings (%j)", (runner, field) => {
     const result = DelegationTaskV3WriteToolInputSchema.safeParse({ ...technicalInput(), runner });
     expect(result.success).toBe(false);
     expect(result.error?.issues).toEqual(expect.arrayContaining([

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AgentRunnerNameSchema, AgentRunnerRunIdSchema, CodexRunnerModelOptionsShape, PiRunnerModelOptionsShape } from "../delegation/artifact-contracts.js";
+import { AgentRunnerNameSchema, AgentRunnerRunIdSchema, CodexRunnerOptionsShape, PiRunnerModelOptionsShape } from "../delegation/artifact-contracts.js";
 import { ProductContextSnapshotSchema } from "./product-contract.contract.js";
 import { ValidationProfileSchema } from "./validation.contract.js";
 
@@ -134,14 +134,14 @@ export const DelegationRunnerV3Schema = z.object({
   mode: z.enum(["manual", "queued"]),
   requested_runner: AgentRunnerNameSchema.optional(),
   max_runtime_ms: z.number().int().positive().optional().describe("Optional Bridge runtime budget in milliseconds. Omit to run without a Bridge runtime cutoff; the runner may have its own timeout."),
-  ...CodexRunnerModelOptionsShape,
+  ...CodexRunnerOptionsShape,
   ...PiRunnerModelOptionsShape,
   resume_from_run_id: AgentRunnerRunIdSchema.optional().describe("Prior terminal Delegation run ID in the same repository and with the same runner (codex_app_server or pi_rpc).")
 }).strict().superRefine((value, context) => {
   if (value.mode !== "queued" || value.requested_runner !== "codex_app_server") {
-    for (const field of ["model", "reasoning_effort"] as const) {
+    for (const field of ["model", "reasoning_effort", "sandbox", "approval_policy"] as const) {
       if (value[field] !== undefined) {
-        context.addIssue({ code: "custom", path: [field], message: "Model options require queued codex_app_server execution." });
+        context.addIssue({ code: "custom", path: [field], message: "Codex options require queued codex_app_server execution." });
       }
     }
   }

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
@@ -8,6 +8,7 @@ import {
   DelegationTaskV3ToolInputSchema,
   type DelegationTaskV3ToolOutput
 } from "../src/contracts/delegation-v3.contract.js";
+import { DelegationRunStore } from "../src/delegation/run-store.js";
 import { CodexResultService } from "../src/services/codex-result-service.js";
 import { parseCodexRunManifest } from "../src/services/codex-run-manifest.js";
 import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
@@ -16,7 +17,7 @@ import { PathSandbox } from "../src/services/path-sandbox.js";
 import { WritePolicy } from "../src/services/write-policy.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
 import { productTaskInput } from "./fixtures/delegation-v3-fixtures.js";
-import { writeV3Result } from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerStatusBinding, writeV3Result } from "./fixtures/delegation-v3-run-fixture.js";
 
 const execFileAsync = promisify(execFile);
 const ROOT_RUN_ID = "2026-07-19T103000Z-lineage-root";
@@ -172,6 +173,70 @@ describe("Delegation v3 lineage", () => {
     await expect(service.write({ ...payload, run_id: CHILD_TWO_ID })).rejects.toMatchObject({
       code: "RUNNER_POLICY_BLOCKED", message: expect.stringContaining("authorized commits")
     });
+  });
+
+  test("distinguishes pre-existing .chatgpt files from new work and generated receipts", async () => {
+    const { root } = await lineageFixture();
+    await mkdir(join(root, ".chatgpt"), { recursive: true });
+    await writeFile(join(root, ".chatgpt/unrelated.json"), "{}");
+    const service = taskService(root);
+    const parent = await service.write(rootTask());
+    await writeV3Result(root, parent.run_id, { status: "blocked" });
+    const review = await reviewService(root).review({ repo_id: "fixture", run_id: parent.run_id });
+    const payload = childPayload(review.next_tool_payloads?.repo_write_codex_task);
+    const child = await service.write({ ...payload, run_id: CHILD_ONE_ID });
+    const manifest = await readV3Manifest(root, child.manifest_path);
+    expect(manifest.baseline.initial_changed_paths.filter(path => path.startsWith(".chatgpt/")))
+      .toEqual([".chatgpt/unrelated.json"]);
+  });
+
+  test.each([
+    ["missing claim", "src/app.ts", []],
+    ["missing work", undefined, ["src/app.ts"]],
+    ["ambiguous baseline", undefined, ["src/controllers.ts"]],
+    ["non-operational artifact", ".chatgpt/unrelated.json", []]
+  ] as const)("refuses a dirty child baseline with %s", async (_, path, claims) => {
+    const { root } = await lineageFixture();
+    const service = taskService(root);
+    const parent = await service.write(rootTask({ authorization_scope: ["src/**"] }));
+    const input = { repo_id: "fixture", run_id: parent.run_id };
+    await writeV3Result(root, parent.run_id, { status: "blocked" });
+    const payload = childPayload((await reviewService(root).review(input)).next_tool_payloads?.repo_write_codex_task);
+
+    if (path) await writeFile(join(root, path), "unreported work");
+    await writeV3Result(root, parent.run_id, { status: "blocked", changed_files: [...claims] });
+    expect((await reviewService(root).review(input)).review_loop?.status).toBe("blocked");
+    await expect(service.write({ ...payload, run_id: CHILD_ONE_ID })).rejects.toMatchObject({
+      code: "RUNNER_POLICY_BLOCKED",
+      diagnostics: { paths: path ? [path] : claims }
+    });
+  });
+
+  test("requires a matching terminal runner binding when creating a child without a receipt", async () => {
+    const { root } = await lineageFixture();
+    const service = taskService(root);
+    const parent = await service.write({
+      ...rootTask(), runner: { mode: "queued", requested_runner: "codex_app_server" }
+    });
+    const child = {
+      ...rootTask(),
+      run_id: CHILD_ONE_ID,
+      lineage: { kind: "corrective" as const, parent_run_id: parent.run_id, reason: "Retry after timeout." }
+    };
+    const store = new DelegationRunStore(root);
+    const status = await store.writeStatus({
+      ...runnerStatusBinding(parent.run_id, 3, "product_required"),
+      repo_id: "fixture",
+      run_id: parent.run_id,
+      runner: "pi_rpc",
+      status: "timed_out",
+      result_found: false,
+      validation: { status: "missing", profile: null, artifact_path: null },
+      commit: { attempted: false, allowed: false, status: "skipped", commit_sha: null }
+    });
+    await expect(service.write(child)).rejects.toMatchObject({ code: "RUNNER_POLICY_BLOCKED" });
+    await store.writeStatus({ ...status, runner: "codex_app_server" });
+    expect((await service.write(child)).lineage?.parent_run_id).toBe(parent.run_id);
   });
 
   test("creates a scope-amendment child only from exact structured parent RESULT.json evidence", async () => {

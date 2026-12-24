@@ -34,11 +34,11 @@ import {
   reviewRequirementForDelegationTaskV3
 } from "./delegation-v3-normalizer.js";
 import { codexRunPaths, createCodexRunId } from "./codex-run-paths.js";
+import { isReviewOperationalArtifact } from "./codex-review-evidence.js";
 import { DelegationGateService } from "./delegation-gate-service.js";
 import {
   bindPromptToBaseline,
   effectiveForbiddenPatterns,
-  isCodexRunArtifact,
   sha256Text,
   type CodexBaseline
 } from "./codex-task-policy.js";
@@ -305,7 +305,7 @@ export class DelegationV3TaskService {
     const initialChangedPaths = status.files
       .flatMap((file) => [file.original_path, file.path])
       .filter((path): path is string => typeof path === "string")
-      .filter((path) => !isCodexRunArtifact(path, runId) && !path.startsWith(".chatgpt/"));
+      .filter((path) => !isReviewOperationalArtifact(path, runId));
     const paths = [...new Set(initialChangedPaths)].sort((left, right) => left.localeCompare(right));
     return {
       head_sha: status.head_sha,

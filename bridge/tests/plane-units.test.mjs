@@ -78,13 +78,13 @@ it.skipIf(process.platform !== "linux")("installs against executable files and c
       env: { HOME: root, PATH: root + ":/usr/bin", GPT_REPO_CONFIG: config, PLANE_FIXTURE_LOG: log, ...extra },
       encoding: "utf8"
     });
-    const setClient = (executable) => writeFileSync(config, JSON.stringify({
-      delegation_runner: { enabled: true, provider: "codex_app_server", repos: ["fixture"], control_plane: { executable } }
+    const setClient = (executable, provider = "codex_app_server") => writeFileSync(config, JSON.stringify({
+      delegation_runner: { enabled: true, provider, repos: ["fixture"], control_plane: { executable } }
     }));
 
     setClient(root);
     expect(plane(["install", runtime]).stderr).toContain("Not an executable file");
-    setClient(process.execPath);
+    setClient(process.execPath, "pi_rpc");
     mkdirSync(worker);
     expect(plane(["install", runtime]).stderr).toContain("codex-control-plane-mcp-worker not found");
     rmSync(worker, { recursive: true });

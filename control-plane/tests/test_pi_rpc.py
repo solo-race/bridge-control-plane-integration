@@ -81,6 +81,14 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
     def commands(self) -> list[dict]:
         return [json.loads(line) for line in (self.root / "commands").read_text().splitlines()]
 
+    async def test_turn_timeout_can_exceed_two_hours(self) -> None:
+        task = await self.submit("long budget", timeout_seconds=10800)
+        runner = self.worker_service._pi_runner
+        with patch.object(runner, "run", wraps=runner.run) as run:
+            await self.worker._schedule_startable_operations()
+            await self.wait_status(task["operationId"], "completed")
+            self.assertEqual(run.await_args.kwargs["timeout"], 10800)
+
     async def test_durable_dispatch_completion_followup_and_restart(self) -> None:
         first = await self.submit("first", client_request_id="pi-first", resource_keys=["sample.py"])
         operation = first["operationId"]
@@ -560,6 +568,8 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual("INVALID_ARGUMENT", result["error"]["code"])
         for opts, code in (
+            ({"timeout_seconds": 0}, "INVALID_ARGUMENT"),
+            ({"timeout_seconds": 1.5}, "INVALID_ARGUMENT"),
             ({"sandbox": "workspace-write"}, "INVALID_ARGUMENT"),
             ({"approval_policy": "never"}, "INVALID_ARGUMENT"),
             ({"model": "codex-model"}, "INVALID_ARGUMENT"),

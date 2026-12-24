@@ -41,12 +41,12 @@ type V3RunOptions = {
   created_at?: string;
 };
 
-export type QueuedV3RunOptions = V3RunOptions & {
-  runner?: "opencode_sdk" | "opencode_server" | "codex_sdk" | "codex_app_server" | "pi_rpc";
-  max_runtime_ms?: number;
-  resume_from_run_id?: string;
-  model?: string;
-  reasoning_effort?: string;
+type V3RunnerInput = DelegationRunManifestV3["task"]["runner"];
+
+export type QueuedV3RunOptions = V3RunOptions & Pick<V3RunnerInput,
+  "max_runtime_ms" | "resume_from_run_id" | "model" | "reasoning_effort" | "sandbox" | "approval_policy"
+> & {
+  runner?: V3RunnerInput["requested_runner"];
 };
 
 export type ManualV3RunOptions = V3RunOptions;
@@ -62,7 +62,9 @@ export async function writeQueuedV3Run(
     ...(options.max_runtime_ms === undefined ? {} : { max_runtime_ms: options.max_runtime_ms }),
     ...(options.resume_from_run_id === undefined ? {} : { resume_from_run_id: options.resume_from_run_id }),
     ...(options.model === undefined ? {} : { model: options.model }),
-    ...(options.reasoning_effort === undefined ? {} : { reasoning_effort: options.reasoning_effort })
+    ...(options.reasoning_effort === undefined ? {} : { reasoning_effort: options.reasoning_effort }),
+    ...(options.sandbox === undefined ? {} : { sandbox: options.sandbox }),
+    ...(options.approval_policy === undefined ? {} : { approval_policy: options.approval_policy })
   });
 }
 
@@ -73,17 +75,6 @@ export async function writeManualV3Run(
 ): Promise<DelegationRunManifestV3> {
   return writeV3Run(root, runId, options, { mode: "manual" });
 }
-
-type V3RunnerInput =
-  | { mode: "manual" }
-  | {
-    mode: "queued";
-    requested_runner: NonNullable<QueuedV3RunOptions["runner"]>;
-    max_runtime_ms?: number;
-    resume_from_run_id?: string;
-    model?: string;
-    reasoning_effort?: string;
-  };
 
 async function writeV3Run(
   root: string,

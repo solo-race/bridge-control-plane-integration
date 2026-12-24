@@ -66,7 +66,7 @@ describe("runner supervisor publication", () => {
     });
     const runId = "2026-09-15T120000Z-supervisor-primary-only";
     await prepareRun(fixture, "fixture", runId);
-    const { daemon, result } = startDaemon(fixture);
+    const { daemon, result } = startDaemon(fixture, { provider: "pi_rpc" });
 
     await waitFor(
       "the owner publication of the admitted run",
@@ -88,6 +88,7 @@ describe("runner supervisor publication", () => {
     // about the admitted run may appear in another repository's evidence.
     expect(idle).toMatchObject({
       repo_id: "fixture-idle",
+      runner: "pi_rpc",
       status: "ready",
       active_run_id: null,
       last_claimed_run_id: null

@@ -4,7 +4,7 @@ import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { ZodError, type ZodType } from "zod";
 import type { CodexSteerReceipt } from "../contracts/codex-steer.contract.js";
-import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
+import { AgentRunnerRunIdSchema, type AgentRunnerMetadata } from "../delegation/artifact-contracts.js";
 import { runPaths } from "../delegation/run-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { ControlPlaneClient } from "./control-plane-client.js";
@@ -80,11 +80,16 @@ export class CodexControlPlaneAdapter {
 
   async submit(
     runId: string,
-    { resumeThreadId, threadName, model, reasoning_effort, piProjectId, timeout_seconds, provider, model_id, thinking_level }: {
+    {
+      resumeThreadId, threadName, model, reasoning_effort, sandbox, approval_policy,
+      piProjectId, timeout_seconds, provider, model_id, thinking_level
+    }: {
       resumeThreadId?: string;
       threadName?: string;
       model?: string;
       reasoning_effort?: string;
+      sandbox?: AgentRunnerMetadata["sandbox"];
+      approval_policy?: AgentRunnerMetadata["approval_policy"];
       piProjectId?: string;
       timeout_seconds?: number;
       provider?: string;
@@ -102,7 +107,9 @@ export class CodexControlPlaneAdapter {
       : { operation_type: "send_message", thread_mode: "continue_thread", chat_id: parseId(resumeThreadId, "chat_id") };
     const response = await this.callAndParse("codex_submit_task", {
       ...request,
-      ...(pi ? { runner: "pi_rpc", timeout_seconds, provider, model_id, thinking_level } : { model, reasoning_effort }),
+      ...(pi
+        ? { runner: "pi_rpc", timeout_seconds, provider, model_id, thinking_level }
+        : { model, reasoning_effort, sandbox, approval_policy }),
       client_request_id: identity,
       project_id: pi ? piProjectId : root,
       cwd: root,

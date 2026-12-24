@@ -17,6 +17,7 @@ describe("connect-gpt config CLI", () => {
     const result = await runCli([], sandbox);
 
     expect(result.code).toBe(1);
+    expect(result.stderr).toContain("--sandbox read-only|workspace-write|danger-full-access");
     expect(result.stderr).toContain("gpt-repo doctor [--config <path>]");
     expect(result.stderr).toContain("gpt-repo runner add <repo_id>");
     expect(result.stderr).toContain("gpt-repo runner remove <repo_id>");

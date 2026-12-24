@@ -219,6 +219,7 @@ class McpDefinitionTests(unittest.TestCase):
         self.assertEqual("read-only", send_schema["sandbox"]["default"])
 
         submit_schema = by_name["codex_submit_task"]["inputSchema"]
+        self.assertNotIn("maximum", submit_schema["properties"]["timeout_seconds"])
         self.assertEqual(["operation_type"], submit_schema["required"])
         self.assertIn("start_chat", submit_schema["properties"]["operation_type"]["enum"])
         self.assertIn("send_message", submit_schema["properties"]["operation_type"]["enum"])

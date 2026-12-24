@@ -73,6 +73,11 @@ class BridgeConfigTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(ValueError, "outside all exposed repositories"):
                     ServerConfig.load()
 
+    def test_pi_provider_preserves_repository_grants(self) -> None:
+        self.runner["provider"] = "pi_rpc"
+        self.write_config()
+        self.assertEqual(ServerConfig.load().bound_projects, {"alpha": self.home / "alpha", "pi-beta": self.home / "beta"})
+
     def test_only_runner_members_are_bound_instead_of_ambient_projects(self) -> None:
         (self.home / "ambient.json").write_text(json.dumps([{
             "project_id": "old-registry", "root_path": str(self.home / "other"),

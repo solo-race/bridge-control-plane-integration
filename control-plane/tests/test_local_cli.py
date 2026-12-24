@@ -274,6 +274,21 @@ class LocalWorkspaceTests(unittest.TestCase):
         for action in ("status", "cancel", "wait", "pending"):
             self.assertFalse(self.cli(action, operation, cwd=other, code=2)["ok"])
 
+    def test_full_access_and_long_local_deadlines_are_explicit_options(self) -> None:
+        result = self.cli("run", "explicit", "--sandbox", "danger-full-access", "--timeout", "10800")
+        self.assertEqual(result["result"], "dangerFullAccess: explicit")
+        self.assertEqual(self.cli("wait", result["operationId"], "--timeout", "10800"), result)
+
+    def test_pi_execution_uses_the_requested_timeout_for_run_and_submit(self) -> None:
+        with chdir(self.repo):
+            db = McpStorage(local_config().state_db_path)
+        db.connect()
+        self.addCleanup(db.close)
+        for action in ("run", "submit"):
+            result = self.cli(action, action, "--runner", "pi_rpc", "--timeout", "10800")
+            row = db.get_operation(result["operationId"])
+            self.assertEqual(json.loads(row["request_json"])["timeout_seconds"], 10800)
+
     def test_pi_uses_the_same_local_workspace_without_a_project_registry(self) -> None:
         result = self.cli("run", "no JSON", "--runner", "pi_rpc", "--timeout", "10")
         self.assertEqual(result["status"], "completed")
@@ -362,6 +377,7 @@ class LocalWorkspaceTests(unittest.TestCase):
             ("submit", " "), ("run", "--cwd", str(self.remote)), ("run", "--runner", "unknown"),
             ("submit", "--runner", "pi_rpc", "--sandbox", "workspace-write", "no"),
             ("submit", "--runner", "pi_rpc", "--provider", "no-model", "no"),
+            ("submit", "no", "--timeout", "10"), ("run", "no", "--timeout", "-1"),
             ("submit", "--model-id", "not-Codex", "no"), ("reply", "missing", "[1]"),
             ("list", "--limit", "1000"), ("status",), ("wait", "a", "--timeout", "0"),
         ):

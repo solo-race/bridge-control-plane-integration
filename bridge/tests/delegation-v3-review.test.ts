@@ -323,6 +323,7 @@ describe("Delegation v3 review compatibility", () => {
     const review = await reviewService(fixture.root).review({ repo_id: "fixture", run_id: task.run_id });
 
     expect(review.result_found).toBe(false);
+    expect(review.technical_readiness.checks.baseline).toBe("incomplete");
     expect(review.result_source).toBeUndefined();
     expect(review).not.toHaveProperty("legacy_result_path");
     expect(review.warnings).toContain("DELEGATION_V3_RESULT_JSON_REQUIRED");

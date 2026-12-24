@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
 import type { ProductContract } from "../src/contracts/product-contract.contract.js";
+import { evaluateCodexRunIntegrity } from "../src/services/codex-run-integrity.js";
 import { delegationTaskSha256V3 } from "../src/services/delegation-v3-normalizer.js";
 import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
@@ -184,19 +185,31 @@ describe("DelegationV3TaskService", () => {
     expect(agentRun.run?.result_presence).not.toHaveProperty("legacy_result_md");
   });
 
-  test("persists queued Codex model settings in the task manifest", async () => {
+  test("persists queued Codex settings and binds requested permissions to the prompt", async () => {
     const fixture = await repoFixture(true);
     const runner = {
       mode: "queued",
       requested_runner: "codex_app_server",
       model: "provider/custom-model",
-      reasoning_effort: "high"
+      reasoning_effort: "high",
+      sandbox: "workspace-write",
+      approval_policy: "on-request"
     } as const;
     const result = await taskService(fixture.root).write({ ...technicalTask(), runner });
 
     const manifest = JSON.parse(await readFile(join(fixture.root, result.manifest_path), "utf8"));
     expect(manifest.task.runner).toEqual(runner);
     expect((await new AgentRunnerRunStore(fixture.root).readRun(result.run_id)).runner).toEqual(runner);
+    const paths = codexRunPaths(result.run_id);
+    const prompt = await readFile(join(fixture.root, paths.promptPath), "utf8");
+    expect(prompt).toContain("- sandbox: workspace-write");
+    expect(prompt).toContain("- approval_policy: on-request");
+    expect(evaluateCodexRunIntegrity(manifest, prompt, paths).integrity.manifest_bound).toBe(true);
+    for (const override of [{ sandbox: "danger-full-access" }, { approval_policy: "never" }]) {
+      const task = { ...manifest.task, runner: { ...runner, ...override } };
+      const rewritten = { ...manifest, task, task_sha256: delegationTaskSha256V3(task) };
+      expect(evaluateCodexRunIntegrity(rewritten, prompt, paths).integrity.prompt_content_matches).toBe(false);
+    }
   });
 
   test("persists and reloads bounded assignment and context without truncation", async () => {

@@ -196,6 +196,8 @@ function renderRunner(task: DelegationTaskV3): string {
     "",
     `- mode: ${task.runner.mode}`,
     ...(task.runner.requested_runner ? [`- requested_runner: ${task.runner.requested_runner}`] : []),
+    ...(task.runner.sandbox ? [`- sandbox: ${task.runner.sandbox}`] : []),
+    ...(task.runner.approval_policy ? [`- approval_policy: ${task.runner.approval_policy}`] : []),
     ...(task.runner.max_runtime_ms ? [`- max_runtime_ms: ${task.runner.max_runtime_ms}`] : []),
     "",
     "This is durable handoff metadata. Writing the task does not itself start, resume, stage, commit, or push.",

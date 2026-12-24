@@ -58,8 +58,6 @@ type SubmissionRejectionCode = SubmitRejectionCode
   | "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
   | "PI_BASELINE_CHANGED_BEFORE_SUBMISSION";
 
-const MAX_PI_TIMEOUT_SECONDS = 7_200;
-
 async function readReadyPreflight(adapter: CodexControlPlaneAdapter) {
   const preflight = await adapter.preflight();
   if (!preflight.ok || !["ok", "ready", "warning"].includes(preflight.status)) {
@@ -361,8 +359,10 @@ export async function reconcileOwnedSubmission(
           : state.thread_name,
         model: selected.run.runner.model,
         reasoning_effort: selected.run.runner.reasoning_effort,
+        sandbox: selected.run.runner.sandbox,
+        approval_policy: selected.run.runner.approval_policy,
         piProjectId: pi ? projectId : undefined,
-        timeout_seconds: piBudget === null ? undefined : Math.min(MAX_PI_TIMEOUT_SECONDS, Math.ceil(piBudget / 1_000)),
+        timeout_seconds: piBudget === null ? undefined : Math.ceil(piBudget / 1_000),
         provider: selected.run.runner.provider,
         model_id: selected.run.runner.model_id,
         thinking_level: selected.run.runner.thinking_level

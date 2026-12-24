@@ -109,7 +109,7 @@ function install(envPath) {
   const configPath = resolve(config);
   const parsed = JSON.parse(readFileSync(configPath, "utf8"));
   const runner = parsed.delegation_runner;
-  if (runner?.enabled !== true || (runner.provider ?? "codex_app_server") !== "codex_app_server" || !runner.repos?.length) {
+  if (runner?.enabled !== true || !["codex_app_server", "pi_rpc"].includes(runner.provider ?? "codex_app_server") || !runner.repos?.length) {
     throw new Error("Enable delegation_runner with approved repositories before installing services.");
   }
   const executable = runner.control_plane?.executable;

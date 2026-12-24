@@ -52,7 +52,7 @@ const usage = [
   "",
   "Local delegation in this Git worktree (no MCP registration):",
   `  gpt-repo delegate ${delegateActions.join("|")} [options]`,
-  "  gpt-repo delegate run [<prompt>|-] [--runner codex_app_server|pi_rpc] [--sandbox read-only|workspace-write]",
+  "  gpt-repo delegate run [<prompt>|-] [--runner codex_app_server|pi_rpc] [--sandbox read-only|workspace-write|danger-full-access] [--timeout <seconds>]",
   "  gpt-repo delegate <action> --help   Show action-specific options. Use - to read stdin.",
   "  Codex defaults to read-only. Pi uses native tools, not the Codex sandbox.",
   "",

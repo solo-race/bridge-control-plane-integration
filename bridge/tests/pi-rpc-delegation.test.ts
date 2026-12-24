@@ -134,7 +134,7 @@ test.each([
 
 test.each([
   [1_200_000, 1_200],
-  [7_200_001, 7_200],
+  [7_200_001, 7_201],
   [450_001, 451],
   [1, 1]
 ])("transmits the effective Pi budget for %i ms as %i seconds", async (max_runtime_ms, seconds) => {

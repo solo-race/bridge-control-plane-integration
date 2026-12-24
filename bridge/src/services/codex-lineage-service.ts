@@ -6,12 +6,10 @@ import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
 import { parseCodexRunManifest, type CodexRunManifest, type CodexRunManifestV2 } from "./codex-run-manifest.js";
 import type { PathSandbox } from "./path-sandbox.js";
 import { parseLegacyCodexResult, parseStructuredCodexResult } from "./codex-result-parser.js";
-import type {
-  DelegationResultV3,
-  DelegationTaskV3ToolOutput
-} from "../contracts/delegation-v3.contract.js";
+import type { DelegationTaskV3ToolOutput } from "../contracts/delegation-v3.contract.js";
 import {
   DelegationV3LineageService,
+  type DelegationV3ReviewEvidence,
   type DelegationV3ProductReviewCorrection
 } from "./delegation-v3-lineage-service.js";
 
@@ -85,7 +83,7 @@ export async function reviewLoopContext(
   sandbox: PathSandbox,
   repoId: string,
   manifest: CodexRunManifest | undefined,
-  result?: DelegationResultV3,
+  evidence?: DelegationV3ReviewEvidence,
   productReviewCorrection?: DelegationV3ProductReviewCorrection
 ): Promise<ReviewLoopContextResult> {
   if (manifest?.schema_version === 3) {
@@ -102,12 +100,12 @@ export async function reviewLoopContext(
           next_child_kind: null,
           allowed_paths: [],
           authorization_scope: manifest.authorization.effective_scope,
-          scope_extension_required: result?.scope_extension_required ?? [],
+          scope_extension_required: evidence?.result?.scope_extension_required ?? [],
           instructions: ["Delegation v3 lineage requires repository-root access for bounded parent/root verification."]
         }
       };
     }
-    return new DelegationV3LineageService(root, sandbox).reviewLoop(repoId, manifest, result, productReviewCorrection);
+    return new DelegationV3LineageService(root, sandbox).reviewLoop(repoId, manifest, evidence, productReviewCorrection);
   }
   return {
     metadata: await reviewLoopMetadata(root, repoId, manifest)

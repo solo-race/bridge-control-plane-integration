@@ -87,6 +87,19 @@ describe("runner configuration startup", () => {
     await expectNoArtifacts(sandbox);
   });
 
+  test("accepts Pi as the configured supervisor provider", async () => {
+    const sandbox = await createSandbox("runner-config-pi-");
+    await writeConfig(sandbox, runnerDocument(sandbox, {
+      enabled: true,
+      provider: "pi_rpc",
+      repos: ["fixture"],
+      control_plane: { executable: sandbox.executablePath }
+    }));
+    await expect(resolveRunnerStartup({ configPath: sandbox.configPath })).resolves.toMatchObject({
+      enabled: true, settings: { provider: "pi_rpc" }
+    });
+  });
+
   test("preserves the operator's concurrency limit independently of repository count", async () => {
     const sandbox = await createSandbox("runner-config-concurrency-");
     await writeConfig(sandbox, runnerDocument(sandbox, {

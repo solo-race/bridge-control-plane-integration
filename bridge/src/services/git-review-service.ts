@@ -26,7 +26,7 @@ export class GitReviewService {
     private readonly delegationGate: DelegationGateService = new DelegationGateService(root)
   ) {}
 
-  async review(input: GitReviewInput & { run_id?: string }): Promise<GitReviewResult> {
+  async review(input: GitReviewInput): Promise<GitReviewResult> {
     const git = new GitService(this.root);
     const detail = input.detail ?? "compact";
     const scopePaths = input.paths ? [...new Set(input.paths.map((path) => validateRepoPath(path)))].sort() : undefined;

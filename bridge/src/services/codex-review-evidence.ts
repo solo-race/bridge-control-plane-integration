@@ -1,5 +1,7 @@
 import type { CodexParsedResult, CodexReviewResult } from "../contracts/codex-task.contract.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
+import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
+import { isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
 import type { GitPathState, GitService } from "./git-service.js";
 import type { CodexRunManifest } from "./codex-run-manifest.js";
 import { effectiveForbiddenPatterns, isCodexRunArtifact, matchesAnyPattern } from "./codex-task-policy.js";
@@ -263,9 +265,19 @@ function stateChanged(baseline: GitPathState | undefined, current: GitPathState 
     || baseline.executable !== current.executable;
 }
 
-function isReviewOperationalArtifact(path: string, runId: string): boolean {
+export function isReviewOperationalArtifact(path: string, runId: string): boolean {
   const normalized = path.replaceAll("\\", "/").replace(/^\.\//, "");
-  return normalized === ".chatgpt"
-    || normalized.startsWith(".chatgpt/")
-    || isCodexRunArtifact(normalized, runId);
+  if (!normalized.startsWith(".chatgpt/")) return false;
+  if (isDelegationControlArtifact(normalized)
+    || normalized === ".chatgpt/operations/last-write.json"
+    || normalized === ".chatgpt/operations/ledger.jsonl"
+    || /^\.chatgpt\/validation\/(latest\.json|validation-[^/]+\/result\.json)$/.test(normalized)) return true;
+
+  // Sibling and parent runs may have generated receipts in the same worktree.
+  const run = /^\.chatgpt\/codex-runs\/([^/]+)\/(.+)$/.exec(normalized);
+  if (!run || (run[1] !== runId && !AgentRunnerRunIdSchema.safeParse(run[1]).success)) return false;
+  return isCodexRunArtifact(normalized, run[1]!)
+    || run[2] === "runner.status.json"
+    || run[2] === "runner.events.jsonl"
+    || /^interactions\/turn-\d{4}\.question\.json$/.test(run[2]!);
 }

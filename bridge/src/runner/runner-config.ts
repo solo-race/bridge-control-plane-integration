@@ -13,8 +13,6 @@ import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { RootRegistry } from "../services/root-registry.js";
 
-/** Only the Codex app-server control plane is supported by the daemon today. */
-const SUPPORTED_PROVIDER = "codex_app_server" as const;
 /** Mirrors the control-plane client default for one request/response exchange. */
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
 const CONFIG_FIELD_PREFIX = "delegation_runner";
@@ -41,7 +39,7 @@ export type RunnerStartupSource = {
 };
 
 export type DelegationRunnerSettings = {
-  provider: "codex_app_server";
+  provider: DelegationRunnerConfig["provider"];
   repoIds: string[];
   maxConcurrentTasks: number;
   controlPlane: { executablePath: string; callTimeoutMs: number };
@@ -148,10 +146,6 @@ function resolveSettings(
   controlPlaneExecutablePath: string | undefined,
   registry: RootRegistry
 ): DelegationRunnerSettings {
-  if (runner.provider !== SUPPORTED_PROVIDER) {
-    throw invalidConfiguration("provider", "unsupported_provider");
-  }
-
   const repoIds = resolveRepoIds(runner.repos);
   const executablePath = resolveExecutablePath(runner.control_plane?.executable, controlPlaneExecutablePath);
 
@@ -176,7 +170,7 @@ function resolveSettings(
   }
 
   return {
-    provider: SUPPORTED_PROVIDER,
+    provider: runner.provider,
     repoIds,
     maxConcurrentTasks: runner.max_concurrent_tasks,
     controlPlane: {

@@ -29,7 +29,7 @@ import { SecretScanner } from "./secret-scanner.js";
 import { codexRunPaths } from "./codex-run-paths.js";
 import { reviewLoopContext } from "./codex-lineage-service.js";
 import { GitService } from "./git-service.js";
-import { readDelegationCommitPaths } from "./delegation-v3-commits.js";
+import { readDelegationHeadEvidence } from "./delegation-v3-commits.js";
 import { buildCodexReviewState, inspectCodexReviewAttestation } from "./codex-review-state.js";
 import {
   buildDelegationV3ProductEvidence,
@@ -95,6 +95,7 @@ export class CodexResultService {
       const productAcceptanceEvidence = correlateProductAcceptance(manifest, EMPTY_RESULT);
       const technicalReadiness = evaluateCodexTechnicalReadiness({
         integrity,
+        baselineVerified: false,
         scope: EMPTY_SCOPE,
         technicalAcceptance: technicalAcceptanceEvidence,
         status: undefined,
@@ -198,7 +199,7 @@ export class CodexResultService {
       integrity.head_matches_baseline = gitReview.head_sha === manifest.baseline.head_sha;
       if (manifest.schema_version === 3 && this.root && git) {
         if (status?.head_sha === gitReview.head_sha) {
-          committedPaths = await readDelegationCommitPaths(this.root, git, manifest, gitReview.head_sha);
+          committedPaths = (await readDelegationHeadEvidence(this.root, git, manifest, gitReview.head_sha))?.committedPaths;
         }
         baselineVerified = committedPaths !== undefined;
       } else {
@@ -285,7 +286,7 @@ export class CodexResultService {
       this.sandbox,
       input.repo_id,
       manifest,
-      delegationResultV3,
+      { result: delegationResultV3, baselineVerified, scope: scopeEvidence },
       reviewAttestation.status === "valid" && reviewAttestation.verdict === "failed"
         ? {
             rationale: reviewAttestation.rationale ?? "Product review failed.",

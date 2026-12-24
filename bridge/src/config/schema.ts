@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ControlPlaneRunnerSchema } from "../runner/control-plane-contracts.js";
 import { isAbsolute } from "node:path";
 import { DEFAULT_OPERATIONS_POLICY, SHIP_VALIDATION_TEST_PATH_GLOBS } from "../policies/operations-defaults.js";
 import { DEFAULT_WRITE_POLICY } from "../policies/write-defaults.js";
@@ -101,7 +102,7 @@ export const DelegationRunnerControlPlaneConfigSchema = z.object({
 
 export const DelegationRunnerConfigSchema = z.object({
   enabled: z.boolean().default(false),
-  provider: z.enum(["codex_app_server"]).default("codex_app_server"),
+  provider: ControlPlaneRunnerSchema.default("codex_app_server"),
   repos: z.array(DelegationRunnerRepoIdSchema).default([]),
   max_concurrent_tasks: PositiveIntSchema.default(1),
   control_plane: DelegationRunnerControlPlaneConfigSchema.optional(),

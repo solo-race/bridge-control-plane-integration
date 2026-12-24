@@ -98,6 +98,7 @@ const LOST_ADMISSION_CODES: Partial<Record<RepoReaderErrorCode, true>> = {
 };
 
 type Slot = AdmittedRun & {
+  runner: AgentRunnerSupervisorState["runner"];
   controller: AbortController;
   inFlight?: Promise<void>;
   refreshedAt: number;
@@ -487,7 +488,7 @@ export class DelegationRunnerDaemon {
           || repo.skipped.some(({ reason }) => reason === "live_lease")) occupied.add(repo.repoId);
       }
     }
-    for (const { repoId, runId, root, kind } of admissionCandidates(pass)) {
+    for (const { repoId, runId, root, kind, run } of admissionCandidates(pass)) {
       if (this.admitted.size >= this.maxConcurrentTasks) break;
       if (reserved.has(repoId) || this.ownership.get(repoId) !== "owned") continue;
       if (this.blockedRunIds.get(repoId)?.size) continue;
@@ -496,6 +497,7 @@ export class DelegationRunnerDaemon {
 
       this.admitted.set(repoId, {
         repoId, runId, root, kind, parked: false,
+        runner: run.runner.requested_runner ?? this.options.startup.settings.provider,
         controller: new AbortController(), refreshedAt: 0, nextPollAt: 0
       });
       if (kind === "queued") {
@@ -712,7 +714,7 @@ export class DelegationRunnerDaemon {
     const admitted = this.admitted.get(repoId);
     return {
       repo_id: repoId,
-      runner: this.options.startup.settings.provider,
+      runner: admitted?.runner ?? this.options.startup.settings.provider,
       status: this.statusFor(repoId),
       heartbeat_at: at,
       updated_at: at,

@@ -381,6 +381,21 @@ Behavior worth knowing before you start it:
   questions, the supervisor view, and `repo_write_agent_reply` keep working while
   all execution stays in the separate local process.
 
+### Set permissions for a queued Codex task
+
+In the `repo_write_codex_task` payload, request permissions for this run:
+
+```json
+{"runner":{"mode":"queued","requested_runner":"codex_app_server","sandbox":"workspace-write","approval_policy":"on-request"}}
+```
+
+Both options are optional. `sandbox` accepts `read-only`, `workspace-write`,
+or `danger-full-access` (no Codex sandbox). `approval_policy` accepts `on-request`,
+`on-failure`, `untrusted`, or `never`. Omit either to use the runtime's defaults.
+With `CODEX_MCP_PERMISSION_MODE=inherit`, Codex resolves permissions from its own
+configuration and session instead of applying these overrides. Runtime permissions
+do not change the task's authorized paths or review requirements.
+
 ### Queue a new Pi task
 
 Use a Pi-capable Control Plane with Pi project lookup by working directory for both the
@@ -395,8 +410,9 @@ project registry is needed. The project ID defaults to `repo_id`;
 needs a unique project ID, even if it only runs Codex. For example, if one
 member uses its default ID `app`, another cannot set `pi_project_id` to `app`.
 Run `gpt-repo mcp check` after editing the list or overrides.
-For a standalone Python deployment, use the registered project ID and matching root. Keep
-`delegation_runner.provider` unchanged; the task chooses its backend.
+For a standalone Python deployment, use the registered project ID and matching root.
+`delegation_runner.provider` accepts `codex_app_server` or `pi_rpc` and identifies
+the idle supervisor. Each task chooses its backend through `requested_runner`.
 
 In the normal `repo_write_codex_task` payload for `repo_id: "my-repo"`, set:
 
@@ -586,10 +602,9 @@ blocking progress. The bundled control plane does not support steering
 an active Pi turn, either via MCP or `gpt-repo delegate steer`.
 Silence alone does not stop a run; the Bridge does not send scheduled steers.
 
-On Control Plane `f60036c`, omitting `timeout_seconds` still gives Pi a
-300-second whole-operation deadline. With an explicit budget the Bridge
-sends the Pi budget in seconds, rounded up and capped at the Plane's
-7,200-second maximum. For Codex, the Plane's 300-second default bounds
+Omitting `timeout_seconds` gives remote Pi tasks a 300-second whole-operation
+deadline. With an explicit budget the Bridge sends the Pi budget in seconds,
+rounded up. For Codex, the Plane's 300-second default bounds
 individual start/resume RPCs, not an already-running turn.
 
 ### Clear A Repository's Admission Block

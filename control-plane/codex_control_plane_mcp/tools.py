@@ -747,7 +747,10 @@ TOOLS: list[dict[str, Any]] = [
                 "approval_policy": {"type": ["string", "null"], "enum": ["never", "on-request", "on-failure", "untrusted", "respect_existing", "never_auto_approve", None], "default": "on-request"},
                 "sandbox": {"type": ["string", "null"], "enum": ["read-only", "workspace-write", "danger-full-access", "respect_existing", None], "default": "read-only"},
                 "force": {"type": "boolean", "default": False},
-                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 7200, "default": DEFAULT_TOOL_START_TIMEOUT_SECONDS},
+                "timeout_seconds": {
+                    "type": "integer", "minimum": 1, "default": DEFAULT_TOOL_START_TIMEOUT_SECONDS,
+                    "description": "Pi turn deadline, or Codex startup timeout (up to 7200 seconds for Codex).",
+                },
                 "first_message_max_chars": {"type": "integer", "minimum": 500, "maximum": 200000, "default": 8000},
             },
             "additionalProperties": False,
