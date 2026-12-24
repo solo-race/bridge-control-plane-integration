@@ -149,9 +149,12 @@ describe("CodexControlPlaneAdapter", () => {
     expect(retry.clientRequestId).toBe(first.clientRequestId);
     expect(differentRun.clientRequestId).not.toBe(first.clientRequestId);
     expect(differentRun.operationId).not.toBe(first.operationId);
-    const firstCall = JSON.parse((await readFile(callLogPath, "utf8")).split("\n")[0]!);
+    const [firstCall, retryCall] = (await readFile(callLogPath, "utf8")).trim().split("\n").map(line => JSON.parse(line));
     expect(firstCall).toMatchObject({ name: "codex_submit_task" });
     expect(firstCall.args).not.toHaveProperty("timeout_seconds");
+    // Keep the worker's project-wide write lock on both submit and retry.
+    expect(firstCall.args).not.toHaveProperty("resource_keys");
+    expect(retryCall.args).toEqual(firstCall.args);
   });
 
   it("changes deterministic identity when the approved repository changes", async () => {

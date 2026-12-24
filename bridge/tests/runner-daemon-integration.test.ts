@@ -330,6 +330,60 @@ describe("runner daemon integration closure", () => {
     }
   }, TEST_TIMEOUT_MS);
 
+  test("isolates a retry, parked reply and finalization from another repository's long poll", async () => {
+    const fixture = await createFixture({
+      scenario: "operation-status-running", pollRecommended: true, recommendedPollAfterSeconds: 60
+    });
+    const long = "2026-09-15T130000Z-long";
+    const replies = "2026-09-15T131000Z-reply";
+    await prepareRun(fixture, REPO_A, long);
+    const { daemon, result } = startDaemon(fixture, { maxConcurrentTasks: 2, pollIntervalMs: 100 });
+    await waitFor("the first run in a long poll", async () =>
+      (await readSupervisor(fixture, REPO_A))?.upstream_status === "healthy");
+
+    await fixture.controlPlane.setScenario("health-tool-error");
+    await prepareRun(fixture, REPO_B, replies);
+    await waitFor("only the second run degraded", async () =>
+      (await readSupervisor(fixture, REPO_B))?.status === "degraded");
+    expect(daemon.snapshot().status).toBe("degraded");
+    const polling = await readSupervisor(fixture, REPO_A);
+    expect(polling).toMatchObject({ active_run_id: long, status: "running", upstream_status: "healthy" });
+    expect(polling?.warnings.some((code) => code.startsWith("RUNNER_CONTROL_PLANE_"))).toBe(false);
+    expect(daemon.snapshot().activeRuns).toHaveLength(2);
+
+    await fixture.controlPlane.setScenario("answer-completed");
+    await waitFor("the second run parked", async () =>
+      daemon.snapshot().activeRuns.some((run) => run.repoId === REPO_B && run.parked));
+    const reply = (await agentRuns(fixture, { repo_id: REPO_B, run_id: replies })).next_tool_payloads.repo_write_agent_reply;
+    if (reply === undefined) throw new Error("Missing reply for the parked run.");
+    await writeAgentReply(fixture, {
+      repo_id: REPO_B, run_id: replies, turn_index: reply.turn_index,
+      expected_question_sha256: reply.expected_question_sha256,
+      answers: reply.question_ids.map((question_id) => ({ question_id, answer: "yes" }))
+    });
+    await waitFor("the second run to finalize", async () =>
+      (await readStatus(repoOf(fixture, REPO_B).root, replies))?.status === "completed"
+      && daemon.snapshot().activeRuns.length === 1);
+    expect(daemon.snapshot().activeRuns).toEqual([{ repoId: REPO_A, runId: long, parked: false }]);
+    expect(daemon.snapshot().status).toBe("running");
+    daemon.requestStop("requested");
+    await result;
+    expect(await readStatus(repoOf(fixture, REPO_A).root, long)).toMatchObject({ status: "running" });
+
+    await fixture.controlPlane.setScenario("operation-status-completed");
+    const restarted = startDaemon(fixture, { maxConcurrentTasks: 2 });
+    await waitFor("the original poll to finalize after restart", async () =>
+      (await readStatus(repoOf(fixture, REPO_A).root, long))?.status === "completed");
+    restarted.daemon.requestStop("requested");
+    await restarted.result;
+    expect(await submitIdentities(fixture)).toEqual([`gpt-repo:${REPO_A}:${long}`, `gpt-repo:${REPO_B}:${replies}`]);
+    for (const [repo_id, run_id] of [[REPO_A, long], [REPO_B, replies]] as const) {
+      const review = await codexReview(fixture, { repo_id, run_id });
+      expect(review).toMatchObject({ repo_id, run_id, result_found: true });
+      expect(review.git_review?.changed_paths.map(({ path }) => path)).toEqual(["src/app.ts"]);
+    }
+  }, TEST_TIMEOUT_MS);
+
   test("survives a failing upstream with a bounded cadence and resumes to completion", async () => {
     const fixture = await createFixture({ scenario: "operation-status-running", pollRecommended: false });
     const runId = "2026-09-15T133000Z-integration-upstream-outage";
@@ -637,6 +691,7 @@ function startDaemon(
       scanIntervalMs: 10,
       pollIntervalMs: 10,
       heartbeatIntervalMs: 50,
+      maxConcurrentTasks: 1,
       supervisorStaleAfterMs: 5_000,
       ...overrides
     }

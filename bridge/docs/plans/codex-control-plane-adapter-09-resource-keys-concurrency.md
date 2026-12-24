@@ -1,33 +1,14 @@
 # Stage 9 — Resource keys and bounded concurrency
 
-Status: Planned
+[Runner configuration](../SETUP.md#run-the-delegation-runner-daemon) sets
+`delegation_runner.max_concurrent_tasks` (default `1`). Recoveries take
+priority. Waiting for input or retrying still occupies a slot.
 
-## Goal
-
-Allow concurrent work only when both upstream lock arbitration and GPT Repo evidence isolation are proven.
-
-## Preconditions
-
-Stages 1–8 are stable in real use. Same-operation recovery, interaction handling, timeout/cancel and real review must already pass.
-
-## Architectural boundary
-
-Resource keys are scheduling metadata, never authorization. Upstream remains the sole runtime scheduler. Disjoint writable paths alone do not prove isolated Git baseline, validation, RESULT or review evidence.
-
-## Stage sequence
-
-1. [Stage 9A — Effective scope and upstream lock contract](codex-control-plane-adapter-09a-scope-lock-contract.md).
-2. [Stage 9B — Git and review evidence isolation](codex-control-plane-adapter-09b-git-evidence-isolation.md).
-3. [Stage 9C — Resource-key derivation and submission binding](codex-control-plane-adapter-09c-resource-key-submission.md).
-4. [Stage 9D — Bounded multi-run consumer and recovery](codex-control-plane-adapter-09d-bounded-multi-run-consumer.md).
-5. [Stage 9E — Concurrency proof and closure](codex-control-plane-adapter-09e-concurrency-integration-closure.md).
-
-Implement slices in order; each slice must meet its acceptance gate before the next begins. Each slice inherits this parent’s boundaries. The closure slice runs the relevant test, typecheck, lint and build gates and alone may mark the parent implemented. Planning changes are not implementation evidence.
-
-## Stage-level acceptance gate
-
-Concurrency improves measured throughput for the proven isolated scope while preserving authorization and evidence guarantees.
-
-## Non-goals
-
-No speculative parallelism, second scheduler, model-cost optimizer, OMP orchestration, automatic task decomposition, worktree integration or auto-commit/push.
+- **Locks and evidence (9A–9C):** the worker compares exact lock keys. Keep
+  project-wide locks and stable submission IDs. Git verification uses the
+  whole checkout, so disjoint file scopes alone cannot isolate reviews.
+- **Admission (9D):** overlap only independent repositories. Shared Git
+  directories, nested checkouts and unknown identities prevent overlap.
+- **Verification (9E):** fixture tests cover overlap, slot reuse, restart,
+  lease loss and independent RESULT/Git review. They do not measure live
+  throughput or establish safety for narrower locks.

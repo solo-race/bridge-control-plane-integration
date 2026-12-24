@@ -895,6 +895,7 @@ function startDaemon(
       scanIntervalMs: 10,
       pollIntervalMs: 10,
       heartbeatIntervalMs: 50,
+      maxConcurrentTasks: 1,
       supervisorStaleAfterMs: 5_000,
       ...overrides
     }

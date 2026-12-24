@@ -19,6 +19,7 @@ import { runPaths } from "../src/delegation/run-store.js";
 import { POLL_IDLE_SLICE_MS } from "../src/runner/delegation-polling.js";
 import { DelegationRunnerDaemon, type RunnerDaemonResult } from "../src/runner/runner-daemon.js";
 import type { DelegationRunnerSettings, RunnerStartupEnabled } from "../src/runner/runner-config.js";
+import { RepoReaderError } from "../src/runtime/errors.js";
 import { GitService } from "../src/services/git-service.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import {
@@ -147,6 +148,61 @@ describe("runner daemon consumer loop", () => {
     await expectNoInterrupts(fixture);
     expect(await readStatus(root, firstRun)).toMatchObject({ status: "completed" });
     expect(await readStatus(root, secondRun)).toMatchObject({ status: "completed" });
+  }, TEST_TIMEOUT_MS);
+
+  test("refills a lost slot during a long poll and recovers both bindings ahead of queued work", async () => {
+    const fixture = await createFixture(["alpha", "beta", "gamma"], {
+      scenario: "operation-status-running", pollRecommended: true, recommendedPollAfterSeconds: 60
+    });
+    // Identical run IDs must not conflate repositories, leases or bindings.
+    const runId = "2026-09-15T101000Z-parallel";
+    const queued = "2026-09-15T100000Z-queued";
+    const lock = (repoId: string) => join(repoOf(fixture, repoId).root, runPaths(runId).lock_path);
+    const options = { maxConcurrentTasks: 2, heartbeatIntervalMs: 100 };
+    await prepareRun(fixture, "alpha", runId);
+    const first = startDaemon(fixture, options);
+    await waitFor("alpha polling", async () => (await callsNamed(fixture, "codex_get_operation_status")).length >= 1);
+    await prepareRun(fixture, "alpha", queued);
+    await prepareRun(fixture, "beta", runId);
+    await waitFor("beta polling alongside alpha", async () =>
+      (await callsNamed(fixture, "codex_get_operation_status")).length >= 2);
+    await prepareRun(fixture, "gamma", runId);
+    const lastScan = first.daemon.snapshot().lastScanAt;
+    await waitFor("another scan at capacity", async () => first.daemon.snapshot().lastScanAt !== lastScan);
+    expect(first.daemon.snapshot().activeRuns).toEqual([
+      { repoId: "alpha", runId, parked: false }, { repoId: "beta", runId, parked: false }
+    ]);
+    expect(await readStatus(repoOf(fixture, "gamma").root, runId)).toBeUndefined();
+    expect(await readStatus(repoOf(fixture, "alpha").root, queued)).toBeUndefined();
+
+    const betaLease = await readLease(lock("beta"));
+    await installForeignLease(lock("alpha"), AgentRunnerLockSchema.parse({
+      ...await readLease(lock("alpha")), owner_id: "foreign", lease_token: randomUUID()
+    }));
+    await waitFor("gamma to fill only the lost slot", async () =>
+      (await callsNamed(fixture, "codex_get_operation_status")).length >= 3);
+    expect(first.daemon.snapshot().activeRuns.map((run) => run.repoId)).toEqual(["beta", "gamma"]);
+    expect(first.daemon.snapshot().warnings).toContain("RUNNER_LOCK_LOST");
+    expect((await readLease(lock("beta"))).lease_token).toBe(betaLease.lease_token);
+    first.daemon.requestStop("requested");
+    await first.result;
+    expect(first.daemon.snapshot().activeRuns).toEqual([]);
+    expect((await readLease(lock("alpha"))).owner_id).toBe("foreign");
+    for (const repoId of ["beta", "gamma"]) await expectMissingArtifact(lock(repoId));
+
+    await prepareRun(fixture, "beta", queued);
+    const before = (await callsNamed(fixture, "codex_get_operation_status")).length;
+    const second = startDaemon(fixture, options);
+    await waitFor("both recovered polls", async () =>
+      (await callsNamed(fixture, "codex_get_operation_status")).length >= before + 2);
+    expect(second.daemon.snapshot().activeRuns).toEqual([
+      { repoId: "beta", runId, parked: false }, { repoId: "gamma", runId, parked: false }
+    ]);
+    second.daemon.requestStop("requested");
+    await second.result;
+    expect(await readStatus(repoOf(fixture, "beta").root, queued)).toBeUndefined();
+    expect(await submitIdentities(fixture)).toEqual(["alpha", "beta", "gamma"].map((id) => `gpt-repo:${id}:${runId}`));
+    await expectNoInterrupts(fixture);
   }, TEST_TIMEOUT_MS);
 
   test("keeps a parked run's admission until its reply is consumed", async () => {
@@ -549,6 +605,19 @@ describe("runner daemon consumer loop", () => {
     expect(await submitIdentities(fixture)).toEqual([]);
   }, TEST_TIMEOUT_MS);
 
+  test("preserves the scheduler error code when a detached poll's diagnostic sink fails", async () => {
+    const fixture = await createFixture(["fixture"], { scenario: "health-tool-error" });
+    await prepareRun(fixture, "fixture", "2026-09-15T107000Z-sink-error");
+    const { daemon, result } = startDaemon(fixture, { maxConcurrentTasks: 2 }, () => {
+      throw new RepoReaderError("INTERNAL_ERROR", "diagnostic sink failed");
+    });
+
+    await waitFor("the scheduler warning", async () => daemon.snapshot().warnings.includes("INTERNAL_ERROR"));
+    daemon.requestStop("requested");
+    await result;
+    expect(daemon.snapshot().warnings).not.toContain("RUNNER_DAEMON_PASS_FAILED");
+  }, TEST_TIMEOUT_MS);
+
   test("survives a failing upstream, keeps the admission, and backs off", async () => {
     const fixture = await createFixture(["fixture"], {
       scenario: "broken-health",
@@ -680,6 +749,7 @@ function startDaemon(
       scanIntervalMs: 10,
       pollIntervalMs: 10,
       heartbeatIntervalMs: 50,
+      maxConcurrentTasks: 1,
       supervisorStaleAfterMs: 5_000,
       ...overrides
     }
@@ -698,6 +768,7 @@ async function prepareRun(
 ): Promise<void> {
   const { root, baseline } = repoOf(fixture, repoId);
   await writeQueuedV3Run(root, runId, {
+    repo_id: repoId,
     runner: "codex_app_server",
     validation: null,
     baseline

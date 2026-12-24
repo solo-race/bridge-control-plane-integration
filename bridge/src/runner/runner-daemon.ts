@@ -16,10 +16,10 @@ import {
 } from "../delegation/recovery-policy.js";
 import {
   DelegationRunDiscovery,
-  type DiscoveredRun,
   type DiscoveryPass
 } from "./runner-discovery.js";
 import { progressAdmittedRun, type AdmittedRun, type RunProgressOutcome } from "./runner-progress.js";
+import { admissionCandidates, independentCheckouts, resolveCheckouts } from "./runner-admission.js";
 import { sleepUntil } from "./runner-sleep.js";
 
 export { sleepUntil } from "./runner-sleep.js";
@@ -50,13 +50,14 @@ export type RunnerDaemonResult = {
 };
 
 /**
- * Bounded lifecycle evidence for one daemon instance. Stage 6C only records it;
- * Stage 6D publishes it from the heartbeat point.
+ * Lifecycle evidence for one daemon, bounded by the configured repositories.
  */
 export type RunnerDaemonSnapshot = {
   status: "starting" | "ready" | "running" | "degraded" | "stopping" | "stopped";
   admission: "idle" | "active" | "parked";
+  /** Oldest admission, retained for single-run callers. */
   activeRunId: string | null;
+  activeRuns: Array<Pick<AdmittedRun, "repoId" | "runId" | "parked">>;
   lastClaimedRunId: string | null;
   lastScanAt: string | null;
   lastHeartbeatAt: string | null;
@@ -96,27 +97,17 @@ const LOST_ADMISSION_CODES: Partial<Record<RepoReaderErrorCode, true>> = {
   RUNNER_RUN_ID_INVALID: true
 };
 
+type Slot = AdmittedRun & {
+  controller: AbortController;
+  inFlight?: Promise<void>;
+  refreshedAt: number;
+  nextPollAt: number;
+};
+
 /**
- * Process-lifetime seam for the multi-repository Delegation runner.
- *
- * Stage 6A owns the start, idle cadence, and clean stop of the process. Stage 6B
- * adds bounded discovery and recovery selection per pass. Stage 6C claims,
- * submits, polls, and finalizes at most one admitted run per pass by reusing the
- * accepted consumer flow, keeps lease liveness on a heartbeat, and converges
- * restart cycles on the existing binding. Stage 6D publishes one bounded
- * supervisor state per configured repository - at start, after every pass, and
- * on exit - so liveness, readiness, and run waiting are observable without
- * touching a run artifact, a lease, or the pass cadence. Stage 7D bounds the
- * recovery of a run whose control plane keeps failing: its durable episode is
- * read before anything can be launched, its backoff holds every launch, and an
- * expired window ends the run as `failed` instead of retrying it forever. That
- * same window expires into a durable, repository-wide admission block: the
- * ended run's upstream operation may still be live, so no automatic pass may
- * admit replacement work against its repository until an operator clears the
- * block, which the daemon reads from the supervisor record and honors before
- * any admission. Daemon stop is never task cancellation: no run is
- * interrupted, and no binding, pending interaction, or status artifact is
- * rewritten or deleted.
+ * Each repository has at most one admission. The daemon owns discovery,
+ * admission and supervisor publication; each slot owns its poll and lease.
+ * Stopping drains local work without interrupting any upstream turn.
  */
 export class DelegationRunnerDaemon {
   private readonly controller = new AbortController();
@@ -137,22 +128,24 @@ export class DelegationRunnerDaemon {
   private stopReason: RunnerDaemonStopReason | null = null;
   private passes = 0;
   private lastPass: DiscoveryPass | null = null;
-  private admitted: AdmittedRun | null = null;
+  private readonly admitted = new Map<string, Slot>();
+  private checkouts: Awaited<ReturnType<typeof resolveCheckouts>> = new Map();
+  private readonly maxConcurrentTasks: number;
   private lastClaimedRunId: string | null = null;
   /** Last claim per repository, so one repository never reports another's work. */
   private readonly lastClaimedByRepo = new Map<string, string>();
   private lastScanAt: string | null = null;
   private lastHeartbeatAt: string | null = null;
   private lastHeartbeatAtMs: number | null = null;
-  private upstreamStatus: RunnerDaemonSnapshot["upstreamStatus"] = "unknown";
+  private readonly upstream = new Map<string, RunnerDaemonSnapshot["upstreamStatus"]>();
   /**
-   * Publication codes per repository. A conflict is published only while it is
+   * Run and publication codes per repository. A conflict is published only while it is
    * still true for that repository: each attempt clears it and only a refusal
    * re-establishes it, so a repository never keeps claiming a foreign owner that
    * has already been replaced. Other publication failures stay as retained
    * history for the repository that hit them.
    */
-  private readonly publishWarnings = new Map<string, string[]>();
+  private readonly repoWarnings = new Map<string, string[]>();
   /**
    * Repository-wide admission block, keyed by repository: exactly the runs
    * whose expired recovery window this daemon ended with
@@ -181,8 +174,8 @@ export class DelegationRunnerDaemon {
     this.supervisors = this.openSupervisors(options.startup);
     this.publisherId = options.publisherId ?? `gpt-repo-runner:${process.pid}:${hostname()}`.slice(0, 128);
     this.heartbeatIntervalMs = options.startup.settings.heartbeatIntervalMs;
-    // One long-lived consumer pays startup once and holds the admitted run's
-    // lease across passes. `run()` closes it exactly once.
+    this.maxConcurrentTasks = options.startup.settings.maxConcurrentTasks;
+    // The consumer keys leases and bindings by (repository, run).
     this.consumer = new DelegationConsumer({
       registry: options.startup.registry,
       controlPlane: options.startup.settings.controlPlane
@@ -192,30 +185,36 @@ export class DelegationRunnerDaemon {
   requestStop(reason: RunnerDaemonStopReason): void {
     this.stopReason ??= reason;
     this.controller.abort();
+    for (const slot of this.admitted.values()) slot.controller.abort();
   }
 
   snapshot(): RunnerDaemonSnapshot {
+    const activeRuns = [...this.admitted.values()].map(({ repoId, runId, parked }) => ({ repoId, runId, parked }));
     return {
-      status: this.snapshotStatus(),
-      admission: this.admitted === null ? "idle" : this.admitted.parked ? "parked" : "active",
-      activeRunId: this.admitted?.runId ?? null,
+      status: this.statusFor(null),
+      admission: !activeRuns.length ? "idle" : activeRuns.every((run) => run.parked) ? "parked" : "active",
+      activeRunId: activeRuns[0]?.runId ?? null,
+      activeRuns,
       lastClaimedRunId: this.lastClaimedRunId,
       lastScanAt: this.lastScanAt,
       lastHeartbeatAt: this.lastHeartbeatAt,
-      upstreamStatus: this.upstreamStatus,
+      upstreamStatus: this.upstreamFor(null),
       warnings: this.boundedWarnings()
     };
   }
 
   /** Daemon codes plus every repository's outstanding publication codes. */
   private boundedWarnings(): string[] {
-    const published = [...this.publishWarnings.values()].flat();
+    const published = [...this.repoWarnings.values()].flat();
     return [...new Set([...this.warnings, ...published])].slice(0, MAX_WARNINGS);
   }
 
   async run(): Promise<RunnerDaemonResult> {
     const { scanIntervalMs, pollIntervalMs } = this.options.startup.settings;
     try {
+      if (this.maxConcurrentTasks > 1) {
+        this.checkouts = await resolveCheckouts(this.options.startup.registry, this.supervisors.keys());
+      }
       // The durable admission block is read before the first publication: the
       // record is its only home, and the startup write would otherwise replace
       // it with this process's empty view.
@@ -227,6 +226,9 @@ export class DelegationRunnerDaemon {
         this.passes += 1;
         let progressed = false;
         try {
+          // A worker can finish while discovery reads artifacts. Do not admit
+          // from that potentially stale view until the next scan.
+          const reserved = new Set(this.admitted.keys());
           const pass = await this.discovery.scan();
           this.lastPass = pass;
           this.lastScanAt = pass.scannedAt;
@@ -244,20 +246,20 @@ export class DelegationRunnerDaemon {
           // the pre-admission fence and this pass's progression. Honor that
           // execution fence before selecting, reconciling, or submitting again.
           await this.enforceOwnershipFence();
-          progressed = await this.progress();
+          progressed = await this.progress(pass, reserved);
           // A takeover that happened while this pass was in flight is honored
           // at the first safe point, before the next admission can be made.
           await this.enforceOwnershipFence();
         } catch (error) {
-          // `progress()` bounds its own failures; this is the last resort so a
-          // single bad pass can never end the daemon.
-          this.recordWarning(this.boundedCode(error) ?? WARNING_PASS_FAILED);
+          this.recordPassFailure(error);
         }
         // Publish the pass outcome before the cadence wait, so a stopping
         // daemon reports `stopping` while it still owns the repository.
         await this.publishSupervisor();
         if (this.controller.signal.aborted) break;
-        await sleepUntil(progressed ? pollIntervalMs : scanIntervalMs, this.controller.signal);
+        const cadence = progressed ? pollIntervalMs : scanIntervalMs;
+        const interval = this.admitted.size ? Math.min(cadence, this.heartbeatIntervalMs) : cadence;
+        await sleepUntil(interval, this.controller.signal);
       }
       return {
         stopReason: this.stopReason ?? "requested",
@@ -265,6 +267,10 @@ export class DelegationRunnerDaemon {
         lastPass: this.lastPass
       };
     } finally {
+      for (const slot of this.admitted.values()) slot.controller.abort();
+      // The scheduler already observes rejections; drain every slot before closing.
+      await Promise.allSettled([...this.admitted.values()].map((slot) => slot.inFlight));
+      this.admitted.clear();
       try {
         // Release only the leases this daemon owns. A lease another owner took
         // over is already benign and ignored by the consumer.
@@ -279,59 +285,70 @@ export class DelegationRunnerDaemon {
     }
   }
 
-  /**
-   * Admit and progress at most one run per pass. A parked run keeps its slot
-   * until it is reconciled, and an unfinished run keeps its slot across passes,
-   * so a daemon never runs two logical operations at once.
-   */
-  private async progress(): Promise<boolean> {
-    if (this.admitted === null && !this.admitCandidate()) {
-      return false;
-    }
-    const admitted = this.admitted;
-    if (admitted === null) {
-      return false;
-    }
-
-    // The bounded recovery gate runs before anything can be launched for the
-    // run. A deferred recovery attempt ends the pass without progress - the
-    // admission keeps its slot and the loop keeps its cadence - and an expired
-    // window ends the episode instead of retrying it forever.
-    const recovery = await this.applyRecoveryGate(admitted);
-    if (recovery === "deferred") return false;
-    if (recovery === "exhausted") return true;
-
-    const progressController = new AbortController();
-    const stopProgress = (): void => progressController.abort();
-    if (this.controller.signal.aborted) {
-      progressController.abort();
-    } else {
-      this.controller.signal.addEventListener("abort", stopProgress, { once: true });
-    }
-
-    try {
-      const outcome = await progressAdmittedRun(this.consumer, admitted, {
-        signal: progressController.signal,
-        onIdle: async () => {
-          await this.heartbeat();
-          // `heartbeat()` publishes the supervisor record. If that publication
-          // was refused by a live foreign owner, stop only this run's poll at
-          // the existing signal safe point; do not interrupt the upstream turn.
-          if (this.ownership.get(admitted.repoId) === "foreign") {
-            progressController.abort();
+  /** A long upstream poll must not hold up other repositories or new work. */
+  private async progress(pass: DiscoveryPass, reserved: Set<string>): Promise<boolean> {
+    if (this.controller.signal.aborted) return false;
+    this.admitCandidates(pass, reserved);
+    let progressed = false;
+    for (const slot of this.admitted.values()) {
+      if (this.controller.signal.aborted) break;
+      if (slot.inFlight || Date.now() < slot.nextPollAt) {
+        progressed = true;
+        continue;
+      }
+      const recovery = await this.applyRecoveryGate(slot);
+      if (recovery === "deferred") {
+        // A restarted daemon can discover backoff before it owns the lease.
+        // Reserve that operation without contacting the control plane.
+        if (!slot.refreshedAt && !slot.controller.signal.aborted) {
+          try {
+            await this.consumer.acquireLease(slot);
+            slot.refreshedAt = Date.now();
+          } catch (error) {
+            this.applyFailure(slot, error);
+            if (slot.controller.signal.aborted) await this.releaseAdmission(slot);
           }
         }
-      });
-      if (outcome.kind === "stopped" && this.ownership.get(admitted.repoId) === "foreign") {
-        await this.releaseAdmission();
+        continue;
       }
-      this.applyOutcome(outcome);
-    } catch (error) {
-      await this.applyFailure(admitted.runId, error);
-    } finally {
-      this.controller.signal.removeEventListener("abort", stopProgress);
+      progressed = true;
+      if (recovery === "exhausted" || slot.controller.signal.aborted) continue;
+      slot.refreshedAt = Date.now();
+      slot.inFlight = this.progressSlot(slot).finally(() => {
+        slot.inFlight = undefined;
+        slot.nextPollAt = Date.now() + this.options.startup.settings.pollIntervalMs;
+      });
+      // With only one slot there is no other work to schedule. Keep the
+      // existing serial scan cadence and publish the outcome before sleeping.
+      if (this.maxConcurrentTasks === 1) {
+        await slot.inFlight;
+      } else {
+        // Detached polls can reject after the pass's try/catch has returned.
+        void slot.inFlight.catch((error) => this.recordPassFailure(error));
+      }
     }
-    return true;
+    return progressed;
+  }
+
+  private async progressSlot(slot: Slot): Promise<void> {
+    try {
+      const outcome = await progressAdmittedRun(this.consumer, slot, {
+        signal: slot.controller.signal,
+        onIdle: async () => {
+          this.upstream.set(slot.repoId, "healthy");
+          await this.refreshLease(slot);
+          // In parallel mode the scheduler continues to publish while polling.
+          if (this.maxConcurrentTasks === 1) await this.heartbeat();
+          if (this.ownership.get(slot.repoId) === "foreign") slot.controller.abort();
+        }
+      });
+      this.applyOutcome(slot, outcome);
+      if (outcome.kind === "terminal" || outcome.kind === "stopped") slot.controller.abort();
+    } catch (error) {
+      this.applyFailure(slot, error);
+    } finally {
+      if (slot.controller.signal.aborted) await this.releaseAdmission(slot);
+    }
   }
 
   /**
@@ -385,7 +402,7 @@ export class DelegationRunnerDaemon {
         runId: admitted.runId
       });
       if (finalized === undefined) return false;
-      this.recordWarning(RUNNER_RECOVERY_EXHAUSTED);
+      this.recordRepoWarning(admitted.repoId, RUNNER_RECOVERY_EXHAUSTED);
       this.blockAdmission(admitted.repoId, admitted.runId);
       // The block becomes durable before the admission is released, so no later
       // pass of this or any other daemon can submit against the repository while
@@ -393,7 +410,7 @@ export class DelegationRunnerDaemon {
       // so the record never shows this daemon still holding the ended run.
       const store = this.supervisors.get(admitted.repoId);
       if (store !== undefined) await this.flushAdmissionBlocks(admitted.repoId, store);
-      await this.releaseAdmission();
+      await this.releaseAdmission(admitted);
       await this.publishSupervisor();
       return true;
     } catch {
@@ -453,86 +470,61 @@ export class DelegationRunnerDaemon {
         durable = await store.addAdmissionBlock(runId) ?? durable;
       }
     } catch (error) {
-      this.recordPublishWarning(repoId, this.boundedCode(error) ?? WARNING_SUPERVISOR_PUBLISH_FAILED);
+      this.recordRepoWarning(repoId, this.boundedCode(error) ?? WARNING_SUPERVISOR_PUBLISH_FAILED);
       return;
     }
     this.pendingBlockedRunIds.delete(repoId);
     if (durable !== undefined) this.adoptAdmissionBlock(repoId, durable.blocked_run_ids);
   }
 
-  /**
-   * Admit the first candidate of an owned repository, in discovery order. A
-   * repository with a non-empty admissible block is skipped entirely: a run
-   * whose recovery window expired without terminal evidence may still have a
-   * live upstream operation, so admitting a second run against the same
-   * repository could run two logical operations at once. The pass then simply
-   * finds no candidate; nothing is released, mutated, or auto-cleared.
-   */
-  private admitCandidate(): boolean {
-    const candidate: DiscoveredRun | undefined = this.lastPass?.repos
-      .filter((outcome) => this.ownership.get(outcome.repoId) === "owned")
-      .filter((outcome) => (this.blockedRunIds.get(outcome.repoId)?.size ?? 0) === 0)
-      .flatMap((repo) => repo.candidates)[0];
-    if (candidate === undefined) {
-      return false;
+  private admitCandidates(pass: DiscoveryPass, reserved: Set<string>): void {
+    // A foreign lease or exhausted recovery can still have a live upstream
+    // operation. Do not admit an alias of its checkout in another slot.
+    const occupied = new Set(this.admitted.keys());
+    if (this.maxConcurrentTasks > 1) {
+      for (const repo of pass.repos) {
+        if (this.blockedRunIds.get(repo.repoId)?.size || this.ownership.get(repo.repoId) === "foreign"
+          || repo.skipped.some(({ reason }) => reason === "live_lease")) occupied.add(repo.repoId);
+      }
     }
-    this.admitted = {
-      repoId: candidate.repoId,
-      runId: candidate.runId,
-      root: candidate.root,
-      kind: candidate.kind,
-      parked: false
-    };
-    // Discovery reports work without an active state as `queued`, which is
-    // exactly the pending/absent status that runs the claim path.
-    if (candidate.kind === "queued") {
-      this.lastClaimedRunId = candidate.runId;
-      this.lastClaimedByRepo.set(candidate.repoId, candidate.runId);
-    }
-    return true;
-  }
+    for (const { repoId, runId, root, kind } of admissionCandidates(pass)) {
+      if (this.admitted.size >= this.maxConcurrentTasks) break;
+      if (reserved.has(repoId) || this.ownership.get(repoId) !== "owned") continue;
+      if (this.blockedRunIds.get(repoId)?.size) continue;
+      if ([...occupied].some((other) => !independentCheckouts(this.checkouts, repoId, other))) continue;
+      occupied.add(repoId);
 
-  private applyOutcome(outcome: RunProgressOutcome): void {
-    // The progression reached upstream without a failure, so the last upstream
-    // exchange is healthy again.
-    this.upstreamStatus = "healthy";
-    // Bounded codes the consumer observed while progressing this run (never a
-    // path or operator text) are retained exactly like any other daemon warning.
-    for (const code of outcome.warnings ?? []) this.recordWarning(code);
-    switch (outcome.kind) {
-      case "terminal":
-      case "stopped":
-        this.admitted = null;
-        return;
-      case "parked":
-        if (this.admitted !== null) {
-          this.admitted.parked = true;
-        }
-        return;
-      case "incomplete":
-        // Still owned: keep the slot so the next pass resumes the same run.
-        // The run is no longer parked once it is progressing again.
-        if (this.admitted !== null) {
-          this.admitted.parked = false;
-        }
-        return;
+      this.admitted.set(repoId, {
+        repoId, runId, root, kind, parked: false,
+        controller: new AbortController(), refreshedAt: 0, nextPollAt: 0
+      });
+      if (kind === "queued") {
+        this.lastClaimedRunId = runId;
+        this.lastClaimedByRepo.set(repoId, runId);
+      }
     }
   }
 
-  private async applyFailure(runId: string, error: unknown): Promise<void> {
+  private applyOutcome(slot: Slot, outcome: RunProgressOutcome): void {
+    if (outcome.kind !== "stopped") this.upstream.set(slot.repoId, "healthy");
+    for (const code of outcome.warnings ?? []) this.recordRepoWarning(slot.repoId, code);
+    slot.parked = outcome.kind === "parked";
+  }
+
+  private applyFailure(slot: Slot, error: unknown): void {
+    const { repoId, runId } = slot;
     if (!(error instanceof RepoReaderError)) {
-      this.recordWarning(WARNING_PASS_FAILED);
+      this.recordRepoWarning(repoId, WARNING_PASS_FAILED);
       return;
     }
     const { code } = error;
+    this.recordRepoWarning(repoId, code);
     if (LOST_ADMISSION_CODES[code] === true) {
-      this.recordWarning(code);
-      await this.releaseAdmission();
+      slot.controller.abort();
       return;
     }
     if (code.startsWith(CONTROL_PLANE_CODE_PREFIX)) {
-      this.upstreamStatus = "degraded";
-      this.recordWarning(code);
+      this.upstream.set(repoId, "degraded");
       if (code === "RUNNER_CONTROL_PLANE_CALL_FAILED") {
         const { tool, category, upstream_code } = error.diagnostics;
         // The upstream code is untrusted text; log only code-shaped values.
@@ -547,58 +539,34 @@ export class DelegationRunnerDaemon {
       }
       return;
     }
-    this.recordWarning(code);
   }
 
-  /**
-   * Drop the slot and forget this consumer instance's in-memory ownership of the
-   * run. The ownership maps are cleared before any token-bound store release
-   * runs, so a lease that was lost, taken over, or belongs to an ineligible run
-   * cannot poison every later pass of this daemon: the run becomes admissible
-   * again as soon as the durable lease allows it. A store failure after the maps
-   * are cleared stays bounded and is never allowed to escape.
-   */
-  private async releaseAdmission(): Promise<void> {
-    const admitted = this.admitted;
-    this.admitted = null;
-    if (admitted === null) {
-      return;
-    }
-    await this.consumer
-      .releaseOwned({ repoId: admitted.repoId, runId: admitted.runId })
-      .catch(() => undefined);
+  /** Hold capacity until the token-bound lease release has settled. */
+  private async releaseAdmission(admitted: AdmittedRun): Promise<void> {
+    await this.consumer.releaseOwned({ repoId: admitted.repoId, runId: admitted.runId }).catch(() => undefined);
+    this.admitted.delete(admitted.repoId);
   }
 
-  /**
-   * Refresh liveness when due: the admitted run's lease, and the durable
-   * supervisor record. Handed to the poll seam as `onIdle`, so neither a long
-   * upstream recommendation nor a parked run can starve either one. It never
-   * throws: a contested lease releases the admission with a bounded warning
-   * instead of failing the pass, and a refused publication fences the
-   * repository it belongs to.
-   *
-   * Lease liveness stays separate from supervisor publication: the lease keeps
-   * one run's `RunnerLockStore` ownership alive, while `publishSupervisor()`
-   * records repository-level liveness, readiness, and the execution fence.
-   */
-  private async heartbeat(): Promise<void> {
-    if (
-      this.lastHeartbeatAtMs !== null
-      && Date.now() - this.lastHeartbeatAtMs < this.heartbeatIntervalMs
-    ) {
-      return;
-    }
-    const admitted = this.admitted;
-    if (admitted !== null && !this.controller.signal.aborted) {
-      try {
-        await this.consumer.refreshOwned({ repoId: admitted.repoId, runId: admitted.runId });
-      } catch (error) {
-        const code = this.boundedCode(error);
-        this.recordWarning(code ?? WARNING_LEASE_REFRESH_FAILED);
-        if (code !== null && LOST_ADMISSION_CODES[code] === true) {
-          await this.releaseAdmission();
-        }
+  /** Only the slot itself may refresh a lease while its consumer is in flight. */
+  private async refreshLease(slot: Slot): Promise<void> {
+    if (!slot.refreshedAt || slot.controller.signal.aborted || Date.now() - slot.refreshedAt < this.heartbeatIntervalMs) return;
+    slot.refreshedAt = Date.now();
+    try {
+      await this.consumer.refreshOwned({ repoId: slot.repoId, runId: slot.runId });
+    } catch (error) {
+      const code = this.boundedCode(error);
+      this.recordRepoWarning(slot.repoId, code ?? WARNING_LEASE_REFRESH_FAILED);
+      if (code !== null && LOST_ADMISSION_CODES[code] === true) {
+        slot.controller.abort();
+        if (!slot.inFlight) await this.releaseAdmission(slot);
       }
+    }
+  }
+
+  private async heartbeat(): Promise<void> {
+    if (this.lastHeartbeatAtMs !== null && Date.now() - this.lastHeartbeatAtMs < this.heartbeatIntervalMs) return;
+    for (const slot of this.admitted.values()) {
+      if (!slot.inFlight) await this.refreshLease(slot);
     }
     this.lastHeartbeatAt = new Date().toISOString();
     this.lastHeartbeatAtMs = Date.parse(this.lastHeartbeatAt);
@@ -616,15 +584,15 @@ export class DelegationRunnerDaemon {
   private statusFor(repoId: string | null): RunnerDaemonSnapshot["status"] {
     if (this.exited) return "stopped";
     if (this.stopReason !== null) return "stopping";
-    if (this.upstreamStatus === "degraded") return "degraded";
-    if (this.admitted !== null) {
-      return repoId === null || this.admitted.repoId === repoId ? "running" : "ready";
-    }
+    if (this.upstreamFor(repoId) === "degraded") return "degraded";
+    if (repoId === null ? this.admitted.size > 0 : this.admitted.has(repoId)) return "running";
     return this.lastPass === null ? "starting" : "ready";
   }
 
-  private snapshotStatus(): RunnerDaemonSnapshot["status"] {
-    return this.statusFor(null);
+  private upstreamFor(repoId: string | null): RunnerDaemonSnapshot["upstreamStatus"] {
+    if (repoId !== null && this.maxConcurrentTasks > 1) return this.upstream.get(repoId) ?? "unknown";
+    if ([...this.upstream.values()].includes("degraded")) return "degraded";
+    return this.upstream.size ? "healthy" : "unknown";
   }
 
   /**
@@ -669,7 +637,7 @@ export class DelegationRunnerDaemon {
       }
       if (holder.live) {
         this.ownership.set(repoId, "foreign");
-        this.recordPublishWarning(repoId, PUBLISHER_CONFLICT_CODE);
+        this.recordRepoWarning(repoId, PUBLISHER_CONFLICT_CODE);
         return;
       }
       await this.publishRepo(repoId, store, at);
@@ -682,10 +650,11 @@ export class DelegationRunnerDaemon {
    * never blocked by a run this daemon may no longer progress.
    */
   private async enforceOwnershipFence(): Promise<void> {
-    const admitted = this.admitted;
-    if (admitted === null || this.ownership.get(admitted.repoId) !== "foreign") return;
-    this.recordWarning(PUBLISHER_CONFLICT_CODE);
-    await this.releaseAdmission();
+    for (const slot of this.admitted.values()) {
+      if (this.ownership.get(slot.repoId) !== "foreign") continue;
+      slot.controller.abort();
+      if (!slot.inFlight) await this.releaseAdmission(slot);
+    }
   }
 
   /**
@@ -709,10 +678,10 @@ export class DelegationRunnerDaemon {
       await store.publish(this.supervisorInput(repoId, at));
       // Ownership of this repository is this process's, so the conflict the
       // refused attempts reported is no longer true.
-      this.clearPublishWarning(repoId, PUBLISHER_CONFLICT_CODE);
+      this.clearRepoWarning(repoId, PUBLISHER_CONFLICT_CODE);
       this.ownership.set(repoId, "owned");
     } catch (error) {
-      this.recordPublishWarning(repoId, this.boundedCode(error) ?? WARNING_SUPERVISOR_PUBLISH_FAILED);
+      this.recordRepoWarning(repoId, this.boundedCode(error) ?? WARNING_SUPERVISOR_PUBLISH_FAILED);
       if (isForeignPublisherRefusal(error)) {
         this.ownership.set(repoId, "foreign");
         return;
@@ -725,22 +694,22 @@ export class DelegationRunnerDaemon {
     }
   }
 
-  /** Bounded, deduplicated publication codes for one repository. */
-  private recordPublishWarning(repoId: string, code: string): void {
-    const recorded = this.publishWarnings.get(repoId) ?? [];
+  /** Bounded, deduplicated warning codes for one repository. */
+  private recordRepoWarning(repoId: string, code: string): void {
+    const recorded = this.repoWarnings.get(repoId) ?? [];
     if (recorded.includes(code) || recorded.length >= MAX_WARNINGS) return;
-    this.publishWarnings.set(repoId, [...recorded, code]);
+    this.repoWarnings.set(repoId, [...recorded, code]);
   }
 
-  private clearPublishWarning(repoId: string, code: string): void {
-    const recorded = this.publishWarnings.get(repoId);
+  private clearRepoWarning(repoId: string, code: string): void {
+    const recorded = this.repoWarnings.get(repoId);
     if (recorded === undefined || !recorded.includes(code)) return;
-    this.publishWarnings.set(repoId, recorded.filter((candidate) => candidate !== code));
+    this.repoWarnings.set(repoId, recorded.filter((candidate) => candidate !== code));
   }
 
   /** Bounded, path-free evidence for one repository at the publication moment. */
   private supervisorInput(repoId: string, at: string): SupervisorPublishInput {
-    const admitted = this.admitted;
+    const admitted = this.admitted.get(repoId);
     return {
       repo_id: repoId,
       runner: this.options.startup.settings.provider,
@@ -749,9 +718,9 @@ export class DelegationRunnerDaemon {
       updated_at: at,
       last_scan_at: this.lastScanAt,
       last_claimed_run_id: this.lastClaimedByRepo.get(repoId) ?? null,
-      active_run_id: admitted !== null && admitted.repoId === repoId ? admitted.runId : null,
+      active_run_id: admitted?.runId ?? null,
       stale_after_ms: this.options.startup.settings.supervisorStaleAfterMs,
-      upstream_status: this.upstreamStatus,
+      upstream_status: this.upstreamFor(repoId),
       warnings: this.supervisorWarnings(repoId),
       // `blocked_run_ids` is deliberately omitted: the record keeps the block it
       // already carries, and this daemon adds ids only through the store's
@@ -770,8 +739,12 @@ export class DelegationRunnerDaemon {
    */
   private supervisorWarnings(repoId: string): string[] {
     const discovery = this.lastPass?.repos.find((outcome) => outcome.repoId === repoId)?.warnings ?? [];
-    const published = (this.publishWarnings.get(repoId) ?? []).filter((code) => code !== PUBLISHER_CONFLICT_CODE);
+    const published = (this.repoWarnings.get(repoId) ?? []).filter((code) => code !== PUBLISHER_CONFLICT_CODE);
     return [...new Set([...this.warnings, ...published, ...discovery])].slice(0, MAX_WARNINGS);
+  }
+
+  private recordPassFailure(error: unknown): void {
+    this.recordWarning(this.boundedCode(error) ?? WARNING_PASS_FAILED);
   }
 
   /** Bounded, deduplicated diagnostic codes; never paths or operator values. */

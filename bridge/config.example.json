@@ -1,5 +1,10 @@
 {
   "repos": [],
+  "delegation_runner": {
+    "enabled": false,
+    "repos": [],
+    "max_concurrent_tasks": 1
+  },
   "limits": {
     "max_files": 50,
     "max_bytes_per_file": 128000,

@@ -42,7 +42,7 @@ function mergeWarnings(first: string[], second: string[]): string[] {
   return merged;
 }
 
-/** The single logical operation a daemon currently admits, with its slot state. */
+/** One logical operation admitted by the daemon, with its slot state. */
 export type AdmittedRun = {
   repoId: string;
   runId: string;

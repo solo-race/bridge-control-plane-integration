@@ -283,8 +283,9 @@ Ubuntu acceptance, in one SpineCodex session:
 ## Run The Delegation Runner Daemon
 
 The optional `gpt-repo runner start` command progresses approved Delegation v3
-`queued` runs for the repositories you opt in. It is a separate local process:
-no public MCP tool starts, configures, or cancels it.
+`queued` runs for the repositories you opt in. Delegation has been verified
+on Linux. The runner is a separate local process: no public MCP tool starts,
+configures, or cancels it.
 
 Follow the [unified runner setup](../../docs/cli.md#opt-in-to-remote-execution)
 to grant access and start both processes. In a checkout, replace `gpt-repo`
@@ -305,6 +306,7 @@ can also be edited directly:
     "enabled": true,
     "provider": "codex_app_server",
     "repos": ["my-repo"],
+    "max_concurrent_tasks": 1,
     "control_plane": {
       "executable": "/absolute/path/to/codex-control-plane-mcp",
       "call_timeout_ms": 30000
@@ -345,9 +347,12 @@ Behavior worth knowing before you start it:
   session history. Set the same value for the worker, and switch modes only
   after pending work is finished.
 - Configuration is read once at startup; restart the process to apply changes.
-- One logical operation runs at a time. A run that parks on a structured
-  question keeps its place until you answer it with `repo_write_agent_reply`;
-  scanning and lease heartbeat continue meanwhile.
+- `delegation_runner.max_concurrent_tasks` limits active tasks across the
+  daemon. It must be a positive safe integer and defaults to `1`. Set it to
+  `2`, for example, to let two independent repositories progress at once.
+  Tasks in the same checkout stay serialized to isolate Git and review evidence.
+  A run waiting for `repo_write_agent_reply` or retrying a control-plane
+  connection keeps its slot. Other free slots can still take work.
 - Stopping the daemon is not cancellation. It releases only its own run leases,
   leaves the upstream task and the central worker untouched, and never interrupts a
   turn. To ask a run to stop, use `run-codex-cancel` below: it records the
@@ -502,9 +507,6 @@ then run `systemctl --user daemon-reload`. Keep the shared environment and
 state database unless intentionally retiring that runtime. Resume needs the
 existing Codex home, control-plane database, and task working directory;
 restarting the runner does not recover an interrupted worker turn by itself.
-
-The Ubuntu service recipe requires real systemd/worker smoke validation;
-it does not close the existing Windows Task Scheduler acceptance gate.
 
 ### Record A Stop Request For One Run
 

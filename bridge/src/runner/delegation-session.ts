@@ -77,6 +77,7 @@ export class ConsumerSession {
   /** Release only the lease owned by this consumer for the selected run. */
   async releaseOwned(input: DelegationRunSelectionInput): Promise<void> {
     const key = ownershipKey(input.repoId, input.runId);
+    this.submittedOperationBindings.delete(key);
     const lease = this.ownedRunLeases.get(key);
     if (lease === undefined) return;
     this.ownedRunLeases.delete(key);
@@ -86,6 +87,7 @@ export class ConsumerSession {
 
   /** Release all leases held by this consumer at a bounded invocation end. */
   async close(): Promise<void> {
+    this.submittedOperationBindings.clear();
     let firstError: unknown;
     for (const [key, lease] of [...this.ownedRunLeases.entries()]) {
       this.ownedRunLeases.delete(key);

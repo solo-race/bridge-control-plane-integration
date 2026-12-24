@@ -150,6 +150,11 @@ the same config. HTTP supports the existing delegation tools. For stdio use
 See [runner and Pi setup](../bridge/docs/SETUP.md#run-the-delegation-runner-daemon)
 for the v3 task flow.
 
+To let one runner handle two independent repositories at once, set
+`delegation_runner.max_concurrent_tasks` to `2` in the Bridge config and restart
+the runner. The default is `1`. Tasks in the same checkout still run one at a
+time. The worker's execution limits and project-wide locks still apply.
+
 `gpt-repo runner remove app` removes execution access only; if the list becomes
 empty, set `delegation_runner.enabled` to `false` before restarting.
 `gpt-repo mcp remove app`

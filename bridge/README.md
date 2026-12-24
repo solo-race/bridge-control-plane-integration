@@ -264,7 +264,9 @@ See [Product principles](docs/PRODUCT.md), [Architecture](docs/ARCHITECTURE.md),
 [technical terminology](docs/GLOSSARY.md), and the
 [release checklist](docs/RELEASE_CHECKLIST.md).
 
-The current Codex Control Plane Adapter sequence is documented in `docs/plans/codex-control-plane-adapter-01-contract-client.md` through `docs/plans/codex-control-plane-adapter-09-resource-keys-concurrency.md`. Ordered child slices are indexed by their parent plans: [Stage 2 single-run consumer](docs/plans/codex-control-plane-adapter-02-single-run-consumer.md), [Stage 3 result verification](docs/plans/codex-control-plane-adapter-03-result-verification.md), [Stage 4 restart recovery/idempotency](docs/plans/codex-control-plane-adapter-04-restart-idempotency.md), [Stage 5 interaction bridge](docs/plans/codex-control-plane-adapter-05-interaction-bridge.md), [Stage 6 multi-repository runner daemon](docs/plans/codex-control-plane-adapter-06-multi-repo-daemon.md), and [Stage 7 timeout, cancellation, and degraded recovery](docs/plans/codex-control-plane-adapter-07-timeout-cancel-recovery.md).
+The [adapter summaries](docs/plans/) cover the MCP client, run lifecycle,
+recovery and [bounded concurrency](docs/plans/codex-control-plane-adapter-09-resource-keys-concurrency.md).
+See [runner setup](docs/SETUP.md#run-the-delegation-runner-daemon) for operator settings.
 
 ## Requirements
 

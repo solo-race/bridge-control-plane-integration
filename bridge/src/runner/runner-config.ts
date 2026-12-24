@@ -28,6 +28,7 @@ const FIELD_REASONS: Record<string, string> = {
   "control_plane.executable": "invalid_executable",
   "control_plane.call_timeout_ms": "out_of_range",
   repos: "invalid_repo",
+  max_concurrent_tasks: "out_of_range",
   scan_interval_ms: "out_of_range",
   poll_interval_ms: "out_of_range",
   heartbeat_interval_ms: "out_of_range",
@@ -42,6 +43,7 @@ export type RunnerStartupSource = {
 export type DelegationRunnerSettings = {
   provider: "codex_app_server";
   repoIds: string[];
+  maxConcurrentTasks: number;
   controlPlane: { executablePath: string; callTimeoutMs: number };
   scanIntervalMs: number;
   pollIntervalMs: number;
@@ -176,6 +178,7 @@ function resolveSettings(
   return {
     provider: SUPPORTED_PROVIDER,
     repoIds,
+    maxConcurrentTasks: runner.max_concurrent_tasks,
     controlPlane: {
       executablePath,
       callTimeoutMs: runner.control_plane?.call_timeout_ms ?? DEFAULT_CALL_TIMEOUT_MS

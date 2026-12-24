@@ -74,6 +74,7 @@ describe("runner configuration startup", () => {
       settings: {
         provider: "codex_app_server",
         repoIds: ["fixture"],
+        maxConcurrentTasks: 1,
         controlPlane: { executablePath: resolve(sandbox.executablePath), callTimeoutMs: 30_000 },
         scanIntervalMs: 15_000,
         pollIntervalMs: 5_000,
@@ -83,6 +84,20 @@ describe("runner configuration startup", () => {
     });
     if (!startup.enabled) throw new Error("Expected an enabled startup.");
     expect(startup.registry.get("fixture").root.replace(/\\/g, "/")).toMatch(/\/approved repo$/);
+    await expectNoArtifacts(sandbox);
+  });
+
+  test("preserves the operator's concurrency limit independently of repository count", async () => {
+    const sandbox = await createSandbox("runner-config-concurrency-");
+    await writeConfig(sandbox, runnerDocument(sandbox, {
+      enabled: true,
+      repos: ["fixture"],
+      control_plane: { executable: sandbox.executablePath },
+      max_concurrent_tasks: 3
+    }));
+    await expect(resolveRunnerStartup({ configPath: sandbox.configPath })).resolves.toMatchObject({
+      enabled: true, settings: { maxConcurrentTasks: 3 }
+    });
     await expectNoArtifacts(sandbox);
   });
 
@@ -221,6 +236,16 @@ describe("runner configuration startup", () => {
         runner: { control_plane: { executable: sandbox.executablePath, call_timeout_ms: 0 } }
       },
       { name: "scan interval below the minimum", field: "scan_interval_ms", reason: "out_of_range", runner: { scan_interval_ms: 999 } },
+      { name: "zero concurrency", field: "max_concurrent_tasks", reason: "out_of_range", runner: { max_concurrent_tasks: 0 } },
+      { name: "negative concurrency", field: "max_concurrent_tasks", reason: "out_of_range", runner: { max_concurrent_tasks: -1 } },
+      { name: "fractional concurrency", field: "max_concurrent_tasks", reason: "invalid_type", runner: { max_concurrent_tasks: 1.5 } },
+      { name: "string concurrency", field: "max_concurrent_tasks", reason: "invalid_type", runner: { max_concurrent_tasks: "2" } },
+      {
+        name: "unsafe concurrency",
+        field: "max_concurrent_tasks",
+        reason: "out_of_range",
+        runner: { max_concurrent_tasks: Number.MAX_SAFE_INTEGER + 1 }
+      },
       { name: "non-integer poll interval", field: "poll_interval_ms", reason: "invalid_type", runner: { poll_interval_ms: 5_000.5 } },
       {
         name: "stale supervisor threshold below twice the heartbeat",

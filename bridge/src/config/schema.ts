@@ -103,6 +103,7 @@ export const DelegationRunnerConfigSchema = z.object({
   enabled: z.boolean().default(false),
   provider: z.enum(["codex_app_server"]).default("codex_app_server"),
   repos: z.array(DelegationRunnerRepoIdSchema).default([]),
+  max_concurrent_tasks: PositiveIntSchema.default(1),
   control_plane: DelegationRunnerControlPlaneConfigSchema.optional(),
   scan_interval_ms: z.number().int().min(1_000).max(3_600_000).default(15_000),
   poll_interval_ms: z.number().int().min(1_000).max(600_000).default(5_000),
