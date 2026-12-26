@@ -1,0 +1,186 @@
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { CodexAppServerClient } from "../src/codex_app_server.js";
+import { ServerConfig } from "../src/config.js";
+import { McpStorage } from "../src/storage.js";
+
+let root: string, storage: McpStorage, config: ServerConfig, client: CodexAppServerClient;
+const overrides = { approval_policy: "never", sandbox_policy: { type: "workspaceWrite" }, model: "custom" };
+beforeEach(() => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "codex app server ")));
+  let executable = fileURLToPath(new URL("./fixtures/codex_app_server.ts", import.meta.url));
+  if (process.platform === "win32") {
+    writeFileSync(join(root, "codex.cmd"), `@echo off\n"${process.execPath}" "${executable}" %*\n`);
+    executable = join(root, "codex.cmd");
+  }
+  storage = new McpStorage(":memory:");
+  config = new ServerConfig({
+    projects_root: root, state_db_path: join(root, "state.sqlite"), codex_home: join(root, ".codex"),
+    codex_binary_path: executable, approval_response_timeout_seconds: 2,
+  });
+  config.bind_projects({ project: root });
+  client = new CodexAppServerClient(config, storage);
+});
+afterEach(async () => {
+  await client.stop();
+  storage.close();
+  rmSync(root, { recursive: true, force: true });
+});
+
+function start_turn(prompt: string) {
+  return client.turn_start({
+    ...overrides, thread_id: "thread", chat_id: "chat", cwd: root, effort: "high", summary: "auto",
+    input_items: [{ type: "text", text: prompt }],
+  });
+}
+
+it("single-flights concurrent initialization and handles out-of-order, large and malformed frames", async () => {
+  expect(client.status_snapshot()).toMatchObject({ running: false, started: false, processGeneration: 0 });
+  const [slow, fast, large] = await Promise.all([
+    client.request("slow", { slow: true }, 1), client.thread_list(root), client.request("large", {}, 1),
+  ]);
+  expect(slow).toMatchObject({ params: { slow: true }, _processGeneration: 1 });
+  expect(fast).toMatchObject({ params: { cwd: root }, _processGeneration: 1 });
+  expect(large).toMatchObject({ text: "Σ".repeat(150_000) });
+  expect(client.initialize_result).toMatchObject({
+    params: { protocolVersion: "2025-01-10", clientInfo: { name: "codex-control-plane-mcp" }, capabilities: { experimentalApi: true } },
+    home: config.codex_home, database: config.state_db_path, cwd: root, _requestId: 1,
+  });
+  expect(client.status_snapshot()).toMatchObject({ running: true, pendingRequests: 0, processGeneration: 1 });
+  const events = storage.list_app_server_events();
+  expect(events.filter(e => e.method === "initialize")).toHaveLength(1);
+  expect(events.every(e => e.process_generation === 1)).toBe(true);
+  expect(events.findIndex(e => e.method === "initialized")).toBeLessThan(events.findIndex(e => e.method === "slow"));
+});
+
+it("allows model settings without bypassing permission inheritance on start, resume, turn or fork", async () => {
+  config.inherit_permissions = true;
+  const start = await client.thread_start({ ...overrides, cwd: root, reasoning_effort: "high" });
+  expect(start.params).toEqual({
+    cwd: root, serviceName: "codex-control-plane-mcp", model: "custom", config: { model_reasoning_effort: "high" },
+  });
+  const resume = await client.thread_resume("thread", root, 3, { model: "custom", reasoning_effort: "high" });
+  expect(resume.params).toEqual({ threadId: "thread", cwd: root, model: "custom", config: { model_reasoning_effort: "high" } });
+  const fork = await client.thread_fork({
+    thread_id: "thread", cwd: root, approval_policy: "never", sandbox: "workspace-write", config: { default_permissions: "other" },
+  });
+  expect(fork.params).toEqual({ threadId: "thread", cwd: root, ephemeral: false });
+  const started = await start_turn("hold");
+  expect(started.params).toEqual({
+    threadId: "thread", cwd: root, model: "custom", effort: "high", summary: "auto", input: [{ type: "text", text: "hold" }],
+  });
+  expect(storage.get_tracked_turn(started.turn.id)).toMatchObject({
+    status: "running", process_generation: 1, request_id: String(started._requestId), chat_id: "chat", project_path: root,
+  });
+  await client.turn_interrupt({ thread_id: "thread", turn_id: started.turn.id });
+  expect(storage.get_tracked_turn(started.turn.id)?.status).toBe("interrupted");
+  config.inherit_permissions = false;
+  const explicit = await client.thread_start({ ...overrides, cwd: root });
+  expect(explicit.params).toMatchObject({ approvalPolicy: "never", sandboxPolicy: overrides.sandbox_policy });
+  expect((await client.thread_fork({ thread_id: "thread", sandbox: "read-only", config: { a: 1 } })).params)
+    .toMatchObject({ sandbox: "read-only", config: { a: 1 } });
+});
+
+it("tracks start/steer, late registration, snapshots and first-message delivery", async () => {
+  const done = await start_turn("immediate");
+  expect(storage.get_tracked_turn(done.turn.id)).toMatchObject({ status: "completed", final_message: "already done" });
+  const held = await start_turn("hold");
+  const first = client.tracker.wait_first_message(held.turn.id, 1);
+  const result = await client.turn_steer({
+    thread_id: "thread", expected_turn_id: held.turn.id, input_items: [{ type: "text", text: "finish" }], client_user_message_id: "msg",
+  });
+  expect(result.params).toMatchObject({ expectedTurnId: held.turn.id, clientUserMessageId: "msg" });
+  expect(await first).toMatchObject([{ text: "finish" }, false]);
+  await client.thread_read("thread");
+  expect(storage.get_tracked_turn("snapshot")).toMatchObject({ status: "completed", final_message: "restored" });
+  expect(client.status_snapshot({ include_recent_events: true }).recentEvents.at(-1).method).toBe("turn/completed");
+});
+
+it("routes a secret answer to its own live request but never to the persisted audit trail", async () => {
+  const { turn } = await start_turn("ask");
+  await vi.waitFor(() => expect(client.interactions.pending_count()).toBe(1));
+  expect(storage.get_tracked_turn(turn.id)?.status).toBe("waiting_for_user_input");
+  const [{ interactionId }] = client.interactions.list_interactions();
+  expect(client.interactions.answer(interactionId, { answers: { q: "hidden-value" } }, { current_process_generation: 1 }))
+    .toMatchObject({ answered: true, responseRedacted: true });
+  await vi.waitFor(() => expect(storage.get_tracked_turn(turn.id)).toMatchObject({ status: "completed", final_message: "verified" }));
+  expect(JSON.stringify(storage.list_app_server_events())).not.toContain("hidden-value");
+  expect(JSON.stringify(storage.list_pending_interactions())).not.toContain("hidden-value");
+  expect(client.has_active_work()).toBe(false);
+});
+
+it("auto-declines an unanswered approval without blocking unrelated requests", async () => {
+  config.approval_response_timeout_seconds = 1;
+  const { turn } = await start_turn("approve");
+  expect(await client.model_list()).toEqual({ data: [{ id: "fixture" }] });
+  await vi.waitFor(() => expect(storage.get_tracked_turn(turn.id)?.final_message).toBe("decline"), { timeout: 2500 });
+  expect(client.interactions.list_interactions()[0].status).toBe("auto_declined");
+});
+
+it("rejects a busy restart, force-orphans live interactions and ignores stale-generation replies", async () => {
+  const { turn } = await start_turn("ask");
+  await vi.waitFor(() => expect(client.interactions.pending_count()).toBe(1));
+  const [{ interactionId }] = client.interactions.list_interactions();
+  const options = { start_after_restart: true, timeout_seconds: 3 };
+  await expect(client.restart(options)).rejects.toMatchObject({ code: "CODEX_BUSY" });
+  const old = client.process?.pid;
+  expect(await client.restart({ ...options, force: true })).toMatchObject({
+    restarted: true, started: true, beforePid: old, beforeProcessGeneration: 1, processGeneration: 2,
+    activeWork: { pendingRequests: 0, activeTurns: [], pendingInteractions: 0 },
+  });
+  expect(storage.get_pending_interaction(interactionId)?.status).toBe("orphaned_after_app_server_exit");
+  expect(storage.get_tracked_turn(turn.id)?.status).toBe("unknown_after_app_server_exit");
+  expect(() => client.interactions.answer(interactionId, { answers: {} }, { current_process_generation: 2 })).toThrow("no longer answerable");
+  expect(await client.restart({ ...options, start_after_restart: false })).toMatchObject({ restarted: true, started: false, afterPid: null });
+});
+
+it("releases pending requests after protocol errors, timeout, audit failure, write failure and exit", async () => {
+  await expect(client.request("fail", {}, 1)).rejects.toThrow("bad request");
+  await expect(client.request("timeout", {}, 0.03)).rejects.toMatchObject({ code: "CODEX_TIMEOUT", details: { method: "timeout" } });
+  expect(client.active_work_snapshot().pending_requests).toBe(0);
+  vi.spyOn(storage, "record_app_server_event").mockImplementation(() => { throw new Error("database locked"); });
+  expect(await client.thread_list(root)).toMatchObject({ _processGeneration: 1 });
+  expect(client.last_error).toContain("audit write failed");
+  vi.restoreAllMocks();
+  const cycle: Record<string, unknown> = {};
+  cycle.self = cycle;
+  await expect(client.request("write-fail", cycle, 1)).rejects.toThrow("circular");
+  expect(client.active_work_snapshot().pending_requests).toBe(0);
+  const { turn } = await start_turn("hold");
+  await expect(client.request("exit", {}, 2)).rejects.toThrow("stdout closed");
+  expect(storage.get_tracked_turn(turn.id)?.status).toBe("unknown_after_app_server_exit");
+  expect(client.active_work_snapshot().pending_requests).toBe(0);
+  expect(await client.thread_list(root)).toMatchObject({ _processGeneration: 2 });
+});
+
+it("cleans up failed launches and initialization timeouts", async () => {
+  const original = config.codex_binary_path;
+  config.codex_binary_path = join(root, "missing");
+  await expect(client.start()).rejects.toMatchObject({ code: "CODEX_APP_SERVER_UNAVAILABLE" });
+  config.codex_binary_path = original;
+  writeFileSync(join(root, "no-handshake"), "");
+  await expect(client.restart({ start_after_restart: true, timeout_seconds: 0.1 })).rejects.toMatchObject({
+    code: "CODEX_TIMEOUT", details: { action: "restart" },
+  });
+  expect(client.running).toBe(false);
+  expect(client.active_work_snapshot().pending_requests).toBe(0);
+});
+
+it("maps goals, reviews, runtime probes and generic server requests to Codex wire names", async () => {
+  expect(await client.request("custom", {}, 1)).toMatchObject({ _requestId: 2 });
+  expect((await client.thread_goal_set("t", { objective: null, status: "paused", token_budget: 9 })).params)
+    .toEqual({ threadId: "t", status: "paused", tokenBudget: 9 });
+  expect(await client.thread_goal_clear("t")).toEqual({ cleared: true });
+  expect(await client.review_start({ thread_id: "t", target: { type: "custom" } })).toMatchObject({
+    method: "review/start", params: { threadId: "t", target: { type: "custom" } },
+  });
+  expect(await client.permission_profile_list({ cwd: root, limit: 5 })).toMatchObject({
+    method: "permissionProfile/list", params: { cwd: root, limit: 5 },
+  });
+  expect(await client.windows_sandbox_readiness()).toMatchObject({ method: "windowsSandbox/readiness", params: null });
+  expect(await client.skills_list({ cwds: [root], force_reload: true })).toMatchObject({ params: { cwds: [root], forceReload: true } });
+  expect(await client.account_read()).toMatchObject({ method: "account/read", params: { refreshToken: false } });
+});

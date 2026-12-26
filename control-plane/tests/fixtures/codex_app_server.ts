@@ -1,0 +1,84 @@
+#!/usr/bin/env node
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+import type { Payload } from "../../src/common.js";
+
+assert.deepEqual(process.argv.slice(2), ["app-server"]);
+let initialized = false;
+let questionId = "";
+let turnId = "";
+function emit(data: Payload) {
+  process.stdout.write(JSON.stringify(data) + "\n");
+}
+function event(method: string, params: Payload = {}) {
+  emit({ method, params: { threadId: "thread", turnId, ...params } });
+}
+function finish(text: string) {
+  event("item/completed", { item: { type: "agentMessage", text } });
+  event("turn/completed", { turn: { id: turnId, status: "completed" } });
+}
+
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params, result, jsonrpc } = JSON.parse(line);
+  assert.equal(jsonrpc, "2.0");
+  const reply = (value: unknown = {}) => emit({ id, result: value });
+  if (method === "initialize") {
+    assert.equal(initialized, false);
+    if (!existsSync("no-handshake")) reply({
+      params, home: process.env.CODEX_HOME, database: process.env.CODEX_MCP_STATE_DB, cwd: process.cwd(),
+    });
+    continue;
+  }
+  if (method === "initialized") {
+    initialized = true;
+    continue;
+  }
+  assert(initialized);
+  switch (method) {
+    case "fail": emit({ id, error: { code: 400, message: "bad request" } }); break;
+    case "timeout": break;
+    case "exit": process.exit(2); break;
+    case "large": {
+      process.stdout.write("not-json\nfalse\nnull\n");
+      process.stderr.write("diagnostic".repeat(20_000));
+      reply({ text: "Σ".repeat(150_000) }); break;
+    }
+    case "thread/start": reply({ thread: { id: "thread" }, params }); break;
+    case "turn/start": {
+      turnId = "turn-" + id;
+      const prompt = params.input[0].text;
+      const turn = { id: turnId };
+      if (prompt === "immediate") {
+        // Adjacent frames can arrive together, before register_turn.
+        finish("already done");
+        reply({ turn, params });
+      } else if (prompt === "ask" || prompt === "approve") {
+        questionId = "q-" + id;
+        const question = {
+          id: questionId, method: prompt === "ask" ? "item/tool/requestUserInput" : "item/commandExecution/requestApproval",
+          params: { threadId: "thread", turnId, questions: [{ id: "q", isSecret: true, question: "Code?" }] },
+        };
+        process.stdout.write(JSON.stringify({ id, result: { turn } }) + "\n" + JSON.stringify(question) + "\n");
+      } else reply({ turn, params });
+      break;
+    }
+    case "turn/steer": reply({ turnId, params }); finish(params.input[0].text); break;
+    case "thread/read": reply({ thread: { id: "thread", turns: [
+      { id: "snapshot", status: "completed", items: [{ type: "agentMessage", text: "restored" }] },
+    ] } }); break;
+    case "custom": emit({ id: "unknown", method: "other", params: {} }); break;
+    case "slow": setTimeout(() => reply({ params }), 60); break;
+    case "thread/goal/clear": reply(true); break;
+    case "model/list": reply([{ id: "fixture" }]); break;
+    case undefined:
+      if (id === "unknown") { assert.deepEqual(result, {}); emit({ id: 2, result: {} }); }
+      else {
+        assert.equal(id, questionId);
+        const answer = result.answers?.q.answers[0];
+        finish(answer === "hidden-value" ? "verified" : result.decision || "no match");
+      }
+      break;
+    default: reply({ method, params });
+  }
+}
