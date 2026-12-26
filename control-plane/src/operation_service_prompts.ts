@@ -68,6 +68,7 @@ export class OperationPrompts {
 
   prompt_dedup_basis(operation_type: string, message: string, workflow?: Payload | null): string {
     if (operation_type !== "execute_plan" || !workflow) return message;
+    this.ctx.workflows.require_binding(workflow);
     const plan = this.ctx.storage.get_latest_plan_for_turn(String(workflow.plan_turn_id || ""));
     const text = String(plan?.text || "").trim();
     return text ? message + "\n\n[latest completed plan]\n" + text : message;

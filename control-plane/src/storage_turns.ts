@@ -1,4 +1,5 @@
 import type { Payload } from "./common.js";
+import type { Project } from "./models.js";
 import type { Limit, StorageConstructor, TurnFilter } from "./storage_database.js";
 import { TURN_ACTIVE_STATUSES } from "./statuses.js";
 
@@ -254,7 +255,12 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
       return this.all("SELECT * FROM tracked_plan_items WHERE turn_id = ? ORDER BY id ASC", [turn_id]);
     }
 
-    get_thread_plans(thread_id: string, limit = 50): Payload[] {
+    get_thread_plans(thread_id: string, limit = 50, project?: Project | null): Payload[] {
+      if (project) return this.all(`
+        SELECT p.* FROM tracked_plan_items p
+        JOIN tracked_turns t ON t.turn_id = p.turn_id AND t.thread_id = p.thread_id
+        WHERE p.thread_id = ? AND t.project_id = ? AND t.project_path = ?${process.platform === "win32" ? " COLLATE NOCASE" : ""}
+        ORDER BY p.id DESC LIMIT ?`, [thread_id, project.project_id, project.path, limit]).reverse();
       return this.all("SELECT * FROM tracked_plan_items WHERE thread_id = ? ORDER BY id DESC LIMIT ?",
         [thread_id, limit]).reverse();
     }

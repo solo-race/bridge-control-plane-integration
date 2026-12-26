@@ -175,21 +175,7 @@ export class ThreadLifecycleService {
   private require_workflow(workflow_id: string): Payload {
     const row = this.ctx.storage.get_workflow(workflow_id);
     if (!row) throw invalid_argument("Codex workflow was not found.", { workflow_id });
-    if (this.ctx.config.bound_projects !== null) {
-      const project = this.ctx.catalog.require_bound_project(row.project_id);
-      if (row.thread_id) this.ctx.catalog.require_bound_thread(row.thread_id, project.project_id, project.path);
-      for (const id of new Set([row.current_operation_id, row.plan_operation_id, row.execution_operation_id, row.review_operation_id])) {
-        if (id && this.require_operation(id).project_id !== project.project_id) {
-          throw invalid_argument("Workflow operation does not match its project.");
-        }
-      }
-      for (const id of [row.plan_turn_id, row.execution_turn_id, row.review_turn_id]) {
-        const turn = id && this.ctx.storage.get_tracked_turn(id);
-        if (!turn) continue;
-        this.ctx.catalog.require_recorded_project(turn.project_id, turn.project_path);
-        if (turn.project_id !== project.project_id) throw invalid_argument("Workflow turn does not match its project.");
-      }
-    }
+    this.ctx.workflows.require_binding(row);
     return row;
   }
 

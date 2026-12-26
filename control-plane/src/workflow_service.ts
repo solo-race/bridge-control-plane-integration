@@ -4,6 +4,7 @@ import {
 } from "./common.js";
 import { redact_text } from "./diagnostics.js";
 import { CodexMcpError, invalid_argument, project_not_found, send_failed } from "./errors.js";
+import type { Project } from "./models.js";
 import { operation_request_from_row, plan_row_to_tool } from "./operation_payloads.js";
 import { classify_plan_artifact, classify_plan_text, plan_candidate_payload, plan_hash_for_text } from "./plan_quality.js";
 import { normalize_public_status_payload } from "./status_assembler.js";
@@ -20,6 +21,7 @@ import {
 
 interface GoalEvent { event_type: string; message: string; details: Payload }
 interface ObservationOptions {
+  project: Project | null;
   thread_id: string | null;
   official_plan_turn_id: string | null;
   expected_execution_turn_id: string | null;
@@ -71,17 +73,30 @@ export class WorkflowService {
 
   // Workflow IDs and idempotency keys locate state, not repository grants.
   // A project ID can be removed or rebound while its SQLite rows remain.
-  private require_binding(workflow: Payload): void {
+  require_binding(workflow: Payload): Project | null {
     const { config, catalog, storage } = this.ctx;
-    if (config.bound_projects === null) return;
+    if (config.bound_projects === null) return null;
     const project = catalog.require_bound_project(workflow.project_id);
+    const turnIds = new Set([workflow.plan_turn_id, workflow.execution_turn_id, workflow.review_turn_id]);
     const ids = [workflow.plan_operation_id, workflow.execution_operation_id, workflow.review_operation_id, workflow.current_operation_id];
     for (const id of new Set(ids.filter(Boolean))) {
       const operation = storage.get_operation(id);
       if (!operation || operation.project_id !== project.project_id) throw invalid_argument("Workflow operation does not match its project.");
       catalog.require_recorded_project(operation.project_id, operation.cwd);
+      if (operation.turn_id) turnIds.add(operation.turn_id);
     }
     if (workflow.thread_id) catalog.require_bound_thread(workflow.thread_id, project.project_id, project.path);
+    // A newer turn can legitimately change a thread's project. It cannot
+    // authorize artifacts from an earlier or unrecorded attempt.
+    for (const id of turnIds) {
+      if (!id) continue;
+      const turn = storage.get_tracked_turn(id);
+      if (!turn || turn.project_id !== project.project_id || (workflow.thread_id && turn.thread_id !== workflow.thread_id)) {
+        throw invalid_argument("Workflow turn does not match its project.");
+      }
+      catalog.require_recorded_project(turn.project_id, turn.project_path);
+    }
+    return project;
   }
 
   async codex_start_plan_workflow(args: Payload): Promise<Payload> {
@@ -371,6 +386,7 @@ export class WorkflowService {
       if (current.execution_operation_id || current.execution_turn_id) {
         throw invalid_argument("Workflow execution already started; plan adoption is no longer allowed.", { workflow_id });
       }
+      this.require_binding({ ...current, plan_turn_id: candidate_turn_id });
       // Approval executes the latest completed item. Never accept the hash
       // of an older item and then silently select a different plan.
       const matching = storage.get_latest_plan_for_turn(candidate_turn_id);
@@ -486,7 +502,7 @@ export class WorkflowService {
   }
 
   workflow_status_payload(workflow: Payload, options: WorkflowStatusOptions): Payload {
-    this.require_binding(workflow);
+    const project = this.require_binding(workflow);
     const { storage, operations, lifecycle } = this.ctx;
     const { last_messages, message_max_chars, include_events, read_only = false } = options;
     const { workflow_id, project_id } = workflow;
@@ -535,7 +551,7 @@ export class WorkflowService {
       };
     }
     const observation = this.workflow_observation({
-      thread_id, official_plan_turn_id: plan_turn_id, expected_execution_turn_id: execution_turn_id,
+      project, thread_id, official_plan_turn_id: plan_turn_id, expected_execution_turn_id: execution_turn_id,
       latest_plan, thread_refresh, message_max_chars,
     });
     if (!read_only && Object.keys(planUpdates).length) {
@@ -628,7 +644,7 @@ export class WorkflowService {
   }
 
   private workflow_observation({
-    thread_id, official_plan_turn_id, expected_execution_turn_id, latest_plan, thread_refresh, message_max_chars,
+    project, thread_id, official_plan_turn_id, expected_execution_turn_id, latest_plan, thread_refresh, message_max_chars,
   }: ObservationOptions): Payload {
     if (!thread_id) return {
       available: false, reason: "thread_not_known_yet", candidatePlans: [], candidateReports: [], warnings: [],
@@ -639,7 +655,7 @@ export class WorkflowService {
       ? latest_plan.planQuality || latest_plan.quality || classify_plan_text(latest_plan.markdown || latest_plan.text) : null;
     const candidatePlans: Payload[] = [];
     const latestByTurn = new Map<string, Payload>();
-    for (const row of storage.get_thread_plans(thread_id, 100)) {
+    for (const row of storage.get_thread_plans(thread_id, 100, project)) {
       if (row.status !== "completed" || row.turn_id === official_plan_turn_id) continue;
       if (newer_plan(row, latestByTurn.get(row.turn_id))) latestByTurn.set(row.turn_id, row);
     }

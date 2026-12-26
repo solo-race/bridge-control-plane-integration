@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { now_iso, type Payload } from "../src/common.js";
@@ -146,6 +146,43 @@ it("rejects cross-thread, incomplete, blocker, stale and post-approval plan adop
   storage.update_workflow(workflow_id, { thread_id: "thread", execution_operation_id: "executing" });
   expect(() => adopt("match")).toThrow(/already started/);
   expect(storage.list_workflow_events(workflow_id)).toEqual([]);
+});
+
+it("does not offer or adopt a plan from another project on a reused thread", () => {
+  const { config, storage, root, project, project_id, workflow_id, turn, artifact, status, adopt } = fixture();
+  const other = join(root, "other");
+  mkdirSync(other);
+  config.bind_projects({ [project_id]: project, other });
+  turn("candidate");
+  artifact("candidate");
+  turn("foreign", { project_id: "other", project_path: other });
+  turn("moved", { project_path: other });
+  for (const id of ["foreign", "moved", "no-receipt"]) artifact(id);
+  turn("official", { updated_at: now_iso() });
+  expect(status().workflowObservation.candidatePlans).toMatchObject([{ turnId: "candidate" }]);
+  for (const id of ["foreign", "moved", "no-receipt"]) {
+    expect(() => adopt(id)).toThrow(/project/);
+    expect(storage.get_workflow(workflow_id)?.plan_turn_id).toBe("official");
+  }
+  expect(adopt("candidate")).toMatchObject({ phase: "plan_ready", planTurnId: "candidate" });
+});
+
+it("rejects a stale official plan before status, approval or forced execution", async () => {
+  const { config, service, storage, root, project, project_id, workflow_id, turn, artifact, status } = fixture();
+  const other = join(root, "other");
+  mkdirSync(other);
+  config.bind_projects({ [project_id]: project, other });
+  turn("official", { project_id: "other", project_path: other });
+  artifact("official");
+  turn("later", { updated_at: now_iso() });
+  expect(() => status()).toThrow(/project/);
+  for (const name of ["codex_approve_plan", "codex_execute_plan", "codex_submit_task"]) {
+    const result = await service.call(name, { workflow_id, force: true, operation_type: "execute_plan", message: "Implement it" });
+    expect(result).toMatchObject({ error: { code: "INVALID_ARGUMENT" } });
+    expect(JSON.stringify(result)).not.toContain(plan);
+  }
+  expect(storage.list_operation_scheduling()).toEqual([]);
+  expect(storage.list_prompt_submissions()).toEqual([]);
 });
 
 it("keeps untruncated assistant fallback and plan identity despite tiny display budgets", () => {
