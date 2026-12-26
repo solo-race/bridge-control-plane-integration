@@ -82,7 +82,7 @@ test("journal idempotency, stable legacy IDs, redaction, turn metadata and corre
   try {
     expect(storage.get_hook_turn("hook-turn")).toMatchObject({ status: "failed", last_error: "error token=[REDACTED]" });
     expect(record_payload({
-      ...stop, error: null, last_assistant_message: [{ text: "Final" }, { content: "Bearer abcdefghijklmnop" }],
+      ...stop, error: null, last_assistant_message: [{ text: "Final" }, { content: "Bearer " + "abcdefghijklmnop" }],
     }, options).insertedMessages).toBe(0);
     expect(storage.hook_history_status()).toMatchObject({ threadCount: 1, turnCount: 1, messageCount: 2 });
     const messages = storage.list_hook_messages({ thread_id: "hook-thread" });

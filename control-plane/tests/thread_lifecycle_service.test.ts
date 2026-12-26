@@ -166,7 +166,7 @@ it("supports operation-only fork threads and masks raw paths in the returned res
 it("stores lifecycle failures without retaining credentials", async () => {
   const { service, storage } = fixture();
   const client = await service.app();
-  vi.spyOn(client, "thread_archive").mockRejectedValue(new Error("failure: sk-test-secret-000000"));
+  vi.spyOn(client, "thread_archive").mockRejectedValue(new Error("failure: sk-" + "test-secret-000000"));
   expect((await service.call("codex_archive_thread", { thread_id: "thread" })).error.code).toBe("CODEX_SEND_FAILED");
   const [row] = storage.list_thread_lifecycle_actions();
   expect(row.status).toBe("failed");

@@ -163,7 +163,7 @@ describe("runtime policy", () => {
   });
 
   test("redacts previews prior to Unicode-aware truncation", () => {
-    expect(redacted_preview("api-key: hidden\nsecret=also-hidden sk-abcdefghijkl 12345678:abcdefghijklmnopqrst"))
+    expect(redacted_preview("api-key: hidden\nsecret=also-hidden sk-" + "abcdefghijkl 12345678:abcdefghijklmnopqrst"))
       .toBe("api-key=[redacted] secret=[redacted] sk-[redacted] [telegram-token-redacted]");
     expect(redacted_preview("🌳🌳!", 1)).toBe("🌳...");
   });

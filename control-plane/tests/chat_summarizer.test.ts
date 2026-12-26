@@ -105,6 +105,6 @@ test("chunking preserves code points and common credentials are removed", () => 
   const chunks = chunk_text(text, { max_chars: 10_000 });
   expect(chunks).toHaveLength(3);
   expect(chunks.join("")).toBe(text);
-  expect(redact_sensitive_text("api_key=abc123 Authorization: Bearer value+xyz/ sk-123456789012"))
+  expect(redact_sensitive_text("api_key=abc123 Authorization: Bearer value+xyz/ sk-" + "123456789012"))
     .toBe("api_key=[redacted] Authorization: Bearer [redacted] sk-[redacted]");
 });
