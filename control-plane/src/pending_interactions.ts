@@ -66,7 +66,7 @@ export class PendingInteractionManager {
     // A process can exit between creating an approval and attaching the waiter.
     void future.promise.catch(() => {});
     this.live.set(interaction_id, { ...options, future });
-    return this.interaction_to_tool(row);
+    return interaction_row_to_tool(row);
   }
 
   async wait_for_response(interaction_id: string, { timeout_seconds }: { timeout_seconds: number }): Promise<Payload> {
@@ -131,7 +131,7 @@ export class PendingInteractionManager {
     });
     live.future.resolve(response);
     return {
-      ok: true, answered: true, interaction: this.interaction_to_tool(this.storage.get_pending_interaction(interaction_id) ?? row),
+      ok: true, answered: true, interaction: interaction_row_to_tool(this.storage.get_pending_interaction(interaction_id) ?? row),
       response: redacted, responseRedacted,
     };
   }
@@ -151,10 +151,6 @@ export class PendingInteractionManager {
       this.live.delete(interaction_id);
     }
     this.storage.mark_pending_interactions_orphaned({ process_generation, reason, resolved_at: now_iso() });
-  }
-
-  interaction_to_tool(row: Payload): Payload {
-    return interaction_row_to_tool(row);
   }
 }
 
@@ -346,12 +342,21 @@ export function answer_schema_for_method(method: string, params: Payload): Paylo
   }
 }
 
+// Bridge expects string choices even when Codex offers labelled objects.
+function option_for_tool(option: unknown): string {
+  if (isObject(option)) {
+    const text = [option.label, option.description].filter(value => typeof value === "string" && value).join(" — ");
+    if (text) return text;
+  }
+  return typeof option === "object" && option !== null ? JSON.stringify(redact_sensitive_payload(option)) : String(option);
+}
+
 function questions_for_tool(questions: unknown): Payload[] {
   if (!Array.isArray(questions)) return [];
   return questions.filter(isObject).map(question => ({
     id: optional_str(question.id), question: optional_str(question.question), isSecret: !!(question.isSecret || question.is_secret),
     ...(question.type != null && { type: String(question.type) }),
-    ...(Array.isArray(question.options) && { options: question.options.map(String) }),
+    ...(Array.isArray(question.options) && { options: question.options.map(option_for_tool) }),
   }));
 }
 

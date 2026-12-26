@@ -35,6 +35,7 @@ export interface PiRunOptions {
 }
 
 const MAX_LINE = 8 * 1024 * 1024;
+const MAX_TIMER_MS = 2_147_483_647;
 const INVALID_LINE = "Pi RPC sent invalid or oversized JSONL.";
 const EMPTY_RESULT = { text: "", error: null, settled: false, result_source: null } as const;
 
@@ -364,11 +365,21 @@ export class PiRpcRunner {
     session.operation_id = operation_id;
     session.accepted = session.cancel_requested = session.abort_pending = false;
     let keep = false;
+    let timer: NodeJS.Timeout | undefined;
     const abort = () => session.child?.stdout.destroy(session.signal.reason);
     try {
       if (evicted) await evicted.close();
-      const deadline = AbortSignal.timeout(Math.max(0, Math.round(options.timeout * 1000)));
-      const signals = [deadline, session.lifetime.signal];
+      // Node treats delays above a signed 32-bit millisecond count as 1 ms.
+      // Recheck the monotonic deadline so a late callback never extends it.
+      const deadline = new AbortController();
+      const expires = performance.now() + Math.round(options.timeout * 1000);
+      function checkDeadline() {
+        const remaining = Math.ceil(expires - performance.now());
+        if (remaining > 0) timer = setTimeout(checkDeadline, Math.min(remaining, MAX_TIMER_MS)).unref();
+        else deadline.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+      }
+      checkDeadline();
+      const signals = [deadline.signal, session.lifetime.signal];
       if (options.signal) signals.push(options.signal);
       session.signal = AbortSignal.any(signals);
       session.signal.throwIfAborted();
@@ -393,6 +404,7 @@ export class PiRpcRunner {
       keep = true;
       return result;
     } finally {
+      clearTimeout(timer);
       session.signal?.removeEventListener("abort", abort);
       if (keep) session.operation_id = null;
       else {

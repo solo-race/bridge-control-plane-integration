@@ -51,6 +51,23 @@ it("validates permission scopes, questions, and MCP elicitation content", () => 
   expect(default_response_for_method(LEGACY_TOOL_USER_INPUT_METHOD, { questions: [{ id: "q" }] })).toEqual({ answers: { q: { answers: [] } } });
 });
 
+it("renders structured and ordinary choices as readable strings in questions and persisted answer schemas", () => {
+  const interaction = manager.create({
+    ...request, method: TOOL_USER_INPUT_METHOD, params: {
+      questions: [{
+        id: "q", question: "Continue?",
+        options: [{ label: "Yes", description: "proceed" }, { label: "No" }, "Ask later", { value: "other", token: "private" }],
+      }],
+    },
+  });
+  const options = ["Yes — proceed", "No", "Ask later", '{"value":"other","token":"[redacted]"}'];
+  for (const result of [interaction, manager.list_interactions()[0]]) {
+    expect(result.questions[0].options).toEqual(options);
+    expect(result.answerSchema.questions[0].options).toEqual(options);
+    expect(JSON.stringify(result)).not.toContain("private");
+  }
+});
+
 it("delivers secrets only to the live waiter and redacts public responses and persisted evidence", async () => {
   const interaction = manager.create({
     ...request, method: TOOL_USER_INPUT_METHOD, params: {

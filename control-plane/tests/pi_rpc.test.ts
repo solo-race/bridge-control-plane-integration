@@ -146,6 +146,31 @@ it("bounds JSONL, accepts long complete results and reaps a timed-out process", 
   expect(contents("launches")).toHaveLength(3);
 });
 
+it("runs a fixture with a 30-day timeout instead of overflowing Node's timer", async () => {
+  await expect(run("long deadline", { timeout: 2_592_000 })).resolves.toMatchObject({ status: "completed" });
+});
+
+it("rearms long deadlines until expiry and clears their timers on cancellation", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  try {
+    const timeout = 2_592_000;
+    for (const cancel of [false, true]) {
+      const abort = new AbortController();
+      const ready = Promise.withResolvers<void>();
+      const active = run("cancel", { timeout, signal: abort.signal, on_progress: () => ready.resolve() });
+      await Promise.race([ready.promise, active]);
+      vi.advanceTimersByTime(timeout * 1000 - 1);
+      expect(vi.getTimerCount()).toBe(1);
+      if (cancel) abort.abort();
+      else vi.advanceTimersByTime(1);
+      await expect(active).rejects.toMatchObject({ name: cancel ? "AbortError" : "TimeoutError" });
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("honors a worker stop and prevents prompt submission after project revalidation fails", async () => {
   const abort = new AbortController();
   const active = run("cancel", { signal: abort.signal });
