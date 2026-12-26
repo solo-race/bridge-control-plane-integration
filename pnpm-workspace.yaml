@@ -1,5 +1,6 @@
 packages:
   - bridge
+  - control-plane
 
 nodeLinker: hoisted
 
