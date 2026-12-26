@@ -300,7 +300,7 @@ class KbHistoryReader:
         try:
             with path.open("r", encoding="utf-8-sig") as fh:
                 payload = json.load(fh)
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
         return payload if isinstance(payload, dict) else None
 

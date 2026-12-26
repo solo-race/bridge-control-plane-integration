@@ -233,6 +233,7 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
       return toolSuccess(operation);
     }
     case "codex_list_pending_interactions":
+      if (scenario === "projection-busy") return toolError("CODEX_STATE_BUSY", "State DB is busy.", true);
       return toolSuccess(pendingInteractions(args));
     case "codex_answer_pending_interaction":
       return answerPendingInteraction(args);

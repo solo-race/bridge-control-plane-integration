@@ -96,6 +96,31 @@ describe("DelegationConsumer question projection", () => {
     expect(JSON.stringify(question)).not.toContain("turn-1");
   });
 
+  test("a status read does not reset recovery while the pending interaction call keeps failing", async () => {
+    const fixture = await createFixture("projection-busy");
+    const runId = "2026-09-05T100001Z-projection-busy";
+    const input = { repoId: "fixture", runId };
+    const consumer = await submit(fixture, runId);
+    const attempts = new DelegationAttemptStore(fixture.root);
+    const failure = {
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
+      diagnostics: { tool: "codex_list_pending_interactions", upstream_code: "CODEX_STATE_BUSY" }
+    };
+    await expect(consumer.pollSubmitted(input)).rejects.toMatchObject(failure);
+    const first = await attempts.read("fixture", runId);
+    expect(first).toMatchObject({ recovery_attempts: 1, recovery_deadline_at: expect.any(String) });
+    await expect(consumer.pollSubmitted(input)).rejects.toMatchObject(failure);
+    await expect(consumer.reconcileSubmission(input)).rejects.toMatchObject(failure);
+    expect(await attempts.read("fixture", runId)).toMatchObject({
+      recovery_attempts: 3,
+      recovery_deadline_at: first?.recovery_deadline_at
+    });
+
+    await fixture.setScenario("projection-valid");
+    expect((await consumer.reconcileSubmission(input)).status.status).toBe("awaiting_input");
+    expect((await attempts.read("fixture", runId))?.recovery_attempts).toBe(0);
+  }, 15_000);
+
   test("repeated projection preserves question bytes and lifecycle evidence", async () => {
     const fixture = await createFixture("projection-valid");
     const runId = "2026-09-05T100001Z-projection-repeat";

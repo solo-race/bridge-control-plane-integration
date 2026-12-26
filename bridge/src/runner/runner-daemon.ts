@@ -224,15 +224,12 @@ export class DelegationRunnerDaemon {
       // before its first pass, exactly like the snapshot it publishes.
       await this.publishSupervisor();
       while (!this.controller.signal.aborted) {
-        this.passes += 1;
         let progressed = false;
         try {
           // A worker can finish while discovery reads artifacts. Do not admit
           // from that potentially stale view until the next scan.
           const reserved = new Set(this.admitted.keys());
-          const pass = await this.discovery.scan();
-          this.lastPass = pass;
-          this.lastScanAt = pass.scannedAt;
+          const pass = await this.scan();
           // A stop request never admits new work; the in-flight phase is the
           // bounded persistence point.
           if (this.controller.signal.aborted) break;
@@ -286,6 +283,14 @@ export class DelegationRunnerDaemon {
     }
   }
 
+  private async scan(): Promise<DiscoveryPass> {
+    this.passes += 1;
+    const pass = await this.discovery.scan();
+    this.lastPass = pass;
+    this.lastScanAt = pass.scannedAt;
+    return pass;
+  }
+
   /** A long upstream poll must not hold up other repositories or new work. */
   private async progress(pass: DiscoveryPass, reserved: Set<string>): Promise<boolean> {
     if (this.controller.signal.aborted) return false;
@@ -319,8 +324,8 @@ export class DelegationRunnerDaemon {
         slot.inFlight = undefined;
         slot.nextPollAt = Date.now() + this.options.startup.settings.pollIntervalMs;
       });
-      // With only one slot there is no other work to schedule. Keep the
-      // existing serial scan cadence and publish the outcome before sleeping.
+      // The serial poll runs discovery at its idle points while it owns the
+      // only slot. Publish the outcome before sleeping.
       if (this.maxConcurrentTasks === 1) {
         await slot.inFlight;
       } else {
@@ -336,10 +341,18 @@ export class DelegationRunnerDaemon {
       const outcome = await progressAdmittedRun(this.consumer, slot, {
         signal: slot.controller.signal,
         onIdle: async () => {
-          this.upstream.set(slot.repoId, "healthy");
+          this.recordUpstream(slot.repoId, "healthy");
           await this.refreshLease(slot);
-          // In parallel mode the scheduler continues to publish while polling.
-          if (this.maxConcurrentTasks === 1) await this.heartbeat();
+          // In serial mode the scheduler awaits this poll, potentially for
+          // the entire turn. Keep discovery current without admitting work or
+          // letting an advisory scan failure unwind the upstream operation.
+          if (this.maxConcurrentTasks === 1) {
+            if (!slot.controller.signal.aborted && this.lastScanAt !== null
+              && Date.now() - Date.parse(this.lastScanAt) >= this.options.startup.settings.scanIntervalMs) {
+              await this.scan().catch((error) => this.recordPassFailure(error));
+            }
+            await this.heartbeat();
+          }
           if (this.ownership.get(slot.repoId) === "foreign") slot.controller.abort();
         }
       });
@@ -507,8 +520,16 @@ export class DelegationRunnerDaemon {
     }
   }
 
+  private recordUpstream(repoId: string, status: "healthy" | "degraded"): void {
+    // Serial mode publishes one shared upstream. An earlier repository may
+    // never run again after losing its lease or exhausting recovery, so only
+    // the latest observation counts. Parallel slots report independently.
+    if (this.maxConcurrentTasks === 1) this.upstream.clear();
+    this.upstream.set(repoId, status);
+  }
+
   private applyOutcome(slot: Slot, outcome: RunProgressOutcome): void {
-    if (outcome.kind !== "stopped") this.upstream.set(slot.repoId, "healthy");
+    if (outcome.kind !== "stopped") this.recordUpstream(slot.repoId, "healthy");
     for (const code of outcome.warnings ?? []) this.recordRepoWarning(slot.repoId, code);
     slot.parked = outcome.kind === "parked";
   }
@@ -526,7 +547,7 @@ export class DelegationRunnerDaemon {
       return;
     }
     if (code.startsWith(CONTROL_PLANE_CODE_PREFIX)) {
-      this.upstream.set(repoId, "degraded");
+      this.recordUpstream(repoId, "degraded");
       if (code === "RUNNER_CONTROL_PLANE_CALL_FAILED") {
         const { tool, category, upstream_code } = error.diagnostics;
         // The upstream code is untrusted text; log only code-shaped values.

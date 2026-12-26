@@ -13,6 +13,7 @@ import {
   type AgentRunnerStatus
 } from "../src/delegation/artifact-contracts.js";
 import { AnswerDeliveryStore } from "../src/delegation/answer-delivery-store.js";
+import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
@@ -81,6 +82,30 @@ describe("DelegationConsumer answer consumption", () => {
     expect(metadata).not.toContain("confirm-choice");
     expect(metadata).not.toContain("branch-choice");
   });
+
+  test("a pending reply uses bounded recovery when the control plane is busy", async () => {
+    const fixture = await createFixture("answer-valid");
+    const runId = "2026-09-05T150000Z-answer-busy";
+    const input = { repoId: "fixture", runId };
+    const consumer = await prepareWaiting(fixture, runId);
+    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+    const attempts = new DelegationAttemptStore(fixture.root);
+    await setScenario(fixture, "health-tool-error");
+    await expect(consumer.reconcileSubmission(input)).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED"
+    });
+    expect(await attempts.read("fixture", runId)).toMatchObject({
+      recovery_attempts: 1,
+      recovery_next_attempt_at: expect.any(String),
+      recovery_deadline_at: expect.any(String)
+    });
+
+    await setScenario(fixture, "answer-valid");
+    expect((await consumer.reconcileSubmission(input)).status.status).toBe("running");
+    expect((await attempts.read("fixture", runId))?.recovery_attempts).toBe(0);
+    const calls = await readCalls(fixture.callLogPath);
+    expect(calls.filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
+  }, 15_000);
 
   test("polls a queued answer across restarts without sending it again", async () => {
     const fixture = await createFixture("answer-worker-pending");

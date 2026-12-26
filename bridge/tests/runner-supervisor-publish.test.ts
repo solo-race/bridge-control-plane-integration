@@ -206,10 +206,14 @@ describe("runner supervisor publication", () => {
       const state = await readSupervisor(fixture, "fixture");
       return state !== undefined && state.status === "running" && state.active_run_id === runId ? state : undefined;
     });
-    const advanced = await waitForValue("an advanced durable heartbeat", async () => {
+    const queued = "2026-09-15T123010Z-supervisor-queued";
+    await prepareRun(fixture, "fixture", queued);
+    const queuedAt = Date.now();
+    const advanced = await waitForValue("a fresh scan and heartbeat during the poll", async () => {
       const state = await readSupervisor(fixture, "fixture");
-      return state !== undefined && Date.parse(state.heartbeat_at) > Date.parse(owned.heartbeat_at) ? state : undefined;
-    });
+      return state !== undefined && Date.parse(state.heartbeat_at) > Date.parse(owned.heartbeat_at)
+        && Date.parse(state.last_scan_at ?? "") > queuedAt ? state : undefined;
+    }, 5_000);
     expect(advanced).toMatchObject({
       repo_id: "fixture",
       status: "running",
@@ -225,6 +229,9 @@ describe("runner supervisor publication", () => {
     const finished = await result;
 
     expect(finished.stopReason).toBe("requested");
+    // A real scan saw the second run, but the first still held the only slot.
+    expect(finished.lastPass?.repos[0]?.candidates.map((run) => run.runId)).toContain(queued);
+    expect(await fixture.controlPlane.readLaunches()).toHaveLength(2);
     const statuses = publicationsFor(published, "fixture").map((record) => record.input.status);
     expect(statuses.slice(-2)).toEqual(["stopping", "stopped"]);
     expect(await readSupervisor(fixture, "fixture")).toMatchObject({ status: "stopped", active_run_id: null });

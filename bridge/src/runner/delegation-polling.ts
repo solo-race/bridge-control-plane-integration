@@ -78,7 +78,6 @@ export async function pollSubmitted(
     await connectHealthyAdapter(adapter);
     while (true) {
       const operation = await consumer.readAndCacheOperation(adapter, context);
-      await settleRecoveryEpisode(consumer, context.selected, operation.status);
       guidance = guidanceWarning(operation.nextRecommendedAction) ?? guidance;
       observations += 1;
       await accrueRuntimeCharge(consumer, context.selected, status);
@@ -88,6 +87,8 @@ export async function pollSubmitted(
         buildSubmittedObservation(context.selected, status, operation),
         adapter
       );
+      // Mapping a waiting operation may itself require another upstream call.
+      await settleRecoveryEpisode(consumer, context.selected, operation.status);
       const observed = mapped.observed;
       status = observed.status;
 

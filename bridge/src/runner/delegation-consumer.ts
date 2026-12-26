@@ -21,7 +21,7 @@ import { projectWaitingForUserInput, readValidatedPendingInteractions } from "./
 import { reconcileOwnedSubmission } from "./delegation-submission.js";
 import { pollSubmitted } from "./delegation-polling.js";
 import { observeAndMapSubmitted, applyLifecycleStatus } from "./delegation-lifecycle.js";
-import { recordRecoveryFailure, loadStopIntent } from "./delegation-recovery.js";
+import { recordRecoveryFailure, settleRecoveryEpisode, loadStopIntent } from "./delegation-recovery.js";
 
 export class DelegationConsumer {
   private readonly session: ConsumerSession;
@@ -113,18 +113,6 @@ export class DelegationConsumer {
         throw lockActive("existing_active_state", "Delegation run is not eligible for submission reconciliation.");
       }
 
-      // A recorded stop intent outranks the answer round trip: the run must not
-      // be diverted into the answer path, so it falls through to reconciliation
-      // and polling until the stop is delivered and observed.
-      if (
-        existingStatus.status === "awaiting_input"
-        && await loadStopIntent(this.session, current.repoId, current.runId) === undefined
-        && await this.session.remainingRuntimeMs(current, existingStatus) !== 0
-        && await hasPendingAnswerRecovery(this.session, current)
-      ) {
-        return await this.consumePendingReply(input);
-      }
-
       return await this.reconcileAndConsume(current, existingStatus);
     } catch (error) {
       if (isRunnerLockActive(error)) {
@@ -153,9 +141,22 @@ export class DelegationConsumer {
     status: AgentRunnerStatus
   ): Promise<DelegationSubmissionResult> {
     try {
-      const submitted = await reconcileOwnedSubmission(this.session, selected, status, status.status !== "awaiting_input");
-      if ("submissionStopReason" in submitted) return submitted;
-      return await this.consumePendingReply(selected, submitted);
+      // The pending-answer probe calls the control plane too. Keep it inside
+      // the same recovery window, with stop intents still taking precedence.
+      const pendingAnswer = status.status === "awaiting_input"
+        && await loadStopIntent(this.session, selected.repoId, selected.runId) === undefined
+        && await this.session.remainingRuntimeMs(selected, status) !== 0
+        && await hasPendingAnswerRecovery(this.session, selected);
+      let submitted;
+      if (!pendingAnswer) {
+        submitted = await reconcileOwnedSubmission(this.session, selected, status, status.status !== "awaiting_input");
+        if ("submissionStopReason" in submitted) return submitted;
+      }
+      const observed = await this.consumePendingReply(selected, submitted);
+      // A status read alone cannot establish recovery if the subsequent
+      // interaction lookup or answer delivery is still failing.
+      await settleRecoveryEpisode(this.session, selected, observed.operation.status);
+      return observed;
     } catch (error) {
       await recordRecoveryFailure(this.session, { ...selected, startedAt: status.started_at ?? undefined }, error);
       throw error;

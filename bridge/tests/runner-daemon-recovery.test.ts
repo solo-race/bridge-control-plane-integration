@@ -529,6 +529,37 @@ describe("runner daemon bounded recovery", () => {
     await expectNoInterrupts(fixture);
   }, TEST_TIMEOUT_MS);
 
+  test("a healthy serial poll supersedes another repository's outage without clearing its admission block", async () => {
+    const otherRepoId = "fixture-other";
+    const fixture = await createFixture(
+      { scenario: "broken-health", pollRecommended: true, recommendedPollAfterSeconds: 30 },
+      [REPO_ID, otherRepoId]
+    );
+    const failedRun = "2026-09-16T125200Z-recovery-outage";
+    const healthyRun = "2026-09-16T125300Z-recovery-healthy";
+    await prepareRun(fixture, failedRun);
+    const { daemon, result } = startDaemon(fixture);
+    await waitFor("the first repository's outage", async () =>
+      (await readSupervisor(fixture))?.upstream_status === "degraded");
+
+    await fixture.controlPlane.setScenario("operation-status-running");
+    await expireRecoveryWindow(fixture, failedRun);
+    await prepareRun(fixture, healthyRun, otherRepoId);
+    await waitFor("the second repository's long poll", async () =>
+      (await readSupervisor(fixture, otherRepoId))?.active_run_id === healthyRun);
+    expect(daemon.snapshot()).toMatchObject({ status: "running", upstreamStatus: "healthy" });
+    expect(await readSupervisor(fixture, otherRepoId)).toMatchObject({ status: "running", upstream_status: "healthy" });
+    await waitFor("the shared upstream recovery", async () =>
+      (await readSupervisor(fixture))?.upstream_status === "healthy");
+    expect(await readSupervisor(fixture)).toMatchObject({
+      status: "ready", active_run_id: null, blocked_run_ids: [failedRun]
+    });
+
+    daemon.requestStop("requested");
+    await result;
+    expect(await submitIdentities(fixture)).toEqual([`gpt-repo:${otherRepoId}:${healthyRun}`]);
+  }, TEST_TIMEOUT_MS);
+
   test("records rejected guidance as a bounded warning and executes nothing", async () => {
     const fixture = await createFixture({ scenario: "operation-status-repair-guidance", pollRecommended: false });
     const runId = "2026-09-16T123000Z-recovery-guidance";

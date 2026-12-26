@@ -48,7 +48,6 @@ import { mapObservedOperation, applyLifecycleStatus } from "./delegation-lifecyc
 import {
   STOP_INTENT_STATUS,
   guidanceWarning,
-  settleRecoveryEpisode,
   loadStopIntent,
   requestRuntimeStop,
   attemptStopIntent
@@ -237,7 +236,6 @@ export async function reconcileOwnedSubmission(
           last_external_status: operation.status
         });
       }
-      await settleRecoveryEpisode(consumer, selected, operation.status);
       const guidance = guidanceWarning(operation.nextRecommendedAction);
       await attemptStore.settleStart(
         selected.repoId,
@@ -376,9 +374,6 @@ export async function reconcileOwnedSubmission(
       return await closeRejectedSubmission(consumer, selected, status, code, pi && typeof detail === "string" ? detail : undefined);
     }
     assertSubmittedOperation(operation, selected.repoId, selected.runId, projectId, state);
-    // The upstream answered with the operation it created, which is exactly
-    // the evidence a recovery episode was waiting for.
-    await settleRecoveryEpisode(consumer, selected, operation.status);
 
     state = await stateStore.bindSubmission({
       repo_id: state.repo_id,

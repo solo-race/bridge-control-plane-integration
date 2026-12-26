@@ -197,6 +197,21 @@ class SessionRecoveryTests(unittest.TestCase):
         self.assertEqual("failed", self.status("error")["status"])
         self.assertEqual("aborted", self.status("aborted")["status"])
 
+    def test_partial_utf8_history_does_not_break_operation_polling(self) -> None:
+        tracker = TurnTracker(self.service.storage)
+        tracker.register_turn(turn_id="current", thread_id="thread", chat_id=None, project_id=None, project_path=None)
+        path = _write_kb_turn(self.config.kb_history_projects_root, self.root, "thread", "current", [("assistant", "完成")])
+        complete = path.read_bytes()
+        path.write_bytes(complete[:complete.index("完".encode()) + 1])
+
+        active = self.status("current")
+        self.assertEqual("running", active["turnStatus"]["status"])
+        self.assertNotIn("sessionResult", active)
+        self.assertEqual(1, self.service.catalog.kb_history.parse_thread_dir(path.parent).parse_errors)
+
+        path.write_bytes(complete)
+        self.assertEqual("完成", self.status("current")["finalReport"]["text"])
+
     def test_history_is_bound_to_both_turn_and_thread(self) -> None:
         for thread, turn, messages in (
             ("other", "foreign", [("assistant", "not for thread")]),
