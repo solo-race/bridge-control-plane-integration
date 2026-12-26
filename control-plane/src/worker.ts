@@ -1,0 +1,421 @@
+#!/usr/bin/env node
+import { hostname } from "node:os";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { parseArgs } from "node:util";
+import { worker_active_turns_snapshot } from "./active_work.js";
+import { future_iso, isObject, json_loads_dict, now_iso, optional_string, type Payload } from "./common.js";
+import { path_key, ServerConfig } from "./config.js";
+import { redact_payload, redact_text } from "./diagnostics.js";
+import { operation_consumes_turn_slot, operation_is_write_turn, operation_thread_id, project_key } from "./lock_planner.js";
+import { configure_logging, get_logger } from "./logging_utils.js";
+import { operation_request_from_row } from "./operation_payloads.js";
+import { OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES } from "./statuses.js";
+import { OPERATION_LEASE_TTL_SECONDS } from "./tool_inputs.js";
+import { WORKER_COMMAND_TOOLS } from "./tool_schemas.js";
+import { ToolService } from "./tools.js";
+import { active_turn_operations, command_signal, json_list } from "./worker_service.js";
+
+const log = get_logger("worker");
+const RESOURCE_LOCK_TTL_SECONDS = 6 * 60 * 60;
+const message = (error: unknown) => redact_text(error instanceof Error ? error.message : String(error));
+
+interface Decision {
+  allowed: boolean;
+  reason: string | null;
+  slotClaim: Payload;
+  locks: Payload[];
+}
+
+function deny(reason: string): Decision {
+  return { allowed: false, reason, locks: [], slotClaim: { claimed: false, reason } };
+}
+
+export function worker_command_timeout_seconds(args: Payload): number {
+  const raw = args.timeout_seconds;
+  const timeout = typeof raw === "number" || (typeof raw === "string" && /^[+-]?\d+$/.test(raw.trim()))
+    ? Math.trunc(Number(raw)) : 30;
+  return Math.max(1, Math.min(timeout, 7200));
+}
+
+export class CentralWorker {
+  readonly worker_id: string;
+  readonly hostname = hostname();
+  readonly started_at = now_iso();
+  readonly observe: boolean;
+  readonly interval_seconds: number;
+  private readonly shutdown = new AbortController();
+
+  constructor(readonly service: ToolService, { observe = false, interval_seconds = 1 } = {}) {
+    this.worker_id = service.worker_owner;
+    this.observe = observe;
+    this.interval_seconds = interval_seconds;
+  }
+
+  stop(): void {
+    this.shutdown.abort();
+  }
+
+  private check_checkout(): void {
+    const checkout = this.service.config.local_worktree;
+    if (checkout && !checkout.is_current()) throw new Error("Local Git worktree changed; stopping the delegation worker.");
+  }
+
+  private async wait(seconds: number): Promise<void> {
+    const { signal } = this.shutdown;
+    try { await sleep(seconds * 1000, undefined, { signal }); }
+    catch (error) { if (!signal.aborted) throw error; }
+  }
+
+  heartbeat({ status, role, last_error }: { status: string; role: string; last_error: string | null }): void {
+    const { storage, operation_tasks, app_server, config_fingerprint } = this.service;
+    storage.upsert_worker({
+      worker_id: this.worker_id, role, status, pid: process.pid, hostname: this.hostname, config_fingerprint,
+      started_at: this.started_at, last_heartbeat_at: now_iso(), active_operation_count: operation_tasks.size,
+      active_turn_count: worker_active_turns_snapshot(storage).activeTurnCount,
+      app_server_generation: app_server?.process_generation ?? null, last_error,
+    });
+  }
+
+  private degraded(role: string, error: unknown): void {
+    const last_error = message(error);
+    log.error("central worker failed role=%s error=%s", role, last_error);
+    try { this.heartbeat({ status: "degraded", role, last_error }); }
+    catch { /* A busy DB may have caused the original failure. Retry at the next heartbeat. */ }
+  }
+
+  private async command_loop(role: string): Promise<void> {
+    while (!this.shutdown.signal.aborted) {
+      try { await this.process_worker_commands(); }
+      catch (error) { this.degraded(role, error); }
+      await this.wait(Math.max(0.25, Math.min(1, this.interval_seconds)));
+    }
+  }
+
+  async run_forever(): Promise<void> {
+    const role = this.observe ? "observe" : "worker";
+    this.service.config.execution_mode = role;
+    const running = { role, status: "running", last_error: null };
+    let commands: Promise<void> | undefined;
+    let heartbeat: NodeJS.Timeout | undefined;
+    try {
+      this.heartbeat(running);
+      log.info("central worker started worker_id=%s role=%s", this.worker_id, role);
+      heartbeat = setInterval(() => {
+        try { this.heartbeat(running); }
+        catch (error) { log.warning("heartbeat failed: %s", message(error)); }
+      }, 5000);
+      // Control commands must progress even if no turn slot is free.
+      if (!this.observe) commands = this.command_loop(role);
+      while (!this.shutdown.signal.aborted) {
+        this.check_checkout();
+        if (!this.observe) {
+          try {
+            this.schedule_startable_operations();
+            this.cleanup_terminal_scheduling();
+            this.cleanup_terminal_locks();
+          } catch (error) { this.degraded(role, error); }
+        }
+        await this.wait(this.interval_seconds);
+      }
+    } finally {
+      clearInterval(heartbeat);
+      this.stop();
+      try {
+        await commands;
+        this.heartbeat({ role, status: "stopped", last_error: null });
+      } finally {
+        await this.service.close();
+        log.info("central worker stopped worker_id=%s", this.worker_id);
+      }
+    }
+  }
+
+  async process_worker_commands(): Promise<void> {
+    const { storage } = this.service;
+    if (this.observe || !this.service.can_execute_operations()) return;
+    for (const command of storage.list_worker_commands({ status: "queued", limit: 10 })) {
+      if (this.shutdown.signal.aborted) return;
+      this.check_checkout();
+      const { command_id, command_type } = command;
+      // Another worker may have claimed this row between listing and dispatch.
+      const claim = storage.execute_write_with_retry(`
+        UPDATE codex_worker_commands SET status = 'running', worker_id = ?, updated_at = ?
+        WHERE command_id = ? AND status = 'queued'`, [this.worker_id, now_iso(), command_id]);
+      if (!claim.changes) continue;
+      const request = json_loads_dict(command.request_json);
+      const args = isObject(request.arguments) ? request.arguments : {};
+      const finish = (status: string, result: Payload, last_error: string | null) => {
+        const now = now_iso();
+        storage.update_worker_command(command_id, {
+          status, result_json: JSON.stringify(redact_payload(result)), worker_id: this.worker_id,
+          updated_at: now, completed_at: now, last_error,
+        });
+      };
+      let timer: NodeJS.Timeout | undefined;
+      const controller = new AbortController();
+      const signal = AbortSignal.any([this.shutdown.signal, controller.signal]);
+      const deadline = Promise.withResolvers<never>();
+      const cancel = () => deadline.reject(signal.reason);
+      signal.addEventListener("abort", cancel, { once: true });
+      try {
+        if (!WORKER_COMMAND_TOOLS.has(command_type)) throw new Error("Unsupported worker command: " + command_type);
+        timer = setTimeout(() => controller.abort(new DOMException("Worker command timed out.", "TimeoutError")),
+          worker_command_timeout_seconds(args) * 1000);
+        const call = this.service.call(command_type, { ...args, [command_signal]: signal });
+        const result = await Promise.race([call, deadline.promise]);
+        this.store_command_status_snapshot(command_type, result);
+        if (result.ok !== false && !result.error) finish("completed", result, null);
+        else finish("failed", result, result.error?.message || "Worker command failed.");
+      } catch (error) {
+        if (this.shutdown.signal.aborted) {
+          finish("cancelled", { ok: false, status: "cancelled" }, "Worker stopped before command completion.");
+        } else if (error instanceof DOMException && error.name === "TimeoutError") {
+          log.warning("worker command timed out command_id=%s type=%s", command_id, command_type);
+          finish("timed_out", {
+            ok: true, commandId: command_id, commandType: command_type, status: "timed_out", commandTimedOut: true,
+            nextRecommendedAction: "inspect_worker_command", recommendedPollAfterSeconds: 0, pollRecommended: false,
+          }, "Worker command timed out before completion.");
+        } else {
+          log.error("worker command failed command_id=%s type=%s", command_id, command_type);
+          finish("failed", { ok: false, error: message(error) }, message(error));
+        }
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", cancel);
+      }
+    }
+  }
+
+  private store_command_status_snapshot(command_type: string, result: Payload): void {
+    if (command_type !== "codex_get_runtime_capabilities") return;
+    try {
+      this.service.storage.upsert_status_snapshot({
+        snapshot_key: "runtime_capabilities:latest", snapshot_type: "runtime_capabilities", scope_id: null,
+        payload: redact_payload(result), created_at: now_iso(), expires_at: future_iso(15 * 60),
+      });
+    } catch (error) { log.warning("could not save runtime snapshot: %s", message(error)); }
+  }
+
+  schedule_startable_operations(): void {
+    if (this.observe || !this.service.can_execute_operations() || this.shutdown.signal.aborted) return;
+    const { storage, operations, config, pi_runner, app_server, operation_tasks } = this.service;
+    this.check_checkout();
+    const now = now_iso();
+    if (pi_runner) storage.fail_expired_pi_operations({ now });
+    const pressure = (app_server?.status_snapshot().pendingRequests || 0) >= config.max_app_server_pending_requests;
+    const options = {
+      now, worker_config_fingerprint: this.service.config_fingerprint,
+      allow_cross_config_recovery: this.service.allow_cross_config_recovery,
+    };
+    const candidates = storage.list_startable_operations({ ...options, limit: 50, pi_enabled: !!pi_runner });
+    for (const candidate of candidates) {
+      const operation_id = candidate.operation_id;
+      if (!operation_id || operation_tasks.has(operation_id)) continue;
+      // Serialize the slot check, exclusive locks and lease. The executor
+      // renews this same owner-scoped lease after we release the SQLite lock.
+      const claimed = storage.transaction(() => {
+        const operation = storage.get_operation(operation_id);
+        if (!operation || operation.status !== candidate.status || operation.updated_at !== candidate.updated_at
+          || (operation.lease_owner && operation.lease_expires_at > now)) return null;
+        operations.ensure_operation_scheduling(operation, { queued_reason: "waiting_for_worker" });
+        const decision = pressure && operation_request_from_row(operation).runner !== "pi_rpc"
+          ? deny("app_server_backpressure") : this.can_start_operation(operation);
+        if (!decision.allowed) {
+          storage.update_operation_scheduling(operation_id, {
+            queue_status: "queued", queued_reason: decision.reason, updated_at: now_iso(),
+          });
+          return null;
+        }
+        const leased = storage.acquire_operation_lease(operation_id, {
+          ...options, lease_owner: this.worker_id, lease_expires_at: future_iso(OPERATION_LEASE_TTL_SECONDS),
+        });
+        if (!leased) return null;
+        storage.replace_resource_locks_for_operation({ operation_id, locks: decision.locks });
+        storage.update_operation_scheduling(operation_id, {
+          queue_status: "scheduled", queued_reason: null, updated_at: now_iso(), worker_id: this.worker_id,
+          slot_claim: decision.slotClaim, scheduled_at: now_iso(),
+        });
+        return leased;
+      });
+      if (!claimed) continue;
+      // The executor starts on a microtask. close() may abort it before its
+      // own lease cleanup is installed; don't strand the slot for a full TTL.
+      try { operations.schedule_operation_if_needed(claimed); }
+      finally {
+        const task = operation_tasks.get(operation_id);
+        if (task) task.controller.signal.addEventListener("abort", () => this.release_unstarted(claimed), { once: true });
+        else this.release_unstarted(claimed);
+      }
+    }
+  }
+
+  private release_unstarted(claimed: Payload): void {
+    const { storage } = this.service;
+    const { operation_id } = claimed;
+    try {
+      storage.transaction(() => {
+        const current = storage.get_operation(operation_id);
+        if (current?.lease_owner !== this.worker_id || current.status !== claimed.status
+          || current.attempt_count !== claimed.attempt_count) return;
+        const updated_at = now_iso();
+        storage.release_operation_lease(operation_id, { lease_owner: this.worker_id, updated_at });
+        storage.release_resource_locks_for_operation(operation_id);
+        storage.update_operation_scheduling(operation_id, {
+          queue_status: "queued", queued_reason: "waiting_for_worker", updated_at,
+        });
+      });
+    } catch (error) { log.warning("could not release unstarted operation: %s", message(error)); }
+  }
+
+  active_operations(): Payload[] {
+    return active_turn_operations(this.service.storage, { include_pi: true });
+  }
+
+  can_start_operation(operation: Payload): Decision {
+    const { storage, config } = this.service;
+    const request = operation_request_from_row(operation);
+    const scheduling = storage.get_operation_scheduling(operation.operation_id) ?? {};
+    const agentId = optional_string(scheduling.agent_id) || "unknown";
+    const projectKey = project_key(operation);
+    const threadId = operation_thread_id(operation, request);
+    const identity = { workerId: this.worker_id, projectKey, agentId, threadId };
+    if (!operation_consumes_turn_slot(operation, request)) return {
+      allowed: true, reason: null, locks: [],
+      slotClaim: {
+        claimed: false, controlOperation: true, operationType: operation.operation_type || "",
+        ...identity, lockKeys: [], claimedAt: now_iso(),
+      },
+    };
+
+    // Retrying a scheduled record with an expired lease must not count itself.
+    const active = this.active_operations().filter(row => row.operation_id !== operation.operation_id);
+    if (active.length >= config.max_active_turns_global) return deny("global_slot_limit");
+    if (active.filter(row => project_key(row) === projectKey).length >= config.max_active_turns_per_project) {
+      return deny("project_slot_limit");
+    }
+    if (active.filter(row => (row.agent_id || "unknown") === agentId).length >= config.max_active_turns_per_agent) {
+      return deny("agent_slot_limit");
+    }
+    if (threadId && active.filter(row => operation_thread_id(row, json_loads_dict(row.request_json)) === threadId).length
+        >= config.max_active_turns_per_thread) return deny("thread_slot_limit");
+
+    const locks = this.locks_for_operation(operation, request, scheduling);
+    const existing = storage.list_resource_locks({ limit: -1 }).filter(row => row.operation_id !== operation.operation_id);
+    const keys = new Set(locks.map(lock => lock.lock_key));
+    if (existing.some(row => keys.has(row.lock_key))) return deny("resource_lock_conflict");
+    // Pi can write beyond a resource hint. Project IDs can contain ":"; do
+    // not infer project equality by splitting or prefix-matching lock keys.
+    const piKey = `pi-project:${projectKey}:write`;
+    if (keys.has(piKey) && existing.some(row => row.lock_key === `project:${projectKey}:write`
+      || (row.project_id === operation.project_id && row.lock_key.startsWith("resource:")))) {
+      return deny("resource_lock_conflict");
+    }
+    if (existing.some(row => row.lock_key === piKey) && locks.some(lock => lock.lock_key.endsWith(":write"))) {
+      return deny("resource_lock_conflict");
+    }
+    if (keys.has(`project:${projectKey}:write`) && existing.filter(row => row.lock_key.startsWith(`project:${projectKey}:`)
+      && row.lock_key.endsWith(":write")).length >= config.max_active_write_turns_per_project) {
+      return deny("write_project_slot_limit");
+    }
+    return {
+      allowed: true, reason: null, locks,
+      slotClaim: { claimed: true, ...identity, lockKeys: [...keys], claimedAt: now_iso() },
+    };
+  }
+
+  locks_for_operation(operation: Payload, request: Payload, scheduling: Payload): Payload[] {
+    const project = project_key(operation);
+    const thread_id = operation_thread_id(operation, request);
+    const keys = new Set<string>();
+    if (thread_id) keys.add(`thread:${thread_id}:active-turn`);
+    if (operation_is_write_turn(operation, request, { inherit_permissions: this.service.config.inherit_permissions })) {
+      const pi = request.runner === "pi_rpc";
+      const resources = pi ? [] : json_list(scheduling.resource_keys_json);
+      if (resources.length) {
+        for (const key of resources) keys.add(`resource:${project}:${path_key(String(key))}:write`);
+      } else {
+        keys.add(`${pi ? "pi-project" : "project"}:${project}:write`);
+      }
+    }
+    const created_at = now_iso();
+    const expires_at = future_iso(RESOURCE_LOCK_TTL_SECONDS);
+    return [...keys].map(lock_key => ({
+      lock_key, operation_id: operation.operation_id, thread_id, project_id: optional_string(operation.project_id),
+      worker_id: this.worker_id, lock_mode: "exclusive", created_at, expires_at,
+    }));
+  }
+
+  cleanup_terminal_locks(): void {
+    const { storage } = this.service;
+    storage.cleanup_resource_locks({ now: now_iso() });
+    const ids = new Set(storage.list_resource_locks({ limit: 500 }).map(row => row.operation_id));
+    for (const id of ids) {
+      const operation = storage.get_operation(id);
+      const request = operation && operation_request_from_row(operation);
+      if (!operation || !request || !operation_consumes_turn_slot(operation, request)
+        || OPERATION_TERMINAL_STATUSES.has(operation.status)
+        || (operation.turn_id && request.runner !== "pi_rpc"
+          && !TURN_ACTIVE_STATUSES.has(storage.get_tracked_turn(operation.turn_id)?.status))) {
+        storage.release_resource_locks_for_operation(id);
+      }
+    }
+  }
+
+  cleanup_terminal_scheduling(): void {
+    const { storage } = this.service;
+    const terminal = [...OPERATION_TERMINAL_STATUSES];
+    const rows = storage.all(`
+      SELECT sched.operation_id, ops.status FROM codex_operation_scheduling AS sched
+      JOIN codex_operations AS ops ON ops.operation_id = sched.operation_id
+      WHERE ops.status IN (${terminal.map(() => "?")}) AND sched.queue_status IN ('queued', 'scheduled', 'running')
+      LIMIT 100`, terminal);
+    const updated_at = now_iso();
+    for (const row of rows) {
+      storage.update_operation_scheduling(row.operation_id, { queue_status: row.status, queued_reason: null, updated_at });
+    }
+  }
+}
+
+const usage = `Usage: codex-control-plane-mcp-worker [--observe] [--interval-seconds SECONDS]
+
+Run the Codex Control Plane MCP central worker.
+  --observe                   Heartbeat only. Do not acquire leases or start app-server work.
+  --interval-seconds SECONDS  Scheduling interval (default: 1, minimum: 0.25).
+  -h, --help                  Show this help.`;
+
+export async function async_main(argv = process.argv.slice(2)): Promise<number> {
+  let worker: CentralWorker;
+  try {
+    const { values } = parseArgs({ args: argv, options: {
+      observe: { type: "boolean" }, "interval-seconds": { type: "string", default: "1" },
+      help: { type: "boolean", short: "h" },
+    } });
+    if (values.help) { console.log(usage); return 0; }
+    const interval = Number(values["interval-seconds"]);
+    if (!Number.isFinite(interval)) throw new Error("Expected a number for --interval-seconds.");
+    const root = join(import.meta.dirname, "..");
+    const config = ServerConfig.load(root);
+    config.execution_mode = values.observe ? "observe" : "worker";
+    configure_logging(root);
+    worker = new CentralWorker(new ToolService(config), { observe: values.observe, interval_seconds: Math.max(0.25, interval) });
+  } catch (error) {
+    console.error("codex-control-plane-mcp-worker: " + message(error));
+    return 2;
+  }
+  const stop = () => worker.stop();
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
+  try {
+    await worker.run_forever();
+    return 0;
+  } finally {
+    process.off("SIGTERM", stop);
+    process.off("SIGINT", stop);
+  }
+}
+
+if (import.meta.main) {
+  try { process.exitCode = await async_main(); }
+  catch (error) { console.error(message(error)); process.exitCode = 1; }
+}

@@ -1,0 +1,428 @@
+import { bounded_int, canonical_json, isObject, now_iso, optional_string, required_string, type Payload } from "./common.js";
+import { canonical_existing_path, is_allowed_path, path_key, project_id_for_path } from "./config.js";
+import { redact_payload, redact_text } from "./diagnostics.js";
+import { busy, invalid_argument, project_not_found, send_failed, thread_not_found } from "./errors.js";
+import { extract_thread_id, extract_turn_id } from "./operation_payloads.js";
+import { dedup_metadata_for_result } from "./operation_service_prompts.js";
+import {
+  apply_plan_mode_runtime_policy, approval_policy_for_send, approval_policy_for_start, collaboration_mode,
+  DEFAULT_TOOL_START_TIMEOUT_SECONDS, runtime_policy_public_fields, sandbox_policy, sandbox_policy_for_send,
+  sandbox_value_from_policy, turn_start_input_items, UI_RELOAD_NOTE, validate_output_schema,
+} from "./tool_inputs.js";
+import type { ToolService } from "./tools.js";
+
+interface TurnTarget {
+  project_id: string | null;
+  cwd: string;
+  chat_id: string | null;
+  thread_id: string | null;
+}
+
+function timeout(args: Payload): number {
+  return bounded_int(args.timeout_seconds === undefined ? DEFAULT_TOOL_START_TIMEOUT_SECONDS : args.timeout_seconds, 1, 7200);
+}
+
+function preview_limit(args: Payload): number {
+  return bounded_int(args.first_message_max_chars === undefined ? 8000 : args.first_message_max_chars, 500, 200000);
+}
+
+function fork_state(args: Payload, thread_id: string | null, attempted_at: string | null): Payload {
+  return {
+    accepted: !!thread_id, sourceThreadId: args.source_thread_id || args._fork_source_thread_id || null,
+    forkedThreadId: thread_id, hasInitialMessage: !!optional_string(args.message), cwd: args.cwd ?? null,
+    model: optional_string(args.model), ephemeral: !!args.ephemeral, turnId: null,
+    startAttempted: !!attempted_at, startAttemptedAt: attempted_at, ambiguous: false,
+  };
+}
+
+/** Codex writes shared by direct compatibility tools and the durable dispatcher. */
+export class OperationWrites {
+  constructor(readonly ctx: ToolService) {}
+
+  private signal(args: Payload): AbortSignal | undefined {
+    return this.ctx.operation_tasks.get(args._operation_id)?.controller.signal;
+  }
+
+  async codex_send_message(args: Payload): Promise<Payload> {
+    if (this.ctx.delegates_control_to_worker()) return this.ctx.delegated_compatibility_write_payload("codex_send_message", args);
+    const { catalog, config, operations } = this.ctx;
+    let chat_id = required_string(args, "chat_id");
+    const message = required_string(args, "message");
+    let thread_id = optional_string(args._resolved_thread_id);
+    let cwd = optional_string(args._resolved_project_path);
+    let project_id = optional_string(args.project_id);
+    if (thread_id && cwd) {
+      if (config.bound_projects !== null && thread_id !== chat_id) throw invalid_argument("The resolved thread does not match chat_id.");
+      return this.issue_turn({ chat_id, thread_id, project_id, cwd }, message, args);
+    }
+    let status = "unknown", confidence = "storage";
+    if (config.bound_projects !== null) {
+      const project = catalog.require_bound_thread(chat_id, args.project_id, args.cwd);
+      thread_id = chat_id;
+      project_id = project.project_id;
+      cwd = project.path;
+    } else {
+      const chat = catalog.get_chat(chat_id, project_id);
+      if (chat) {
+        chat_id = chat.chat_id;
+        thread_id = chat.thread_id;
+        project_id = chat.project_id;
+        cwd = canonical_existing_path(chat.project_path);
+        [status, confidence] = catalog.infer_chat_status(chat);
+      } else {
+        const known = operations.resolve_known_thread_context(chat_id, project_id);
+        if (!known) throw thread_not_found(chat_id);
+        chat_id = known.chatId;
+        thread_id = known.threadId;
+        project_id = optional_string(known.projectId);
+        cwd = canonical_existing_path(known.projectPath);
+        status = optional_string(known.status) || "unknown";
+      }
+    }
+    if (!cwd || !is_allowed_path(cwd, config.allowed_roots)) {
+      throw invalid_argument("Chat project path is outside the allowlist.", { project_path: cwd });
+    }
+    if (!thread_id) throw thread_not_found(chat_id);
+    if (["running", "waiting_for_approval", "waiting_for_user", "waiting_for_user_input"].includes(status) && confidence !== "low") {
+      throw busy(thread_id, status);
+    }
+    return this.prepare_turn({ chat_id, thread_id, project_id, cwd }, message, args);
+  }
+
+  async codex_start_chat(args: Payload): Promise<Payload> {
+    if (this.ctx.delegates_control_to_worker()) return this.ctx.delegated_compatibility_write_payload("codex_start_chat", args);
+    const { catalog, config } = this.ctx;
+    const project_id = required_string(args, "project_id");
+    const message = required_string(args, "message");
+    const project = config.bound_projects !== null ? catalog.require_bound_project(project_id, args.cwd) : catalog.get_project(project_id);
+    if (!project) throw project_not_found(project_id);
+    const cwd = canonical_existing_path(args.cwd || project.path);
+    if (!cwd || !is_allowed_path(cwd, config.allowed_roots)) throw invalid_argument("Requested cwd is outside the allowlist.", { cwd });
+    return this.prepare_turn({ project_id: project.project_id, cwd, chat_id: null, thread_id: null }, message, args);
+  }
+
+  private async prepare_turn(target: TurnTarget, message: string, args: Payload): Promise<Payload> {
+    timeout(args);
+    preview_limit(args);
+    if (!args._skip_prompt_dedup && !optional_string(args._prompt_submission_id)) {
+      const { prompts } = this.ctx.operations;
+      const { chat_id, thread_id, cwd, project_id } = target;
+      const operation_type = String(args._prompt_dedup_operation_type || (thread_id ? "send_message" : "start_chat"));
+      const dedup = this.ctx.storage.transaction(() => prompts.prepare_prompt_submission({
+        project_id, project_path_key: path_key(cwd), operation_type, message,
+        dedup_basis: String(args._prompt_dedup_basis || prompts.prompt_dedup_basis(operation_type, message)),
+        chat_id, thread_id, workflow_id: thread_id ? optional_string(args.workflow_id) : null,
+      }));
+      args = { ...args, _prompt_submission_id: dedup.promptSubmissionId };
+      if (dedup.action === "continue_existing_chat") {
+        const thread_id = optional_string(dedup.existingThreadId);
+        if (!thread_id) throw send_failed("Prompt duplicate has no resumable thread.", { duplicateOfSubmissionId: dedup.duplicateOfSubmissionId });
+        args._dedup_metadata = dedup;
+        target = { ...target, thread_id, chat_id: optional_string(dedup.existingChatId) || thread_id };
+      }
+      try {
+        return await this.issue_turn(target, message, args);
+      } catch (error) {
+        // Direct writes have no durable dispatcher to release their prompt
+        // guard if validation or app-server startup fails before thread setup.
+        const id = dedup.promptSubmissionId;
+        if (this.ctx.storage.get_prompt_submission(id)?.status === "queued") {
+          this.ctx.storage.update_prompt_submission(id, { status: "failed", updated_at: now_iso() });
+        }
+        throw error;
+      }
+    }
+    return this.issue_turn(target, message, args);
+  }
+
+  private async issue_turn(target: TurnTarget, message: string, args: Payload): Promise<Payload> {
+    const { catalog, storage, config, operations } = this.ctx;
+    const operation_id = optional_string(args._operation_id), prompt_id = optional_string(args._prompt_submission_id);
+    const resume = !!target.thread_id;
+    let { chat_id, thread_id, cwd, project_id } = target;
+    if (thread_id) {
+      if (config.bound_projects !== null) {
+        const project = catalog.require_bound_thread(thread_id, project_id, cwd);
+        if (args.cwd != null) catalog.require_bound_project(project.project_id, args.cwd);
+        project_id = project.project_id;
+        cwd = project.path;
+      }
+      const active = operations.active_turn_for_thread(thread_id);
+      if (active) throw busy(thread_id, active.status || "running");
+    }
+    const timeout_seconds = timeout(args), message_max_chars = preview_limit(args);
+    apply_plan_mode_runtime_policy(args, { config });
+    let approval_policy: string | null = null, sandbox: Payload | null = null;
+    if (!config.inherit_permissions) {
+      if (thread_id) {
+        const row = catalog.get_thread_row(thread_id);
+        approval_policy = approval_policy_for_send(args.approval_policy, row, config.default_approval_policy);
+        sandbox = sandbox_policy_for_send(args.sandbox, row, config.default_sandbox_policy);
+      } else {
+        approval_policy = approval_policy_for_start(args.approval_policy, config.default_approval_policy);
+        sandbox = sandbox_policy(args.sandbox) || config.default_sandbox_policy;
+      }
+    }
+    const model = optional_string(args.model), reasoning_effort = optional_string(args.reasoning_effort);
+    const mode = collaboration_mode(args.collaboration_mode, { model, reasoning_effort, config });
+    const start = { cwd, approval_policy, sandbox_policy: sandbox, model, timeout_seconds };
+    const signal = this.signal(args);
+    signal?.throwIfAborted();
+    const client = await this.ctx.app();
+    let result: Payload, turn_id: string | null;
+    try {
+      signal?.throwIfAborted();
+      if (thread_id) {
+        if (prompt_id) storage.update_prompt_submission(prompt_id, {
+          status: "starting_turn", chat_id, thread_id, project_id, updated_at: now_iso(),
+        });
+        await client.thread_resume(thread_id, cwd, timeout_seconds, { model, reasoning_effort });
+      } else {
+        if (prompt_id) storage.update_prompt_submission(prompt_id, { status: "starting_thread", project_id, updated_at: now_iso() });
+        const thread = await client.thread_start({ ...start, reasoning_effort });
+        thread_id = extract_thread_id(thread);
+        if (!thread_id) throw send_failed("thread/start did not return thread id");
+        chat_id = thread_id;
+      }
+      // Persist the created thread before naming it or sending any input. A
+      // retry after this point must resume this thread, not create another.
+      if (operation_id) storage.update_operation(operation_id, {
+        status: "starting_turn", phase: "starting_turn", chat_id, thread_id, project_id, cwd,
+        updated_at: now_iso(), app_server_generation: client.process_generation,
+      });
+      if (!resume) {
+        if (prompt_id) storage.update_prompt_submission(prompt_id, { status: "starting_turn", chat_id, thread_id, updated_at: now_iso() });
+        if (args.title) await client.thread_name_set(thread_id, String(args.title));
+      }
+      signal?.throwIfAborted();
+      // A checkout can be replaced while the runtime is setting up the thread.
+      if (config.bound_projects !== null) {
+        catalog.require_recorded_project(project_id, cwd);
+        if (resume) catalog.require_bound_thread(thread_id, project_id, cwd);
+      }
+      result = await client.turn_start({
+        ...start, thread_id, input_items: turn_start_input_items(message, args), effort: reasoning_effort || config.default_effort,
+        summary: config.default_summary, collaboration_mode: mode, output_schema: isObject(args._output_schema) ? args._output_schema : null,
+        chat_id, project_id, project_path: cwd,
+      });
+      turn_id = extract_turn_id(result);
+      if (!turn_id) throw send_failed("turn/start did not return turn id");
+    } catch (error) {
+      if (prompt_id) storage.update_prompt_submission(prompt_id, { status: "failed", updated_at: now_iso() });
+      throw error;
+    }
+    const running = { status: "running", chat_id, thread_id, turn_id, project_id, updated_at: now_iso() };
+    if (operation_id) storage.update_operation(operation_id, {
+      ...running, phase: "running", cwd, last_error: null, next_attempt_at: null,
+      app_server_generation: result._processGeneration || client.process_generation,
+    });
+    if (prompt_id) storage.update_prompt_submission(prompt_id, running);
+    const status = client.tracker.get_turn_status(turn_id, { last_messages: 10, message_max_chars }) || {};
+    return {
+      ok: true, chat_id, chatId: chat_id, thread_id, threadId: thread_id, project_id, projectId: project_id,
+      accepted: true, turn_id, turnId: turn_id, status: status.status || "running",
+      first_message: null, firstMessage: { role: null, text: null, createdAt: null, truncated: false, observed: false, timedOut: false },
+      first_message_observed: false, first_message_timed_out: false, first_message_truncated: false,
+      latestMessages: status.latestMessages || status.last_messages || [], pollRecommended: true, recommendedPollAfterSeconds: 5,
+      effectiveApprovalPolicy: approval_policy, effectiveSandboxPolicy: sandbox, effectiveCollaborationMode: mode,
+      effectiveCwd: cwd, effectiveModel: resume ? null : model, processGeneration: status.processGeneration ?? null,
+      appServerGeneration: status.appServerGeneration || status.processGeneration || null,
+      started_at: status.started_at ?? null, startedAt: status.startedAt || status.started_at || null,
+      updated_at: status.updated_at ?? null, updatedAt: status.updatedAt || status.updated_at || null,
+      ...(resume ? { note: UI_RELOAD_NOTE } : {}),
+      ...(isObject(args._input_item_state) ? { inputItemState: { ...args._input_item_state } } : {}),
+      ...runtime_policy_public_fields(args._runtime_policy),
+      ...dedup_metadata_for_result(isObject(args._dedup_metadata) ? args._dedup_metadata : null),
+    };
+  }
+
+  async codex_execute_plan(args: Payload): Promise<Payload> {
+    if (this.ctx.delegates_control_to_worker()) return this.ctx.delegated_compatibility_write_payload("codex_execute_plan", args);
+    const { storage, workflows, catalog, operations } = this.ctx;
+    const workflow_id = optional_string(args.workflow_id);
+    if (workflow_id && !args._operation_id && !args._skip_prompt_dedup && !args.force) return workflows.codex_approve_plan(args);
+    const [schema, schema_state] = validate_output_schema(args.output_schema);
+    const workflow = workflow_id ? storage.get_workflow(workflow_id) : null;
+    const options = { last_messages: 10, message_max_chars: preview_limit(args), include_events: true };
+    const message = args.message == null || args.message === "" ? "Implement the plan." : String(args.message);
+    const payload: Payload = {
+      ...args, message, collaboration_mode: "default", _prompt_dedup_operation_type: "execute_plan",
+      _prompt_dedup_basis: operations.prompts.prompt_dedup_basis("execute_plan", message, workflow),
+    };
+    if (workflow_id) {
+      if (!workflow) throw invalid_argument("Codex workflow was not found.", { workflow_id });
+      if (optional_string(workflow.execution_turn_id)) {
+        return { ...workflows.workflow_status_payload(workflow, options), idempotent: true, idempotencyScope: "execute" };
+      }
+      const plan = storage.get_latest_plan_for_turn(String(workflow.plan_turn_id));
+      if (!args.force && (plan?.status !== "completed" || !optional_string(plan.text))) {
+        throw invalid_argument("Workflow has no completed Plan Mode plan item yet.", { workflow_id, plan_turn_id: workflow.plan_turn_id });
+      }
+      payload.chat_id = workflow.thread_id;
+      payload.project_id = workflow.project_id;
+      const project = catalog.get_project(String(workflow.project_id || ""));
+      const path = project ? canonical_existing_path(project.path) : null;
+      if (optional_string(workflow.thread_id) && path) {
+        payload._resolved_thread_id = workflow.thread_id;
+        payload._resolved_project_path = path;
+      }
+    } else if (!optional_string(payload.chat_id)) throw invalid_argument("codex_execute_plan requires workflow_id or chat_id");
+    if (schema && schema_state) Object.assign(payload, {
+      _output_schema: schema, _output_schema_state: schema_state, output_schema_hash: schema_state.schemaHash,
+    });
+    for (const key of ["output_schema", "workflow_id", "client_request_id", "force"]) delete payload[key];
+    const result = await this.codex_send_message(payload);
+    result.plan_execution = result.planExecution = true;
+    if (workflow && workflow_id) {
+      const execution_turn_id = String(result.turnId || "");
+      const now = now_iso();
+      storage.update_workflow(workflow_id, {
+        execution_client_request_id: optional_string(args.client_request_id) ?? workflow.execution_client_request_id,
+        execution_turn_id: execution_turn_id || null,
+        phase: "executing", status: "executing", last_error: null, updated_at: now,
+        app_server_generation: result.processGeneration || this.ctx.app_server?.process_generation || workflow.app_server_generation,
+      });
+      storage.record_workflow_event(workflow_id, {
+        event_type: "plan_execution_started", message: "Plan execution turn started.", details: { executionTurnId: execution_turn_id },
+        created_at: now,
+      });
+      result.workflow = workflows.workflow_status_payload(storage.get_workflow(workflow_id) || workflow, options);
+      result.workflow_id = result.workflowId = workflow_id;
+    }
+    return result;
+  }
+
+  async steer_turn_resolved(args: Payload): Promise<Payload> {
+    const thread_id = required_string(args, "thread_id"), expected_turn_id = required_string(args, "expected_turn_id");
+    const operation_id = optional_string(args._operation_id);
+    const client_user_message_id = optional_string(args._client_user_message_id) || (operation_id ? "mcp-steer:" + operation_id : null);
+    const { storage, operations } = this.ctx;
+    operations.targets.validate_steer_target(thread_id, expected_turn_id);
+    const client = await this.ctx.app();
+    this.signal(args)?.throwIfAborted();
+    operations.targets.validate_steer_target(thread_id, expected_turn_id);
+    if (operation_id) storage.update_operation(operation_id, {
+      status: "starting_turn", phase: "starting_turn", chat_id: thread_id, thread_id, turn_id: expected_turn_id,
+      updated_at: now_iso(), app_server_generation: client.process_generation,
+    });
+    const result = await client.turn_steer({
+      thread_id, expected_turn_id, input_items: [{ type: "text", text: String(args.message || "") }],
+      client_user_message_id, timeout_seconds: timeout(args),
+    });
+    const turn_id = extract_turn_id(result) || expected_turn_id;
+    const steerState = { accepted: true, targetThreadId: thread_id, targetTurnId: turn_id, clientUserMessageId: client_user_message_id };
+    const appServerGeneration = result._processGeneration || client.process_generation;
+    if (operation_id) storage.update_operation(operation_id, {
+      status: "running", phase: "running", chat_id: thread_id, thread_id, turn_id,
+      result_json: JSON.stringify({ turnId: turn_id, steerState, appServerResult: result }), last_error: null,
+      updated_at: now_iso(), next_attempt_at: null, app_server_generation: appServerGeneration,
+    });
+    return {
+      ok: true, accepted: true, status: "running", phase: "running", thread_id, threadId: thread_id, turn_id, turnId: turn_id,
+      targetThreadId: thread_id, targetTurnId: turn_id, steerState, appServerGeneration, pollRecommended: true,
+      nextRecommendedAction: "poll_turn_status", recommendedPollAfterSeconds: 15,
+    };
+  }
+
+  mark_fork_start_unknown_after_attempt(operation: Payload, args: Payload, reason: string): Payload {
+    const now = now_iso();
+    const status = "unknown_after_app_server_exit";
+    const forkState = fork_state({ ...args, cwd: operation.cwd || args.cwd }, null, optional_string(args._fork_start_attempted_at));
+    forkState.startAttempted = forkState.ambiguous = true;
+    const result = {
+      ok: true, accepted: false, operationType: "fork_thread", status, phase: status,
+      sourceThreadId: forkState.sourceThreadId, forkState, appServerGeneration: operation.app_server_generation ?? null,
+      lastError: reason, pollRecommended: false, nextRecommendedAction: "inspect_diagnostics", recommendedPollAfterSeconds: 0,
+    };
+    this.ctx.storage.update_operation(operation.operation_id, {
+      status, phase: status, result_json: JSON.stringify(result), last_error: reason, completed_at: now, updated_at: now,
+      next_attempt_at: null, app_server_generation: result.appServerGeneration,
+    });
+    return result;
+  }
+
+  async fork_thread_resolved(args: Payload): Promise<Payload> {
+    const { config, storage, catalog } = this.ctx;
+    const operation_id = optional_string(args._operation_id), source_thread_id = required_string(args, "source_thread_id");
+    const cwd = canonical_existing_path(args.cwd || args._resolved_project_path);
+    if (!cwd || !is_allowed_path(cwd, config.allowed_roots)) throw invalid_argument("Requested cwd is outside the allowlist.", { cwd: cwd || args.cwd });
+    let project_id = optional_string(args.project_id);
+    const model = optional_string(args.model), ephemeral = !!args.ephemeral, timeout_seconds = timeout(args);
+    const approval_policy = config.inherit_permissions ? null : approval_policy_for_start(args.approval_policy, config.default_approval_policy);
+    const sandbox = config.inherit_permissions ? null : sandbox_value_from_policy(
+      args.sandbox === "respect_existing" ? config.default_sandbox_policy : sandbox_policy(args.sandbox) || config.default_sandbox_policy,
+    );
+    if (args.fork_config != null && !isObject(args.fork_config)) throw invalid_argument("fork_config must be an object when provided.");
+    const client = await this.ctx.app();
+    this.signal(args)?.throwIfAborted();
+    let thread_id = optional_string(args._resolved_thread_id), attempted_at = optional_string(args._fork_start_attempted_at);
+    let fork_result: Payload;
+    if (thread_id) {
+      fork_result = { thread: { id: thread_id }, cwd, recovered: true };
+    } else {
+      if (config.bound_projects !== null) catalog.require_bound_thread(source_thread_id, project_id, cwd);
+      attempted_at ||= now_iso();
+      // A fork cannot be made idempotent by the app server. The attempted
+      // marker must be durable before the RPC, even if it never responds.
+      const request = {
+        ...args, _fork_start_attempted: true, _fork_start_attempted_at: attempted_at, _fork_source_thread_id: source_thread_id,
+        _fork_runtime_policy: { approvalPolicy: approval_policy, sandbox, model, ephemeral },
+      };
+      if (operation_id) storage.update_operation(operation_id, {
+        status: "starting_thread", phase: "starting_thread", request_json: canonical_json(request, true),
+        result_json: JSON.stringify({ ok: true, operationType: "fork_thread", forkState: fork_state(args, null, attempted_at) }),
+        updated_at: now_iso(), app_server_generation: client.process_generation,
+      });
+      try {
+        fork_result = await client.thread_fork({
+          thread_id: source_thread_id, cwd, approval_policy, sandbox, model, config: args.fork_config, ephemeral, timeout_seconds,
+        });
+      } catch (error) {
+        if (!operation_id) throw error;
+        const detail = redact_text(error instanceof Error ? error.message : String(error), { max_chars: 500 });
+        return this.mark_fork_start_unknown_after_attempt(
+          { operation_id, cwd, app_server_generation: client.process_generation }, request,
+          "Worker lost certainty after thread/fork attempt: " + detail,
+        );
+      }
+      thread_id = extract_thread_id(fork_result);
+      if (!thread_id) throw send_failed("thread/fork did not return thread id");
+    }
+    const generation = fork_result._processGeneration || client.process_generation;
+    const result_cwd = canonical_existing_path(fork_result.cwd || cwd);
+    if (config.bound_projects !== null) catalog.require_bound_project(project_id, result_cwd);
+    if (!result_cwd || !is_allowed_path(result_cwd, config.allowed_roots)) {
+      throw invalid_argument("Forked thread cwd is outside the allowlist.", { cwd: result_cwd || fork_result.cwd || cwd });
+    }
+    project_id ||= project_id_for_path(result_cwd);
+    const forkState = fork_state({ ...args, cwd: result_cwd }, thread_id, attempted_at);
+    const forkResult = redact_payload(fork_result);
+    const base = {
+      ok: true, accepted: true, operationType: "fork_thread", chat_id: thread_id, chatId: thread_id, thread_id, threadId: thread_id,
+      project_id, projectId: project_id, sourceThreadId: source_thread_id, forkState, effectiveApprovalPolicy: approval_policy,
+      effectiveSandbox: sandbox, effectiveCwd: result_cwd, effectiveModel: model, appServerGeneration: generation, forkResult,
+    };
+    const status = forkState.hasInitialMessage ? "starting_turn" : "completed";
+    if (operation_id) storage.update_operation(operation_id, {
+      status, phase: status, chat_id: thread_id, thread_id, project_id, cwd: result_cwd, result_json: JSON.stringify(base),
+      last_error: null, completed_at: forkState.hasInitialMessage ? null : now_iso(), updated_at: now_iso(),
+      next_attempt_at: null, app_server_generation: generation,
+    });
+    if (!forkState.hasInitialMessage) return {
+      ...base, status, phase: status, pollRecommended: false, nextRecommendedAction: "read_forked_thread", recommendedPollAfterSeconds: 0,
+    };
+    const turn = await this.issue_turn({ chat_id: thread_id, thread_id, project_id, cwd: result_cwd }, String(args.message), {
+      ...args, chat_id: thread_id, project_id, _resolved_thread_id: thread_id, _resolved_project_path: result_cwd,
+      _skip_prompt_dedup: true, _prompt_submission_id: null,
+    });
+    forkState.turnId = optional_string(turn.turnId) || optional_string(turn.turn_id);
+    const result = {
+      ...turn, operationType: "fork_thread", sourceThreadId: source_thread_id, forkState, forkResult,
+      appServerGeneration: turn.appServerGeneration || generation,
+    };
+    if (operation_id) storage.update_operation(operation_id, {
+      result_json: JSON.stringify(result), updated_at: now_iso(), app_server_generation: result.appServerGeneration,
+    });
+    return result;
+  }
+}

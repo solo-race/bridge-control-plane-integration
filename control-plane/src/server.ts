@@ -115,3 +115,10 @@ function write_frame(output: Writable, response: Payload): Promise<void> {
     });
   });
 }
+
+if (import.meta.main) {
+  const { configure_logging } = await import("./logging_utils.js");
+  const { ToolService } = await import("./tools.js");
+  configure_logging(join(import.meta.dirname, ".."));
+  await new StdioMcpServer(new ToolService()).run();
+}

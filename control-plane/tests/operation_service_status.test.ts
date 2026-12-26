@@ -1,0 +1,232 @@
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { future_iso, now_iso, type Payload } from "../src/common.js";
+import { record_payload } from "../src/hook_installer.js";
+import { TurnTracker } from "../src/turn_tracker.js";
+import { service_fixture } from "./service_fixture.js";
+
+function recovery() {
+  const fixture = service_fixture({ execution_mode: "client" });
+  const { service, project, project_id, config, storage } = fixture;
+  const tracker = new TurnTracker(storage, { hook_history_enabled: false });
+  const thread_id = "thread";
+  function seed(turn_id: string, fields: Payload = {}) {
+    const now = now_iso();
+    storage.create_operation({
+      operation_id: turn_id, client_request_id: "request:" + turn_id,
+      operation_type: "send_message", status: "running", phase: "running", project_id,
+      chat_id: thread_id, thread_id, turn_id, cwd: project, request_json: JSON.stringify({ message: "work" }),
+      created_at: now, updated_at: now, ...fields,
+    });
+  }
+  function status(operation_id: string, options: Payload = {}) {
+    if (!storage.get_operation(operation_id)) seed(operation_id);
+    return service.operations.codex_get_operation_status({
+      operation_id, last_messages: 1, message_max_chars: 500, progress_events: 0, ...options,
+    });
+  }
+  function kb(turn_id: string, text: string, status = "completed", thread = thread_id) {
+    const dir = join(config.kb_history_projects_root, "Project", "threads", thread);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, turn_id + ".json");
+    const end = "2026-05-25T00:00:10Z";
+    writeFileSync(file, JSON.stringify({
+      record_type: "turn", ids: { thread_id: thread, turn_id }, status,
+      project: { name: "Project", key: "Project", cwd: project },
+      timestamps: { created_at_utc: "2026-05-25T00:00:00Z", updated_at_utc: end, completed_at_utc: status === "completed" ? end : null },
+      messages: [
+        { sequence: 1, role: "user", text: "prompt" },
+        { sequence: 2, role: "assistant", text },
+        { sequence: 3, role: "assistant", text: " " },
+      ],
+    }));
+    return file;
+  }
+  function hook(turn_id: string, text: string, error?: string, thread = thread_id) {
+    record_payload({
+      hook_event_name: "Stop", thread_id: thread, turn_id, cwd: project, last_assistant_message: text, error,
+    }, { state_db: config.state_db_path });
+  }
+  function complete(turn_id: string, text?: string) {
+    tracker.record_event({ method: "turn/completed", params: { threadId: thread_id, turn: {
+      id: turn_id, items: text === undefined ? [] : [{ type: "agentMessage", text }],
+    } } });
+  }
+  return { ...fixture, thread_id, tracker, status, seed, kb, hook, complete };
+}
+
+it("corrects a premature completion, invalidates the report and releases locks only on trusted evidence", () => {
+  const { storage, tracker, thread_id, project_id, seed, kb, status } = recovery();
+  const operation_id = "corrected", now = now_iso();
+  seed(operation_id, { status: "completed", phase: "completed", completed_at: now, latest_report_hash: "stale",
+    final_report_json: JSON.stringify({ text: "stale" }) });
+  tracker.register_turn({ turn_id: operation_id, thread_id });
+  storage.upsert_operation_scheduling({
+    operation_id, priority: "normal", estimated_cost_class: "normal", resource_keys: [], queue_status: "running",
+    agent_id: null, queued_reason: null, created_at: now, updated_at: now,
+  });
+  storage.replace_resource_locks_for_operation({
+    operation_id, locks: [{ lock_key: "thread:thread:active-turn", worker_id: "worker", thread_id, project_id, created_at: now, expires_at: future_iso(300) }],
+  });
+  const active = status(operation_id);
+  expect(active).toMatchObject({ status: "running", reconciliationState: { statusCorrected: true, trustedTerminal: false } });
+  expect(active.finalReport).toBeUndefined();
+  expect(storage.get_operation(operation_id)).toMatchObject({ status: "running", completed_at: null, final_report_json: null, latest_report_hash: null });
+  expect(storage.list_resource_locks({ operation_id })).toHaveLength(1);
+  kb(operation_id, "Recovered final report");
+  expect(status(operation_id)).toMatchObject({
+    status: "completed", turnStatus: { terminalEvidence: { source: "transcript_terminal", recovered: true } },
+    finalReport: { text: "Recovered final report" }, slotState: { claimed: false }, queueState: { queueStatus: "completed" },
+  });
+  expect(storage.list_resource_locks({ operation_id })).toEqual([]);
+  expect(storage.get_operation_scheduling(operation_id)?.queue_status).toBe("completed");
+});
+
+it("reports live and persisted delivery identically without treating partial or blank text as a result", async () => {
+  const { service, thread_id, status } = recovery();
+  const client = await service.app();
+  for (const [turn_id, item, source, action] of [
+    ["text", { type: "agentMessage", text: '{"status":"failed","summary":"not a contract"}' }, "assistant", "read_final_report"],
+    ["tool", { type: "commandExecution", exitCode: 0, aggregatedOutput: "do not expose" }, "tool", "inspect_session_result"],
+    ["plan", { type: "plan", text: " ".repeat(502) + "actual plan" }, "plan", "read_plan_artifact"],
+    ["artifact", { type: "fileChange", changes: [{ path: "file.txt" }] }, "artifact", "inspect_session_result"],
+    ["blank", { type: "agentMessage", text: " ".repeat(501) }, null, "inspect_diagnostics"],
+    ["prompt", { type: "userMessage", text: "user text" }, null, "inspect_diagnostics"],
+  ] as const) {
+    const ids = { threadId: thread_id, turnId: turn_id };
+    client.tracker.register_turn({ thread_id, turn_id });
+    client.tracker.record_event({ method: "item/completed", params: { ...ids, item } });
+    const active = status(turn_id);
+    expect(active.status).toBe("running");
+    expect(active).not.toHaveProperty("sessionResult");
+    client.tracker.record_event({ method: "turn/completed", params: ids });
+    const live = status(turn_id);
+    service.app_server = null;
+    let persisted: Payload;
+    try { persisted = status(turn_id); } finally { service.app_server = client; }
+    for (const result of [live, persisted]) {
+      expect(result).toMatchObject({
+        status: source ? "completed" : "failed", sessionResult: { produced: !!source, source },
+        lastError: source ? null : "no_session_result", pollRecommended: false, nextRecommendedAction: action,
+      });
+      if (source !== "assistant") expect(result).not.toHaveProperty("finalReport");
+      expect(JSON.stringify(result)).not.toContain("do not expose");
+    }
+  }
+});
+
+it("never promotes stale, foreign, blank, malformed or partly written history to a report", () => {
+  const { tracker, thread_id, status, kb, hook, service } = recovery();
+  kb("old", "other turn");
+  kb("foreign", "other thread", "completed", "another");
+  kb("empty", "   ");
+  hook("another", "other hook", undefined, "different");
+  expect(status("foreign").status).toBe("running");
+  expect(status("another").status).toBe("running");
+  expect(status("empty")).toMatchObject({ status: "failed", lastError: "no_session_result" });
+  expect(status("empty")).not.toHaveProperty("finalReport");
+  tracker.register_turn({ turn_id: "current", thread_id });
+  const file = kb("current", "完成");
+  const complete = readFileSync(file);
+  writeFileSync(file, complete.subarray(0, complete.indexOf("完") + 1));
+  expect(status("current").status).toBe("running");
+  expect(status("current")).not.toHaveProperty("sessionResult");
+  expect(() => service.operations.codex_get_turn_status({ thread_id: "wrong", turn_id: "current" }))
+    .toThrow(/not found/);
+  writeFileSync(file, complete);
+  expect(status("current")).toMatchObject({ status: "completed", finalReport: { text: "完成" } });
+});
+
+it("prefers an observed failure to a generic completion, including secondary history and cached reports", () => {
+  const { status, kb, hook, storage, complete } = recovery();
+  complete("empty");
+  expect(status("empty").lastError).toBe("no_session_result");
+  kb("empty", "partial", "failed");
+  complete("interrupted", "looks complete");
+  expect(status("interrupted").finalReport.text).toBe("looks complete");
+  kb("interrupted", "partial", "interrupted");
+  hook("both", "looks complete");
+  kb("both", "partial", "aborted");
+  hook("error", "partial", "runtime failed");
+  for (const [turn_id, expected] of [["empty", "failed"], ["interrupted", "interrupted"], ["both", "aborted"], ["error", "failed"]]) {
+    for (const result of [status(turn_id), status(turn_id)]) {
+      expect(result).toMatchObject({ status: expected, turnStatus: { status: expected }, sessionResult: { produced: true } });
+      expect(result.lastError).not.toBe("no_session_result");
+      expect(result).not.toHaveProperty("finalReport");
+      expect(storage.get_operation(turn_id)).toMatchObject({ latest_report_hash: null, final_report_json: null });
+    }
+  }
+});
+
+it("defers hook failures while live work continues and preserves explicit errors after late success", async () => {
+  const { service, status, hook, seed, thread_id } = recovery();
+  const { tracker } = await service.app();
+  tracker.register_turn({ turn_id: "live", thread_id });
+  hook("live", "partial", "runtime failed");
+  const active = status("live");
+  expect(active.status).toBe("running");
+  expect(active).not.toHaveProperty("sessionResult");
+  tracker.record_event({ method: "turn/completed", params: { threadId: thread_id, turnId: "live" } });
+  expect(status("live")).toMatchObject({ status: "failed", lastError: "runtime failed", sessionResult: { produced: true } });
+  for (const failure of ["failed", "interrupted", "aborted"]) {
+    seed(failure, { status: failure, phase: failure, last_error: "runtime stopped", completed_at: now_iso() });
+    tracker.record_event({ method: "turn/completed", params: { threadId: thread_id,
+      turn: { id: failure, items: [{ type: "agentMessage", text: "late success" }] } } });
+    const result = status(failure);
+    expect(result).toMatchObject({ status: failure, lastError: "runtime stopped", pollRecommended: false });
+    expect(result).not.toHaveProperty("finalReport");
+  }
+});
+
+it("combines same-attempt outputs with terminal records only after interactions are resolved", () => {
+  const { thread_id, tracker, kb, status, storage, complete } = recovery();
+  const ids = { threadId: thread_id, turnId: "combined" };
+  tracker.record_event({ method: "item/completed", params: { ...ids, item: { type: "agentMessage", text: "answer" } } });
+  kb("combined", "");
+  tracker.mark_pending_interaction("item/tool/requestUserInput", ids);
+  expect(status("combined").status).toBe("waiting_for_user_input");
+  expect(status("combined")).not.toHaveProperty("sessionResult");
+  tracker.mark_interaction_resolved("item/tool/requestUserInput", ids);
+  for (const result of [status("combined"), status("combined")]) {
+    expect(result).toMatchObject({ status: "completed", sessionResult: { source: "assistant" }, finalReport: { text: "answer" } });
+  }
+  complete("late");
+  expect(status("late").lastError).toBe("no_session_result");
+  kb("late", "delivered");
+  expect(status("late")).toMatchObject({ status: "completed", lastError: null, finalReport: { text: "delivered" } });
+  expect(storage.get_tracked_turn("late")?.final_message).toBe("delivered");
+});
+
+it("does not let malformed structured reports invalidate delivered text", () => {
+  const { complete, status } = recovery();
+  for (const [turn, text] of Object.entries({
+    overflow: '{"value":1e400}', surrogate: String.raw`{"text":"\ud800"}`,
+    number: '{"number":' + "9".repeat(5000) + "}", deep: '{"nested":' + "[".repeat(600) + "1" + "]".repeat(600) + "}",
+  })) {
+    complete(turn, text);
+    expect(status(turn).status).toBe("completed");
+    expect(status(turn, { message_max_chars: 8000 })).toMatchObject({
+      status: "completed", finalReport: { text, structured: null },
+    });
+  }
+});
+
+it("never stores a truncated or cross-attempt report, or leaks its structured tail in small previews", () => {
+  const { tracker, storage, status, kb, complete, thread_id } = recovery();
+  const structured = { summary: "x".repeat(900) + "private tail" }, text = JSON.stringify(structured);
+  complete("tracked", text);
+  tracker.register_turn({ turn_id: "recovered", thread_id });
+  kb("recovered", text);
+  kb("history", text);
+  for (const turn of ["tracked", "recovered", "history"]) {
+    const preview = status(turn);
+    expect(preview).toMatchObject({ status: "completed", finalReport: { truncated: true, originalChars: text.length } });
+    expect(JSON.stringify(preview)).not.toContain("private tail");
+    expect(JSON.parse(storage.get_operation(turn)!.final_report_json).text).toBe(text);
+    if (turn !== "history") expect(storage.get_tracked_turn(turn)!.final_message).toBe(text);
+    const full = status(turn, { message_max_chars: 2000 });
+    expect(full).toMatchObject({ latestReportHash: preview.latestReportHash, finalReport: { text, structured } });
+    expect(full.latestReportHash).toBeTruthy();
+  }
+});
