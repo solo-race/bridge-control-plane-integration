@@ -4,6 +4,7 @@ import { closeSync, mkdirSync, openSync, readSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { isObject, type Payload } from "./common.js";
+import { WINDOWS_CMD } from "./config.js";
 import { NO_SESSION_RESULT, has_output, nonblank } from "./session_result.js";
 
 export class PiRpcError extends Error {}
@@ -142,7 +143,7 @@ class Session {
     // nor any other request data ever goes on the command line.
     const batch = process.platform === "win32" && /\.(cmd|bat)$/i.test(executable);
     if (batch && /["%\r\n]/.test(executable + path)) throw new PiRpcError("Invalid Pi launcher or session path.");
-    const child = this.child = spawn(batch ? "cmd.exe" : executable,
+    const child = this.child = spawn(batch ? WINDOWS_CMD : executable,
       batch ? ["/d", "/v:off", "/s", "/c", `""${executable}" --mode rpc --session "${path}""`] : args,
       { cwd: this.cwd, stdio: ["pipe", "pipe", "ignore"], windowsVerbatimArguments: batch, windowsHide: true });
     this.output = records(child.stdout);

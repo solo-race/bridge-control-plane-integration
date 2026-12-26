@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { isObject, now_iso, VERSION, type Payload } from "./common.js";
-import type { ServerConfig } from "./config.js";
+import { WINDOWS_CMD, type ServerConfig } from "./config.js";
 import { app_server_busy, app_server_unavailable, CodexMcpError, timeout } from "./errors.js";
 import { is_supported_interaction_method, PendingInteractionManager, redact_response_for_storage } from "./pending_interactions.js";
 import type { McpStorage } from "./storage.js";
@@ -82,7 +82,7 @@ export class CodexAppServerClient {
     const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: codex_home };
     // An installed journal hook must follow the owning workspace's database.
     if (bound_projects !== null) env.CODEX_MCP_STATE_DB = state_db_path;
-    const child = this.process = spawn(batch ? "cmd.exe" : binary,
+    const child = this.process = spawn(batch ? WINDOWS_CMD : binary,
       batch ? ["/d", "/v:off", "/s", "/c", `""${binary}" app-server"`] : ["app-server"],
       { cwd: projects_root, env, windowsVerbatimArguments: batch, windowsHide: true });
     const fail = (error: Error) => this.disconnected(child, message(error));

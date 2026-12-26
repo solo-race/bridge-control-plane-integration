@@ -115,6 +115,20 @@ describe("configuration", () => {
       expect(discover_codex_binary()).toBe(path);
     }
   });
+
+  it("chooses the Windows npm command shim, not its POSIX or PowerShell sibling", () => {
+    for (const suffix of ["", ".ps1", ".cmd"]) {
+      writeFileSync(join(home, "codex" + suffix), "", { mode: 0o700 });
+    }
+    vi.stubEnv("PATH", home);
+    vi.stubEnv("PATHEXT", ".ps1;.exe;.cmd");
+    vi.stubGlobal("process", Object.create(process, { platform: { value: "win32" } }));
+    try {
+      expect(discover_codex_binary()).toBe(join(home, "codex.cmd"));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe("canonical project identity", () => {

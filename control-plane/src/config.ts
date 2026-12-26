@@ -3,7 +3,7 @@ import {
   accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, normalize, parse, relative, sep } from "node:path";
+import { delimiter, dirname, isAbsolute, join, normalize, parse, relative, sep, win32 } from "node:path";
 import { isObject, sha256, type Payload } from "./common.js";
 import type { LocalWorktree } from "./local_workspace.js";
 
@@ -17,6 +17,9 @@ export const DEFAULT_LOCAL_CODEX_BIN = join(
 );
 export const DEFAULT_REAL_CODEX = join(DEFAULT_LOCAL_CODEX_BIN, "codex.exe");
 export const DEFAULT_SANDBOX_CODEX = join(DEFAULT_CODEX_HOME, ".sandbox-bin", "codex.exe");
+
+// A runtime's cwd may be a task checkout. Never search it for cmd.exe.
+export const WINDOWS_CMD = win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe");
 
 type ServerOptions = Partial<Omit<ServerConfig, "bind_projects" | "bound_projects" | "local_worktree" | "bridge_project_ids">>;
 
@@ -390,8 +393,11 @@ function desktop_codex_candidates(): string[] {
 }
 
 function which(name: string): string | undefined {
+  // npm installs a POSIX shell script alongside the Windows .cmd and .ps1
+  // launchers. X_OK alone cannot tell which one spawn() can execute.
   const extensions = process.platform === "win32" && !name.endsWith(".exe")
-    ? ["", ...(process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";")] : [""];
+    ? (process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";").filter(ext => /^\.(com|exe|bat|cmd)$/i.test(ext))
+    : [""];
   for (const dir of (process.env.PATH ?? "").split(delimiter)) {
     if (!dir) continue;
     for (const ext of extensions) {
