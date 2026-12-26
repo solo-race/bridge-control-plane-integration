@@ -7,6 +7,14 @@ versioning after the public `0.1.0` release.
 
 ## [Unreleased]
 
+### Changed
+
+- Reimplemented the server, worker, local CLI, admin and hooks in TypeScript
+  for Node.js 24.2+. The MCP contract, five command names and SQLite state
+  remain compatible. Reinstall hooks and update configured launcher paths.
+- Project-bound reads and repairs check recorded grants. Secret answers are
+  rejected before entering the durable worker queue.
+
 ### Added
 
 - Opt-in native Codex permission inheritance with

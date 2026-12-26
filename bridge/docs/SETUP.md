@@ -8,7 +8,7 @@ The repository grants below apply to Bridge tools, not `gpt-repo delegate`.
 
 ## Requirements
 
-- Node.js 24 with Corepack for the merged workspace checkout
+- Node.js 24.2+ with Corepack for the workspace checkout (current Node 24 LTS recommended)
 - git
 - ngrok for the built-in `pnpm run connect` convenience tunnel, or another HTTPS tunnel for manual setup
 - ChatGPT account with Developer Mode access
@@ -62,11 +62,14 @@ After ngrok is installed and connected to your account, use the normal quickstar
 
 ## Install
 
-Install from the workspace root, then stay in `bridge/` for the remaining commands.
-Use `corepack pnpm` in place of `pnpm` if the pnpm shim is not on your PATH.
+Install both modules once from the workspace root with the pinned pnpm version.
+Build the sibling control plane for local delegation and the runner, then stay
+in `bridge/` for the remaining commands. Use `corepack pnpm` in place of
+`pnpm` if the pnpm shim is not on your PATH.
 
 ```bash
 corepack pnpm install --frozen-lockfile
+corepack pnpm --dir control-plane run build
 cd bridge
 ```
 
@@ -88,8 +91,10 @@ npm exec -- gpt-repo list --config /absolute/path/to/config.local.json
 ```
 
 Keep your actual config outside the archive and pass its path explicitly.
-Use a checkout for `pnpm run connect` and the optional systemd service recipe
-below.
+The Bridge archive does not include the control plane. Use the
+[workspace checkout](../../README.md#start-from-a-checkout) for the bundled
+delegation commands, `pnpm run connect` and the optional systemd service
+recipe below.
 
 ## Create Local Config
 
@@ -308,7 +313,7 @@ can also be edited directly:
     "repos": ["my-repo"],
     "max_concurrent_tasks": 1,
     "control_plane": {
-      "executable": "/absolute/path/to/codex-control-plane-mcp",
+      "executable": "/absolute/path/to/codex-workspace/control-plane/dist/server.js",
       "call_timeout_ms": 30000
     },
     "scan_interval_ms": 15000,
@@ -327,7 +332,7 @@ gpt-repo runner start --config ./config.local.json
 
 For a standalone deployment, `run-codex-runner` (or `node dist/runner/main.js`)
 still accepts `--config`. Unlike the unified CLI, standalone commands do not
-automatically bind the Python worker to the Bridge config.
+automatically bind the worker to the Bridge config.
 
 Behavior worth knowing before you start it:
 
@@ -337,7 +342,10 @@ Behavior worth knowing before you start it:
   setting. `--control-plane` may supply the executable only when the
   configuration omits it, and a conflicting value is rejected instead of
   silently preferred.
-- The control-plane executable path must be absolute. MCP client mode and the
+- The control-plane executable path must be absolute. Bridge runs a readable
+  `.js`, `.mjs` or `.cjs` entrypoint with its own Node executable; it launches
+  a native executable directly. Configure the server, not the worker or a
+  command line. MCP client mode and the
   inherited environment allowlist are fixed in code: no shell, command array,
   arbitrary root, or environment dictionary is configurable. The runner always
   forces `CODEX_MCP_EXECUTION_MODE=client`, and `CODEX_MCP_PERMISSION_MODE` is
@@ -410,7 +418,7 @@ project registry is needed. The project ID defaults to `repo_id`;
 needs a unique project ID, even if it only runs Codex. For example, if one
 member uses its default ID `app`, another cannot set `pi_project_id` to `app`.
 Run `gpt-repo mcp check` after editing the list or overrides.
-For a standalone Python deployment, use the registered project ID and matching root.
+For a standalone control plane, use the registered project ID and matching root.
 `delegation_runner.provider` accepts `codex_app_server` or `pi_rpc` and identifies
 the idle supervisor. Each task chooses its backend through `requested_runner`.
 
@@ -450,8 +458,10 @@ never changes repository write permissions.
 
 `runner list` shows the IDs in `delegation_runner.repos`. By default, adding or
 removing an ID changes only that list. `gpt-repo runner add my-repo --enable`
-also enables **all** listed IDs and sets the sibling control-plane executable
-if missing. Check any existing executable path when migrating.
+also enables **all** listed IDs and sets the sibling control-plane server
+path if missing. It does not replace an old virtual-environment path.
+Follow the [Node migration steps](../../docs/cli.md#switch-an-existing-control-plane-to-node)
+before restarting an existing installation.
 `runner remove` does not unregister the repository from GPT Repo MCP, cancel
 runs, or delete task history. These commands never start or restart services.
 After a change, restart the runner, worker and MCP server. An enabled runner
@@ -469,8 +479,9 @@ that will own the services, from a session with a working `systemctl --user`
 connection; do not run it with `sudo`. A user-bus connection error means
 systemd could not manage the units, not that the runner configuration failed.
 
-1. Build the checkout with `pnpm run build`. Enable `delegation_runner` in
-   the existing repo config, including the absolute control-plane client executable.
+1. [Build both modules](../../README.md#start-from-a-checkout). Enable
+   `delegation_runner` in the existing repo config, including the absolute
+   path to the control-plane MCP server.
 2. Create a private systemd environment file (outside Git), using the exact
    values from your working worker/client setup. At minimum set absolute
    `CODEX_HOME` and `CODEX_MCP_STATE_DB`; include the existing
@@ -487,7 +498,8 @@ systemd could not manage the units, not that the runner configuration failed.
 3. Stop any previously started foreground worker/runner after their current
    work is finished. Run `gpt-repo plane service install /absolute/path/to/runtime.env`
    to install both units with the same Bridge binding. The unified CLI locates
-   the worker in the sibling environment or `CODEX_WORKSPACE_PLANE_BIN`.
+   the worker at `control-plane/dist/worker.js` or in `CODEX_WORKSPACE_PLANE_BIN`,
+   unless `GPT_REPO_PLANE_WORKER` specifies an absolute worker path.
    For the standalone `node scripts/plane.mjs install` command instead, supply
    the separate project registry/roots and put the worker on PATH or set
    `GPT_REPO_PLANE_WORKER` to its installed absolute executable path.
@@ -498,8 +510,12 @@ systemd could not manage the units, not that the runner configuration failed.
    it does not source interactive shell startup files.
 
 The installer does not overwrite an existing unit with different content.
-For upgrades, review and update the unit files explicitly, run
-`systemctl --user daemon-reload`, and restart only when work is finished.
+After draining work and stopping both services, inspect the worker and runner
+units for stale executable paths. The bundled worker now runs via the absolute
+Node executable followed by the absolute `control-plane/dist/worker.js` path.
+Update the units explicitly or back them up and move them aside before
+reinstalling with the same environment file. Run `systemctl --user daemon-reload`
+after manual changes, then start the worker before the runner.
 
 Daily commands:
 

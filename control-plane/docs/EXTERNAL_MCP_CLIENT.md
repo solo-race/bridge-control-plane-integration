@@ -1,92 +1,94 @@
-# External MCP Client
+# External MCP client
 
-This helper lets us test the MCP server like a real external client without
-restarting the current Codex Desktop session.
+Use this checkout-only client to test the compiled MCP server without restarting
+Codex Desktop. It is not a public MCP tool. Its scripts and development
+dependencies are not in the runtime tarball.
 
-The client has two modes:
-
-- `oneshot`: starts `python -m codex_control_plane_mcp.server`, runs one command,
-  then exits.
-- `daemon`: starts a long-lived localhost supervisor. The daemon owns one MCP
-  stdio subprocess and can restart only that subprocess after code changes.
-
-State and logs are stored under `work/external_mcp_client/`.
-
-## Common Commands
+With Node.js 24.2 or newer and Corepack, run from the **workspace root**:
 
 ```powershell
-python .\scripts\external_mcp_client.py smoke
-
-python .\scripts\external_mcp_client.py daemon-start
-python .\scripts\external_mcp_client.py daemon-status
-python .\scripts\external_mcp_client.py tools-list --compact
-python .\scripts\external_mcp_client.py call codex_get_worker_status --daemon --json "{}"
-
-python .\scripts\external_mcp_client.py daemon-restart-mcp --reason after_code_change
-python .\scripts\external_mcp_client.py run-live-test --scenario baseline --archive-report
-python .\scripts\external_mcp_client.py daemon-stop
+corepack pnpm install --frozen-lockfile
+corepack pnpm --dir control-plane run build
+cd control-plane
 ```
 
-By default the helper loads the environment from the local `.codex/config.toml`
-MCP entry named `codex-control-plane-mcp`, then applies:
+Run the remaining examples from `control-plane/`. For the isolated protocol
+check used by CI, run `corepack pnpm run smoke`. The external client below
+instead uses the **configured** environment, state and worker.
 
-```text
-CODEX_MCP_EXECUTION_MODE=client
-PYTHONUTF8=1
-PYTHONIOENCODING=utf-8
-```
+## One-shot and daemon commands
 
-That keeps the external test client fingerprint aligned with the central worker.
-For local sandbox live tests, point the helper at your own Codex projects root:
-
-```text
-CODEX_ALLOWED_ROOTS=<path-to-your-codex-projects-root>;<optional-second-root>
-```
-
-If the local entry is absent, `daemon-start` falls back to the existing parent
-directory of the three test projects. For another machine or a narrower test
-scope, pass roots explicitly:
+`smoke` and `call` start `node dist/server.js` for one command and close it
+afterward. In daemon mode, a loopback supervisor keeps a single server process
+alive. `tools-list`, `call --daemon` and `run-live-test` use that server.
 
 ```powershell
-python .\scripts\external_mcp_client.py daemon-start --allowed-root <path-to-your-codex-projects-root>
+node dist/scripts/external_mcp_client.js smoke
+node dist/scripts/external_mcp_client.js daemon-start
+node dist/scripts/external_mcp_client.js daemon-status
+node dist/scripts/external_mcp_client.js tools-list --compact
+node dist/scripts/external_mcp_client.js call codex_get_worker_status --daemon --json "{}"
 ```
 
-The live-test scenarios look for three sandbox projects named `TestProject1`,
-`TestProject2`, and `TestProject3` under the configured project root. You can
-override that discovery with `CODEX_MCP_TEST_PROJECT_ROOT` or provide exact
-paths through `CODEX_MCP_TEST_SANDBOXES`.
-
-The daemon listens on `127.0.0.1:18891` and requires a random control token from
-`work/external_mcp_client/state.json`.
-
-## Why This Exists
-
-Codex Desktop only reloads MCP entries when the session is restarted. That is
-inconvenient during MCP development. This external client starts the MCP server
-directly from the current checkout, so after a code change we can run:
+After changing server code, rebuild before restarting the daemon's MCP child:
 
 ```powershell
-python .\scripts\external_mcp_client.py daemon-restart-mcp --reason after_fix
+corepack pnpm run build
+node dist/scripts/external_mcp_client.js daemon-restart-mcp --reason after_code_change
 ```
 
-Then live tests use the updated MCP code without touching the Codex Desktop
-session.
+This does not restart the daemon, Codex Desktop or the central worker.
+Restart the worker separately if its code changed. For changes to the daemon
+itself, stop and start it again. When finished, shut it down:
 
-## Baseline Scenario
+```powershell
+node dist/scripts/external_mcp_client.js daemon-stop
+```
 
-The baseline scenario checks:
+The daemon listens on `127.0.0.1:18891` by default. Its control token is in
+`work/external_mcp_client/state.json`. Keep that file and the logs in the same
+directory private; never expose the daemon through a tunnel.
 
-- worker status;
-- queue status;
-- concurrency status;
-- app-server status;
-- health summary;
-- runtime capabilities refresh;
-- sandbox project discovery;
-- sandbox preflight for:
-  - `<sandbox-root>\TestProject1`
-  - `<sandbox-root>\TestProject2`
-  - `<sandbox-root>\TestProject3`
+## Configuration
 
-Findings are written to `corrective_action_plan.md`. The old report can be
-archived automatically with `--archive-report`.
+The server child inherits the environment, then applies the `env` table of
+`mcp_servers.codex-control-plane-mcp` from the module's local
+`.codex/config.toml`, if present. The helper sets
+`CODEX_MCP_EXECUTION_MODE=client` unless you pass `--execution-mode`.
+Use the same state database, allowed projects and runtime settings as the
+central worker.
+
+Set `CODEX_ALLOWED_ROOTS` to a semicolon-separated list of authorized roots
+or give `daemon-start` one or more explicit `--allowed-root` flags. Without
+configured roots, the helper can infer parent directories of existing test
+sandboxes. For a narrowly scoped run, use a dedicated test root:
+
+```powershell
+$env:CODEX_MCP_TEST_PROJECT_ROOT = (Resolve-Path ./work/mcp-test-sandboxes).Path
+node dist/scripts/external_mcp_client.js daemon-start --allowed-root $env:CODEX_MCP_TEST_PROJECT_ROOT
+```
+
+## Optional live checks
+
+Use only disposable projects and an authorized test worker. Some scenarios
+submit real model requests, **write files** or interrupt sessions. Do not run
+`full` as a protocol smoke. The default sandbox names are `TestProject1`,
+`TestProject2` and `TestProject3`. Use `CODEX_MCP_TEST_PROJECT_ROOT` for their
+parent or `CODEX_MCP_TEST_SANDBOXES` for exact paths. Otherwise the client
+looks in the allowed roots, then under `work/mcp-test-sandboxes/`.
+
+With the daemon running, the baseline checks worker, queue, concurrency,
+app-server and health status, requests a runtime capabilities refresh,
+discovers the sandbox projects and runs preflight with `live_probe=false`.
+
+```powershell
+node dist/scripts/external_mcp_client.js run-live-test --scenario baseline --archive-report
+node dist/scripts/external_mcp_client.js daemon-stop
+```
+
+See the [scenario list](API_CONTRACT.md#external-live-test-client) or run
+`node dist/scripts/external_mcp_client.js --help`. Each run replaces
+`corrective_action_plan.md`; `--archive-report` copies the previous report
+into `work/corrective_action_plan_archive/` first. Inspect the findings count
+and report even if the command succeeds. Keep reports private and remove paths,
+identifiers and sensitive data before sharing any excerpt.

@@ -1,7 +1,16 @@
 # Publication guide
 
-Use this guide when preparing the public GitHub launch for
-`codex-control-plane-mcp`.
+Use this guide only for an approved, separate public snapshot of
+`codex-control-plane-mcp`. Do not export the combined workspace history,
+the Bridge module, local configuration, logs, state or test reports. Follow
+the [release checklist](RELEASE_CHECKLIST.md) before sharing any files.
+
+The workspace builds a **private npm-format tarball**. CI tests the package
+but does not publish it to a package registry. The npm entry in
+[`server.json`](../server.json) is metadata for a future release, not an
+installation source. The manual MCP Registry workflow publishes metadata,
+not the package. Do not dispatch it until the package and version it names
+are independently approved, available and verified.
 
 ## Positioning
 
@@ -42,7 +51,8 @@ mcp-server
 model-context-protocol
 openai-codex
 orchestration
-python
+nodejs
+typescript
 ```
 
 Recommended settings:
@@ -58,7 +68,8 @@ Recommended settings:
 Prepare before announcing:
 
 - a README that explains the durable workflow in the first screen
-- a copy-paste PyPI install command
+- a tested installation command for the approved artifact and the Node.js
+  24.2+ requirement
 - a copy-paste MCP client config snippet
 - a short release note with known limitations
 - a safe demo prompt containing `MCP LIVE TEST / DO NOT MODIFY FILES`

@@ -1,22 +1,18 @@
-[![MseeP.ai Security Assessment Badge](https://mseep.net/pr/aresyn-codex-control-plane-mcp-badge.png)](https://mseep.ai/app/aresyn-codex-control-plane-mcp)
-
 # Codex Control Plane MCP
 
 [English](README.md) | Русский
 
 <!-- mcp-name: io.github.aresyn/codex-control-plane-mcp -->
 
-[![CI](https://github.com/aresyn/codex-control-plane-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/aresyn/codex-control-plane-mcp/actions/workflows/ci.yml)
-[![PyPI](https://img.shields.io/pypi/v/codex-control-plane-mcp.svg)](https://pypi.org/project/codex-control-plane-mcp/)
-[![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
+[![Node.js](https://img.shields.io/badge/Node.js-24.2%2B-green.svg)](https://nodejs.org/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-stdio-green.svg)](docs/API_CONTRACT.md)
 
 Надежное управление Codex Desktop для долгих задач.
 
-В объединённом репозитории Codex workspace команду `gpt-repo delegate run 'задача'`
+В общем репозитории Codex workspace команду `gpt-repo delegate run 'задача'`
 можно запускать из рабочего дерева Git без регистрации в MCP. Настройка CLI
-и команды `gpt-repo plane worker` описана в корневом README. Ниже приведены
+и команда `gpt-repo plane worker` описаны в корневом README. Ниже приведены
 инструкции для автономного MCP-сервера.
 
 `codex-control-plane-mcp` превращает Codex Desktop и `codex-app-server` в
@@ -68,7 +64,8 @@ MCP client / orchestrator
 ## Текущая поддержка
 
 - Полный live target: Windows с Codex Desktop и `codex-app-server`.
-- Linux и macOS: пока только protocol-only проверки.
+- CI проверяет сервер на локальных тестовых данных и проверяет протокол
+  на Linux и Windows без вызовов реальных моделей. macOS в CI не входит.
 - Local-first: сервер не предназначен для публикации как открытый network service.
 
 ## Модель безопасности
@@ -112,73 +109,102 @@ MCP client / orchestrator
 - Журнал progress events из app-server: deltas, warnings, model reroutes и token usage.
 - Structured MCP errors, с которыми automation code может работать напрямую.
 
-Write/control действия идут через `codex-app-server`. Сервер не пишет во
+Запись и управление в Codex идут через `codex-app-server`. Сервер не пишет во
 внутренние SQLite-базы Codex и не меняет transcript-файлы Codex.
 
 ## Установка
 
-Рекомендуемый вариант:
+Сервер написан на TypeScript и работает на **Node.js 24.2.0 или новее**.
+Он использует встроенный SQLite и не требует дополнительных npm-пакетов
+для запуска. Для сборки возьмите актуальную версию Node 24 с Corepack.
+В корне рабочего пространства выполните:
 
 ```powershell
-pipx install codex-control-plane-mcp
-```
-
-Или запуск без установки:
-
-```powershell
-uvx codex-control-plane-mcp
-```
-
-Из GitHub:
-
-```powershell
-python -m pip install "codex-control-plane-mcp @ git+https://github.com/aresyn/codex-control-plane-mcp.git"
-```
-
-Для локальной разработки начните в корне репозитория Codex Workspace:
-
-```powershell
+corepack pnpm install --frozen-lockfile
+corepack pnpm --dir control-plane run build
 cd control-plane
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -e ".[dev]"
-python -m pytest -q
 ```
 
-## MCP client config
+Далее команды выполняются из `control-plane/`. Для общего CLI соберите
+также Bridge, как описано в [корневом README](../README.md). Для реальных
+задач отдельно установите и настройте Codex или Pi.
 
-После установки можно сгенерировать config:
+### Приватный пакет и автономная установка
+
+Пакет приватный. [CI](../.github/workflows/ci.yml) собирает архив в формате
+npm и не публикует его в реестре. После настройки можно собрать архив вручную:
 
 ```powershell
-codex-control-plane-mcp-admin init --state-db .\state\codex-mcp-state.sqlite3 --projects-root C:\Users\you\Projects
+corepack pnpm pack --out ./dist/control-plane.tgz
 ```
 
-Минимальная stdio-запись:
+Скопируйте архив на компьютер с установленными Node.js и npm. В каталоге
+с файлом `control-plane.tgz` выполните:
+
+```powershell
+npm install --prefix "$HOME\tools\control-plane" --offline --no-audit --no-fund ./control-plane.tgz
+```
+
+Пять команд доступны в `$HOME\tools\control-plane\node_modules\.bin`.
+Можно запускать их и напрямую через Node. Для установленного пакета пути
+в таблице указаны относительно `$HOME\tools\control-plane\node_modules\codex-control-plane-mcp`.
+
+| Установленная команда | Запуск через Node |
+| --- | --- |
+| `codex-control-plane-mcp` | `node dist/server.js` |
+| `codex-control-plane-mcp-worker` | `node dist/worker.js` |
+| `codex-control-plane-mcp-local` | `node dist/local_cli.js` |
+| `codex-control-plane-mcp-admin` | `node dist/admin.js` |
+| `codex-control-plane-mcp-hooks` | `node dist/hook_installer.js` |
+
+### Переход с предыдущей версии
+
+1. Дождитесь завершения активных задач, остановите старые рабочие процессы
+   и MCP-клиенты. Сделайте резервную копию базы SQLite. Не запускайте обе
+   реализации одновременно с одной очередью.
+2. Сохраните прежние значения `CODEX_HOME`, абсолютный путь `CODEX_MCP_STATE_DB`,
+   разрешения на проекты и режим управления доступом. Node открывает существующую
+   базу без конвертации. Храните её и журналы в закрытом каталоге с правом записи
+   за пределами каталога установки.
+3. Замените пути к старым исполняемым файлам (в том числе из `.venv`) в
+   клиентах и службах. Уберите устаревшие переопределения `CODEX_WORKSPACE_PLANE_BIN`.
+   Переустановите хуки для той же базы, затем перезапустите Codex и worker.
+4. Вызовите `codex_get_worker_status` и проверьте состояние операций по прежним
+   идентификаторам. Не отправляйте задачи повторно из-за перезапуска процесса.
+
+## Конфигурация MCP-клиента
+
+Чтобы вывести конфигурацию автономного сервера **без установки хуков**:
+
+```powershell
+node dist/admin.js print-config --state-db "$HOME\.codex-control-plane\state.sqlite3" --projects-root "$HOME\Projects"
+```
+
+В сгенерированной конфигурации команда `codex-control-plane-mcp` ищется в `PATH`.
+Для запуска из репозитория или если клиент не поддерживает обёртки npm, укажите
+Node и абсолютный путь к JavaScript-файлу. Замените пути в примере своими:
 
 ```json
 {
   "mcpServers": {
-    "codex-control-plane": {
-      "command": "codex-control-plane-mcp",
-      "args": []
+    "codex-control-plane-mcp": {
+      "command": "node",
+      "args": ["C:\\tools\\codex-workspace\\control-plane\\dist\\server.js"],
+      "env": {
+        "CODEX_PROJECTS_ROOT": "C:\\Users\\you\\Projects",
+        "CODEX_ALLOWED_ROOTS": "C:\\Users\\you\\Projects",
+        "CODEX_MCP_STATE_DB": "C:\\Users\\you\\.codex-control-plane\\state.sqlite3",
+        "CODEX_CONTROL_PLANE_MCP_LOG": "C:\\Users\\you\\.codex-control-plane\\server.log"
+      }
     }
   }
 }
 ```
 
-Запуск MCP stdio server:
+См. [примеры настройки MCP](examples/mcp-client-configs.md) для Claude Desktop,
+Cursor, клиентов VS Code, установленного пакета и центрального worker.
 
-```powershell
-codex-control-plane-mcp
-```
-
-Или как Python module:
-
-```powershell
-py -m codex_control_plane_mcp.server
-```
-
-## Центральный worker mode
+## Центральный worker
 
 `inline` остается режимом по умолчанию: один MCP-процесс может и принимать, и
 исполнять операции. Для сценариев с несколькими MCP-клиентами лучше включить
@@ -193,22 +219,26 @@ py -m codex_control_plane_mcp.server
 - clients вызывают `codex_submit_task` и читают status. Они не исполняют queued
   operations сами.
 
-Запуск worker:
+Запустите worker с той же конфигурацией, что у клиентов (замените пути):
 
 ```powershell
 $env:CODEX_MCP_EXECUTION_MODE = "worker"
-codex-control-plane-mcp-worker
+$env:CODEX_MCP_STATE_DB = "$HOME\.codex-control-plane\state.sqlite3"
+$env:CODEX_CONTROL_PLANE_MCP_LOG = "$HOME\.codex-control-plane\worker.log"
+$env:CODEX_PROJECTS_ROOT = "$HOME\Projects"
+$env:CODEX_ALLOWED_ROOTS = $env:CODEX_PROJECTS_ROOT
+node dist/worker.js
 ```
 
 Безопасный режим наблюдения перед переключением gateway:
 
 ```powershell
-codex-control-plane-mcp-worker --observe
+node dist/worker.js --observe
 ```
 
 Дефолтные лимиты:
 
-```powershell
+```text
 CODEX_MCP_MAX_ACTIVE_TURNS_GLOBAL=4
 CODEX_MCP_MAX_ACTIVE_TURNS_PER_PROJECT=3
 CODEX_MCP_MAX_ACTIVE_TURNS_PER_AGENT=3
@@ -241,13 +271,13 @@ operations, auxiliary operations, active turn slots и lock conflicts.
 `nextRecommendedAction="wait_for_resource_lock"`. Пока MCP возвращает одно из
 этих действий, не создавайте новую operation для той же работы.
 
-## Первый setup
+## Первоначальная настройка
 
 Admin helper может напечатать более полный MCP client config, поставить hooks и
 запустить protocol smoke:
 
 ```powershell
-codex-control-plane-mcp-admin init --state-db .\state\codex-mcp-state.sqlite3 --projects-root C:\Users\you\Projects
+node dist/admin.js init --state-db "$HOME\.codex-control-plane\state.sqlite3" --projects-root "$HOME\Projects"
 ```
 
 Команда выводит JSON-блок для MCP client config. Секреты и приватные prompts она
@@ -256,9 +286,9 @@ codex-control-plane-mcp-admin init --state-db .\state\codex-mcp-state.sqlite3 --
 Можно поставить только Codex hooks:
 
 ```powershell
-codex-control-plane-mcp-hooks install --state-db .\state\codex-mcp-state.sqlite3
-codex-control-plane-mcp-hooks status
-codex-control-plane-mcp-hooks doctor
+node dist/hook_installer.js install --state-db "$HOME\.codex-control-plane\state.sqlite3"
+node dist/hook_installer.js status
+node dist/hook_installer.js doctor
 ```
 
 Installer делает backup `~/.codex/hooks.json`, мержит свои handlers с уже
@@ -267,8 +297,10 @@ Installer делает backup `~/.codex/hooks.json`, мержит свои handl
 Tool calls и command outputs по умолчанию не записываются. После установки или
 изменения hooks перезапустите Codex.
 
-Если при обновлении в `hooks.json` остались обработчики журнала со старым
-именем пакета, удалите эти обработчики перед повторной установкой.
+При повторном запуске `install` обновляет распознанные старые обработчики
+журнала. В конфигурации сохраняются абсолютные пути к Node и скрипту хука.
+Если путь изменился, повторите установку. Отдельно проверьте собственные
+обработчики, если они есть.
 
 Для turns, запущенных через `codex-app-server`, сервер дополнительно зеркалирует
 принятый prompt, видимые assistant messages и turn status в ту же SQLite history.
@@ -289,6 +321,17 @@ codex_get_operation_status(operationId)
 Используйте тот же `client_request_id`, когда клиент повторяет запрос после
 transport timeout. Retry вернет существующую operation, а не создаст еще один
 turn.
+
+Для завершившихся задач проверьте `status` и
+[`sessionResult`](docs/API_CONTRACT.md#session-results). Результат не обязан
+содержать JSON-отчёт или финальное текстовое сообщение. Завершение без
+результата даёт ошибку `no_session_result`.
+
+При создании или продолжении чата Codex можно передать `model` и
+`reasoning_effort` в `codex_submit_task`. Эти значения сохраняются в операции
+и передаются Codex. Для пропущенных параметров действуют обычные настройки.
+Выберите доступную модель: при ошибке подмена модели не выполняется.
+Эти параметры не меняют режим наследования разрешений.
 
 Передать скриншот или другое image evidence:
 
@@ -448,6 +491,11 @@ codex_list_pending_interactions
 codex_answer_pending_interaction
 ```
 
+Секретный ответ может получить только процесс, в котором открыт сам запрос.
+В режиме `client` и через `gpt-repo delegate reply` нельзя отвечать на вопросы
+с пометкой о секретности: ответ отклоняется до сохранения в очереди.
+Не передавайте секреты в обычных ответах.
+
 Диагностика начинается с:
 
 ```text
@@ -498,6 +546,58 @@ scheduling intent, input item state, hash output schema, resource keys и hash
 `codex_get_queue_status` рекомендует `wait_for_worker_slot` только когда есть
 реальная queued работа, заблокированная слотами. Если turns выполняются, но
 `queueSummary.queued == 0`, queue action будет `none`.
+
+## Нативный Pi RPC (по желанию)
+
+Чтобы запускать задачи через локальный процесс Pi, укажите в
+`CODEX_MCP_PI_BINARY` абсолютный путь к доверенному исполняемому файлу с
+поддержкой протокола RPC Pi 1.8.0. Используйте один постоянный worker или
+один сервер в режиме `inline`. В режиме центрального worker настройте
+переменную и у MCP-клиента, и у worker. Без неё Pi отключён. Если `runner`
+не задан, используется Codex.
+
+1. Вызовите `codex_submit_task` с `runner="pi_rpc"`, `operation_type="start_chat"`,
+   разрешённым `project_id` из реестра проектов и текстом задачи в `message`.
+2. Проверяйте выполнение через `codex_get_operation_status(operation_id=...)`.
+   Подтверждение приёма не означает, что ответ готов. Встроенная команда Pi
+   может завершиться со статусом `handled` без ответа модели. Для отмены
+   используйте `codex_interrupt_turn(operation_id=...)`.
+3. Для продолжения передайте полученный `chatId` как `chat_id`, укажите
+   `runner="pi_rpc"` и `operation_type="send_message"`. Pi использует запущенный
+   процесс или открывает сохранённую сессию. Если возобновить её нельзя,
+   операция завершится ошибкой, а новый чат не будет создан.
+
+Для выбора доступной модели передайте `provider` и `model_id` вместе. Для обеих
+операций можно независимо указать поддерживаемый моделью `thinking_level`:
+`off`, `minimal`, `low`, `medium`, `high`, `xhigh` или `max`. Параметры Codex
+`model` и `reasoning_effort` для Pi не применяются.
+
+Worker сначала выбирает модель, затем уровень рассуждения и только после
+подтверждения настроек отправляет запрос. Без переопределений действуют
+настройки Pi или сохранённой сессии. Если уровень не указан, при смене модели
+он может измениться. Если Pi отклоняет выбранное значение или подтверждает
+другое, запрос не отправляется. Повторной попытки и подмены модели не будет.
+Уже применённые настройки не откатываются: например, после неудачной смены
+уровня в сессии может остаться новая модель. Поле `runnerState.prePromptSelection`
+в статусе содержит полученные от Pi значения `provider`, `modelId` и
+`thinkingLevel`, но не доказывает, что модель выполнила задачу.
+
+Pi работает в каноническом каталоге зарегистрированного проекта. Worker перед
+отправкой проверяет регистрацию и возобновляет сессию только при совпадении
+рабочего каталога. Если старая сессия несовместима, начните новый чат Pi.
+Каталог сессий `pi-rpc/` рядом с базой данных должен оставаться закрытым.
+
+Pi использует окружение worker и собственные настройки доверия, инструментов,
+расширений, контекста, подтверждений и повторных попыток. Сервер не копирует
+учётные данные и не меняет нативную конфигурацию. Профили разрешений Codex
+не применяются: параметры разрешений, модели и процессов Codex для Pi
+отклоняются. Привязка к проекту и блокировки планировщика не заменяют
+песочницу. Настройте окружение и разрешения Pi под задачу. Если интерактивный
+запрос нельзя передать клиенту, операция завершается ошибкой: сервер не
+отвечает за пользователя. При неинтерактивном запуске Pi может пропустить
+конфигурацию недоверенного проекта. Неудачные ходы и ходы с неопределённым
+результатом не повторяются автоматически. Для запуска через Bridge отдельно
+выберите `pi_rpc` и настройте разрешённые репозитории.
 
 ## Runtime capabilities
 
@@ -696,13 +796,14 @@ Plan Mode отличается от обычного pass-through: `read-only` �
 Более permissive значения в конкретном вызове, например `workspace-write`,
 передаются как есть.
 
-Пример:
+Скопируйте пример в закрытый каталог и укажите абсолютные пути вместо
+заполнителей (в JSON переменная `%USERPROFILE%` не подставляется автоматически):
 
 ```powershell
-$env:CODEX_CONTROL_PLANE_MCP_CONFIG = Join-Path (Get-Location) "examples\codex-control-plane-mcp.config.json"
+$env:CODEX_CONTROL_PLANE_MCP_CONFIG = Join-Path $HOME ".codex-control-plane\config.json"
 $env:CODEX_MCP_DEFAULT_SANDBOX = "read-only"
 $env:CODEX_MCP_DEFAULT_APPROVAL_POLICY = "on-request"
-py -m codex_control_plane_mcp.server
+node dist/server.js
 ```
 
 См. [examples/codex-control-plane-mcp.config.json](examples/codex-control-plane-mcp.config.json).
@@ -753,75 +854,50 @@ interactions. Terminal statuses явные. `unknown_after_app_server_exit` не
 
 ## Проверки
 
-Быстрые локальные проверки:
+В подкаталоге `control-plane/` выполните те же локальные проверки, что и CI:
 
 ```powershell
-python -m pytest -q
-python -m compileall -q codex_control_plane_mcp tests scripts
+corepack pnpm run typecheck
+corepack pnpm run lint
+corepack pnpm test --maxWorkers=3 --testTimeout=30000
+corepack pnpm run build
+corepack pnpm run smoke
 git diff --check
 ```
 
-Protocol-only MCP smoke:
+Команда `smoke` запускает `node dist/scripts/mcp_live_smoke.js --scenario protocol`
+изолированно и без обращения к реальной модели. Скрипты из `dist/scripts/`
+собираются из исходников и **не входят** в приватный архив.
+
+### Необязательные проверки с реальными моделями
+
+Используйте только разрешённые одноразовые тестовые проекты. Следующие
+команды отправляют реальные задачи. Полная проверка может утвердить и
+выполнить план и перезапустить незанятый app-server. Полный сценарий
+внешнего клиента может менять файлы проектов. Замените в примере путь и
+идентификатор данными одного и того же тестового проекта. Укажите идентификатор
+из `codex_list_projects`, не полагайтесь на автоматический выбор.
 
 ```powershell
-python .\scripts\mcp_live_smoke.py --scenario protocol
+node dist/scripts/mcp_live_smoke.js --scenario safe-operation --cwd "C:\path\to\test-project" --project-id "test-project"
+node dist/scripts/mcp_live_smoke.js --scenario full --safe-restart --cwd "C:\path\to\test-project" --project-id "test-project"
 ```
 
-Safe live smoke с реальным Codex Desktop/app-server:
+[Внешний MCP-клиент](docs/EXTERNAL_MCP_CLIENT.md) запускает отдельный
+локальный демон. Перед перезапуском его MCP-процесса пересоберите код
+TypeScript. Перезапускать Codex Desktop не нужно. Не публикуйте содержимое
+`work/external_mcp_client/` и отчёт `corrective_action_plan.md`. Параметр
+`--archive-report` сохраняет предыдущие отчёты.
 
 ```powershell
-python .\scripts\mcp_live_smoke.py --scenario safe-operation --cwd <PROJECT_ROOT>
+node dist/scripts/external_mcp_client.js daemon-start --allowed-root "C:\path\to\test-projects"
+node dist/scripts/external_mcp_client.js daemon-restart-mcp --reason after_code_change
+node dist/scripts/external_mcp_client.js run-live-test --scenario full --archive-report
+node dist/scripts/external_mcp_client.js daemon-stop
 ```
 
-Full live regression:
-
-```powershell
-python .\scripts\mcp_live_smoke.py --scenario full --safe-restart --cwd <PROJECT_ROOT>
-```
-
-Внешний MCP client для разработки и долгих live-проверок:
-
-```powershell
-python .\scripts\external_mcp_client.py daemon-start
-python .\scripts\external_mcp_client.py daemon-restart-mcp --reason after_code_change
-python .\scripts\external_mcp_client.py run-live-test --scenario full --archive-report
-```
-
-Используйте внешний client, когда нужно проверить текущий checkout как обычный
-MCP-клиент без перезапуска Codex Desktop. Он запускает отдельный daemon, держит
-собственный MCP stdio subprocess и после правок может перезапускать только этот
-subprocess. Live findings записываются в `corrective_action_plan.md`; старые
-отчеты можно архивировать через `--archive-report`.
-
-Команды daemon и доступные live-сценарии описаны в
-[docs/EXTERNAL_MCP_CLIENT.md](docs/EXTERNAL_MCP_CLIENT.md).
-
-См. [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md). Позиционирование для
-публичного запуска описано в [docs/PUBLICATION_GUIDE.md](docs/PUBLICATION_GUIDE.md).
-
-## Packaging
-
-Локальная сборка:
-
-```powershell
-python -m pip install build
-python -m build
-```
-
-Wheel включает MCP server, hook installer, admin helper и bundled Codex hook
-module.
-
-Обычный install path:
-
-```powershell
-pipx install codex-control-plane-mcp
-```
-
-или:
-
-```powershell
-uvx codex-control-plane-mcp
-```
+Порядок проверки пакета и выпуска описан в [чек-листе](docs/RELEASE_CHECKLIST.md)
+и [руководстве по публикации](docs/PUBLICATION_GUIDE.md).
 
 ## Contributing
 
@@ -830,7 +906,7 @@ uvx codex-control-plane-mcp
 
 Хорошие GitHub topics для repo:
 
-`python`, `mcp`, `mcp-server`, `model-context-protocol`, `openai-codex`,
+`typescript`, `nodejs`, `mcp`, `mcp-server`, `model-context-protocol`, `openai-codex`,
 `codex`, `codex-desktop`, `agent-tools`, `ai-agents`, `developer-tools`,
 `automation`, `orchestration`, `agentic-workflows`, `long-running-tasks`,
 `hermes`, `hermes-agent`.

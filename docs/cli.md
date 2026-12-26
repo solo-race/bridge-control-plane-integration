@@ -12,7 +12,7 @@ From the workspace root:
 
 ```powershell
 corepack pnpm install --frozen-lockfile
-uv sync --locked --package codex-control-plane-mcp --extra dev
+corepack pnpm --dir control-plane run build
 corepack pnpm --dir bridge run build
 node .\gpt-repo --help
 ```
@@ -82,6 +82,9 @@ gpt-repo delegate cancel "$op"                              # queued or live tas
 `pending` without an ID lists all pending interactions in this worktree.
 Match the reply to the actual question or approval request. Prompt, reply JSON
 and steering message can each be read from stdin with `-` (up to 200,000 characters).
+Do not send credentials. Even when reading stdin, `reply` uses a durable worker
+queue and rejects sensitive replies, including requests with a secret question.
+Only a live, in-process interaction handler can accept a secret answer.
 
 ### Read the outcome
 
@@ -124,7 +127,7 @@ printf '{}\n' | gpt-repo tools invoke repo_list_roots
 roots even when run locally. To serve them, launch `gpt-repo mcp stdio` from
 your MCP client or start `gpt-repo mcp http` (default `127.0.0.1:8787/mcp`,
 no tunnel). For [ChatGPT connections](../bridge/docs/CONNECTION_OPTIONS.md)
-expose **Bridge**, not the private Python control plane.
+expose **Bridge**, not the private control plane.
 
 ### Opt in to remote execution
 
@@ -138,8 +141,9 @@ gpt-repo runner add app --enable
 gpt-repo mcp check
 ```
 
-`--enable` activates **all** runner members and supplies the sibling MCP
-executable if not configured. It does not start processes. Review the list
+`--enable` activates **all** runner members and records the absolute path to
+`control-plane/dist/server.js` by default if no control plane is configured.
+It does not start processes. Review the list
 first. Bridge needs permission to write delegation artifacts. Codex's own
 sandbox defaults to read-only. For a queued Codex task that needs to write
 artifacts, set `runner.sandbox` to `workspace-write` in its task payload.
@@ -203,13 +207,33 @@ the Bridge config. Standalone administrators can still use
   to reuse an existing compatible database set the same absolute
   `CODEX_MCP_STATE_DB` and `CODEX_HOME` on both sides. Do not assume queued
   work from different grants will replay.
-- For an existing checkout, stop any running local workers and move the old
-  `bridge/node_modules/` and `control-plane/.venv/` out of the module
-  directories before following the [root setup](../README.md#start-from-a-checkout).
-  Recreate the Python environment rather than moving it into place.
-- If the Python executables are not in the root `.venv/`,
-  set `CODEX_WORKSPACE_PLANE_BIN` to the absolute directory containing the
-  matching executables. Check any existing `delegation_runner.control_plane.executable`
-  separately; it must point to the matching MCP server, not the worker.
-  Standalone [Python MCP](../control-plane/README.md#central-worker-mode)
-  deployments keep their own configuration.
+
+### Switch an existing control plane to Node
+
+1. Let active turns finish, then stop the runner, workers, and old MCP clients.
+   Keep the existing SQLite database, Codex home, Bridge config path and project
+   bindings. Do not run old and new executors against the same queue at once.
+   Local queues still use the original Git worktree identity.
+2. Follow the [root setup](../README.md#start-from-a-checkout) to install the
+   workspace and build **both** modules. No virtual environment is needed.
+   Unset old `CODEX_WORKSPACE_PLANE_BIN` and `GPT_REPO_PLANE_WORKER` overrides
+   pointing into `.venv`. The default CLI uses its own Node executable and the
+   sibling `control-plane/dist/` scripts, not scripts from the task checkout.
+3. Replace any saved `delegation_runner.control_plane.executable` with the
+   **absolute path to `control-plane/dist/server.js`**. Use a single path, not
+   `node ...` or `worker.js`. Enabling the runner again does not overwrite
+   a saved path. Run `gpt-repo mcp check` and regenerate any private Bridge MCP
+   client config with `gpt-repo plane admin print-config`. Standalone
+   [control-plane clients](../control-plane/README.md) keep their own settings.
+4. If you use the Bridge journal hooks, rerun `gpt-repo plane admin init`
+   with the original configuration to replace legacy journal commands.
+   For a custom installation, rerun `gpt-repo plane hooks install` with
+   the original `--codex-home`, `--state-db` and any custom hook paths.
+   Review and update or reinstall [systemd units](../bridge/docs/SETUP.md#ubuntu-short-local-service-commands)
+   that reference the old executables. Restart the worker before the runner,
+   then reconnect clients and check existing operations before submitting more.
+
+For a separate installation, `CODEX_WORKSPACE_PLANE_BIN` must name an
+absolute directory of the matching `codex-control-plane-mcp*` executables
+(`.exe` on Windows), **not** the compiled `dist/` directory. The runner’s
+configured server path is independent of this override.

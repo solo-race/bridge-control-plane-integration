@@ -20,10 +20,20 @@ MCP `tools[]` array. If a client library drops those top-level fields, call
 
 ## MCP protocol
 
-- Server entrypoint: `codex-control-plane-mcp` (or `python -m codex_control_plane_mcp.server`)
-- Hook installer entrypoint: `codex-control-plane-mcp-hooks`
-- Admin helper entrypoint: `codex-control-plane-mcp-admin`
-- Worker entrypoint: `codex-control-plane-mcp-worker`
+The server and its helpers run on Node.js 24.2 or newer. In a built checkout,
+run these commands from `control-plane/`. The installed commands use the same
+entrypoints.
+
+| Installed command | Built checkout |
+| --- | --- |
+| `codex-control-plane-mcp` | `node dist/server.js` |
+| `codex-control-plane-mcp-hooks` | `node dist/hook_installer.js` |
+| `codex-control-plane-mcp-admin` | `node dist/admin.js` |
+| `codex-control-plane-mcp-worker` | `node dist/worker.js` |
+| `codex-control-plane-mcp-local` | `node dist/local_cli.js` |
+
+Only the server entrypoint speaks MCP:
+
 - Transport: MCP JSON-RPC over stdio
 - `stdout`: JSON-RPC frames only
 - Diagnostics/logs: file-only, default `logs/server.log`
@@ -113,6 +123,11 @@ count and hash. Runtime and turn token usage is coarse. Raw audit data is only
 available through `codex_get_diagnostic_logs(include_payload=true)`, and that
 payload is still secret-redacted.
 
+In a project-bound deployment, a turn's recorded project ID and root must
+still match the current grant. A newer turn on the same thread does not change
+the older turn's ownership. This applies to recovered history, pending
+interactions, workflow plans and diagnostic evidence, including raw audits.
+
 ## Write policy
 
 Unless permission inheritance is enabled, server-level default write policy is
@@ -163,8 +178,15 @@ operations:
   leases.
 
 In `client` mode, `codex_submit_task` creates a durable operation and returns a
-fast ACK. `codex_get_operation_status` remains passive and does not call
-`_schedule_recoverable_operations`.
+fast ACK. `codex_get_operation_status` remains passive and does not schedule
+recoverable work.
+
+Worker commands persist in SQLite. In `client` mode,
+`codex_answer_pending_interaction` rejects sensitive payloads and requests
+with secret questions before queueing, including `raw_response`. Only the
+process holding the live interaction can take a secret answer directly.
+The local `reply` command also uses the queue. Do not put credentials into
+ordinary answers or command-line arguments.
 
 The worker uses these limits:
 
@@ -183,8 +205,10 @@ The worker uses these limits:
 - `estimated_cost_class`: `light`, `normal`, or `heavy`.
 
 If a write turn uses `workspace-write` or `danger-full-access` without
-`resource_keys`, the worker takes a broad `project:<cwd>:write` lock. With
-disjoint `resource_keys`, write turns in one project may run in parallel.
+`resource_keys`, the worker takes a broad project write lock that conflicts
+with all scoped writes in that project. With disjoint `resource_keys`,
+Codex write turns in one project may run in parallel. Pi writes take a broad
+lock even when resource keys are supplied.
 
 Operation status adds:
 
@@ -218,22 +242,26 @@ clients should read `stalenessMeaning`; a stale operation row is not enough to
 declare a stalled turn without `turnFreshness` and `workerFreshness` evidence.
 
 Worker control commands run on a separate command lane from turn scheduling.
-`codex_get_worker_command_status` is a bounded SQLite read. By default it
-returns a compact command envelope; request the full result only with
-`include_result=true` and a bounded `max_result_chars`.
+`codex_get_worker_command_status` is a bounded SQLite read. Pass
+`include_result=false` for the command envelope alone. Otherwise the result
+is included subject to `max_result_chars`.
 
 ## External live-test client
 
-The repository includes `scripts/external_mcp_client.py` for local development
-and release checks. It is not a public MCP tool. It is a standalone client that
-talks to this server over the standard MCP protocol.
+The [external client](EXTERNAL_MCP_CLIENT.md) is a checkout-only development
+helper, not a public MCP tool or part of the runtime package. It talks to the
+built server over the standard MCP protocol.
 
-The daemon mode keeps one MCP stdio subprocess alive:
+The daemon keeps one MCP stdio subprocess alive. For an authorized live
+check with a configured worker and disposable sandbox projects, run from
+`control-plane/`:
 
 ```powershell
-python .\scripts\external_mcp_client.py daemon-start
-python .\scripts\external_mcp_client.py daemon-restart-mcp --reason after_code_change
-python .\scripts\external_mcp_client.py run-live-test --scenario baseline --archive-report
+node dist/scripts/external_mcp_client.js daemon-start
+corepack pnpm run build
+node dist/scripts/external_mcp_client.js daemon-restart-mcp --reason after_code_change
+node dist/scripts/external_mcp_client.js run-live-test --scenario baseline --archive-report
+node dist/scripts/external_mcp_client.js daemon-stop
 ```
 
 `daemon-restart-mcp` restarts only the MCP subprocess owned by the external
@@ -241,7 +269,8 @@ client. It does not restart Codex Desktop and does not restart the central
 worker. If a code change affects worker execution, restart the worker separately
 before running live scenarios.
 
-Live scenarios are regular MCP client flows:
+Live scenarios are regular MCP client flows. Some submit real model requests
+or change files; `full` runs every scenario:
 
 - `baseline`
 - `read`

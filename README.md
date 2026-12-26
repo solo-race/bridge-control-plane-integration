@@ -10,22 +10,27 @@ keeps the two implementations and their responsibilities separate.
 | Module | Responsibility | License |
 | --- | --- | --- |
 | [Bridge](bridge/README.md) · TypeScript | CLI routing, repository access, task scope, evidence and review | [MIT](bridge/LICENSE) |
-| [Control plane](control-plane/README.md) · Python | Codex and Pi sessions, scheduling, results and worker state | [Apache-2.0](control-plane/LICENSE) |
+| [Control plane](control-plane/README.md) · TypeScript | Codex and Pi sessions, scheduling, results and worker state | [Apache-2.0](control-plane/LICENSE) |
 
 See the [workspace license notice](LICENSE) for the original upstreams and attribution.
 
 ## Start from a checkout
 
-You need Git, Node.js 24 with Corepack, Python 3.11+ and uv. Run these commands
-from the workspace root. The locked dependencies are installed into the root
-`node_modules/` and `.venv/`, and Bridge builds into `bridge/dist/`.
+Install Git and Node.js **24.2 or later** with Corepack (a current Node 24
+LTS release is recommended). Clone this repository and run the following
+from the workspace root. Corepack uses the pinned pnpm 12.10.1; one install
+and one lockfile cover both modules.
 
 ```bash
 corepack pnpm install --frozen-lockfile
-uv sync --locked --package codex-control-plane-mcp --extra dev
+corepack pnpm --dir control-plane run build
 corepack pnpm --dir bridge run build
 ./gpt-repo --help
 ```
+
+The launcher uses `bridge/dist/` and `control-plane/dist/`. Both run on Node;
+the control plane uses built-in SQLite. Rebuild the affected module after
+changing its TypeScript. [Upgrading an existing installation?](docs/cli.md#migration)
 
 From another worktree, use `/path/to/codex-workspace/gpt-repo` in place of
 `gpt-repo`. To run the examples by name, use `export PATH="$PWD:$PATH"`
@@ -69,15 +74,16 @@ Run the module checks from the workspace root:
 corepack pnpm --dir bridge run typecheck
 corepack pnpm --dir bridge run lint
 corepack pnpm --dir bridge test --maxWorkers=3 --testTimeout=30000
-uv run --locked --package codex-control-plane-mcp --extra dev python -m pytest -q control-plane/tests
-uv run --locked --package codex-control-plane-mcp --extra dev python control-plane/scripts/mcp_live_smoke.py --scenario protocol
-uv build --package codex-control-plane-mcp --out-dir control-plane/dist
+corepack pnpm --dir control-plane run typecheck
+corepack pnpm --dir control-plane run lint
+corepack pnpm --dir control-plane test --maxWorkers=3 --testTimeout=30000
+corepack pnpm --dir control-plane run smoke
 ```
 
 ## Releases
 
 Keep this combined history private. Follow the [control-plane release checklist](control-plane/docs/RELEASE_CHECKLIST.md)
-for a public source snapshot. The workspace PyPI workflow publishes only
-`control-plane/dist/` on a published GitHub release tagged `control-plane-v*`
-or by manual dispatch. MCP Registry publication is manual. Neither workflow
-publishes Bridge.
+for a public source snapshot. [CI](.github/workflows/ci.yml) builds and verifies
+the private control-plane package as an npm-format `control-plane.tgz` artifact.
+CI does not publish either module to a registry. MCP Registry publication is
+a separate manual step.
