@@ -1,12 +1,13 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { worker_active_turns_snapshot } from "./active_work.js";
 import { isObject, json_loads_dict, optional_string, staleness_seconds, type Payload } from "./common.js";
 import {
   operation_summary_to_tool, prompt_submission_summary_to_tool, timeline_entry,
   tracked_turn_summary_to_tool, workflow_summary_to_tool,
 } from "./diagnostic_payloads.js";
 import { check, redact_payload } from "./diagnostics.js";
+import { DiagnosticScope } from "./diagnostic_scope.js";
+import { invalid_argument } from "./errors.js";
 import { operation_request_from_row, pending_interaction_summary, turn_status_has_trusted_terminal_evidence } from "./operation_payloads.js";
 import { OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_TERMINAL_STATUSES } from "./statuses.js";
 import type { ToolService } from "./tools.js";
@@ -50,17 +51,29 @@ export function uses_tracked_turns(row: Payload): boolean {
 }
 
 export class DiagnosticEvidence {
-  constructor(readonly ctx: ToolService) {}
+  protected readonly scope: DiagnosticScope;
+
+  constructor(readonly ctx: ToolService) {
+    this.scope = new DiagnosticScope(ctx);
+  }
 
   diagnostic_context(args: Payload): DiagnosticContext {
     const { storage } = this.ctx;
     let operationId = optional_string(args.operation_id);
     let operation = operationId ? storage.get_operation(operationId) : null;
-    const workflowId = optional_string(args.workflow_id) || optional_string(operation?.workflow_id);
-    const workflow = workflowId ? storage.get_workflow(workflowId) : null;
+    const requestedWorkflow = optional_string(args.workflow_id);
+    let workflowId = requestedWorkflow || optional_string(operation?.workflow_id);
+    let workflow = workflowId ? storage.get_workflow(workflowId) : null;
+    if (workflow && !this.scope.workflow(workflow)) {
+      if (requestedWorkflow) throw invalid_argument("The recorded project binding is no longer valid.");
+      // An accessible operation can outlive the workflow it was linked to.
+      // Omit that correlation rather than treating the link as authority.
+      workflowId = workflow = null;
+    }
     const turnId = optional_string(args.turn_id) || optional_string(operation?.turn_id)
       || optional_string(workflow?.execution_turn_id) || optional_string(workflow?.plan_turn_id);
-    const trackedTurn = turnId ? storage.get_tracked_turn(turnId) : null;
+    const receipt = turnId ? storage.get_tracked_turn(turnId) : null;
+    const trackedTurn = receipt && this.scope.recorded(receipt) ? receipt : null;
     const threadId = optional_string(args.thread_id) || optional_string(operation?.thread_id)
       || optional_string(workflow?.thread_id) || optional_string(trackedTurn?.thread_id);
     if (workflow && !operationId) {
@@ -68,12 +81,18 @@ export class DiagnosticEvidence {
         || optional_string(workflow.plan_operation_id);
       if (operationId) operation = storage.get_operation(operationId);
     }
-    const operations = workflowId ? storage.list_operations_for_workflow(workflowId, { limit: 20 })
+    if (this.scope.bound) {
+      if ((operation && !this.scope.recorded(operation)) || (optional_string(args.turn_id) && !trackedTurn)) {
+        throw invalid_argument("The recorded project binding is no longer valid.");
+      }
+      if (threadId && optional_string(args.thread_id)) this.ctx.catalog.require_bound_thread(threadId);
+    }
+    const operations = workflowId ? storage.list_operations_for_workflow(workflowId, { limit: 20 }).filter(row => this.scope.recorded(row))
       : operation ? [operation] : [];
     const promptSubmissions = storage.list_prompt_submissions({
       operation_id: operationId, workflow_id: operationId ? null : workflowId,
       thread_id: operationId || workflowId ? null : threadId, turn_id: operationId || workflowId ? null : turnId, limit: 20,
-    });
+    }).filter(row => this.scope.recorded(row));
     return {
       operationId, workflowId, threadId, turnId, actionId: optional_string(args.action_id), commandId: optional_string(args.command_id),
       operation, workflow, operations, promptSubmissions, trackedTurn,
@@ -82,19 +101,19 @@ export class DiagnosticEvidence {
 
   pending_interactions_for_diagnostics(context: DiagnosticContext, { limit }: { limit: number }): Payload[] {
     const { threadId: thread_id, turnId: turn_id } = context;
-    return thread_id || turn_id
-      ? this.ctx.lifecycle.pending_interactions_for_context({ thread_id, turn_id, status: "pending", limit })
-      : this.ctx.storage.list_pending_interactions({ status: "pending", limit }).map(pending_interaction_summary);
+    const filter = { thread_id, turn_id, status: "pending", limit };
+    return thread_id || turn_id ? this.ctx.lifecycle.pending_interactions_for_context(filter)
+      : this.ctx.lifecycle.visible_interactions(filter).map(pending_interaction_summary);
   }
 
   active_turns_snapshot(app_status: Payload): Payload[] {
     const { storage } = this.ctx;
-    if (app_status.workerManaged) return redact_payload(worker_active_turns_snapshot(storage).activeTurns as Payload[]);
     const active: Payload[] = (app_status.activeTurns || []).filter(isObject);
     const rows = redact_payload(active);
+    if (app_status.workerManaged) return rows;
     const seen = new Set(active.map(turnId));
     for (const turn of storage.get_running_tracked_turns()) {
-      if (seen.has(turn.turn_id)) continue;
+      if (seen.has(turn.turn_id) || !this.scope.recorded(turn)) continue;
       seen.add(turn.turn_id);
       rows.push({
         threadId: turn.thread_id, turnId: turn.turn_id, status: turn.status, updatedAt: turn.updated_at,
@@ -137,29 +156,26 @@ export class DiagnosticEvidence {
     });
   }
 
-  progress_journal_snapshot(context: DiagnosticContext, { limit }: { limit: number }): Payload {
+  progress_journal_snapshot(context: DiagnosticContext, rows: Payload[], count: number): Payload {
     const { storage } = this.ctx;
-    const { turnId: turn_id, threadId: thread_id } = context;
-    const rows = storage.list_tracked_turn_progress_events({ thread_id: turn_id ? null : thread_id, turn_id, limit });
+    const { turnId: turn_id } = context;
     const events = rows.map(row => progress_event_to_tool(row, 1000));
-    const summary: Payload = turn_id
-      ? turn_progress_status_fields(storage, turn_id, { progress_events: Math.min(limit, 100), progress_max_chars: 1000 })
-      : {
-        progressEventCount: storage.count_tracked_turn_progress_events({ thread_id }),
-        latestProgressAt: rows.at(-1)?.created_at ?? null, warnings: events.filter(event => event.category === "warning").slice(-10),
-      };
+    // The tracker aggregates by turn ID alone. If a receipt excludes even one
+    // event (e.g. a mismatched thread), summarize only the visible page.
+    const summary = turn_id && (!this.scope.bound || (context.trackedTurn && storage.count_tracked_turn_progress_events({ turn_id }) === count))
+      ? turn_progress_status_fields(storage, turn_id, { progress_events: Math.min(rows.length, 100), progress_max_chars: 1000 }) : null;
     return redact_payload({
-      returnedEventCount: rows.length, events, eventCount: summary.progressEventCount ?? rows.length,
-      latestProgressAt: summary.latestProgressAt ?? null, tokenUsage: summary.tokenUsage ?? null,
-      modelReroutes: summary.modelReroutes || [], warnings: summary.warnings || [],
+      returnedEventCount: rows.length, events, eventCount: count, latestProgressAt: rows.at(-1)?.created_at ?? null,
+      tokenUsage: summary?.tokenUsage ?? null, modelReroutes: summary?.modelReroutes ?? [],
+      warnings: summary?.warnings ?? events.filter(event => event.category === "warning").slice(-10),
     });
   }
 
-  diagnostic_timeline({ context, app_events, pending_interactions, limit }: {
-    context: DiagnosticContext; app_events: Payload[]; pending_interactions: Payload[]; limit: number;
+  diagnostic_timeline({ context, app_events, pending_interactions, progress_rows, limit }: {
+    context: DiagnosticContext; app_events: Payload[]; pending_interactions: Payload[]; progress_rows: Payload[]; limit: number;
   }): Payload[] {
     const { storage } = this.ctx;
-    const { operation, workflow, trackedTurn, promptSubmissions, threadId, turnId } = context;
+    const { operation, workflow, trackedTurn, promptSubmissions } = context;
     const scope = { operation_id: context.operationId, workflow_id: context.workflowId };
     const entries: Payload[] = [];
     if (operation) {
@@ -185,9 +201,7 @@ export class DiagnosticEvidence {
         details: { status: trackedTurn.status, lastError: visible_turn_last_error(trackedTurn) },
       }));
     }
-    for (const progress of storage.list_tracked_turn_progress_events({
-      thread_id: turnId ? null : threadId, turn_id: turnId, limit: Math.min(limit, 100),
-    })) {
+    for (const progress of progress_rows) {
       const { text, metadata } = progress_event_to_tool(progress, 1000);
       entries.push(timeline_entry(progress.created_at, "turn_progress", progress.category || progress.event_type || "progress", {
         ...scope, thread_id: progress.thread_id, turn_id: progress.turn_id,
@@ -340,7 +354,8 @@ export class DiagnosticEvidence {
     }
     return this.ctx.storage.all(`SELECT operations.* FROM codex_operations operations
       ${premature ? "LEFT JOIN tracked_turns turns ON turns.turn_id = operations.turn_id" : ""}
-      WHERE ${clauses.join(" AND ")} ORDER BY operations.updated_at DESC LIMIT ?`, [...params, limit]).filter(uses_tracked_turns);
+      WHERE ${clauses.join(" AND ")} ORDER BY operations.updated_at DESC LIMIT ?`, [...params, limit])
+      .filter(row => uses_tracked_turns(row) && this.scope.recorded(row));
   }
 
   terminal_reconcile_stuck_checks({ operation }: DiagnosticContext): Payload[] {

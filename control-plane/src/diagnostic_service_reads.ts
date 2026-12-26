@@ -81,18 +81,26 @@ export class DiagnosticReads extends DiagnosticEvidence {
     if (Array.isArray(app.recentEvents)) {
       // Raw event parameters can include prompt text, file contents or command
       // output. They belong only in explicit, redacted audit log requests.
-      app.recentEvents = app.recentEvents.map(({ method, params }: Payload) => ({
+      app.recentEvents = this.scope.events(app.recentEvents.map(({ method, params }: Payload) => ({
         method, params: { threadId: params?.threadId ?? params?.thread?.id ?? null, turnId: params?.turnId ?? params?.turn?.id ?? null },
-      }));
+      })));
     }
     const pending = this.pending_interactions_for_diagnostics(context, { limit: health ? 20 : 50 });
-    const workflows = workflow ? [workflow] : scoped || health ? [] : storage.list_workflows({ limit: 20 });
-    const events = storage.list_app_server_events({
+    if (this.scope.bound) {
+      app.activeTurns = this.scope.events(app.activeTurns || []);
+      if ("activeTurnCount" in app) app.activeTurnCount = app.activeTurns.length;
+      if ("workerDerivedActiveTurns" in app) app.workerDerivedActiveTurns = app.activeTurns;
+      if ("pendingInteractions" in app) app.pendingInteractions = pending;
+      if ("lastError" in app) app.lastError = null; // Process-level errors have no project receipt.
+    }
+    const workflows = workflow ? [workflow] : scoped || health ? [] : storage.list_workflows({ limit: 20 })
+      .filter(row => this.scope.workflow(row));
+    const events = this.scope.app_events({
       thread_id: threadId, turn_id: turnId, since: since_iso(sinceMinutes), limit: event_limit,
     }).map(row => event_to_tool(row, { include_payload: false }));
     const stale = filter_operations_for_context(context, storage.list_stale_operations({
       stale_before: since_iso(staleAfterMinutes), limit: 50,
-    })).slice(0, 20);
+    })).filter(row => this.scope.recorded(row)).slice(0, 20);
     const premature = this.premature_terminal_operations({ context, limit: 20 });
     const log_path = diagnostic_log_path();
     const hook = runtime.hook_history_snapshot();
@@ -115,7 +123,7 @@ export class DiagnosticReads extends DiagnosticEvidence {
     const { operationId, workflowId, threadId, turnId } = context;
     const activeTurns = this.active_turns_snapshot(app);
     const recentErrors = (args.include_recent_errors ?? true) ? recent_error_events(events).slice(0, max_errors) : [];
-    const historical = scoped ? [] : storage.list_workflows({ limit: 50 });
+    const historical = scoped ? [] : storage.list_workflows({ limit: 50 }).filter(row => this.scope.workflow(row));
     const recommendations = recommended_actions_from_checks(checks);
     const scopedStale = scoped ? stale : [];
     if (scopedStale.length) recommendations.unshift("recover_stale_operations");
@@ -175,19 +183,22 @@ export class DiagnosticReads extends DiagnosticEvidence {
     const { operationId, workflowId, threadId, turnId, actionId, commandId, workflow } = context;
     checks.push(...this.terminal_reconcile_stuck_checks(context));
     const correlation = this.diagnostic_correlation(context);
-    const progressJournal = this.progress_journal_snapshot(context, { limit: event_limit });
+    const timeline_events = (args.include_timeline ?? true) ? Math.min(timeline_limit, 100) : 0;
+    const progress = this.scope.progress({ thread_id: threadId, turn_id: turnId, limit: Math.max(timeline_events, event_limit) });
+    const progressJournal = this.progress_journal_snapshot(context, progress.rows.slice(-event_limit), progress.count);
     let workflowObservation = null;
     if (workflow) {
       try {
-        workflowObservation = this.ctx.workflows.workflow_status_payload(workflow, {
+        const status = this.ctx.workflows.workflow_status_payload(workflow, {
           last_messages: 5, message_max_chars: 8000, include_events: false, read_only: true,
-        }).workflowObservation ?? null;
+        });
+        workflowObservation = status.workflowObservation ?? null;
       } catch (error) {
         workflowObservation = { available: false, error: redact_text(error instanceof Error ? error.message : error, { max_chars: 500 }) };
       }
     }
-    const timeline = (args.include_timeline ?? true) ? this.diagnostic_timeline({
-      context, app_events: events, pending_interactions: pending, limit: timeline_limit,
+    const timeline = timeline_events ? this.diagnostic_timeline({
+      context, app_events: events, pending_interactions: pending, progress_rows: progress.rows.slice(-timeline_events), limit: timeline_limit,
     }) : [];
     const result: Payload = {
       ok: true, collectedAt: now_iso(), overallStatus: overall_status(checks), checks, scopedFindings: checks, backgroundFindings: [],
@@ -228,6 +239,7 @@ export class DiagnosticReads extends DiagnosticEvidence {
     const source = String(args.source || "all");
     const workflowId = optional_string(args.workflow_id);
     const workflow = workflowId ? storage.get_workflow(workflowId) : null;
+    if (workflow) this.ctx.workflows.require_binding(workflow);
     const threadId = optional_string(args.thread_id) || optional_string(workflow?.thread_id);
     const turnId = optional_string(args.turn_id) || optional_string(workflow?.execution_turn_id) || optional_string(workflow?.plan_turn_id);
     const limit = bounded_int(args.limit ?? 100, 1, 1000);
@@ -236,9 +248,11 @@ export class DiagnosticReads extends DiagnosticEvidence {
     const severity = optional_string(args.severity);
     const processGeneration = args.process_generation == null || args.process_generation === "" ? null
       : bounded_int(args.process_generation, Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
-    const logs = source === "all" || source === "mcp_log"
+    // Unlike structured events, free-form process logs have no durable
+    // project attribution. Redacting tokens alone cannot establish scope.
+    const logs = !this.scope.bound && (source === "all" || source === "mcp_log")
       ? read_log_files(diagnostic_log_path(), { limit, severity, max_line_chars }) : [];
-    const events = source === "all" || source === "app_server_events" ? storage.list_app_server_events({
+    const events = source === "all" || source === "app_server_events" ? this.scope.app_events({
       thread_id: threadId, turn_id: turnId, process_generation: processGeneration, since, limit,
     }).map(row => event_to_tool(row, { include_payload: args.include_payload === true, max_payload_chars: max_line_chars })) : [];
     return {

@@ -70,7 +70,7 @@ export class DiagnosticService extends DiagnosticReads {
         const olderThanDays = bounded_int(args.older_than_days ?? 30, 1, 3650);
         return {
           dryRun: dry_run, olderThanDays,
-          ...storage.cleanup_prompt_submissions({ older_than: since_iso(olderThanDays * 1440), dry_run }),
+          ...this.scope.cleanup_prompts(since_iso(olderThanDays * 1440), dry_run),
         };
       }
       case "recover_stale_operations":
@@ -89,10 +89,7 @@ export class DiagnosticService extends DiagnosticReads {
 
     if (dry_run) return { wouldRun: true, action, message: "Dry run only; no repair action was executed." };
     if (action === "expire_stale_pending_interactions") {
-      const now = now_iso();
-      return { expiredInteractions: storage.expire_pending_interactions({
-        expires_before: now, resolved_at: now, reason: "Expired by codex_repair_issue.",
-      }) };
+      return { expiredInteractions: this.scope.close_interactions("expired", now_iso(), "Expired by codex_repair_issue.") };
     }
     if (action === "validate_paths_and_config") return this.codex_collect_diagnostics({ include_logs: false });
     // Client-mode repairs must target the central worker, not a second app-server
@@ -113,7 +110,7 @@ export class DiagnosticService extends DiagnosticReads {
   }
 
   private recover_stale_operations(args: Payload, { dry_run }: RepairOptions): Payload {
-    const { storage, operations, config, catalog } = this.ctx;
+    const { storage, operations } = this.ctx;
     const target = Object.entries(scope(args)).map(([key, value]) => [key, optional_string(value)] as const);
     const filter = {
       stale_before: since_iso(bounded_int(args.stale_after_minutes ?? 30, 1, 10080)),
@@ -130,7 +127,7 @@ export class DiagnosticService extends DiagnosticReads {
         const row = storage.get_operation(operation_id);
         if (!row || target.some(([key, id]) => id && row[key] !== id)) continue;
         if (!uses_tracked_turns(row) || operations.operation_config_mismatch(row)) continue;
-        if (config.bound_projects !== null) catalog.require_recorded_project(row.project_id, row.cwd);
+        if (!this.scope.recorded(row)) continue;
         matchedOperationIds.push(operation_id);
         if (!dry_run) {
           const result = storage.recover_stale_operations({ ...filter, operation_id, dry_run });
@@ -259,7 +256,8 @@ export class DiagnosticService extends DiagnosticReads {
     // Never broaden a targeted repair to other operations (or all pending
     // approvals) when a particular ID has no matching active record.
     const candidates = ops.filter(row => (!requestedThread || row.thread_id === requestedThread)
-      && (!requestedTurn || row.turn_id === requestedTurn) && operation_request_from_row(row).runner !== "pi_rpc");
+      && (!requestedTurn || row.turn_id === requestedTurn) && operation_request_from_row(row).runner !== "pi_rpc"
+      && this.scope.recorded(row));
     const thread_id = requestedThread || optional_string(workflow?.thread_id) || optional_string(operation?.thread_id);
     const workflowId = requestedWorkflow || optional_string(operation?.workflow_id);
     const target = new Set<string>();
@@ -272,7 +270,8 @@ export class DiagnosticService extends DiagnosticReads {
       for (const row of candidates) if (row.turn_id) target.add(row.turn_id);
     }
     const turns = storage.get_running_tracked_turns().filter(row =>
-      (!thread_id || thread_id === row.thread_id) && (target.size ? target.has(row.turn_id) : !(operation_id || workflowId)));
+      (!thread_id || thread_id === row.thread_id) && (target.size ? target.has(row.turn_id) : !(operation_id || workflowId))
+      && this.scope.recorded(row));
     const operationIds = candidates.filter(row => OPERATION_ACTIVE_STATUSES.has(row.status)).map(row => row.operation_id as string);
     const turnIds = turns.map(row => row.turn_id as string);
     const preview = { dryRun: dry_run, appServerRunning: running, requiresForce: running, operationIds, turnIds, workflowId };
@@ -290,14 +289,14 @@ export class DiagnosticService extends DiagnosticReads {
     for (const id of turnIds) storage.update_tracked_turn_status(id, { ...fields, status: "unknown_after_app_server_exit" });
     let markedWorkflowId = null;
     const selected = workflowId && storage.get_workflow(workflowId);
-    if (selected && !["completed", "failed", "orphaned_after_app_server_exit"].includes(selected.status)) {
+    if (selected && this.scope.workflow(selected) && !["completed", "failed", "orphaned_after_app_server_exit"].includes(selected.status)) {
       const status = "orphaned_after_app_server_exit";
       storage.update_workflow(selected.workflow_id, { ...fields, phase: status, status });
       markedWorkflowId = selected.workflow_id;
     }
-    const orphanedInteractions = !scoped && !target.size ? storage.mark_pending_interactions_orphaned({
-      process_generation: app.processGeneration == null ? null : Number(app.processGeneration), reason, resolved_at: now,
-    }) : 0;
+    const orphanedInteractions = !scoped && !target.size ? this.scope.close_interactions(
+      "orphaned_after_app_server_exit", now, reason, app.processGeneration == null ? null : Number(app.processGeneration),
+    ) : 0;
     return {
       ...preview, markedOperationIds: operationIds, markedTurnIds: turnIds, markedWorkflowId, orphanedInteractions,
       changed: !!(operationIds.length || turnIds.length || markedWorkflowId || orphanedInteractions),

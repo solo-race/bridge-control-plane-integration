@@ -19,16 +19,7 @@ export function source_workflow(ctx: ToolService, args: Payload): Payload {
   const workflow_id = required_string(args, "workflow_id");
   const row = ctx.storage.get_workflow(workflow_id);
   if (!row) throw invalid_argument("Codex workflow was not found.", { workflow_id });
-  if (ctx.config.bound_projects !== null) {
-    const project = ctx.catalog.require_bound_project(row.project_id);
-    if (row.thread_id) ctx.catalog.require_bound_thread(row.thread_id, project.project_id, project.path);
-    for (const id of new Set([row.plan_operation_id, row.execution_operation_id, row.review_operation_id, row.current_operation_id])) {
-      if (!id) continue;
-      const operation = ctx.storage.get_operation(id);
-      if (operation?.project_id !== project.project_id) throw invalid_argument("Workflow operation does not match its project.");
-      ctx.catalog.require_recorded_project(operation.project_id, operation.cwd);
-    }
-  }
+  ctx.workflows.require_binding(row);
   return row;
 }
 
