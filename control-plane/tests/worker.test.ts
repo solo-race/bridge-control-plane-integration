@@ -107,12 +107,29 @@ it("serializes broad writes and overlapping resource keys and lets disjoint writ
   };
   lock(add("broad", {}, write));
   expect(worker.can_start_operation(add("also", {}, write)).reason).toBe("resource_lock_conflict");
+  expect(worker.can_start_operation(add("scoped", {}, write, ["one"])).reason).toBe("resource_lock_conflict");
+  expect(worker.can_start_operation(add("read", {}, { sandbox: "read-only" })).allowed).toBe(true);
   storage.release_resource_locks_for_operation("broad");
   lock(add("file", {}, write, ["one", "./one"]));
+  expect(worker.can_start_operation(add("unscoped", {}, write)).reason).toBe("resource_lock_conflict");
   expect(storage.list_resource_locks({ operation_id: "file" })).toHaveLength(1);
   expect(worker.can_start_operation(add("same", {}, write, ["one"])).reason).toBe("resource_lock_conflict");
   lock(add("other", {}, write, ["two"]));
   expect(worker.can_start_operation(add("safe", {}, { sandbox: "read-only" }, ["one"])).allowed).toBe(true);
+});
+
+it("compares write-lock owners by exact project identity, including a missing project ID", () => {
+  const { worker, add, storage } = setup();
+  const write = { sandbox: "workspace-write" };
+  const broad = add("broad", { project_id: "repo:a" }, write);
+  storage.replace_resource_locks_for_operation({ operation_id: "broad", locks: worker.can_start_operation(broad).locks });
+  expect(worker.can_start_operation(add("other", { project_id: "repo" }, write)).allowed).toBe(true);
+  expect(worker.can_start_operation(add("other-file", { project_id: "repo" }, write, ["file"])).allowed).toBe(true);
+  const fields = { project_id: null, cwd: "/work/repo" };
+  const scoped = add("file", fields, write, ["one"]);
+  storage.replace_resource_locks_for_operation({ operation_id: "file", locks: worker.can_start_operation(scoped).locks });
+  expect(worker.can_start_operation(add("same", fields, write)).reason).toBe("resource_lock_conflict");
+  expect(worker.can_start_operation(add("different", { ...fields, cwd: "/work/other" }, write)).allowed).toBe(true);
 });
 
 it("blocks Pi writes across all resource hints without matching unrelated colon-prefixed project IDs", () => {

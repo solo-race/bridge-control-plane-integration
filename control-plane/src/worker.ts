@@ -304,19 +304,18 @@ export class CentralWorker {
     const existing = storage.list_resource_locks({ limit: -1 }).filter(row => row.operation_id !== operation.operation_id);
     const keys = new Set(locks.map(lock => lock.lock_key));
     if (existing.some(row => keys.has(row.lock_key))) return deny("resource_lock_conflict");
-    // Pi can write beyond a resource hint. Project IDs can contain ":"; do
-    // not infer project equality by splitting or prefix-matching lock keys.
-    const piKey = `pi-project:${projectKey}:write`;
-    if (keys.has(piKey) && existing.some(row => row.lock_key === `project:${projectKey}:write`
-      || (row.project_id === operation.project_id && row.lock_key.startsWith("resource:")))) {
+    // A project-wide lock (including Pi) overlaps every write in that
+    // project, in either acquisition order. IDs and paths can contain ":".
+    const broad = new Set([`project:${projectKey}:write`, `pi-project:${projectKey}:write`]);
+    if (locks.some(lock => lock.lock_key.endsWith(":write")) && existing.some(row => broad.has(row.lock_key))) {
       return deny("resource_lock_conflict");
     }
-    if (existing.some(row => row.lock_key === piKey) && locks.some(lock => lock.lock_key.endsWith(":write"))) {
-      return deny("resource_lock_conflict");
-    }
-    if (keys.has(`project:${projectKey}:write`) && existing.filter(row => row.lock_key.startsWith(`project:${projectKey}:`)
-      && row.lock_key.endsWith(":write")).length >= config.max_active_write_turns_per_project) {
-      return deny("write_project_slot_limit");
+    if (locks.some(lock => broad.has(lock.lock_key))) {
+      for (const row of existing) {
+        if (!row.lock_key.startsWith("resource:")) continue;
+        const owner = row.project_id || project_key(storage.get_operation(row.operation_id) ?? {});
+        if (owner === projectKey) return deny("resource_lock_conflict");
+      }
     }
     return {
       allowed: true, reason: null, locks,
