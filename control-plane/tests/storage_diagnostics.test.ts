@@ -52,13 +52,14 @@ it("expires and orphans only pending interactions in the selected process genera
   store.upsert_pending_interaction({ ...pending, interaction_id: "d", process_generation: null });
   expect(store.expire_pending_interactions({ expires_before: "t2", resolved_at: "t3", reason: "time" })).toBe(1);
   const orphan = { process_generation: 2, reason: "exit", resolved_at: "t4" };
-  expect(store.mark_pending_interactions_orphaned(orphan)).toBe(2);
+  expect(store.mark_pending_interactions_orphaned(orphan)).toBe(1);
   expect(store.mark_pending_interactions_orphaned(orphan)).toBe(0);
   expect(store.get_pending_interaction("b")).toMatchObject({ status: "expired", last_error: "time" });
   expect(store.list_pending_interaction_events("a")).toHaveLength(1);
+  expect(store.list_pending_interaction_events("d")).toEqual([]);
+  expect(store.list_pending_interactions({ status: "pending" }).map(row => row.interaction_id).sort()).toEqual(["c", "d"]);
+  expect(store.mark_pending_interactions_orphaned({ ...orphan, process_generation: null })).toBe(2);
   expect(store.list_pending_interaction_events("d")[0]).toMatchObject({ event_type: "orphaned" });
-  expect(store.list_pending_interactions({ status: "pending" }).map(row => row.interaction_id)).toEqual(["c"]);
-  expect(store.mark_pending_interactions_orphaned({ ...orphan, process_generation: null })).toBe(1);
 });
 
 it("persists diagnostic evidence, repair effects and counted versus observation-only guidance", () => {

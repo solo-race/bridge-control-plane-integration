@@ -16,11 +16,11 @@ beforeEach(() => {
     writeFileSync(join(root, "codex.cmd"), `@echo off\n"${process.execPath}" "${executable}" %*\n`);
     executable = join(root, "codex.cmd");
   }
-  storage = new McpStorage(":memory:");
   config = new ServerConfig({
     projects_root: root, state_db_path: join(root, "state.sqlite"), codex_home: join(root, ".codex"),
     codex_binary_path: executable, approval_response_timeout_seconds: 2,
   });
+  storage = new McpStorage(config.state_db_path);
   config.bind_projects({ project: root });
   client = new CodexAppServerClient(config, storage);
 });
@@ -135,6 +135,81 @@ it("rejects a busy restart, force-orphans live interactions and ignores stale-ge
   expect(storage.get_tracked_turn(turn.id)?.status).toBe("unknown_after_app_server_exit");
   expect(() => client.interactions.answer(interactionId, { answers: {} }, { current_process_generation: 2 })).toThrow("no longer answerable");
   expect(await client.restart({ ...options, start_after_restart: false })).toMatchObject({ restarted: true, started: false, afterPid: null });
+});
+
+it("scopes live work and exit cleanup to one app server sharing the same database", async () => {
+  config.approval_response_timeout_seconds = 30;
+  const peerStorage = new McpStorage(config.state_db_path);
+  const peer = new CodexAppServerClient(config, peerStorage);
+  try {
+    await Promise.all([client.start(), peer.start()]);
+    // The fixture derives turn IDs from request IDs. Advance one independently.
+    await peer.model_list();
+    const first = await start_turn("ask");
+    const second = await peer.turn_start({
+      ...overrides, thread_id: "thread", chat_id: "chat", cwd: root, effort: "high", summary: "auto",
+      input_items: [{ type: "text", text: "ask" }],
+    });
+    await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(2));
+    const [own] = storage.list_pending_interactions({ turn_id: first.turn.id });
+    const [other] = storage.list_pending_interactions({ turn_id: second.turn.id });
+    await client.stop();
+    expect(storage.get_tracked_turn(first.turn.id)?.status).toBe("unknown_after_app_server_exit");
+    expect(storage.get_pending_interaction(own.interaction_id)?.status).toBe("orphaned_after_app_server_exit");
+    expect(storage.get_tracked_turn(second.turn.id)?.status).toBe("waiting_for_user_input");
+    expect(storage.get_pending_interaction(other.interaction_id)?.status).toBe("pending");
+    expect(first._processGeneration).not.toBe(second._processGeneration);
+    expect(client.has_active_work()).toBe(false);
+    expect(peer.has_active_work()).toBe(true);
+    await client.restart({ start_after_restart: true, timeout_seconds: 5 });
+    expect(client.status_snapshot()).toMatchObject({ activeTurns: [], pendingInteractions: [] });
+    expect(client.process_generation).toBeGreaterThan(Math.max(first._processGeneration, second._processGeneration));
+    expect(peer.interactions.answer(other.interaction_id, { answers: { q: "hidden-value" } }, {
+      current_process_generation: peer.process_generation,
+    })).toMatchObject({ answered: true });
+    await vi.waitFor(() => expect(storage.get_tracked_turn(second.turn.id)).toMatchObject({
+      status: "completed", final_message: "verified", process_generation: peer.process_generation,
+    }));
+  } finally {
+    await peer.stop();
+    peerStorage.close();
+  }
+});
+
+it("reserves generations beyond legacy receipts and preserves unowned rows across reopen", async () => {
+  storage.record_app_server_event("inbound", {}, "then", { process_generation: 40 });
+  for (const generation of [41, null]) {
+    const id = "legacy-" + generation;
+    storage.upsert_tracked_turn({ turn_id: id, thread_id: "earlier", status: "running", process_generation: generation });
+    storage.upsert_pending_interaction({
+      interaction_id: id, app_server_request_id: id, method: "confirm", status: "pending", params_json: "{}",
+      created_at: "then", expires_at: "later", process_generation: generation,
+    });
+  }
+  await client.start();
+  const generation = client.process_generation;
+  expect(generation).toBeGreaterThan(41);
+  await client.stop();
+  storage.run("DELETE FROM app_server_events");
+  storage.close();
+  client = new CodexAppServerClient(config, storage);
+  await client.start();
+  expect(client.process_generation).toBeGreaterThan(generation);
+  await client.stop();
+  expect(storage.get_running_tracked_turns().map(row => row.turn_id).sort()).toEqual(["legacy-41", "legacy-null"]);
+  expect(storage.list_pending_interactions({ status: "pending" }).map(row => row.interaction_id).sort())
+    .toEqual(["legacy-41", "legacy-null"]);
+});
+
+it("binds notifications received before registration to the emitting app server", async () => {
+  await client.request("turn/start", { threadId: "thread", input: [{ type: "text", text: "ask" }] });
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const [{ turn_id }] = storage.list_pending_interactions();
+  expect(storage.get_tracked_turn(turn_id)).toMatchObject({
+    process_generation: client.process_generation, status: "waiting_for_user_input",
+  });
+  await client.stop();
+  expect(storage.get_tracked_turn(turn_id)?.status).toBe("unknown_after_app_server_exit");
 });
 
 it("releases pending requests after protocol errors, timeout, audit failure, write failure and exit", async () => {

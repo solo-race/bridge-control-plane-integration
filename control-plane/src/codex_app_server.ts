@@ -49,7 +49,7 @@ export class CodexAppServerClient {
   private disconnected_generation = -1;
 
   constructor(readonly config: ServerConfig, readonly storage: McpStorage) {
-    this.tracker = new TurnTracker(storage, config);
+    this.tracker = new TurnTracker(storage, config, () => this.running ? this.process_generation : null);
     this.interactions = new PendingInteractionManager(storage);
   }
 
@@ -75,7 +75,7 @@ export class CodexAppServerClient {
     if (!existsSync(binary)) throw app_server_unavailable("Codex binary does not exist: " + binary);
     const batch = process.platform === "win32" && /\.(cmd|bat)$/i.test(binary);
     if (batch && /["%\r\n]/.test(binary)) throw app_server_unavailable("Invalid Codex launcher path.");
-    this.process_generation++;
+    this.process_generation = this.storage.allocate_app_server_generation();
     this.started_at = now_iso();
     this.last_error = null;
     this.initialize_result = null;
@@ -93,7 +93,7 @@ export class CodexAppServerClient {
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     lines.on("error", fail);
     lines.on("line", line => {
-      if (this.process === child) this.receive(child, line);
+      if (this.process === child && this.disconnected_generation !== this.process_generation) this.receive(child, line);
     });
     lines.once("close", () => this.disconnected(child, "Codex app-server stdout closed."));
     try {
@@ -135,9 +135,10 @@ export class CodexAppServerClient {
   async stop(reason = STOPPED): Promise<void> {
     if (this.stopping) return this.stopping;
     const child = this.process;
+    if (!child) return;
     this.process = null;
     this.orphan(reason);
-    if (!child?.pid || child.exitCode != null || child.signalCode != null) return;
+    if (!child.pid || child.exitCode != null || child.signalCode != null) return;
     this.stopping = new Promise<void>(resolve => {
       const deadline = setTimeout(() => child.kill("SIGKILL"), 5000);
       child.once("exit", () => { clearTimeout(deadline); resolve(); });
@@ -180,13 +181,14 @@ export class CodexAppServerClient {
   }
 
   has_active_work(): boolean {
-    return !!(this.pending.size || this.tracker.running_turns().length || this.interactions.pending_count());
+    const work = this.active_work_snapshot();
+    return !!(work.pending_requests || work.active_turns.length || work.pending_interactions);
   }
 
   active_work_snapshot() {
     return {
-      pending_requests: this.pending.size, active_turns: this.tracker.running_turns(),
-      pending_interactions: this.interactions.pending_count(),
+      pending_requests: this.pending.size, active_turns: this.tracker.running_turns(this.process_generation),
+      pending_interactions: this.storage.count_pending_interactions({ process_generation: this.process_generation }),
     };
   }
 
@@ -194,8 +196,10 @@ export class CodexAppServerClient {
     return {
       ok: true, running: this.running, started: this.started_at != null, pid: this.running ? this.process?.pid : null,
       returnCode: this.process?.exitCode ?? null, startedAt: this.started_at, processGeneration: this.process_generation,
-      pendingRequests: this.pending.size, activeTurns: this.tracker.running_turns(),
-      pendingInteractions: this.interactions.list_interactions({ status: "pending", limit: 50 }),
+      pendingRequests: this.pending.size, activeTurns: this.tracker.running_turns(this.process_generation),
+      pendingInteractions: this.interactions.list_interactions({
+        status: "pending", process_generation: this.process_generation, limit: 50,
+      }),
       recentEventCount: this.recent_events.length, lastError: this.last_error,
       codexBinaryPath: this.config.codex_binary_path, codexBinaryExists: existsSync(this.config.codex_binary_path),
       codexHome: this.config.codex_home, ...(include_recent_events ? { recentEvents: this.recent_events.slice(-20) } : {}),
@@ -218,7 +222,7 @@ export class CodexAppServerClient {
     }, timeout_seconds * 1000);
     try {
       const [result] = await Promise.all([future.promise, this.send({ jsonrpc: "2.0", id, method, params })]);
-      return isObject(result) ? { _requestId: id, _processGeneration: generation, ...result } : result;
+      return isObject(result) ? { ...result, _requestId: id, _processGeneration: generation } : result;
     } finally {
       if (timer) clearTimeout(timer);
       this.pending.delete(id);

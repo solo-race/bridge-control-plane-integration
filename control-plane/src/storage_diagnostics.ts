@@ -1,4 +1,4 @@
-import { isObject, type Payload } from "./common.js";
+import { isObject, now_iso, type Payload } from "./common.js";
 import type { Limit, StorageConstructor, TurnFilter } from "./storage_database.js";
 
 interface InteractionUpdate {
@@ -39,6 +39,36 @@ interface GuidanceAttempt {
 
 export function withDiagnostics<T extends StorageConstructor>(Base: T) {
   return class extends Base {
+    allocate_app_server_generation(): number {
+      // Reserve before spawning, not at the first event: two clients can launch
+      // concurrently and audit writes are best effort. BEGIN IMMEDIATE serializes
+      // this non-expiring high-water mark across connections, including restarts.
+      return this.transaction(() => {
+        const previous = this.get(`
+          SELECT json_extract(payload_json, '$.generation') AS generation
+          FROM codex_status_snapshots WHERE snapshot_key = 'app_server_generation:latest'`)
+          // Scan legacy history only on the first reservation after migration.
+          ?? this.get(`SELECT MAX(generation) AS generation FROM (
+            SELECT 0 AS generation
+            UNION ALL SELECT MAX(process_generation) FROM app_server_events
+            UNION ALL SELECT MAX(process_generation) FROM tracked_turns
+            UNION ALL SELECT MAX(process_generation) FROM pending_interactions
+            UNION ALL SELECT MAX(app_server_generation) FROM codex_operations
+            UNION ALL SELECT MAX(app_server_generation) FROM codex_workflows
+            UNION ALL SELECT MAX(app_server_generation) FROM codex_thread_lifecycle_actions
+            UNION ALL SELECT MAX(app_server_generation) FROM codex_workers
+          )`)!;
+        const generation = Number(previous.generation) + 1;
+        if (!Number.isSafeInteger(generation) || generation <= 0) throw new Error("Invalid app-server generation.");
+        this.run(`
+          INSERT INTO codex_status_snapshots(snapshot_key, snapshot_type, payload_json, created_at)
+          VALUES ('app_server_generation:latest', 'app_server_generation', ?, ?)
+          ON CONFLICT(snapshot_key) DO UPDATE SET payload_json=excluded.payload_json, created_at=excluded.created_at`,
+        [JSON.stringify({ generation }), now_iso()]);
+        return generation;
+      });
+    }
+
     record_app_server_event(direction: string, payload: Payload, received_at: string,
       { process_generation = null }: { process_generation?: number | null } = {}): void {
       const params = isObject(payload.params) && Object.keys(payload.params).length
@@ -112,17 +142,21 @@ export function withDiagnostics<T extends StorageConstructor>(Base: T) {
       return this.get("SELECT * FROM pending_interactions WHERE interaction_id = ?", [interaction_id]);
     }
 
-    list_pending_interactions({ thread_id, turn_id, status, limit = 50 }:
-      Limit & TurnFilter & { status?: string | null } = {}): Payload[] {
+    list_pending_interactions({ thread_id, turn_id, status, process_generation, limit = 50 }:
+      Limit & TurnFilter & { status?: string | null; process_generation?: number } = {}): Payload[] {
       return this.all(`SELECT * FROM pending_interactions WHERE 1=1
         ${thread_id ? "AND thread_id = :thread_id" : ""}
         ${turn_id ? "AND turn_id = :turn_id" : ""}
         ${status ? "AND status = :status" : ""}
-        ORDER BY created_at DESC LIMIT :limit`, { thread_id, turn_id, status, limit });
+        ${process_generation != null ? "AND process_generation = :process_generation" : ""}
+        ORDER BY created_at DESC LIMIT :limit`, { thread_id, turn_id, status, process_generation, limit });
     }
 
-    count_pending_interactions({ status = "pending" } = {}): number {
-      return this.get("SELECT COUNT(*) AS count FROM pending_interactions WHERE status = ?", [status])!.count;
+    count_pending_interactions({ status = "pending", process_generation = null }: {
+      status?: string; process_generation?: number | null;
+    } = {}): number {
+      return this.get(`SELECT COUNT(*) AS count FROM pending_interactions WHERE status = :status
+        AND (:process_generation IS NULL OR process_generation = :process_generation)`, { status, process_generation })!.count;
     }
 
     expire_pending_interactions({ expires_before, resolved_at, reason }:
@@ -153,7 +187,7 @@ export function withDiagnostics<T extends StorageConstructor>(Base: T) {
             resolved_at = COALESCE(resolved_at, :resolved_at),
             last_error = COALESCE(last_error, :reason)
           WHERE status = 'pending'
-            AND (:process_generation IS NULL OR process_generation = :process_generation OR process_generation IS NULL)
+            AND (:process_generation IS NULL OR process_generation = :process_generation)
           RETURNING interaction_id`, { process_generation, reason, resolved_at });
         for (const { interaction_id } of orphaned) {
           this.record_pending_interaction_event(interaction_id, {

@@ -278,7 +278,8 @@ export class TurnTracker {
   private readonly waiters = new Map<string, Set<Waiter>>();
   private readonly active = new Map<string, string>();
 
-  constructor(readonly storage: McpStorage, { hook_history_enabled = true, hook_history_max_text_chars = 20_000 } = {}) {
+  constructor(readonly storage: McpStorage, { hook_history_enabled = true, hook_history_max_text_chars = 20_000 } = {},
+    private readonly current_generation?: () => number | null) {
     this.hook_history_enabled = hook_history_enabled;
     this.hook_history_max_text_chars = Math.max(1000, hook_history_max_text_chars);
   }
@@ -292,7 +293,8 @@ export class TurnTracker {
     this.storage.upsert_tracked_turn({
       ...current, turn_id, thread_id, chat_id, project_id, project_path, status, started_at, updated_at: now_iso(),
       source: "app_server", accepted_at: current?.accepted_at || started_at, request_id: options.request_id || current?.request_id,
-      process_generation: options.process_generation ?? current?.process_generation, last_event_seq: current?.last_event_seq || 0,
+      process_generation: options.process_generation ?? current?.process_generation ?? this.current_generation?.(),
+      last_event_seq: current?.last_event_seq || 0,
     });
     this.mirror_turn_started(options, status, started_at);
     if (ACTIVE_STATUSES.has(status)) this.active.set(thread_id, turn_id);
@@ -324,7 +326,8 @@ export class TurnTracker {
     if ("id" in raw_turn && raw_turn.id !== turn_id) return;
     if (!current) {
       this.storage.upsert_tracked_turn({
-        turn_id, thread_id, status: "running", started_at: ms_to_iso(raw_turn.startedAt) || received_at, updated_at: received_at,
+        turn_id, thread_id, process_generation: this.current_generation?.(), status: "running",
+        started_at: ms_to_iso(raw_turn.startedAt) || received_at, updated_at: received_at,
       });
       current = this.storage.get_tracked_turn(turn_id);
     }
@@ -559,7 +562,7 @@ export class TurnTracker {
     };
   }
 
-  running_turns() { return this.storage.get_running_tracked_turns(); }
+  running_turns(generation?: number) { return this.storage.get_running_tracked_turns(generation); }
 
   mark_turn_interrupted(turn_id: string, { reason }: { reason: string }): void {
     const turn = this.storage.get_tracked_turn(turn_id);
@@ -572,12 +575,7 @@ export class TurnTracker {
   }
 
   mark_active_turns_unknown({ process_generation, reason }: { process_generation: number | null; reason: string }): void {
-    const timestamp = now_iso();
-    for (const turn of this.running_turns()) {
-      if (process_generation != null && turn.process_generation != null && process_generation !== turn.process_generation) continue;
-      this.storage.update_tracked_turn_status(turn.turn_id, {
-        status: "unknown_after_app_server_exit", updated_at: timestamp, completed_at: timestamp, last_error: reason,
-      });
+    for (const turn of this.storage.mark_running_turns_unknown(process_generation, reason, now_iso())) {
       this.finish(turn.turn_id, turn.thread_id);
     }
   }

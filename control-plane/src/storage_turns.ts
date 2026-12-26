@@ -1,5 +1,10 @@
 import type { Payload } from "./common.js";
 import type { Limit, StorageConstructor, TurnFilter } from "./storage_database.js";
+import { TURN_ACTIVE_STATUSES } from "./statuses.js";
+
+const running = ["starting", ...TURN_ACTIVE_STATUSES];
+const runningWhere = `status IN (${running.map(() => "?").join(",")})
+  AND (? IS NULL OR process_generation = ?)`;
 
 interface TurnStatus {
   status: string;
@@ -121,13 +126,18 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
         ORDER BY COALESCE(started_at, updated_at), turn_id LIMIT ?`, [thread_id, limit]);
     }
 
-    get_running_tracked_turns(): Payload[] {
+    get_running_tracked_turns(generation: number | null = null): Payload[] {
+      return this.all(`SELECT * FROM tracked_turns WHERE ${runningWhere} ORDER BY updated_at DESC`,
+        [...running, generation, generation]);
+    }
+
+    mark_running_turns_unknown(generation: number | null, reason: string, timestamp: string): Payload[] {
+      // Match status and ownership at the write, never from a stale read.
       return this.all(`
-        SELECT *
-        FROM tracked_turns
-        WHERE status IN ('starting', 'running')
-           OR status IN ('accepted', 'started', 'first_message_received', 'waiting_for_approval', 'waiting_for_user_input')
-        ORDER BY updated_at DESC`);
+        UPDATE tracked_turns SET status = 'unknown_after_app_server_exit',
+          updated_at = ?, completed_at = ?, last_error = ?
+        WHERE ${runningWhere} RETURNING turn_id, thread_id`,
+      [timestamp, timestamp, reason, ...running, generation, generation]);
     }
 
     get_last_tracked_turn_messages(turn_id: string, limit: number): Payload[] {
