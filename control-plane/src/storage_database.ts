@@ -102,7 +102,9 @@ export class StorageDatabase {
   }
 
   commit(): void {
-    if (this.connection.isTransaction) this.connection.exec("COMMIT");
+    // Journal flushes may run inside transaction(). Only the outer owner
+    // can commit that unit of work; this method ends explicit batches only.
+    if (this.pendingBatch && this.connection.isTransaction) this.connection.exec("COMMIT");
     this.pendingBatch = false;
   }
 

@@ -126,6 +126,8 @@ it("commits explicit batches once and leaves outer transactions in control of wo
     const insert = "INSERT INTO schema_migrations VALUES (?, 'now')";
     storage.execute_write_with_retry(insert, ["a"], { commit: false });
     expect(peer.all("SELECT * FROM schema_migrations")).toEqual([]);
+    storage.commit();
+    expect(peer.get("SELECT name FROM schema_migrations")).toEqual({ name: "a" });
     storage.execute_write_with_retry(insert, ["b"]);
     expect(peer.all("SELECT name FROM schema_migrations ORDER BY name")).toEqual([{ name: "a" }, { name: "b" }]);
     storage.execute_write_with_retry(insert, ["c"], { commit: false });
@@ -137,6 +139,7 @@ it("commits explicit batches once and leaves outer transactions in control of wo
         command_id: "cmd", command_type: "start", status: "queued", request: {}, created_at: "a", updated_at: "a",
       });
       storage.record_app_server_event("out", { id: "id" }, "a");
+      storage.commit();
       expect(peer.get_worker_command("cmd")).toBeNull();
       throw new Error("abort");
     })).toThrow("abort");
