@@ -539,7 +539,7 @@ export class TurnTracker {
     const [started_at, started_corrected] = safe_codex_timestamp(turn.started_at);
     const trusted = TERMINAL_STATUSES.has(status) && !!completed_at;
     const final_message = trusted && status === "completed" ? truncate(assistant_text(turn), message_max_chars) : null;
-    const pending = this.storage.list_pending_interactions({ turn_id, status: "pending", limit: 20 }).map(interaction_row_to_tool);
+    const pending = this.storage.pending_for_turn(turn).map(interaction_row_to_tool);
     const raw_plans = this.storage.get_tracked_turn_plans(turn_id);
     const plans = raw_plans.map(row => plan_to_tool(row, message_max_chars));
     return {

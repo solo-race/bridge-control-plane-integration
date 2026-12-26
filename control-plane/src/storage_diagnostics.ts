@@ -152,6 +152,16 @@ export function withDiagnostics<T extends StorageConstructor>(Base: T) {
         ORDER BY created_at DESC LIMIT :limit`, { thread_id, turn_id, status, process_generation, limit });
     }
 
+    // Turn status has already authorized this receipt. Do not attach
+    // requests from a different thread or a previous process generation.
+    pending_for_turn({ turn_id, thread_id, process_generation }: Payload): Payload[] {
+      return this.all(`SELECT * FROM pending_interactions
+        WHERE turn_id = :turn_id AND status = 'pending'
+          AND (thread_id IS NULL OR thread_id = :thread_id)
+          AND (:process_generation IS NULL OR process_generation = :process_generation)
+        ORDER BY created_at DESC LIMIT 20`, { turn_id, thread_id, process_generation });
+    }
+
     count_pending_interactions({ status = "pending", process_generation = null }: {
       status?: string; process_generation?: number | null;
     } = {}): number {

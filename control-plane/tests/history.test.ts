@@ -79,10 +79,15 @@ it("filters hook projects and reconstructs turns, source lines and exact message
     source_line_start: 2, role: "assistant", metadata: { source: "hook_history", text_kind: "text" },
     items: [{ type: "text", text: "Hello👋", metadata: { source: "hook_history", textKind: "text" } }],
   });
+  expect(reader.parse_bound_turn(thread_id, turn_id, project)).toEqual(summary);
+  expect(reader.parse_bound_turn(thread_id, turn_id, root)).toBeNull();
+  expect(reader.parse_bound_turn("unrelated", turn_id, root)).toBeNull();
+  expect(reader.parse_bound_turn(thread_id, "missing", project)).toBeNull();
   expect(reader.fingerprint(thread_id)).toEqual({
     path: "hook_history:th", message_count: 3, total_size: 18, max_mtime_ns: 1767225600000000000n, mtime: created_at,
   });
   config.hook_history_enabled = false;
+  expect(reader.parse_bound_turn(thread_id, turn_id, project)).toBeNull();
   expect(reader.list_thread_records()).toEqual([]);
   expect(reader.locate_turn_thread(turn_id)).toBeNull();
   expect(reader.locate_thread(thread_id)).toBeNull();
@@ -127,4 +132,28 @@ it("parses BOM-prefixed KB history, skipping foreign messages and retaining hidd
   expect(reader.fingerprint(dir)).toMatchObject({ file_count: 2, total_size: statSync(join(dir, "1.json")).size + 8 });
   expect(reader.infer_thread_status(dir)).toEqual(["idle", "medium", ["kb latest turn t1 status is done"]]);
   expect(reader.infer_thread_status(join(dir, "missing"))).toEqual(["unknown", "low", ["kb history has no readable turn files"]]);
+});
+
+it("filters KB files by their own recorded project before accumulating metadata, turns and tool evidence", () => {
+  const reader = new KbHistoryReader(config);
+  const dir = join(reader.root, "key", "threads", "th");
+  mkdirSync(dir, { recursive: true });
+  for (const [id, cwd] of [["own", project], ["foreign", root], ["missing", null]]) {
+    const own = id === "own";
+    writeFileSync(join(dir, id + ".json"), JSON.stringify({
+      ids: { thread_id: "th", turn_id: id }, project: { cwd }, status: "completed",
+      timestamps: {
+        created_at_utc: own ? "2026-01-02T00:00:00Z" : "2026-01-01T00:00:00Z",
+        updated_at_utc: own ? "2026-01-02T00:00:00Z" : "2026-01-03T00:00:00Z",
+      },
+      messages: [{ role: "user", text: id }, { role: "tool", type: "tool_result", text: id }],
+    }));
+  }
+  const summary = reader.parse_thread_dir(dir, { project_path: project });
+  expect(summary).toMatchObject({
+    title: "own", project_path: project, created_at: "2026-01-02T00:00:00+00:00", updated_at: "2026-01-02T00:00:00+00:00",
+    messages: [{ role: "user", text: "own" }], turns: { own: { result_source: "tool" } },
+  });
+  expect(Object.keys(summary.turns)).toEqual(["own"]);
+  expect(Object.keys(reader.parse_thread_dir(dir).turns)).toEqual(["foreign", "missing", "own"]);
 });

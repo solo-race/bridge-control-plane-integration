@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { isObject, type Payload } from "./common.js";
-import { clean_windows_path, is_allowed_path, type ServerConfig } from "./config.js";
+import { clean_windows_path, is_allowed_path, normcase, type ServerConfig } from "./config.js";
 import { TranscriptMessage, TranscriptSummary, TranscriptTurn } from "./models.js";
 import { message_id, mtime_iso, type ParseOptions, type StatusEvidence } from "./transcripts.js";
 
@@ -133,7 +133,19 @@ export class KbHistoryReader {
     return null;
   }
 
-  parse_thread_dir(thread_dir: string, options: ParseOptions = {}): TranscriptSummary {
+  parse_bound_turn(thread_id: string, turn_id: string, project_path: string): TranscriptSummary | null {
+    // The latest file may belong to a different project. Check the individual
+    // turn files instead of reading the whole thread once to infer its root.
+    for (const dir of this.thread_dirs()) {
+      if (basename(dir) !== thread_id) continue;
+      const summary = this.parse_thread_dir(dir, { project_path, turn_id });
+      if (summary.turns[turn_id]) return summary;
+    }
+    return null;
+  }
+
+  parse_thread_dir(thread_dir: string, options: ParseOptions & { project_path?: string; turn_id?: string } = {}): TranscriptSummary {
+    const project = options.project_path === undefined ? undefined : normcase(options.project_path);
     const summary = new TranscriptSummary({
       thread_id: basename(thread_dir), title: null, project_path: null, created_at: null, updated_at: null,
       transcript_path: thread_dir, messages: [], turns: Object.create(null),
@@ -143,8 +155,11 @@ export class KbHistoryReader {
       if (!payload) { summary.parse_errors++; continue; }
       const thread_id = String(payload.ids?.thread_id || summary.thread_id);
       const turn_id = String(payload.ids?.turn_id || basename(path, ".json"));
+      if (options.turn_id !== undefined && turn_id !== options.turn_id) continue;
+      const cwd = cwd_of(payload);
+      if (project !== undefined && (!cwd || normcase(cwd) !== project || thread_id !== summary.thread_id)) continue;
       summary.thread_id = thread_id;
-      summary.project_path = cwd_of(payload) || summary.project_path;
+      summary.project_path = cwd || summary.project_path;
       const start = created(payload);
       const end = updated(payload);
       if (start && (!summary.created_at || start < summary.created_at)) summary.created_at = start;

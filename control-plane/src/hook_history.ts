@@ -1,5 +1,5 @@
 import { type Payload, parse_iso } from "./common.js";
-import { canonical_existing_path, clean_windows_path, is_allowed_path, type ServerConfig } from "./config.js";
+import { canonical_existing_path, clean_windows_path, is_allowed_path, normcase, type ServerConfig } from "./config.js";
 import { TranscriptMessage, TranscriptSummary, TranscriptTurn } from "./models.js";
 import type { McpStorage } from "./storage.js";
 import type { StatusEvidence } from "./transcripts.js";
@@ -97,16 +97,30 @@ export class HookHistoryReader {
   }
 
   parse_thread(thread_id: string): TranscriptSummary {
+    return this.parse_rows(thread_id, this.storage.get_hook_thread(thread_id), this.storage.list_hook_turns(thread_id));
+  }
+
+  parse_bound_turn(thread_id: string, turn_id: string, project_path: string): TranscriptSummary | null {
+    if (!this.config.hook_history_enabled) return null;
+    // Hook rows record cwd on the thread, not on individual messages. Require
+    // its root and the exact turn/thread pair from the tracked receipt.
     const thread = this.storage.get_hook_thread(thread_id);
+    if (!thread?.project_path || normcase(thread.project_path) !== normcase(project_path)) return null;
+    const turn = this.storage.get_hook_turn(turn_id);
+    if (turn?.thread_id !== thread_id) return null;
+    return this.parse_rows(thread_id, thread, [turn], turn_id);
+  }
+
+  private parse_rows(thread_id: string, thread: Payload | null, rows: Payload[], turn_id?: string): TranscriptSummary {
     const turns: Record<string, TranscriptTurn> = Object.create(null);
-    for (const row of this.storage.list_hook_turns(thread_id)) {
+    for (const row of rows) {
       turns[row.turn_id] = new TranscriptTurn({
         turn_id: row.turn_id, thread_id: row.thread_id, started_at: row.started_at, completed_at: row.completed_at,
         status: row.status || "unknown", model: row.model, approval_policy: row.permission_mode,
       });
     }
     let title = thread?.title || null;
-    const messages = this.storage.list_hook_messages({ thread_id }).map(row => {
+    const messages = this.storage.list_hook_messages({ thread_id, turn_id }).map(row => {
       const role = row.role || "event";
       const text = String(row.text || "");
       if (!title && role === "user") title = first_line(text, 80);

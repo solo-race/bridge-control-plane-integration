@@ -111,6 +111,18 @@ it.each(["hook", "kb"] as const)("recovers %s evidence only for the original pro
   expect(storage.get_tracked_turn("mismatched")).toMatchObject({ status: "running", final_message: null });
 });
 
+it("queries the exact bound hook turn instead of loading earlier turns on the thread", async () => {
+  const { storage, project, turn, hook, status } = fixture();
+  turn("current", { project_id: "own", project_path: project, status: "running", completed_at: null, final_message: null });
+  hook("other", project, privateText);
+  hook("current", project, "ours");
+  const turns = vi.spyOn(storage, "list_hook_turns");
+  const messages = vi.spyOn(storage, "list_hook_messages");
+  expect(await status("current")).toMatchObject({ status: "completed", finalMessage: "ours" });
+  expect(turns).not.toHaveBeenCalled();
+  expect(messages).toHaveBeenCalledExactlyOnceWith({ thread_id, turn_id: "current" });
+});
+
 it("does not let newer KB metadata reattribute an earlier turn to a different project", async () => {
   const { project, other, turn, kb, status } = fixture();
   const receipt = { project_id: "own", project_path: project, status: "running", completed_at: null, final_message: null };
@@ -120,6 +132,27 @@ it("does not let newer KB metadata reattribute an earlier turn to a different pr
   expect(await status("older")).toMatchObject({ status: "running", finalMessage: null });
   kb("older", project, "own older result", future_iso(-1000));
   expect(await status("older")).toMatchObject({ status: "completed", finalMessage: "own older result" });
+});
+
+it("recovers a bound turn even when the latest KB file belongs to another project", async () => {
+  const { project, other, turn, kb, status } = fixture();
+  turn("older", { project_id: "own", project_path: project, status: "running", completed_at: null, final_message: null });
+  kb("older", project, "own older result", future_iso(-1000));
+  kb("recent", other, privateText);
+  expect(await status("older")).toMatchObject({ status: "completed", finalMessage: "own older result" });
+});
+
+it("uses the KB file's own cwd even for hidden outputs stored under a noncanonical filename", async () => {
+  const { project, other, config, turn, kb, status } = fixture();
+  config.bind_projects({ own: project, other });
+  turn("t", { project_id: "own", project_path: project, status: "running", completed_at: null, final_message: null });
+  kb("t", project, "ours");
+  const path = join(config.kb_history_projects_root, "Project", "threads", thread_id, "z.json");
+  writeFileSync(path, JSON.stringify({
+    ids: { thread_id, turn_id: "t" }, project: { cwd: other }, status: "failed",
+    messages: [{ role: "tool", type: "tool_result", text: privateText }],
+  }));
+  expect(await status("t")).toMatchObject({ status: "completed", finalMessage: "ours", sessionResult: { source: "assistant" } });
 });
 
 it("does not turn an inaccessible receipt into an operation report or diagnostic repair", async () => {
