@@ -1,9 +1,10 @@
-import { existsSync, globSync } from "node:fs";
+import { existsSync, globSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { bounded_int, isObject, now_iso, optional_string, required_string, truncate_text, type Payload } from "./common.js";
+import { clean_windows_path, normcase } from "./config.js";
 import { redact_text } from "./diagnostics.js";
 import { turn_not_found } from "./errors.js";
-import type { TranscriptSummary } from "./models.js";
+import type { Project, TranscriptSummary } from "./models.js";
 import {
   fallback_terminal_should_replace_live, mark_recovered_terminal_evidence, merge_turn_messages,
   pending_interaction_summary, plan_row_to_tool, terminal_evidence_from_status,
@@ -30,13 +31,13 @@ export function turn_options(args: Payload): TurnOptions {
   };
 }
 
-function tracked_status(ctx: ToolService, turn_id: string, options: TurnOptions): Payload | null {
+function tracked_status(ctx: ToolService, turn: Payload, options: TurnOptions): Payload | null {
   const { app_server, storage } = ctx;
+  const { turn_id } = turn;
   if (app_server?.tracker) {
     const status = app_server.tracker.get_turn_status(turn_id, options);
     if (!status) return null;
-    status.source = app_server.running ? "live" : "storage";
-    status.appServerGeneration = app_server.process_generation ?? status.processGeneration;
+    status.source = app_server.running && status.processGeneration === app_server.process_generation ? "live" : "storage";
     const messages = status.latestMessages?.length ? status.latestMessages : status.last_messages;
     status.latestMessages = status.last_messages = Array.isArray(messages)
       ? messages.filter(isObject).filter(m => optional_string(m.text)).map(m => ({ ...m, text: optional_string(m.text) }))
@@ -44,8 +45,6 @@ function tracked_status(ctx: ToolService, turn_id: string, options: TurnOptions)
     if (status.status !== "completed") status.final_message = status.finalMessage = null;
     return status;
   }
-  const turn = storage.get_tracked_turn(turn_id);
-  if (!turn) return null;
   const { last_messages, message_max_chars } = options;
   const messages = storage.get_last_tracked_turn_messages(turn_id, last_messages)
     .filter(m => optional_string(m.text)).map(m => ({
@@ -74,8 +73,10 @@ function tracked_status(ctx: ToolService, turn_id: string, options: TurnOptions)
   };
 }
 
+type HistoryOptions = TurnOptions & { project?: Project };
+
 function history_status(ctx: ToolService, summary: TranscriptSummary, turn_id: string, thread_id: string,
-  source: "hook_history" | "kb_history", { last_messages, message_max_chars }: TurnOptions): Payload | null {
+  source: "hook_history" | "kb_history", { last_messages, message_max_chars, project }: HistoryOptions): Payload | null {
   const turn = summary.turns[turn_id];
   if (!turn || turn.thread_id !== thread_id || summary.thread_id !== thread_id) return null;
   const assistant = summary.messages.filter(m => m.turn_id === turn_id && m.thread_id === thread_id
@@ -84,7 +85,7 @@ function history_status(ctx: ToolService, summary: TranscriptSummary, turn_id: s
     role: m.role, created_at: m.created_at, text: truncate_text(m.text, message_max_chars)[0],
   }));
   const chat = ctx.catalog.get_chat(thread_id);
-  const chat_id = chat?.chat_id ?? thread_id, project_id = chat?.project_id ?? null;
+  const chat_id = chat?.chat_id ?? thread_id, project_id = project?.project_id ?? chat?.project_id ?? null;
   const hook = source === "hook_history";
   const terminalEvidence = terminal_evidence_from_status(turn.status, {
     source: hook ? "hook_stop" : "transcript_terminal", observed_at: turn.completed_at,
@@ -108,11 +109,12 @@ function history_status(ctx: ToolService, summary: TranscriptSummary, turn_id: s
   };
 }
 
-function hook_status(ctx: ToolService, turn_id: string, thread_id: string | null, options: TurnOptions): Payload | null {
+function hook_status(ctx: ToolService, turn_id: string, thread_id: string | null, options: HistoryOptions): Payload | null {
   const reader = ctx.catalog.hook_history;
   const uri = (thread_id && reader.locate_thread(thread_id)) || reader.locate_turn_thread(turn_id);
   const id = uri && reader.thread_id_from_uri(uri);
   if (!id || (thread_id && thread_id !== id)) return null;
+  if (options.project && normcase(ctx.storage.get_hook_thread(id)?.project_path || "") !== normcase(options.project.path)) return null;
   const status = history_status(ctx, reader.parse_thread(id), turn_id, id, "hook_history", options);
   if (status?.status === "failed") {
     const row = ctx.storage.get_hook_turn(turn_id);
@@ -121,7 +123,7 @@ function hook_status(ctx: ToolService, turn_id: string, thread_id: string | null
   return status;
 }
 
-function kb_status(ctx: ToolService, turn_id: string, thread_id: string | null, options: TurnOptions): Payload | null {
+function kb_status(ctx: ToolService, turn_id: string, thread_id: string | null, options: HistoryOptions): Payload | null {
   const reader = ctx.catalog.kb_history;
   let dir = thread_id ? reader.locate_thread_dir(thread_id) : null;
   // Do not interpolate a caller's turn ID into a glob or allow it to name a path.
@@ -134,6 +136,18 @@ function kb_status(ctx: ToolService, turn_id: string, thread_id: string | null, 
   const summary = reader.parse_thread_dir(dir, {
     include_tool_calls: false, include_tool_outputs: false, include_command_outputs: false, include_reasoning: false,
   });
+  if (!summary.turns[turn_id]) return null;
+  if (options.project) {
+    // The thread-level cwd comes from its last file. Only the specific turn's
+    // file can establish its own cwd when the thread spans several projects.
+    const files = new Set(summary.messages.filter(m => m.turn_id === turn_id).map(m => m.metadata.turn_file));
+    if (files.size > 1 || /[\\/]/.test(turn_id)) return null;
+    const file = files.values().next().value ?? join(dir, turn_id + ".json");
+    try {
+      const cwd = JSON.parse(readFileSync(file, "utf8")).project?.cwd;
+      if (normcase(clean_windows_path(cwd)) !== normcase(options.project.path)) return null;
+    } catch { return null; }
+  }
   return history_status(ctx, summary, turn_id, thread_id || basename(dir), "kb_history", options);
 }
 
@@ -154,10 +168,17 @@ function persist_recovered_terminal(ctx: ToolService, turn_id: string, status: P
 export function turn_status_with_history_text(ctx: ToolService, args: Payload): [Payload, string | null] {
   const turn_id = required_string(args, "turn_id");
   const thread_id = optional_string(args.thread_id);
-  const options = turn_options(args);
-  const live = tracked_status(ctx, turn_id, options);
-  if (live && thread_id && live.threadId !== thread_id) throw turn_not_found(turn_id);
-  const lookup = thread_id || live?.threadId;
+  const options: HistoryOptions = turn_options(args);
+  const record = ctx.storage.get_tracked_turn(turn_id);
+  if (record && thread_id && record.thread_id !== thread_id) throw turn_not_found(turn_id);
+  if (ctx.config.bound_projects !== null) {
+    // Check this attempt's receipt against the current grant. A newer turn on
+    // the same thread or an ambient hook/KB entry cannot prove its origin.
+    if (!record) throw turn_not_found(turn_id);
+    options.project = ctx.catalog.require_recorded_project(record.project_id, record.project_path);
+  }
+  const live = record && tracked_status(ctx, record, options);
+  const lookup = thread_id || record?.thread_id;
   const hook = hook_status(ctx, turn_id, lookup, options);
   const kb = kb_status(ctx, turn_id, lookup || hook?.threadId, options);
   let status = live || hook || kb;

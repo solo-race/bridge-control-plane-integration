@@ -44,24 +44,11 @@ function coarse_token_usage(value: Payload): Payload {
   return { available: total != null, precision: "coarse", totalTokensBand: band };
 }
 
-interface RedactorOptions {
-  allowed_roots: readonly string[];
-  private_roots: readonly string[];
-}
-
 interface RedactOptions { mode?: string }
 
 /** Public paths are always references, even under an allowed workspace root.
  * Root membership is authorization for access, not for disclosure. */
 export class AgentSafeRedactor {
-  readonly allowed_roots: readonly string[];
-  readonly private_roots: readonly string[];
-
-  constructor({ allowed_roots, private_roots }: RedactorOptions) {
-    this.allowed_roots = [...allowed_roots];
-    this.private_roots = private_roots.filter(Boolean);
-  }
-
   redact(value: Payload[], options?: RedactOptions): Payload[];
   redact(value: Payload, options?: RedactOptions): Payload;
   redact(value: unknown, options?: RedactOptions): unknown;

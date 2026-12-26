@@ -113,8 +113,8 @@ test("rotated log tails are chronological, filtered, bounded and secret-redacted
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("agent-safe output collapses all path styles, including allowed roots embedded in Markdown", () => {
-  const redactor = new AgentSafeRedactor({ allowed_roots: ["D:/CodexProjects"], private_roots: ["/home/private"] });
+test("agent-safe output collapses all path styles, including paths embedded in Markdown", () => {
+  const redactor = new AgentSafeRedactor();
   const path = "D:/CodexProjects/TestProject1/live_parallel_test/x/quick_result.json";
   const result = redactor.redact({
     finalReport: { text: `Created [quick_result.json](${path}).`, summary: `Created ${path}.` },

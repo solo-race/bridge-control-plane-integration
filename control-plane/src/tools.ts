@@ -50,7 +50,7 @@ export class ToolService {
   readonly startup_recovery: Payload;
   readonly catalog: ProjectChatCatalog;
   readonly thread_resolver: ThreadResolver;
-  readonly agent_safe_redactor: AgentSafeRedactor;
+  readonly agent_safe_redactor = new AgentSafeRedactor();
   app_server: CodexAppServerClient | null = null;
   readonly pi_runner: PiRpcRunner | null;
   readonly operation_tasks = new Map<string, { controller: AbortController; promise: Promise<void> }>();
@@ -79,13 +79,6 @@ export class ToolService {
       : { skipped: true, executionMode: config.execution_mode, reason: "This MCP process is not allowed to execute durable operations." };
     this.catalog = new ProjectChatCatalog(config, this.storage);
     this.thread_resolver = new ThreadResolver({ catalog: this.catalog, storage: this.storage });
-    this.agent_safe_redactor = new AgentSafeRedactor({
-      allowed_roots: config.allowed_roots,
-      private_roots: [
-        config.codex_home, config.sessions_dir, config.archived_sessions_dir, config.codex_state_db,
-        config.codex_logs_db, config.state_db_path, config.codex_binary_path,
-      ],
-    });
     this.pi_runner = config.pi_binary_path
       ? new PiRpcRunner(config.pi_binary_path, dirname(config.state_db_path), { capacity: config.max_active_turns_global })
       : null;
