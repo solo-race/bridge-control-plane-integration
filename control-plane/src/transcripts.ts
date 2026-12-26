@@ -276,7 +276,8 @@ export function parse_transcript(path: string, options: ParseOptions = {}): Tran
         append("event", payload_text(payload), "event", { kind: "reasoning" });
       } else if (CALLS.has(type) && options.include_tool_calls !== false) {
         const name = String(payload.name || payload.tool || type || "tool");
-        const [text, metadata] = truncate(String(payload.arguments || payload.input || name));
+        const input = payload.arguments || payload.input || name;
+        const [text, metadata] = truncate(typeof input === "string" ? input : JSON.stringify(input));
         append("tool", text, "tool_call", { tool_name: name, ...metadata });
       } else if (OUTPUTS.has(type) && (options.include_tool_outputs || (options.include_command_outputs && type.includes("command")))) {
         const [text, metadata] = truncate(payload_text(payload) || JSON.stringify(payload));

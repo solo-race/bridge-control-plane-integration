@@ -96,7 +96,15 @@ export class SearchIndex {
       if (!path) continue;
       const source = this.source(path, chat);
       if (!source) continue;
-      const row = this.storage.get("SELECT size, mtime_ns, thread_id FROM chat_search_transcripts WHERE transcript_path = ?", [path]);
+      // Codex can assign a project after the rollout was written. The legacy
+      // checkpoint has no binding, but its message rows are replaced as a unit.
+      const row = this.storage.get(`
+        SELECT size, mtime_ns, thread_id FROM chat_search_transcripts t
+        WHERE t.transcript_path = ? AND (t.message_count = 0 OR EXISTS (
+          SELECT 1 FROM chat_search_docs d
+          WHERE d.transcript_path = t.transcript_path AND d.thread_id = t.thread_id
+            AND d.doc_type = 'message' AND d.project_id IS ? AND d.project_path IS ?
+        ))`, [path, chat.project_id, chat.project_path]);
       if (row && row.thread_id === chat.thread_id && row.size === source.total_size && BigInt(row.mtime_ns) === source.max_mtime_ns) {
         status.skipped_unchanged_files++;
         continue;

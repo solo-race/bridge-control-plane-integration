@@ -40,6 +40,23 @@ it("reads session metadata and stable messages, omitting duplicate terminal outp
   expect(infer_transcript_tail_status(path)).toEqual(["idle", "medium", ["tail latest turn turn-1 status is completed"]]);
 });
 
+it("renders structured tool arguments and inputs as JSON before truncating by code point", () => {
+  const query = { query: "needle", filters: ["first", "second"] };
+  const input = [{ command: "😀".repeat(4100) }];
+  write(meta, context, event("tool_search_call", { arguments: query }),
+    event("custom_tool_call", { name: "shell", input }), event("function_call", { arguments: "already text" }));
+  const [search, shell, plain] = parse_transcript(path).messages;
+  expect(search.text).toBe(JSON.stringify(query));
+  expect(search.items[0].text).toBe(search.text);
+  const chars = Array.from(JSON.stringify(input));
+  expect(shell.text).toBe(chars.slice(0, 4000).join("") + "\n[truncated]");
+  expect(shell.items[0].metadata).toEqual({
+    tool_name: "shell", truncated: true, original_chars: chars.length, returned_chars: 4000,
+  });
+  expect(plain.text).toBe("already text");
+  expect(parse_transcript(path, { include_tool_calls: false }).messages).toEqual([]);
+});
+
 it("infers status from a bounded tail, skipping the partial first row", () => {
   write(meta, context, "x".repeat(5000), event("task_started", { turnId: "turn-1" }), "{");
   expect(infer_transcript_tail_status(path, { max_bytes: 512 })).toEqual([

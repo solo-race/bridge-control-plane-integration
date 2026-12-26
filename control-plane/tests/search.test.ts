@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ProjectChatCatalog, project_id_for_path } from "../src/catalog.js";
 import { ServerConfig } from "../src/config.js";
@@ -29,7 +30,7 @@ beforeEach(() => {
   mkdirSync(other);
   config = new ServerConfig({
     allowed_roots: [project, other], projects_root: join(root, "repositories"), projects_registry_path: join(root, "projects.json"),
-    codex_state_db: join(root, "state.sqlite"), sessions_dir: join(root, "sessions"),
+    codex_state_db: join(root, "state_5.sqlite"), sessions_dir: join(root, "sessions"),
     archived_sessions_dir: join(root, "archive"), kb_history_projects_root: join(root, "kb"),
   });
   storage = new McpStorage(":memory:");
@@ -106,6 +107,32 @@ it("invalidates replaced transcripts without leaving stale match rows, while reu
   expect(index.search("needle after", search)[2]).toMatchObject([{ thread_id: "chat-0", match_count: 1 }]);
   expect(storage.get("SELECT count(*) AS n FROM chat_search_fts")?.n).toBe(24);
   expect(storage.get("SELECT count(*) AS n FROM chat_search_docs")?.n).toBe(24);
+});
+
+it("reindexes an unchanged rollout when Codex later records or changes its project", () => {
+  const path = write_chat("orphan", ["searchable needle"], "");
+  expect(index.refresh(refresh).indexed_files).toBe(1);
+  expect(index.search("needle", search)[2]).toMatchObject([{ project_id: null, match_count: 1 }]);
+  expect(index.refresh(refresh).skipped_unchanged_files).toBe(1);
+
+  const state = new DatabaseSync(config.codex_state_db);
+  try {
+    state.exec(`CREATE TABLE threads(id PRIMARY KEY, rollout_path, cwd, title, preview, created_at_ms, updated_at_ms,
+      archived, source, thread_source, model, reasoning_effort, sandbox_policy, approval_mode)`);
+    for (const [current, excluded] of [[project, other], [other, project]]) {
+      state.prepare("INSERT OR REPLACE INTO threads(id, rollout_path, cwd) VALUES('orphan', ?, ?)").run(path, current);
+      const status = index.refresh(refresh);
+      const project_id = project_id_for_path(current);
+      expect(index.search("needle", search)[2]).toMatchObject([{ project_id, match_count: 1 }]);
+      expect(index.search("needle", { ...search, project_id })[1]).toBe(1);
+      expect(index.search("needle", { ...search, project_id: project_id_for_path(excluded) })[1]).toBe(0);
+      expect(status.indexed_files).toBe(1);
+      expect(index.refresh(refresh).skipped_unchanged_files).toBe(1);
+      expect(storage.all("SELECT project_id FROM chat_search_docs WHERE doc_type='message'")).toEqual([{ project_id }]);
+    }
+  } finally {
+    state.close();
+  }
 });
 
 it("checks the cache without forcing discovery under tight budgets", () => {
