@@ -16,6 +16,7 @@ import { assistant_text, NO_SESSION_RESULT } from "./session_result.js";
 import { normalize_public_status_payload } from "./status_assembler.js";
 import { OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_TERMINAL_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
+import { has_turn_receipt, UNKNOWN_STEER } from "./storage_operations.js";
 import { report_for_status, stored_final_report_json } from "./tool_inputs.js";
 import type { ToolService } from "./tools.js";
 import { annotate_worker_compatibility, live_worker_fingerprints, worker_row_to_tool } from "./worker_service.js";
@@ -167,7 +168,13 @@ export class OperationStatus {
     let latest = storage.get_operation(operation_id) ?? operation;
     const turn_id = optional_string(latest.turn_id), thread_id = optional_string(latest.thread_id);
     const pi = operation_request_from_row(latest).runner === "pi_rpc" ? json_loads_dict(latest.result_json) : null;
-    const pendingSteer = latest.operation_type === "steer_turn" && OPERATION_STARTABLE_STATUSES.has(latest.status);
+    const unconfirmedSteer = latest.operation_type === "steer_turn" && !has_turn_receipt(latest);
+    // A client can see a legacy DB before a worker has run startup recovery.
+    // The target's persisted completion does not prove delivery of the steer.
+    if (unconfirmedSteer && latest.status === "completed") {
+      latest = { ...latest, status: "unknown_after_app_server_exit", phase: "unknown_after_app_server_exit",
+        last_error: UNKNOWN_STEER, latest_report_hash: null, final_report_json: null };
+    }
     let turn: Payload | null = null, history_text: string | null = null;
     if (pi) {
       turn = { source: "pi_rpc", threadId: thread_id, turnId: turn_id, status: latest.status, updatedAt: latest.updated_at };
@@ -180,13 +187,12 @@ export class OperationStatus {
         turn.progressEventCount = 1;
         turn.latestProgressAt = pi.progress.observedAt;
       }
-    } else if (turn_id) {
+    } else if (turn_id && !unconfirmedSteer) {
       try {
         [turn, history_text] = turn_status_with_history_text(this.ctx, {
           turn_id, thread_id, last_messages, message_max_chars, progress_events, progress_max_chars,
         });
-        // A queued steer points at an existing turn; it has not itself been accepted yet.
-        if (!pendingSteer) latest = this.reconcile_operation_with_turn(latest, turn);
+        latest = this.reconcile_operation_with_turn(latest, turn);
       } catch (error) {
         if (!(error instanceof CodexMcpError)) throw error;
         turn = null;
@@ -221,7 +227,7 @@ export class OperationStatus {
       latestProgressAt: turn.latestProgressAt ?? null, tokenUsage: turn.tokenUsage ?? null,
       modelReroutes: turn.modelReroutes ?? [], warnings: turn.warnings ?? [],
     });
-    const pending = pi ? [] : this.ctx.lifecycle.pending_interactions_for_context({ thread_id, turn_id, status: "pending", limit: 20 });
+    const pending = pi || unconfirmedSteer ? [] : this.ctx.lifecycle.pending_interactions_for_context({ thread_id, turn_id, status: "pending", limit: 20 });
     const interactions: Payload[] = pending.length ? pending : turn?.pendingInteractions || [];
     response.pendingInteractions = interactions;
     const report = this.operation_final_report(latest, { turn_status: turn, message_max_chars, history_text });
@@ -234,7 +240,7 @@ export class OperationStatus {
         };
       }
     }
-    if (interactions.length && !pendingSteer && !OPERATION_TERMINAL_STATUSES.has(response.status)) {
+    if (interactions.length && !OPERATION_TERMINAL_STATUSES.has(response.status)) {
       const status = interactions.some(item => item.kind === "user_input") ? "waiting_for_user_input" : "waiting_for_approval";
       response.status = response.phase = status;
       if (latest.status !== status) storage.update_operation(operation_id, { status, phase: status, updated_at: now_iso() });
@@ -248,7 +254,7 @@ export class OperationStatus {
     };
     response.workerFreshness = { heartbeatAgeSeconds: response.workerState.stalenessSeconds ?? null };
     attach_recommendations(response);
-    if (include_events && !pi && (thread_id || turn_id)) {
+    if (include_events && !pi && !unconfirmedSteer && (thread_id || turn_id)) {
       response.events = storage.list_app_server_events({ thread_id, turn_id, limit: 50 })
         .map(row => event_to_tool(row, { include_payload: false }));
     }
@@ -266,6 +272,7 @@ export class OperationStatus {
   }
 
   operation_final_report(operation: Payload, { turn_status, message_max_chars, history_text }: ReportOptions): Payload | null {
+    if (operation.operation_type === "steer_turn" && !has_turn_receipt(operation)) return null;
     const request = operation_request_from_row(operation);
     const mode = optional_string(request.collaboration_mode) || optional_string(request.collaborationMode);
     if (mode === "plan" || !turn_status_has_trusted_terminal_evidence(turn_status) || operation.status !== "completed") return null;
@@ -302,6 +309,7 @@ export class OperationStatus {
   }
 
   reconcile_operation_with_turn(operation: Payload, turn_status: Payload): Payload {
+    if (operation.operation_type === "steer_turn" && !has_turn_receipt(operation)) return operation;
     const { storage } = this.ctx;
     const { operation_id } = operation;
     const current = String(operation.status || ""), state = String(turn_status.status || "");

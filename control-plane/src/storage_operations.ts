@@ -16,10 +16,43 @@ const active = [...OPERATION_ACTIVE_STATUSES].sort();
 const terminal = [...PROMPT_SUBMISSION_CLEANUP_STATUSES].sort();
 const placeholders = (values: string[]) => values.map(() => "?").join(",");
 const available = "(lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)";
+const exhausted = `status IN (${placeholders(startable)}) AND ${available}
+  AND COALESCE(attempt_count, 0) >= COALESCE(max_attempts, 3)`;
 const canStart = `status IN (${placeholders(startable)})
   AND COALESCE(attempt_count, 0) < COALESCE(max_attempts, 3)
   AND (next_attempt_at IS NULL OR next_attempt_at <= ?)`;
 const promptLinks = ["chat_id", "thread_id", "turn_id", "workflow_id", "status", "updated_at"];
+
+// A steer carries the existing target from submission onwards. Both the
+// legacy and Node writers persist result_json only after turn/steer succeeds.
+export function has_turn_receipt(row: Payload): boolean {
+  return !!row.turn_id && (row.operation_type !== "steer_turn" || !!row.result_json);
+}
+
+// For a steer the generation is written immediately before dispatch. Once
+// that point is reached, losing the reply is not permission to send it again.
+export function steer_delivery_uncertain(row: Payload): boolean {
+  return row.operation_type === "steer_turn" && row.attempt_count > 0 && row.app_server_generation != null && !row.result_json;
+}
+
+export const UNKNOWN_STEER = "Worker lost the turn/steer receipt; the steering input was not retried.";
+
+function recovery_ids(rows: Payload[], recover: (row: Payload) => string) {
+  const ids = {
+    resetOperationIds: [] as string[], runningOperationIds: [] as string[], completedOperationIds: [] as string[],
+    failedOperationIds: [] as string[], unknownOperationIds: [] as string[],
+  };
+  for (const row of rows) {
+    switch (recover(row)) {
+      case "queued": ids.resetOperationIds.push(row.operation_id); break;
+      case "running": ids.runningOperationIds.push(row.operation_id); break;
+      case "completed": ids.completedOperationIds.push(row.operation_id); break;
+      case "failed": ids.failedOperationIds.push(row.operation_id); break;
+      case "unknown_after_app_server_exit": ids.unknownOperationIds.push(row.operation_id); break;
+    }
+  }
+  return ids;
+}
 
 export function withOperations<T extends StorageConstructor>(Base: T) {
   return class extends Base {
@@ -123,12 +156,31 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
       now, limit = 50, worker_config_fingerprint, allow_cross_config_recovery = false, pi_enabled = true,
     }: WorkerConfig & Limit & { now: string; pi_enabled?: boolean }): Payload[] {
       const check = !allow_cross_config_recovery && worker_config_fingerprint;
+      const scope = [
+        check ? "AND (submitter_config_fingerprint IS NULL OR submitter_config_fingerprint = ?)" : "",
+        pi_enabled ? "" : "AND (request_json ->> 'runner') IS NOT 'pi_rpc'",
+      ].join(" ");
+      const params = check ? [worker_config_fingerprint] : [];
+      if (worker_config_fingerprint) {
+        // Scheduler scans must sweep a final attempt whose lease expired
+        // *after* startup. Such rows can never pass the lease eligibility
+        // test below. Recheck under the write lock before touching them.
+        const where = `FROM codex_operations WHERE ${exhausted} ${scope}`;
+        const args = [...startable, now, ...params];
+        if (this.get(`SELECT 1 ${where} LIMIT 1`, args)) this.transaction(() => {
+          for (const row of this.all(`SELECT * ${where}`, args)) this.recover_unleased(row, now);
+        });
+      }
       return this.all(`
         SELECT * FROM codex_operations
-        WHERE ${canStart} AND ${available}
-          ${check ? "AND (submitter_config_fingerprint IS NULL OR submitter_config_fingerprint = ?)" : ""}
-          ${pi_enabled ? "" : "AND (request_json ->> 'runner') IS NOT 'pi_rpc'"}
-        ORDER BY updated_at ASC LIMIT ?`, [...startable, now, now, ...(check ? [worker_config_fingerprint] : []), limit]);
+        WHERE ${canStart} AND ${available} ${scope}
+        ORDER BY updated_at ASC LIMIT ?`, [...startable, now, now, ...params, limit]);
+    }
+
+    private release_terminal_claim(operation_id: string, status: string, now: string): void {
+      this.run("DELETE FROM codex_resource_locks WHERE operation_id = ?", [operation_id]);
+      this.run(`UPDATE codex_operation_scheduling SET queue_status = ?, queued_reason = NULL,
+        slot_claim_json = NULL, updated_at = ? WHERE operation_id = ?`, [status, now, operation_id]);
     }
 
     fail_expired_pi_operations({ now }: { now: string }): void {
@@ -140,9 +192,11 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
         const failed = this.all(`
           UPDATE codex_operations SET status = 'failed', phase = 'failed',
             last_error = 'Worker lease expired during Pi execution; the prompt was not retried.',
-            completed_at = ?, updated_at = ?, lease_owner = NULL, lease_expires_at = NULL
+            completed_at = ?, updated_at = ?, lease_owner = NULL, lease_expires_at = NULL,
+            last_heartbeat_at = NULL, next_attempt_at = NULL
           WHERE ${eligible} RETURNING operation_id`, [now, now, now]);
         for (const { operation_id } of failed) {
+          this.release_terminal_claim(operation_id, "failed", now);
           this.update_prompt_submission_by_operation(operation_id, { status: "failed", updated_at: now });
         }
       });
@@ -162,61 +216,69 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
       updated_at: string; message: string;
     }): boolean {
       return this.transaction(() => {
-        const { changes } = this.run(`
-          UPDATE codex_operations SET status = 'failed', phase = 'failed', last_error = ?, completed_at = ?,
-            lease_owner = NULL, lease_expires_at = NULL, last_heartbeat_at = NULL, updated_at = ?
-          WHERE operation_id = ? AND status IN (${placeholders(startable)}) AND turn_id IS NULL
-            AND COALESCE(attempt_count, 0) >= COALESCE(max_attempts, 3)`,
-        [message, updated_at, updated_at, operation_id, ...startable]);
-        if (changes) this.update_prompt_submission_by_operation(operation_id, { status: "failed", updated_at });
-        return changes > 0;
+        const row = this.get(`SELECT * FROM codex_operations WHERE operation_id = ? AND ${exhausted}`,
+          [operation_id, ...startable, updated_at]);
+        return !!row && this.recover_unleased(row, updated_at, { message }) === "failed";
       });
+    }
+
+    // Called inside a transaction after checking the lease. Runtime receipts
+    // and ambiguous side effects take precedence over the retry budget.
+    private recover_unleased(row: Payload, now: string, { preserve_delay = false,
+      message = "Operation exhausted max attempts before receiving a turn receipt." } = {}): string {
+      const { operation_id, operation_type, thread_id } = row;
+      const request = json_loads_dict(row.request_json);
+      const fork = operation_type === "fork_thread";
+      const fields: Payload = {
+        lease_owner: null, lease_expires_at: null, last_heartbeat_at: null, next_attempt_at: null, updated_at: now,
+      };
+      let status: string;
+      if (request.runner === "pi_rpc" && row.attempt_count > 0) {
+        status = "failed";
+        fields.last_error = "Worker lease expired during Pi execution; the prompt was not retried.";
+      } else if (has_turn_receipt(row)) {
+        status = "running";
+      } else if (steer_delivery_uncertain(row) || (operation_type === "steer_turn" && row.status === "completed")) {
+        status = "unknown_after_app_server_exit";
+        fields.last_error = UNKNOWN_STEER;
+        fields.latest_report_hash = fields.final_report_json = null;
+      } else if (fork && thread_id && !String(request.message || "").trim()) {
+        status = "completed";
+        fields.last_error = null;
+      } else if ((fork && request._fork_start_attempted && !thread_id)
+        || (operation_type === "review_start" && request._review_start_attempted)) {
+        status = "unknown_after_app_server_exit";
+        fields.last_error = row.last_error ?? (fork
+          ? "MCP server restarted after thread/fork attempt before forked thread id was persisted."
+          : "MCP server restarted after review/start attempt before review turn id was persisted.");
+      } else if (row.attempt_count >= (row.max_attempts ?? 3)) {
+        status = "failed";
+        fields.last_error = message;
+      } else {
+        status = "queued";
+        if (preserve_delay) delete fields.next_attempt_at;
+      }
+      if (status !== "running" && status !== "queued") {
+        fields.completed_at = now;
+        this.release_terminal_claim(operation_id, status, now);
+      }
+      this.update_operation(operation_id, { ...fields, status, phase: status });
+      if (status !== "unknown_after_app_server_exit") {
+        this.update_prompt_submission_by_operation(operation_id, { status, updated_at: now });
+      }
+      return status;
     }
 
     recover_startup_operations({ now }: { now: string }): Payload {
       return this.transaction(() => {
         this.fail_expired_pi_operations({ now });
         const rows = this.all(`
-          SELECT operation_id, operation_type, thread_id, turn_id, request_json, last_error FROM codex_operations
-          WHERE status IN (${placeholders(startable)}) AND ${available}`, [...startable, now]);
-        const resetOperationIds: string[] = [], runningOperationIds: string[] = [];
-        const completedOperationIds: string[] = [], unknownOperationIds: string[] = [];
-        for (const row of rows) {
-          const { operation_id, operation_type, thread_id, turn_id } = row;
-          const request = json_loads_dict(row.request_json);
-          const fork = operation_type === "fork_thread";
-          let status: string;
-          const fields: Payload = {
-            lease_owner: null, lease_expires_at: null, last_heartbeat_at: null, next_attempt_at: null, updated_at: now,
-          };
-          if (turn_id) {
-            status = "running";
-            runningOperationIds.push(operation_id);
-          } else if (fork && thread_id && !String(request.message || "").trim()) {
-            status = "completed";
-            fields.completed_at = now;
-            fields.last_error = null;
-            completedOperationIds.push(operation_id);
-          } else if ((fork && request._fork_start_attempted && !thread_id)
-            || (operation_type === "review_start" && request._review_start_attempted)) {
-            // The remote action may have succeeded. Never retry an uncertain fork/review.
-            status = "unknown_after_app_server_exit";
-            fields.completed_at = now;
-            fields.last_error = row.last_error ?? (fork
-              ? "MCP server restarted after thread/fork attempt before forked thread id was persisted."
-              : "MCP server restarted after review/start attempt before review turn id was persisted.");
-            unknownOperationIds.push(operation_id);
-          } else {
-            status = "queued";
-            delete fields.next_attempt_at; // Retain a scheduled retry delay after a restart.
-            resetOperationIds.push(operation_id);
-          }
-          this.update_operation(operation_id, { ...fields, status, phase: status });
-          if (status !== "unknown_after_app_server_exit") {
-            this.update_prompt_submission_by_operation(operation_id, { status, updated_at: now });
-          }
-        }
-        return { resetOperationIds, runningOperationIds, completedOperationIds, unknownOperationIds };
+          SELECT * FROM codex_operations
+          WHERE (status IN (${placeholders(startable)}) OR
+            (operation_type = 'steer_turn' AND result_json IS NULL AND status IN ('completed', ${placeholders(active)})))
+            AND ${available}`, [...startable, ...active, now]);
+        const { failedOperationIds, ...ids } = recovery_ids(rows, row => this.recover_unleased(row, now, { preserve_delay: true }));
+        return failedOperationIds.length ? { ...ids, failedOperationIds } : ids;
       });
     }
 
@@ -254,26 +316,14 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
     }: StaleFilter & { now: string; operation_id?: string | null; dry_run?: boolean }): Payload {
       const recover = () => {
         const rows = this.all(`
-          SELECT operation_id, turn_id FROM codex_operations
+          SELECT * FROM codex_operations
           WHERE status IN (${placeholders(startable)}) AND updated_at < ? AND ${available}
             ${operation_id ? "AND operation_id = ?" : ""}
           ORDER BY updated_at ASC LIMIT ?`,
         [...startable, stale_before, now, ...(operation_id ? [operation_id] : []), limit]);
-        const resetOperationIds: string[] = [], runningOperationIds: string[] = [];
-        if (!dry_run) {
-          for (const row of rows) {
-            const status = row.turn_id ? "running" : "queued";
-            (row.turn_id ? runningOperationIds : resetOperationIds).push(row.operation_id);
-            this.update_operation(row.operation_id, {
-              status, phase: status, lease_owner: null, lease_expires_at: null,
-              last_heartbeat_at: null, next_attempt_at: null, updated_at: now,
-            });
-            this.update_prompt_submission_by_operation(row.operation_id, { status, updated_at: now });
-          }
-        }
         return {
           matchedOperationIds: rows.map(row => row.operation_id),
-          resetOperationIds, runningOperationIds, matchedOperationCount: rows.length,
+          ...recovery_ids(dry_run ? [] : rows, row => this.recover_unleased(row, now)), matchedOperationCount: rows.length,
           dryRun: dry_run, staleBefore: stale_before,
         };
       };

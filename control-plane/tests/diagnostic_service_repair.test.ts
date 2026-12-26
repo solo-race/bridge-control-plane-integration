@@ -111,6 +111,19 @@ it("previews stale recovery and respects foreign leases, scope, and existing acc
   expect(JSON.stringify(audit)).not.toContain("hidden input");
 });
 
+it("reports terminal recovery of exhausted attempts in the result and repair journal", async () => {
+  const { repair, storage, seed } = fixture();
+  seed("exhausted", {
+    status: "starting_turn", phase: "starting_turn", turn_id: null, attempt_count: 3, max_attempts: 3,
+  });
+  const args = { operation_id: "exhausted", stale_after_minutes: 1 };
+  expect(await repair("recover_stale_operations", args)).toMatchObject({ changed: false });
+  const result = await repair("recover_stale_operations", { ...args, dry_run: false });
+  expect(storage.get_operation("exhausted")?.status).toBe("failed");
+  expect(result).toMatchObject({ changed: true, result: { failedOperationIds: ["exhausted"], resetOperationIds: [] } });
+  expect(storage.get("SELECT changed FROM repair_runs WHERE repair_run_id = ?", [result.repairRunId])?.changed).toBe(1);
+});
+
 it("caps recovery candidates and rejects out-of-range repair limits", async () => {
   const { repair, seed } = fixture();
   for (let i = 0; i < 105; i++) {

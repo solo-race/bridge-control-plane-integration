@@ -12,6 +12,7 @@ import { OperationTargets } from "./operation_service_targets.js";
 import { OperationWrites } from "./operation_service_writes.js";
 import { session_result } from "./session_result.js";
 import { OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES } from "./statuses.js";
+import { has_turn_receipt, steer_delivery_uncertain, UNKNOWN_STEER } from "./storage_operations.js";
 import {
   DEFAULT_TOOL_START_TIMEOUT_SECONDS, OPERATION_HEARTBEAT_SECONDS, OPERATION_LEASE_TTL_SECONDS, stored_final_report_json,
 } from "./tool_inputs.js";
@@ -60,7 +61,7 @@ export class OperationService extends OperationStatus {
     if (!id || !this.ctx.can_execute_operations() || operation_tasks.has(id)) return;
     if (!pi_runner && operation_request_from_row(operation).runner === "pi_rpc") return;
     if (!OPERATION_STARTABLE_STATUSES.has(operation.status) || this.operation_config_mismatch(operation)) return;
-    if (operation.attempt_count >= (operation.max_attempts || 3) && !operation.turn_id) {
+    if (operation.attempt_count >= (operation.max_attempts ?? 3)) {
       this.fail_if_exhausted(id);
       return;
     }
@@ -135,10 +136,14 @@ export class OperationService extends OperationStatus {
     }, OPERATION_HEARTBEAT_SECONDS * 1000);
     try {
       if (!OPERATION_STARTABLE_STATUSES.has(operation.status) || (is_pi && !this.ctx.pi_runner)) return;
-      // A persisted turn means the prompt was accepted. A steer operation is
-      // the exception: its turn ID identifies the target, not a receipt.
-      if (!is_pi && operation.turn_id && operation.operation_type !== "steer_turn") {
+      if (!is_pi && has_turn_receipt(operation)) {
         this.transition(operation_id, "running", { next_attempt_at: null });
+        return;
+      }
+      if (steer_delivery_uncertain(operation)) {
+        this.transition(operation_id, "unknown_after_app_server_exit", {
+          last_error: UNKNOWN_STEER, completed_at: now_iso(), next_attempt_at: null,
+        });
         return;
       }
       const now = now_iso();
@@ -284,11 +289,17 @@ export class OperationService extends OperationStatus {
     const detail = message(error);
     const safe = redact_text(detail, { max_chars: 500 });
     log.warning("operation run failed operation_id=%s error=%s", operation_id, safe);
-    if (current.turn_id) {
+    if (has_turn_receipt(current)) {
       this.transition(operation_id, "running", {
         last_error: cancelled ? "MCP server shut down after turn/start; poll tracked turn status."
           : "Worker failed after turn/start; poll tracked turn status: " + detail,
         next_attempt_at: null,
+      });
+    } else if (operation_type === "steer_turn" && error instanceof CodexMcpError && !error.retryable) {
+      this.transition(operation_id, "failed", { last_error: safe, completed_at: now_iso(), next_attempt_at: null });
+    } else if (steer_delivery_uncertain(current)) {
+      this.transition(operation_id, "unknown_after_app_server_exit", {
+        last_error: UNKNOWN_STEER, completed_at: now_iso(), next_attempt_at: null,
       });
     } else if (operation_type === "review_start" && operation_review_start_attempted(current)) {
       if (cancelled || review_start_error_is_ambiguous(error)) {
@@ -302,13 +313,16 @@ export class OperationService extends OperationStatus {
     } else if (operation_type === "fork_thread" && operation_request_from_row(current)._fork_start_attempted && !current.thread_id) {
       this.writes.mark_fork_start_unknown_after_attempt(current, operation_request_from_row(current),
         "Worker lost certainty after thread/fork attempt: " + safe);
+    } else if (current.attempt_count >= (current.max_attempts ?? 3)) {
+      this.transition(operation_id, "failed", {
+        last_error: cancelled ? "MCP server shut down before turn/start on the final attempt." : detail,
+        completed_at: now_iso(), next_attempt_at: null,
+      });
     } else if (cancelled) {
       this.transition(operation_id, "queued", { last_error: "MCP server shut down before turn/start; operation will be retried." });
-    } else if (current.attempt_count < (current.max_attempts || 3)) {
+    } else {
       const delay = Math.min(60, Math.max(5, current.attempt_count * 5));
       this.transition(operation_id, "queued", { last_error: detail, next_attempt_at: future_iso(delay) });
-    } else {
-      this.transition(operation_id, "failed", { last_error: detail, completed_at: now_iso() });
     }
   }
 

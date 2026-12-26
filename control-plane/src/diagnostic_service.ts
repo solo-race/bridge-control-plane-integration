@@ -36,6 +36,7 @@ export class DiagnosticService extends DiagnosticReads {
     const after = snapshot();
     const changed = !dry_run && Boolean(
       raw.changed || raw.deletedPromptSubmissions || raw.resetOperationIds?.length || raw.runningOperationIds?.length
+      || raw.failedOperationIds?.length || raw.unknownOperationIds?.length || raw.completedOperationIds?.length
       || raw.correctedOperationIds?.length || raw.refreshedFinalReportOperationIds?.length
       || raw.restarted || raw.started || raw.expiredInteractions || raw.interrupted,
     );
@@ -122,7 +123,9 @@ export class DiagnosticService extends DiagnosticReads {
       // Storage handles age, lease expiry and the recovery limit. A thread or
       // workflow constraint further narrows this list, never broadens it.
       const preview = storage.recover_stale_operations({ ...filter, dry_run: true });
-      const matchedOperationIds: string[] = [], resetOperationIds: string[] = [], runningOperationIds: string[] = [];
+      const matchedOperationIds: string[] = [];
+      const terminal = ["completedOperationIds", "unknownOperationIds", "failedOperationIds"];
+      const groups = ["resetOperationIds", "runningOperationIds", ...terminal];
       for (const operation_id of preview.matchedOperationIds) {
         const row = storage.get_operation(operation_id);
         if (!row || target.some(([key, id]) => id && row[key] !== id)) continue;
@@ -131,14 +134,12 @@ export class DiagnosticService extends DiagnosticReads {
         matchedOperationIds.push(operation_id);
         if (!dry_run) {
           const result = storage.recover_stale_operations({ ...filter, operation_id, dry_run });
-          resetOperationIds.push(...result.resetOperationIds);
-          runningOperationIds.push(...result.runningOperationIds);
+          for (const group of groups) preview[group].push(...result[group]);
         }
       }
-      return {
-        ...preview, dryRun: dry_run, matchedOperationIds, matchedOperationCount: matchedOperationIds.length,
-        resetOperationIds, runningOperationIds,
-      };
+      // Preserve the original wire shape when no attempt became terminal.
+      for (const group of terminal) if (!preview[group].length) delete preview[group];
+      return { ...preview, dryRun: dry_run, matchedOperationIds, matchedOperationCount: matchedOperationIds.length };
     };
     return dry_run ? recover() : storage.transaction(recover);
   }
