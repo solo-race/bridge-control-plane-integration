@@ -125,6 +125,7 @@ export class ToolService {
   }
 
   enqueue_worker_command(tool_name: string, args: Payload): Payload {
+    args = this.lifecycle.worker_arguments(tool_name, args);
     const commandId = new_id("cmd_");
     const now = now_iso();
     this.storage.create_worker_command({
@@ -230,10 +231,20 @@ export class ToolService {
     codex_unarchive_thread: args => this.lifecycle.codex_unarchive_thread(args),
     codex_start_thread_compaction: args => this.lifecycle.codex_start_thread_compaction(args),
     codex_get_thread_compaction_status: args => this.lifecycle.codex_get_thread_compaction_status(args),
-    codex_get_worker_status: args => this.worker.codex_get_worker_status(args),
+    codex_get_worker_status: args => {
+      const result = this.worker.codex_get_worker_status(args);
+      result.recentCommands = result.recentCommands.filter((command: Payload) => this.lifecycle.can_read_worker_command(command));
+      return result;
+    },
     codex_get_queue_status: args => this.worker.codex_get_queue_status(args),
     codex_get_concurrency_status: args => this.worker.codex_get_concurrency_status(args),
-    codex_get_worker_command_status: args => this.worker.codex_get_worker_command_status(args),
+    codex_get_worker_command_status: args => {
+      const command = this.worker.codex_get_worker_command_status(args);
+      if (!this.lifecycle.can_read_worker_command(command)) {
+        throw invalid_argument("Worker command was not found.", { command_id: command.commandId });
+      }
+      return command;
+    },
     codex_restart_app_server: args => this.runtime.codex_restart_app_server(args),
     codex_get_app_server_status: args => this.runtime.codex_get_app_server_status(args),
     codex_get_runtime_capabilities: args => this.runtime.codex_get_runtime_capabilities(args),

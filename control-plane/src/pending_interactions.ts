@@ -15,7 +15,7 @@ export const SUPPORTED_INTERACTION_METHODS = new Set([
 ]);
 const APPROVAL_DECISIONS = ["accept", "acceptForSession", "cancel", "decline"];
 const ELICITATION_ACTIONS = ["accept", "cancel", "decline"];
-const SECRET_KEY = /secret|password|token|api_key|apikey|authorization/i;
+const SECRET_KEY = /secret|password|token|api[_-]?key|authorization|bearer/i;
 
 export const is_supported_interaction_method = (method: string) => SUPPORTED_INTERACTION_METHODS.has(method);
 const optional_str = (value: unknown) => value == null || value === "" ? null : String(value);
@@ -237,6 +237,32 @@ export function build_response_for_answer(method: string, params: Payload, args:
   }
 }
 
+// Worker commands are durable. Only a live resolver can receive secrets; do
+// not silently replace an answer with "[redacted]" and send it to Codex.
+export function response_for_worker(row: Payload, args: Payload): Payload {
+  const params = json_object(row.params_json);
+  const userInput = interaction_kind(row.method) === "user_input";
+  if ((userInput && questions_for_tool(params.questions).some(q => q.isSecret))
+    || was_redacted(args, redact_sensitive_payload(args) as Payload)) {
+    throw invalid_argument("Sensitive answers cannot be sent through the durable worker queue. Answer in the owning process instead.");
+  }
+  if (userInput && !question_ids(params.questions).length) {
+    throw invalid_argument("Cannot verify the questions for this interaction.");
+  }
+  // Rebuild even an explicit wire response from the method's recognized
+  // fields. The persisted command must not contain unrelated caller data.
+  const raw = args.raw_response;
+  if (!isObject(raw)) return build_response_for_answer(row.method, params, args);
+  const input: Payload = { ...raw, raw_response: null };
+  if (userInput && isObject(raw.answers)) {
+    input.answers = Object.fromEntries(Object.entries(raw.answers).map(([id, value]) => {
+      if (!isObject(value) || !Array.isArray(value.answers)) throw invalid_argument("Expected an array of answers for each question.");
+      return [id, value.answers];
+    }));
+  }
+  return build_response_for_answer(row.method, params, input);
+}
+
 export function default_response_for_method(method: string, params: Payload): Payload {
   switch (interaction_kind(method)) {
     case "approval": {
@@ -370,9 +396,14 @@ function redact_sensitive_payload(value: unknown): unknown {
 
 export function redact_response_for_storage(method: string, params: Payload, response: Payload): Payload {
   const redacted = redact_sensitive_payload(response) as Payload;
-  if (interaction_kind(method) === "user_input" && isObject(redacted.answers)) {
-    for (const { id, isSecret } of questions_for_tool(params.questions)) {
-      if (isSecret && id && Object.hasOwn(redacted.answers, id)) redacted.answers[id] = { answers: ["[redacted]"] };
+  if (interaction_kind(method) === "user_input") {
+    const questions = questions_for_tool(params.questions);
+    if (questions.some(q => q.isSecret)) {
+      // raw_response may include other unclassified fields. Only retain
+      // declared answers, and never the contents of secret questions.
+      const answers = isObject(redacted.answers) ? redacted.answers : {};
+      return { answers: Object.fromEntries(questions.filter(q => q.id && Object.hasOwn(answers, q.id))
+        .map(q => [q.id, q.isSecret ? { answers: ["[redacted]"] } : answers[q.id]])) };
     }
   }
   return redacted;

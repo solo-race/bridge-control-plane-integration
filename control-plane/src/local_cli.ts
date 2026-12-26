@@ -8,7 +8,6 @@ import { isObject, now_iso, type Payload } from "./common.js";
 import { project_id_for_path } from "./config.js";
 import { CodexMcpError, invalid_argument, state_busy, timeout } from "./errors.js";
 import { local_config } from "./local_workspace.js";
-import { build_response_for_answer } from "./pending_interactions.js";
 import { OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES } from "./statuses.js";
 import { is_sqlite_busy } from "./storage_database.js";
 import { ToolService } from "./tools.js";
@@ -238,7 +237,8 @@ async function send_control(service: ToolService, action: string, args: Payload,
     available.close();
     throw state_busy("No local executor owns this worktree.");
   }
-  const { commandId } = await service.call(action, args);
+  const { commandId, error } = await service.call(action, args);
+  if (error) throw new CodexMcpError(error.code, error.message);
   if (!commandId) throw new CodexMcpError("LOCAL_CONTROL_FAILED", "Could not queue the requested control action.");
   const deadline = performance.now() + 35_000;
   for (;;) {
@@ -263,7 +263,6 @@ async function reply(service: ToolService, [interaction_id, input]: string[], si
   }
   const row = service.storage.get_pending_interaction(interaction_id);
   if (row?.status !== "pending") throw invalid_argument("No matching pending interaction in this worktree.");
-  build_response_for_answer(row.method, JSON.parse(row.params_json), answer);
   const receipt = await send_control(service, "codex_answer_pending_interaction", { interaction_id, ...answer }, signal);
   return { ...receipt, interactionId: interaction_id, answered: true };
 }
