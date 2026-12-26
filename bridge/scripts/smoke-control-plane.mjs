@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import process from "node:process";
@@ -17,10 +17,10 @@ import { technicalTaskInput } from "../tests/fixtures/delegation-v3-fixtures.ts"
 
 const executablePath = planeBinary("codex-control-plane-mcp", {});
 const cli = fileURLToPath(new URL("../dist/cli/connect-gpt.js", import.meta.url));
-const fixture = fileURLToPath(new URL("../../control-plane/tests/fixtures/local_runtime.py", import.meta.url));
+const fixture = fileURLToPath(new URL("../../control-plane/tests/fixtures/local_runtime.ts", import.meta.url));
 const home = await realpath(await mkdtemp(join(tmpdir(), "codex-contract-")));
 const windows = process.platform === "win32";
-const runtime = join(home, windows ? "runtime.cmd" : "runtime");
+const runtime = windows ? join(home, "runtime.cmd") : fixture;
 const configPath = join(home, "bridge.json");
 const workerCwd = join(home, "worker");
 const questionRun = "2026-12-16T120001Z-contract-question";
@@ -36,7 +36,7 @@ try {
     if (key.startsWith("CODEX_") || key.startsWith("PI_")) delete process.env[key];
   }
   const environment = {
-    PATH: dirname(executablePath) + delimiter + process.env.PATH,
+    PATH: dirname(process.execPath) + delimiter + process.env.PATH,
     ...(windows ? { SYSTEMROOT: process.env.SYSTEMROOT, COMSPEC: process.env.COMSPEC } : {}),
     HOME: home, USERPROFILE: home, TMPDIR: home, TEMP: home, TMP: home,
     CODEX_CONTROL_PLANE_MCP_LOG: join(home, "server.log"),
@@ -47,9 +47,7 @@ try {
   Object.assign(process.env, environment, { CODEX_WORKSPACE_BRIDGE_CONFIG: configPath });
   await mkdir(workerCwd);
   await mkdir(join(home, ".codex"));
-  await writeFile(runtime, windows
-    ? `@echo off\r\n"${join(dirname(executablePath), "python.exe")}" "${fixture}" %*\r\n`
-    : `#!/usr/bin/env python3\n${await readFile(fixture, "utf8")}`, { mode: 0o700 });
+  if (windows) await writeFile(runtime, `@echo off\r\n"${process.execPath}" "${fixture}" %*\r\n`);
   // Passive preflight only checks for this file's existence.
   await writeFile(join(home, ".codex", "auth.json"), "{}");
   for (const repo of repos) await mkdir(repo.root);
@@ -165,19 +163,19 @@ async function verifyWorker(queued, environment) {
     throw error;
   } finally {
     if (windows) {
-      // Windows signals stop the CLI alone, not its Python child.
+      // Windows signals stop the CLI alone, not its worker child.
       if (worker.exitCode === null && worker.signalCode === null) {
         execFileSync("taskkill", ["/pid", String(worker.pid), "/t", "/f"], { stdio: "ignore" });
       }
       await closed;
     } else {
-      // Let asyncio shut down the runtimes. Bound the wait even on a failed test.
+      // Let the worker shut down the runtimes. Bound the wait even on a failed test.
       worker.kill("SIGINT");
       const kill = setTimeout(() => process.kill(-worker.pid, "SIGKILL"), 10_000);
       try {
         const [code] = await closed;
         assert.ok(code === 0 || code === 130, `worker exit ${code}: ${stderr}`);
-        assert.doesNotMatch(stderr, /Traceback/);
+        assert.doesNotMatch(stderr, /Uncaught|UnhandledPromiseRejection|^Error:/m);
       } finally {
         clearTimeout(kill);
       }

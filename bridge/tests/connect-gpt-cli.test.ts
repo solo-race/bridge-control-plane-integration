@@ -1,6 +1,6 @@
 import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, expect, test, vi } from "vitest";
 import { runConnectGptCli } from "../src/cli/connect-gpt.js";
 
@@ -579,6 +579,16 @@ describe("connect-gpt config CLI", () => {
 });
 
 describe("gpt-repo runner CLI", () => {
+  test("records the installed server script, not a Node binary or the task checkout", async ({ onTestFinished }) => {
+    const cwd = await mkdtemp(join(tmpdir(), "gpt-repo-enabled-"));
+    onTestFinished(() => rm(cwd, { recursive: true, force: true }));
+    await mkdir(join(cwd, "repo", ".git"), { recursive: true });
+    expect((await runCli(["mcp", "add", "repo", "--mode", "write"], cwd)).code).toBe(0);
+    expect((await runCli(["runner", "add", "repo", "--enable"], cwd)).code).toBe(0);
+    const config = JSON.parse(await readFile(join(cwd, "config.local.json"), "utf8"));
+    expect(config.delegation_runner.control_plane).toEqual({ executable: resolve("../control-plane/dist/server.js") });
+  });
+
   test("MCP exposure and runner access require separate grants and are revoked together", async ({ onTestFinished }) => {
     const cwd = await mkdtemp(join(tmpdir(), "gpt-repo-exposure-"));
     onTestFinished(() => rm(cwd, { recursive: true, force: true }));

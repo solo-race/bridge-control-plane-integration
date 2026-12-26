@@ -22,6 +22,12 @@ afterEach(async () => {
 });
 
 describe("CodexControlPlaneAdapter", () => {
+  it("starts a readable JavaScript entrypoint via Node without requiring an executable shim", async () => {
+    const { adapter } = await createAdapter("valid", { executablePath: fixturePath });
+    await adapter.connect();
+    expect(await adapter.health()).toMatchObject({ overallStatus: "healthy", serverName: "codex-control-plane-mcp" });
+  });
+
   it("connects once to the configured executable in forced client mode and closes repeatedly", async () => {
     const { adapter } = await createAdapter("valid", {
       executionMode: "worker",

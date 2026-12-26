@@ -1,7 +1,9 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { constants } from "node:os";
+import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
-import { planeBinary } from "./plane-path.js";
+import { planeBinary, planeCommand } from "./plane-path.js";
 
 type Environment = NodeJS.ProcessEnv;
 type Command = { executable: string; args: string[]; env: Environment };
@@ -17,10 +19,10 @@ export function directPlaneAction([group, action, ...args]: string[], env: Envir
       "CODEX_ALLOWED_ROOTS", "CODEX_PROJECTS_ROOT", "CODEX_PROJECTS_REGISTRY"]) {
       delete local[key];
     }
-    return { executable: planeBinary("codex-control-plane-mcp-local", env), args: [action, ...args], env: local };
+    return { ...planeCommand(planeBinary("codex-control-plane-mcp-local", env), [action, ...args]), env: local };
   }
   if (group === "plane" && action === "hooks") {
-    return { executable: planeBinary("codex-control-plane-mcp-hooks", env), args, env };
+    return { ...planeCommand(planeBinary("codex-control-plane-mcp-hooks", env), args), env };
   }
 }
 
@@ -57,11 +59,11 @@ export function configuredAction([group, action, ...args]: string[], configPath:
   }
   if (group === "plane") {
     if (action === "worker" || action === "admin") {
-      return { executable: planeBinary(`codex-control-plane-mcp-${action}`, env), args, env };
+      return { ...planeCommand(planeBinary(`codex-control-plane-mcp-${action}`, env), args), env };
     }
     if (action === "service") {
       const script = fileURLToPath(new URL("../../scripts/plane.mjs", import.meta.url));
-      if (args[0] === "install") env.GPT_REPO_PLANE_WORKER = planeBinary("codex-control-plane-mcp-worker", env);
+      if (args[0] === "install") env.GPT_REPO_PLANE_WORKER ??= planeBinary("codex-control-plane-mcp-worker", env);
       return { executable: process.execPath, args: [script, ...args], env };
     }
   }
@@ -69,6 +71,10 @@ export function configuredAction([group, action, ...args]: string[], configPath:
 
 /** No shell and no stdout decoration: stdio may itself carry MCP frames. */
 export async function runAction(command: Command, cwd: string): Promise<number> {
+  const script = command.args[0];
+  if (command.executable === process.execPath && script && isAbsolute(script) && !existsSync(script)) {
+    throw new Error(`Missing ${script}. Run corepack pnpm -r run build from the repository root.`);
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(command.executable, command.args, { cwd, env: command.env, stdio: "inherit" });
     const forward = (signal: NodeJS.Signals) => { child.kill(signal); };
@@ -76,7 +82,7 @@ export async function runAction(command: Command, cwd: string): Promise<number> 
     for (const signal of signals) process.on(signal, forward);
     child.once("error", (error) => {
       if ("code" in error && error.code === "ENOENT" && command.executable !== process.execPath) {
-        reject(new Error(`Missing ${command.executable}. Run uv sync --locked --package codex-control-plane-mcp from the repository root or set CODEX_WORKSPACE_PLANE_BIN.`));
+        reject(new Error(`Missing ${command.executable}. Check CODEX_WORKSPACE_PLANE_BIN or unset it to use the bundled control plane.`));
       } else {
         reject(error);
       }

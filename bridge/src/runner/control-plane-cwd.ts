@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 export function matchesPlaneCwd(cwd: string | null | undefined, root: string): boolean {
   if (cwd === root) return true;
-  // Plane's agent_safe_redactor.py (_redact_text/_path_ref at 543d340) treats
+  // Plane's agent_safe_redactor.ts (redact_text/path_ref) treats
   // cwd as text: spaces or delimiters can leave a literal suffix. The integration
   // fixture returns raw cwd; recorded unit cases exercise the real projection.
   // Compare the entire result; a mismatch fails closed as RUNNER_STEER_REJECTED.

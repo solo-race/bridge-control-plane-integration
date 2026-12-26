@@ -36,13 +36,14 @@ describe("plane user units", () => {
 
   it("pins the same config for the unified worker and runner after loading the service env file", () => {
     const units = renderPlaneUnits({
-      root: "/opt/bridge", node: "/bin/node", worker: "/bin/worker", unified: true,
+      root: "/opt/bridge", node: "/bin/node", worker: "/opt/control plane/dist/worker.js", unified: true,
       config: "/repo config/bridge.json", envFile: "/runtime.env", path: "/usr/bin"
     });
     for (const unit of Object.values(units)) {
       expect(unit).toContain('ExecStart="/usr/bin/env" "CODEX_WORKSPACE_BRIDGE_CONFIG=/repo config/bridge.json"');
     }
     expect(units["gpt-repo-plane-runner.service"]).toContain('"--config" "/repo config/bridge.json"');
+    expect(units["gpt-repo-plane-worker.service"]).toContain('"CODEX_MCP_EXECUTION_MODE=worker" "/bin/node" "/opt/control plane/dist/worker.js"');
   });
 
   it("escapes unit specifiers and command substitution syntax", () => {
@@ -106,6 +107,17 @@ it.skipIf(process.platform !== "linux")("installs against executable files and c
       "--user stop gpt-repo-plane-runner.service",
       "--user stop gpt-repo-plane-worker.service"
     ]);
+
+    // TypeScript outputs are ordinary readable files, not executable shims.
+    const serverEntry = join(root, "server.js");
+    const workerEntry = join(root, "worker.js");
+    writeFileSync(serverEntry, "", { mode: 0o644 });
+    writeFileSync(workerEntry, "", { mode: 0o644 });
+    setClient(serverEntry);
+    rmSync(unitDir, { recursive: true });
+    expect(plane(["install", runtime], { GPT_REPO_PLANE_WORKER: workerEntry }).status).toBe(0);
+    expect(readFileSync(join(unitDir, "gpt-repo-plane-worker.service"), "utf8"))
+      .toContain('"' + process.execPath + '" "' + workerEntry + '"');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

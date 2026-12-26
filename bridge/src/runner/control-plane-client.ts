@@ -6,6 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { ZodError } from "zod";
+import { planeCommand } from "../cli/plane-path.js";
 import { PLANE_ROUTING_KEYS, type PlaneRouting } from "./steering-runtime.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
@@ -158,10 +159,10 @@ export class ControlPlaneClient {
     let client: Client | undefined;
     let transport: ControlPlaneTransport | undefined;
     try {
-      const executable = await validateExecutable(this.executablePath);
+      const { executable, args } = await validateExecutable(this.executablePath);
       transport = new ControlPlaneTransport({
         command: executable,
-        args: [],
+        args,
         cwd: tmpdir(),
         env: controlPlaneEnvironment(this.runner, this.routing),
         stderr: "pipe"
@@ -253,13 +254,15 @@ function isMcpTimeout(error: unknown): boolean {
   return error instanceof McpError && error.code === ErrorCode.RequestTimeout;
 }
 
-async function validateExecutable(executablePath: string): Promise<string> {
+async function validateExecutable(executablePath: string) {
   if (!isAbsolute(executablePath)) throw new Error("Executable path must be absolute.");
   const resolved = await realpath(executablePath);
   const metadata = await stat(resolved);
   if (!metadata.isFile()) throw new Error("Executable path is not a file.");
-  await access(resolved, constants.X_OK);
-  return resolved;
+  const command = planeCommand(resolved);
+  // Compiled TypeScript is a readable Node entrypoint, not an executable shim.
+  await access(resolved, command.args.length ? constants.R_OK : constants.X_OK);
+  return command;
 }
 
 function extractToolPayload(result: Record<string, unknown>, requirePayload: boolean): Record<string, unknown> {
