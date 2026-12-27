@@ -1,8 +1,10 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, onTestFinished, test } from "vitest";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
+import { RunnerLockStore } from "../src/delegation/runner-lock-store.js";
+import { DelegationSupervisorStore } from "../src/delegation/supervisor-store.js";
 import { DelegationGateService } from "../src/services/delegation-gate-service.js";
 import { countLineageChildren } from "../src/services/lineage-children.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
@@ -66,4 +68,24 @@ test.each(["link", "dangling link", "file"])("discovery never follows a runs-roo
   await expect(new DelegationGateService(root).evaluate({
     repo_id: "fixture", paths: ["src/a.ts"], operation: "commit", head_sha: "a".repeat(40)
   })).resolves.toMatchObject({ status: "blocked", warnings: ["DELEGATION_GATE_DISCOVERY_UNSAFE"] });
+});
+
+test("direct selection and ownership never use redirected run parents", async () => {
+  const root = await mkdtemp(join(tmpdir(), "run-ownership-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const alternate = join(root, "alternate");
+  await mkdir(alternate);
+  await symlink(alternate, join(root, ".chatgpt"), "dir");
+  const invalid = { code: "AGENT_RUN_ARTIFACT_INVALID" };
+  await expect(new DelegationSupervisorStore(root).clearAdmissionBlock(runId)).rejects.toMatchObject(invalid);
+  await expect(access(join(alternate, "codex-runs"))).rejects.toMatchObject({ code: "ENOENT" });
+
+  const paths = runPaths(runId);
+  const ids = { repo_id: "fixture", run_id: runId };
+  await mkdir(join(root, paths.run_dir), { recursive: true });
+  await writeFile(join(root, paths.manifest_path), JSON.stringify({
+    schema_version: 1, ...ids, prompt_path: paths.prompt_path, result_path: paths.legacy_result_path
+  }));
+  await expect(new DelegationRunStore(root).readRun(runId)).rejects.toMatchObject(invalid);
+  await expect(new RunnerLockStore(root).acquire({ ...ids, owner_id: "owner" })).rejects.toMatchObject(invalid);
 });

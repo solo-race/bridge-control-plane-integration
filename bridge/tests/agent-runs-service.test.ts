@@ -636,6 +636,27 @@ describe("AgentRunsService", () => {
     } satisfies Partial<RepoReaderError>);
   });
 
+  test.each([".chatgpt", ".chatgpt/codex-runs"])("rejects a redirected %s before writing a private reply", async (path) => {
+    const { root } = await createRepoFixture();
+    const target = join(root, "src");
+    await writeRun(target, RUN_A, { mode: "queued", requested_runner: "codex_sdk" });
+    await writeStatus(target, RUN_A, "fixture", "awaiting_input");
+    const store = new AgentRunnerInteractionStore(target);
+    const turn = { repo_id: "fixture", run_id: RUN_A, turn_index: 1 };
+    await store.writeSession({
+      ...turn, provider: "codex_sdk", thread_id: "thread", last_consumed_reply_turn_index: null,
+      created_at: "2026-07-13T10:00:00.000Z"
+    });
+    const question = await store.writeQuestion({ ...turn, questions: [{ question_id: "q-1", prompt: "Ready?" }] });
+    if (path !== ".chatgpt") await mkdir(join(root, ".chatgpt"));
+    await symlink(join(target, path), join(root, path), "dir");
+
+    await expect(new AgentReplyService(root, new PathSandbox(root)).write({
+      ...turn, expected_question_sha256: question.sha256, answers: [{ question_id: "q-1", answer: "Yes" }]
+    })).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
+    expect(await store.readReply("fixture", RUN_A, 1)).toBeUndefined();
+  });
+
   test("reply distinguishes a missing status from an unsafe status", async () => {
     const { root } = await createRepoFixture();
     await writeRun(root, RUN_A, { mode: "queued", requested_runner: "codex_sdk" });

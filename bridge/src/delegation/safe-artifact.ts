@@ -1,23 +1,22 @@
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { link, lstat, open, readdir, realpath, rm } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { readFilePrefix } from "../services/bounded-read.js";
-import { isPathWithinRoot, PathSandbox } from "../services/path-sandbox.js";
+import { isPathWithinRoot } from "../services/path-sandbox.js";
 import { AGENT_RUNNER_RUNS_DIR } from "../policies/delegation-control-artifacts.js";
-import { isArtifactReadError, RepoReaderError } from "../runtime/errors.js";
-import { atomicWriteJson, isAlreadyExistsOrLoop, isNotFoundError } from "../runtime/fs-helpers.js";
+import { RepoReaderError } from "../runtime/errors.js";
+import { atomicWriteJson, isAlreadyExistsOrLoop, isFileReadError, isNotFoundError } from "../runtime/fs-helpers.js";
 
-// Resolve the parent inside the sandbox, but never follow a runs-root link,
-// including a dangling link that realpath would report as missing.
+// Check both fixed components without following links. Redirecting even to
+// another directory in this repo would expose private replies under an alias.
 export async function resolveRunsDirectory(root: string): Promise<string | undefined> {
+  const path = join(root, AGENT_RUNNER_RUNS_DIR);
   try {
-    const parent = await new PathSandbox(root).resolve(dirname(AGENT_RUNNER_RUNS_DIR));
-    const path = join(parent.absolutePath, basename(AGENT_RUNNER_RUNS_DIR));
-    if ((await lstat(path)).isDirectory()) return path;
+    if ((await lstat(dirname(path))).isDirectory() && (await lstat(path)).isDirectory()) return path;
   } catch (error) {
     if (isNotFoundError(error)) return undefined;
-    if (!isArtifactReadError(error)) throw error;
+    if (!isFileReadError(error)) throw error;
   }
   throw artifactError(AGENT_RUNNER_RUNS_DIR);
 }
@@ -36,7 +35,7 @@ export async function readRunEntries(root: string) {
 // Shared boundary for repository-owned delegation artifacts.
 export async function readSafeRunArtifact(root: string, path: string, maxBytes: number): Promise<string | undefined> {
   try {
-    const target = await existingRunFile(root, path);
+    const target = await existingRunEntry(root, path, "file");
     // Bound the actual read, not an earlier file size that can change before open.
     const { buffer, truncated } = await readFilePrefix(target, maxBytes);
     if (truncated) throw artifactError(path);
@@ -47,27 +46,26 @@ export async function readSafeRunArtifact(root: string, path: string, maxBytes: 
   }
 }
 
-async function existingRunFile(root: string, path: string): Promise<string> {
+async function existingRunEntry(root: string, path: string, kind: "file" | "directory"): Promise<string> {
   const absolute = join(root, path);
   // Check the entry itself first: a dangling symlink is unsafe, not absent.
   const stat = await lstat(absolute);
-  if (!stat.isFile()) throw artifactError(path);
+  if (!(kind === "file" ? stat.isFile() : stat.isDirectory())) throw artifactError(path);
   const [rootReal, targetReal] = await Promise.all([realpath(root), realpath(absolute)]);
-  if (!isPathWithinRoot(rootReal, targetReal)) throw artifactError(path);
+  // Only the repository root may have an alias. A redirected parent could
+  // put private artifacts under a path that the public tools can read.
+  if (!isPathWithinRoot(rootReal, targetReal) || targetReal !== join(rootReal, path)) throw artifactError(path);
   return targetReal;
 }
 
 export async function assertSafeRunDirectory(root: string, path: string): Promise<void> {
-  const absolute = join(root, path);
-  if (!(await lstat(absolute)).isDirectory()) throw artifactError(path);
-  const [rootReal, targetReal] = await Promise.all([realpath(root), realpath(absolute)]);
-  if (!isPathWithinRoot(rootReal, targetReal)) throw artifactError(path);
+  await existingRunEntry(root, path, "directory");
 }
 
 export async function assertSafeRunWrite(root: string, path: string): Promise<void> {
   await assertSafeRunDirectory(root, path.split("/").slice(0, -1).join("/"));
   try {
-    await existingRunFile(root, path);
+    await existingRunEntry(root, path, "file");
   } catch (error) {
     if (!isNotFoundError(error)) throw error;
   }

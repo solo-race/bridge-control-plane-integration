@@ -72,7 +72,7 @@ const WARNING_PASS_FAILED = "RUNNER_DAEMON_PASS_FAILED";
 const PUBLISHER_CONFLICT_CODE = "RUNNER_DAEMON_ACTIVE";
 /** A configured repository whose root no longer resolves publishes nothing. */
 const WARNING_SUPERVISOR_REPO_UNRESOLVED = "RUNNER_SUPERVISOR_REPO_UNRESOLVED";
-/** A supervisor publication that failed without an owning error code. */
+/** A failed supervisor publication, distinct from publisher contention. */
 const WARNING_SUPERVISOR_PUBLISH_FAILED = "RUNNER_SUPERVISOR_PUBLISH_FAILED";
 /**
  * A lease refresh that failed without an owning error code. The lease replace
@@ -476,7 +476,7 @@ export class DelegationRunnerDaemon {
         durable = await store.addAdmissionBlock(runId) ?? durable;
       }
     } catch (error) {
-      this.recordRepoWarning(repoId, this.boundedCode(error) ?? WARNING_SUPERVISOR_PUBLISH_FAILED);
+      this.recordPublishFailure(repoId, error);
       return;
     }
     this.pendingBlockedRunIds.delete(repoId);
@@ -702,7 +702,7 @@ export class DelegationRunnerDaemon {
       this.clearRepoWarning(repoId, PUBLISHER_CONFLICT_CODE);
       this.ownership.set(repoId, "owned");
     } catch (error) {
-      this.recordRepoWarning(repoId, this.boundedCode(error) ?? WARNING_SUPERVISOR_PUBLISH_FAILED);
+      this.recordPublishFailure(repoId, error);
       if (isForeignPublisherRefusal(error)) {
         this.ownership.set(repoId, "foreign");
         return;
@@ -713,6 +713,12 @@ export class DelegationRunnerDaemon {
       const holder = await store.readPublisher().catch(ignoreArtifactReadError);
       this.ownership.set(repoId, holder?.publisher_id === this.publisherId ? "owned" : "uncertain");
     }
+  }
+
+  private recordPublishFailure(repoId: string, error: unknown): void {
+    const code = this.boundedCode(error);
+    if (code !== PUBLISHER_CONFLICT_CODE) this.recordRepoWarning(repoId, WARNING_SUPERVISOR_PUBLISH_FAILED);
+    if (code) this.recordRepoWarning(repoId, code);
   }
 
   /** Bounded, deduplicated warning codes for one repository. */

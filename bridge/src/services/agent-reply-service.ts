@@ -3,6 +3,7 @@ import { DelegationInteractionStore, interactionPaths } from "../delegation/inte
 import { DelegationRunStore } from "../delegation/run-store.js";
 import type { AgentReplyInput, AgentReplyResult } from "../contracts/agent-reply.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { sameStringSet } from "../runtime/string-set.js";
 import { AgentRunsService } from "./agent-runs-service.js";
 import type { PathSandbox } from "./path-sandbox.js";
 
@@ -18,8 +19,8 @@ export class AgentReplyService {
   }
 
   async write(input: AgentReplyInput): Promise<AgentReplyResult> {
-    const [run, status, session, question] = await Promise.all([
-      this.runs.readRun(input.run_id),
+    const run = await this.runs.readRun(input.run_id);
+    const [status, session, question] = await Promise.all([
       this.runs.readStatus(input.run_id),
       this.interactions.readSession(input.repo_id, input.run_id),
       this.interactions.readQuestion(input.repo_id, input.run_id, input.turn_index)
@@ -38,9 +39,9 @@ export class AgentReplyService {
     if (!question || !safeHashEqual(question.sha256, input.expected_question_sha256)) {
       throw new RepoReaderError("RUNNER_REPLY_STALE", "The expected question hash is stale or does not match the current question.");
     }
-    const expectedIds = question.question.questions.map(({ question_id }) => question_id).sort();
-    const suppliedIds = input.answers.map(({ question_id }) => question_id).sort();
-    if (JSON.stringify(expectedIds) !== JSON.stringify(suppliedIds)) {
+    const expectedIds = question.question.questions.map(({ question_id }) => question_id);
+    const suppliedIds = input.answers.map(({ question_id }) => question_id);
+    if (!sameStringSet(expectedIds, suppliedIds)) {
       throw new RepoReaderError("RUNNER_REPLY_STALE", "Answers must match every current question_id exactly once.");
     }
 

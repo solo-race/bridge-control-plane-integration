@@ -276,8 +276,8 @@ describe("runner supervisor publication", () => {
       scenario: "operation-status-running",
       pollRecommended: false
     });
-    // An unusable runs directory for idle only: `mkdir` on the publication path
-    // fails, which must stay a bounded warning for that repository.
+    // Only the idle repository has an unusable runs directory. Report both
+    // the failed publication and its cause without affecting the owner.
     await mkdir(join(repoOf(fixture, "fixture-idle").root, ".chatgpt"), { recursive: true });
     await writeFile(join(repoOf(fixture, "fixture-idle").root, AGENT_RUNNER_RUNS_DIR), "not a directory\n", "utf8");
     const { daemon, result } = startDaemon(fixture);
@@ -293,6 +293,8 @@ describe("runner supervisor publication", () => {
     // for the repository that hit it, and the owner's record keeps no ownership
     // conflict either way.
     expect(daemon.snapshot().warnings).toContain("RUNNER_SUPERVISOR_PUBLISH_FAILED");
+    expect(daemon.snapshot().warnings).toContain("AGENT_RUN_ARTIFACT_INVALID");
+    expect(later.warnings).not.toContain("AGENT_RUN_ARTIFACT_INVALID");
     expect(later.warnings).not.toContain("RUNNER_DAEMON_ACTIVE");
     // The failing repository has no state at all, and the daemon keeps passing.
     expect(await readSupervisor(fixture, "fixture-idle")).toBeUndefined();

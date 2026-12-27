@@ -11,7 +11,7 @@ import {
 } from "./artifact-contracts.js";
 import { atomicWriteJson, hasFsErrorCode } from "../runtime/fs-helpers.js";
 import { removeClaimedMarker } from "./marker.js";
-import { assertSafeRunDirectory, createExclusiveRunJson, readSafeRunArtifact } from "./safe-artifact.js";
+import { assertSafeRunDirectory, createExclusiveRunJson, readSafeRunArtifact, resolveRunsDirectory } from "./safe-artifact.js";
 import { RepoReaderError } from "../runtime/errors.js";
 
 export const AGENT_RUNNER_SUPERVISOR_STATE_PATH = `${AGENT_RUNNER_RUNS_DIR}/.runner-supervisor.json`;
@@ -338,8 +338,10 @@ export class DelegationSupervisorStore {
       updated_at: now
     };
 
-    await mkdir(join(this.root, AGENT_RUNNER_RUNS_DIR), { recursive: true });
-    await assertSafeRunDirectory(this.root, AGENT_RUNNER_RUNS_DIR);
+    if (!await resolveRunsDirectory(this.root)) {
+      await mkdir(join(this.root, AGENT_RUNNER_RUNS_DIR), { recursive: true });
+      await assertSafeRunDirectory(this.root, AGENT_RUNNER_RUNS_DIR);
+    }
     const deadline = Date.now() + waitBudgetMs;
     let retryDelayMs = MUTEX_RETRY_DELAY_MS;
 
