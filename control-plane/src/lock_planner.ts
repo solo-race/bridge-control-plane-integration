@@ -10,9 +10,10 @@ export function operation_is_write_turn(
   operation: Payload, request: Payload, { inherit_permissions = false }: { inherit_permissions?: boolean } = {},
 ): boolean {
   if (!operation_consumes_turn_slot(operation, request)) return false;
-  // Codex resolves inherited profiles at runtime; they may permit writes.
+  // The thread's existing policy isn't resolved until resume, after scheduling.
+  // Treat it like an inherited profile: it may permit writes.
   return request.runner === "pi_rpc" || inherit_permissions ||
-    ["workspace-write", "danger-full-access"].includes(String(request.sandbox || "").trim());
+    ["workspace-write", "danger-full-access", "respect_existing"].includes(String(request.sandbox || "").trim());
 }
 
 interface LockOptions {

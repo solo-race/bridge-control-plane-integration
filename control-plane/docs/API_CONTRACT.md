@@ -204,7 +204,9 @@ The worker uses these limits:
 - `priority`: `low`, `normal`, or `high`.
 - `estimated_cost_class`: `light`, `normal`, or `heavy`.
 
-If a write turn uses `workspace-write` or `danger-full-access` without
+The worker treats `respect_existing` and inherited permission profiles as
+potentially writable because the runtime resolves them after scheduling.
+If a write turn uses either of those, `workspace-write`, or `danger-full-access` without
 `resource_keys`, the worker takes a broad project write lock that conflicts
 with all scoped writes in that project. With disjoint `resource_keys`,
 Codex write turns in one project may run in parallel. Pi writes take a broad

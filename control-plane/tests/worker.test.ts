@@ -106,16 +106,44 @@ it("serializes broad writes and overlapping resource keys and lets disjoint writ
     storage.replace_resource_locks_for_operation({ operation_id: row.operation_id, locks: decision.locks });
   };
   lock(add("broad", {}, write));
+  const inherited = add("resume", { operation_type: "send_message", thread_id: "existing" }, { sandbox: "respect_existing" });
+  expect(worker.can_start_operation(inherited).reason).toBe("resource_lock_conflict");
   expect(worker.can_start_operation(add("also", {}, write)).reason).toBe("resource_lock_conflict");
   expect(worker.can_start_operation(add("scoped", {}, write, ["one"])).reason).toBe("resource_lock_conflict");
   expect(worker.can_start_operation(add("read", {}, { sandbox: "read-only" })).allowed).toBe(true);
   storage.release_resource_locks_for_operation("broad");
+  lock(inherited);
+  expect(worker.can_start_operation(add("overlap", {}, write, ["one"])).reason).toBe("resource_lock_conflict");
+  storage.release_resource_locks_for_operation("resume");
   lock(add("file", {}, write, ["one", "./one"]));
   expect(worker.can_start_operation(add("unscoped", {}, write)).reason).toBe("resource_lock_conflict");
   expect(storage.list_resource_locks({ operation_id: "file" })).toHaveLength(1);
   expect(worker.can_start_operation(add("same", {}, write, ["one"])).reason).toBe("resource_lock_conflict");
   lock(add("other", {}, write, ["two"]));
   expect(worker.can_start_operation(add("safe", {}, { sandbox: "read-only" }, ["one"])).allowed).toBe(true);
+});
+
+it("keeps a live writer's scope exclusive after its lock TTL or a worker upgrade", () => {
+  const { worker, add, storage } = setup();
+  const write = { sandbox: "workspace-write" };
+  const row = add("old", { operation_type: "send_message", thread_id: "existing", turn_id: "live", status: "running" },
+    { sandbox: "respect_existing" }, ["one"]);
+  storage.upsert_tracked_turn({
+    turn_id: "live", thread_id: "existing", status: "running", started_at: now_iso(), updated_at: now_iso(),
+  });
+  // Legacy schedulers only held a thread lock here.
+  storage.ensure_thread_active_lock_for_operation(row.operation_id, {
+    thread_id: row.thread_id, project_id: row.project_id, worker_id: "old-worker",
+    created_at: now_iso(), expires_at: future_iso(60),
+  });
+  const conflicting = add("same", {}, write, ["one"]);
+  expect(worker.can_start_operation(conflicting).reason).toBe("resource_lock_conflict");
+  storage.cleanup_resource_locks({ now: future_iso(90) });
+  expect(worker.can_start_operation(conflicting).reason).toBe("resource_lock_conflict");
+  expect(worker.can_start_operation(add("broad", {}, write)).reason).toBe("resource_lock_conflict");
+  expect(worker.can_start_operation(add("disjoint", {}, write, ["two"])).allowed).toBe(true);
+  storage.update_tracked_turn_status("live", { status: "completed", updated_at: now_iso() });
+  expect(worker.can_start_operation(conflicting).allowed).toBe(true);
 });
 
 it("compares write-lock owners by exact project identity, including a missing project ID", () => {

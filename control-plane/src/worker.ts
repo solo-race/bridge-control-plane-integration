@@ -302,12 +302,24 @@ export class CentralWorker {
 
     const locks = this.locks_for_operation(operation, request, scheduling);
     const existing = storage.list_resource_locks({ limit: -1 }).filter(row => row.operation_id !== operation.operation_id);
+    const writing = locks.some(lock => lock.lock_key.endsWith(":write"));
+    if (writing) {
+      // A turn can outlive its lock TTL or have been scheduled before its
+      // permissions were classified as writable. Recover its scope from the
+      // active receipt, not from an expired lock or the next request.
+      const owners = new Set(existing.filter(row => row.lock_key.endsWith(":write")).map(row => row.operation_id));
+      for (const row of active) {
+        if (owners.has(row.operation_id) || project_key(row) !== projectKey) continue;
+        const planned = this.locks_for_operation(row, operation_request_from_row(row), row);
+        existing.push(...planned.filter(lock => lock.lock_key.endsWith(":write")));
+      }
+    }
     const keys = new Set(locks.map(lock => lock.lock_key));
     if (existing.some(row => keys.has(row.lock_key))) return deny("resource_lock_conflict");
     // A project-wide lock (including Pi) overlaps every write in that
     // project, in either acquisition order. IDs and paths can contain ":".
     const broad = new Set([`project:${projectKey}:write`, `pi-project:${projectKey}:write`]);
-    if (locks.some(lock => lock.lock_key.endsWith(":write")) && existing.some(row => broad.has(row.lock_key))) {
+    if (writing && existing.some(row => broad.has(row.lock_key))) {
       return deny("resource_lock_conflict");
     }
     if (locks.some(lock => broad.has(lock.lock_key))) {
