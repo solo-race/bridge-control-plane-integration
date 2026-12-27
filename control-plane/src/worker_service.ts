@@ -40,12 +40,24 @@ export function active_turn_operations(storage: McpStorage, { limit = -1, includ
 export class WorkerService {
   constructor(readonly ctx: ToolService) {}
 
+  private recent_commands(limit: number): Payload[] {
+    const { config, storage, lifecycle } = this.ctx;
+    // Skip inaccessible commands before applying the public page limit.
+    const rows = config.bound_projects === null ? storage.list_worker_commands({ limit })
+      : storage.connection.prepare("SELECT * FROM codex_worker_commands ORDER BY updated_at DESC").iterate();
+    const commands: Payload[] = [];
+    for (const row of rows) {
+      if (!lifecycle.can_read_worker_command(row)) continue;
+      commands.push(worker_command_row_to_tool(row, { include_result: false }));
+      if (commands.length === limit) break;
+    }
+    return commands;
+  }
+
   codex_get_worker_status(args: Payload): Payload {
     const limit = bounded_int(args.limit ?? 20, 1, 100);
     const workers = this.ctx.storage.list_workers({ limit }).map(worker_row_to_tool);
-    const recentCommands = args.include_recent_commands
-      ? this.ctx.storage.list_worker_commands({ limit }).map(row => worker_command_row_to_tool(row, { include_result: false }))
-      : [];
+    const recentCommands = args.include_recent_commands ? this.recent_commands(limit) : [];
     const live = workers.some(isLiveWorker);
     return {
       ok: true, executionMode: this.ctx.config.execution_mode, workerOwner: this.ctx.worker_owner,
@@ -113,7 +125,7 @@ export class WorkerService {
     const command_id = required_string(args, "command_id");
     const max_result_chars = bounded_int(args.max_result_chars ?? 12000, 0, 200000);
     const row = this.ctx.storage.get_worker_command(command_id);
-    if (!row) throw invalid_argument("Worker command was not found.", { command_id });
+    if (!row || !this.ctx.lifecycle.can_read_worker_command(row)) throw invalid_argument("Worker command was not found.", { command_id });
     const payload = worker_command_row_to_tool(row, { include_result: Boolean(args.include_result ?? true), max_result_chars });
     const pollRecommended = !["completed", "failed", "timed_out", "cancelled", "canceled"].includes(payload.status);
     const elapsedMs = Math.trunc(performance.now() - started);
