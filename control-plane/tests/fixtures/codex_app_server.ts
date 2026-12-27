@@ -90,6 +90,13 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "turn/interrupt": {
       if (prompt === "interrupt exit") process.exit(19);
       if (prompt === "interrupt rejected") { emit({ id, error: { message: "not interruptible" } }); break; }
+      if (prompt === "interrupt empty completion" || prompt === "interrupt tool completion") {
+        if (prompt === "interrupt tool completion") {
+          event("item/completed", { item: { type: "commandExecution", exitCode: 0, aggregatedOutput: "render complete" } });
+        }
+        emit({ method: "turn/completed", params: { ...params, turn: { id: params.turnId, status: "completed" } } });
+        break;
+      }
       if (prompt === "interrupt race") finish("completed before interrupt");
       if (prompt !== "interrupt ack" && prompt !== "interrupt timeout") {
         emit({ method: "turn/completed", params: { ...params, turn: { id: params.turnId, status: "interrupted" } } });

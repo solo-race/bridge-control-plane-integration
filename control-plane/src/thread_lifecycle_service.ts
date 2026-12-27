@@ -8,6 +8,7 @@ import {
 } from "./errors.js";
 import { operation_request_from_row, pending_interaction_summary } from "./operation_payloads.js";
 import { response_for_worker } from "./pending_interactions.js";
+import { NO_SESSION_RESULT, tracked_result } from "./session_result.js";
 import { OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
 import { has_turn_receipt } from "./storage_operations.js";
 import type { ToolService } from "./tools.js";
@@ -372,7 +373,16 @@ export class ThreadLifecycleService {
       const interrupt = operation ? json_loads_dict(row.result_json).interrupt : json_loads_dict(row.interrupt_json);
       if (!interrupt?.requestedAt) return null;
       if (row.status === "interrupted") interrupt.confirmedAt = row.completed_at;
-      return this.interrupt_receipt(row, args.operation_id ?? target?.operationId, interrupt);
+      const receipt = this.interrupt_receipt(row, args.operation_id ?? target?.operationId, interrupt);
+      // A raw Codex completion is not a successful operation without a
+      // result. Use the same persisted text, plan, artifact and tool evidence
+      // as turn status; Pi has already classified its own settlement.
+      if (!operation && row.status === "completed"
+        && !tracked_result(row, this.ctx.storage.get_tracked_turn_plans(row.turn_id)).produced) {
+        receipt.status = "failed";
+        receipt.lastError = NO_SESSION_RESULT;
+      }
+      return receipt;
     } catch (error) {
       if (error instanceof CodexMcpError) return null;
       throw error;

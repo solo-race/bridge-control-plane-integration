@@ -254,6 +254,24 @@ it("reports an interrupted turn to a queued client even when the interrupt ACK m
   });
 });
 
+it.each([["empty", "failed"], ["tool", "completed"]])("preserves %s completion evidence when an interrupt loses its ACK", async (kind, expected) => {
+  const { operation_id, worker, status, client } = await dispatch(`interrupt ${kind} completion`);
+  const { commandId } = await client.call("codex_interrupt_turn", { operation_id, timeout_seconds: 1 });
+  await worker.process_worker_commands();
+  const terminal = status();
+  const error = kind === "empty" ? { lastError: "no_session_result" } : {};
+  expect(terminal).toMatchObject({
+    status: expected, ...error, reconciliationState: { trustedTerminal: true },
+    sessionResult: { produced: kind === "tool", source: kind === "tool" ? "tool" : null },
+  });
+  expect(await client.call("codex_get_worker_command_status", { command_id: commandId })).toMatchObject({
+    status: "completed", commandTimedOut: false, result: {
+      operationId: operation_id, requestAccepted: false, interrupted: false, terminalConfirmed: true,
+      status: terminal.status, ...error, pollRecommended: false,
+    },
+  });
+});
+
 it.each([["interrupt race", "completed"], ["interrupt exit", "unknown_after_app_server_exit"],
   ["interrupt lost ack", "interrupted"]])("preserves actual evidence after %s", async (message, expected) => {
   const { operation_id, worker, status, app } = await dispatch(message);
