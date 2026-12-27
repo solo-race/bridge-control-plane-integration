@@ -1,3 +1,4 @@
+import { sha256 } from "../../src/runtime/sha256.js";
 import { CodexTaskInputSchema, CodexTaskWriteInputSchema, type CodexTask, type CodexTaskInput, type CodexTaskResult, type CodexTaskWrite, type CodexTaskWriteInput, type CodexTaskWriteResult } from "../../src/contracts/codex-task.contract.js";
 import { FileWriter } from "../../src/services/file-writer.js";
 import { GitService } from "../../src/services/git-service.js";
@@ -9,7 +10,6 @@ import {
   bindPromptToBaseline,
   effectiveForbiddenPatterns,
   numberedAcceptanceCriteria,
-  sha256Text,
   type CodexBaseline
 } from "../../src/services/codex-task-policy.js";
 import { renderCodexPrompt } from "../../src/legacy/codex-v2/renderer.js";
@@ -60,7 +60,7 @@ export class LegacyCodexV2TaskFixture {
       result_path: paths.resultPath,
       result_json_path: paths.resultJsonPath,
       manifest_path: paths.manifestPath,
-      prompt_sha256: sha256Text(promptMarkdown),
+      prompt_sha256: sha256(promptMarkdown),
       prompt_byte_count: Buffer.byteLength(promptMarkdown, "utf8"),
       prompt_markdown: promptMarkdown,
       codex_user_prompt: `Implement ${paths.promptPath}`,
@@ -110,7 +110,7 @@ export class LegacyCodexV2TaskFixture {
     const prepared: CodexTaskResult = {
       ...basePrepared,
       prompt_markdown: promptMarkdown,
-      prompt_sha256: sha256Text(promptMarkdown),
+      prompt_sha256: sha256(promptMarkdown),
       prompt_byte_count: Buffer.byteLength(promptMarkdown, "utf8")
     };
     const manifest = renderCodexManifest(input, prepared, baseline, lineage);

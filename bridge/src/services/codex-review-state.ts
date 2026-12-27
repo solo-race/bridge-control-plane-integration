@@ -1,3 +1,4 @@
+import { sha256 } from "../runtime/sha256.js";
 import type {
   CodexReviewAttestationStatus,
   CodexReviewResult,
@@ -10,7 +11,6 @@ import {
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
 import { delegationManifestSha256V3 } from "./delegation-v3-normalizer.js";
-import { sha256Text } from "./codex-task-policy.js";
 import { hashCanonical } from "./product-contract-service.js";
 import { uniqueSorted } from "./unique.js";
 
@@ -54,8 +54,8 @@ export function buildCodexReviewState(input: {
   const binding = {
     status: "available" as const,
     manifest_sha256: delegationManifestSha256V3(input.manifest),
-    prompt_sha256: sha256Text(input.promptText ?? ""),
-    result_sha256: sha256Text(input.resultText),
+    prompt_sha256: sha256(input.promptText ?? ""),
+    result_sha256: sha256(input.resultText),
     head_sha: input.gitReview.head_sha,
     worktree_fingerprint: input.worktreeFingerprint,
     ...(modernBinding ? { binding_version: 2 as const, pathset_fingerprint: input.worktreeFingerprint } : {}),

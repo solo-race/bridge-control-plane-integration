@@ -1,10 +1,11 @@
+import { sha256 } from "../runtime/sha256.js";
 import {
   MAX_CHUNK_BYTES,
   type DownloadFileInput, type DownloadFileResult, type UploadFileInput, type UploadFileResult
 } from "../contracts/file-transfer.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
-import { checkParents, readTransferSnapshot, sha256, transferPath } from "./file-transfer-io.js";
+import { checkParents, readTransferSnapshot, transferPath } from "./file-transfer-io.js";
 import { withUploadStore } from "./file-upload-store.js";
 import { checkUploadTarget, publishUpload } from "./file-upload-target.js";
 import { PathSandbox } from "./path-sandbox.js";

@@ -1,3 +1,4 @@
+import { sha256 } from "../runtime/sha256.js";
 import { readObservedTerminal, receiptMatches } from "./runner-receipt.js";
 import { countLineageChildren, MAX_LINEAGE_CHILDREN } from "./lineage-children.js";
 import type { CodexReviewResult } from "../contracts/codex-task.contract.js";
@@ -39,7 +40,6 @@ import {
   productCorrectionAssignment,
   sameSet
 } from "./delegation-v3-lineage-rules.js";
-import { sha256Text } from "./codex-task-policy.js";
 import { createRunLock } from "./run-lock.js";
 import { unique } from "./unique.js";
 
@@ -333,7 +333,7 @@ export class DelegationV3LineageService {
       authorization_additions: requested,
       evidence: {
         source: "parent_result",
-        parent_result_sha256: sha256Text(parentResult.text),
+        parent_result_sha256: sha256(parentResult.text),
         scope_extension_required: approvedEntries
       }
     });
@@ -425,7 +425,7 @@ export class DelegationV3LineageService {
     }
     if (lineage.kind === "scope_amendment") {
       const parentResult = await this.readResult(parent);
-      if (!parentResult || lineage.evidence.parent_result_sha256 !== sha256Text(parentResult.text)) {
+      if (!parentResult || lineage.evidence.parent_result_sha256 !== sha256(parentResult.text)) {
         throw lineageError("Stored scope-amendment lineage does not match the parent RESULT.json binding.");
       }
       const storedEvidence = lineage.evidence.scope_extension_required;

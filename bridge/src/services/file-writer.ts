@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
 import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { posix } from "node:path";
+import { sha256 } from "../runtime/sha256.js";
 import type { WriteFileActionSchema, WriteFileInput, WriteFileResult, WriteGroupedEditChange } from "../contracts/write.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { atomicWriteFile, isNotFoundError } from "../runtime/fs-helpers.js";
@@ -419,10 +419,6 @@ function summarizeGroupedEdit(repoPath: string, editCount: number, changed: bool
     return `Dry run would apply ${editCount} ${editCount === 1 ? "edit" : "edits"} to ${repoPath}.`;
   }
   return `Applied ${editCount} ${editCount === 1 ? "edit" : "edits"} to ${repoPath}.`;
-}
-
-function sha256(content: Buffer): string {
-  return createHash("sha256").update(content).digest("hex");
 }
 
 async function assertWithinRoot(root: string, target: string): Promise<void> {

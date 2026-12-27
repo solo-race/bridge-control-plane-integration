@@ -1,10 +1,11 @@
 import { appendFile, lstat, mkdir, open, readdir, realpath, rm, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { sha256 } from "../runtime/sha256.js";
 import type { UploadFileInput } from "../contracts/file-transfer.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isAlreadyExistsError, isNotFoundError } from "../runtime/fs-helpers.js";
-import { assertTransferContent, readTransferBytes, sha256 } from "./file-transfer-io.js";
+import { assertTransferContent, readTransferBytes } from "./file-transfer-io.js";
 import { isPathWithinRoot } from "./path-sandbox.js";
 import type { RootRegistry } from "./root-registry.js";
 import { createRunLock } from "./run-lock.js";

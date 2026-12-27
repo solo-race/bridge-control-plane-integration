@@ -1,3 +1,4 @@
+import { sha256 } from "../runtime/sha256.js";
 import { readObservedTerminal, receiptMatches } from "./runner-receipt.js";
 import { ZodError } from "zod";
 import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
@@ -21,7 +22,6 @@ import {
   parseDelegationManifestV3,
   parseDelegationResultV3
 } from "./delegation-v3-normalizer.js";
-import { sha256Text } from "./codex-task-policy.js";
 import { hashCanonical } from "./product-contract-service.js";
 import { matchesGlob } from "./glob-service.js";
 import { GitService, type GitPathState } from "./git-service.js";
@@ -389,8 +389,8 @@ export class DelegationGateService {
       && attestation.repo_id === input.manifest.repo_id
       && attestation.run_id === input.manifest.run_id
       && attestation.binding.manifest_sha256 === gate.manifest_sha256
-      && attestation.binding.prompt_sha256 === sha256Text(promptText)
-      && attestation.binding.result_sha256 === sha256Text(resultText)
+      && attestation.binding.prompt_sha256 === sha256(promptText)
+      && attestation.binding.result_sha256 === sha256(resultText)
       && attestation.binding.head_sha === input.head_sha
       && attestation.binding.worktree_fingerprint === currentBindingFingerprint
       && (attestation.binding.pathset_fingerprint === undefined || attestation.binding.pathset_fingerprint === currentBindingFingerprint)

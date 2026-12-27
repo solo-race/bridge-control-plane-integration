@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256 } from "../runtime/sha256.js";
 import { findSecretValues, hasSecretValue, redactSecretValues } from "../policies/secret-patterns.js";
 
 export class SecretScanner {
@@ -25,7 +25,7 @@ export class SecretScanner {
   private countSecretFingerprints(text: string): Map<string, number> {
     const fingerprints = new Map<string, number>();
     for (const match of findSecretValues(text)) {
-      const fingerprint = createHash("sha256").update(match.value).digest("hex");
+      const fingerprint = sha256(match.value);
       fingerprints.set(fingerprint, (fingerprints.get(fingerprint) ?? 0) + 1);
     }
     return fingerprints;

@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
+import { sha256 } from "../src/runtime/sha256.js";
 import { runConnectGptCli } from "../src/cli/connect-gpt.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import * as artifacts from "../src/delegation/safe-artifact.js";
@@ -18,7 +19,6 @@ import { GitOperationsService } from "../src/services/git-operations-service.js"
 import { OperationsPolicy } from "../src/services/operations-policy.js";
 import { recordUserAcceptance } from "../src/services/user-acceptance.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
-import { sha256Text } from "../src/services/codex-task-policy.js";
 import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { RootRegistry } from "../src/services/root-registry.js";
@@ -129,11 +129,11 @@ test.for(["pi_rpc", "codex_app_server"] as const)("records %s completion from ob
       outcome: "completed", process_exit_code: 0, tests: "passed",
       session_result: { produced: true, source: "assistant" },
       artifacts: [
-        { path: "src/app.ts", sha256: sha256Text("working tree\n") },
-        { path: "src/new.ts", sha256: sha256Text("new artifact\n") }
+        { path: "src/app.ts", sha256: sha256("working tree\n") },
+        { path: "src/new.ts", sha256: sha256("new artifact\n") }
       ],
-      git_diff: { sha256: sha256Text(diff), truncated: false, changed_count: 2 },
-      result_sha256: sha256Text(result),
+      git_diff: { sha256: sha256(diff), truncated: false, changed_count: 2 },
+      result_sha256: sha256(result),
       report: expect.stringContaining("已完成。")
     }
   });

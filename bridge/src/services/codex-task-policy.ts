@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256 } from "../runtime/sha256.js";
 import type { CodexTask } from "../contracts/codex-task.contract.js";
 import { matchesGlob } from "./glob-service.js";
 
@@ -58,12 +58,8 @@ export function numberedAcceptanceCriteria(input: CodexTask["acceptance_criteria
   });
 }
 
-export function sha256Text(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex");
-}
-
 export function baselineSha256(baseline: CodexBaseline): string {
-  return sha256Text(JSON.stringify({
+  return sha256(JSON.stringify({
     head_sha: baseline.head_sha,
     worktree_fingerprint: baseline.worktree_fingerprint,
     initial_changed_paths: [...baseline.initial_changed_paths].sort((left, right) => left.localeCompare(right))

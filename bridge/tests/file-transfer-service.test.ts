@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { link, mkdir, mkdtemp, rm, symlink, truncate, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, open, rm, symlink, truncate, writeFile, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, onTestFinished, test, vi } from "vitest";
@@ -75,6 +75,22 @@ test("honors configured per-read quotas and rejects same-size drift on resume", 
       .toMatchObject({ code: "VALIDATION_ERROR", diagnostics: { reason: "FILE_CHANGED" } });
     await writeFile(path, "你好");
   }
+});
+
+test("does not reuse a file's contents when a same-size replacement has identical timestamps", async () => {
+  const { service, path } = await setup();
+  const secret = "password=synthetic-value";
+  await writeFile(path, "x".repeat(secret.length));
+  const handle = await open(path, "r");
+  const original = await handle.stat({ bigint: true });
+  const prototype = Object.getPrototypeOf(handle) as FileHandle;
+  await handle.close();
+  const stat = vi.spyOn(prototype, "stat").mockResolvedValue(original);
+  onTestFinished(() => stat.mockRestore());
+
+  await service.download(file);
+  await writeFile(path, secret);
+  await expect(service.download(file)).rejects.toMatchObject({ code: "SECRET_CANDIDATE_BLOCKED" });
 });
 
 test("scans the entire file before any metadata or range, including split secrets and unfinished private keys", async () => {

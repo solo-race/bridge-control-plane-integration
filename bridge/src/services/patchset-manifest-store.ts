@@ -1,6 +1,7 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { sha256 } from "../runtime/sha256.js";
 import {
   PatchsetManifestSchema,
   type PatchsetManifest,
@@ -117,8 +118,4 @@ function patchsetManifestPath(patchsetId: string): string {
 
 function createPatchsetId(): string {
   return `patchset-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
-}
-
-function sha256(text: string): string {
-  return createHash("sha256").update(text).digest("hex");
 }

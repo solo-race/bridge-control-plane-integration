@@ -1,5 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { sha256 } from "../../src/runtime/sha256.js";
 import {
   DelegationResultV3Schema,
   DelegationRunManifestV3Schema,
@@ -19,7 +20,6 @@ import { codexRunPaths } from "../../src/services/codex-run-paths.js";
 import {
   bindPromptToBaseline,
   effectiveForbiddenPatterns,
-  sha256Text,
   type CodexBaseline
 } from "../../src/services/codex-task-policy.js";
 import {
@@ -141,7 +141,7 @@ async function writeV3Run(
     baseline,
     baseline_sha256: delegationBaselineSha256V3(baseline),
     task_sha256: delegationTaskSha256V3(task),
-    prompt_sha256: sha256Text(prompt),
+    prompt_sha256: sha256(prompt),
     prompt_byte_count: Buffer.byteLength(prompt, "utf8"),
     created_at: options.created_at ?? "2026-07-19T00:00:00.000Z"
   });

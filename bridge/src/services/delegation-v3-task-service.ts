@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import { sha256 } from "../runtime/sha256.js";
 import {
   DelegationPreparedResultV3Schema,
   DelegationRunManifestV3Schema,
@@ -41,7 +42,6 @@ import { DelegationGateService } from "./delegation-gate-service.js";
 import {
   bindPromptToBaseline,
   effectiveForbiddenPatterns,
-  sha256Text,
   type CodexBaseline
 } from "./codex-task-policy.js";
 
@@ -99,7 +99,7 @@ export class DelegationV3TaskService {
       audit: resolved.audit
     });
     const prompt = bindPromptToBaseline(promptWithoutBaseline, baseline);
-    const promptSha256 = sha256Text(prompt);
+    const promptSha256 = sha256(prompt);
     const manifest = DelegationRunManifestV3Schema.parse({
       schema_version: 3,
       ...(observed ? { result_mode: "runner_observed" } : {}),

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "vitest";
+import { sha256 } from "../src/runtime/sha256.js";
 import { DelegationLineageV3Schema } from "../src/contracts/delegation-v3.contract.js";
 import { auditDelegationTaskV3 } from "../src/services/delegation-v3-audit.js";
 import {
@@ -6,7 +7,7 @@ import {
   normalizeDelegationTaskV3
 } from "../src/services/delegation-v3-normalizer.js";
 import { renderDelegationPromptV3, type LegacyTemplate } from "../src/services/delegation-v3-renderer.js";
-import { effectiveForbiddenPatterns, sha256Text } from "../src/services/codex-task-policy.js";
+import { effectiveForbiddenPatterns } from "../src/services/codex-task-policy.js";
 import {
   overspecifiedProductTaskInput,
   productSelection,
@@ -95,7 +96,7 @@ describe("Delegation v3 golden prompt matrix", () => {
     ["initial", "99c3bbc15c012e81ec74c9c40df6496354f65af8e06e1dd0ecb1313d2e16f1b3"]
   ] as const)("preserves the exact %s template for historical manifest binding", (template, hash) => {
     const { prompt } = renderCase(productTaskInput(), template);
-    expect(sha256Text(prompt)).toBe(hash);
+    expect(sha256(prompt)).toBe(hash);
     expect(prompt).toContain(`write strict JSON to \`${RESULT_JSON_PATH}\``);
     expect(prompt).toContain("RESULT.json is the only result artifact for this task.");
   });

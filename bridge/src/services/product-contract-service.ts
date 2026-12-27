@@ -1,5 +1,5 @@
+import { sha256 } from "../runtime/sha256.js";
 import { isRecord } from "../runtime/is-record.js";
-import { createHash } from "node:crypto";
 import {
   ProductContextSelectionInputSchema,
   ProductContextSnapshotSchema,
@@ -223,7 +223,7 @@ function normalizeProductContract(contract: ProductContract): ProductContract {
 }
 
 export function hashCanonical(value: unknown): string {
-  return createHash("sha256").update(JSON.stringify(sortCanonical(value)), "utf8").digest("hex");
+  return sha256(JSON.stringify(sortCanonical(value)));
 }
 
 function sortCanonical(value: unknown): unknown {

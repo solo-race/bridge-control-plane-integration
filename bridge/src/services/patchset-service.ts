@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { mkdir, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
+import { sha256 } from "../runtime/sha256.js";
 import type { OperationLedgerEntry } from "../contracts/operation-receipt.contract.js";
 import {
   PatchsetApplyResultSchema, PatchsetPrepareResultSchema, PatchsetReviewResultSchema, PatchsetRollbackResultSchema,
@@ -32,8 +33,7 @@ import {
   captureSnapshots,
   patchsetLedgerState,
   readExistingFile,
-  restoreSnapshots,
-  sha256Buffer
+  restoreSnapshots
 } from "./patchset-recovery.js";
 
 const execFileAsync = promisify(execFile);
@@ -490,7 +490,7 @@ export class PatchsetService {
       });
     }
     const content = await readFile(resolved.absolutePath);
-    const currentSha = sha256Buffer(content);
+    const currentSha = sha256(content);
     if (expectedSha && expectedSha !== currentSha) {
       throw new RepoReaderError("WRITE_STALE_EXPECTED_SHA", `Current file SHA does not match expected_old_sha256: ${path}`, {
         diagnostics: {
@@ -510,7 +510,7 @@ export class PatchsetService {
       throw new RepoReaderError("WRITE_TARGET_EXISTS", `Path already exists: ${path}`, {
         diagnostics: {
           failed_path: path,
-          ...(content ? { current_sha256: sha256Buffer(content) } : {})
+          ...(content ? { current_sha256: sha256(content) } : {})
         }
       });
     } catch (error) {
@@ -573,7 +573,7 @@ export class PatchsetService {
           skipped.push({ path: file.path, reason: "CREATED_PATH_ALREADY_MISSING" });
           continue;
         }
-        const currentSha = sha256Buffer(content);
+        const currentSha = sha256(content);
         before_sha256[file.path] = currentSha;
         if (currentSha !== expectedSha) {
           throw new RepoReaderError("PATCHSET_ROLLBACK_DRIFT", "Patchset-created path changed after apply.", {
@@ -618,7 +618,7 @@ export class PatchsetService {
             diagnostics: { failed_path: file.new_path }
           });
         }
-        const currentSha = sha256Buffer(newContent);
+        const currentSha = sha256(newContent);
         before_sha256[file.new_path] = currentSha;
         const expectedRenameSha = appliedFile.new_sha256 ?? file.new_sha256;
         if (expectedRenameSha && currentSha !== expectedRenameSha) {
@@ -647,7 +647,7 @@ export class PatchsetService {
           diagnostics: { failed_path: file.path }
         });
       }
-      const currentSha = sha256Buffer(content);
+      const currentSha = sha256(content);
       before_sha256[file.path] = currentSha;
       if (currentSha !== expectedSha) {
         throw new RepoReaderError("PATCHSET_ROLLBACK_DRIFT", "Patchset-modified path changed after apply.", {

@@ -1,8 +1,8 @@
-import { createHash } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { ZodError, type ZodType } from "zod";
+import { sha256 } from "../runtime/sha256.js";
 import type { CodexSteerReceipt } from "../contracts/codex-steer.contract.js";
 import { AgentRunnerRunIdSchema, type AgentRunnerMetadata } from "../delegation/artifact-contracts.js";
 import { runPaths } from "../services/codex-run-paths.js";
@@ -123,7 +123,7 @@ export class CodexControlPlaneAdapter {
     if (response.clientRequestId !== identity) throw malformedResponse("codex_submit_task", ["clientRequestId"]);
     if (response.operationType !== request.operation_type) throw malformedResponse("codex_submit_task", ["operationType"]);
     if (pi && piProjectId === undefined
-      && response.acceptedCwdSha256 !== createHash("sha256").update(root).digest("hex")) {
+      && response.acceptedCwdSha256 !== sha256(root)) {
       throw malformedResponse("codex_submit_task", ["acceptedCwdSha256"]);
     }
     if (request.chat_id !== undefined && response.threadId !== request.chat_id) {
@@ -154,9 +154,9 @@ export class CodexControlPlaneAdapter {
       throw new RepoReaderError("RUNNER_STEER_REJECTED", `Only an active ${pi ? "Pi" : "Codex"} turn supports steering.`);
     }
     // The same text on the same bound turn has one durable Plane operation.
-    const digest = createHash("sha256").update(JSON.stringify([
+    const digest = sha256(JSON.stringify([
       target.clientRequestId, target.operationId, target.projectId, target.threadId, target.turnId, message
-    ])).digest("hex");
+    ]));
     const clientRequestId = `gpt-repo:steer:${digest}`;
     const threadId = parseId(target.threadId, "thread_id");
     const turnId = parseId(target.turnId, "expected_turn_id");

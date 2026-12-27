@@ -3,6 +3,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
+import { sha256 } from "../src/runtime/sha256.js";
 import type { ProductContract } from "../src/contracts/product-contract.contract.js";
 import { DelegationRunStore } from "../src/delegation/run-store.js";
 import { persistFinalizationDecision } from "../src/runner/git-evidence-finalizer.js";
@@ -13,7 +14,7 @@ import { GitService } from "../src/services/git-service.js";
 import { GitReviewService } from "../src/services/git-review-service.js";
 import { parseCodexRunManifest } from "../src/services/codex-run-manifest.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
-import { bindPromptToBaseline, sha256Text } from "../src/services/codex-task-policy.js";
+import { bindPromptToBaseline } from "../src/services/codex-task-policy.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { WritePolicy } from "../src/services/write-policy.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
@@ -288,7 +289,7 @@ describe("Delegation v3 review compatibility", () => {
       await writeFile(promptPath, prompt);
       await writeFile(manifestPath, JSON.stringify({
         ...manifest,
-        prompt_sha256: sha256Text(prompt),
+        prompt_sha256: sha256(prompt),
         prompt_byte_count: Buffer.byteLength(prompt, "utf8")
       }));
       return reviewService(fixture.root).review({ repo_id: "fixture", run_id: task.run_id });

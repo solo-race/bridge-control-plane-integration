@@ -1,3 +1,4 @@
+import { sha256 } from "../runtime/sha256.js";
 import { DelegationResultV3Schema, type DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import type { RunnerExecution } from "../delegation/artifact-contracts.js";
 import type { DelegationRunRecord } from "../delegation/run-store.js";
@@ -7,7 +8,7 @@ import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { hasFsErrorCode } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
-import { matchesAnyPattern, sha256Text } from "../services/codex-task-policy.js";
+import { matchesAnyPattern } from "../services/codex-task-policy.js";
 import { runGitBounded } from "../services/git-exec.js";
 import { GitService, isGitEvidenceError } from "../services/git-service.js";
 import { IgnoreEngine } from "../services/ignore-engine.js";
@@ -89,7 +90,7 @@ async function snapshotChanges(root: string, run: ObservedRun, paths: string[]) 
   const snapshot = { base, truncated, worktree, index, states };
   await writeSafeRunJson(root, `${run.run_dir}/runner.diff.json`, snapshot);
   return {
-    git_diff: { sha256: sha256Text(serialized(snapshot)), truncated, changed_count: paths.length },
+    git_diff: { sha256: sha256(serialized(snapshot)), truncated, changed_count: paths.length },
     artifacts: states.filter((state) => state.kind === "file").map(({ path, content_sha256 }) => ({ path, sha256: content_sha256 }))
   };
 }
@@ -146,7 +147,7 @@ export async function recordObservedExecution(
   if (text && Buffer.byteLength(text) <= DEFAULT_LIMITS.max_bytes_per_file) {
     try {
       await writeSafeRunJson(root, run.result_json_path, receipt.data);
-      execution.result_sha256 = sha256Text(text);
+      execution.result_sha256 = sha256(text);
     } catch (error) {
       if (!isArtifactWriteError(error)) throw error;
       warnings.push("RUNNER_RECEIPT_WRITE_FAILED");

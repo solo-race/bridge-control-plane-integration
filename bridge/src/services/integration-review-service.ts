@@ -1,5 +1,6 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { sha256 } from "../runtime/sha256.js";
 import {
   IntegrationReviewArtifactSchema,
   IntegrationReviewWriteInputSchema,
@@ -256,7 +257,7 @@ export class IntegrationReviewService {
     ) {
       throw new RepoReaderError("DELEGATION_REVIEW_GATE_BLOCKED", "Integration requires a current non-focused all-profile validation.");
     }
-    return { artifact_sha256: createHash("sha256").update(text).digest("hex") };
+    return { artifact_sha256: sha256(text) };
   }
 }
 

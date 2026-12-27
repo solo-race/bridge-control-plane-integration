@@ -1,10 +1,10 @@
+import { sha256 } from "../runtime/sha256.js";
 import type { CodexReviewResult } from "../contracts/codex-task.contract.js";
 import type { CodexRunManifest } from "./codex-run-manifest.js";
 import { evaluateCodexV2RunIntegrity } from "../legacy/codex-v2/integrity.js";
 import {
   bindPromptToBaseline,
-  effectiveForbiddenPatterns,
-  sha256Text
+  effectiveForbiddenPatterns
 } from "./codex-task-policy.js";
 import { renderDelegationPromptV3, type LegacyTemplate } from "./delegation-v3-renderer.js";
 import {
@@ -56,7 +56,7 @@ export function evaluateCodexRunIntegrity(
     audit: manifest.delegation_audit,
     legacyTemplate
   }), manifest.baseline);
-  const promptHashMatches = prompt === undefined ? false : sha256Text(prompt) === manifest.prompt_sha256;
+  const promptHashMatches = prompt === undefined ? false : sha256(prompt) === manifest.prompt_sha256;
   const promptByteCountMatches = prompt === undefined ? false : Buffer.byteLength(prompt, "utf8") === manifest.prompt_byte_count;
   // Previously prepared runs must still match one complete historical template.
   const promptContentMatches = prompt !== undefined

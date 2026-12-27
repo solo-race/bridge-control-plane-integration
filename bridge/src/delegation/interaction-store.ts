@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
 import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
+import { sha256 } from "../runtime/sha256.js";
 import {
   AgentInteractionQuestionSchema,
   AgentInteractionReplySchema,
@@ -166,10 +166,6 @@ function assertInteractionBinding(
 ): void {
   assertBinding(value.repo_id, value.run_id, repoId, runId);
   if (value.turn_index !== turnIndex) throw interactionError("Agent interaction turn does not match its artifact path.");
-}
-
-function sha256(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
 function interactionError(message: string): RepoReaderError {

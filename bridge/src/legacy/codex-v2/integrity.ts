@@ -1,10 +1,10 @@
+import { sha256 } from "../../runtime/sha256.js";
 import type { CodexTask, CodexReviewResult } from "../../contracts/codex-task.contract.js";
 import type { CodexRunManifestV2 } from "./manifest.js";
 import {
   baselineSha256,
   bindPromptToBaseline,
-  effectiveForbiddenPatterns,
-  sha256Text
+  effectiveForbiddenPatterns
 } from "../../services/codex-task-policy.js";
 import { renderCodexPrompt } from "./renderer.js";
 
@@ -28,7 +28,7 @@ export function evaluateCodexV2RunIntegrity(
       ...(manifest.lineage ? { lineage: manifest.lineage } : {})
     }
   ), manifest.baseline);
-  const promptHashMatches = prompt === undefined ? false : sha256Text(prompt) === manifest.prompt_sha256;
+  const promptHashMatches = prompt === undefined ? false : sha256(prompt) === manifest.prompt_sha256;
   const promptByteCountMatches = prompt === undefined ? false : Buffer.byteLength(prompt, "utf8") === manifest.prompt_byte_count;
   const promptContentMatches = prompt === expectedPrompt;
   const manifestBound = policyMatches && baselineMatches && promptHashMatches && promptByteCountMatches && promptContentMatches;

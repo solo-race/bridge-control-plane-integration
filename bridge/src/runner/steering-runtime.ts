@@ -1,8 +1,8 @@
-import { createHash } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { sha256 } from "../runtime/sha256.js";
 import { configExposureIssue } from "../config/store.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { atomicWriteFile, isNotFoundError } from "../runtime/fs-helpers.js";
@@ -25,7 +25,7 @@ export const STEERING_WRITE_FAILED = "RUNNER_STEERING_RUNTIME_WRITE_FAILED";
 async function routingPath(registry: RootRegistry, repoId: string) {
   if (!registry.configPath || !registry.delegationRunner?.enabled) return;
   const config = await realpath(registry.configPath);
-  const key = createHash("sha256").update(JSON.stringify([config, repoId])).digest("hex");
+  const key = sha256(JSON.stringify([config, repoId]));
   const path = join(homedir(), ".local", "state", "codex-workspace", "steering", key + ".json");
   if (!await configExposureIssue(path, registry.list().map(repo => repo.root))) return path;
 }

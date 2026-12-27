@@ -2,6 +2,7 @@ import { createHash, type Hash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, readlink, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { sha256 } from "../runtime/sha256.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { delegationControlArtifactGitExcludes, isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
 import { RepoReaderError } from "../runtime/errors.js";
@@ -142,7 +143,7 @@ export class GitService {
     for (const path of normalized) {
       const state = await this.pathState(root, path, includeIndex);
       if (indexEntries) {
-        state.index_sha256 = createHash("sha256").update((indexEntries.get(path) ?? []).join("\0")).digest("hex");
+        state.index_sha256 = sha256((indexEntries.get(path) ?? []).join("\0"));
       }
       states.push(state);
     }
@@ -182,7 +183,7 @@ export class GitService {
       const fileMode = state.kind === "symlink" ? "120000" : state.executable ? "100755" : "100644";
       const matches = status === "D" ? !state.exists
         : (state.kind === "file" || state.kind === "symlink") && mode === fileMode && blob?.digest("hex") === oid;
-      if (entry && !matches) state.index_sha256 = createHash("sha256").update(entry).digest("hex");
+      if (entry && !matches) state.index_sha256 = sha256(entry);
       states.push(state);
     }
     return states;
@@ -226,14 +227,14 @@ export class GitService {
         kind = "symlink";
         const target = await readlink(absolute, "buffer");
         blob?.update(`blob ${target.length}\0`).update(target);
-        contentSha = createHash("sha256").update(target).digest("hex");
+        contentSha = sha256(target);
       } else if (stat.isFile()) {
         if (includeIndex) executable = Boolean(stat.mode & 0o100);
         blob?.update(`blob ${stat.size}\0`);
         contentSha = await hashFile(absolute, blob);
       } else {
         kind = "other";
-        contentSha = createHash("sha256").update(`other:${stat.mode}:${stat.size}`).digest("hex");
+        contentSha = sha256(`other:${stat.mode}:${stat.size}`);
       }
     } catch (error) {
       if (!hasFsErrorCode(error, "ENOENT", "ENOTDIR")) throw error;
@@ -273,7 +274,7 @@ export class GitService {
 }
 
 function missingPathState(path: string): GitPathState {
-  return { path, exists: false, kind: "missing", content_sha256: createHash("sha256").update("missing").digest("hex") };
+  return { path, exists: false, kind: "missing", content_sha256: sha256("missing") };
 }
 
 async function hashFile(path: string, blob?: Hash): Promise<string> {
@@ -288,7 +289,6 @@ async function hashFile(path: string, blob?: Hash): Promise<string> {
     stream.on("end", () => resolve(hash.digest("hex")));
   });
 }
-
 
 type StatusFile = { path: string; original_path?: string; index: string; worktree: string };
 type DiffFile = { path: string; original_path?: string; status?: string; hunks: string[] };

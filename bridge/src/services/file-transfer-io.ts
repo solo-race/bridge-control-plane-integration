@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
-import { constants, type BigIntStats, type Stats } from "node:fs";
+import { constants, type Stats } from "node:fs";
 import { lstat, mkdir, open, realpath, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
+import { sha256 } from "../runtime/sha256.js";
 import { MAX_CHUNK_BYTES, MAX_TRANSFER_BYTES } from "../contracts/file-transfer.contract.js";
 import { isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
 import { PRIVATE_KEY_MARKER } from "../policies/secret-patterns.js";
@@ -11,10 +11,6 @@ import { PathSandbox, validateRepoPath } from "./path-sandbox.js";
 import { SecretScanner } from "./secret-scanner.js";
 
 const scanner = new SecretScanner();
-
-export function sha256(bytes: Buffer | string): string {
-  return createHash("sha256").update(bytes).digest("hex");
-}
 
 export function transferPath(path: string): string {
   if (path.startsWith("\\") || /[\0\n\r:]/.test(path)) {
@@ -82,10 +78,6 @@ export function assertTransferContent(bytes: Buffer): void {
   }
 }
 
-function identity(stat: BigIntStats): string {
-  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
-}
-
 function changed(): RepoReaderError {
   return new RepoReaderError("VALIDATION_ERROR", "File changed during transfer. Retry from the beginning.", {
     retryable: true, diagnostics: { reason: "FILE_CHANGED" }
@@ -100,9 +92,9 @@ export async function readTransferBytes(file: FileHandle, bytes: Buffer, positio
   }
 }
 
-// Keep at most one bounded, verified snapshot. Access checks and a fresh
-// descriptor/stat still run for each chunk, including resumed downloads.
-let last: { path: string; id: string; bytes: Buffer; sha256: string } | undefined;
+// Equal timestamps do not imply equal bytes on coarse-grained filesystems.
+// Reuse only the secret scan for identical content, never the file itself.
+let lastScannedDigest: string | undefined;
 
 export async function readTransferSnapshot(absolutePath: string, stat: Stats) {
   if (!stat.isFile() || stat.nlink !== 1) {
@@ -116,15 +108,17 @@ export async function readTransferSnapshot(absolutePath: string, stat: Stats) {
     const before = await file.stat({ bigint: true });
     if (Number(before.dev) !== stat.dev || Number(before.ino) !== stat.ino || Number(before.size) !== stat.size
       || before.nlink !== 1n || !before.isFile()) throw changed();
-    const id = identity(before);
-    if (last?.path === absolutePath && last.id === id) return last;
-
     const bytes = Buffer.alloc(stat.size);
     await readTransferBytes(file, bytes);
-    if (identity(await file.stat({ bigint: true })) !== id) throw changed();
-    assertTransferContent(bytes);
-    last = { path: absolutePath, id, bytes, sha256: sha256(bytes) };
-    return last;
+    const after = await file.stat({ bigint: true });
+    if (after.nlink !== 1n || before.size !== after.size
+      || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) throw changed();
+    const digest = sha256(bytes);
+    if (digest !== lastScannedDigest) {
+      assertTransferContent(bytes);
+      lastScannedDigest = digest;
+    }
+    return { bytes, sha256: digest };
   } finally {
     await file.close();
   }

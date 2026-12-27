@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256 } from "../runtime/sha256.js";
 
 export function matchesPlaneCwd(cwd: string | null | undefined, root: string): boolean {
   if (cwd === root) return true;
@@ -8,7 +8,7 @@ export function matchesPlaneCwd(cwd: string | null | undefined, root: string): b
   // Compare the entire result; a mismatch fails closed as RUNNER_STEER_REJECTED.
   const reference = (fragment: string) => {
     const name = fragment.replace(/[.,;:]+$/, "").split(/[\\/]+/).filter(Boolean).at(-1) ?? "path";
-    const digest = createHash("sha256").update(fragment).digest("hex").slice(0, 10);
+    const digest = sha256(fragment).slice(0, 10);
     return `[redacted-path:${name}:${digest}]`;
   };
   const projected = root

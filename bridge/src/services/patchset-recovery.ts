@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { OperationLedgerEntry } from "../contracts/operation-receipt.contract.js";
@@ -90,8 +89,4 @@ export async function restoreSnapshots(root: string, snapshots: PathSnapshot[]):
       });
     }
   }
-}
-
-export function sha256Buffer(buffer: Buffer): string {
-  return createHash("sha256").update(buffer).digest("hex");
 }
