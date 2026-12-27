@@ -52,6 +52,15 @@ export const ValidateResultSchema = z.object({
   }).optional().describe("Saved validation artifact metadata when validation executed.")
 });
 
+export const ValidationSummarySchema = ValidateResultSchema.pick({
+  repo_id: true, profile: true, focused: true, test_paths: true, status: true
+}).extend({
+  schema_version: z.literal(1),
+  validation_id: ValidationIdSchema,
+  head_sha: z.string().min(1).optional(),
+  worktree_fingerprint: z.string().min(1).optional()
+});
+
 export type ValidateInput = z.infer<typeof ValidateInputSchema>;
 export type ValidationProfile = z.infer<typeof ValidationProfileSchema>;
 export type ValidateResult = z.infer<typeof ValidateResultSchema>;

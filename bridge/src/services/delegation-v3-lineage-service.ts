@@ -1,3 +1,4 @@
+import { sameStringSet } from "../runtime/string-set.js";
 import { sha256 } from "../runtime/sha256.js";
 import { readObservedTerminal, receiptMatches } from "./runner-receipt.js";
 import { countLineageChildren, MAX_LINEAGE_CHILDREN } from "./lineage-children.js";
@@ -15,6 +16,7 @@ import {
   type DelegationTaskV3ToolInput,
   type DelegationTaskV3ToolOutput
 } from "../contracts/delegation-v3.contract.js";
+import { isArtifactReadError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { parseCodexRunManifest } from "./codex-run-manifest.js";
 import { GitService } from "./git-service.js";
@@ -37,8 +39,7 @@ import {
   assertPreservedStrings,
   childTitle,
   lineageError,
-  productCorrectionAssignment,
-  sameSet
+  productCorrectionAssignment
 } from "./delegation-v3-lineage-rules.js";
 import { createRunLock } from "./run-lock.js";
 import { unique } from "./unique.js";
@@ -98,8 +99,6 @@ type ResolvedDelegationV3Child = {
   productBinding: DelegationProductBindingV3;
   reviewRequirement: "product_required" | "technical_only";
   governanceMode: "advisory" | "enforce";
-  parent: DelegationRunManifestV3;
-  root: DelegationRunManifestV3;
 };
 
 export class DelegationV3LineageService {
@@ -165,9 +164,7 @@ export class DelegationV3LineageService {
       task: { ...candidate, lineage },
       productBinding: root.product_binding,
       reviewRequirement: root.review_requirement,
-      governanceMode: root.delegation_audit.mode,
-      parent,
-      root
+      governanceMode: root.delegation_audit.mode
     };
   }
 
@@ -189,7 +186,8 @@ export class DelegationV3LineageService {
         if (!evidence.baselineVerified) throw lineageError("The parent HEAD could not be verified.");
         assertAuthorizedChanges(evidence.scope);
       }
-    } catch {
+    } catch (error) {
+      if (!isArtifactReadError(error)) throw error;
       return {
         metadata: {
           status: "blocked",
@@ -321,7 +319,7 @@ export class DelegationV3LineageService {
       return evidence;
     });
     const expectedScope = unique([...parent.authorization.effective_scope, ...requested]);
-    if (!sameSet(candidate.authorization_scope, expectedScope)) {
+    if (!sameStringSet(candidate.authorization_scope, expectedScope)) {
       throw lineageError("Scope-amendment authorization must equal the parent effective scope plus the approved additions.", {
         expected_authorization_scope: expectedScope,
         requested_authorization_scope: candidate.authorization_scope
@@ -417,8 +415,10 @@ export class DelegationV3LineageService {
       throw lineageError("Stored child lineage changed the root product binding or review requirement.");
     }
     this.assertInheritedRootContracts(root, manifest.task);
-    const parent = await this.readManifest(manifest.repo_id, lineage.parent_run_id);
-    await this.assertRunIntegrity(parent);
+    const parent = lineage.parent_run_id === root.run_id
+      ? root
+      : await this.readManifest(manifest.repo_id, lineage.parent_run_id);
+    if (parent !== root) await this.assertRunIntegrity(parent);
     this.assertParentPreservation(parent, manifest.task);
     if (lineage.parent_manifest_sha256 !== delegationManifestSha256V3(parent)) {
       throw lineageError("Stored child lineage does not match the immediate parent manifest binding.");
@@ -510,11 +510,12 @@ export class DelegationV3LineageService {
       }
       throw error;
     }
-    if (!text) throw lineageError("Delegation v3 parent manifest is unavailable.", { parent_run_id: runId });
+    if (text === undefined) throw lineageError("Delegation v3 parent manifest is unavailable.", { parent_run_id: runId });
     let value: unknown;
     try {
       value = JSON.parse(text) as unknown;
-    } catch {
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
       throw lineageError("Delegation v3 parent manifest contains invalid JSON.");
     }
     const manifest = parseCodexRunManifest(value);

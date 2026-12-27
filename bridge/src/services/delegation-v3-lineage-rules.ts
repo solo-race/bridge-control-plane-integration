@@ -44,10 +44,6 @@ export function assertCanonicalEqual(actual: unknown, expected: unknown, message
   if (hashCanonical(actual) !== hashCanonical(expected)) throw lineageError(message);
 }
 
-export function sameSet(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((value) => right.includes(value));
-}
-
 export function productCorrectionAssignment(correction: ProductReviewCorrection): string {
   const failedEntries = correction.evidence.filter(({ verdict }) => verdict === "failed");
   const failedEvidence = failedEntries

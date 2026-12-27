@@ -1,3 +1,4 @@
+import { sameStringSet } from "../runtime/string-set.js";
 import { isRecord } from "../runtime/is-record.js";
 import {
   DelegationResultV3Schema,
@@ -109,7 +110,7 @@ export function buildDelegationProductBindingV3(
     throw validationError("Selected product user does not match the task product alignment.");
   }
   const selectedJobs = selection.snapshot.jobs_to_be_done.map(({ id }) => id);
-  if (!sameSet(selectedJobs, task.product_alignment.job_ids)) {
+  if (!sameStringSet(selectedJobs, task.product_alignment.job_ids)) {
     throw validationError("Selected product jobs do not match the task product alignment.");
   }
   return {
@@ -137,7 +138,7 @@ export function delegationBaselineSha256V3(baseline: DelegationRunManifestV3["ba
 }
 
 export function delegationManifestSha256V3(manifest: DelegationRunManifestV3): string {
-  return hashCanonical(parseDelegationManifestV3(manifest));
+  return hashCanonical(manifest);
 }
 
 export function parseDelegationManifestV3(value: unknown): DelegationRunManifestV3 {
@@ -225,10 +226,6 @@ function normalizeText(value: string): string {
 
 function normalizeTextList(values: readonly string[]): string[] {
   return values.map(normalizeText);
-}
-
-function sameSet(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((value) => right.includes(value));
 }
 
 function validationError(message: string): RepoReaderError {

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { ZodError } from "zod";
+import { ValidationSummarySchema } from "../contracts/validation.contract.js";
 import { sha256 } from "../runtime/sha256.js";
 import {
   IntegrationReviewArtifactSchema,
@@ -15,6 +16,7 @@ import { CodexResultService } from "./codex-result-service.js";
 import { DelegationGateService } from "./delegation-gate-service.js";
 import { FileWriter } from "./file-writer.js";
 import { GitOperationsService } from "./git-operations-service.js";
+import { samePathSet } from "./git-operation-safety.js";
 import { GitReviewService } from "./git-review-service.js";
 import { GitService } from "./git-service.js";
 import { OperationsPolicy } from "./operations-policy.js";
@@ -105,19 +107,13 @@ export class IntegrationReviewService {
         diagnostics: { blocking_reasons: gate.blocking_reasons }
       });
     }
-    const included = new Set(input.run_ids);
     const missingIncludedRuns = input.run_ids.filter((runId) => !gate.applicable_runs.some((entry) => entry.run_id === runId && entry.status === "passed"));
     if (missingIncludedRuns.length > 0) {
       throw new RepoReaderError("DELEGATION_REVIEW_GATE_BLOCKED", "Integration review could not prove every selected run is applicable and passed.", {
         diagnostics: { run_ids: missingIncludedRuns }
       });
     }
-    const failedApplicable = gate.applicable_runs.filter((entry) => !included.has(entry.run_id) && entry.governance_mode === "enforce" && entry.status !== "passed");
-    if (failedApplicable.length > 0) {
-      throw new RepoReaderError("DELEGATION_REVIEW_GATE_BLOCKED", "Another applicable enforce run is unresolved.");
-    }
-
-    const validation = await this.readValidation(input.validation_id, status.head_sha, await this.git.worktreeFingerprint());
+    const validation = await this.readValidation(input.repo_id, input.validation_id, status.head_sha, await this.git.worktreeFingerprint());
     const semantic = await new SemanticReviewService(this.root, this.sandbox).review({
       repo_id: input.repo_id,
       paths: reviewedPaths,
@@ -156,13 +152,11 @@ export class IntegrationReviewService {
         blocking_finding_ids: semantic.ship_readiness.blocking_finding_ids
       },
       commit_message: input.commit_message,
-      created_at: this.now().toISOString(),
-      artifact_sha256: "0".repeat(64)
+      created_at: this.now().toISOString()
     };
-    const placeholder = IntegrationReviewArtifactSchema.parse(unsigned);
     const artifact = IntegrationReviewArtifactSchema.parse({
       ...unsigned,
-      artifact_sha256: integrationArtifactSha256(placeholder)
+      artifact_sha256: hashCanonical(unsigned)
     });
     const dryRun = input.dry_run ?? false;
     if (!dryRun && !this.writePolicy) {
@@ -207,11 +201,12 @@ export class IntegrationReviewService {
 
   async resolvePathset(input: { repo_id: string; integration_id: string; expected_head_sha: string }): Promise<IntegrationReviewArtifact> {
     const path = `${INTEGRATION_ROOT}/${input.integration_id}.json`;
-    const text = await readIntegrationArtifact(join(this.root, path));
+    const text = await this.readArtifact(path);
     let artifact: IntegrationReviewArtifact;
     try {
       artifact = IntegrationReviewArtifactSchema.parse(JSON.parse(text) as unknown);
-    } catch {
+    } catch (error) {
+      if (!(error instanceof SyntaxError || error instanceof ZodError)) throw error;
       throw new RepoReaderError("DELEGATION_REVIEW_GATE_BLOCKED", "Integration review artifact is invalid or tampered.");
     }
     if (
@@ -243,12 +238,26 @@ export class IntegrationReviewService {
     return artifact;
   }
 
-  private async readValidation(validationId: string, headSha: string, worktreeFingerprint: string): Promise<{ artifact_sha256: string }> {
-    const path = join(this.root, ".chatgpt", "validation", validationId, "result.json");
-    const text = await readIntegrationArtifact(path);
-    const value = JSON.parse(text) as Record<string, unknown>;
+  private async readArtifact(path: string): Promise<string> {
+    const { absolutePath, stat } = await this.sandbox.resolve(path);
+    if (!stat.isFile()) throw new RepoReaderError("DELEGATION_REVIEW_GATE_BLOCKED", "Integration evidence must be a regular file.");
+    const { buffer, truncated } = await readFilePrefix(absolutePath, MAX_ARTIFACT_BYTES);
+    if (truncated) throw new RepoReaderError("SIZE_LIMIT_EXCEEDED", "Integration artifact exceeds the bounded read limit.");
+    return buffer.toString("utf8");
+  }
+
+  private async readValidation(repoId: string, validationId: string, headSha: string, worktreeFingerprint: string): Promise<{ artifact_sha256: string }> {
+    const text = await this.readArtifact(`.chatgpt/validation/${validationId}/result.json`);
+    let value;
+    try {
+      value = ValidationSummarySchema.parse(JSON.parse(text));
+    } catch (error) {
+      if (!(error instanceof SyntaxError || error instanceof ZodError)) throw error;
+      throw new RepoReaderError("DELEGATION_REVIEW_GATE_BLOCKED", "Integration validation evidence is malformed.");
+    }
     if (
-      value.validation_id !== validationId
+      value.repo_id !== repoId
+      || value.validation_id !== validationId
       || value.profile !== "all"
       || value.status !== "passed"
       || value.focused === true
@@ -269,17 +278,4 @@ function integrationArtifactSha256(artifact: IntegrationReviewArtifact): string 
 
 function createIntegrationId(now: Date): string {
   return `integration-${now.toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
-}
-
-async function readIntegrationArtifact(path: string): Promise<string> {
-  const { buffer, truncated } = await readFilePrefix(path, MAX_ARTIFACT_BYTES);
-  const text = buffer.toString("utf8");
-  if (truncated || Buffer.byteLength(text, "utf8") > MAX_ARTIFACT_BYTES) {
-    throw new RepoReaderError("SIZE_LIMIT_EXCEEDED", "Integration artifact exceeds the bounded read limit.");
-  }
-  return text;
-}
-
-function samePathSet(left: readonly string[], right: readonly string[]): boolean {
-  return JSON.stringify([...left].sort()) === JSON.stringify([...right].sort());
 }

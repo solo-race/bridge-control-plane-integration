@@ -1,3 +1,4 @@
+import { sameStringSet } from "../runtime/string-set.js";
 import { z } from "zod";
 import { AgentRunnerNameSchema, AgentRunnerRunIdSchema, CodexRunnerOptionsShape, PiRunnerModelOptionsShape } from "../delegation/artifact-contracts.js";
 import { ProductContextSnapshotSchema } from "./product-contract.contract.js";
@@ -489,7 +490,7 @@ export const DelegationRunManifestV3Schema = z.object({
     if (value.product_binding.snapshot.primary_user.id !== value.task.product_alignment.primary_user_id) {
       context.addIssue({ code: "custom", path: ["product_binding", "snapshot", "primary_user"], message: "Product snapshot user does not match task alignment." });
     }
-    if (!sameSet(value.product_binding.snapshot.jobs_to_be_done.map(({ id }) => id), value.task.product_alignment.job_ids)) {
+    if (!sameStringSet(value.product_binding.snapshot.jobs_to_be_done.map(({ id }) => id), value.task.product_alignment.job_ids)) {
       context.addIssue({ code: "custom", path: ["product_binding", "snapshot", "jobs_to_be_done"], message: "Product snapshot jobs do not match task alignment." });
     }
   }
@@ -692,8 +693,4 @@ function assertUniqueStrings(values: readonly string[], context: z.RefinementCtx
 
 function sameArray(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
-}
-
-function sameSet(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((value) => right.includes(value));
 }

@@ -1,7 +1,7 @@
 import ignore from "ignore";
 import { z } from "zod";
 import type { GitReviewInput, GitReviewResult } from "../contracts/git-review.contract.js";
-import { ValidateResultSchema, ValidationIdSchema } from "../contracts/validation.contract.js";
+import { ValidationSummarySchema } from "../contracts/validation.contract.js";
 import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
 import { AGENT_RUNNER_RUNS_DIR } from "../policies/delegation-control-artifacts.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
@@ -15,13 +15,7 @@ import { DelegationGateService } from "./delegation-gate-service.js";
 type StatusFile = GitReviewResult["changed_paths"][number];
 
 const LATEST_VALIDATION_PATH = ".chatgpt/validation/latest.json";
-const LatestValidationSchema = ValidateResultSchema.pick({
-  repo_id: true, profile: true, focused: true, test_paths: true, status: true
-}).extend({
-  schema_version: z.literal(1),
-  validation_id: ValidationIdSchema,
-  head_sha: z.string().min(1).optional(),
-  worktree_fingerprint: z.string().min(1).optional(),
+const LatestValidationSchema = ValidationSummarySchema.extend({
   artifact_path: z.string()
 }).refine((value) => value.artifact_path === `.chatgpt/validation/${value.validation_id}/result.json`);
 

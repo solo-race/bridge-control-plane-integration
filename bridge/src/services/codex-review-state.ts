@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { ZodError } from "zod";
 import { sha256 } from "../runtime/sha256.js";
 import type {
   CodexReviewAttestationStatus,
@@ -90,7 +92,8 @@ export async function inspectCodexReviewAttestation(input: {
   let attestation: CodexReviewAttestationAny;
   try {
     attestation = CodexReviewAttestationAnySchema.parse(JSON.parse(text) as unknown);
-  } catch {
+  } catch (error) {
+    if (!(error instanceof SyntaxError || error instanceof ZodError)) throw error;
     return { status: "tampered", review_path: input.reviewPath, reasons: ["REVIEW_ATTESTATION_INVALID"] };
   }
   if (attestation.repo_id !== input.repoId || attestation.run_id !== input.runId) {
@@ -110,10 +113,7 @@ export async function inspectCodexReviewAttestation(input: {
   if (input.currentState.status !== "available") {
     return { status: "stale", ...summary, reasons: ["REVIEW_STATE_UNAVAILABLE"] };
   }
-  if (
-    attestation.binding.state_sha256 !== input.currentState.state_sha256
-    || hashCanonical(attestation.binding) !== hashCanonical(input.currentState)
-  ) {
+  if (!isDeepStrictEqual(attestation.binding, input.currentState)) {
     return { status: "stale", ...summary, reasons: ["REVIEW_STATE_CHANGED"] };
   }
   return { status: "valid", ...summary, reasons: [] };

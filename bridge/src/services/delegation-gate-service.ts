@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { sha256 } from "../runtime/sha256.js";
 import { readObservedTerminal, receiptMatches } from "./runner-receipt.js";
 import { ZodError } from "zod";
@@ -18,10 +19,7 @@ import { isArtifactReadError, RepoReaderError } from "../runtime/errors.js";
 import { readRunEntries, readSafeRunArtifact, writeSafeRunJson } from "../delegation/safe-artifact.js";
 import { parseCodexRunManifest } from "./codex-run-manifest.js";
 import { codexRunPaths } from "./codex-run-paths.js";
-import {
-  parseDelegationManifestV3,
-  parseDelegationResultV3
-} from "./delegation-v3-normalizer.js";
+import { parseDelegationResultV3 } from "./delegation-v3-normalizer.js";
 import { hashCanonical } from "./product-contract-service.js";
 import { matchesGlob } from "./glob-service.js";
 import { GitService, type GitPathState } from "./git-service.js";
@@ -52,7 +50,7 @@ export async function hasBoundReviewGate(root: string, manifest: DelegationRunMa
   const text = await readSafeRunArtifact(root, path, MAX_GATE_BYTES);
   if (text === undefined) return false;
   const gate = parseReviewGate(text);
-  return gate !== undefined && hashCanonical(gate) === hashCanonical(buildDelegationReviewGate(manifest));
+  return isDeepStrictEqual(gate, buildDelegationReviewGate(manifest));
 }
 
 export class DelegationGateService {
@@ -193,12 +191,12 @@ export class DelegationGateService {
     if (existing !== undefined) {
       if (input.expected_missing) throw new RepoReaderError("WRITE_TARGET_EXISTS", "Run id already in use. Choose a new run_id.");
       const parsed = parseReviewGate(existing);
-      if (!parsed || parsed.gate_sha256 !== delegationReviewGateSha256(parsed) || hashCanonical(parsed) !== hashCanonical(gate)) {
+      if (!isDeepStrictEqual(parsed, gate)) {
         throw new RepoReaderError("DELEGATION_REVIEW_GATE_INVALID", "Existing review gate does not match the bound Delegation v3 manifest.", {
           diagnostics: { run_id: input.manifest.run_id }
         });
       }
-      return { gate: parsed, gate_path: paths.reviewGatePath, written: false };
+      return { gate, gate_path: paths.reviewGatePath, written: false };
     }
     if (!(input.dry_run ?? false)) await writeSafeRunJson(this.root, paths.reviewGatePath, gate);
     return { gate, gate_path: paths.reviewGatePath, written: !(input.dry_run ?? false) };
@@ -345,10 +343,7 @@ export class DelegationGateService {
       return runDecision(input, mode, "missing_gate", "unavailable", ["DELEGATION_REVIEW_GATE_MISSING"]);
     }
     const gate = parseReviewGate(gateText);
-    if (
-      !gate || gate.gate_sha256 !== delegationReviewGateSha256(gate)
-      || hashCanonical(gate) !== hashCanonical(buildDelegationReviewGate(input.manifest))
-    ) {
+    if (!gate || !isDeepStrictEqual(gate, buildDelegationReviewGate(input.manifest))) {
       return runDecision(input, mode, "invalid_gate", "tampered", ["DELEGATION_REVIEW_GATE_INVALID"]);
     }
 
@@ -394,7 +389,6 @@ export class DelegationGateService {
       && attestation.binding.head_sha === input.head_sha
       && attestation.binding.worktree_fingerprint === currentBindingFingerprint
       && (attestation.binding.pathset_fingerprint === undefined || attestation.binding.pathset_fingerprint === currentBindingFingerprint)
-      && attestation.technical_readiness.status === "passed"
     );
     if (!stateMatches) {
       return runDecision(input, mode, "stale", "stale", ["DELEGATION_REVIEW_STATE_CHANGED"], attestation.product_verdict);
@@ -409,8 +403,7 @@ export class DelegationGateService {
   }
 }
 
-function buildDelegationReviewGate(manifestInput: DelegationRunManifestV3): DelegationReviewGate {
-  const manifest = parseDelegationManifestV3(manifestInput);
+function buildDelegationReviewGate(manifest: DelegationRunManifestV3): DelegationReviewGate {
   const paths = codexRunPaths(manifest.run_id);
   const unsigned = {
     schema_version: 1 as const,

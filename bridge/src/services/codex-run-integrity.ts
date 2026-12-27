@@ -1,3 +1,4 @@
+import { sameStringSet } from "../runtime/string-set.js";
 import { sha256 } from "../runtime/sha256.js";
 import type { CodexReviewResult } from "../contracts/codex-task.contract.js";
 import type { CodexRunManifest } from "./codex-run-manifest.js";
@@ -96,10 +97,6 @@ export function evaluateCodexRunIntegrity(
     },
     warnings
   };
-}
-
-function sameStringSet(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((value) => right.includes(value));
 }
 
 function sameOrderedList(left: readonly string[], right: readonly string[]): boolean {

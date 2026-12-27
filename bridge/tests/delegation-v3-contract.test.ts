@@ -382,6 +382,15 @@ describe("Delegation v3 contracts", () => {
     wrongJob.snapshot.jobs_to_be_done[0]!.id = "other-job";
     wrongJob.snapshot_sha256 = hashCanonical(wrongJob.snapshot);
     expect(() => buildDelegationProductBindingV3(task, wrongJob)).toThrow();
+
+    const twoJobs = normalizeDelegationTaskV3({
+      ...productInput(),
+      product_alignment: { ...productAlignment(), job_ids: ["delegate-coherent-work", "other-job"] }
+    });
+    const duplicate = productSelection();
+    duplicate.snapshot.jobs_to_be_done.push(duplicate.snapshot.jobs_to_be_done[0]!);
+    duplicate.snapshot_sha256 = hashCanonical(duplicate.snapshot);
+    expect(() => buildDelegationProductBindingV3(twoJobs, duplicate)).toThrow("Selected product jobs");
   });
 
   test("parses a strict product manifest with bound task and product snapshot", () => {

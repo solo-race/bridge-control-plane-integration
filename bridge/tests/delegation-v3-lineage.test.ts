@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { copyFile, mkdir, readFile, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import type { ProductContract } from "../src/contracts/product-contract.contract.js";
 import {
   DelegationTaskV3ToolInputSchema,
@@ -11,6 +11,7 @@ import {
 import { DelegationRunStore } from "../src/delegation/run-store.js";
 import { CodexResultService } from "../src/services/codex-result-service.js";
 import { parseCodexRunManifest } from "../src/services/codex-run-manifest.js";
+import { DelegationV3LineageService } from "../src/services/delegation-v3-lineage-service.js";
 import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
 import { GitReviewService } from "../src/services/git-review-service.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
@@ -71,6 +72,20 @@ describe("Delegation v3 lineage", () => {
     expect((await readV3Manifest(root, child.manifest_path)).task).toMatchObject({
       task_kind: "prompt", prompt, lineage: { parent_run_id: parent.run_id }, authorization_scope: ["src/app.ts"]
     });
+  });
+
+  test("does not turn an unexpected failure reading an ancestor into a blocked review", async () => {
+    const { root } = await lineageFixture();
+    const service = taskService(root);
+    const parent = await service.write(rootTask());
+    await writeV3Result(root, parent.run_id, { status: "blocked" });
+    const review = await reviewService(root).review({ repo_id: "fixture", run_id: parent.run_id });
+    const child = await service.write({ ...childPayload(review.next_tool_payloads?.repo_write_codex_task), run_id: CHILD_ONE_ID });
+    const manifest = await readV3Manifest(root, child.manifest_path);
+    const sandbox = new PathSandbox(root);
+    const bug = new TypeError("unexpected resolver failure");
+    vi.spyOn(sandbox, "resolve").mockRejectedValueOnce(bug);
+    await expect(new DelegationV3LineageService(root, sandbox).reviewLoop("fixture", manifest)).rejects.toBe(bug);
   });
 
   test("returns a structured lineage error when the requested parent run is missing", async () => {
