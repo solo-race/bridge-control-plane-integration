@@ -395,6 +395,12 @@ export const AgentRunnerControlPlaneProjectionSchema = z.object({
   }
 });
 
+// A local transport failure invalidates live claims but must not replace
+// Plane's last observation or invent facts about the underlying process.
+export const AgentRunnerObservationSchema = ControlPlaneObservationSchema.extend({
+  communicationFailureAt: BoundedIsoTimestampSchema.optional()
+}).strict();
+
 export const AgentRunnerControlPlaneStateSchema = z.object({
   schema_version: z.literal(1),
   repo_id: BoundedControlPlaneRepositoryIdSchema,
@@ -410,7 +416,7 @@ export const AgentRunnerControlPlaneStateSchema = z.object({
   project_id: BoundedControlPlaneIdentitySchema.nullable(),
   pi_cwd_submission: z.literal(true).optional(),
   last_external_status: ControlPlaneOperationStatusValueSchema.nullable(),
-  observation: ControlPlaneObservationSchema.strict().optional(),
+  observation: AgentRunnerObservationSchema.optional(),
   observation_revision: z.number().int().nonnegative().optional(),
   projection: AgentRunnerControlPlaneProjectionSchema.optional(),
   created_at: BoundedIsoTimestampSchema,

@@ -31,6 +31,41 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer polling", () => {
+  test("persists changing observations even when the external status stays running", async () => {
+    const fixture = await createFixture("observation-progress");
+    const runId = "2026-12-20T120000Z-observation";
+    const input = { repoId: "fixture", runId };
+    const { consumer } = await prepareSubmitted(fixture, runId);
+    const store = new ControlPlaneStateStore(fixture.root);
+    const read = () => store.read(input.repoId, runId);
+    expect(await read()).toMatchObject({
+      observation_revision: 1,
+      observation: { executionObservation: { stage: "waiting_for_model" } }
+    });
+    await consumer.pollSubmitted(input);
+    const snapshot = await read();
+    expect(snapshot).toMatchObject({
+      last_external_status: "running", observation_revision: 2,
+      observation: { executionObservation: { stage: "executing_tool" }, reconciliationState: { trustedTerminal: false } }
+    });
+    expect(snapshot?.observation?.executionObservation).not.toHaveProperty("rawCommand");
+    await consumer.pollSubmitted(input);
+    expect(await read()).toEqual(snapshot);
+    await expect(consumer.pollSubmitted(input)).rejects.toMatchObject({ retryable: true });
+    expect(await read()).toMatchObject({
+      observation_revision: 3,
+      observation: { ...snapshot?.observation, communicationFailureAt: expect.any(String) }
+    });
+    await consumer.close();
+    await createConsumer(fixture).reconcileSubmission(input);
+    const recovered = await read();
+    expect(recovered).toMatchObject({
+      last_external_status: "running", observation_revision: 4,
+      observation: { ...snapshot?.observation, interruptState: { acknowledgedAt: expect.any(String) } }
+    });
+    expect(recovered?.observation).not.toHaveProperty("communicationFailureAt");
+  }, 30_000);
+
   test("polls queued -> running -> completed with one adapter launch and three observations", async () => {
     const fixture = await createFixture("valid", {
       statusSequence: ["queued", "running", "completed"],

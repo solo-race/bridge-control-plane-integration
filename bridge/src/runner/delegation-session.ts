@@ -1,4 +1,5 @@
 import { hostname } from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import {
   TERMINAL_RUNNER_STATUSES,
   type AgentRunnerControlPlaneState,
@@ -19,7 +20,7 @@ import {
   statusBindingMismatch,
   type OperationBinding
 } from "./delegation-binding.js";
-import type { ControlPlaneOperation } from "./control-plane-contracts.js";
+import { controlPlaneObservation, type ControlPlaneOperation } from "./control-plane-contracts.js";
 import type {
   DelegationRunSelectionInput,
   EligibleDelegationRun,
@@ -234,16 +235,22 @@ export class ConsumerSession {
   /** Record the identity-checked observation before local lifecycle or artifact processing. */
   async cacheExternalStatus(
     selected: EligibleDelegationRun,
-    operation: ControlPlaneOperation
-  ): Promise<void> {
+    operation: ControlPlaneOperation,
+    persisted?: AgentRunnerControlPlaneState
+  ): Promise<AgentRunnerControlPlaneState | undefined> {
     const store = new ControlPlaneStateStore(selected.root);
-    const current = await store.read(selected.repoId, selected.runId);
-    if (current === undefined || current.operation_id !== operation.operationId
-      || current.last_external_status === operation.status) return;
+    const current = persisted ?? await store.read(selected.repoId, selected.runId);
+    if (current === undefined || current.operation_id !== operation.operationId) return;
+    const observation = controlPlaneObservation(operation);
+    // A tool call, new probe or interrupt can leave the lifecycle "running".
+    if (current.project_id !== null && current.last_external_status === operation.status
+      && isDeepStrictEqual(current.observation ?? {}, observation)) return current;
     await this.refreshOwnedLease(selected);
-    await store.update(selected.repoId, selected.runId, {
+    return store.update(selected.repoId, selected.runId, {
       operation_id: operation.operationId,
-      last_external_status: operation.status
+      project_id: operation.projectId,
+      last_external_status: operation.status,
+      observation
     });
   }
 

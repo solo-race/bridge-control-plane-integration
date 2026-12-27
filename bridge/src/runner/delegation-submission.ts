@@ -20,7 +20,7 @@ import { piBaselineDrift } from "../services/codex-review-evidence.js";
 import type { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
 import { recordSteeringRuntime } from "./steering-runtime.js";
 import { runnerFor } from "./delegation-binding.js";
-import type { ControlPlaneOperation, ControlPlaneRunner } from "./control-plane-contracts.js";
+import { controlPlaneObservation, type ControlPlaneOperation, type ControlPlaneRunner } from "./control-plane-contracts.js";
 import {
   type ConsumerSession,
   bindingFromState,
@@ -228,14 +228,7 @@ export async function reconcileOwnedSubmission(
 
       const binding = bindingFromState(state, expectedProjectId);
       const operation = await readBoundOperation(adapter, binding);
-      if (state.project_id === null || state.last_external_status !== operation.status) {
-        await consumer.refreshOwnedLease(selected);
-        state = await stateStore.update(state.repo_id, state.run_id, {
-          operation_id: operation.operationId,
-          project_id: operation.projectId,
-          last_external_status: operation.status
-        });
-      }
+      state = await consumer.cacheExternalStatus(selected, operation, state) ?? state;
       const guidance = guidanceWarning(operation.nextRecommendedAction);
       await attemptStore.settleStart(
         selected.repoId,
@@ -380,7 +373,8 @@ export async function reconcileOwnedSubmission(
       run_id: state.run_id,
       operation_id: operation.operationId,
       project_id: operation.projectId,
-      last_external_status: operation.status
+      last_external_status: operation.status,
+      observation: controlPlaneObservation(operation)
     });
     await attemptStore.settleStart(
       selected.repoId,

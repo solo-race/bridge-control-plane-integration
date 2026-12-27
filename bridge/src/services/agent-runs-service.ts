@@ -19,6 +19,7 @@ import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { AgentRunEventsReader } from "./agent-run-events-reader.js";
 import { AgentRunRuntimeReader, type AgentRunRuntimeReaderOptions } from "./agent-run-runtime-reader.js";
+import { observationRevision, publicAgentRunObservation } from "./agent-run-observation.js";
 import { DelegationSupervisorStore } from "../delegation/supervisor-store.js";
 import type { AgentRunnerSupervisorState } from "../delegation/artifact-contracts.js";
 import { encodeListCursor, parseListCursor } from "./agent-runs-cursor.js";
@@ -84,7 +85,7 @@ export class AgentRunsService {
       return emptyList(
         input.repo_id,
         rootState === "missing" ? [] : ["AGENT_RUNS_DIRECTORY_UNSAFE"],
-        await this.listRevision(supervisor?.revision, []),
+        this.listRevision(supervisor?.revision, []),
         supervisor,
         driftSummary
       );
@@ -96,11 +97,16 @@ export class AgentRunsService {
     if (discovered.length > runIds.length) warnings.push("AGENT_RUN_DISCOVERY_TRUNCATED");
 
     const loaded: LoadedSummary[] = [];
+    const revisions: Pick<AgentRunSummary, "run_id" | "revision">[] = [];
     for (const runId of runIds) {
       try {
-        loaded.push(await this.loadSummary(input.repo_id, runId));
+        const run = await this.loadSummary(input.repo_id, runId);
+        loaded.push(run);
+        revisions.push(run.summary);
       } catch {
         warnings.push(`AGENT_RUN_INVALID:${runId}`);
+        // Match the wait cursor's set of discovered ids even when a manifest cannot be displayed.
+        revisions.push({ run_id: runId, revision: await this.runRevision(input.repo_id, runId) });
       }
     }
 
@@ -132,7 +138,7 @@ export class AgentRunsService {
           ? { repo_ship_review: reviewable.status.review.legacy_repo_ship_review }
           : {})
       },
-      revision: await this.listRevision(supervisor?.revision, runIds),
+      revision: this.listRevision(supervisor?.revision, revisions),
       ...(supervisor ? { supervisor } : {}),
       warnings: boundedAgentRunWarnings(warnings)
     };
@@ -196,7 +202,7 @@ export class AgentRunsService {
           }
         } : {})
       },
-      revision: run.status?.revision ?? 0,
+      revision: run.revision ?? 0,
       ...(supervisor ? { supervisor } : {}),
       warnings
     };
@@ -215,21 +221,29 @@ export class AgentRunsService {
 
   private async currentRevision(input: AgentRunsInput): Promise<number> {
     if (input.run_id) {
-      return (await this.store.readStatus(input.run_id))?.revision ?? 0;
+      return this.runRevision(input.repo_id, input.run_id);
     }
     const supervisor = await this.supervisor.read().catch(() => undefined);
     const runIds = (await this.store.discoverRunIds())
       .sort((left, right) => right.localeCompare(left))
       .slice(0, MAX_DISCOVERED_RUNS);
-    return this.listRevision(supervisor?.revision, runIds);
+    return this.listRevision(supervisor?.revision, await Promise.all(runIds.map(async (runId) => ({
+      run_id: runId,
+      revision: await this.runRevision(input.repo_id, runId)
+    }))));
   }
 
-  private async listRevision(supervisorRevision: number | undefined, runIds: string[]): Promise<number> {
-    if (supervisorRevision === undefined && runIds.length === 0) return 0;
-    const runs = await Promise.all([...runIds].sort().map(async (runId) => ({
-      run_id: runId,
-      revision: (await this.store.readStatus(runId).catch(() => undefined))?.revision ?? 0
-    })));
+  private async runRevision(repoId: string, runId: string): Promise<number> {
+    const [status, plane] = await Promise.all([
+      this.store.readStatus(runId).catch(() => undefined),
+      this.controlPlane.read(repoId, runId).catch(() => undefined)
+    ]);
+    return (status?.revision ?? 0) + observationRevision(plane, this.now());
+  }
+
+  private listRevision(supervisorRevision: number | undefined, summaries: Pick<AgentRunSummary, "run_id" | "revision">[]): number {
+    if (supervisorRevision === undefined && summaries.length === 0) return 0;
+    const runs = summaries.map(({ run_id, revision }) => ({ run_id, revision: revision ?? 0 }));
     const digest = createHash("sha256")
       .update(JSON.stringify({ supervisor_revision: supervisorRevision ?? 0, runs }))
       .digest();
@@ -292,14 +306,14 @@ export class AgentRunsService {
     if (manifestVersion === 3 && resultMd) warnings.push("DELEGATION_V3_LEGACY_RESULT_IGNORED");
     const effectiveStatus: AgentRunEffectiveStatus = status?.status ?? record.runner.mode;
     const runner = publicAgentRunnerMetadata(record.runner, warnings);
-    const controlPlane = await this.readPublicControlPlane(record, warnings);
+    const { revision: planeRevision, ...controlPlane } = await this.readPublicControlPlane(record, warnings);
     const runtime = record.runner.mode === "queued"
       ? await this.runtimeReader.read(record, status, warnings)
       : undefined;
     return {
       summary: {
         run_id: record.run_id,
-        ...(status ? { revision: status.revision } : {}),
+        ...(status || planeRevision ? { revision: (status?.revision ?? 0) + (planeRevision ?? 0) } : {}),
         ...(title ? { title } : {}),
         ...controlPlane,
         manifest_version: manifestVersion,
@@ -329,18 +343,23 @@ export class AgentRunsService {
   private async readPublicControlPlane(
     record: DelegationRunRecord,
     warnings: string[]
-  ): Promise<Pick<AgentRunSummary, "thread_name" | "control_plane_status">> {
+  ): Promise<Pick<AgentRunSummary, "thread_name" | "control_plane_status" | "control_plane" | "revision">> {
     if (record.manifest.schema_version !== 3 || record.runner.mode !== "queued"
       || (record.runner.requested_runner !== "codex_app_server" && record.runner.requested_runner !== "pi_rpc")) return {};
     try {
       const state = await this.controlPlane.read(record.repo_id, record.run_id);
-      if (state === undefined || state.operation_id === null) return {};
+      if (state === undefined || (state.operation_id === null && !state.observation?.communicationFailureAt)) return {};
       if (state.provider !== record.runner.requested_runner || state.resume_from_run_id !== record.runner.resume_from_run_id) {
         warnings.push("AGENT_RUN_CONTROL_PLANE_STATE_INVALID");
         return {};
       }
-      const projection = state.last_external_status === null ? {} : { control_plane_status: state.last_external_status };
-      if (state.provider === "pi_rpc" || state.thread_name === undefined) return projection;
+      const now = this.now();
+      const projection = {
+        ...(state.last_external_status === null ? {} : { control_plane_status: state.last_external_status }),
+        control_plane: publicAgentRunObservation(state.last_external_status, state.observation ?? {}, now),
+        revision: observationRevision(state, now)
+      };
+      if (state.operation_id === null || state.provider === "pi_rpc" || state.thread_name === undefined) return projection;
       // The worker names a new thread before starting its first turn. A queued
       // start request alone is not evidence that the named session exists.
       if (state.resume_thread_id === undefined && ![

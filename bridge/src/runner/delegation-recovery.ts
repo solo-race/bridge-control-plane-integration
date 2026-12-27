@@ -4,6 +4,7 @@ import {
   type CancelIntentReason,
   type CancelIntentRecord
 } from "../delegation/cancel-intent-store.js";
+import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import {
   advanceRecoveryEpisode,
   isRejectedGuidanceAction,
@@ -83,10 +84,22 @@ export async function recordRecoveryFailure(
   try {
     const attempt = await store.read(target.repoId, target.runId)
       ?? await store.beginStart(target.repoId, target.runId, target.startedAt, runnerFor(target.run));
+    const now = consumer.now();
     await store.write({
       ...attempt,
-      ...advanceRecoveryEpisode(attempt, { now: consumer.now(), code })
+      ...advanceRecoveryEpisode(attempt, { now, code })
     });
+    // Distinguish an unavailable Plane from a worker that Plane observed
+    // exiting. Only a subsequent successful observation clears this marker.
+    const plane = new ControlPlaneStateStore(target.root);
+    const state = await plane.read(target.repoId, target.runId);
+    if (state) {
+      await consumer.refreshOwnedLease(target);
+      await plane.update(target.repoId, target.runId, {
+        operation_id: state.operation_id,
+        observation: { ...state.observation, communicationFailureAt: now.toISOString() }
+      });
+    }
   } catch {
     // A bounded write failure is not evidence about the upstream, so it never
     // replaces the transient failure this pass reports.

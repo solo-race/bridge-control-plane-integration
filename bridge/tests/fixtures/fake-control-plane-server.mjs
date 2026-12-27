@@ -174,6 +174,11 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
         return toolSuccess(malformed);
       }
       const operation = operations.get(args.operation_id) || operationFromCallLog(args.operation_id);
+      if (scenario === "observation-progress") {
+        const poll = countCalls(name);
+        if (poll === 3) return toolError("CODEX_STATE_BUSY", "State DB is busy.", true);
+        return toolSuccess(observedOperation(operation, poll));
+      }
       if (scenario.startsWith("steer-pi-") && operation.runner === "pi_rpc" && operation.operationType !== "steer_turn") {
         return toolSuccess(piSteerTarget(operation));
       }
@@ -355,7 +360,22 @@ function submit(args) {
     writeDurableIdempotencyState();
     process.exit(23);
   }
-  return toolSuccess(operation);
+  return toolSuccess(scenario === "observation-progress" ? observedOperation(operation, 0) : operation);
+}
+
+function observedOperation(operation, poll) {
+  const at = "2026-12-20T12:01:03.123000+00:00";
+  return {
+    ...operationWithStatus(operation, "running"),
+    pollRecommended: false,
+    executionObservation: {
+      state: "current", recordedStatus: "running", currentStatus: "running", lastObservedAt: at,
+      stage: poll === 0 ? "waiting_for_model" : "executing_tool", process: { state: "running" },
+      connection: "connected", method: "progress", rawCommand: "private"
+    },
+    reconciliationState: { trustedTerminal: false, terminalEventAt: null },
+    ...(poll > 3 ? { interruptState: { requestedAt: at, acknowledgedAt: at } } : {})
+  };
 }
 
 function submitSteer(args) {

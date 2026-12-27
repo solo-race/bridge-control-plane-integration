@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   AgentRunnerEventSchema,
   AgentRunnerMetadataSchema,
+  AgentRunnerObservationSchema,
   AgentRunnerRunIdSchema,
   AgentRunnerStatusSchema,
   MAX_BLOCKED_ADMISSION_RUNS
@@ -77,6 +78,14 @@ const AgentRunRuntimeSchema = z.object({
   remaining_runtime_ms: z.number().int().nonnegative().nullable()
 }).strict();
 
+const AgentRunControlPlaneSchema = AgentRunnerObservationSchema.extend({
+  activity: z.enum([
+    "not_started", "waiting_for_model", "generating", "executing_tool", "background",
+    "waiting_for_approval", "waiting_for_user_input", "settling", "active",
+    "process_exited", "communication_failed", "outcome_unknown", "settled"
+  ]).describe("Execution activity as of this read. Only a fresh Plane observation can indicate live work.")
+});
+
 const AgentRunnerSupervisorPublicStateSchema = z.object({
   readiness: z.enum(["ready", "starting", "degraded", "stopping", "stopped", "unknown"]),
   liveness: z.enum(["alive", "stale", "unknown"]),
@@ -107,9 +116,10 @@ export const AgentRunSummarySchema = z.object({
     .describe("Creation name assigned to the Codex thread, for selecting it in codex resume. Omitted when the name is not known."),
   manifest_version: z.number().int().positive(),
   runner: AgentRunnerMetadataSchema,
-  effective_status: AgentRunEffectiveStatusSchema,
+  effective_status: AgentRunEffectiveStatusSchema.describe("Local lifecycle; running is not a liveness signal. See control_plane.activity."),
   control_plane_status: ControlPlaneOperationStatusValueSchema.optional()
     .describe("Last recorded Control Plane operation status, separate from the local lifecycle and verification verdict."),
+  control_plane: AgentRunControlPlaneSchema.optional(),
   prompt_path: z.string(),
   legacy_result_path: z.string().optional(),
   result_json_path: z.string(),

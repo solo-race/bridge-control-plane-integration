@@ -2,9 +2,10 @@ import type { AgentRunnerStatus, AgentRunnerEventType } from "../delegation/arti
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
 import { RootRegistry } from "../services/root-registry.js";
+import { publicAgentRunObservation } from "../services/agent-run-observation.js";
 import { DelegationConsumer } from "./delegation-consumer.js";
 import type { DelegationPollStopReason, DelegationSubmissionResult } from "./delegation-consumer-types.js";
-import type { ControlPlaneOperation } from "./control-plane-contracts.js";
+import { controlPlaneObservation, type ControlPlaneOperation } from "./control-plane-contracts.js";
 import { persistFinalizationDecision } from "./git-evidence-finalizer.js";
 import { ResultFinalizer } from "./result-finalizer.js";
 import { RepoReaderError } from "../runtime/errors.js";
@@ -28,7 +29,15 @@ export type SingleRunResult = {
   stopReason: DelegationPollStopReason | "terminal" | "stopped";
   observations: number;
   upstreamStatus: ControlPlaneOperation["status"] | null;
+  controlPlane?: ReturnType<typeof publicAgentRunObservation>;
 };
+
+function operationSummary(operation: ControlPlaneOperation) {
+  return {
+    upstreamStatus: operation.status,
+    controlPlane: publicAgentRunObservation(operation.status, controlPlaneObservation(operation), new Date())
+  };
+}
 
 export async function runSingleDelegation(options: SingleRunOptions, registry?: RootRegistry): Promise<SingleRunResult> {
   const consumer = new DelegationConsumer({
@@ -56,7 +65,10 @@ export async function runSingleDelegation(options: SingleRunOptions, registry?: 
         status: existingStatus.status,
         stopReason: "terminal",
         observations: 0,
-        upstreamStatus: binding?.last_external_status ?? null
+        upstreamStatus: binding?.last_external_status ?? null,
+        ...(binding && (binding.last_external_status !== null || binding.observation) ? {
+          controlPlane: publicAgentRunObservation(binding.last_external_status, binding.observation ?? {}, new Date())
+        } : {})
       };
     }
 
@@ -93,7 +105,7 @@ export async function runSingleDelegation(options: SingleRunOptions, registry?: 
         status: finalizedStatus.status,
         stopReason: "completed_observed",
         observations: 1,
-        upstreamStatus: submitted.operation.status
+        ...operationSummary(submitted.operation)
       };
     }
     if (submitted.recoveryStopReason === "failed" || submitted.recoveryStopReason === "canceled") {
@@ -103,7 +115,7 @@ export async function runSingleDelegation(options: SingleRunOptions, registry?: 
         status: submitted.status.status,
         stopReason: submitted.recoveryStopReason,
         observations: 1,
-        upstreamStatus: submitted.operation.status
+        ...operationSummary(submitted.operation)
       };
     }
 
@@ -116,7 +128,7 @@ export async function runSingleDelegation(options: SingleRunOptions, registry?: 
         status: submitted.status.status,
         stopReason: "awaiting_input",
         observations: 1,
-        upstreamStatus: submitted.operation.status
+        ...operationSummary(submitted.operation)
       };
     }
 
@@ -140,7 +152,7 @@ export async function runSingleDelegation(options: SingleRunOptions, registry?: 
       status,
       stopReason: result.stopReason,
       observations: result.observations,
-      upstreamStatus: result.operation.status
+      ...operationSummary(result.operation)
     };
   } finally {
     await consumer.close();
