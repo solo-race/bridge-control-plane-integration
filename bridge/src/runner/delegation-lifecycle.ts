@@ -211,7 +211,7 @@ export async function applyLifecycleStatus(
   return status;
 }
 
-async function mapAwaitingInputToRunning(
+export async function mapAwaitingInputToRunning(
   consumer: ConsumerSession,
   observed: SubmittedDelegationRun,
   appendResumeEvent = true

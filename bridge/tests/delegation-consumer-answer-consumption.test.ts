@@ -18,6 +18,7 @@ import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-st
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { AgentRunRuntimeReader } from "../src/services/agent-run-runtime-reader.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
@@ -31,6 +32,30 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer answer consumption", () => {
+  test("excludes time parked for a reply from resumed and terminal runtime", async () => {
+    const fixture = await createFixture("answer-valid");
+    const runId = "2026-09-05T150000Z-answer-runtime";
+    const input = { repoId: "fixture", runId };
+    let clock = Date.now() + 60_000;
+    const now = () => new Date(clock);
+    const consumer = await prepareWaiting(fixture, runId, now);
+    const checkpoint = (await new DelegationInteractionStore(fixture.root).readSession("fixture", runId))!;
+    const runtime = new AgentRunRuntimeReader(fixture.root, { now });
+    clock += 2 * 60 * 60_000;
+    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+    const resumed = await consumer.consumePendingReply(input);
+    expect(resumed.status.status).toBe("running");
+    clock += 7_000;
+    expect((await runtime.read(resumed.run, resumed.status, [])).active_runtime_ms)
+      .toBe(checkpoint.active_runtime_ms + 7_000);
+    await setScenario(fixture, "operation-status-failed");
+    const terminal = await consumer.pollSubmitted(input);
+    expect(terminal.status.status).toBe("failed");
+    clock += 24 * 60 * 60_000;
+    expect((await runtime.read(terminal.run, terminal.status, [])).active_runtime_ms)
+      .toBe(checkpoint.active_runtime_ms + 7_000);
+  }, 30_000);
+
   test("maps local answers to upstream question ids and consumes only after an exact acknowledgement", async () => {
     const fixture = await createFixture("answer-multi");
     const runId = "2026-09-05T150000Z-answer-map";
@@ -585,9 +610,10 @@ async function createFixture(scenario: string): Promise<Fixture> {
   return { root, registry, ...executable };
 }
 
-function createConsumer(fixture: Fixture): DelegationConsumer {
+function createConsumer(fixture: Fixture, now?: () => Date): DelegationConsumer {
   const consumer = new DelegationConsumer({
     registry: fixture.registry,
+    now,
     controlPlane: {
       executablePath: fixture.executablePath,
       callTimeoutMs: 5_000
@@ -597,9 +623,9 @@ function createConsumer(fixture: Fixture): DelegationConsumer {
   return consumer;
 }
 
-async function prepareWaiting(fixture: Fixture, runId: string): Promise<DelegationConsumer> {
+async function prepareWaiting(fixture: Fixture, runId: string, now?: () => Date): Promise<DelegationConsumer> {
   await writeQueuedV3Run(fixture.root, runId, { runner: "codex_app_server" });
-  const consumer = createConsumer(fixture);
+  const consumer = createConsumer(fixture, now);
   await consumer.claim({ repoId: "fixture", runId });
   await consumer.submitClaimed({ repoId: "fixture", runId });
   const waiting = await consumer.observeAndMapSubmitted({ repoId: "fixture", runId });

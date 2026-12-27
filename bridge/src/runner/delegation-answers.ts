@@ -25,8 +25,6 @@ import {
   buildSubmittedObservation,
   connectHealthyAdapter,
   readBoundOperation,
-  buildRunningStatus,
-  controlPlaneStateSummary,
   lifecycleEvidenceInvalid,
   observeSubmitted,
   withSubmittedObservation
@@ -36,7 +34,7 @@ import {
   readAnswerDeliveryInteraction,
   projectNextPendingInteraction
 } from "./delegation-interactions.js";
-import { observeAndMapSubmitted, mapObservedOperation } from "./delegation-lifecycle.js";
+import { observeAndMapSubmitted, mapAwaitingInputToRunning, mapObservedOperation } from "./delegation-lifecycle.js";
 import { loadStopIntent } from "./delegation-recovery.js";
 
 type AnswerDeliveryEvidence =
@@ -604,17 +602,12 @@ async function persistConsumedReply(
     currentStatus
   );
 
-  let status = currentStatus;
-  if (status.status === "awaiting_input" && isResumedExecutionStatus(observed.operation.status)) {
-    await consumer.refreshOwnedLease(observed);
-    status = await runStore.writeStatus(buildRunningStatus(status, new Date().toISOString()));
-    await runStore.appendEventIfAbsent({
-      repo_id: observed.repoId,
-      run_id: observed.runId,
-      event_type: "thread_resumed",
-      summary: controlPlaneStateSummary(observed.operation)
-    });
-  }
+  // Use the same resume boundary as restart reconciliation. Writing running
+  // directly would charge the entire interval spent waiting for the user.
+  const current = { ...observed, status: currentStatus };
+  const resumed = isResumedExecutionStatus(observed.operation.status)
+    ? await mapAwaitingInputToRunning(consumer, current)
+    : current;
 
   const inputReceivedSummary = `input_received turn ${turnIndex}`;
   const events = await runStore.readEvents(observed.runId, observed.repoId);
@@ -636,5 +629,5 @@ async function persistConsumedReply(
 
   await consumer.refreshOwnedLease(observed);
   await deliveryStore.consume(observed.repoId, observed.runId);
-  return buildSubmittedObservation(observed, status, observed.operation);
+  return resumed;
 }
