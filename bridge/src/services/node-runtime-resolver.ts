@@ -5,7 +5,8 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { RepoReaderError } from "../runtime/errors.js";
-import { isNotFoundError } from "../runtime/fs-helpers.js";
+import { isRecord } from "../runtime/is-record.js";
+import { isFileReadError } from "../runtime/fs-helpers.js";
 import { isPathWithinRoot } from "./path-sandbox.js";
 
 const execFileAsync = promisify(execFile);
@@ -37,8 +38,8 @@ export class NodeRuntimeResolver {
     this.env = options.env ?? process.env;
   }
 
-  async resolve(): Promise<NodeRuntimeSelection | undefined> {
-    const request = await this.readVersionRequest();
+  async resolve(packageJson: Record<string, unknown> = {}): Promise<NodeRuntimeSelection | undefined> {
+    const request = await this.readVersionRequest(packageJson);
     if (!request) return undefined;
 
     for (const candidate of this.runtimeCandidates(request.version)) {
@@ -58,9 +59,8 @@ export class NodeRuntimeResolver {
     );
   }
 
-  private async readVersionRequest(): Promise<VersionRequest | undefined> {
-    const packageJson = await this.readPackageJson();
-    const volta = exactVersion(packageJson?.volta?.node);
+  private async readVersionRequest(packageJson: Record<string, unknown>): Promise<VersionRequest | undefined> {
+    const volta = isRecord(packageJson.volta) && exactVersion(packageJson.volta.node);
     if (volta) return { version: volta, source: "package.json#volta.node" };
 
     const nodeVersion = exactVersion(await this.readSmallVersionFile(".node-version"));
@@ -69,20 +69,8 @@ export class NodeRuntimeResolver {
     const nvmrc = exactVersion(await this.readSmallVersionFile(".nvmrc"));
     if (nvmrc) return { version: nvmrc, source: ".nvmrc" };
 
-    const engines = exactVersion(packageJson?.engines?.node);
+    const engines = isRecord(packageJson.engines) && exactVersion(packageJson.engines.node);
     return engines ? { version: engines, source: "package.json#engines.node" } : undefined;
-  }
-
-  private async readPackageJson(): Promise<{ volta?: { node?: unknown }; engines?: { node?: unknown } } | undefined> {
-    try {
-      const parsed = JSON.parse(await readFile(join(this.root, "package.json"), "utf8")) as unknown;
-      return parsed && typeof parsed === "object" ? parsed as { volta?: { node?: unknown }; engines?: { node?: unknown } } : undefined;
-    } catch (error) {
-      if (isNotFoundError(error)) return undefined;
-      throw new RepoReaderError("VALIDATION_PROFILE_UNAVAILABLE", "Validation requires a readable package.json.", {
-        diagnostics: { recovery_hint: error instanceof Error ? error.message : "package.json could not be read" }
-      });
-    }
   }
 
   private async readSmallVersionFile(name: ".node-version" | ".nvmrc"): Promise<string | undefined> {
@@ -91,7 +79,8 @@ export class NodeRuntimeResolver {
       const info = await lstat(path);
       if (!info.isFile() || info.size > VERSION_FILE_LIMIT) return undefined;
       return (await readFile(path, "utf8")).trim();
-    } catch {
+    } catch (error) {
+      if (!isFileReadError(error)) throw error;
       return undefined;
     }
   }

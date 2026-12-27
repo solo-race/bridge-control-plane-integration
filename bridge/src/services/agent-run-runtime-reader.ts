@@ -57,7 +57,8 @@ export class AgentRunRuntimeReader {
           if (!sessionFound && attempt.state === "settled"
             && !attempt.runtime_active_ms && attempt.runtime_active_at === undefined) {
             // Older first turns may have no runtime checkpoints at all.
-            activeRuntimeMs += elapsedMs(attempt.started_at, Date.parse(status.completed_at ?? attempt.updated_at));
+            const endedAt = Date.parse(status.completed_at ?? attempt.updated_at);
+            activeRuntimeMs += Math.max(0, endedAt - Date.parse(attempt.started_at));
           }
         }
       }
@@ -72,11 +73,4 @@ export class AgentRunRuntimeReader {
       persistedMaxRuntimeMs
     );
   }
-}
-
-function elapsedMs(startedAt: string, endedAt: number): number {
-  const startedAtMs = Date.parse(startedAt);
-  return Number.isFinite(startedAtMs) && Number.isFinite(endedAt)
-    ? Math.max(0, endedAt - startedAtMs)
-    : 0;
 }

@@ -42,7 +42,7 @@ export const SemanticReviewResultSchema = z.object({
   ship_readiness: z.object({
     status: z.enum(["ready", "review_required"]),
     blocking_finding_ids: z.array(z.string()),
-    validation_status: z.enum(["passed", "failed", "skipped", "missing"])
+    validation_status: z.enum(["passed", "failed", "skipped", "missing", "invalid"])
   }),
   next_tool_payloads: z.object({
     repo_git_review: z.object({ repo_id: z.string(), paths: z.array(z.string()).optional() }),

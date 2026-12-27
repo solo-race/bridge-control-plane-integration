@@ -118,47 +118,6 @@ export class ProductContractService {
     }
   }
 
-  async requireConfigured(): Promise<ProductContractConfigured> {
-    const result = await this.load();
-    if (result.status === "configured") return result;
-    throw new RepoReaderError(result.diagnostic.code, result.diagnostic.message, {
-      diagnostics: { failed_path: result.source_path }
-    });
-  }
-
-  async select(rawInput: ProductContextSelectionInput): Promise<ProductContextSelectionResult> {
-    const input = ProductContextSelectionInputSchema.parse(rawInput);
-    const configured = await this.requireConfigured();
-    const primaryUser = configured.contract.primary_users.find(({ id }) => id === input.primary_user_id);
-    const requestedJobs = new Set(input.job_ids);
-    const jobs = configured.contract.jobs_to_be_done.filter(({ id }) => requestedJobs.has(id));
-    if (!primaryUser || jobs.length !== requestedJobs.size) {
-      throw new RepoReaderError(
-        "PRODUCT_CONTRACT_SELECTION_INVALID",
-        diagnosticMessage("PRODUCT_CONTRACT_SELECTION_INVALID"),
-        { diagnostics: { failed_path: configured.source_path } }
-      );
-    }
-
-    const snapshot = ProductContextSnapshotSchema.parse({
-      schema_version: 1,
-      product: configured.contract.product,
-      primary_user: primaryUser,
-      jobs_to_be_done: jobs,
-      must_reduce: configured.contract.must_reduce,
-      must_not_become: configured.contract.must_not_become,
-      experience_principles: configured.contract.experience_principles,
-      canonical_docs: configured.contract.canonical_docs,
-      governance: configured.contract.governance
-    });
-    return {
-      source_path: configured.source_path,
-      contract_sha256: configured.contract_sha256,
-      snapshot_sha256: hashCanonical(snapshot),
-      snapshot
-    };
-  }
-
   private async validateCanonicalDocuments(contract: ProductContract): Promise<ProductContractConfigured["canonical_documents"] | undefined> {
     const documents: Array<{ path: string; size_bytes: number }> = [];
     for (const path of contract.canonical_docs) {
@@ -191,6 +150,46 @@ export class ProductContractService {
       warnings: []
     });
   }
+}
+
+export function selectProductContext(
+  configured: ProductContractLoadResult,
+  rawInput: ProductContextSelectionInput
+): ProductContextSelectionResult {
+  if (configured.status !== "configured") {
+    throw new RepoReaderError(configured.diagnostic.code, configured.diagnostic.message, {
+      diagnostics: { failed_path: configured.source_path }
+    });
+  }
+  const input = ProductContextSelectionInputSchema.parse(rawInput);
+  const primaryUser = configured.contract.primary_users.find(({ id }) => id === input.primary_user_id);
+  const requestedJobs = new Set(input.job_ids);
+  const jobs = configured.contract.jobs_to_be_done.filter(({ id }) => requestedJobs.has(id));
+  if (!primaryUser || jobs.length !== requestedJobs.size) {
+    throw new RepoReaderError(
+      "PRODUCT_CONTRACT_SELECTION_INVALID",
+      diagnosticMessage("PRODUCT_CONTRACT_SELECTION_INVALID"),
+      { diagnostics: { failed_path: configured.source_path } }
+    );
+  }
+
+  const snapshot = ProductContextSnapshotSchema.parse({
+    schema_version: 1,
+    product: configured.contract.product,
+    primary_user: primaryUser,
+    jobs_to_be_done: jobs,
+    must_reduce: configured.contract.must_reduce,
+    must_not_become: configured.contract.must_not_become,
+    experience_principles: configured.contract.experience_principles,
+    canonical_docs: configured.contract.canonical_docs,
+    governance: configured.contract.governance
+  });
+  return {
+    source_path: configured.source_path,
+    contract_sha256: configured.contract_sha256,
+    snapshot_sha256: hashCanonical(snapshot),
+    snapshot
+  };
 }
 
 function normalizeProductContract(contract: ProductContract): ProductContract {

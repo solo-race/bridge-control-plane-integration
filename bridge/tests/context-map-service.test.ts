@@ -85,6 +85,19 @@ describe("ContextMapService", () => {
     ]);
   });
 
+  test.each([
+    ["null", "PACKAGE_JSON_PARSE_ERROR"],
+    ['{"dependencies":"vite"}', "PACKAGE_JSON_PARSE_ERROR"],
+    ['{"dependencies":{"vite":"*"}}' + " ".repeat(33_000), "FILE_TRUNCATED:package.json"]
+  ])("does not trust malformed or truncated package metadata (%#)", async (content, warning) => {
+    const fixture = await createRepoFixture();
+    await writeFile(join(fixture.root, "package.json"), content);
+    const result = await new ContextMapService(new PathSandbox(fixture.root)).map();
+    expect(result.warnings).toContain(warning);
+    expect(result.entrypoints.some((entry) => entry.path === "package.json")).toBe(false);
+    expect(result.framework_signals).not.toContain("vite");
+  });
+
   test("reports truncation warnings when scan limits are hit", async () => {
     const fixture = await createRepoFixture();
 

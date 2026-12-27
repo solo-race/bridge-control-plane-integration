@@ -5,7 +5,8 @@ import type { ProductContract } from "../src/contracts/product-contract.contract
 import {
   MAX_PRODUCT_CONTRACT_BYTES,
   PRODUCT_CONTRACT_PATH,
-  ProductContractService
+  ProductContractService,
+  selectProductContext
 } from "../src/services/product-contract-service.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
@@ -67,8 +68,8 @@ describe("ProductContractService", () => {
     if (secondResult.status !== "configured") return;
     expect(secondResult.contract_sha256).toBe(firstResult.contract_sha256);
 
-    const selection = await service.select({ primary_user_id: "operator", job_ids: ["resolve-exception"] });
-    const secondSelection = await service.select({ primary_user_id: "operator", job_ids: ["resolve-exception"] });
+    const selection = selectProductContext(firstResult, { primary_user_id: "operator", job_ids: ["resolve-exception"] });
+    const secondSelection = selectProductContext(secondResult, { primary_user_id: "operator", job_ids: ["resolve-exception"] });
     expect(selection.snapshot.primary_user.id).toBe("operator");
     expect(selection.snapshot_sha256).toBe(secondSelection.snapshot_sha256);
   });
@@ -136,15 +137,16 @@ describe("ProductContractService", () => {
       }
     }));
     const service = new ProductContractService(new PathSandbox(fixture.root));
-    const loaded = await service.requireConfigured();
+    const loaded = await service.load();
+    if (loaded.status !== "configured") throw new Error("Expected configured product contract");
 
     expect(loaded.contract.governance.mode).toBe("enforce");
     expect(loaded.contract.governance.product_review_required_for).toEqual(["product_slice"]);
-    await expect(service.select({ primary_user_id: "missing-user", job_ids: ["resolve-exception"] })).rejects.toMatchObject({
+    expect(() => selectProductContext(loaded, { primary_user_id: "missing-user", job_ids: ["resolve-exception"] })).toThrow(expect.objectContaining({
       code: "PRODUCT_CONTRACT_SELECTION_INVALID"
-    });
-    await expect(service.select({ primary_user_id: "operator", job_ids: ["missing-job"] })).rejects.toMatchObject({
+    }));
+    expect(() => selectProductContext(loaded, { primary_user_id: "operator", job_ids: ["missing-job"] })).toThrow(expect.objectContaining({
       code: "PRODUCT_CONTRACT_SELECTION_INVALID"
-    });
+    }));
   });
 });

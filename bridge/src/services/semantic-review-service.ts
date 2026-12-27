@@ -56,14 +56,14 @@ export class SemanticReviewService {
     const allFindingCount = findings.length;
     findings = findings.slice(0, maxFindings);
     const blockingIds = findings.filter((finding) => finding.blocks_ship).map((finding) => finding.id);
-    const validationStatus = validationEvidence.validation.status ?? "missing";
+    const validationStatus = validationEvidence.validation.status ?? (validationEvidence.invalid ? "invalid" : "missing");
     const warnings = [...validationEvidence.warnings];
     if (unstaged.truncated || staged.truncated) warnings.push("SEMANTIC_DIFF_TRUNCATED");
     if (symbolContext?.truncated) warnings.push("SEMANTIC_SYMBOL_CONTEXT_TRUNCATED");
     if (allFindingCount > findings.length) warnings.push("SEMANTIC_FINDING_LIMIT_REACHED");
     if (status.files.some((file) => file.index === "?" && (!scope || scope.has(file.path)))) warnings.push("SEMANTIC_UNTRACKED_CONTENT_NOT_REVIEWED");
     if (findings.some((finding) => finding.confidence !== "high")) warnings.push("SEMANTIC_HEURISTIC_FINDINGS_PRESENT");
-    const reviewRequired = blockingIds.length > 0 || validationStatus === "failed";
+    const reviewRequired = blockingIds.length > 0 || validationStatus === "failed" || validationStatus === "invalid";
 
     return {
       ok: true,
@@ -87,7 +87,7 @@ export class SemanticReviewService {
         ...(symbolPaths.length > 0 ? { repo_symbol_context: { repo_id: input.repo_id, paths: symbolPaths, direction: "both" as const, depth: 1 } } : {}),
         ...(validationStatus === "failed" ? { repo_failure_diagnose: { repo_id: input.repo_id } } : {})
       },
-      truncated: unstaged.truncated || staged.truncated || Boolean(symbolContext?.truncated) || allFindingCount > findings.length,
+      truncated: validationEvidence.truncated || unstaged.truncated || staged.truncated || Boolean(symbolContext?.truncated) || allFindingCount > findings.length,
       warnings: [...new Set(warnings)].sort()
     };
   }

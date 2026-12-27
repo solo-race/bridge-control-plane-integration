@@ -3,7 +3,8 @@ import { RepoInputSchema } from "./repo.contract.js";
 import { ValidationProfileSchema, ValidationCommandStatusSchema } from "./validation.contract.js";
 
 const NonEmptyStringSchema = z.string().min(1);
-const WorkSessionIdSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,120}$/);
+const WorkSessionIdSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,120}$/)
+  .refine((id) => id !== "current", "The id current is reserved for the work-session pointer.");
 const RepoRelativePathSchema = z.string().refine(isRepoRelativePathLiteral, {
   message: "Expected a safe repo-relative POSIX path."
 });

@@ -20,7 +20,8 @@ import { readResumeSourceBinding } from "../delegation/resume-source.js";
 import { FileWriter } from "./file-writer.js";
 import { GitService } from "./git-service.js";
 import { PathSandbox } from "./path-sandbox.js";
-import { ProductContractService } from "./product-contract-service.js";
+import type { ProductContractLoadResult } from "../contracts/product-contract.contract.js";
+import { ProductContractService, selectProductContext } from "./product-contract-service.js";
 import { WritePolicy } from "./write-policy.js";
 import { auditDelegationTaskV3 } from "./delegation-v3-audit.js";
 import { DelegationDriftService } from "./delegation-drift-service.js";
@@ -209,26 +210,23 @@ export class DelegationV3TaskService {
 
     const task = normalizeDelegationTaskV3({ ...input, run_id: runId });
     const warnings: string[] = [];
+    const productContext = await this.productContracts.load();
     let productBinding: DelegationProductBindingV3;
-    let mode: "advisory" | "enforce" = "advisory";
+    const mode = productContext.status === "configured" ? productContext.contract.governance.mode : "advisory";
     if ("product_alignment" in task) {
-      const selection = await this.productContracts.select({
+      const selection = selectProductContext(productContext, {
         primary_user_id: task.product_alignment.primary_user_id,
         job_ids: task.product_alignment.job_ids
       });
       productBinding = buildDelegationProductBindingV3(task, selection);
-      mode = selection.snapshot.governance.mode;
     } else {
-      const productContext = await this.productContracts.load();
-      if (productContext.status === "configured") {
-        mode = productContext.contract.governance.mode;
-      } else if (task.task_kind !== "prompt" || productContext.status !== "missing") {
+      if (productContext.status !== "configured" && (task.task_kind !== "prompt" || productContext.status !== "missing")) {
         warnings.push(productContext.diagnostic.code);
       }
       productBinding = buildDelegationProductBindingV3(task);
     }
 
-    const audit = await this.auditWithHistoricalDrift(task, productBinding, mode);
+    const audit = await this.auditWithHistoricalDrift(task, productBinding, mode, productContext);
     warnings.push(...audit.warnings);
     if (audit.verdict === "blocked") {
       throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "Delegation v3 task failed repository governance checks.");
@@ -245,10 +243,11 @@ export class DelegationV3TaskService {
   private async auditWithHistoricalDrift(
     task: DelegationTaskV3,
     productBinding: DelegationProductBindingV3,
-    mode: "advisory" | "enforce"
+    mode: "advisory" | "enforce",
+    productContext?: ProductContractLoadResult
   ): Promise<ReturnType<typeof auditDelegationTaskV3>> {
     const audit = auditDelegationTaskV3(task, productBinding, mode);
-    const historical = await this.drift.analyze(task.repo_id);
+    const historical = await this.drift.analyze(task.repo_id, { productContext });
     if (historical.signals.length === 0) return audit;
     const signals = [...new Set([...audit.signals, ...historical.signals])].slice(0, 50);
     const warnings = [...new Set([...audit.warnings, ...historical.signals])].slice(0, 50);

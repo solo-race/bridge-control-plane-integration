@@ -291,7 +291,8 @@ checks. It does not run the suggested check or claim a heuristic as proof.
 
 **Read-only.** Reviews bounded diffs for deterministic semantic risks and marks
 confidence. Use it when the user wants focused risk evidence without a full
-completion review.
+completion review. Invalid or oversized saved validation evidence reports
+`validation_status: "invalid"` and requires review; absent evidence reports `"missing"`.
 
 ### `repo_ship_review`
 

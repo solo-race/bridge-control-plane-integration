@@ -1,5 +1,5 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { GitService } from "../services/git-service.js";
+import { GitService, isGitEvidenceError } from "../services/git-service.js";
 import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
 import { createErrorEnvelope } from "../runtime/result-envelope.js";
 import { audit } from "../runtime/telemetry.js";
@@ -30,7 +30,8 @@ export async function safeTool<TInput extends Record<string, unknown>>(
 export async function readHeadSha(root: string): Promise<string | undefined> {
   try {
     return (await new GitService(root).status()).head_sha;
-  } catch {
+  } catch (error) {
+    if (!isGitEvidenceError(error)) throw error;
     return undefined;
   }
 }

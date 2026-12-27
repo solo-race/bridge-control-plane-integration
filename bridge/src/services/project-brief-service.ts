@@ -2,11 +2,11 @@ import { extname } from "node:path";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import type { ContextMapEntryPoint } from "../contracts/context-map.contract.js";
 import type { ProjectBriefInclude, ProjectBriefInput } from "../contracts/project.contract.js";
-import { ProjectProductBriefSchema } from "../contracts/project-product-brief.contract.js";
+import { isArtifactReadError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { readFilePrefix } from "./bounded-read.js";
-import { ContextMapService } from "./context-map-service.js";
-import { GitService } from "./git-service.js";
+import { ContextMapService, readPackageJson, type PackageJson } from "./context-map-service.js";
+import { GitService, isGitEvidenceError } from "./git-service.js";
 import { IgnoreEngine } from "./ignore-engine.js";
 import type { PathSandbox } from "./path-sandbox.js";
 import { ProductContractService } from "./product-contract-service.js";
@@ -55,14 +55,6 @@ const KNOWN_PROJECT_PATHS = [
 
 type ProjectBriefOptions = Omit<ProjectBriefInput, "repo_id">;
 
-type PackageJson = {
-  scripts?: Record<string, unknown>;
-  dependencies?: Record<string, unknown>;
-  devDependencies?: Record<string, unknown>;
-  packageManager?: unknown;
-  type?: unknown;
-};
-
 export class ProjectBriefService {
   private readonly ignoreEngine = new IgnoreEngine();
 
@@ -72,11 +64,8 @@ export class ProjectBriefService {
     const include = new Set(options.include ?? DEFAULT_INCLUDE);
     const warnings: string[] = [];
     const productContext = await new ProductContractService(this.sandbox).load();
-    const delegationDrift = await new DelegationDriftService(this.repo.root, this.sandbox).analyze(this.repo.repo_id);
-    const baseProductBrief = projectProductBrief(productContext);
-    const productBrief = baseProductBrief.status === "configured"
-      ? ProjectProductBriefSchema.parse({ ...baseProductBrief, delegation_checkpoint: delegationDrift.checkpoint })
-      : baseProductBrief;
+    const delegationDrift = await new DelegationDriftService(this.repo.root, this.sandbox).analyze(this.repo.repo_id, { productContext });
+    const productBrief = projectProductBrief(productContext, delegationDrift.checkpoint);
     if (delegationDrift.checkpoint.status === "due") warnings.push("DELEGATION_PRODUCT_CHECKPOINT_DUE");
     const tree = await new RepoTreeService(this.sandbox).tree({
       include_files: true,
@@ -90,9 +79,8 @@ export class ProjectBriefService {
     const filePaths = uniqueSorted([...knownPaths, ...treePaths]);
     if (tree.truncated) warnings.push("TREE_TRUNCATED");
 
-    const packageJson = include.has("package") || include.has("scripts")
-      ? await this.readPackageJson(filePaths, warnings)
-      : undefined;
+    const metadata = filePaths.includes("package.json") ? await readPackageJson(this.sandbox, warnings) : undefined;
+    const packageJson = include.has("package") || include.has("scripts") ? metadata : undefined;
     const allScripts = include.has("scripts") && packageJson?.scripts ? normalizeScripts(packageJson.scripts) : [];
     const scripts = allScripts.slice(0, MAX_SCRIPTS);
     const canonicalPaths = productContext.status === "configured"
@@ -101,14 +89,13 @@ export class ProjectBriefService {
     const docs = include.has("readme") || include.has("architecture") || include.has("todos")
       ? await this.readKeyDocs(filePaths, include, canonicalPaths, warnings)
       : [];
-    const recentGitWarnings = include.has("recent_git") ? await this.collectRecentGitWarnings(warnings) : [];
+    if (include.has("recent_git")) await this.collectRecentGitWarnings(warnings);
     const likelyEntrypoints = detectEntrypoints(filePaths, packageJson);
     const contextMap = await new ContextMapService(this.sandbox).map({
       focus_paths: likelyEntrypoints.filter((path) => path !== "package.json"),
       max_files: 40
-    });
+    }, metadata ?? null);
     const projectType = detectProjectType(packageJson, filePaths);
-    warnings.push(...recentGitWarnings);
 
     return {
       repo: {
@@ -141,24 +128,13 @@ export class ProjectBriefService {
     for (const path of KNOWN_PROJECT_PATHS) {
       try {
         const resolved = await this.sandbox.resolve(path);
-        if (resolved.stat.isFile() && !resolved.stat.isSymbolicLink()) discovered.push(resolved.repoPath);
+        if (resolved.stat.isFile()) discovered.push(resolved.repoPath);
       } catch (error) {
+        if (!isArtifactReadError(error)) throw error;
         if (!isNotFoundError(error)) warnings.push(`KNOWN_PATH_SKIPPED:${path}`);
       }
     }
     return discovered;
-  }
-
-  private async readPackageJson(filePaths: string[], warnings: string[]): Promise<PackageJson | undefined> {
-    if (!filePaths.includes("package.json")) return undefined;
-    const text = await this.readTextIfPresent("package.json", warnings);
-    if (!text) return undefined;
-    try {
-      return JSON.parse(text) as PackageJson;
-    } catch {
-      warnings.push("PACKAGE_JSON_PARSE_ERROR");
-      return undefined;
-    }
   }
 
   private async readKeyDocs(
@@ -182,13 +158,13 @@ export class ProjectBriefService {
     return docs;
   }
 
-  private async collectRecentGitWarnings(warnings: string[]): Promise<string[]> {
+  private async collectRecentGitWarnings(warnings: string[]): Promise<void> {
     try {
       const status = await new GitService(this.repo.root).status();
-      return status.clean ? [] : [`GIT_DIRTY:${status.files.length}`];
-    } catch {
+      if (!status.clean) warnings.push(`GIT_DIRTY:${status.files.length}`);
+    } catch (error) {
+      if (!isGitEvidenceError(error)) throw error;
       warnings.push("GIT_STATUS_UNAVAILABLE");
-      return [];
     }
   }
 
@@ -198,7 +174,8 @@ export class ProjectBriefService {
       const result = await readFilePrefix(resolved.absolutePath, DEFAULT_LIMITS.max_project_brief_doc_bytes);
       if (result.truncated) warnings.push(`FILE_TRUNCATED:${path}`);
       return result.buffer.toString("utf8");
-    } catch {
+    } catch (error) {
+      if (!isArtifactReadError(error)) throw error;
       warnings.push(`READ_SKIPPED:${path}`);
       return undefined;
     }
@@ -284,7 +261,7 @@ function detectEntrypoints(filePaths: string[], packageJson: PackageJson | undef
     "src/app.ts", "src/app.js", "index.ts", "index.js", "server.ts", "server.js"
   ]);
   const entrypoints = filePaths.filter((path) => preferredNames.has(path));
-  if (packageJson && filePaths.includes("package.json")) entrypoints.unshift("package.json");
+  if (packageJson) entrypoints.unshift("package.json");
   return [...new Set(entrypoints)].slice(0, MAX_ENTRYPOINTS);
 }
 

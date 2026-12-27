@@ -200,8 +200,7 @@ export class AgentRunsService {
 
   private async waitForRevision(input: AgentRunsInput): Promise<void> {
     if (input.wait_after_revision === undefined) return;
-    const timeoutMs = input.wait_timeout_ms ?? 30_000;
-    const deadline = Date.now() + Math.min(timeoutMs, 30_000);
+    const deadline = Date.now() + (input.wait_timeout_ms ?? 30_000);
     while (Date.now() < deadline) {
       const revision = await this.currentRevision(input);
       if (input.run_id ? revision > input.wait_after_revision : revision !== input.wait_after_revision) return;

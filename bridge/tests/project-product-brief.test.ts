@@ -32,9 +32,20 @@ const configured: ProductContractLoadResult = {
   warnings: []
 };
 
+const unavailable = {
+  status: "unavailable",
+  governance_mode: "unavailable",
+  root_runs_since_last_product_checkpoint: 0
+} as const;
+
 describe("projectProductBrief", () => {
   test("projects configured repository product truth into a planning-ready contract", () => {
-    const result = projectProductBrief(configured);
+    const result = projectProductBrief(configured, {
+      status: "due",
+      governance_mode: "advisory",
+      threshold_root_runs: 5,
+      root_runs_since_last_product_checkpoint: 6
+    });
 
     expect(ProjectProductBriefSchema.safeParse(result).success).toBe(true);
     expect(result).toMatchObject({
@@ -43,10 +54,10 @@ describe("projectProductBrief", () => {
       product: { name: "Demo" },
       governance: { mode: "advisory" },
       delegation_checkpoint: {
-        status: "no_history",
+        status: "due",
         governance_mode: "advisory",
         threshold_root_runs: 5,
-        root_runs_since_last_product_checkpoint: 0
+        root_runs_since_last_product_checkpoint: 6
       },
       product_boundaries: { must_reduce: ["Manual comparison"] },
       canonical_evidence: [{ path: "README.md", size_bytes: 50, role: "canonical_reference" }],
@@ -64,7 +75,7 @@ describe("projectProductBrief", () => {
         message: "Repository product contract is not configured."
       },
       warnings: []
-    });
+    }, unavailable);
 
     expect(ProjectProductBriefSchema.safeParse(result).success).toBe(true);
     expect(result).toMatchObject({
@@ -98,7 +109,7 @@ describe("projectProductBrief", () => {
         fields: ["primary_users"]
       },
       warnings: []
-    });
+    }, unavailable);
 
     expect(ProjectProductBriefSchema.safeParse(result).success).toBe(true);
     expect(result).toMatchObject({

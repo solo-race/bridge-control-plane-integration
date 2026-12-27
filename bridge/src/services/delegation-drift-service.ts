@@ -8,6 +8,7 @@ import {
 } from "../contracts/delegation-drift.contract.js";
 import type { DelegationResultV3, DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { isArtifactReadError } from "../runtime/errors.js";
+import type { ProductContract, ProductContractLoadResult } from "../contracts/product-contract.contract.js";
 import type { PathSandbox } from "./path-sandbox.js";
 import { ProductContractService } from "./product-contract-service.js";
 import { codexReviewAttestationAnySha256 } from "./codex-review-state.js";
@@ -29,6 +30,7 @@ const SIGNAL_TECHNICAL_DOMINANCE = "DELEGATION_DRIFT_TECHNICAL_ROOT_DOMINANCE";
 
 type DelegationDriftServiceOptions = {
   records?: readonly DelegationRunRecord[];
+  productContext?: ProductContractLoadResult;
 };
 
 type Observation = {
@@ -64,14 +66,9 @@ export class DelegationDriftService {
     }
     observations.sort(compareObservations);
 
-    const productContext = await new ProductContractService(this.sandbox).load();
-    const checkpoint = checkpointFor(observations, productContext.status === "configured"
-      ? {
-          mode: productContext.contract.governance.mode,
-          threshold: productContext.contract.governance.checkpoint_every_root_runs
-        }
-      : undefined);
+    const productContext = options.productContext ?? await new ProductContractService(this.sandbox).load();
     const roots = observations.filter(({ manifest }) => !manifest.task.lineage);
+    const checkpoint = checkpointFor(roots, productContext.status === "configured" ? productContext.contract.governance : undefined);
     const productRoots = roots.filter(({ manifest }) => manifest.review_requirement === "product_required");
     const technicalRoots = roots.filter(({ manifest }) => manifest.review_requirement === "technical_only");
     const children = observations.filter(({ manifest }) => Boolean(manifest.task.lineage));
@@ -171,10 +168,9 @@ export class DelegationDriftService {
 }
 
 function checkpointFor(
-  observations: readonly Observation[],
-  governance?: { mode: "advisory" | "enforce"; threshold: number }
+  roots: readonly Observation[],
+  governance?: ProductContract["governance"]
 ): DelegationCheckpoint {
-  const roots = observations.filter(({ manifest }) => !manifest.task.lineage);
   if (!governance) {
     return {
       status: "unavailable",
@@ -186,21 +182,21 @@ function checkpointFor(
     return {
       status: "no_history",
       governance_mode: governance.mode,
-      threshold_root_runs: governance.threshold,
+      threshold_root_runs: governance.checkpoint_every_root_runs,
       root_runs_since_last_product_checkpoint: 0
     };
   }
-  const passingProductReviews = observations
-    .filter(({ manifest, review }) => !manifest.task.lineage && manifest.review_requirement === "product_required" && review?.product_verdict === "passed")
+  const passingProductReviews = roots
+    .filter(({ manifest, review }) => manifest.review_requirement === "product_required" && review?.product_verdict === "passed")
     .sort((left, right) => (left.review!.reviewed_at.localeCompare(right.review!.reviewed_at)));
   const latest = passingProductReviews.at(-1);
   const since = latest
     ? roots.filter(({ manifest }) => manifest.created_at > latest.review!.reviewed_at).length
     : roots.length;
   return {
-    status: since >= governance.threshold ? "due" : "current",
+    status: since >= governance.checkpoint_every_root_runs ? "due" : "current",
     governance_mode: governance.mode,
-    threshold_root_runs: governance.threshold,
+    threshold_root_runs: governance.checkpoint_every_root_runs,
     root_runs_since_last_product_checkpoint: since,
     ...(latest ? {
       latest_product_checkpoint_run_id: latest.manifest.run_id,
