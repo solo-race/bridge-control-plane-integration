@@ -165,3 +165,48 @@ it("does not let a stale approval change a foreign or already settled turn", () 
   tracker.mark_pending_interaction(method, params);
   expect(status()).toMatchObject({ status: "completed", lastError: null });
 });
+
+it("keeps result and completion time stable across duplicate, late and wrong-owner events", () => {
+  const peer = new TurnTracker(storage, {}, () => 2);
+  peer.record_event({ method: "turn/completed", params });
+  peer.record_thread_snapshot({ id: "thread", turns: [{ id: "turn", status: "failed" }] });
+  peer.mark_pending_interaction("tool/requestUserInput", params);
+  expect(status().status).toBe("running");
+  expect(() => peer.register_turn(ids)).toThrow("another app-server generation");
+  event("turn/completed", { turn: { id: "turn", items: [{ type: "agentMessage", text: "delivered" }] } });
+  const settled = storage.get_tracked_turn(ids.turn_id);
+  const item = { type: "agentMessage", text: "wrong" };
+  const turn = { id: "turn", status: "completed", items: [item] };
+  tracker.record_event({ method: "item/completed", params: { ...params, item } });
+  tracker.record_event({ method: "turn/completed", params: { ...params, turn } });
+  tracker.record_thread_snapshot({ id: "thread", turns: [turn] });
+  tracker.mark_pending_interaction("tool/requestUserInput", params);
+  expect(storage.get_tracked_turn(ids.turn_id)).toEqual(settled);
+  expect(status()).toMatchObject({ finalMessage: "delivered", completedAt: received_at, latestMessages: [] });
+});
+
+it.each(["item/completed", "turn/completed"])("fills only a missing result from late %s", method => {
+  event("turn/completed");
+  expect(status().sessionResult.produced).toBe(false);
+  const item = { type: "agentMessage", text: "late delivery" };
+  const details = method === "item/completed" ? { item } : { turn: { id: "turn", items: [item] } };
+  tracker.record_event({ method, params: { ...params, ...details } });
+  expect(status()).toMatchObject({ finalMessage: "late delivery", completedAt: received_at, sessionResult: { produced: true } });
+});
+
+it("updates execution stage only on matching progress and preserves active ownership on unknown statuses", () => {
+  const observed = () => JSON.parse(storage.get_tracked_turn("turn")!.execution_json);
+  const initial = observed();
+  event("item/started", { turnId: "alias", item: { type: "commandExecution" } });
+  expect(observed()).toEqual(initial);
+  event("item/started", { item: { type: "commandExecution", id: "render" } });
+  expect(observed()).toMatchObject({ stage: "executing_tool", lastObservedAt: received_at, lastProgressAt: received_at });
+  event("item/updated", { item: { type: "commandExecution", id: "render", background: true } });
+  expect(observed().stage).toBe("background");
+  event("turn/status/updated", { status: "unknown-future-state" });
+  expect(observed()).toMatchObject({ reason: "unrecognized_turn_status", connection: "connected" });
+  expect(tracker.running_turns(1)).toHaveLength(1);
+  event("item/completed", { item: { type: "commandExecution", id: "render" } });
+  expect(observed().stage).toBe("waiting_for_model");
+  expect(observed().reason).toBeUndefined();
+});

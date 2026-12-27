@@ -15,7 +15,19 @@ import type { McpStorage } from "./storage.js";
 
 const FAILURE_STATUSES = new Set([...COMPLETION_OBSERVED_STATUSES].filter(status => status !== "completed"));
 export const WAITING_FOR_CLIENT_ERROR = "Waiting for MCP client response.";
-const ITEM_STATUS_PROGRESS_METHODS = new Set(["item/created", "item/updated", "item/completed", "item/failed", "item/status/updated"]);
+const ITEM_STATUS_PROGRESS_METHODS = new Set(["item/started", "item/created", "item/updated", "item/completed", "item/failed", "item/status/updated"]);
+const TOOLS = new Set(["commandExecution", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall",
+  "webSearch", "fileChange", "imageGeneration"]);
+
+function progress_stage(method: string, params: Payload): string | undefined {
+  if (method.startsWith("item/commandExecution/") || TOOLS.has(params.item?.type)) {
+    if (method.endsWith("/completed") || method.endsWith("/failed")) return "waiting_for_model";
+    if (params.background === true || params.item?.background === true) return "background";
+    return "executing_tool";
+  }
+  if (method.startsWith("item/agentMessage/") || method.startsWith("item/reasoning/")) return "generating";
+  return undefined;
+}
 
 function normalize_status(raw: unknown): string {
   const value = isObject(raw) ? raw.type || raw.status || raw.state : raw;
@@ -35,7 +47,8 @@ function event_status(method: string, params: Payload): string | null {
   switch (method) {
     case "turn/completed": return normalize_status(status || "completed");
     case "turn/aborted": case "turn/cancelled": case "turn/canceled": return "aborted";
-    case "turn/error": return "failed";
+    case "turn/interrupted": return "interrupted";
+    case "turn/error": case "turn/failed": return "failed";
     case "item/tool/requestUserInput": case "tool/requestUserInput": return "waiting_for_user_input";
     case "turn/started": case "turn/start": return "running";
     case "turn/updated": case "turn/status/updated": return status ? normalize_status(status) : null;
@@ -289,6 +302,9 @@ export class TurnTracker {
     const { thread_id, turn_id, chat_id, project_id, project_path } = options;
     const current = this.storage.get_tracked_turn(turn_id);
     if (current && current.thread_id !== thread_id) throw new Error("Turn is already bound to another thread.");
+    const generation = options.process_generation ?? this.current_generation?.();
+    if (generation != null && current?.process_generation != null && current.process_generation !== generation)
+      throw new Error("Turn is already bound to another app-server generation.");
     const status = current && TERMINAL_STATUSES.has(current.status) ? current.status : options.status ?? "running";
     const started_at = options.started_at || current?.started_at || now_iso();
     const updated_at = now_iso();
@@ -296,12 +312,30 @@ export class TurnTracker {
       ...current, turn_id, thread_id, chat_id, project_id, project_path, status, started_at, updated_at,
       execution_json: current?.execution_json ?? execution_json(current, { kind: "progress", method: "turn/start" }, updated_at),
       source: "app_server", accepted_at: current?.accepted_at || started_at, request_id: options.request_id || current?.request_id,
-      process_generation: options.process_generation ?? current?.process_generation ?? this.current_generation?.(),
+      process_generation: generation ?? current?.process_generation,
       last_event_seq: current?.last_event_seq || 0,
     });
     this.mirror_turn_started(options, status, started_at);
     if (ACTIVE_STATUSES.has(status)) this.active.set(thread_id, turn_id);
     return this.storage.get_tracked_turn(turn_id)!;
+  }
+
+  private owns(turn: Payload): boolean {
+    return !this.current_generation || turn.process_generation === this.current_generation();
+  }
+
+  // Explicit failure can correct generic success. Replays cannot replace an
+  // existing result, but a late item can fill a same-attempt empty settlement.
+  private ignore_update(turn: Payload, status: string | null, items: unknown): boolean {
+    if (!this.owns(turn) || turn.status === "unknown_after_app_server_exit") return true;
+    if (!turn.completed_at) return false;
+    if (turn.status === "completed" && (!status || status === "completed")) {
+      if (!Array.isArray(items) || !items.some(item => isObject(item) && item_matches(item, turn.thread_id, turn.turn_id)
+        && !incomplete(item) && (execution_output_source(item)
+          || (["agentMessage", "assistantMessage", "plan"].includes(item.type) && nonblank(item.text))))) return true;
+      return tracked_result(turn, this.storage.get_tracked_turn_plans(turn.turn_id)).produced;
+    }
+    return keep_settled_turn(turn, status ?? "");
   }
 
   record_event(payload: Payload, { received_at = now_iso() } = {}): void {
@@ -327,6 +361,10 @@ export class TurnTracker {
     }
     const raw_turn = isObject(params.turn) ? params.turn : {};
     if ("id" in raw_turn && raw_turn.id !== turn_id) return;
+    let status = event_status(method, params);
+    if (status === "completed" && (raw_turn.error || params.error)) status = "failed";
+    const evidence = method === "item/completed" ? [params.item] : status === "completed" ? raw_turn.items : null;
+    if (current && this.ignore_update(current, status, explicit === turn_id && evidence)) return;
     if (!current) {
       this.storage.upsert_tracked_turn({
         turn_id, thread_id, process_generation: this.current_generation?.(), status: "running",
@@ -340,37 +378,43 @@ export class TurnTracker {
     const attributed = explicit === turn_id;
     const event = { turn_id, thread_id, payload, params, method, received_at, attributed };
     if (attributed) this.record_plan_event(event);
-    this.record_progress_event(event);
+    this.record_progress_event(event, current);
     this.record_assistant_message(event, current);
 
-    let status = event_status(method, params);
-    if (!status) return;
-    const after = this.storage.get_tracked_turn(turn_id) || current;
-    if (keep_settled_turn(after, status)) return;
+    if (!status || !attributed) return;
+    const after = this.storage.get_tracked_turn(turn_id)!;
+    const terminal = COMPLETION_OBSERVED_STATUSES.has(status);
+    if (!terminal && !ACTIVE_STATUSES.has(status)) {
+      this.storage.update_tracked_turn_status(turn_id, {
+        status: after.status, updated_at: received_at, execution_json: execution_json(after, {
+          kind: "unknown", reason: "unrecognized_turn_status", connection: "connected",
+        }, received_at),
+      });
+      return;
+    }
+    if (!terminal && after.status.startsWith("waiting_for_") && status === "running") return;
     let final_message = null;
     let result_source = null;
-    const terminal = TERMINAL_STATUSES.has(status);
     if (terminal) {
-      if (!attributed) return;
-      if (status === "completed" && (raw_turn.error || params.error)) status = "failed";
       const items = this.record_turn_items(raw_turn, thread_id, turn_id, status, received_at);
-      final_message = items.assistant || after?.last_assistant_message;
+      final_message = items.assistant || after.last_assistant_message;
       result_source = items.result_source;
     }
     const failed = FAILURE_STATUSES.has(status);
     const fields = {
-      status, updated_at: received_at, completed_at: terminal ? received_at : null, final_message,
+      status, updated_at: received_at, completed_at: terminal ? after.completed_at || received_at : null, final_message,
+      execution_json: execution_json(after, { kind: after.execution_json && after.status === status ? "probe" : "progress", method }, received_at),
       last_assistant_message: final_message, result_source,
       last_error: failed ? error_text(raw_turn.error, params.error, params.message, params.reason) : null,
       clear_last_error: terminal && !failed,
     };
     this.storage.update_tracked_turn_status(turn_id, fields);
-    this.mirror_turn_status({ ...fields, turn_id, thread_id, project_path: after?.project_path });
+    this.mirror_turn_status({ ...fields, turn_id, thread_id, project_path: after.project_path });
     if (terminal) this.finish(turn_id, thread_id);
     else if (ACTIVE_STATUSES.has(status)) this.active.set(thread_id, turn_id);
   }
 
-  record_thread_snapshot(payload: unknown, { received_at = now_iso() } = {}): void {
+  record_thread_snapshot(payload: unknown, { received_at = now_iso(), method = "thread_snapshot" } = {}): void {
     if (!isObject(payload)) return;
     const thread = isObject(payload.thread) ? payload.thread : payload;
     const thread_id = String(thread.id || thread.threadId || "");
@@ -381,21 +425,27 @@ export class TurnTracker {
       if (!turn_id || !item_matches(raw, thread_id, turn_id)) continue;
       let status = normalize_status(raw.status);
       if (status === "completed" && raw.error) status = "failed";
+      const terminal = COMPLETION_OBSERVED_STATUSES.has(status);
+      if (!terminal && !ACTIVE_STATUSES.has(status)) continue;
       const current = this.storage.get_tracked_turn(turn_id);
-      if ((current && current.thread_id !== thread_id) || keep_settled_turn(current, status)) continue;
+      if (current && (current.thread_id !== thread_id || this.ignore_update(current, status, raw.items))) continue;
+      if (!terminal && current?.status.startsWith("waiting_for_")) status = current.status;
       const { assistant, result_source } = this.record_turn_items(raw, thread_id, turn_id, status, received_at);
       const last_assistant_message = assistant || current?.last_assistant_message;
       const error = error_text(raw.error);
       const row = {
-        ...current, turn_id, thread_id, chat_id: thread_id, status,
-        started_at: ms_to_iso(raw.startedAt) || current?.started_at || received_at, updated_at: received_at,
-        completed_at: ms_to_iso(raw.completedAt) || current?.completed_at,
+        ...current, turn_id, thread_id, chat_id: current?.chat_id || thread_id, status,
+        started_at: ms_to_iso(raw.startedAt) || current?.started_at || received_at,
+        updated_at: terminal ? received_at : current?.updated_at || received_at,
+        completed_at: terminal ? current?.completed_at || ms_to_iso(raw.completedAt) || received_at : null,
+        execution_json: current && execution_json(current, { kind: "probe", method }, received_at),
         final_message: status === "completed" ? last_assistant_message : current?.final_message,
         last_assistant_message, result_source, last_error: error || current?.last_error,
         clear_last_error: TERMINAL_STATUSES.has(status) && !error, source: "app_server", accepted_at: current?.accepted_at || received_at,
       };
       this.storage.upsert_tracked_turn(row);
       this.mirror_turn_status(row);
+      if (terminal) this.finish(turn_id, thread_id);
     }
   }
 
@@ -454,8 +504,9 @@ export class TurnTracker {
     });
   }
 
-  private record_progress_event({ payload, params, method, turn_id, thread_id, received_at, attributed }: EventContext): void {
-    const item_id = optional_string(params.itemId);
+  private record_progress_event({ payload, params, method, turn_id, thread_id, received_at, attributed }: EventContext,
+    current: Payload | null): void {
+    const item_id = optional_string(params.itemId || params.item?.id);
     const preview = progress_preview(method, params, item_id);
     if (!preview) return;
     let result_source: string | null = null;
@@ -467,6 +518,8 @@ export class TurnTracker {
     const sequence = safe_int(params.sequence);
     this.storage.record_tracked_turn_progress_event({
       event_hash: stable_hash({ payload, received_at }), turn_id, thread_id, event_type: method, item_id,
+      execution_json: attributed && !current?.completed_at
+        ? execution_json(current, { kind: "progress", stage: progress_stage(method, params), method }, received_at) : null,
       category: preview.category, severity: preview.severity, result_source, created_at: received_at,
       sequence: preview.category === "reasoning_summary" ? safe_int(params.summaryIndex, sequence) : sequence,
       text: journal_text(preview.text, this.hook_history_max_text_chars),
@@ -493,7 +546,7 @@ export class TurnTracker {
       });
       this.storage.commit();
     }
-    if (["accepted", "started", "running", ""].includes(prior?.status || "")) {
+    if (attributed && ["accepted", "started", "running", ""].includes(prior?.status || "")) {
       this.storage.update_tracked_turn_status(turn_id, { status: "first_message_received", updated_at: received_at });
     }
     this.resolve_first_message(turn_id, message);
@@ -624,18 +677,26 @@ export class TurnTracker {
     const turn_id = String(params.turnId || this.active.get(params.threadId) || "");
     if (!turn_id) return;
     const turn = this.storage.get_tracked_turn(turn_id);
-    if (!turn || (params.threadId && turn.thread_id !== params.threadId) || TERMINAL_STATUSES.has(turn.status)) return;
+    if (!turn || !this.owns(turn) || (params.threadId && turn.thread_id !== params.threadId) || TERMINAL_STATUSES.has(turn.status)) return;
     const status = ["item/tool/requestUserInput", "tool/requestUserInput"].includes(method) ? "waiting_for_user_input" : "waiting_for_approval";
-    this.storage.update_tracked_turn_status(turn_id, { status, updated_at: now_iso(), last_error: WAITING_FOR_CLIENT_ERROR });
+    const at = now_iso();
+    this.storage.update_tracked_turn_status(turn_id, {
+      status, updated_at: at, last_error: WAITING_FOR_CLIENT_ERROR,
+      execution_json: execution_json(turn, { kind: "progress", method, stage: status }, at),
+    });
   }
 
   mark_interaction_resolved(_method: string, params: Payload): void {
     const turn_id = String(params.turnId || this.active.get(params.threadId) || "");
     if (!turn_id) return;
     const turn = this.storage.get_tracked_turn(turn_id);
-    if (turn && (!params.threadId || turn.thread_id === params.threadId) &&
+    if (turn && this.owns(turn) && (!params.threadId || turn.thread_id === params.threadId) &&
         ["waiting_for_approval", "waiting_for_user_input"].includes(turn.status)) {
-      this.storage.update_tracked_turn_status(turn_id, { status: "running", updated_at: now_iso(), clear_last_error: true });
+      const at = now_iso();
+      this.storage.update_tracked_turn_status(turn_id, {
+        status: "running", updated_at: at, clear_last_error: true,
+        execution_json: execution_json(turn, { kind: "progress", method: "interaction_resolved", stage: "waiting_for_model" }, at),
+      });
     }
   }
 

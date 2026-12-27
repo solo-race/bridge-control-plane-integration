@@ -88,6 +88,13 @@ it("only shows this attempt's requests on both stored and live turn status", asy
     const generation = source === "storage" ? 1 : (await service.app()).process_generation;
     turn("status-" + source, { process_generation: generation });
     const turn_id = "status-" + source;
+    if (source === "live") {
+      // Matching the live process generation alone isn't a turn observation.
+      expect(await service.call("codex_get_turn_status", { turn_id })).toMatchObject({
+        source: "storage", executionObservation: { state: "unknown", currentStatus: null },
+      });
+      service.app_server!.tracker.record_event({ method: "turn/started", params: { threadId: thread_id, turnId: turn_id } });
+    }
     const own = create(turn_id, thread_id, generation);
     create(turn_id, "other-thread", generation);
     create(turn_id, thread_id, generation + 1);

@@ -166,6 +166,7 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
         this.run(`
           UPDATE tracked_turns SET
             updated_at = COALESCE(:created_at, updated_at),
+            execution_json = COALESCE(:execution_json, execution_json),
             result_source = COALESCE(:result_source, result_source),
             last_event_seq = MAX(last_event_seq, :event_id)
           WHERE turn_id = :turn_id AND thread_id = :thread_id`, { ...row, event_id: lastInsertRowid });

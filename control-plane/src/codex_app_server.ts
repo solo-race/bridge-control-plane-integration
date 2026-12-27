@@ -309,7 +309,7 @@ export class CodexAppServerClient {
       const event = id == null ? payload : { jsonrpc: "2.0", method, params };
       this.recent_events.push(event);
       if (this.recent_events.length > 1000) this.recent_events.shift();
-      this.best_effort("turn tracker event write", () => this.tracker.record_event(event, { received_at }));
+      this.best_effort("turn tracker event write", () => this.storage.transaction(() => this.tracker.record_event(event, { received_at })));
       if (id != null && this.running) {
         void this.server_request(child, method, id, params).catch(error => {
           if (child !== this.process) return;
