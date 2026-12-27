@@ -9,7 +9,7 @@ import { RepoReaderError } from "../runtime/errors.js";
 import { correlateCodexReviewPaths, readReviewPathStates } from "../services/codex-review-evidence.js";
 import { GitService } from "../services/git-service.js";
 import type { SubmittedDelegationRun } from "./delegation-consumer-types.js";
-import { recordObservedExecution } from "./observed-execution.js";
+import { boundedStatusPaths, recordObservedExecution } from "./observed-execution.js";
 import { ResultFinalizer } from "./result-finalizer.js";
 import type { ResultFinalizationDecision } from "./status-mapper.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
@@ -239,17 +239,6 @@ function gitStatusFields(run: DelegationV3RunRecord, evidence: GitEvidence | und
     worktree_fingerprint_after: evidence.worktreeFingerprint,
     changed_paths: changedPaths
   };
-}
-
-// Leave room for the report, command receipts, and artifact hashes in the
-// 256 KiB status record. Review always uses the complete observed path set.
-function boundedStatusPaths(paths: string[]): string[] {
-  let bytes = 0;
-  const end = paths.findIndex((path) => {
-    bytes += Buffer.byteLength(JSON.stringify(path)) + 6;
-    return bytes > 48 * 1024;
-  });
-  return end < 0 ? paths : paths.slice(0, end);
 }
 
 async function captureGitEvidence(

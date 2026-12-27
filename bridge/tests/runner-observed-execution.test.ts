@@ -166,6 +166,23 @@ test.for([
   if (scenario === "execution-failed") expect(terminal.execution!.process_exit_code).toBe(12);
 });
 
+test.skipIf(process.platform === "win32")("keeps terminal status readable when Git paths expand during JSON encoding", async () => {
+  const { root, input, write, run } = await setup("execution-ok");
+  const padded = "\u0001".repeat(230);
+  const directory = "src/" + padded;
+  const status = await run(async () => {
+    await mkdir(join(root, directory));
+    await Promise.all(Array.from({ length: 90 }, (_, i) => write(`${directory}/${padded}-${i}`, "artifact")));
+  });
+  const persisted = await new DelegationRunStore(root).readStatus(input.run_id);
+  expect(persisted).toEqual(status);
+  expect(persisted).toMatchObject({
+    status: "completed", result_found: false,
+    execution: { outcome: "completed", git_diff: { truncated: true, changed_count: 90 } }
+  });
+  expect(status.warnings).toContain("RUNNER_RECEIPT_UNREPRESENTABLE");
+}, 30_000);
+
 test("keeps scope failures separate and excludes sensitive and unauthorized content from saved patches", async () => {
   const { write, read, paths, run } = await setup("execution-ok");
   const status = await run(async () => {

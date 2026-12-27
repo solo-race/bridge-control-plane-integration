@@ -40,12 +40,24 @@ function serialized(value: unknown): string {
   return JSON.stringify(value, null, 2) + "\n";
 }
 
+// The 256 KiB status record includes both changed_paths and artifact hashes.
+// Limit each path list by its encoded size, leaving room for the report and
+// command receipts. Review always uses the complete set or no receipt.
+export function boundedStatusPaths(paths: string[]): string[] {
+  let bytes = 0;
+  const end = paths.findIndex((path) => {
+    bytes += Buffer.byteLength(JSON.stringify(path)) + 6;
+    return bytes > 48 * 1024;
+  });
+  return end < 0 ? paths : paths.slice(0, end);
+}
+
 async function snapshotChanges(root: string, run: ObservedRun, paths: string[]) {
   const { effective_scope: scope, effective_forbidden_paths: forbidden } = run.manifest.authorization;
   const ignore = new IgnoreEngine();
-  const selected = paths.filter((path) => matchesAnyPattern(path, scope) && !matchesAnyPattern(path, forbidden)
+  const selected = boundedStatusPaths(paths.filter((path) => matchesAnyPattern(path, scope) && !matchesAnyPattern(path, forbidden)
     && !ignore.isIgnored(path) && !ignore.isSensitiveCandidate(path) && redactSensitiveText(path) === path
-    && Buffer.byteLength(path) <= 512).slice(0, MAX_FILES);
+    && Buffer.byteLength(path) <= 512).slice(0, MAX_FILES));
   const base = run.manifest.baseline.head_sha;
   // A worktree patch alone misses staged-only changes. Untracked and binary
   // outputs are represented by file digests, never by arbitrary raw bytes.
