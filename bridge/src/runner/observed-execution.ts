@@ -9,7 +9,7 @@ import { hasFsErrorCode } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { matchesAnyPattern, sha256Text } from "../services/codex-task-policy.js";
 import { runGitBounded } from "../services/git-exec.js";
-import { GitService } from "../services/git-service.js";
+import { GitService, isGitEvidenceError } from "../services/git-service.js";
 import { IgnoreEngine } from "../services/ignore-engine.js";
 import type { ControlPlaneOperation } from "./control-plane-contracts.js";
 
@@ -17,14 +17,6 @@ type ObservedRun = DelegationRunRecord & { manifest: DelegationRunManifestV3 };
 const MAX_REPORT_CHARS = 16_384;
 const MAX_PATCH_BYTES = 256 * 1024;
 const MAX_FILES = 100;
-
-// Optional evidence can be unavailable without invalidating a bound turn.
-// Do not downgrade internal faults or unexpected I/O failures to warnings.
-export function isGitEvidenceError(error: unknown): boolean {
-  return error instanceof RepoReaderError
-    ? ["GIT_ERROR", "SIZE_LIMIT_EXCEEDED", "PATH_TRAVERSAL_REJECTED", "ABSOLUTE_PATH_REJECTED"].includes(error.code)
-    : hasFsErrorCode(error, "ENOENT", "EACCES", "EPERM");
-}
 
 function isArtifactWriteError(error: unknown): boolean {
   return error instanceof RepoReaderError

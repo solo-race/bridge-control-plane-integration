@@ -10,7 +10,7 @@ import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { OperationsPolicy } from "./operations-policy.js";
 import { validateRepoPath } from "./path-sandbox.js";
 import { IgnoreEngine } from "./ignore-engine.js";
-import { GitService } from "./git-service.js";
+import { GitService, isGitEvidenceError } from "./git-service.js";
 import { NodeRuntimeResolver, type NodeRuntimeResolverOptions, type NodeRuntimeSource } from "./node-runtime-resolver.js";
 import { runProcessWithTail } from "./process-exec.js";
 import { resolveNpmInvocation } from "./npm-invocation.js";
@@ -299,12 +299,18 @@ export class ValidationService {
     if (!validationId) {
       throw new RepoReaderError("VALIDATION_ARTIFACT_WRITE_FAILED", "Validation id missing before artifact write.");
     }
-    const [headSha, worktreeFingerprint] = await Promise.all([
-      this.currentHeadSha(),
-      this.currentWorktreeFingerprint()
-    ]);
+    const git = new GitService(this.root);
+    let headSha: string | undefined;
+    let worktreeFingerprint = "unavailable";
+    try {
+      const status = await git.status();
+      headSha = status.head_sha;
+      worktreeFingerprint = await git.worktreeFingerprint(status.files);
+    } catch (error) {
+      if (!isGitEvidenceError(error)) throw error;
+    }
     const artifactPath = `${VALIDATION_ROOT}/${validationId}/result.json`;
-    const artifact = {
+    const summary = {
       schema_version: 1,
       validation_id: validationId,
       repo_id: result.repo_id,
@@ -313,41 +319,16 @@ export class ValidationService {
       status: result.status,
       head_sha: headSha,
       worktree_fingerprint: worktreeFingerprint,
-      timestamp: new Date().toISOString(),
+      timestamp: new Date().toISOString()
+    };
+    await atomicWriteJson(join(this.root, artifactPath), {
+      ...summary,
       commands: result.commands,
       counts: result.counts,
       warnings: result.warnings
-    };
-    await atomicWriteJson(join(this.root, artifactPath), artifact);
-    await atomicWriteJson(join(this.root, VALIDATION_ROOT, "latest.json"), {
-      schema_version: 1,
-      validation_id: validationId,
-      repo_id: result.repo_id,
-      profile: result.profile,
-      ...(result.focused ? { focused: result.focused, test_paths: result.test_paths ?? [] } : {}),
-      status: result.status,
-      head_sha: headSha,
-      worktree_fingerprint: worktreeFingerprint,
-      artifact_path: artifactPath,
-      timestamp: artifact.timestamp
     });
+    await atomicWriteJson(join(this.root, VALIDATION_ROOT, "latest.json"), { ...summary, artifact_path: artifactPath });
     return artifactPath;
-  }
-
-  private async currentHeadSha(): Promise<string | undefined> {
-    try {
-      return (await new GitService(this.root).status()).head_sha;
-    } catch {
-      return undefined;
-    }
-  }
-
-  private async currentWorktreeFingerprint(): Promise<string | undefined> {
-    try {
-      return await new GitService(this.root).worktreeFingerprint();
-    } catch {
-      return "unavailable";
-    }
   }
 }
 

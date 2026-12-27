@@ -302,20 +302,21 @@ export class DelegationV3TaskService {
   }
 
   private async captureBaseline(runId: string, includeIndex: boolean): Promise<CodexBaseline> {
-    const [status, worktreeFingerprint] = await Promise.all([
-      this.git.status(),
-      this.git.worktreeFingerprint()
-    ]);
+    const status = await this.git.status();
     const initialChangedPaths = status.files
       .flatMap((file) => [file.original_path, file.path])
       .filter((path): path is string => typeof path === "string")
       .filter((path) => !isReviewOperationalArtifact(path, runId));
     const paths = [...new Set(initialChangedPaths)].sort((left, right) => left.localeCompare(right));
+    const [worktreeFingerprint, initialPathStates] = await Promise.all([
+      this.git.worktreeFingerprint(status.files),
+      this.git.pathStates(paths, includeIndex)
+    ]);
     return {
       head_sha: status.head_sha,
       worktree_fingerprint: worktreeFingerprint,
       initial_changed_paths: paths,
-      initial_path_states: await this.git.pathStates(paths, includeIndex)
+      initial_path_states: initialPathStates
     };
   }
 }

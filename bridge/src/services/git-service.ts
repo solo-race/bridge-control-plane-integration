@@ -5,12 +5,18 @@ import { dirname, join } from "node:path";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { delegationControlArtifactGitExcludes, isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { isNotFoundError } from "../runtime/fs-helpers.js";
+import { hasFsErrorCode } from "../runtime/fs-helpers.js";
 import { validateRepoPath } from "./path-sandbox.js";
 import { runGitBounded } from "./git-exec.js";
 
 const STATUS_LIMIT = 16 * 1024 * 1024;
 const SMALL_GIT_LIMIT = 1024 * 1024;
+
+export function isGitEvidenceError(error: unknown): boolean {
+  return error instanceof RepoReaderError
+    ? ["GIT_ERROR", "SIZE_LIMIT_EXCEEDED", "PATH_TRAVERSAL_REJECTED", "ABSOLUTE_PATH_REJECTED"].includes(error.code)
+    : hasFsErrorCode(error, "ENOENT", "EACCES", "EPERM");
+}
 
 export type GitPathState = {
   path: string;
@@ -78,7 +84,7 @@ export class GitService {
     max_bytes?: number;
     context_lines?: number;
     max_files?: number;
-  }) {
+  }, statusFiles?: readonly StatusFile[]) {
     const requestedPaths = options.paths?.map(validateRepoPath);
     const candidatePaths = requestedPaths ?? await this.diffPathNames(options);
     const totalFileCount = candidatePaths.length;
@@ -94,7 +100,7 @@ export class GitService {
     }
     const args = this.diffArgs(options, false);
     if (requestedPaths || fileLimitTruncated) {
-      const expandedPaths = await this.expandRenamePaths(selectedPaths);
+      const expandedPaths = expandRenamePaths(selectedPaths, statusFiles ?? (await this.status()).files);
       args.push("--", ...expandedPaths);
     } else {
       args.push("--", ".", ...delegationControlArtifactGitExcludes());
@@ -182,21 +188,11 @@ export class GitService {
     return states;
   }
 
-  async reviewStateFingerprint(paths?: readonly string[]): Promise<string> {
-    const selected = paths ? [...paths] : await this.changedProjectPaths(true);
-    return this.contentFingerprint(selected);
-  }
-
-  async worktreeFingerprint(): Promise<string> {
-    return this.contentFingerprint(await this.changedProjectPaths(true));
-  }
-
-  private async changedProjectPaths(excludeChatgpt: boolean): Promise<string[]> {
-    const status = await this.status();
-    return [...new Set(status.files.flatMap((file) => [file.original_path, file.path])
-      .filter((path): path is string => Boolean(path))
-      .filter((path) => !excludeChatgpt || !path.startsWith(".chatgpt/")))]
-      .sort((a, b) => a.localeCompare(b));
+  async worktreeFingerprint(statusFiles?: readonly StatusFile[]): Promise<string> {
+    const files = statusFiles ?? (await this.status()).files;
+    const paths = files.flatMap(({ original_path, path }) => original_path ? [original_path, path] : [path]);
+    // pathStates already normalizes, deduplicates and sorts these paths.
+    return this.contentFingerprint(paths.filter((path) => !path.startsWith(".chatgpt/")));
   }
 
   private async indexEntries(paths: readonly string[]): Promise<Map<string, string[]>> {
@@ -240,7 +236,7 @@ export class GitService {
         contentSha = createHash("sha256").update(`other:${stat.mode}:${stat.size}`).digest("hex");
       }
     } catch (error) {
-      if (!isNotFoundError(error) && (error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
+      if (!hasFsErrorCode(error, "ENOENT", "ENOTDIR")) throw error;
       return missingPathState(path);
     }
     return {
@@ -250,17 +246,6 @@ export class GitService {
       content_sha256: contentSha,
       ...(executable === undefined ? {} : { executable })
     };
-  }
-
-  private async expandRenamePaths(paths: readonly string[]): Promise<string[]> {
-    const selected = new Set(paths);
-    const status = await this.status();
-    return [...new Set(status.files.flatMap((entry) => {
-      if (selected.has(entry.path) || (entry.original_path && selected.has(entry.original_path))) {
-        return [entry.original_path, entry.path].filter((path): path is string => Boolean(path));
-      }
-      return selected.has(entry.path) ? [entry.path] : [];
-    }).concat([...selected]))].sort((left, right) => left.localeCompare(right));
   }
 
   private async diffPathNames(options: { base?: string; compare?: string; staged?: boolean }): Promise<string[]> {
@@ -307,6 +292,18 @@ async function hashFile(path: string, blob?: Hash): Promise<string> {
 
 type StatusFile = { path: string; original_path?: string; index: string; worktree: string };
 type DiffFile = { path: string; original_path?: string; status?: string; hunks: string[] };
+
+function expandRenamePaths(paths: readonly string[], files: readonly StatusFile[]): string[] {
+  const selected = new Set(paths);
+  const expanded = new Set(paths);
+  for (const { path, original_path } of files) {
+    if (original_path && (selected.has(path) || selected.has(original_path))) {
+      expanded.add(path);
+      expanded.add(original_path);
+    }
+  }
+  return [...expanded].sort((left, right) => left.localeCompare(right));
+}
 
 function parseStatus(porcelain: string): StatusFile[] {
   const fields = porcelain.split("\0");

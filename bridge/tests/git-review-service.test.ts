@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { CleanupService } from "../src/services/cleanup-service.js";
 import { GitOperationsService } from "../src/services/git-operations-service.js";
 import { GitReviewService } from "../src/services/git-review-service.js";
@@ -13,6 +13,28 @@ import { OperationsPolicy } from "../src/services/operations-policy.js";
 const execFileAsync = promisify(execFile);
 
 describe("GitReviewService", () => {
+  test("summarizes both versions of a partially staged file from one status scan per review", async () => {
+    const { root } = await createGitFixture();
+    const path = "docs/a.md";
+    await writeFile(join(root, path), "staged\n");
+    await execFileAsync("git", ["add", "--", path], { cwd: root });
+    await writeFile(join(root, path), "unstaged\n");
+    const service = new GitReviewService(root);
+    const status = vi.spyOn(GitService.prototype, "status");
+    try {
+      const first = await service.review({ repo_id: "fixture" });
+      expect(first.diff_summary.files).toEqual([expect.objectContaining({ path, status: "modified", hunk_count: 2 })]);
+      expect(status).toHaveBeenCalledTimes(1);
+
+      await writeFile(join(root, "new.md"), "new file\n");
+      const next = await service.review({ repo_id: "fixture" });
+      expect(next.recommendation.recommended_stage_paths).toContain("new.md");
+      expect(status).toHaveBeenCalledTimes(2);
+    } finally {
+      status.mockRestore();
+    }
+  });
+
   test("clean repo returns NO_CHANGES and no payloads", async () => {
     const fixture = await createGitFixture();
     const result = await new GitReviewService(fixture.root).review({ repo_id: "fixture" });

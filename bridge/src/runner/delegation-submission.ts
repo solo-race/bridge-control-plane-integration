@@ -305,8 +305,9 @@ export async function reconcileOwnedSubmission(
     }
     if ((pi || manifest.result_mode) && !mayHaveSubmitted) {
       const git = new GitService(selected.root);
-      const [gitStatus, fingerprint, currentPathStates] = await Promise.all([
-        git.status(), git.worktreeFingerprint(), git.pathStates(manifest.baseline.initial_changed_paths, true)
+      const gitStatus = await git.status();
+      const [fingerprint, currentPathStates] = await Promise.all([
+        git.worktreeFingerprint(gitStatus.files), git.pathStates(manifest.baseline.initial_changed_paths, true)
       ]);
       const changedPaths = indexedBaselineDrift(manifest, currentPathStates);
       if (gitStatus.head_sha !== manifest.baseline.head_sha

@@ -44,23 +44,19 @@ export class GitReviewService {
       .map((path) => path.path))].sort();
     const maxFiles = input.max_files ?? diffCandidatePaths.length;
     const selectedDiffPaths = diffCandidatePaths.slice(0, maxFiles);
-    const [unstagedDiff, stagedDiff, worktreeFingerprint, reviewStateFingerprint] = await Promise.all([
-      git.diff({ paths: selectedDiffPaths }),
-      git.diff({ staged: true, paths: selectedDiffPaths }),
-      git.worktreeFingerprint(),
-      git.reviewStateFingerprint()
+    const [unstagedDiff, stagedDiff, worktreeFingerprint] = await Promise.all([
+      git.diff({ paths: selectedDiffPaths }, status.files),
+      git.diff({ staged: true, paths: selectedDiffPaths }, status.files),
+      git.worktreeFingerprint(status.files)
     ]);
-    const diff = mergeDiffs(stagedDiff, unstagedDiff);
-    const diffSummaryTruncated = diff.truncated || selectedDiffPaths.length < diffCandidatePaths.length;
-    const warnings = [...diff.warnings];
+    const diffSummaryTruncated = stagedDiff.truncated || unstagedDiff.truncated || selectedDiffPaths.length < diffCandidatePaths.length;
+    const warnings = [...stagedDiff.warnings, ...unstagedDiff.warnings];
     if (scopeSet) {
       warnings.push("REVIEW_SCOPE_APPLIED");
-      const omittedChangedPaths = changedPathsAll.filter((path) => !scopeSet.has(path.path));
-      if (omittedChangedPaths.length > 0) {
+      if (changedPaths.length < changedPathsAll.length) {
         warnings.push("REVIEW_SCOPE_OMITTED_CHANGED_PATHS");
       }
-      const missingScopePaths = (scopePaths ?? []).filter((path) => !changedPathsAll.some((changed) => changed.path === path));
-      if (missingScopePaths.length > 0) {
+      if (new Set(changedPaths.map(({ path }) => path)).size < scopeSet.size) {
         warnings.push("REVIEW_SCOPE_PATHS_NOT_CHANGED");
       }
     }
@@ -76,21 +72,38 @@ export class GitReviewService {
 
     const excludedPaths: Array<{ path: string; reason: string }> = [];
     const recommendedStagePaths: string[] = [];
-    for (const path of changedPaths) {
-      const exclusion = this.exclusionReason(path);
+    const stagedPaths: string[] = [];
+    const cleanupPaths: string[] = [];
+    const discardPaths: string[] = [];
+    let hasStagedExcludedPaths = false;
+    let hasUntrackedExcludedPaths = false;
+    const policy = this.operationsPolicy.config;
+    const cleanup = policy.enabled && policy.cleanup_enabled ? ignore().add(policy.cleanup_allowed_globs) : undefined;
+    for (const entry of changedPaths) {
+      const { path, staged, unstaged, status } = entry;
+      const exclusion = this.exclusionReason(entry);
       if (exclusion) {
-        excludedPaths.push({ path: path.path, reason: exclusion });
-        continue;
+        excludedPaths.push({ path, reason: exclusion });
+        hasStagedExcludedPaths ||= staged;
+        hasUntrackedExcludedPaths ||= status === "untracked";
+      } else if (staged) {
+        stagedPaths.push(path);
+      } else if (unstaged) {
+        recommendedStagePaths.push(path);
       }
-      if (path.unstaged && !path.staged) {
-        recommendedStagePaths.push(path.path);
+      if (status === "untracked") {
+        if (cleanup && !this.ignoreEngine.isSensitiveCandidate(path)
+          && (cleanup.ignores(path) || cleanup.ignores(`${path}/placeholder`))) {
+          cleanupPaths.push(path);
+        } else if (!exclusion) {
+          discardPaths.push(path);
+        }
       }
     }
-    if (changedPaths.some((path) =>
-      path.status === "untracked" && excludedPaths.some((excluded) => excluded.path === path.path)
-    )) {
-      warnings.push("UNTRACKED_PATHS_EXCLUDED");
-    }
+    stagedPaths.sort();
+    cleanupPaths.sort();
+    discardPaths.sort();
+    if (hasUntrackedExcludedPaths) warnings.push("UNTRACKED_PATHS_EXCLUDED");
     const shipReadiness = await this.readShipReadiness(status.head_sha, worktreeFingerprint);
     if (shipReadiness.validation.status === "stale") {
       warnings.push("VALIDATION_STALE");
@@ -105,11 +118,6 @@ export class GitReviewService {
       warnings.push("VALIDATION_FOCUSED");
     }
 
-    const stagedPaths = changedPaths
-      .filter((path) => path.staged && !this.exclusionReason(path))
-      .map((path) => path.path)
-      .sort();
-    const hasStagedExcludedPaths = changedPaths.some((path) => path.staged && this.exclusionReason(path));
     const stagedRecoveryPaths = changedPaths
       .filter((path) => path.staged && this.isRecoverableWorktreePath(path))
       .map((path) => path.path)
@@ -121,14 +129,6 @@ export class GitReviewService {
       .filter((path) => path.unstaged && !path.staged && this.isRecoverableWorktreePath(path))
       .map((path) => path.path)
       .sort();
-    const cleanupPaths = changedPaths
-      .filter((path) => path.status === "untracked" && this.isCleanupEligible(path.path))
-      .map((path) => path.path)
-      .sort();
-    const discardPaths = changedPaths
-      .filter((path) => path.status === "untracked" && !this.exclusionReason(path) && !this.isCleanupEligible(path.path))
-      .map((path) => path.path)
-      .sort();
     const stagePaths = [...new Set(recommendedStagePaths)].sort();
     const expectedCommitPaths = [...new Set([...stagedPaths, ...stagePaths])].sort();
     const delegationGate = await this.delegationGate.evaluate({
@@ -138,7 +138,7 @@ export class GitReviewService {
       paths: input.run_id && scopePaths ? scopePaths : expectedCommitPaths,
       operation: "review",
       head_sha: status.head_sha,
-      review_state_fingerprint: reviewStateFingerprint
+      review_state_fingerprint: worktreeFingerprint
     });
     const happyPathAllowed = delegationGate.status !== "blocked";
     if (delegationGate.status === "blocked") {
@@ -285,12 +285,7 @@ export class GitReviewService {
       diff_summary: {
         file_count: diffCandidatePaths.length,
         truncated: diffSummaryTruncated,
-        files: diff.files.map((file) => ({
-          path: file.path,
-          status: file.status,
-          hunk_count: file.hunks.length,
-          summary: summarizeDiffFile(file.path, file.status, file.hunks.length)
-        }))
+        files: summarizeDiffFiles(stagedDiff, unstagedDiff)
       },
       recommendation: {
         ready_to_stage: stagePaths.length > 0 && happyPathAllowed,
@@ -324,17 +319,6 @@ export class GitReviewService {
       return "RENAMED_PATH_REQUIRES_EXPLICIT_REVIEW";
     }
     return undefined;
-  }
-
-  private isCleanupEligible(path: string): boolean {
-    if (!this.operationsPolicy.config.enabled || !this.operationsPolicy.config.cleanup_enabled) {
-      return false;
-    }
-    if (this.ignoreEngine.isSensitiveCandidate(path)) {
-      return false;
-    }
-    const matcher = ignore().add(this.operationsPolicy.config.cleanup_allowed_globs);
-    return matcher.ignores(path) || matcher.ignores(`${path}/placeholder`);
   }
 
   private isRecoverableWorktreePath(path: StatusFile): boolean {
@@ -420,47 +404,23 @@ function isLocalCodexArtifactPath(path: string): boolean {
 
 type GitDiff = Awaited<ReturnType<GitService["diff"]>>;
 
-function mergeDiffs(stagedDiff: GitDiff, unstagedDiff: GitDiff): GitDiff {
-  const filesByPath = new Map<string, GitDiff["files"][number]>();
-  for (const file of [...stagedDiff.files, ...unstagedDiff.files]) {
-    const existing = filesByPath.get(file.path);
-    if (!existing) {
-      filesByPath.set(file.path, { ...file, hunks: [...file.hunks] });
-      continue;
+function summarizeDiffFiles(staged: GitDiff, unstaged: GitDiff) {
+  const byPath = new Map<string, { path: string; status?: string; hunk_count: number }>();
+  for (const { files } of [staged, unstaged]) {
+    for (const { path, status, hunks } of files) {
+      const existing = byPath.get(path);
+      if (existing) {
+        existing.status ??= status;
+        existing.hunk_count += hunks.length;
+      } else {
+        byPath.set(path, { path, status, hunk_count: hunks.length });
+      }
     }
-    filesByPath.set(file.path, {
-      ...existing,
-      status: existing.status ?? file.status,
-      original_path: existing.original_path ?? file.original_path,
-      hunks: [...existing.hunks, ...file.hunks]
-    });
   }
-
-  const truncationReasons = [stagedDiff.truncation_reason, unstagedDiff.truncation_reason]
-    .filter((value): value is NonNullable<GitDiff["truncation_reason"]> => Boolean(value));
-  const hasMaxFiles = truncationReasons.some((value) => value.includes("max_files"));
-  const hasMaxBytes = truncationReasons.some((value) => value.includes("max_bytes"));
-  return {
-    base: stagedDiff.base ?? unstagedDiff.base,
-    compare: stagedDiff.compare ?? unstagedDiff.compare,
-    staged: stagedDiff.staged,
-    unstaged: unstagedDiff.unstaged,
-    files: [...filesByPath.values()],
-    total_file_count: new Set([
-      ...stagedDiff.files.map((file) => file.path),
-      ...unstagedDiff.files.map((file) => file.path)
-    ]).size,
-    truncated: stagedDiff.truncated || unstagedDiff.truncated,
-    truncation_reason: hasMaxFiles && hasMaxBytes
-      ? "max_files+max_bytes"
-      : hasMaxFiles ? "max_files" : hasMaxBytes ? "max_bytes" : undefined,
-    warnings: [...stagedDiff.warnings, ...unstagedDiff.warnings]
-  };
-}
-
-
-function summarizeDiffFile(path: string, status: string | undefined, hunkCount: number): string {
-  return `${status ?? "modified"} ${path} (${hunkCount} hunks)`;
+  return Array.from(byPath.values(), (file) => ({
+    ...file,
+    summary: `${file.status ?? "modified"} ${file.path} (${file.hunk_count} hunks)`
+  }));
 }
 
 function suggestCommitMessage(paths: string[]): string {

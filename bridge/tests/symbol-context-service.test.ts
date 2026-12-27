@@ -52,6 +52,18 @@ describe("SymbolContextService", () => {
     expect(cacheText).not.toContain(root);
   });
 
+  test("does not reuse stale definitions without a Git snapshot", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gpt-symbol-unversioned-"));
+    const service = new SymbolIndexService(root, new PathSandbox(root));
+    await writeFile(join(root, "app.ts"), "export function before() {}\n");
+    const first = await service.load(10);
+    expect(first.index.warnings).toContain("SYMBOL_CACHE_UNVERSIONED");
+    await writeFile(join(root, "app.ts"), "export function after() {}\n");
+    const next = await service.load(10);
+    expect(next.cache_hit).toBe(false);
+    expect(next.index.definitions.map(({ name }) => name)).toEqual(["after"]);
+  });
+
   test("reports truncation and no matches without guessing", async () => {
     const root = await fixture();
     const result = await new SymbolContextService(root, new PathSandbox(root)).analyze({

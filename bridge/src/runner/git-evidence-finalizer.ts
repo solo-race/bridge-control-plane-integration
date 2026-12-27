@@ -7,9 +7,9 @@ import {
 } from "../delegation/run-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { correlateCodexReviewPaths, emptyScopeEvidence, readReviewPathStates } from "../services/codex-review-evidence.js";
-import { GitService } from "../services/git-service.js";
+import { GitService, isGitEvidenceError } from "../services/git-service.js";
 import type { SubmittedDelegationRun } from "./delegation-consumer-types.js";
-import { boundedStatusPaths, isGitEvidenceError, recordObservedExecution } from "./observed-execution.js";
+import { boundedStatusPaths, recordObservedExecution } from "./observed-execution.js";
 import { ResultFinalizer } from "./result-finalizer.js";
 import type { ResultFinalizationDecision } from "./status-mapper.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
@@ -248,11 +248,11 @@ async function captureGitEvidence(
 ): Promise<GitEvidence> {
   const git = new GitService(root);
   try {
-    const [status, worktreeFingerprint] = await Promise.all([
-      git.status(),
-      git.worktreeFingerprint()
+    const status = await git.status();
+    const [worktreeFingerprint, committedPaths] = await Promise.all([
+      git.worktreeFingerprint(status.files),
+      git.committedPathsSince(run.manifest.baseline.head_sha, status.head_sha)
     ]);
-    const committedPaths = await git.committedPathsSince(run.manifest.baseline.head_sha, status.head_sha);
     const currentPaths = status.files
       .flatMap((entry) => [entry.original_path, entry.path])
       .filter((path): path is string => Boolean(path))
