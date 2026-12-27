@@ -78,6 +78,29 @@ it("distinguishes an ordinary tool exit and preserves final protocol bytes befor
   });
 });
 
+it("persists an explicit terminal receipt even when its owner exits before sending any events", async () => {
+  const { app, status, storage, operation_id } = await dispatch("terminal receipt");
+  await vi.waitFor(() => expect(app.status_snapshot().lastExit).toMatchObject({ exitCode: 0 }));
+  await app.stop();
+  const terminal = status();
+  expect(terminal).toMatchObject({
+    status: "completed", finalReport: { text: "one answer" }, reconciliationState: { trustedTerminal: true },
+    executionObservation: { state: "terminal", method: "turn/start" }, slotState: { claimed: false },
+  });
+  expect(storage.list_resource_locks({ operation_id })).toEqual([]);
+  expect(status().completedAt).toBe(terminal.completedAt);
+});
+
+it("does not bind an operation to a contradictory turn/start receipt", async () => {
+  const { status, storage, worker } = await dispatch("contradictory receipt");
+  worker.schedule_startable_operations();
+  expect(status()).toMatchObject({
+    status: "running", phase: "recovery_pending", slotState: { claimed: true }, turnId: null,
+    executionObservation: { state: "unknown", reason: "turn_receipt_missing" },
+  });
+  expect(storage.get_running_tracked_turns()).toEqual([]);
+});
+
 // Only advance Plane's clocks. The transport, owner, fixture and passive
 // client's independent database connection all remain real.
 async function quiet(message: string) {

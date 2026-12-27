@@ -79,6 +79,14 @@ for await (const line of createInterface({ input: process.stdin })) {
           reply({ turn });
           finish("late receipt, one turn");
         };
+      } else if (prompt === "terminal receipt") {
+        // No notification follows; the receipt itself settles this attempt.
+        reply({ turn: { ...turn, status: "completed", items: [{ type: "agentMessage", text: "one answer" }] } });
+        process.stdout.write("", () => process.exit(0));
+      } else if (prompt === "contradictory receipt") {
+        reply({ turnId, turn: { id: "other", status: "completed" } });
+      } else if (prompt === "prior receipt") {
+        reply({ turn: { id: "turn-" + (id - 1), status: "completed" } });
       } else if (prompt === "reject start") {
         emit({ id, error: { code: -32602, message: "Rejected prompt." } });
       } else if (prompt === "tool holds stdout") {

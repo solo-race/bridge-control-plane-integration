@@ -7,7 +7,7 @@ import { is_allowed_path, normcase, WINDOWS_CMD, type ServerConfig } from "./con
 import { app_server_busy, app_server_unavailable, CodexMcpError, send_failed, timeout } from "./errors.js";
 import { execution_json, PROBE_AFTER_MS, PROBE_TIMEOUT_MS } from "./execution_observation.js";
 import { is_supported_interaction_method, PendingInteractionManager, redact_response_for_storage } from "./pending_interactions.js";
-import { TURN_ACTIVE_STATUSES } from "./statuses.js";
+import { TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
 import { TurnTracker, type RegisterTurn } from "./turn_tracker.js";
 
@@ -440,7 +440,7 @@ export class CodexAppServerClient {
         if (!turn_id || (reply.result.threadId && reply.result.threadId !== thread_id)) return;
         const request = json_loads_dict(row.request_json);
         this.register_start({ thread_id, chat_id, project_id, project_path: cwd, user_message: request.message,
-          turn_id, request_id: String(reply.id), process_generation });
+          turn_id, request_id: String(reply.id), process_generation }, reply.result.turn);
       }
       storage.update_operation(operation_id, {
         status, phase: status, turn_id: failed ? null : turn_id, updated_at, execution_json: null,
@@ -563,25 +563,37 @@ export class CodexAppServerClient {
     if (result.threadId && result.threadId !== thread_id) throw send_failed("turn/start returned another thread.");
     const turn_id = result.turnId || result.turn?.id;
     if (turn_id) {
-      this.register_start({
+      this.storage.transaction(() => this.register_start({
         turn_id: String(turn_id), thread_id, chat_id, project_id, project_path: project_path || cwd,
         started_at: now_iso(), model, permission_mode: params.approvalPolicy,
         user_message: input_items.find(item => typeof item?.text === "string" && item.text)?.text ?? null,
         request_id: result._requestId != null ? String(result._requestId) : null,
         process_generation: Number(result._processGeneration || this.process_generation),
-      });
+      }, result.turn));
     }
     return result;
   }
 
-  private register_start(options: RegisterTurn): void {
+  private register_start(options: RegisterTurn, turn?: Payload): void {
     // A response and its first approval can arrive in the same read.
     const current = this.storage.get_tracked_turn(options.turn_id);
+    if (turn && ((turn.id != null && turn.id !== options.turn_id)
+      || (turn.turnId != null && turn.turnId !== options.turn_id)
+      || (turn.threadId != null && turn.threadId !== options.thread_id)))
+      throw send_failed("turn/start returned conflicting turn identifiers.");
+    if (current?.request_id && current.request_id !== options.request_id)
+      throw send_failed("turn/start returned a turn bound to another request.");
     if (current?.process_generation != null && current.process_generation !== options.process_generation)
       throw send_failed("turn/start returned a turn owned by another app-server generation.");
     const status = current && ["waiting_for_user_input", "waiting_for_approval", "first_message_received"].includes(current.status)
       ? current.status : "running";
     this.tracker.register_turn({ ...options, status });
+    // A short turn can already be settled in the receipt. An in-progress
+    // receipt, however, cannot supersede a notification in the same read.
+    if (turn && TURN_COMPLETION_OBSERVED_STATUSES.has(turn.status?.type ?? turn.status)) {
+      this.tracker.record_thread_snapshot({ id: options.thread_id, turns: [{ ...turn, id: options.turn_id }] },
+        { method: "turn/start" });
+    }
   }
 
   async turn_interrupt({ thread_id, turn_id, timeout_seconds = 30 }: Timed & { thread_id: string; turn_id: string }) {

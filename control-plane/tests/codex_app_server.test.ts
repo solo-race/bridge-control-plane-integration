@@ -112,6 +112,13 @@ it("routes a secret answer to its own live request but never to the persisted au
   expect(client.has_active_work()).toBe(false);
 });
 
+it("does not bind an old receipt from another request on the same connection", async () => {
+  const first = await start_turn("immediate");
+  const original = storage.get_tracked_turn(first.turn.id);
+  await expect(start_turn("prior receipt")).rejects.toThrow("another request");
+  expect(storage.get_tracked_turn(first.turn.id)).toEqual(original);
+});
+
 it("auto-declines an unanswered approval without blocking unrelated requests", async () => {
   config.approval_response_timeout_seconds = 1;
   const { turn } = await start_turn("approve");
