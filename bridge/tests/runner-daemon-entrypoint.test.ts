@@ -1,10 +1,11 @@
 import { access, chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { setImmediate, setTimeout as sleep } from "node:timers/promises";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { AGENT_RUNNER_RUNS_DIR } from "../src/delegation/artifact-contracts.js";
+import { DelegationSupervisorStore } from "../src/delegation/supervisor-store.js";
 import { DelegationRunnerDaemon, sleepUntil } from "../src/runner/runner-daemon.js";
 import { runRunnerMain, type RunnerMainIo } from "../src/runner/main.js";
 import { resolveRunnerStartup, type RunnerStartupEnabled } from "../src/runner/runner-config.js";
@@ -195,12 +196,13 @@ describe("runner daemon entrypoint", () => {
         ["--config", sandbox.configPath, "--control-plane", sandbox.executablePath],
         { cwd: sandbox.sandbox, env: {}, stdout: cli.stdout, stderr: cli.stderr } satisfies RunnerMainIo
       );
-      const stop = await waitForStopHandler(listenersBefore);
-      // The stop request is delivered to a daemon that already completed its
-      // first pass. A stop that lands during startup is bounded and tested
-      // separately; this test covers stopping a scanning daemon.
-      await waitForFirstPass(join(sandbox.root, AGENT_RUNNER_RUNS_DIR, ".runner-supervisor.json"));
-      stop();
+      // Handlers are registered before the first pass. Wait for its durable
+      // publication, not an arbitrary number of event-loop iterations.
+      const supervisor = new DelegationSupervisorStore(sandbox.root);
+      await expect.poll(async () => (await supervisor.read())?.last_scan_at, { timeout: 10_000 }).toBeTruthy();
+      const stop = process.listeners("SIGINT").find((handler) => !listenersBefore.includes(handler));
+      expect(stop).toBeDefined();
+      stop!("SIGINT");
       code = await running;
     } finally {
       process.argv[1] = previousEntry;
@@ -224,26 +226,20 @@ describe("runner daemon entrypoint", () => {
     try {
       const daemon = new DelegationRunnerDaemon({ startup });
       const running = daemon.run();
-      // Every pass does real I/O (discovery plus the supervisor publication),
-      // so each faked cadence interval is followed by a bounded real-time wait
-      // for the pass it released instead of a fixed real-time guess.
-      for (let interval = 0; interval < 2; interval += 1) {
-        const previous = daemon.snapshot().lastScanAt;
-        // The daemon must be parked in its cadence sleep before the interval is
-        // released, otherwise the advance can land while its pass still runs.
-        // Fake timers freeze `Date`, so both waits count iterations.
-        for (let attempt = 0; attempt < 400 && vi.getTimerCount() === 0; attempt += 1) {
-          await sleep(5);
+      try {
+        // Startup and every scan do real I/O. Wait for the cadence timer
+        // after each pass, including the initial one, before advancing time.
+        for (let pass = 0; pass < 3; pass++) {
+          if (pass > 0) await vi.advanceTimersByTimeAsync(1_000);
+          for (let attempt = 0; attempt < 400 && vi.getTimerCount() === 0; attempt++) {
+            await sleep(5);
+          }
+          expect(vi.getTimerCount()).toBe(1);
+          expect(daemon.snapshot().lastScanAt).toBe(new Date().toISOString());
         }
-        await vi.advanceTimersByTimeAsync(1_000);
-        for (let attempt = 0; attempt < 400; attempt += 1) {
-          const scannedAt = daemon.snapshot().lastScanAt;
-          if (scannedAt !== null && scannedAt !== previous) break;
-          await sleep(5);
-        }
-        expect(daemon.snapshot().lastScanAt).not.toBe(previous);
+      } finally {
+        daemon.requestStop("requested");
       }
-      daemon.requestStop("requested");
 
       const result = await running;
       expect(result.stopReason).toBe("requested");
@@ -377,34 +373,6 @@ function captureCli(): CapturedCli {
 function parseSingleLine(lines: string[]): Record<string, unknown> {
   expect(lines).toHaveLength(1);
   return JSON.parse(lines[0]) as Record<string, unknown>;
-}
-
-/** Deliver the stop signal to the handler the entrypoint registered for the process. */
-async function waitForStopHandler(known: ReadonlyArray<NodeJS.SignalsListener>): Promise<() => void> {
-  for (let attempt = 0; attempt < 1_000; attempt += 1) {
-    const handler = process.listeners("SIGINT").find((candidate) => !known.includes(candidate));
-    if (handler !== undefined) {
-      return () => { handler("SIGINT"); };
-    }
-    await setImmediate();
-  }
-  throw new Error("The runner entrypoint did not register a stop handler.");
-}
-
-/**
- * Wait until the published supervisor state reports a completed pass, which is
- * the only durable evidence that the daemon left its startup phase.
- */
-async function waitForFirstPass(statePath: string): Promise<void> {
-  const deadline = Date.now() + 10_000;
-  while (Date.now() < deadline) {
-    const published = await readFile(statePath, "utf8")
-      .then((raw) => JSON.parse(raw) as { last_scan_at?: string | null })
-      .catch(() => undefined);
-    if (published?.last_scan_at) return;
-    await sleep(10);
-  }
-  throw new Error("The runner daemon did not complete a first pass.");
 }
 
 async function expectNoArtifacts(sandbox: Sandbox): Promise<void> {
