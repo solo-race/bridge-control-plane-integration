@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { future_iso, now_iso, type Payload } from "../src/common.js";
 import { record_payload } from "../src/hook_installer.js";
+import { TurnTracker } from "../src/turn_tracker.js";
 import { service_fixture } from "./service_fixture.js";
 
 const thread_id = "same-thread";
@@ -121,6 +122,56 @@ it("queries the exact bound hook turn instead of loading earlier turns on the th
   expect(await status("current")).toMatchObject({ status: "completed", finalMessage: "ours" });
   expect(turns).not.toHaveBeenCalled();
   expect(messages).toHaveBeenCalledExactlyOnceWith({ thread_id, turn_id: "current" });
+});
+
+it.each([true, false])("uses the hook turn's own root when the thread moves (older authorized: %s)", async authorized => {
+  const { project, other, storage, turn, hook, status } = fixture();
+  turn("older", { project_id: "own", project_path: project, status: "running", completed_at: null, final_message: null });
+  hook("older", authorized ? project : other, authorized ? "ours" : privateText);
+  hook("recent", authorized ? other : project, authorized ? privateText : "new");
+  const result = await status("older");
+  expect(result).toMatchObject(authorized
+    ? { status: "completed", finalMessage: "ours" }
+    : { status: "running", finalMessage: null });
+  expect(JSON.stringify(result)).not.toContain(privateText);
+  expect(storage.get_tracked_turn("older")?.final_message).toBe(authorized ? "ours" : null);
+});
+
+it("does not rebind a hook turn by replaying its ID with another root", async () => {
+  const { project, other, turn, hook, status } = fixture();
+  turn("t", { project_id: "own", project_path: project, status: "running", completed_at: null, final_message: null });
+  hook("t", project, "ours");
+  hook("t", other, privateText);
+  hook("recent", project, "new");
+  const result = await status("t");
+  expect(result).toMatchObject({ status: "completed", finalMessage: "ours" });
+  expect(JSON.stringify(result)).not.toContain(privateText);
+});
+
+it("binds tracker evidence after an early event, without overriding a conflicting Stop hook", async () => {
+  const { project, other, storage, hook, status } = fixture();
+  const tracker = new TurnTracker(storage);
+  const own = { thread_id, project_id: "own", project_path: project };
+  tracker.record_event({ method: "turn/started", params: { threadId: thread_id, turnId: "early" } });
+  tracker.register_turn({ ...own, turn_id: "early", user_message: "question" });
+  hook("early", project, "answer");
+  expect(await status("early")).toMatchObject({ status: "completed", finalMessage: "answer" });
+  hook("conflict", other, privateText);
+  tracker.register_turn({ ...own, turn_id: "conflict", user_message: "not in the other root" });
+  expect(await status("conflict")).toMatchObject({ status: "running", finalMessage: null });
+  expect(storage.list_hook_messages({ turn_id: "conflict" }).map(m => m.text)).toEqual([privateText]);
+});
+
+it("never infers legacy turn ownership from a mutable thread row during migration", async () => {
+  const { project, storage, service, turn, hook, status } = fixture();
+  turn("old", { project_id: "own", project_path: project, status: "running", completed_at: null, final_message: null });
+  hook("old", project, privateText);
+  storage.connection.exec("ALTER TABLE codex_hook_turns DROP COLUMN project_path");
+  storage.close();
+  storage.connect();
+  expect(storage.get_hook_turn("old")?.project_path).toBeNull();
+  expect(service.catalog.hook_history.parse_thread(thread_id).messages[0].text).toBe(privateText);
+  expect(await status("old")).toMatchObject({ status: "running", finalMessage: null });
 });
 
 it("does not let newer KB metadata reattribute an earlier turn to a different project", async () => {

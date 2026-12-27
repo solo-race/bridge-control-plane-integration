@@ -171,6 +171,11 @@ are relative to `$HOME\tools\control-plane\node_modules\codex-control-plane-mcp`
 4. Check `codex_get_worker_status` and poll existing operation IDs. Do not
    resubmit tasks just because a process restarted.
 
+The first start adds a nullable project path to each hook turn. Older hook
+records remain readable in standalone history, but project-bound recovery
+cannot use them as proof of completion: a thread's current directory may
+have changed since the recorded turn.
+
 ## MCP client config
 
 To print a standalone config **without installing hooks**:

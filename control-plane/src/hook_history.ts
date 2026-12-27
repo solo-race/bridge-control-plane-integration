@@ -102,13 +102,12 @@ export class HookHistoryReader {
 
   parse_bound_turn(thread_id: string, turn_id: string, project_path: string): TranscriptSummary | null {
     if (!this.config.hook_history_enabled) return null;
-    // Hook rows record cwd on the thread, not on individual messages. Require
-    // its root and the exact turn/thread pair from the tracked receipt.
-    const thread = this.storage.get_hook_thread(thread_id);
-    if (!thread?.project_path || normcase(thread.project_path) !== normcase(project_path)) return null;
+    // Thread metadata may already describe a later turn in another root.
     const turn = this.storage.get_hook_turn(turn_id);
-    if (turn?.thread_id !== thread_id) return null;
-    return this.parse_rows(thread_id, thread, [turn], turn_id);
+    if (turn?.thread_id !== thread_id || !turn.project_path || turn.project_path !== normcase(project_path)) return null;
+    return this.parse_rows(thread_id, {
+      project_path, created_at: turn.started_at, updated_at: turn.updated_at,
+    }, [turn], turn_id);
   }
 
   private parse_rows(thread_id: string, thread: Payload | null, rows: Payload[], turn_id?: string): TranscriptSummary {

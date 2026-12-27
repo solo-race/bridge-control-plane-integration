@@ -548,6 +548,7 @@ ON codex_hook_threads(project_path_key, updated_at);
 CREATE TABLE IF NOT EXISTS codex_hook_turns(
   turn_id TEXT PRIMARY KEY,
   thread_id TEXT NOT NULL,
+  project_path TEXT,
   status TEXT NOT NULL,
   started_at TEXT,
   updated_at TEXT,
@@ -595,6 +596,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS codex_hook_messages_fts USING fts5(
 `;
 
 const additions: Record<string, Record<string, string>> = {
+  // The thread's cwd can change. A legacy turn has no provable root.
+  codex_hook_turns: {
+    project_path: "TEXT",
+  },
   app_server_events: {
     process_generation: "INTEGER",
   },

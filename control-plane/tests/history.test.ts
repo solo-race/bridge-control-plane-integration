@@ -57,11 +57,13 @@ it("filters hook projects and reconstructs turns, source lines and exact message
   const thread_id = "th";
   const turn_id = "t1";
   const created_at = "2026-01-01T00:00:00Z";
-  storage.upsert_hook_thread({ thread_id, project_path: project, updated_at: created_at });
+  storage.upsert_hook_thread({ thread_id, project_path: project, created_at, updated_at: created_at });
   storage.upsert_hook_thread({ thread_id: "unrelated", project_path: root });
-  storage.upsert_hook_turn({ thread_id, turn_id, started_at: created_at, status: "completed", permission_mode: "ask" });
+  storage.upsert_hook_turn({ thread_id, turn_id, project_path: project, started_at: created_at, updated_at: created_at,
+    status: "completed", permission_mode: "ask" });
   for (const [role, text] of [["user", "Hi\nthere"], ["assistant", "Hello👋"], ["tool", "data"]]) {
-    storage.record_hook_message({ thread_id, turn_id, role, text, created_at, message_id: role, event_hash: role, text_kind: "text" });
+    storage.record_hook_message({ thread_id, turn_id, project_path: project, role, text, created_at,
+      message_id: role, event_hash: role, text_kind: "text" });
   }
   expect(reader.list_thread_records()).toMatchObject([{
     thread_id, title: "Hi", last_message_preview: "Hello👋", message_count: 3, turn_count: 1,

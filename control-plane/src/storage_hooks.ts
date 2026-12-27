@@ -1,4 +1,5 @@
 import type { Payload } from "./common.js";
+import { normcase } from "./config.js";
 import type { Limit, StorageConstructor, TurnFilter } from "./storage_database.js";
 
 function messageFilter({ thread_id, turn_id }: TurnFilter) {
@@ -32,18 +33,19 @@ export function withHooks<T extends StorageConstructor>(Base: T) {
           source=excluded.source`, { source: "hook_history", ...row });
     }
 
-    upsert_hook_turn(row: Payload): void {
-      this.run(`
+    upsert_hook_turn(row: Payload): boolean {
+      // A correction may replace text, never the turn's original binding.
+      // Old rows with unknown roots stay available to unbound readers only.
+      const { changes } = this.run(`
         INSERT INTO codex_hook_turns(
-          turn_id, thread_id, status, started_at, updated_at, completed_at,
+          turn_id, thread_id, project_path, status, started_at, updated_at, completed_at,
           model, permission_mode, last_assistant_message, last_error
         )
         VALUES(
-          :turn_id, :thread_id, :status, :started_at, :updated_at, :completed_at,
+          :turn_id, :thread_id, :project_path, :status, :started_at, :updated_at, :completed_at,
           :model, :permission_mode, :last_assistant_message, :last_error
         )
         ON CONFLICT(turn_id) DO UPDATE SET
-          thread_id=excluded.thread_id,
           status=excluded.status,
           started_at=COALESCE(codex_hook_turns.started_at, excluded.started_at),
           updated_at=MAX(COALESCE(codex_hook_turns.updated_at, ''), COALESCE(excluded.updated_at, '')),
@@ -54,12 +56,19 @@ export function withHooks<T extends StorageConstructor>(Base: T) {
           last_error=CASE
             WHEN :clear_last_error THEN NULL
             ELSE COALESCE(excluded.last_error, codex_hook_turns.last_error)
-          END`, { clear_last_error: false, ...row });
+          END
+        WHERE codex_hook_turns.thread_id = excluded.thread_id
+          AND (codex_hook_turns.project_path IS NULL OR codex_hook_turns.project_path = excluded.project_path)`,
+        { clear_last_error: false, ...row, project_path: row.project_path ? normcase(row.project_path) : null });
+      return !!changes;
     }
 
     record_hook_message(row: Payload): boolean {
       // Deduplication, transcript correction and the FTS update are one write.
       return this.transaction(() => {
+        const turn = row.turn_id && this.get_hook_turn(row.turn_id);
+        if (turn && (turn.thread_id !== row.thread_id
+          || (turn.project_path && turn.project_path !== normcase(row.project_path || "")))) return false;
         const existing = this.get(`SELECT id, message_id FROM codex_hook_messages
           WHERE message_id = ? OR event_hash = ? LIMIT 1`, [row.message_id, row.event_hash]);
         if (existing && existing.message_id !== row.message_id) return false;

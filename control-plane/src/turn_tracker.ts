@@ -338,7 +338,7 @@ export class TurnTracker {
     const event = { turn_id, thread_id, payload, params, method, received_at, attributed };
     if (attributed) this.record_plan_event(event);
     this.record_progress_event(event);
-    this.record_assistant_message(event, current?.status);
+    this.record_assistant_message(event, current);
 
     let status = event_status(method, params);
     if (!status) return;
@@ -362,7 +362,7 @@ export class TurnTracker {
       clear_last_error: terminal && !failed,
     };
     this.storage.update_tracked_turn_status(turn_id, fields);
-    this.mirror_turn_status({ ...fields, turn_id, thread_id });
+    this.mirror_turn_status({ ...fields, turn_id, thread_id, project_path: after?.project_path });
     if (terminal) this.finish(turn_id, thread_id);
     else if (ACTIVE_STATUSES.has(status)) this.active.set(thread_id, turn_id);
   }
@@ -472,7 +472,7 @@ export class TurnTracker {
     });
   }
 
-  private record_assistant_message({ payload, params, method, turn_id, thread_id, received_at, attributed }: EventContext, prior_status?: string) {
+  private record_assistant_message({ payload, params, method, turn_id, thread_id, received_at, attributed }: EventContext, prior: Payload | null) {
     const item = params.item;
     if (!isObject(item) || !["agentMessage", "assistantMessage"].includes(item.type) ||
         !["item/created", "item/completed"].includes(method) || !nonblank(item.text) || incomplete(item)) return;
@@ -485,12 +485,12 @@ export class TurnTracker {
     if (attributed && this.hook_history_enabled) {
       this.record_hook_message({
         message_id: `app-server:${turn_id}:assistant:${message.event_hash.slice(0, 16)}`,
-        event_hash: message.event_hash, thread_id, turn_id, role: "assistant", text: item.text,
+        event_hash: message.event_hash, thread_id, turn_id, project_path: prior?.project_path, role: "assistant", text: item.text,
         created_at: message.created_at, sequence: message.sequence, hook_event_name: item.type, text_kind: "assistant_visible",
       });
       this.storage.commit();
     }
-    if (["accepted", "started", "running", ""].includes(prior_status || "")) {
+    if (["accepted", "started", "running", ""].includes(prior?.status || "")) {
       this.storage.update_tracked_turn_status(turn_id, { status: "first_message_received", updated_at: received_at });
     }
     this.resolve_first_message(turn_id, message);
@@ -609,18 +609,18 @@ export class TurnTracker {
     const { thread_id, turn_id, project_path, user_message, model, permission_mode } = options;
     const current = this.storage.get_hook_turn(turn_id);
     if (current && current.thread_id !== thread_id) return;
+    // A Stop hook may arrive before app-server acknowledges starting the turn.
+    if (!this.storage.upsert_hook_turn({
+      turn_id, thread_id, project_path, status: current && keep_settled_turn(current, status) ? current.status : status,
+      started_at: timestamp, updated_at: timestamp, model, permission_mode,
+    })) return;
     this.storage.upsert_hook_thread({
       thread_id, session_id: thread_id, project_path, project_path_key: project_path ? path_key(project_path) : null,
       created_at: timestamp, updated_at: timestamp, source: "app_server_journal",
     });
-    // A Stop hook may arrive before app-server acknowledges starting the turn.
-    this.storage.upsert_hook_turn({
-      turn_id, thread_id, status: current && keep_settled_turn(current, status) ? current.status : status,
-      started_at: timestamp, updated_at: timestamp, model, permission_mode,
-    });
     if (user_message) {
       this.record_hook_message({
-        message_id: `app-server:${turn_id}:user-prompt`, thread_id, turn_id, role: "user", text: user_message,
+        message_id: `app-server:${turn_id}:user-prompt`, thread_id, turn_id, project_path, role: "user", text: user_message,
         created_at: timestamp, sequence: 0, hook_event_name: "AppServerTurnStart", text_kind: "prompt",
       });
     }
@@ -630,9 +630,11 @@ export class TurnTracker {
   private mirror_turn_status(row: Payload) {
     if (!this.hook_history_enabled) return;
     const current = this.storage.get_hook_turn(row.turn_id);
+    // A start notification can race the RPC acknowledgement that supplies cwd.
+    if (!current && !row.project_path) return;
     if (current && (current.thread_id !== row.thread_id || keep_settled_turn(current, row.status))) return;
     this.storage.upsert_hook_turn({
-      turn_id: row.turn_id, thread_id: row.thread_id, status: row.status,
+      turn_id: row.turn_id, thread_id: row.thread_id, project_path: row.project_path, status: row.status,
       started_at: current?.started_at || row.updated_at, updated_at: row.updated_at, completed_at: row.completed_at,
       model: current?.model, permission_mode: current?.permission_mode, last_assistant_message: row.final_message,
       last_error: row.last_error, clear_last_error: row.clear_last_error,

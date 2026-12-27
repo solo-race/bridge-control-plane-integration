@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { canonical_json, isObject, now_iso, sha256, VERSION, type Payload } from "./common.js";
-import { DEFAULT_CODEX_HOME, path_key, ServerConfig } from "./config.js";
+import { clean_windows_path, DEFAULT_CODEX_HOME, path_key, ServerConfig } from "./config.js";
 import { McpStorage } from "./storage.js";
 
 export const HOOK_EVENTS = ["UserPromptSubmit", "Stop", "SessionStart", "PreCompact", "PostCompact"];
@@ -228,7 +228,7 @@ export function record_payload(payload: Payload, { state_db, max_text_chars = DE
   const thread_id = string(payload.thread_id) || session_id;
   if (!thread_id) return { recorded: false, message: "Codex Control Plane hook history skipped event without thread id." };
   const turn_id = string(payload.turn_id);
-  const project_path = string(payload.cwd).replace(/^\\\\\?\\/, "");
+  const project_path = clean_windows_path(string(payload.cwd));
   const timestamp = [payload.timestamp, payload.created_at, payload.createdAt]
     .find(value => typeof value === "string" && value)?.replaceAll("Z", "+00:00") ?? now_iso();
   const item = text_item(payload, event, max_text_chars);
@@ -237,23 +237,23 @@ export function record_payload(payload: Payload, { state_db, max_text_chars = DE
   const storage = new McpStorage(state_db);
   try {
     return storage.transaction(() => {
+      if (turn_id && !storage.upsert_hook_turn({
+        turn_id, thread_id, project_path, status, started_at: timestamp, updated_at: timestamp,
+        completed_at: event === "Stop" ? timestamp : null, model: string(payload.model),
+        permission_mode: string(payload.permission_mode), last_error: redact(string(payload.error)),
+        last_assistant_message: item?.role === "assistant" ? item.text : null,
+      })) return { recorded: false, message: "Hook event did not match the recorded turn binding." };
       storage.upsert_hook_thread({
         thread_id, session_id, project_path, project_path_key: project_path ? path_key(project_path) : null,
         title: title ? Array.from(title).slice(0, 160).join("") : null, created_at: timestamp, updated_at: timestamp,
         transcript_path: string(payload.transcript_path).replace(/^\\\\\?\\/, ""), source: "hook_history",
-      });
-      if (turn_id) storage.upsert_hook_turn({
-        turn_id, thread_id, status, started_at: timestamp, updated_at: timestamp,
-        completed_at: event === "Stop" ? timestamp : null, model: string(payload.model),
-        permission_mode: string(payload.permission_mode), last_error: redact(string(payload.error)),
-        last_assistant_message: item?.role === "assistant" ? item.text : null,
       });
       let inserted = false;
       if (item) {
         const message_id = "hook_" + sha256([thread_id, turn_id, event, item.role, item.text_kind].join(":"));
         const event_hash = sha256(canonical_json({ thread_id, turn_id, event, ...item }));
         inserted = storage.record_hook_message({
-          message_id, event_hash, thread_id, turn_id, ...item, created_at: timestamp, sequence: 1, hook_event_name: event,
+          message_id, event_hash, thread_id, turn_id, project_path, ...item, created_at: timestamp, sequence: 1, hook_event_name: event,
         });
       }
       return { recorded: true, threadId: thread_id, turnId: turn_id, event, insertedMessages: Number(inserted) };
