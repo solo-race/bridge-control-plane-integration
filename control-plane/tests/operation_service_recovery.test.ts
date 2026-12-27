@@ -5,14 +5,14 @@ import { TurnTracker } from "../src/turn_tracker.js";
 import { CentralWorker } from "../src/worker.js";
 import { service_fixture } from "./service_fixture.js";
 
-function queuedSteer() {
+function queuedSteer(message = "apply this correction") {
   const fixture = service_fixture({ execution_mode: "worker" });
   const { project, project_id, storage, service } = fixture;
   const tracker = new TurnTracker(storage, { hook_history_enabled: false });
   const thread_id = "thread", turn_id = "target";
   tracker.register_turn({ thread_id, turn_id, project_id, project_path: project });
   const args = { operation_type: "steer_turn", thread_id, expected_turn_id: turn_id,
-    message: "apply this correction", client_request_id: "steer-1" };
+    message, client_request_id: "steer-1" };
   const { operationId: id } = service.operations.codex_submit_task(args);
   const status = () => service.operations.codex_get_operation_status({ operation_id: id });
   const complete = () => tracker.record_event({ method: "turn/completed", params: {
@@ -79,6 +79,21 @@ it("does not attribute the target's completion to a rejected steer", async () =>
   expect(result.sessionResult).toBeUndefined();
   expect(result.finalReport).toBeUndefined();
   expect(dispatch).not.toHaveBeenCalled();
+});
+
+it("records a definitive steer refusal instead of reporting an ambiguous delivery", async () => {
+  const { service, id, storage, complete, status } = queuedSteer("refuse steering");
+  const dispatch = vi.spyOn(await service.app(), "turn_steer");
+  await service.operations.run_operation(id);
+  complete();
+  storage.recover_startup_operations({ now: now_iso() });
+  await service.operations.run_operation(id);
+  expect(dispatch).toHaveBeenCalledOnce();
+  expect(status()).toMatchObject({
+    status: "failed", steerState: { accepted: false }, pollRecommended: false,
+    lastError: "Target turn is no longer steerable.",
+  });
+  expect(status().finalReport).toBeUndefined();
 });
 
 it("does not resend a steer after losing its in-flight RPC response", async () => {

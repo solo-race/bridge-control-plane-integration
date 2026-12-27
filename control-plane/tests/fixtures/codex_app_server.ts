@@ -63,7 +63,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       } else reply({ turn, params });
       break;
     }
-    case "turn/steer": reply({ turnId, params }); finish(params.input[0].text); break;
+    case "turn/steer":
+      if (params.input[0].text === "refuse steering") {
+        emit({ id, error: { code: -32602, message: "Target turn is no longer steerable." } });
+      } else {
+        reply({ turnId, params });
+        finish(params.input[0].text);
+      }
+      break;
     case "thread/read": reply({ thread: { id: "thread", turns: [
       { id: "snapshot", status: "completed", items: [{ type: "agentMessage", text: "restored" }] },
     ] } }); break;

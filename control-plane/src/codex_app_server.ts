@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { isObject, now_iso, VERSION, type Payload } from "./common.js";
 import { WINDOWS_CMD, type ServerConfig } from "./config.js";
-import { app_server_busy, app_server_unavailable, CodexMcpError, timeout } from "./errors.js";
+import { app_server_busy, app_server_unavailable, CodexMcpError, send_failed, timeout } from "./errors.js";
 import { is_supported_interaction_method, PendingInteractionManager, redact_response_for_storage } from "./pending_interactions.js";
 import type { McpStorage } from "./storage.js";
 import { TurnTracker } from "./turn_tracker.js";
@@ -278,7 +278,9 @@ export class CodexAppServerClient {
     } else {
       const future = this.pending.get(payload.id);
       if (future) {
-        if ("error" in payload) future.reject(new Error(String(payload.error?.message || "Codex app-server error")));
+        // A matched RPC error is a refusal, unlike a timeout or lost pipe:
+        // the caller has a definite answer about this request.
+        if ("error" in payload) future.reject(send_failed(String(payload.error?.message || "Codex app-server error")));
         else {
           const result = payload.result ?? null;
           this.best_effort("thread snapshot write", () => this.tracker.record_thread_snapshot(result, { received_at }));
