@@ -8,20 +8,30 @@ Branch: `feat/runner-observability-delegation-transfer`. The cleanup starts afte
 - Bridge removed the unused turn-outcome schema and stale lock aliases, standardized lock acquisition on the snake_case input, and consolidated matching path, filesystem, cursor, and other service helpers. Result review reuses the Git status snapshot for its worktree fingerprint.
 - Control-plane removed the redundant `chunks` summary field; use `deepseek_calls` for request counts. Old cached summaries remain readable. Observed turn failures and active queue states now share definitions, including the bindings for the active-work SQL query.
 
-## Verification and next steps
+- The follow-up review after `51027b1` consolidated run paths, stale-marker recovery, interaction publication, and product loading. Malformed validation evidence is no longer reported as missing. Corrective tasks can narrow glob scope when containment can be proved; ambiguous patterns still fail closed.
+- Control-plane grants use resolved paths, including the real parent of a new directory. Turn reads use the authorized receipt. Local persistence and state-busy failures are no longer treated as upstream rejection or missing history.
+- The export check covers both workspaces. Legacy runner metadata remains readable but grants no execution authority. Artifact reads still bound actual bytes, and event appends check for non-regular files because the append target can already exist.
 
-Passed here: typecheck and lint for both modules, control-plane build and protocol smoke, and targeted Bridge tests for legacy v2, the control-plane adapter, code intelligence, and the isolated v3 review case.
+## Verification
 
-Not yet verified: both full test suites, the full Bridge build, and the Bridge fixture smokes. The local Termux/PRoot session aborted during process execution (including Node `ResetStdio` and libuv `uv__spawn_and_init_child` assertions), so those attempts did not produce complete results. Rerun on a regular Linux checkout with Node 24.2+ and Corepack:
+At `c72a35c`, 1,636 Bridge tests and 667 control-plane tests passed on Node 24.19.0. The Bridge total includes 28 tests run as a non-root user in a Linux guest because PRoot exposes extra hard-link entries. Both builds, typechecks, linters, the export check, local fixture smokes, Bridge distribution checks and packed control-plane initialization passed.
+
+To rerun on Linux with Node 24.2+ and Corepack:
 
 ```bash
 corepack pnpm install --frozen-lockfile
+corepack pnpm run check:exports
+for module in bridge control-plane; do
+  corepack pnpm --dir "$module" run typecheck
+  corepack pnpm --dir "$module" run lint
+done
 corepack pnpm --dir bridge test --maxWorkers=3 --testTimeout=30000
 corepack pnpm --dir control-plane test --maxWorkers=3 --testTimeout=30000
 corepack pnpm --dir control-plane run build
 corepack pnpm --dir bridge run build
 (cd bridge && node scripts/smoke-workspace-cli.mjs && node --import tsx scripts/smoke-control-plane.mjs)
 corepack pnpm --dir control-plane run smoke
+corepack pnpm --dir bridge run verify:dist
 ```
 
-The fixture smokes use local mock runtimes. If resuming the broader cleanup after verification, one candidate not changed here is the outer `ProductContractService.load()` fallback in `bridge/src/services/delegation-drift-service.ts`; the loader already classifies missing and invalid contracts.
+The fixture smokes use local mock runtimes. The Linux package checks are in `.github/workflows/ci.yml`.
