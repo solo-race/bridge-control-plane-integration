@@ -187,6 +187,14 @@ implementation agent. The optional `gpt-repo runner start` process consumes
 approved queued Delegation v3 runs and hands them to the Codex control
 plane. For a local prompt outside MCP, use
 [`gpt-repo delegate run`](../../docs/cli.md#local-delegation).
+
+To queue work through Bridge, send [one prompt, authorization scope and runner
+options](WRITE_WORKFLOWS.md#delegation-v3-workflow). The agent reports in
+natural language. The runner records Git changes, artifact hashes, observed
+actions and test evidence. Inspect `repo_agent_runs` for current activity and
+use `repo_cancel_codex_task` to request a stop. A completed run does not mean
+[tests passed, the user accepted it or a commit is allowed](DELEGATION_ARTIFACTS.md#observations-and-outcomes).
+
 If you separately operate Codex, Claude, or another agent, ChatGPT can
 also prepare a bounded task file and later review the returned result against
 the authorized scope, current repository state, acceptance criteria, and real

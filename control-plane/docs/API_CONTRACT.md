@@ -742,6 +742,33 @@ Do not require this field while waiting for settlement, or for control
 acknowledgements such as a message-free fork or a Pi command handled without
 starting a task.
 
+## Observed actions
+
+For a terminal operation with action receipts from the matching Codex turn
+or Pi attempt, `codex_get_operation_status` also returns `executionEvidence`.
+Missing evidence means no usable observations, not a successful test run.
+
+```json
+{
+  "executionEvidence": {
+    "truncated": false,
+    "actions": [{
+      "kind": "command", "command": null, "test": "pnpm test",
+      "outcome": "succeeded", "exitCode": 0, "durationMs": 560,
+      "observedAt": "2026-12-20T12:01:03.123000+00:00"
+    }]
+  }
+}
+```
+
+Each entry records a kind, outcome and observation time. Command and test
+labels are allowlisted; exit code and duration are nullable. This projection
+does not include arguments, arbitrary command lines, tool payloads or output.
+It retains at most 64 actions; when `truncated` is true, `earlierTests`
+summarizes test evidence outside the retained window. Only recognized direct
+test commands with observed successful exits count as passed. A session can
+produce a report even if tests failed or no tests were observed.
+
 ## Structured final reports
 
 `codex_submit_task`, `codex_approve_plan`, and compatibility

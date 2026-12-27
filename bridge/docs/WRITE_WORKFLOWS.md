@@ -170,35 +170,32 @@ This path cannot rescue a failed run, ignore an extra path, expand authorization
 
 Direct implementation is the default when the user asks ChatGPT to fix, implement, update, or edit code. Use delegation tools only when the user explicitly asks for a Codex prompt, repo-local task, or implementation-agent run.
 
-Use `repo_prepare_codex_task` for preview-only validation. Use `repo_write_codex_task` for durable repo-local delegation. Every new task uses the strict Delegation v3 contract:
+Call `repo_write_codex_task` directly. A preview with
+`repo_prepare_codex_task` is optional. For example, in an enabled checkout:
 
 ```json
 {
-  "repo_id": "example-repo",
-  "title": "Restore login expiry handling",
-  "task_kind": "technical_infrastructure",
-  "assignment": "Restore complete and testable expired-session handling.",
-  "outcome": {
-    "beneficiary": "Application operator",
-    "current_problem": "Expired sessions fail without a reliable recovery path.",
-    "desired_outcome": "Expired sessions are handled consistently and can be verified without manual intervention.",
-    "why_now": "The current failure interrupts normal application use."
-  },
-  "technical_context": {
-    "enabling_value": "Provide one reliable session-expiry contract for the application."
-  },
-  "starting_points": ["src/auth.ts", "tests/auth.test.ts"],
-  "authorization_scope": ["src/**", "tests/**"],
-  "hard_constraints": ["Preserve existing authentication boundaries."],
-  "must_preserve": ["Non-expired login behavior remains unchanged."],
-  "explicit_exclusions": ["Do not add external network calls."],
-  "technical_acceptance_criteria": ["Expired-session behavior is covered by focused tests."],
-  "validation": { "profile": "test", "test_paths": ["tests/auth.test.ts"] },
-  "runner": { "mode": "manual" }
+  "repo_id": "app",
+  "prompt": "Fix expired login recovery without changing normal login. Run the focused tests and report any gaps.",
+  "authorization_scope": ["src/auth/**", "tests/auth/**"],
+  "runner": {
+    "mode": "queued",
+    "requested_runner": "codex_app_server",
+    "reasoning_effort": "high",
+    "max_runtime_ms": 3600000,
+    "sandbox": "workspace-write",
+    "approval_policy": "on-request"
+  }
 }
 ```
 
-Product tasks additionally select repository-owned user/job IDs and define separate product acceptance criteria. Starting points are advisory; `authorization_scope` is permission, not an exhaustive implementation prediction.
+Set `runner.model` when overriding the configured model. For
+[Pi](SETUP.md#queue-a-new-pi-task), use `requested_runner: "pi_rpc"` with
+the Pi options instead. The explicit scope is the maximum authorized pathset,
+not an exhaustive prediction of the edits. It is not a substitute for the
+runtime sandbox. Existing structured tasks, product alignment, acceptance
+criteria and validation requests remain available; a raw prompt needs none of
+those forms. Omit the runner only for a manual handoff.
 
 An actual `repo_write_codex_task` writes:
 
@@ -206,12 +203,13 @@ An actual `repo_write_codex_task` writes:
 - `.chatgpt/codex-runs/<run_id>/run.json`
 - `.chatgpt/codex-runs/<run_id>/review-gate.json`
 
-The implementation agent must write strict
-`.chatgpt/codex-runs/<run_id>/RESULT.json` with connected-change evidence and
-separate product and technical acceptance-criteria evidence. V3 does not use
-`RESULT.md` as result evidence.
+For queued work the agent reports in natural language. The runner records
+actions, exit evidence, Git changes, artifact hashes and observed tests; it
+writes the review receipt itself. Use `repo_agent_runs` for current activity,
+the report and structured questions. See [observations and outcomes](DELEGATION_ARTIFACTS.md#observations-and-outcomes)
+for the separate execution, tests, human acceptance and commit fields.
 
-Use `repo_agent_runs` for bounded lifecycle state and structured questions. After completion, follow the exact chain:
+After completion, follow the exact chain:
 
 ```text
 repo_codex_review

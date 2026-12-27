@@ -132,22 +132,18 @@ request and matching settlement. A `timed_out` command does not settle the
 operation. An ordinary completion or an exit without settlement racing a stop
 request is not an interruption.
 
-## Runner and Bridge migration
+## Runner and Bridge
 
-No new top-level status is required. The existing Runner uses a closed status
-set, discards observation fields and caches `last_external_status` on status
-changes. It can still display old `running` or map `unknown_after_app_server_exit`
-and `orphaned` to failure. Plane alone cannot correct that projection.
+Runner preserves `executionObservation`, `reconciliationState` and
+`interruptState` even when the recorded operation status has not changed.
+In Bridge's `repo_agent_runs`, inspect `control_plane.activity` for current
+activity, not the recorded `control_plane_status` or local lifecycle.
+Missing or expired observations do not establish live execution. A failed
+Plane call describes a communication gap, not a process exit.
 
-1. Preserve `phase`, `executionObservation`, `reconciliationState` and
-   `interruptState` through Runner validation and cache updates, even when
-   `status` is unchanged. Treat missing observations from older servers as
-   unverified, not live.
-2. Handle uncertainty before mapping running, waiting or terminal states.
-   Keep admission while execution may be active. Do not clear a user wait or
-   recovery episode on a cached `running`. Use bounded polling and preserve
-   the stop intent. Map a budget stop to timeout or a user stop to cancellation
-   only after confirmed interruption. A failed Plane call is a communication gap.
-3. Bridge should display the last recorded status, evidence time and reason
-   separately from current status. Bridge access and OAuth renewal do not own
-   or end a local execution.
+`repo_cancel_codex_task` and the unified CLI record the same run-bound intent.
+Only the runner holding the lease delivers it. Observe the actual settlement
+before treating an interrupt as successful. Bridge access and OAuth renewal
+do not own or end a local execution. See the
+[Bridge status and review fields](../../bridge/docs/DELEGATION_ARTIFACTS.md#observations-and-outcomes)
+and [observed actions](API_CONTRACT.md#observed-actions).

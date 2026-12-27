@@ -65,9 +65,10 @@ Use the same rule for live and recovered task operations:
    `no_session_result`. Decide before display truncation. Pure control
    acknowledgements (such as a message-free fork) are not task attempts.
 4. Keep optional report parsing and repository verification separate.
-   A completed session may still lack a valid `RESULT.json`, fail Git
-   checks or require review. Never manufacture evidence or grant a commit
-   just because the session returned output.
+   For new queued Bridge tasks the runner generates the review receipt from
+   runtime and Git evidence. The agent reports in prose. Execution may complete
+   without passing tests, user acceptance or commit permission. See
+   [Bridge outcomes](../bridge/docs/DELEGATION_ARTIFACTS.md#observations-and-outcomes).
 
 ## Acceptance checks
 

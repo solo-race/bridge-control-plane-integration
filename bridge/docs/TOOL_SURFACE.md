@@ -78,7 +78,7 @@ automatic push, automatic deployment, blind force push, or branch deletion.
 | Sync Git | Fetch, pull, or push one designated branch | 3 |
 | Complete or recover | Local Git completion, recovery, cleanup, and operation history | 8 |
 | Transactional patchsets | Prepare, apply, review, and roll back a bounded change set | 4 |
-| External-agent coordination | Prepare tasks, inspect results, answer questions, steer or cancel Codex or Pi, and record reviews | 9 |
+| External-agent coordination | Prepare tasks, inspect results, answer questions, steer a supported turn or cancel Codex or Pi, and record reviews | 9 |
 
 ## Access And Policy
 
@@ -511,7 +511,10 @@ lifecycle; `control_plane_status` is history, **not** proof of live work.
 Use `control_plane.activity` and its `executionObservation`,
 `reconciliationState` and `interruptState` to distinguish waiting for a model,
 tool execution, approval, process exit, communication failure and unknown
-outcome. A stale observation cannot establish live activity.
+outcome. A stale observation cannot establish live activity. Detail mode
+includes `run.status.execution` for new queued tasks: observed actions, tests,
+exit information, Git and artifact hashes, and the agent’s bounded prose report.
+See [observations and outcomes](DELEGATION_ARTIFACTS.md#observations-and-outcomes).
 `runtime.active_runtime_ms` records active budget time, not liveness; terminal
 totals no longer advance.
 When a local runner daemon publishes
@@ -538,8 +541,9 @@ Callers cannot choose a process or Plane operation ID.
 ### `repo_steer_codex_turn`
 
 **Approval-required write.** Send `repo_id`, `run_id`, and `message` to steer an
-active queued Delegation v3 Codex App Server or Pi RPC run within its original
-scope. The repository must permit writes to the run's prompt path and be enabled in
+active queued Delegation v3 Codex App Server run within its original scope.
+Pi steering requires a Plane with Pi steer support; the bundled Plane supports
+Codex steering only. The repository must permit writes to the run's prompt path and be enabled in
 `delegation_runner.repos`; the Bridge uses the absolute path configured in
 `delegation_runner.control_plane.executable` in client mode against the same
 Control Plane as the runner. For an enabled repository, a missing or relative
@@ -567,7 +571,9 @@ resend, switch runners, or fall back to a new turn.
 
 **Read-only.** Reviews an external result against its task, authorized paths,
 acceptance evidence, current Git state, and actual changed files. Agent claims
-are evidence, not automatic approval.
+are evidence, not automatic approval. For observed runs, `outcomes` separates
+execution, observed tests, [user acceptance](DELEGATION_ARTIFACTS.md#observations-and-outcomes)
+and runner commit permission.
 
 ### `repo_write_codex_review`
 
@@ -652,7 +658,7 @@ for the minimal client configuration.
 
 The built package also declares the `gpt-repo-stdio` bin for that entrypoint.
 The stdio adapter registers the reviewed default tier, optionally adding
-[three delegation tools](SETUP.md#local-pi-review-from-spinecodex) with
+[four delegation tools](SETUP.md#local-pi-review-from-spinecodex) with
 `--enable-delegation`, while the
 HTTP adapter registers the full registry; schemas are identical either way
 because both adapters register the same canonical contracts. Configuration is

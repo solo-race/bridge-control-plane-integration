@@ -27,7 +27,7 @@ path.
   a stdio transport; it starts no HTTP listener, session manager, or tunnel path.
 - `src/tools/stdio-tool-profile.ts` is a filtered view of the canonical registry
   for stdio consumers, selected by existing `tier` metadata and an optional
-  three-tool delegation allowlist. It is not a second registry or manifest.
+  four-tool delegation allowlist. It is not a second registry or manifest.
 - `src/instructions.ts` contains the server-wide MCP instructions for cross-tool
   workflows and the compact stdio cross-tool invariants.
 - `src/register.ts` creates the MCP server and registers the tool set an adapter
@@ -36,12 +36,12 @@ path.
 - `src/tools/contracts.ts` is the single tool-name to contract map; `ToolName` is derived from its keys.
 - `src/tools/tool-definition.ts` defines internal package, tier, capability, contract, annotation, and handler metadata.
 - `src/tools/packages/*` owns each tool definition exactly once in one of six internal packages.
-- `src/tools/registry.ts` validates package completeness and duplicates, then composes the canonical 53-tool order.
+- `src/tools/registry.ts` validates package completeness and duplicates, then composes the canonical 56-tool order.
 - `src/tools/define-tool.ts` converts registry contract objects to MCP SDK schemas and registers metadata.
 - `src/tools/handlers/*` contains package-scoped thin adapters from tool input to services.
 - `src/tools/handler-support.ts` centralizes input parsing, error envelopes, legacy delegation migration guidance, and HEAD guards shared by handlers.
 - `src/delegation/*` contains the public, repository-owned delegation artifact contracts and safe stores. It does not execute agents or manage external processes.
-- `src/runner/*` contains the optional local queued-delegation consumer and external runtime adapters. It is a separate process boundary and is not part of the public MCP tool handler path.
+- `src/runner/*` contains the optional local queued-delegation consumer and external runtime adapters. Execution runs in a separate process. The public cancel handler shares only the local intent writer; the steer handler targets an already bound turn.
 - `src/services/*` contains filesystem, git, search, tree, read, write, project, task, decision, and advisory planning logic.
 - `src/policies/*` contains shared limits, excludes, write defaults, and secret patterns.
 - `src/runtime/*` contains context, structured errors, result envelopes, and audit logging.
@@ -71,8 +71,8 @@ result envelopes.
 
 Contracts define schemas. `toolContracts` assigns exactly one input and output contract to each tool and supplies the derived `ToolName` type. Package modules assign title, annotation, package, tier, optional capability requirements, and handler exactly once. The central registry rejects duplicate or missing definitions and restores the canonical public order before registration. `define-tool` is the only layer that turns Zod objects into MCP SDK `inputSchema` and `outputSchema` shapes. Package handlers resolve approved repos and call services.
 
-The HTTP runtime registers the complete 53-tool surface. The native stdio
-adapter registers the 29-tool default tier of that same registry, plus three
+The HTTP runtime registers the complete 56-tool surface. The native stdio
+adapter registers the 31-tool default tier of that same registry, plus four
 tools only with [`--enable-delegation`](SETUP.md#local-pi-review-from-spinecodex).
 Other specialist tools remain available through HTTP and `gpt-repo-local`. The
 registry keeps each definition unique, preserves a stable public order, and
@@ -152,7 +152,7 @@ Patchsets, delegation, standalone semantic review, failure diagnosis, code index
 
 Delegation v3 artifacts remain the repository-owned source of truth for task identity, authorization, acceptance criteria, lineage, and review evidence. Queued execution does not move implementation-agent process control into the public MCP server. An optional local runner process consumes eligible queued runs and communicates with the [Codex control plane](../../control-plane/README.md) over MCP stdio through a narrow adapter. The control plane owns Codex operation, thread, turn, queue-slot, and app-server runtime state.
 
-The integration is intentionally asymmetric: GPT Repo MCP defines what work is authorized and later verifies repository evidence, while the external runtime decides only how to execute the authorized Codex turn. Runtime status is normalized back into bounded Delegation lifecycle artifacts. Upstream completion alone is not sufficient for GPT Repo completion; strict `RESULT.json` evidence and the existing review path remain authoritative. The two modules share Git history but build and run independently.
+The integration is intentionally asymmetric: GPT Repo MCP defines what work is authorized and later verifies repository evidence, while the external runtime decides only how to execute the authorized Codex turn. Runtime status is normalized back into bounded Delegation lifecycle artifacts. New queued runs capture action and Git evidence programmatically. The runner generates `RESULT.json` for existing review readers; a model-authored file cannot replace the receipt. Execution, observed tests, user acceptance and commit permission are [separate outcomes](DELEGATION_ARTIFACTS.md#observations-and-outcomes). The two modules share Git history but build and run independently.
 
 ## Multi-Run Integration Review
 
@@ -178,7 +178,7 @@ direction, or create next-tool payloads. A passed product review already
 provides checkpoint evidence, so no separate checkpoint file, write tool,
 database, or dashboard is required.
 
-A dedicated workflow-drift regression suite protects the intentional 53-tool
+A dedicated workflow-drift regression suite protects the intentional 56-tool
 surface, canonical documentation, and the authority separation between work
 sessions, explicit-goal planning, run evidence, integration approval, and
 Git/ship review.

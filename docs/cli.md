@@ -98,7 +98,7 @@ A settled empty attempt fails with `lastError: "no_session_result"`. Errors
 and interruptions still win over partial output. A Pi command with
 `promptDisposition: "handled"` is an acknowledgement, not a task result.
 [Session delivery](../control-plane/docs/API_CONTRACT.md#session-results)
-does not certify correctness or bypass Bridge's `RESULT.json` and Git review.
+does not certify correctness or bypass Bridge's repository review.
 
 ## Remote access
 
@@ -145,17 +145,21 @@ gpt-repo mcp check
 `control-plane/dist/server.js` by default if no control plane is configured.
 It does not start processes. Review the list
 first. Bridge needs permission to write delegation artifacts. Codex's own
-sandbox defaults to read-only. For a queued Codex task that needs to write
-artifacts, set `runner.sandbox` to `workspace-write` in its task payload.
+sandbox defaults to read-only. For a queued Codex task that needs to edit
+project files, set `runner.sandbox` to `workspace-write` in its task payload.
 To change the default for all such tasks, set
 `CODEX_MCP_DEFAULT_SANDBOX=workspace-write` for the remote runner and worker.
 
 Start `gpt-repo plane worker` and `gpt-repo runner start` in separate terminals
 as the same user with matching runtime settings. Start or restart Bridge with
 the same config. HTTP supports the existing delegation tools. For stdio use
-`gpt-repo mcp stdio --enable-delegation` to add task prepare, write and status.
+`gpt-repo mcp stdio --enable-delegation` to add task prepare, write, status and cancel.
 See [runner and Pi setup](../bridge/docs/SETUP.md#run-the-delegation-runner-daemon)
-for the v3 task flow.
+for the v3 task flow. A [prompt and explicit scope](../bridge/docs/WRITE_WORKFLOWS.md#delegation-v3-workflow)
+suffice with a queued runner. Read `repo_agent_runs` for observed activity and
+the final report; `runner cancel --repo app --run RUN_ID` records stop intent.
+The [local accept/reject commands](../bridge/docs/DELEGATION_ARTIFACTS.md#observations-and-outcomes)
+record a user decision independently of agent output, tests or commit permission.
 
 To let one runner handle two independent repositories at once, set
 `delegation_runner.max_concurrent_tasks` to `2` in the Bridge config and restart

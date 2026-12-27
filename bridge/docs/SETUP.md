@@ -278,23 +278,24 @@ for the same repo ID and checkout and [configure Pi](#queue-a-new-pi-task).
 Even a read-only review needs writes for task artifacts under
 `.chatgpt/codex-runs/`. Stdio uses that existing queue; only the separate
 runner and Control Plane execute work. The flag adds just
-`repo_prepare_codex_task`, `repo_write_codex_task`, and `repo_agent_runs`
+`repo_prepare_codex_task`, `repo_write_codex_task`, `repo_agent_runs` and
+`repo_cancel_codex_task`
 to the default tools. It grants no permissions.
 
 Ubuntu acceptance, in one SpineCodex session:
 
 1. Stop the HTTP bridge and tunnel. Leave the local runner and Control Plane
-   worker running. Connect over stdio and check the three additional tools.
+   worker running. Connect over stdio and check the four additional tools.
 2. Preview a new review with `repo_prepare_codex_task` and
    `"runner":{"mode":"queued","requested_runner":"pi_rpc"}`. Name the files to
-   inspect, forbid source edits, and authorize only the run's `RESULT.json`
-   for the review findings. After host approval, submit the same task and
+   inspect in the prompt, give a narrow `authorization_scope` and forbid edits.
+   Request a natural-language report. After host approval, submit the task and
    previewed `run_id` with `repo_write_codex_task`.
 3. Poll `repo_agent_runs` using the returned payload. Check
    `run.status.runner` is `pi_rpc`, `run.effective_status` is `completed`, and
-   `run.result_presence.result_json` is true. Call the default `repo_fetch_file`
-   with the same `repo_id` and `path: run.result_json_path`. Return the actual
-   findings in that session and verify the run ID and no source changes.
+   `run.result_presence.reviewable` is true. Read `run.status.execution.report`
+   and the recorded actions. Return the actual findings in that session and
+   verify the run ID and no source changes.
    A task ID or completion status alone is not a pass.
 
 ## Run The Delegation Runner Daemon
@@ -444,7 +445,7 @@ Omit model options to keep Pi defaults. To override, add `provider` and
 `model_id` together, and/or `thinking_level` by itself. Bridge queues new Pi
 tasks without falling back to Codex. Use `repo_agent_runs` with
 the returned `run_id` to check execution. Use `repo_codex_review` over HTTP
-to inspect the validated `RESULT.json`, or [read the report over stdio](#local-pi-review-from-spinecodex);
+to inspect the runner-generated receipt, or [read the report over stdio](#local-pi-review-from-spinecodex);
 upstream completion alone is not acceptance.
 
 ### Manage Runner repositories
@@ -554,8 +555,16 @@ restarting the runner does not recover an interrupted worker turn by itself.
 
 ### Record A Stop Request For One Run
 
-`pnpm run build` also produces `dist/cli/run-codex-cancel.js`. It records durable
-stop intent for one approved run of one configured repository:
+Call `repo_cancel_codex_task` with `{"repo_id":"my-repo","run_id":"2026-09-16T090000Z-my-run"}`
+or use the unified CLI:
+
+```bash
+gpt-repo runner cancel --repo my-repo --run 2026-09-16T090000Z-my-run
+```
+
+Both require a queued v3 Codex or Pi run, enabled runner membership and
+permission to write stop intent. They also cover unclaimed queue entries.
+The separate legacy entrypoint remains available:
 
 ```bash
 node dist/cli/run-codex-cancel.js --config ./config.local.json --repo my-repo --run 2026-09-16T090000Z-my-run
@@ -565,12 +574,12 @@ run-codex-cancel --config ./config.local.json --repo my-repo --run 2026-09-16T09
 
 The command prints exactly one JSON line describing what it did:
 
-- `"cancel_state":"requested"` for a `claimed`, `running`, or `awaiting_input`
-  run. The bounded stop intent is written to that run's `runner.cancel.json`.
+- `"cancel_state":"requested"` for an eligible outstanding run. The bounded
+  stop intent is written to that run's `runner.cancel.json`.
 - `"cancel_state":"already_terminal"` for a run that already finished. Nothing
   is written.
-- `"cancel_state":"not_submitted"` for a queued run that no local runner has
-  submitted yet. Nothing is written.
+- Only the standalone legacy CLI returns `"cancel_state":"not_submitted"`
+  without writing anything for an unclaimed or pending run.
 
 Once the lease-holding runner has acted on a reported intent, the same command
 reports the durable state it left behind: `"cancel_state":"acked"` once its
@@ -589,8 +598,9 @@ Recording the request is the whole local effect:
   not one is present. The `lease` field only reports `live`, `stale`, or `none`.
 - Repeating the command is idempotent: the first request wins, so later requests
   return the same `requested_at` without a second artifact write.
-- No MCP tool can cancel a run, and the stop-intent record stays hidden from the
-  read, search, tree, status, and diff views.
+- `repo_agent_runs` shows delivery in `run.cancel` and Plane interruption
+  timestamps in `run.control_plane.interruptState`. The private stop record is
+  hidden from generic read, search, tree, status and diff views.
 
 What the lease-holding runner does with a recorded intent:
 
@@ -630,7 +640,11 @@ blocking progress. The bundled control plane does not support steering
 an active Pi turn, either via MCP or `gpt-repo delegate steer`.
 Silence alone does not stop a run; the Bridge does not send scheduled steers.
 
-`repo_agent_runs` reports the runner's last observation. Steering instead
+In `repo_agent_runs`, use `control_plane.activity` for current activity, not
+a recorded `running` lifecycle. A worker heartbeat does not refresh the
+[execution observation](DELEGATION_ARTIFACTS.md#observations-and-outcomes).
+An approval wait is not a question that `repo_write_agent_reply` can answer.
+Steering instead
 looks up the bound operation in Plane before sending anything. Run Bridge and
 the runner under the same account with the same Bridge config. On submission
 or recovery the runner records the Plane database and configuration selectors
