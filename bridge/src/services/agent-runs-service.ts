@@ -169,7 +169,9 @@ export class AgentRunsService {
       input.max_events ?? DEFAULT_MAX_EVENTS
     );
     const interactionWarnings: string[] = [];
-    const interaction = await this.readPendingInteraction(input.repo_id, runId, loaded.status, interactionWarnings);
+    const interaction = loaded.summary.cancel || loaded.summary.control_plane_status === "waiting_for_approval"
+      ? undefined
+      : await this.readPendingInteraction(input.repo_id, runId, loaded.status, interactionWarnings);
     const warnings = boundedAgentRunWarnings([...loaded.summary.warnings, ...eventPage.warnings, ...interactionWarnings]);
     const run: AgentRunDetail = {
       ...loaded.summary,

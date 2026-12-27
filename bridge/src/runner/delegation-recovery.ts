@@ -189,6 +189,11 @@ export async function attemptStopIntent(
   const intent = await store.read(selected.repoId, selected.runId);
   if (intent === undefined || intent.state !== "requested") return intent;
   await consumer.refreshOwnedLease(selected);
+  // Pre-submit requests can have no operation yet. A bound intent cannot
+  // follow a different operation after a recovery or artifact replacement.
+  if (intent.operation_id !== null && intent.operation_id !== operation.operationId) {
+    return store.markUnresolved(selected.repoId, selected.runId);
+  }
   const maxAttempts = intent.single_attempt ? 1 : MAX_INTERRUPT_ATTEMPTS;
   if (intent.interrupt_attempts >= maxAttempts) {
     return await store.markUnresolved(selected.repoId, selected.runId);

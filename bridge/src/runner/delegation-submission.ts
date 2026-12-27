@@ -43,7 +43,7 @@ import {
   controlPlaneCallFailed,
   controlPlaneOperationIdentityInvalid
 } from "./delegation-observation.js";
-import { pendingInteractionProjectionInvalid, projectWaitingForUserInput } from "./delegation-interactions.js";
+import { projectWaitingForUserInput } from "./delegation-interactions.js";
 import { mapObservedOperation, applyLifecycleStatus } from "./delegation-lifecycle.js";
 import {
   STOP_INTENT_STATUS,
@@ -417,10 +417,7 @@ async function convergeLocalSubmission(
       ? mapped.observed
       : { ...mapped.observed, recoveryStopReason: mapped.stopReason };
   }
-  if (operation.status === "waiting_for_approval") {
-    throw pendingInteractionProjectionInvalid("unsupported_type");
-  }
-  if (operation.status === "waiting_for_user_input") {
+  if (operation.status === "waiting_for_user_input" && !await loadStopIntent(consumer, selected.repoId, selected.runId)) {
     return await projectWaitingForUserInput(consumer, observed, adapter);
   }
 

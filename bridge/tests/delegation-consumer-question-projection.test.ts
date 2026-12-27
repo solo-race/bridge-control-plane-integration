@@ -10,6 +10,7 @@ import { runPaths } from "../src/delegation/run-store.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { normalizePendingInteractionProjection } from "../src/runner/question-artifact-projection.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
+import { CancelIntentStore } from "../src/delegation/cancel-intent-store.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
@@ -308,8 +309,8 @@ describe("DelegationConsumer question projection", () => {
     const first = await submit(fixture, runId);
     await first.observeAndMapSubmitted({ repoId: "fixture", runId });
     const paths = runPaths(runId);
+    const state = (await readControlPlaneState(fixture.root, runId))!;
     const before = {
-      state: await readFile(join(fixture.root, paths.control_plane_path), "utf8"),
       question: await readFile(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json"), "utf8"),
       session: await readFile(join(fixture.root, paths.run_dir, "runner.session.json"), "utf8"),
       status: await readFile(join(fixture.root, paths.status_path), "utf8"),
@@ -322,8 +323,13 @@ describe("DelegationConsumer question projection", () => {
     await expect(restarted.reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
       code: "RUNNER_CONTROL_PLANE_CALL_FAILED"
     });
+    expect(await readControlPlaneState(fixture.root, runId)).toEqual({
+      ...state,
+      observation: { ...state.observation, communicationFailureAt: expect.any(String) },
+      observation_revision: state.observation_revision! + 1,
+      updated_at: expect.any(String)
+    });
     expect({
-      state: await readFile(join(fixture.root, paths.control_plane_path), "utf8"),
       question: await readFile(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json"), "utf8"),
       session: await readFile(join(fixture.root, paths.run_dir, "runner.session.json"), "utf8"),
       status: await readFile(join(fixture.root, paths.status_path), "utf8"),
@@ -352,6 +358,13 @@ describe("DelegationConsumer question projection", () => {
     expect(JSON.stringify(result)).not.toContain("thread-1");
     expect(JSON.stringify(result)).not.toContain("turn-1");
     expect(JSON.stringify(result)).not.toContain("upstream");
+    await new CancelIntentStore(fixture.root).requestCancel({ repoId: "fixture", runId, reason: "cancel_requested" });
+    const stopping = await new AgentRunsService(fixture.root, new PathSandbox(fixture.root)).read({
+      repo_id: "fixture", run_id: runId
+    });
+    expect(stopping.run?.cancel?.state).toBe("requested");
+    expect(stopping.run?.interaction).toBeUndefined();
+    expect(stopping.next_tool_payloads.repo_write_agent_reply).toBeUndefined();
   });
 
   test("selects one stable interaction and does not advance from a local reply", async () => {
@@ -404,7 +417,8 @@ describe("DelegationConsumer question projection", () => {
     const beforeEvents = await readOptional(join(fixture.root, runPaths(runId).events_path));
     const beforeState = await readControlPlaneState(fixture.root, runId);
 
-    await expect(consumer.observeAndMapSubmitted({ repoId: "fixture", runId })).rejects.toMatchObject({
+    const method = scenario === "projection-approval" ? "projectPendingInteractions" : "observeAndMapSubmitted";
+    await expect(consumer[method]({ repoId: "fixture", runId })).rejects.toMatchObject({
       diagnostics: { category: "question_projection", reason }
     });
 
@@ -412,6 +426,7 @@ describe("DelegationConsumer question projection", () => {
     expect(await readOptional(join(fixture.root, runPaths(runId).events_path))).toBe(beforeEvents);
     expect(await readControlPlaneState(fixture.root, runId)).toEqual({
       ...beforeState,
+      observation_revision: beforeState!.observation_revision! + 1,
       last_external_status: scenario === "projection-approval" ? "waiting_for_approval" : "waiting_for_user_input",
       updated_at: expect.any(String)
     });
@@ -517,6 +532,7 @@ describe("DelegationConsumer question projection", () => {
     });
     expect(await readControlPlaneState(fixture.root, runId)).toEqual({
       ...beforeState,
+      observation_revision: beforeState!.observation_revision! + 1,
       last_external_status: "waiting_for_user_input",
       updated_at: expect.any(String)
     });

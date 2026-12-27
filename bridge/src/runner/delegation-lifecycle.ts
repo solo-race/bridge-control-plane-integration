@@ -20,7 +20,7 @@ import {
   controlPlaneStateSummary,
   lifecycleEvidenceInvalid
 } from "./delegation-observation.js";
-import { pendingInteractionProjectionInvalid, projectWaitingForUserInput } from "./delegation-interactions.js";
+import { projectWaitingForUserInput } from "./delegation-interactions.js";
 import { STOP_INTENT_STATUS, loadStopIntent } from "./delegation-recovery.js";
 
 type MappedObservation = {
@@ -92,8 +92,13 @@ export async function mapObservedOperation(
       }
       return { observed };
     case "waiting_for_approval":
-      throw pendingInteractionProjectionInvalid("unsupported_type");
+      // An approval is observable and interruptible, never a question that
+      // Bridge can project or answer on behalf of an operator.
+      return { observed };
     case "waiting_for_user_input": {
+      if (observed.status.status !== "awaiting_input" && await loadStopIntent(consumer, observed.repoId, observed.runId)) {
+        return { observed };
+      }
       const mapped = await projectWaitingForUserInput(consumer, observed, adapter);
       return { observed: mapped, stopReason: "awaiting_input" };
     }

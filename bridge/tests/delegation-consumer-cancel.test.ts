@@ -43,6 +43,55 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer stop delivery", () => {
+  test("does not move a bound cancellation onto a different operation", async () => {
+    const fixture = await createFixture({ statusSequence: ["running"], pollRecommended: false });
+    const runId = runIdFor("bound", "wrong-operation");
+    const consumer = await prepareBoundRun(fixture, runId);
+    await new CancelIntentStore(fixture.root).requestCancel({
+      repoId: REPO_ID, runId, operationId: "another-operation", reason: "cancel_requested"
+    });
+    const polled = await consumer.pollSubmitted({ repoId: REPO_ID, runId });
+    expect(polled.warnings).toContain(CANCEL_UNRESOLVED_WARNING);
+    expect(polled.status.status).toBe("running");
+    expect(await interruptCalls(fixture)).toEqual([]);
+    expect(await readIntent(fixture.root, runId)).toMatchObject({ state: "unresolved", interrupt_attempts: 0 });
+  });
+
+  test.each(["waiting_for_approval", "waiting_for_user_input", "running"])(
+    "delivers a cancellation before a %s no-poll boundary, without answering", async (status) => {
+      const fixture = await createFixture({ statusSequence: [status], pollRecommended: false });
+      const runId = runIdFor("bound", status);
+      const consumer = await prepareBoundRun(fixture, runId);
+      await recordStopIntent(fixture, runId, "cancel_requested");
+      const polled = await consumer.pollSubmitted({ repoId: REPO_ID, runId });
+      expect(polled.stopReason).toBe("poll_not_recommended");
+      expect(polled.status.status).toBe("running");
+      expect((await fixture.controlPlane.readCalls()).map(({ name }) => name).slice(-2))
+        .toEqual(["codex_get_operation_status", "codex_interrupt_turn"]);
+      expect(await readIntent(fixture.root, runId)).toMatchObject({ state: "acked", interrupt_attempts: 1 });
+      expect(await new DelegationInteractionStore(fixture.root).readQuestion(REPO_ID, runId, 1)).toBeUndefined();
+    }
+  );
+
+  test("a new stop during a long poll wakes the owner to recheck identity and interrupt", async () => {
+    const fixture = await createFixture({
+      statusSequence: ["running", "waiting_for_approval", "interrupted"], recommendedPollAfterSeconds: 60
+    });
+    const runId = runIdFor("bound", "while-idle");
+    const consumer = await prepareBoundRun(fixture, runId);
+    let requested = false;
+    const polled = await consumer.pollSubmitted({ repoId: REPO_ID, runId }, {
+      onIdle: async () => {
+        if (!requested) await recordStopIntent(fixture, runId, "cancel_requested");
+        requested = true;
+      }
+    });
+    expect(polled.status.status).toBe("canceled");
+    expect((await fixture.controlPlane.readCalls()).map(({ name }) => name).slice(-4)).toEqual([
+      "codex_get_operation_status", "codex_get_operation_status", "codex_interrupt_turn", "codex_get_operation_status"
+    ]);
+  }, 15_000);
+
   test.each([
     ["cancel_requested", "canceled"],
     ["runtime_budget_exhausted", "timed_out"]

@@ -108,14 +108,17 @@ describe("DelegationConsumer lifecycle mapping", () => {
   });
 
   test.each(["observeAndMapSubmitted", "reconcileSubmission"] as const)(
-    "%s records upstream approval waits but fails closed without publishing a question", async (method) => {
+    "%s observes approval waits, but explicit question projection still fails closed", async (method) => {
     const fixture = await createFixture("operation-status-waiting_for_approval");
     const runId = runIdFor("waiting", "waiting_for_approval");
     const prepared = await prepareSubmitted(fixture, runId);
     const beforeLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
     const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
 
-    await expect(prepared.consumer[method]({ repoId: "fixture", runId })).rejects.toMatchObject({
+    await expect(prepared.consumer[method]({ repoId: "fixture", runId })).resolves.toMatchObject({
+      operation: { status: "waiting_for_approval" }, status: { status: "running" }
+    });
+    await expect(prepared.consumer.projectPendingInteractions({ repoId: "fixture", runId })).rejects.toMatchObject({
       diagnostics: { category: "question_projection", reason: "unsupported_type" }
     });
 

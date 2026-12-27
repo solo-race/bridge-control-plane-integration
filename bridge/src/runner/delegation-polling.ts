@@ -25,11 +25,6 @@ import {
  */
 export const POLL_IDLE_SLICE_MS = 1_000;
 
-async function delay(milliseconds: number): Promise<void> {
-  if (milliseconds <= 0) return;
-  await new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
-}
-
 /**
  * Wait for an upstream polling recommendation in bounded slices, re-running the
  * caller's idle hook between them. A recommendation longer than one slice can
@@ -39,7 +34,8 @@ async function delay(milliseconds: number): Promise<void> {
 async function waitForRecommendedPoll(
   milliseconds: number,
   signal: AbortSignal,
-  onIdle: (() => Promise<void>) | undefined
+  onIdle: (() => Promise<void>) | undefined,
+  cancelRequested: () => Promise<boolean>
 ): Promise<void> {
   const deadline = Date.now() + milliseconds;
   while (!signal.aborted) {
@@ -48,6 +44,7 @@ async function waitForRecommendedPoll(
     await sleepUntil(Math.min(remainingMs, POLL_IDLE_SLICE_MS), signal);
     if (signal.aborted) return;
     await onIdle?.();
+    if (Date.now() < deadline && await cancelRequested()) return;
   }
 }
 
@@ -58,6 +55,7 @@ export async function pollSubmitted(
 ): Promise<PolledDelegationRun> {
   const context = await consumer.resolveSubmittedObservation(input);
   const adapter = consumer.createAdapter(context);
+  const signal = options.signal ?? new AbortController().signal;
   let observations = 0;
   let status = context.status;
   /** Bounded code for observed guidance the runner records but never executes. */
@@ -101,13 +99,10 @@ export async function pollSubmitted(
         return finish(mapped.stopReason);
       }
 
-      if (options.signal?.aborted) {
+      if (signal.aborted) {
         return finish("stop_requested");
       }
       const remainingMs = await consumer.remainingRuntimeMs(context.selected, status);
-      if (!operation.pollRecommended && remainingMs !== 0) {
-        return finish("poll_not_recommended");
-      }
       if (remainingMs === 0 && await loadStopIntent(consumer, context.selected.repoId, context.selected.runId) === undefined) {
         await requestRuntimeStop(consumer, context.selected, context.binding.operationId);
       }
@@ -120,26 +115,28 @@ export async function pollSubmitted(
       if (remainingMs === 0 && (attemptedStopIntent?.state !== "requested" || !operation.pollRecommended)) {
         return finish("runtime_budget_exhausted");
       }
-      const recommendedDelayMs = operation.recommendedPollAfterSeconds * 1_000;
-      const delayMs = remainingMs === null || remainingMs === 0
-        ? recommendedDelayMs
-        : Math.min(recommendedDelayMs, remainingMs);
+      if (!operation.pollRecommended) return finish("poll_not_recommended");
+      // An interrupt changes what we're waiting for. Check for confirmation
+      // promptly, but never resubmit an acknowledged request.
+      const delayMs = Math.min(
+        operation.recommendedPollAfterSeconds * 1_000,
+        attemptedStopIntent && attemptedStopIntent.state !== "unresolved" ? POLL_IDLE_SLICE_MS : Infinity,
+        remainingMs || Infinity
+      );
       // The durable runtime checkpoint and lease liveness both run before the
       // wait: a long recommendation must neither lose the runtime it already
       // consumed nor starve the caller's heartbeat.
       await consumer.accrueRuntimeCharge(context.selected, status);
       await options.onIdle?.();
-      if (options.signal?.aborted) {
+      if (signal.aborted) {
         return finish("stop_requested");
       }
       if (delayMs > 0) {
-        if (options.signal === undefined) {
-          await delay(delayMs);
-        } else {
-          await waitForRecommendedPoll(delayMs, options.signal, options.onIdle);
-        }
+        await waitForRecommendedPoll(delayMs, signal, options.onIdle, async () =>
+          (await loadStopIntent(consumer, input.repoId, input.runId))?.state === "requested"
+        );
       }
-      if (options.signal?.aborted) {
+      if (signal.aborted) {
         return finish("stop_requested");
       }
     }
