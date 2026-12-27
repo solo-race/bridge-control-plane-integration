@@ -142,8 +142,15 @@ function attach_recommendations(response: Payload): void {
 export class OperationStatus {
   constructor(readonly ctx: ToolService) {}
 
-  codex_get_turn_status(args: Payload): Payload {
-    return turn_status_with_history_text(this.ctx, args)[0];
+  codex_get_turn_status(args: Payload, generation?: number | null): Payload {
+    try {
+      return turn_status_with_history_text(this.ctx, args, generation)[0];
+    } catch (error) {
+      // A peer can commit the same history while an interrupt is reading it.
+      // Re-read the pinned attempt once, never retry the interrupt itself.
+      if (generation == null || !(error instanceof CodexMcpError) || error.code !== "CODEX_STATE_BUSY") throw error;
+      return turn_status_with_history_text(this.ctx, args, generation)[0];
+    }
   }
 
   codex_get_operation_status(args: Payload): Payload {

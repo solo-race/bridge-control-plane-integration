@@ -258,9 +258,11 @@ it("reports an interrupted turn to a queued client even when the interrupt ACK m
 
 it.each([
   ["empty", "failed", null], ["tool", "completed", "tool"], ["history", "completed", "assistant"],
+  ["concurrent history", "completed", "assistant"],
 ])("preserves %s completion evidence when an interrupt loses its ACK", async (kind, expected, source) => {
   const { operation_id, worker, status, client, storage } = await dispatch(`interrupt ${kind === "tool" ? "tool" : "empty"} completion`);
-  if (kind === "history") {
+  let peerResult;
+  if (source === "assistant") {
     const { thread_id, turn_id, cwd } = storage.get_operation(operation_id)!;
     const dir = join(client.config.kb_history_projects_root, "Project", "threads", thread_id);
     mkdirSync(dir, { recursive: true });
@@ -271,9 +273,21 @@ it.each([
       timestamps: { created_at_utc: now, updated_at_utc: now, completed_at_utc: now },
       messages: [{ sequence: 1, role: "assistant", text: "report from the same attempt" }],
     }));
+    if (kind === "concurrent history") {
+      const files = worker.service.catalog.kb_history;
+      const read = files.parse_thread_dir.bind(files);
+      vi.spyOn(files, "parse_thread_dir").mockImplementationOnce((...args) => {
+        const snapshot = read(...args);
+        peerResult = client.operations.codex_get_turn_status({ turn_id, thread_id });
+        return snapshot;
+      });
+    }
   }
   const { commandId } = await client.call("codex_interrupt_turn", { operation_id, timeout_seconds: 1 });
   await worker.process_worker_commands();
+  if (kind === "concurrent history") expect(peerResult).toMatchObject({
+    status: "completed", finalMessage: "report from the same attempt",
+  });
   const terminal = status();
   const error = kind === "empty" ? { lastError: "no_session_result" } : {};
   expect(terminal).toMatchObject({

@@ -290,7 +290,7 @@ export class ThreadLifecycleService {
         if (!OPERATION_TERMINAL_STATUSES.has(storage.get_tracked_turn(turn_id)?.status)) throw error;
       }
     }
-    const turnStatus = this.ctx.operations.codex_get_turn_status({ turn_id, thread_id });
+    const turnStatus = this.ctx.operations.codex_get_turn_status({ turn_id, thread_id }, turn.process_generation);
     const terminalConfirmed = turnStatus.terminalEvidence?.trusted === true;
     const interrupted = terminalConfirmed && turnStatus.status === "interrupted";
     if (operation) this.ctx.operations.reconcile_operation_with_turn(operation, turnStatus);
@@ -376,7 +376,7 @@ export class ThreadLifecycleService {
       if (target && row.status === "completed") {
         const turn = this.ctx.operations.codex_get_turn_status({
           thread_id: row.thread_id, turn_id: row.turn_id, progress_events: 0,
-        });
+        }, row.process_generation);
         const current = this.resolve_interrupt_target(args);
         if (!turn.terminalEvidence?.trusted || current.turnId !== row.turn_id || current.threadId !== row.thread_id
           || this.ctx.storage.get_tracked_turn(row.turn_id)?.process_generation !== row.process_generation) return null;
