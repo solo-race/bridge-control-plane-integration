@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { findSecretValues, redactSecretValues } from "../policies/secret-patterns.js";
+import { findSecretValues, hasSecretValue, redactSecretValues } from "../policies/secret-patterns.js";
 
 export class SecretScanner {
   hasSecretValue(text: string): boolean {
-    return findSecretValues(text).length > 0;
+    return hasSecretValue(text);
   }
 
   hasNewSecretValue(oldText: string, nextText: string): boolean {

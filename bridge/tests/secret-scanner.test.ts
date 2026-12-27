@@ -46,6 +46,19 @@ describe("credential detection and redaction", () => {
     expect(redactResultText(input)).toBe(expected);
   });
 
+  test.each(["MY-CUSTOM-API-KEY", "MY_APP_ACCESS_TOKEN", "app-authToken", "APP_SECRET", "DB__PASSWORD"])(
+    "retains the entire %s label when scanning a large hyphenated line", (label) => {
+      const prefix = "1-".repeat(32_768);
+      const value = `${prefix}${label}=fixture-value`;
+      expect(scanner.hasSecretValue(value)).toBe(true);
+      expect(scanner.redact(value)).toBe(`${prefix}${label}=[REDACTED_SECRET]`);
+    }
+  );
+
+  test("handles long underscore-delimited file contents without recursive backtracking", () => {
+    expect(scanner.hasSecretValue("a_".repeat(4 * 1024 * 1024) + "color=blue")).toBe(false);
+  });
+
   test("redacts bearer values and complete private key blocks", () => {
     const input = [
       `Authorization: Bearer ${fakeBearer}`,
