@@ -39,7 +39,7 @@ type ControlPlaneUpdateMutexHandle = {
 
 type ControlPlaneMutableFields = Pick<
   AgentRunnerControlPlaneState,
-  "operation_id" | "project_id" | "pi_cwd_submission" | "last_external_status" | "projection" | "resume_thread_id" | "thread_name"
+  "operation_id" | "project_id" | "pi_cwd_submission" | "last_external_status" | "observation" | "projection" | "resume_thread_id" | "thread_name"
 >;
 
 export type ControlPlaneStateCreateInput = Partial<ControlPlaneMutableFields> & {
@@ -148,7 +148,7 @@ export class ControlPlaneStateStore {
       assertUpdateIdentity(input, current);
       const next = AgentRunnerControlPlaneStateSchema.parse({
         ...current,
-        ...pickMutableFields(input),
+        ...pickMutableFields(input, current),
         updated_at: this.nextTimestamp(current.updated_at)
       });
       assertMonotonicBinding(current, next);
@@ -191,7 +191,7 @@ export class ControlPlaneStateStore {
       assertUpdateIdentity(input, current);
       const next = AgentRunnerControlPlaneStateSchema.parse({
         ...current,
-        ...pickMutableFields(input),
+        ...pickMutableFields(input, current),
         updated_at: this.nextTimestamp(current.updated_at)
       });
       assertSubmissionBindingTransition(current, next);
@@ -232,6 +232,7 @@ export class ControlPlaneStateStore {
       project_id: input.project_id ?? null,
       ...(input.pi_cwd_submission ? { pi_cwd_submission: true } : {}),
       last_external_status: input.last_external_status ?? null,
+      ...(input.observation === undefined ? {} : { observation: input.observation, observation_revision: 1 }),
       ...(input.projection === undefined ? {} : { projection: input.projection }),
       created_at: createdAt,
       updated_at: updatedAt
@@ -720,12 +721,16 @@ function sameProjection(
     && JSON.stringify(previous.questions) === JSON.stringify(next.questions);
 }
 
-function pickMutableFields(input: ControlPlaneStateUpdateInput): Partial<ControlPlaneMutableFields> {
+function pickMutableFields(input: ControlPlaneStateUpdateInput, current: AgentRunnerControlPlaneState) {
   return {
     ...(input.operation_id === undefined ? {} : { operation_id: input.operation_id }),
     ...(input.project_id === undefined ? {} : { project_id: input.project_id }),
     ...(input.pi_cwd_submission === undefined ? {} : { pi_cwd_submission: input.pi_cwd_submission }),
     ...(input.last_external_status === undefined ? {} : { last_external_status: input.last_external_status }),
+    ...(input.observation === undefined ? {} : {
+      observation: input.observation,
+      observation_revision: (current.observation_revision ?? 0) + 1
+    }),
     ...(input.projection === undefined ? {} : { projection: input.projection }),
     ...(input.resume_thread_id === undefined ? {} : { resume_thread_id: input.resume_thread_id }),
     ...(input.thread_name === undefined ? {} : { thread_name: input.thread_name })
@@ -750,6 +755,7 @@ const CREATE_FIELDS = new Set([
   "project_id",
   "pi_cwd_submission",
   "last_external_status",
+  "observation",
   "projection",
   "created_at",
   "updated_at"
@@ -769,6 +775,7 @@ const UPDATE_FIELDS = new Set([
   "project_id",
   "pi_cwd_submission",
   "last_external_status",
+  "observation",
   "projection",
   "created_at",
   "updated_at"

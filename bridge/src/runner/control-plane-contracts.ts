@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { findSecretValues } from "../policies/secret-patterns.js";
 
 export const ControlPlaneRunnerSchema = z.enum(["codex_app_server", "pi_rpc"]);
 export type ControlPlaneRunner = z.infer<typeof ControlPlaneRunnerSchema>;
@@ -106,6 +107,56 @@ export const ControlPlaneOperationStatusValueSchema = z.enum([
   "unknown_after_app_server_exit"
 ]);
 
+// Plane status-v2 reports UTC timestamps with microsecond precision and an
+// explicit offset. Project the named observations only, never an arbitrary
+// turn payload (which can include prompts, commands and private identities).
+const ObservationTime = z.string().max(64).datetime({ offset: true }).nullish();
+const ObservationCode = z.string().max(200).regex(/^[a-zA-Z][a-zA-Z0-9_./-]*$/)
+  .refine((value) => findSecretValues(value).length === 0).nullish();
+const TimestampCorrection = { timestampCorrected: z.boolean().optional() };
+
+export const ControlPlaneObservationSchema = z.object({
+  executionObservation: z.object({
+    state: z.enum(["not_started", "current", "unknown", "terminal"]),
+    recordedStatus: ControlPlaneOperationStatusValueSchema.optional(),
+    currentStatus: ControlPlaneOperationStatusValueSchema.nullish(),
+    lastObservedAt: ObservationTime,
+    lastProgressAt: ObservationTime,
+    method: ObservationCode,
+    stage: ObservationCode,
+    process: z.object({
+      state: z.enum(["running", "unknown", "exited"]),
+      exitCode: z.number().int().nullish(),
+      signal: ObservationCode,
+      exitedAt: ObservationTime,
+      ...TimestampCorrection
+    }).optional(),
+    connection: z.enum(["connected", "disconnected", "unresponsive", "unknown"]).optional(),
+    reason: ObservationCode,
+    reasonAt: ObservationTime,
+    recoveryAction: ObservationCode,
+    ...TimestampCorrection
+  }).nullish(),
+  reconciliationState: z.object({
+    trustedTerminal: z.boolean(),
+    terminalEvidenceSource: ObservationCode,
+    terminalEvidenceRecovered: z.boolean().optional(),
+    terminalEventAt: ObservationTime,
+    statusCorrected: z.boolean().optional(),
+    ...TimestampCorrection
+  }).nullish(),
+  interruptState: z.object({
+    requestedAt: ObservationTime,
+    acknowledgedAt: ObservationTime,
+    confirmedAt: ObservationTime,
+    rejectedAt: ObservationTime,
+    unconfirmedAt: ObservationTime,
+    ...TimestampCorrection
+  }).nullish()
+});
+
+export type ControlPlaneObservation = z.infer<typeof ControlPlaneObservationSchema>;
+
 const QueueStateSchema = z.object({
   queueStatus: z.string().min(1).max(100),
   queuedReason: z.string().max(200).nullable().optional(),
@@ -146,6 +197,7 @@ const ControlPlaneOperationFieldsSchema = z.object({
   turn_id: OptionalTurnIdAliasSchema,
   workflowId: NullableIdSchema,
   queueState: QueueStateSchema.optional(),
+  ...ControlPlaneObservationSchema.shape,
   runnerState: z.object({ promptDisposition: z.string().min(1).max(100).optional() }).optional(),
   nextRecommendedAction: z.string().min(1).max(200),
   recommendedPollAfterSeconds: z.number().int().nonnegative().max(86_400),
@@ -191,11 +243,20 @@ const projectControlPlaneOperation = (value: z.output<typeof ControlPlaneOperati
   turnId: value.turnId ?? (typeof value.turn_id === "string" ? value.turn_id : null),
   workflowId: value.workflowId,
   ...(value.queueState === undefined ? {} : { queueState: value.queueState }),
+  ...controlPlaneObservation(value),
   ...(value.runnerState === undefined ? {} : { runnerState: value.runnerState }),
   nextRecommendedAction: value.nextRecommendedAction,
   recommendedPollAfterSeconds: value.recommendedPollAfterSeconds,
   pollRecommended: value.pollRecommended
 });
+
+export function controlPlaneObservation(value: ControlPlaneObservation): ControlPlaneObservation {
+  return {
+    ...(value.executionObservation === undefined ? {} : { executionObservation: value.executionObservation }),
+    ...(value.reconciliationState === undefined ? {} : { reconciliationState: value.reconciliationState }),
+    ...(value.interruptState === undefined ? {} : { interruptState: value.interruptState })
+  };
+}
 
 export const ControlPlaneOperationResponseSchema = ControlPlaneOperationFieldsSchema.safeExtend({
   steerState: SteerTargetStateSchema.optional()
