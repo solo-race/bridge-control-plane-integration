@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
 import { CodexReviewAttestationV2Schema } from "../src/contracts/codex-review-attestation.contract.js";
+import { CodexReviewResultSchema } from "../src/contracts/codex-task.contract.js";
+import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
 import { CodexReviewAttestationService } from "../src/services/codex-review-attestation-service.js";
 import { codexReviewAttestationAnySha256 } from "../src/services/codex-review-state.js";
 import { CodexResultService } from "../src/services/codex-result-service.js";
@@ -14,6 +16,7 @@ import { GitService } from "../src/services/git-service.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { WritePolicy } from "../src/services/write-policy.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
+import { productTaskInput } from "./fixtures/delegation-v3-fixtures.js";
 import { writeQueuedV3Run, writeV3Result } from "./fixtures/delegation-v3-run-fixture.js";
 
 const execFileAsync = promisify(execFile);
@@ -22,6 +25,29 @@ const TECHNICAL_RUN = "2026-07-19T130100Z-review-attestation-technical";
 const REVIEWED_AT = new Date("2026-07-19T13:10:00.000Z");
 
 describe("RNV-03B review attestation", () => {
+  test("can reject an opted-in product task without PACs or connected-change reasons", async () => {
+    const { root } = await attestationFixture();
+    const task = productTaskInput();
+    const input = { repo_id: "fixture", run_id: PRODUCT_RUN };
+    await new DelegationV3TaskService(root, new PathSandbox(root),
+      new WritePolicy({ enabled: true, allowed_globs: [".chatgpt/codex-runs/**"] })).write({
+      ...task, ...input, validation: undefined, technical_acceptance_criteria: [],
+      product_alignment: { ...task.product_alignment, product_acceptance_criteria: [] }
+    });
+    await writeFile(join(root, "src/app.ts"), "export const changed = true;\n");
+    await writeV3Result(root, PRODUCT_RUN, {
+      changed_files: ["src/app.ts"], connected_changes: [{ paths: ["src/app.ts"], category: "other", reason: "" }]
+    });
+    const review = CodexReviewResultSchema.parse(await reviewService(root).review(input));
+    expect(review.codex_result?.connected_changes).toEqual([{ path: "src/app.ts", reason: "" }]);
+    if (review.review_state.status !== "available") throw new Error("Expected review state.");
+    const verdict = await writeService(root).write({
+      ...input, expected_review_state_sha256: review.review_state.state_sha256,
+      product_verdict: "failed", rationale: "The operator cannot see the outcome."
+    });
+    expect(verdict.product_verdict).toBe("failed");
+  });
+
   test("writes a product PASS bound to the exact review state and reads it back as valid", async () => {
     const fixture = await attestationFixture();
     const manifest = await productRun(fixture.root, PRODUCT_RUN);

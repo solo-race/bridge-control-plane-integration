@@ -358,7 +358,10 @@ export class CodexResultService {
       git_review: { ...safeGitReview, next_tool_payloads: {} },
       next_tool_payloads: nextToolPayloads,
       next_steps: suppressHappyPath ? [
-        `Technical readiness is ${technicalReadiness.status}; inspect its deterministic checks together with scope, TAC, and Git evidence.`,
+        `Technical readiness is ${technicalReadiness.status}; inspect its deterministic checks together with scope, tests and Git evidence.`,
+        ...(observed && manifest.task.technical_acceptance_criteria.length
+          ? ["Review the optional technical criteria in the prompt against the actual changes. They are not automatically verified."]
+          : []),
         reviewAttestation.status === "valid"
           ? `State-bound review attestation is valid with verdict ${reviewAttestation.verdict}; run repo_ship_review with the provided payload for final gate, semantic, validation, and Git readiness.`
           : productReview.requirement === "required"

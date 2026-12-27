@@ -125,6 +125,7 @@ export function correlateTechnicalAcceptance(
 ): AcceptanceEvidence {
   if (!manifest || manifest.schema_version === 1) return emptyAcceptanceEvidence(false);
   if (manifest.schema_version === 3) {
+    if (manifest.result_mode && !manifest.task.technical_acceptance_criteria.length) return emptyAcceptanceEvidence(false);
     return correlateAcceptance(
       manifest.task.technical_acceptance_criteria.map(({ id }) => id),
       result.technical_acceptance_results,
@@ -146,6 +147,7 @@ export function correlateProductAcceptance(
     !manifest
     || manifest.schema_version !== 3
     || !("product_alignment" in manifest.task)
+    || (manifest.result_mode && !manifest.task.product_alignment.product_acceptance_criteria.length)
   ) {
     return emptyProductAcceptanceEvidence(false);
   }
@@ -170,6 +172,7 @@ export function correlateCodexAcceptance(
         : []),
       ...manifest.task.technical_acceptance_criteria.map(({ id }) => id)
     ];
+    if (manifest.result_mode && !expectedIds.length) return emptyAcceptanceEvidence(false);
     return correlateAcceptance(expectedIds, result.acceptance_results, true);
   }
   return correlateAcceptance(

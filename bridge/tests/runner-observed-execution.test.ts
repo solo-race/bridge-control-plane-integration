@@ -26,7 +26,7 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-async function setup(scenario: string, runner: "pi_rpc" | "codex_app_server" = "codex_app_server") {
+async function setup(scenario: string, runner: "pi_rpc" | "codex_app_server" = "codex_app_server", criteria?: string[]) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "runner-receipt-")));
   dirs.push(directory);
   const root = join(directory, "repo");
@@ -52,6 +52,7 @@ async function setup(scenario: string, runner: "pi_rpc" | "codex_app_server" = "
   const sandbox = new PathSandbox(root);
   const task = await new DelegationV3TaskService(root, sandbox, new WritePolicy(writes)).write({
     repo_id: "fixture", prompt: "请修改项目，然后用自然语言报告。", authorization_scope: ["src/**"],
+    technical_acceptance_criteria: criteria,
     runner: { mode: "queued", requested_runner: runner }
   });
   const runId = task.run_id;
@@ -164,6 +165,8 @@ test("review and Git gate use only the runner's bound result, including the inde
   const reviewed = await review();
   expect(reviewed).toMatchObject({
     result_found: true, scope_evidence: { attributed_paths: ["src/app.ts"] },
+    acceptance_evidence: { binding_available: false, all_passed: false },
+    technical_acceptance_evidence: { binding_available: false, all_passed: false },
     review_state: { status: "available", result_sha256: status.execution!.result_sha256 },
     technical_readiness: { status: "passed", checks: { connected_changes: "not_applicable", technical_acceptance: "not_applicable" } }
   });
@@ -201,6 +204,24 @@ test("review and Git gate use only the runner's bound result, including the inde
     technical_readiness: { checks: { baseline: "failed" } }, review_loop: { status: "blocked" },
     warnings: expect.arrayContaining(["CODEX_BASELINE_HEAD_MISMATCH"])
   });
+}, 30_000);
+
+test("optional technical criteria do not require model assertions or count as automatically verified", async () => {
+  const { root, sandbox, input, run, policy } = await setup("valid", "codex_app_server", ["Report the outcome clearly."]);
+  await run();
+  const gitReview = new GitReviewService(root);
+  const review = await new CodexResultService(sandbox, gitReview, root).review(input);
+  expect(review).toMatchObject({
+    outcomes: { execution: "completed", tests: "not_observed", user_acceptance: "pending" },
+    technical_readiness: { checks: { technical_acceptance: "unavailable" } },
+    technical_acceptance_evidence: { missing_ids: ["TAC-1"], all_passed: false }
+  });
+  if (review.review_state.status !== "available") throw new Error("Expected review state.");
+  const result = await new CodexReviewAttestationService(root, sandbox, gitReview, policy).write({
+    ...input, expected_review_state_sha256: review.review_state.state_sha256,
+    product_verdict: "not_applicable", rationale: "Reviewed the task and Git evidence separately."
+  });
+  expect(result.review_requirement).toBe("technical_only");
 }, 30_000);
 
 test("only an explicit local decision records user acceptance and it expires with the reviewed state", async () => {

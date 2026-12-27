@@ -77,6 +77,14 @@ export function evaluateCodexTechnicalReadiness(input: {
   const validationRequested = input.manifest.schema_version === 3
     ? Boolean(input.manifest.task.validation)
     : Boolean(input.manifest.validation);
+  // Free-text criteria are review prompts, not assertions a runner can
+  // establish from an exit code. Keep the requested validation gate separate.
+  const technicalAcceptance = input.manifest.schema_version === 3
+    && !input.manifest.task.technical_acceptance_criteria.length
+    ? "not_applicable"
+    : input.manifest.schema_version === 3 && input.manifest.result_mode
+      ? "unavailable"
+      : technicalAcceptanceStatus(input.technicalAcceptance, input.resultFound);
   const checks: CodexTechnicalReadiness["checks"] = {
     integrity: input.integrity.manifest_bound ? "passed" : "failed",
     baseline: !input.resultFound ? "incomplete" : input.baselineVerified ? "passed" : "failed",
@@ -100,8 +108,7 @@ export function evaluateCodexTechnicalReadiness(input: {
     // Optional explanatory metadata is not a substitute for observed scope.
     connected_changes: input.manifest.schema_version === 3 && input.resultFound && input.connectedChangesComplete
       ? "passed" : "not_applicable",
-    technical_acceptance: input.manifest.schema_version === 3 && !input.manifest.task.technical_acceptance_criteria.length
-      ? "not_applicable" : technicalAcceptanceStatus(input.technicalAcceptance, input.resultFound),
+    technical_acceptance: technicalAcceptance,
     validation: validationStatus(validationRequested, input.gitReview)
   };
   const blockingReasons = reasonCodes(checks, "failed");

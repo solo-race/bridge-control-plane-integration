@@ -35,7 +35,8 @@ export function parseStructuredCodexResult(
         acceptance_results: [...productAcceptance, ...technicalAcceptance],
         product_acceptance_results: productAcceptance,
         technical_acceptance_results: technicalAcceptance,
-        connected_changes: parsed.connected_changes,
+        connected_changes: parsed.connected_changes.flatMap((entry) => "path" in entry
+          ? [entry] : entry.paths.map((path) => ({ path, reason: entry.reason }))),
         scope_extension_required: parsed.scope_extension_required,
         blockers: parsed.blockers,
         followups: parsed.followups,

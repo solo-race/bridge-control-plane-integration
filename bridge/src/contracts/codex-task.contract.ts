@@ -302,7 +302,7 @@ export const CodexProductEvidencePackSchema = z.discriminatedUnion("status", [
     changed_paths: z.array(CodexRepoPathSchema).max(MAX_LIST_ITEMS),
     connected_changes: z.array(z.object({
       path: CodexRepoPathSchema,
-      reason: ShortTextSchema
+      reason: ShortTextSchema.or(z.literal(""))
     }).strict()).max(MAX_LIST_ITEMS),
     diff_signals: z.array(ProductEvidenceDiffSignalSchema).max(50),
     lineage: z.object({

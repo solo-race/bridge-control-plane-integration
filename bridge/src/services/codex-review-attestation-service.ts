@@ -188,7 +188,7 @@ export class CodexReviewAttestationService {
         failed_ids: failed.map(({ criterion_id }) => criterion_id)
       });
     }
-    if (input.product_verdict === "failed" && failed.length === 0) {
+    if (input.product_verdict === "failed" && expectedIds.length > 0 && failed.length === 0) {
       throw reviewError("CODEX_REVIEW_EVIDENCE_INVALID", "Failed product verdict requires at least one failed PAC verdict.");
     }
   }
