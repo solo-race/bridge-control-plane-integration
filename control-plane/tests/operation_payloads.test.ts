@@ -5,7 +5,7 @@ import {
   is_sqlite_busy_exception, mark_recovered_terminal_evidence, merge_turn_messages, operation_client_request_id,
   operation_next_action, operation_poll_after, operation_reconciliation_state, operation_request_from_row,
   operation_request_payload, operation_review_start_attempted, operation_row_to_tool, operation_tool_args,
-  plan_row_to_tool, review_start_error_is_ambiguous, review_target_from_args, review_target_label,
+  plan_row_to_tool, review_target_from_args, review_target_label,
   review_turn_initial_status, stable_mtime_ns, terminal_evidence_from_status,
   turn_status_has_trusted_terminal_evidence, turn_status_with_final_message,
 } from "../src/operation_payloads.js";
@@ -138,7 +138,7 @@ describe("durable request projections", () => {
   });
 });
 
-test("review compatibility handles both nested and legacy IDs, target labels and transport failures", () => {
+test("review compatibility handles both nested and legacy IDs, target labels and receipt statuses", () => {
   expect(extract_review_thread_id({ review_thread_id: "new", threadId: "source" })).toBe("new");
   for (const result of [
     { reviewTurnId: "id" }, { review_turn_id: "id" }, { reviewTurn: { turnId: "id" } },
@@ -152,8 +152,7 @@ test("review compatibility handles both nested and legacy IDs, target labels and
   expect(review_target_from_args({ target_type: "base_branch", base_branch: "main" })).toEqual({ type: "baseBranch", branch: "main" });
   expect(() => review_target_from_args({ target_type: "custom", instructions: " " })).toThrow("instructions");
   expect(() => review_target_from_args({ target_type: "invalid" })).toThrow("Unsupported review");
-  expect(review_start_error_is_ambiguous(new Error("stdout closed"))).toBe(true);
-  expect(review_start_error_is_ambiguous(new Error("invalid argument"))).toBe(false);
+  expect(review_turn_initial_status({ status: { type: "interrupted" } })).toBe("interrupted");
 });
 
 test("plans are classified before display truncation and cache mtimes retain submillisecond precision", () => {

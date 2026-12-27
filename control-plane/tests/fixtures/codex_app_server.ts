@@ -66,6 +66,16 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply({ text: "Σ".repeat(150_000) }); break;
     }
     case "thread/start": reply({ thread: { id: "thread" }, params }); break;
+    case "review/start": {
+      if (params.target.instructions === "hold review receipt") {
+        const receipt = { reviewThreadId: "detached", turn: { id: "review-turn", status: "completed",
+          items: [{ type: "agentMessage", text: "No findings." }] } };
+        lateReceipt = () => reply(receipt);
+      } else if (params.target.instructions === "reject review") {
+        emit({ id, error: { code: -32602, message: "invalid review target" } });
+      } else reply({ method, params, turn: { id: "review" } });
+      break;
+    }
     case "release/receipt": lateReceipt?.(); reply(); break;
     case "release/probe": lateProbe?.(); reply(); break;
     case "finish": finish("late completion"); reply(); break;

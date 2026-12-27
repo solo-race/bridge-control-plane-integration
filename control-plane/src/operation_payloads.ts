@@ -292,7 +292,7 @@ export function review_target_from_args(args: Payload): Payload {
 }
 
 export function review_turn_initial_status(turn: Payload | null): string {
-  const status = turn_status_with_final_message(turn?.status);
+  const status = turn_status_with_final_message(turn?.status?.type ?? turn?.status);
   if (["completed", "complete", "done"].includes(status)) return "completed";
   if (["failed", "error"].includes(status)) return "failed";
   return ["interrupted", "cancelled", "canceled", "aborted"].includes(status) ? status : "running";
@@ -312,10 +312,6 @@ export function review_target_label(target: Payload): string {
 
 export function operation_review_start_attempted(operation: Payload): boolean {
   return hasValue(operation_request_from_row(operation)._review_start_attempted);
-}
-
-export function review_start_error_is_ambiguous(exc: unknown): boolean {
-  return /timeout|timed out|stdout closed|connection|cancelled|canceled/i.test(String(exc));
 }
 
 export const pending_interaction_summary = interaction_row_to_tool;

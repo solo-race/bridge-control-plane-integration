@@ -58,7 +58,8 @@ export class CodexAppServerClient {
   private disconnected_generation = -1;
 
   constructor(readonly config: ServerConfig, readonly storage: McpStorage,
-    private readonly catalog = new ProjectChatCatalog(config, storage)) {
+    private readonly catalog = new ProjectChatCatalog(config, storage),
+    private readonly late_review?: (operation_id: string, response: Payload) => void) {
     this.tracker = new TurnTracker(storage, config, () => this.process ? this.process_generation : null);
     this.interactions = new PendingInteractionManager(storage);
   }
@@ -435,6 +436,10 @@ export class CodexAppServerClient {
       if (!row) return;
       const { operation_id, thread_id, chat_id, cwd, project_id } = row;
       const failed = "error" in reply;
+      if (!failed && row.operation_type === "review_start") {
+        this.late_review?.(operation_id, { ...reply.result, _processGeneration: process_generation, _requestId: reply.id });
+        return;
+      }
       const status = failed ? "failed" : "running";
       const turn_id = reply.result?.turnId || reply.result?.turn?.id;
       if (!failed) {
@@ -445,7 +450,7 @@ export class CodexAppServerClient {
       }
       storage.update_operation(operation_id, {
         status, phase: status, turn_id: failed ? null : turn_id, updated_at, execution_json: null,
-        completed_at: failed ? updated_at : null, last_error: failed ? "Codex rejected turn/start." : null,
+        completed_at: failed ? updated_at : null, last_error: failed ? "Codex rejected " + (row.operation_type === "review_start" ? "review/start." : "turn/start.") : null,
       });
       storage.update_prompt_submission_by_operation(operation_id, { status, turn_id: failed ? null : turn_id, updated_at });
       storage.update_operation_scheduling(operation_id, { queue_status: status, queued_reason: null, updated_at });
@@ -546,10 +551,12 @@ export class CodexAppServerClient {
     return isObject(result) ? result : { cleared: Boolean(result) };
   }
 
-  review_start({ thread_id, target, delivery, timeout_seconds = 60 }: Timed & {
-    thread_id: string; target: Payload; delivery?: string | null;
+  async review_start({ thread_id, target, delivery, timeout_seconds = 60, before_write }: Timed & {
+    thread_id: string; target: Payload; delivery?: string | null; before_write?: TurnOptions["before_write"];
   }) {
-    return this.call("review/start", { threadId: thread_id, target, ...(delivery ? { delivery } : {}) }, timeout_seconds);
+    if (!before_write) await this.start();
+    return as_object(await this.rpc("review/start", { threadId: thread_id, target, ...(delivery ? { delivery } : {}) },
+      timeout_seconds, before_write));
   }
 
   async turn_start(options: TurnOptions): Promise<Payload> {
@@ -581,7 +588,7 @@ export class CodexAppServerClient {
     return result;
   }
 
-  private register_start(options: RegisterTurn, turn?: Payload): void {
+  register_start(options: RegisterTurn, turn?: Payload): void {
     // A response and its first approval can arrive in the same read.
     const current = this.storage.get_tracked_turn(options.turn_id);
     if (turn && ((turn.id != null && turn.id !== options.turn_id)

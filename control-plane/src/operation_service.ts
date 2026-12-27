@@ -3,9 +3,7 @@ import { redact_text } from "./diagnostics.js";
 import { CodexMcpError, invalid_argument } from "./errors.js";
 import { execution_json, type ExecutionEvent } from "./execution_observation.js";
 import { get_logger } from "./logging_utils.js";
-import {
-  operation_request_from_row, operation_review_start_attempted, operation_tool_args, review_start_error_is_ambiguous,
-} from "./operation_payloads.js";
+import { operation_request_from_row, operation_review_start_attempted, operation_tool_args } from "./operation_payloads.js";
 import { OperationPrompts } from "./operation_service_prompts.js";
 import { OperationStatus } from "./operation_service_status.js";
 import { submit_task, type SchedulingOptions } from "./operation_service_submission.js";
@@ -145,6 +143,17 @@ export class OperationService extends OperationStatus {
         this.transition(operation_id, "running", { next_attempt_at: null });
         return;
       }
+      if (operation.operation_type === "review_start" && operation_review_start_attempted(operation)) {
+        // Legacy attempts could be startable after losing a review receipt.
+        storage.transaction(() => {
+          const row = storage.get_operation(operation_id);
+          if (row?.lease_owner === lease_owner && OPERATION_STARTABLE_STATUSES.has(row.status)) {
+            storage.hold_uncertain_operation(row, now_iso(), "review_receipt_missing",
+              "No confirmed review/start response; review not retried.");
+          }
+        });
+        return;
+      }
       if (steer_delivery_uncertain(operation)) {
         this.transition(operation_id, "unknown_after_app_server_exit", {
           last_error: UNKNOWN_STEER, completed_at: now_iso(), next_attempt_at: null,
@@ -228,12 +237,6 @@ export class OperationService extends OperationStatus {
         "MCP server restarted after thread/fork attempt before forked thread id was persisted.");
       return;
     }
-    if (kind === "review_start" && payload._review_start_attempted && !operation.turn_id) {
-      this.ctx.reviews.mark_review_start_unknown_after_attempt(operation, {
-        reason: "MCP server restarted after review/start attempt before review turn id was persisted.",
-      });
-      return;
-    }
     signal?.throwIfAborted();
     if (!this.transition(operation_id, "starting_app_server")) return;
     await this.ctx.app();
@@ -300,6 +303,9 @@ export class OperationService extends OperationStatus {
     if (!current.turn_id && current.phase === "recovery_pending") {
       if (error instanceof CodexMcpError && error.details.rpcRejected) {
         this.transition(operation_id, "failed", { last_error: safe, completed_at: now_iso(), execution_json: null });
+      } else if (operation_type === "review_start") {
+        this.ctx.storage.hold_uncertain_operation(current, now_iso(),
+          "review_receipt_missing", "No confirmed review/start response; review not retried. " + safe);
       } else {
         this.ctx.storage.hold_uncertain_operation(current, now_iso(),
           "turn_receipt_missing", "No confirmed turn/start response; prompt not retried. " + safe);
@@ -318,15 +324,6 @@ export class OperationService extends OperationStatus {
       this.transition(operation_id, "unknown_after_app_server_exit", {
         last_error: UNKNOWN_STEER, completed_at: now_iso(), next_attempt_at: null,
       });
-    } else if (operation_type === "review_start" && operation_review_start_attempted(current)) {
-      if (cancelled || review_start_error_is_ambiguous(error)) {
-        this.ctx.reviews.mark_review_start_unknown_after_attempt(current, {
-          reason: cancelled ? "MCP server shut down after review/start attempt before review turn id was persisted."
-            : "Worker lost certainty after review/start attempt: " + safe,
-        });
-      } else {
-        this.transition(operation_id, "failed", { last_error: safe, completed_at: now_iso(), next_attempt_at: null });
-      }
     } else if (operation_type === "fork_thread" && operation_request_from_row(current)._fork_start_attempted && !current.thread_id) {
       this.writes.mark_fork_start_unknown_after_attempt(current, operation_request_from_row(current),
         "Worker lost certainty after thread/fork attempt: " + safe);

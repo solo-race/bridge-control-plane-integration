@@ -214,7 +214,7 @@ it.each([
   ["start_chat", { turn_id: "accepted" }, "running"],
   ["fork_thread", { thread_id: "fork", request_json: "{}" }, "completed"],
   ["fork_thread", { request_json: '{"_fork_start_attempted":true}' }, "unknown_after_app_server_exit"],
-  ["review_start", { request_json: '{"_review_start_attempted":true}' }, "unknown_after_app_server_exit"],
+  ["review_start", { request_json: '{"_review_start_attempted":true}' }, "running"],
 ] as const)("preserves the final %s receipt or ambiguity over the retry limit", (kind, fields, status) => {
   const { service, storage, project_id } = service_fixture({ execution_mode: "worker" });
   const id = "last-attempt";

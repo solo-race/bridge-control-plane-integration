@@ -119,6 +119,39 @@ it("holds an unacknowledged turn/start across recovery and binds only its late R
   expect(storage.list_resource_locks({ operation_id: id })).toEqual([]);
 });
 
+it("holds an unacknowledged review until its matching detached receipt, even across a peer restart", async () => {
+  const { client, storage, worker, makeWorker, join, project_id } = setup({ inherit_permissions: true });
+  const args = { project_id, target_type: "custom", instructions: "hold review receipt",
+    delivery: "detached", timeout_seconds: 1, client_request_id: "one-review" };
+  const { reviewOperationId: id, workflowId } = client.reviews.codex_start_review_workflow(args);
+  const status = () => client.operations.codex_get_operation_status({ operation_id: id });
+  worker.schedule_startable_operations();
+  await join();
+  expect(status()).toMatchObject({
+    status: "running", phase: "recovery_pending", turnId: null, pollRecommended: true,
+    executionObservation: { state: "unknown", currentStatus: null, reason: "review_receipt_missing" },
+    slotState: { claimed: true }, reconciliationState: { trustedTerminal: false },
+  });
+  const peer = makeWorker();
+  peer.schedule_startable_operations();
+  expect(peer.active_operations().map(row => row.operation_id)).toEqual([id]);
+  expect(client.reviews.codex_start_review_workflow(args)).toMatchObject({
+    workflowId, phase: "recovery_pending", reviewOperationId: id, pollRecommended: true,
+  });
+  expect(storage.get_operation(id)?.attempt_count).toBe(1);
+  const app = worker.service.app_server!;
+  await app.request("release/receipt", {}, 2);
+  await app.request("release/receipt", {}, 2);
+  expect(status()).toMatchObject({
+    status: "completed", threadId: "detached", turnId: "review-turn",
+    finalReport: { text: "No findings." }, slotState: { claimed: false }, reconciliationState: { trustedTerminal: true },
+  });
+  expect(storage.get_workflow(workflowId)).toMatchObject({
+    review_source_thread_id: "thread", review_thread_id: "detached", review_turn_id: "review-turn",
+  });
+  expect(storage.list_workflow_events(workflowId).filter(row => row.event_type === "review_started")).toHaveLength(1);
+});
+
 it("does not let a resumed dispatcher reopen its successor's unacknowledged turn/start", async () => {
   const { worker, makeWorker, storage, submit, join } = setup({ inherit_permissions: true });
   const successor = makeWorker();

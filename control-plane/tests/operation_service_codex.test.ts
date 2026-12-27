@@ -404,7 +404,7 @@ it("recovers only a bound review source acknowledged by the queued operation and
     service.operation_tasks.get(id)!.controller.abort();
     return { thread: { id: "acknowledged-source" } };
   });
-  const review = vi.spyOn(app, "review_start").mockResolvedValue({ turn: { id: "review" } });
+  const review = vi.spyOn(app, "review_start");
   operations.schedule_recoverable_operations();
   await service.operation_tasks.get(id)!.promise;
   const row = storage.get_operation(id)!;

@@ -109,9 +109,10 @@ it("restores only startable, unleased work after restart and never replays uncer
   db.create_operation({ ...op("live"), lease_owner: "worker", lease_expires_at: later });
   db.create_prompt_submission(prompt("run"));
   const recovery = db.recover_startup_operations({ now });
-  expect(recovery).toMatchObject({ resetOperationIds: ["reset"], runningOperationIds: ["run"], completedOperationIds: ["fork"] });
-  expect(recovery.unknownOperationIds.sort()).toEqual(["review", "uncertain"]);
-  expect(db.get_operation("review")).toMatchObject({ status: "unknown_after_app_server_exit", completed_at: now });
+  expect(recovery).toMatchObject({ resetOperationIds: ["reset"], completedOperationIds: ["fork"] });
+  expect(recovery.runningOperationIds.sort()).toEqual(["review", "run"]);
+  expect(recovery.unknownOperationIds).toEqual(["uncertain"]);
+  expect(db.get_operation("review")).toMatchObject({ status: "running", phase: "recovery_pending", completed_at: null });
   expect(db.get_operation("reset")).toMatchObject({ status: "queued", lease_owner: null, next_attempt_at: later });
   expect(db.get_operation("fork")).toMatchObject({ status: "completed", last_error: null });
   expect(db.get_operation("run")).toMatchObject({ status: "running", turn_id: "turn" });

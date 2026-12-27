@@ -122,6 +122,7 @@ export function derive_review_workflow_phase(workflow: Payload, {
   if (pending_interactions.length) return waitingPhase(pending_interactions, workflow);
 
   const lastError = workflow.last_error ?? null;
+  if (review_operation?.phase === "recovery_pending") return ["recovery_pending", review_operation.status, review_operation.lastError];
   if (review_operation && operation_failed(review_operation)) {
     const { status } = review_operation;
     return [status === lost ? "orphaned" : "failed", status, review_operation.lastError || lastError];
@@ -171,7 +172,7 @@ export function next_workflow_action(phase: string, { has_report }: { has_report
 export function next_review_workflow_action(phase: string, status: string, { has_report }: { has_report: boolean }): string {
   if (waiting(phase)) return "answer_pending_interaction";
   if (phase === "completed" || status === "completed") return has_report ? "read_review_report" : "inspect_session_result";
-  return ["failed", "orphaned"].includes(phase) || ["failed", lost, "orphaned", "interrupted", "cancelled", "canceled"].includes(status)
+  return ["failed", "orphaned", "recovery_pending"].includes(phase) || ["failed", lost, "orphaned", "interrupted", "cancelled", "canceled"].includes(status)
     ? "inspect_diagnostics" : "wait_review";
 }
 

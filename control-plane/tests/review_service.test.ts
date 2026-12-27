@@ -113,34 +113,36 @@ it("does not publish a stale source or start a review after losing the dispatch 
 });
 
 it("creates a source once, records uncertainty before review/start, and never requeues an ambiguous review", async () => {
-  const { service, storage, project_id } = service_fixture({ execution_mode: "client" });
+  const { service, storage, project_id } = service_fixture({ execution_mode: "worker" });
   const queued = service.reviews.codex_start_review_workflow({ project_id, ...uncommitted, client_request_id: "uncertain" });
   const { reviewOperationId: id, workflowId: workflow_id } = queued;
-  claim(service, id);
   const app = await service.app();
   const source = vi.spyOn(app, "thread_start");
-  const review = vi.spyOn(app, "review_start").mockImplementation(async () => {
+  const review = vi.spyOn(app, "review_start").mockImplementation(async options => {
+    options.before_write!(42, app.process_generation);
     const row = storage.get_operation(id)!;
-    expect(row.status).toBe("starting_review");
+    expect(row).toMatchObject({ status: "running", phase: "recovery_pending" });
+    expect(JSON.parse(row.execution_json)).toMatchObject({ requestId: 42, reason: "review_receipt_pending" });
     expect(operation_request_from_row(row)).toMatchObject({
       _review_source_known: true, _review_source_thread_id: "thread", _review_start_attempted: true,
     });
     expect(storage.get_workflow(workflow_id)).toMatchObject({ review_source_thread_id: "thread", phase: "starting_review" });
     throw new Error("connection closed during review/start");
   });
-  const args = operation_tool_args(operation_request_from_row(storage.get_operation(id)!));
-  await expect(service.reviews.review_start_resolved({ args })).rejects.toThrow("connection closed");
-  service.reviews.mark_review_start_unknown_after_attempt(storage.get_operation(id)!, { reason: "connection closed" });
+  await service.operations.run_operation(id);
+  await service.operations.run_operation(id);
   const repeated = service.reviews.codex_start_review_workflow({ client_request_id: "uncertain" });
   expect(repeated).toMatchObject({
-    idempotent: true, workflowId: workflow_id, phase: "orphaned", status: "unknown_after_app_server_exit",
-    reviewSourceThreadId: "thread", finalReport: null, pollRecommended: false,
+    idempotent: true, workflowId: workflow_id, phase: "recovery_pending", status: "running",
+    reviewSourceThreadId: "thread", finalReport: null, pollRecommended: true,
   });
-  expect(storage.get_operation(id)).toMatchObject({ next_attempt_at: null, status: "unknown_after_app_server_exit" });
-  expect(storage.list_workflow_events(workflow_id).map(e => e.event_type)).toContain("review_start_unknown");
+  expect(storage.get_operation(id)).toMatchObject({
+    next_attempt_at: null, status: "running", phase: "recovery_pending", last_error: expect.stringContaining("connection closed"),
+  });
   expect(source).toHaveBeenCalledOnce();
   expect(review).toHaveBeenCalledExactlyOnceWith({
     thread_id: "thread", target: { type: "uncommittedChanges" }, delivery: "inline", timeout_seconds: 300,
+    before_write: expect.any(Function),
   });
 });
 
@@ -158,8 +160,9 @@ it("tracks and reconciles a detached review without creating another source or p
   expect(started).toMatchObject({ reviewSourceThreadId: "source", reviewDelivery: "detached" });
   const app = await service.app();
   const source = vi.spyOn(app, "thread_start");
-  const review = vi.spyOn(app, "review_start").mockResolvedValue({
-    reviewThreadId: "separate", reviewTurn: { id: "acknowledged" }, _requestId: 45,
+  const review = vi.spyOn(app, "review_start").mockImplementation(async options => {
+    options.before_write!(45, app.process_generation);
+    return { reviewThreadId: "separate", reviewTurn: { id: "acknowledged" }, _requestId: 45, _processGeneration: app.process_generation };
   });
   const row = storage.get_operation(started.reviewOperationId)!;
   claim(service, row.operation_id);
@@ -172,6 +175,7 @@ it("tracks and reconciles a detached review without creating another source or p
   });
   expect(review).toHaveBeenCalledExactlyOnceWith({
     thread_id: "source", target: { type: "baseBranch", branch: "main" }, delivery: "detached", timeout_seconds: 300,
+    before_write: expect.any(Function),
   });
   expect(source).not.toHaveBeenCalled();
   expect(storage.get_tracked_turn("acknowledged")).toMatchObject({ thread_id: "separate", project_id: "first", status: "running" });
@@ -264,9 +268,8 @@ it.each(["cancel", "rebind"])("does not send review/start after %s while creatin
     // No tracked turn exists yet. The paired source acknowledgements are
     // enough to resume this exact operation, not to authorize a different one.
     expect(() => service.reviews.require_source_binding("unrelated", "acknowledged-source", "first", project)).toThrow();
-    review.mockResolvedValue({ turn: { id: "first-review" } });
     const resumed = await service.reviews.review_start_resolved({ args: operation_tool_args(persisted) });
-    expect(resumed).toMatchObject({ sourceThreadId: "acknowledged-source", turnId: "first-review" });
+    expect(resumed).toMatchObject({ sourceThreadId: "acknowledged-source", turnId: "review" });
     expect(create).toHaveBeenCalledOnce();
     expect(review).toHaveBeenCalledOnce();
   }
@@ -295,20 +298,22 @@ it.each(["interrupted", "aborted", "failed"])("does not let late text overwrite 
   expect(read().completedAt).toBe(before.completedAt);
 });
 
-it.each([
-  ["connection closed", "orphaned", "unknown_after_app_server_exit"],
-  ["invalid review target", "failed", "failed"],
-])("does not retry review/start after a runtime error: %s", async (message, phase, status) => {
+it("treats an explicit review refusal as failed without replay", async () => {
   const { service, project_id, storage } = service_fixture();
   const app = await service.app();
-  const review = vi.spyOn(app, "review_start").mockRejectedValue(new Error(message));
-  const started = await service.call("codex_start_review_workflow", { project_id, ...uncommitted });
+  const review = vi.spyOn(app, "review_start");
+  const started = await service.call("codex_start_review_workflow", {
+    project_id, target_type: "custom", instructions: "reject review",
+  });
   expect(started).toMatchObject({ phase: "queued", reviewDelivery: "inline" });
   await service.operation_tasks.get(started.reviewOperationId)?.promise;
   const poll = () => service.call("codex_get_workflow_status", { workflow_id: started.workflowId });
   for (let index = 0; index < 2; index++) {
-    expect(await poll()).toMatchObject({ phase, status, pollRecommended: false, nextRecommendedAction: "inspect_diagnostics" });
+    expect(await poll()).toMatchObject({
+      phase: "failed", status: "failed", lastError: expect.stringContaining("invalid review target"),
+      pollRecommended: false, nextRecommendedAction: "inspect_diagnostics",
+    });
   }
   expect(review).toHaveBeenCalledOnce();
-  expect(storage.get_operation(started.reviewOperationId)).toMatchObject({ status, attempt_count: 1 });
+  expect(storage.get_operation(started.reviewOperationId)).toMatchObject({ status: "failed", attempt_count: 1 });
 });

@@ -270,12 +270,13 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
       } else if (fork && thread_id && !String(request.message || "").trim()) {
         status = "completed";
         fields.last_error = null;
-      } else if ((fork && request._fork_start_attempted && !thread_id)
-        || (operation_type === "review_start" && request._review_start_attempted)) {
+      } else if (operation_type === "review_start" && request._review_start_attempted) {
+        this.hold_uncertain_operation(row, now, "review_receipt_missing",
+          "No confirmed review/start response; review not retried.");
+        return "running";
+      } else if (fork && request._fork_start_attempted && !thread_id) {
         status = "unknown_after_app_server_exit";
-        fields.last_error = row.last_error ?? (fork
-          ? "MCP server restarted after thread/fork attempt before forked thread id was persisted."
-          : "MCP server restarted after review/start attempt before review turn id was persisted.");
+        fields.last_error = row.last_error ?? "MCP server restarted after thread/fork attempt before forked thread id was persisted.";
       } else if (row.attempt_count >= (row.max_attempts ?? 3)) {
         status = "failed";
         fields.last_error = message;
