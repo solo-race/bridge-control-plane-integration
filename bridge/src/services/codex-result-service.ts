@@ -346,7 +346,7 @@ export class CodexResultService {
         ...(reviewLoop.next_task_payload
           ? [`A bounded ${reviewLoop.metadata.next_child_kind} child payload is available in next_tool_payloads.repo_write_codex_task.`]
           : []),
-        "Direct stage and commit payloads remain suppressed here; the shared gate is enforced through repo_ship_review and every Git mutation path."
+        "Direct stage and commit payloads remain suppressed here; the shared gate is enforced through repo_ship_review and every stage and commit path."
       ] : [
         "Technical readiness passed for this historical technical review.",
         "Product review is unavailable for legacy runs.",

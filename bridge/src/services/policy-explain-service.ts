@@ -8,6 +8,8 @@ import { validateRepoPath } from "./path-sandbox.js";
 import { WritePolicy } from "./write-policy.js";
 import { OperationsPolicy } from "./operations-policy.js";
 
+const SHIP_GUIDANCE = "Use --mode ship for trusted repositories to enable validation, stage, commit, recover, cleanup and explicit Git fetch, pull and push.";
+
 export type PolicyExplainOptions = {
   path?: string;
   operation?: "read" | "write" | "cleanup" | "validation";
@@ -119,7 +121,7 @@ export class PolicyExplainService {
   private explainCleanup(path: string | undefined, pathError: RepoReaderError | undefined, policy: OperationsPolicy): Decision {
     if (!path) {
       if (!policy.config.enabled) {
-        return blocked("OPERATIONS_DISABLED", "Local operations are disabled for this repository.", [], ["Use --mode ship for trusted repositories when local validation, stage, commit, recover, and cleanup should be available."]);
+        return blocked("OPERATIONS_DISABLED", "Operations are disabled for this repository.", [], [SHIP_GUIDANCE]);
       }
       if (!policy.config.cleanup_enabled) {
         return blocked("CLEANUP_DISABLED", "Cleanup operations are disabled for this repository.", [], []);
@@ -132,7 +134,7 @@ export class PolicyExplainService {
       return blocked(pathError.code, pathError.message, [], ["Use repo-relative POSIX paths only."]);
     }
     if (!policy.config.enabled) {
-      return blocked("OPERATIONS_DISABLED", "Local operations are disabled for this repository.", [], []);
+      return blocked("OPERATIONS_DISABLED", "Operations are disabled for this repository.", [], []);
     }
     if (!policy.config.cleanup_enabled) {
       return blocked("CLEANUP_DISABLED", "Cleanup operations are disabled for this repository.", [], []);
@@ -152,9 +154,7 @@ export class PolicyExplainService {
 
   private explainValidation(policy: OperationsPolicy): Decision {
     if (!policy.config.enabled) {
-      return blocked("OPERATIONS_DISABLED", "Local operations are disabled for this repository.", [], [
-        "Use --mode ship for trusted repositories when local validation, stage, commit, recover, and cleanup should be available."
-      ]);
+      return blocked("OPERATIONS_DISABLED", "Operations are disabled for this repository.", [], [SHIP_GUIDANCE]);
     }
     if (!policy.config.validation_enabled) {
       return blocked("VALIDATION_DISABLED", "Validation operations are disabled for this repository.", [], [
@@ -203,8 +203,8 @@ function writeNotes(code: string): string[] {
 function summarize(path: string | undefined, read: Decision, write: Decision, cleanup: Decision, operationsEnabled: boolean): string {
   if (!path) {
     return operationsEnabled
-      ? "Repository policy loaded; writes and local operations depend on the effective toggles and globs below."
-      : "Repository policy loaded; local operations are disabled and writes depend on writes.enabled.";
+      ? "Repository policy loaded; see operations.git_remote_available for Git sync and the effective policy below for local actions."
+      : "Repository policy loaded; operations are disabled and writes depend on writes.enabled.";
   }
   if (!write.allowed) {
     return `Write to ${path} is blocked: ${write.reason}`;
@@ -236,7 +236,7 @@ function guidance(path: string | undefined, read: Decision, write: Decision, cle
     items.push("Enable operations.validation_enabled for trusted repositories that should run allowlisted validation profiles.");
   }
   if (!operationsEnabled) {
-    items.push("Use --mode ship for trusted repositories to enable validation, stage, commit, recover, cleanup and explicit Git fetch, pull and push.");
+    items.push(SHIP_GUIDANCE);
   }
   return items;
 }

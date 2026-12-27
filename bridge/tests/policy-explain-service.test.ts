@@ -120,6 +120,9 @@ describe("PolicyExplainService", () => {
     });
     expect(result.operations.git_remote_available).toBe(false);
     expect(result.guidance).toContain("Use --mode ship for trusted repositories to enable validation, stage, commit, recover, cleanup and explicit Git fetch, pull and push.");
+    const overview = service.explain({});
+    expect(overview.cleanup.notes).toContainEqual(expect.stringContaining("Git fetch, pull and push"));
+    expect(overview.validation.notes).toEqual(overview.cleanup.notes);
   });
 
   test("explains cleanup allowed globs and tracked-file caveat", () => {
