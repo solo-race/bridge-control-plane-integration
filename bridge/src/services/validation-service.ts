@@ -3,7 +3,7 @@ import { access, lstat, readFile, readdir, realpath, stat } from "node:fs/promis
 import { constants as fsConstants } from "node:fs";
 import { delimiter, isAbsolute, join, relative, sep } from "node:path";
 import ignore from "ignore";
-import { ValidateInputSchema, type ValidateInput, type ValidateResult, type ValidationProfile } from "../contracts/validation.contract.js";
+import type { ValidateInput, ValidateResult, ValidationProfile } from "../contracts/validation.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { atomicWriteJson } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
@@ -42,8 +42,7 @@ export class ValidationService {
     private readonly nodeRuntimeOptions: NodeRuntimeResolverOptions = {}
   ) {}
 
-  async validate(input: ValidateInput): Promise<ValidateResult> {
-    const args = ValidateInputSchema.parse(input);
+  async validate(args: ValidateInput): Promise<ValidateResult> {
     this.policy.assertValidationAllowed();
     const scripts = await this.readScripts();
     const testPaths = args.test_paths ? this.validateFocusedTestPaths(args.profile, args.test_paths) : undefined;

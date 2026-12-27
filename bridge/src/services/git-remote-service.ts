@@ -1,6 +1,6 @@
 import { devNull } from "node:os";
 import {
-  GitBranchSchema, GitFetchInputSchema, GitPullInputSchema, GitPushInputSchema, GitShaSchema,
+  GitBranchSchema, GitShaSchema,
   type GitFetchInput, type GitFetchResult, type GitPullInput, type GitPullResult,
   type GitPushInput, type GitPushResult
 } from "../contracts/git-remote.contract.js";
@@ -37,16 +37,14 @@ export class GitRemoteService {
     private readonly signal?: AbortSignal
   ) {}
 
-  async fetch(input: GitFetchInput): Promise<GitFetchResult> {
-    const { remote = "origin", branch } = GitFetchInputSchema.parse(input);
+  async fetch({ remote = "origin", branch }: GitFetchInput): Promise<GitFetchResult> {
     await this.checkRemote(remote);
     if (branch) return { ok: true, remote, branch, fetched_sha: await this.fetchBranch(remote, branch) };
     await this.fetchRefs(remote);
     return { ok: true, remote };
   }
 
-  async pull(input: GitPullInput): Promise<GitPullResult> {
-    const args = GitPullInputSchema.parse(input);
+  async pull(args: GitPullInput): Promise<GitPullResult> {
     const remote = args.remote ?? "origin";
     await this.checkRemote(remote);
     const local_branch = await this.currentBranch();
@@ -78,8 +76,7 @@ export class GitRemoteService {
     return { ok: true, remote, branch, local_branch, fetched_sha, head_before, head_after: await this.head(), strategy };
   }
 
-  async push(input: GitPushInput): Promise<GitPushResult> {
-    const { remote = "origin", branch, expected_head_sha, force = false } = GitPushInputSchema.parse(input);
+  async push({ remote = "origin", branch, expected_head_sha, force = false }: GitPushInput): Promise<GitPushResult> {
     await this.checkRemote(remote, true);
     await this.checkTrackingRef(remote, branch);
     const head_sha = await this.head(expected_head_sha);

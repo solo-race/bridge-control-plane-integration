@@ -40,7 +40,7 @@ test("upload resumes across service instances; a lost response never duplicates 
   const { connect, path, service, root } = await setup();
   const bytes = Buffer.alloc(MAX_CHUNK_BYTES * 2 + 1, Buffer.from([0x00, 0xff, 0x24, 0x80]));
   const input = upload(bytes);
-  const first = { ...input, ...chunk(0, bytes.subarray(0, MAX_CHUNK_BYTES)) };
+  const first = Object.freeze({ ...input, path: "./docs/file.bin", ...chunk(0, bytes.subarray(0, MAX_CHUNK_BYTES)) });
   const accepted = UploadFileResultSchema.parse(await service.upload(first));
   expect(accepted).toMatchObject({
     ...fileProgress(input), next_offset: MAX_CHUNK_BYTES, complete: false, changed: false, created: false

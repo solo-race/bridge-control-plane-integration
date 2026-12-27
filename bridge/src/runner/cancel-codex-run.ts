@@ -1,4 +1,4 @@
-import { CodexCancelInputSchema, type CodexCancelInput, type CodexCancelReceipt } from "../contracts/codex-cancel.contract.js";
+import type { CodexCancelInput, CodexCancelReceipt } from "../contracts/codex-cancel.contract.js";
 import { TERMINAL_RUNNER_STATUSES } from "../delegation/artifact-contracts.js";
 import { CancelIntentStore, cancelIntentPath } from "../delegation/cancel-intent-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
@@ -19,8 +19,7 @@ export function cancellationPolicy(registry: RootRegistry, repoId: string): Writ
   return new WritePolicy(repo.writes);
 }
 
-export async function cancelCodexRun(registry: RootRegistry, input: CodexCancelInput): Promise<CodexCancelReceipt> {
-  const args = CodexCancelInputSchema.parse(input);
+export async function cancelCodexRun(registry: RootRegistry, args: CodexCancelInput): Promise<CodexCancelReceipt> {
   const policy = cancellationPolicy(registry, args.repo_id);
   policy.assertAllowed({ path: cancelIntentPath(args.run_id), bytes: 0, action: "write" });
   return requestLocalCancellation(registry.get(args.repo_id).root, args, policy);

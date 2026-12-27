@@ -3,7 +3,6 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   PatchsetManifestSchema,
-  PatchsetPrepareInputSchema,
   type PatchsetManifest,
   type PatchsetPrepareInput
 } from "../contracts/patchset.contract.js";
@@ -13,8 +12,7 @@ import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { validateRepoPath } from "./path-sandbox.js";
 import { WritePolicy } from "./write-policy.js";
 
-export type PatchsetManifestRecord = {
-  args: PatchsetPrepareInput;
+type PatchsetManifestRecord = {
   patchset_id: string;
   manifest_path: string;
   manifest: PatchsetManifest;
@@ -27,8 +25,7 @@ export class PatchsetManifestStore {
     private readonly writePolicy: WritePolicy
   ) {}
 
-  async prepare(input: PatchsetPrepareInput): Promise<PatchsetManifestRecord> {
-    const args = PatchsetPrepareInputSchema.parse(input);
+  async prepare(args: PatchsetPrepareInput): Promise<PatchsetManifestRecord> {
     assertSafeIntent(args.intent);
     const files = args.files.map((file) => {
       const path = validateRepoPath(file.path);
@@ -78,7 +75,6 @@ export class PatchsetManifestStore {
     await atomicWriteJson(join(this.root, manifest_path), manifest);
 
     return {
-      args,
       patchset_id,
       manifest_path,
       manifest,

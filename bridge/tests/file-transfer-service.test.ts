@@ -2,11 +2,12 @@ import { createHash } from "node:crypto";
 import { link, mkdir, mkdtemp, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, onTestFinished, test } from "vitest";
+import { expect, onTestFinished, test, vi } from "vitest";
 import {
   DownloadFileResultSchema, MAX_CHUNK_BYTES, MAX_TRANSFER_BYTES
 } from "../src/contracts/file-transfer.contract.js";
 import { FileTransferService } from "../src/services/file-transfer-service.js";
+import { PathSandbox } from "../src/services/path-sandbox.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 
 const file = { repo_id: "sample", path: "docs/file.bin" };
@@ -20,6 +21,15 @@ async function setup() {
   const registry = await RootRegistry.fromConfig({ repos: [repo] });
   return { root, repo, path: join(root, file.path), service: new FileTransferService(registry) };
 }
+
+test("unexpected transfer failures are sanitized and not advertised as retryable", async () => {
+  const { root, service } = await setup();
+  const resolve = vi.spyOn(PathSandbox.prototype, "resolve").mockRejectedValueOnce(new Error(root));
+  onTestFinished(() => resolve.mockRestore());
+  await expect(service.download(file)).rejects.toMatchObject({
+    code: "INTERNAL_ERROR", retryable: false, message: expect.not.stringContaining(root)
+  });
+});
 
 test("downloads a binary file above the text limit with verified, repeatable byte ranges", async () => {
   const { path, service } = await setup();

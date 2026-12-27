@@ -3,7 +3,12 @@ import { mkdir, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import type { OperationLedgerEntry } from "../contracts/operation-receipt.contract.js";
-import { PatchsetApplyInputSchema, PatchsetApplyResultSchema, PatchsetPrepareResultSchema, PatchsetReviewInputSchema, PatchsetReviewResultSchema, PatchsetRollbackInputSchema, PatchsetRollbackResultSchema, type PatchsetApplyInput, type PatchsetApplyResult, type PatchsetHunkDiagnostic, type PatchsetManifest, type PatchsetPrepareInput, type PatchsetPrepareResult, type PatchsetReviewInput, type PatchsetReviewResult, type PatchsetRollbackInput, type PatchsetRollbackResult } from "../contracts/patchset.contract.js";
+import {
+  PatchsetApplyResultSchema, PatchsetPrepareResultSchema, PatchsetReviewResultSchema, PatchsetRollbackResultSchema,
+  type PatchsetApplyInput, type PatchsetApplyResult, type PatchsetHunkDiagnostic, type PatchsetManifest,
+  type PatchsetPrepareInput, type PatchsetPrepareResult, type PatchsetReviewInput, type PatchsetReviewResult,
+  type PatchsetRollbackInput, type PatchsetRollbackResult
+} from "../contracts/patchset.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { FileWriter } from "./file-writer.js";
@@ -60,24 +65,24 @@ export class PatchsetService {
       warnings: [],
       next_tool_payloads: {
         repo_apply_patchset: {
-          repo_id: prepared.args.repo_id,
+          repo_id: input.repo_id,
           patchset_id: prepared.patchset_id,
-          ...(prepared.args.base_head_sha ? { expected_head_sha: prepared.args.base_head_sha } : {})
+          ...(input.base_head_sha ? { expected_head_sha: input.base_head_sha } : {})
         }
       }
     });
   }
 
-  async readManifest(patchsetId: string): Promise<{ manifest: PatchsetManifest; manifest_path: string }> {
-    return this.manifestStore.read(patchsetId);
-  }
-
-  async review(input: PatchsetReviewInput): Promise<PatchsetReviewResult> {
-    const args = PatchsetReviewInputSchema.parse(input);
-    const { manifest, manifest_path } = await this.readManifest(args.patchset_id);
-    if (manifest.repo_id !== args.repo_id) {
+  private async readManifest({ repo_id, patchset_id }: Pick<PatchsetManifest, "repo_id" | "patchset_id">) {
+    const record = await this.manifestStore.read(patchset_id);
+    if (record.manifest.repo_id !== repo_id) {
       throw new RepoReaderError("VALIDATION_ERROR", "Patchset repo_id does not match request.");
     }
+    return record;
+  }
+
+  async review(args: PatchsetReviewInput): Promise<PatchsetReviewResult> {
+    const { manifest, manifest_path } = await this.readManifest(args);
     const ledger = await patchsetLedgerState(this.root, args.repo_id, args.patchset_id);
     const applied = Boolean(ledger.applyEntry && !ledger.rollbackEntry);
     const rolledBack = Boolean(ledger.rollbackEntry);
@@ -98,12 +103,8 @@ export class PatchsetService {
     });
   }
 
-  async rollback(input: PatchsetRollbackInput): Promise<PatchsetRollbackResult> {
-    const args = PatchsetRollbackInputSchema.parse(input);
-    const { manifest } = await this.readManifest(args.patchset_id);
-    if (manifest.repo_id !== args.repo_id) {
-      throw new RepoReaderError("VALIDATION_ERROR", "Patchset repo_id does not match request.");
-    }
+  async rollback(args: PatchsetRollbackInput): Promise<PatchsetRollbackResult> {
+    const { manifest } = await this.readManifest(args);
 
     const affected = patchsetAffectedPaths(manifest.files);
     this.operationsPolicy.assertRestoreAllowed(affected);
@@ -198,12 +199,8 @@ export class PatchsetService {
     });
   }
 
-  async apply(input: PatchsetApplyInput): Promise<PatchsetApplyResult> {
-    const args = PatchsetApplyInputSchema.parse(input);
-    const { manifest } = await this.readManifest(args.patchset_id);
-    if (manifest.repo_id !== args.repo_id) {
-      throw new RepoReaderError("VALIDATION_ERROR", "Patchset repo_id does not match request.");
-    }
+  async apply(args: PatchsetApplyInput): Promise<PatchsetApplyResult> {
+    const { manifest } = await this.readManifest(args);
     if (args.expected_head_sha && manifest.base_head_sha && args.expected_head_sha !== manifest.base_head_sha) {
       throw new RepoReaderError("GIT_HEAD_MISMATCH", "Patchset expected_head_sha does not match manifest base_head_sha.", {
         diagnostics: { expected_head_sha: args.expected_head_sha, head_sha: manifest.base_head_sha }

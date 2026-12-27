@@ -43,6 +43,12 @@ describe("OperationLedgerService", () => {
     const after = await new OperationLedgerService(root).read({ repo_id: "fixture", after_operation_id: "write-a" });
     expect(after.events.map((entry) => entry.operation_id)).toEqual(["write-c", "write-b"]);
     expect(after.next_cursor).toBeUndefined();
+
+    const pastEnd = await new OperationLedgerService(root).read({
+      repo_id: "fixture", after_operation_id: "write-a", cursor: "3"
+    });
+    expect(pastEnd.events).toEqual([]);
+    expect(pastEnd.next_cursor).toBeUndefined();
   });
 
   test("skips invalid and unsafe ledger lines with warnings", async () => {

@@ -5,7 +5,7 @@ import { WritePolicy } from "../../services/write-policy.js";
 import { createSuccessEnvelope } from "../../runtime/result-envelope.js";
 import { audit } from "../../runtime/telemetry.js";
 import type { PatchsetApplyInput, PatchsetPrepareInput, PatchsetReviewInput, PatchsetRollbackInput } from "../../contracts/patchset.contract.js";
-import { assertExpectedHead, readHeadSha, safeTool, type ToolHandler } from "../handler-support.js";
+import { safeTool, type ToolHandler } from "../handler-support.js";
 
 export const preparePatchsetHandler: ToolHandler = async (input, context) => safeTool<PatchsetPrepareInput>("repo_prepare_patchset", input, async (args) => {
   const repo = context.registry.get(args.repo_id);
@@ -16,8 +16,6 @@ export const preparePatchsetHandler: ToolHandler = async (input, context) => saf
 
 export const applyPatchsetHandler: ToolHandler = async (input, context) => safeTool<PatchsetApplyInput>("repo_apply_patchset", input, async (args) => {
   const repo = context.registry.get(args.repo_id);
-  const headShaBefore = await readHeadSha(repo.root);
-  assertExpectedHead(args.expected_head_sha, headShaBefore);
   const result = await new PatchsetService(repo.root, new PathSandbox(repo.root), new WritePolicy(repo.writes)).apply(args);
   audit({ tool: "repo_apply_patchset", repo_id: args.repo_id, paths: result.changed_paths, counts: result.counts, warnings: result.warnings });
   return createSuccessEnvelope(result, result.dry_run ? `Dry run checked patchset ${result.patchset_id}.` : `Applied patchset ${result.patchset_id}.`, { warnings: result.warnings });

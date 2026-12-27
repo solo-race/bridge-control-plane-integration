@@ -1,5 +1,5 @@
 import {
-  DownloadFileInputSchema, MAX_CHUNK_BYTES, UploadFileInputSchema,
+  MAX_CHUNK_BYTES,
   type DownloadFileInput, type DownloadFileResult, type UploadFileInput, type UploadFileResult
 } from "../contracts/file-transfer.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
@@ -15,8 +15,7 @@ import { WritePolicy } from "./write-policy.js";
 export class FileTransferService {
   constructor(private readonly registry: RootRegistry) {}
 
-  async download(input: DownloadFileInput): Promise<DownloadFileResult> {
-    const request = DownloadFileInputSchema.parse(input);
+  async download(request: DownloadFileInput): Promise<DownloadFileResult> {
     const { root } = this.registry.get(request.repo_id);
     const path = transferPath(request.path);
     const { max_bytes_per_file, max_total_bytes } = this.registry.limits;
@@ -48,9 +47,9 @@ export class FileTransferService {
   }
 
   async upload(input: UploadFileInput): Promise<UploadFileResult> {
-    const request = UploadFileInputSchema.parse(input);
-    const { root, writes } = this.registry.get(request.repo_id);
-    const path = request.path = transferPath(request.path);
+    const { root, writes } = this.registry.get(input.repo_id);
+    const path = transferPath(input.path);
+    const request = { ...input, path };
     if (/^\.chatgpt\/codex-runs(?:\/|$)/i.test(path)) {
       throw new RepoReaderError("INTERNAL_ARTIFACT_BLOCKED", "Cannot upload to the delegation run store.");
     }
@@ -96,7 +95,5 @@ function transferError(error: unknown): RepoReaderError {
   if (error instanceof RepoReaderError) return error;
   // Never surface system paths or transport data in client-visible errors.
   if (isNotFoundError(error)) return new RepoReaderError("VALIDATION_ERROR", "Transfer file does not exist.");
-  return new RepoReaderError("INTERNAL_ERROR", "File transfer failed. Check progress before retrying.", {
-    retryable: true
-  });
+  return new RepoReaderError("INTERNAL_ERROR", "File transfer failed.");
 }
