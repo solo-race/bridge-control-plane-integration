@@ -1,5 +1,6 @@
 import { isRecord } from "../runtime/is-record.js";
 import { writeExclusiveJson, isAlreadyExistsError } from "../runtime/fs-helpers.js";
+import { clockDate, nextTimestamp } from "./clock.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { AgentRunnerRunIdSchema } from "./artifact-contracts.js";
 import { assertSafeRunDirectory, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
@@ -53,7 +54,7 @@ export class AnswerDeliveryStore {
   /** Create the immutable target intent before any upstream answer call. */
   async createIntent(input: AnswerDeliveryIntentInput): Promise<AnswerDeliveryRecord> {
     validateIdentity(input.repo_id, input.run_id);
-    const timestamp = input.created_at ?? input.updated_at ?? this.timestamp();
+    const timestamp = input.created_at ?? input.updated_at ?? clockDate(this.now, invalidDelivery).toISOString();
     const updatedAt = input.updated_at ?? timestamp;
     if (timestamp !== updatedAt) {
       throw invalidDelivery("Answer delivery intent timestamps must match when first created.");
@@ -153,7 +154,7 @@ export class AnswerDeliveryStore {
   private async write(record: AnswerDeliveryRecord): Promise<AnswerDeliveryRecord> {
     const next = parseRecord({
       ...record,
-      updated_at: this.nextTimestamp(record.updated_at)
+      updated_at: nextTimestamp(record.updated_at, clockDate(this.now, invalidDelivery))
     });
     const serialized = `${JSON.stringify(next, null, 2)}\n`;
     if (Buffer.byteLength(serialized, "utf8") > MAX_ANSWER_DELIVERY_BYTES) {
@@ -161,23 +162,6 @@ export class AnswerDeliveryStore {
     }
     await writeSafeRunJson(this.root, answerDeliveryPath(next.run_id), next);
     return next;
-  }
-
-  private timestamp(): string {
-    const value = this.now();
-    if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
-      throw invalidDelivery("Answer delivery clock returned an invalid timestamp.");
-    }
-    return value.toISOString();
-  }
-
-  private nextTimestamp(previous: string): string {
-    const previousAt = Date.parse(previous);
-    const currentAt = Date.parse(this.timestamp());
-    if (!Number.isFinite(previousAt) || !Number.isFinite(currentAt)) {
-      throw invalidDelivery("Answer delivery timestamps are invalid.");
-    }
-    return new Date(Math.max(previousAt + 1, currentAt)).toISOString();
   }
 }
 

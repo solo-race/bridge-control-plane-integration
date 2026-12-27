@@ -1,7 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
-import { link, lstat, mkdir, open, rename, rm } from "node:fs/promises";
-import { join } from "node:path";
 import { z, ZodError } from "zod";
 import {
   AgentRunnerControlPlaneStateSchema,
@@ -9,10 +6,12 @@ import {
   type AgentRunnerControlPlaneState
 } from "./artifact-contracts.js";
 import type { AgentRunnerControlPlaneProjection } from "./artifact-contracts.js";
-import { assertSafeRunDirectory, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
+import { removeClaimedMarker } from "./marker.js";
+import { assertSafeRunDirectory, createExclusiveRunJson, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 import { runPaths } from "./run-store.js";
+import { clockDate, nextTimestamp } from "./clock.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { isAlreadyExistsError, isAlreadyExistsOrLoop, isNotFoundError } from "../runtime/fs-helpers.js";
+import { isNotFoundError } from "../runtime/fs-helpers.js";
 
 export const MAX_CONTROL_PLANE_STATE_BYTES = 64 * 1024;
 
@@ -118,9 +117,9 @@ export class ControlPlaneStateStore {
   /** Create a state artifact without replacing an existing state. */
   async create(input: ControlPlaneStateCreateInput): Promise<AgentRunnerControlPlaneState> {
     const state = this.makeInitialState(input);
-    const path = runPaths(state.run_id).control_plane_path;
-    await assertSafeRunDirectory(this.root, runPaths(state.run_id).run_dir);
-    await createSafeState(this.root, path, state);
+    const { run_dir, control_plane_path } = runPaths(state.run_id);
+    await assertSafeRunDirectory(this.root, run_dir);
+    if (!await createExclusiveRunJson(this.root, control_plane_path, state)) throw stateAlreadyExists(control_plane_path);
     return state;
   }
 
@@ -148,7 +147,7 @@ export class ControlPlaneStateStore {
       const next = AgentRunnerControlPlaneStateSchema.parse({
         ...current,
         ...pickMutableFields(input, current),
-        updated_at: this.nextTimestamp(current.updated_at)
+        updated_at: nextTimestamp(current.updated_at, clockDate(this.now))
       });
       assertMonotonicBinding(current, next);
       assertSerializedSize(next);
@@ -191,7 +190,7 @@ export class ControlPlaneStateStore {
       const next = AgentRunnerControlPlaneStateSchema.parse({
         ...current,
         ...pickMutableFields(input, current),
-        updated_at: this.nextTimestamp(current.updated_at)
+        updated_at: nextTimestamp(current.updated_at, clockDate(this.now))
       });
       assertSubmissionBindingTransition(current, next);
       assertSerializedSize(next);
@@ -212,7 +211,7 @@ export class ControlPlaneStateStore {
   private makeInitialState(input: ControlPlaneStateCreateInput): AgentRunnerControlPlaneState {
     validateCreateInput(input);
     const expectedClientRequestId = clientRequestId(input.repo_id, input.run_id);
-    const createdAt = input.created_at ?? input.updated_at ?? this.timestamp();
+    const createdAt = input.created_at ?? input.updated_at ?? clockDate(this.now).toISOString();
     const updatedAt = input.updated_at ?? createdAt;
     if (createdAt !== updatedAt) {
       throw invalidState("Control-plane state created_at and updated_at must match.");
@@ -240,23 +239,6 @@ export class ControlPlaneStateStore {
     return state;
   }
 
-  private timestamp(): string {
-    const value = this.now();
-    if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
-      throw invalidState("control-plane clock returned an invalid timestamp.");
-    }
-    return value.toISOString();
-  }
-
-  private nextTimestamp(previous: string): string {
-    const current = Date.parse(previous);
-    const now = Date.parse(this.timestamp());
-    if (!Number.isFinite(current) || !Number.isFinite(now)) {
-      throw invalidState("control-plane state contains an invalid timestamp.");
-    }
-    return new Date(Math.max(now, current + 1)).toISOString();
-  }
-
   private async withUpdateMutex<T>(runId: string, operation: () => Promise<T>): Promise<T> {
     const paths = runPaths(runId);
     await assertSafeRunDirectory(this.root, paths.run_dir);
@@ -264,7 +246,8 @@ export class ControlPlaneStateStore {
     try {
       return await operation();
     } finally {
-      await releaseControlPlaneUpdateMutex(this.root, handle);
+      await removeClaimedMarker(this.root, handle.relative_path, handle.marker,
+        (path) => readControlPlaneUpdateMutex(this.root, path));
     }
   }
 }
@@ -280,139 +263,23 @@ async function acquireControlPlaneUpdateMutex(
 ): Promise<ControlPlaneUpdateMutexHandle> {
   const relativePath = controlPlaneUpdateMutexPath(runId);
   for (let attempt = 0; attempt < CONTROL_PLANE_UPDATE_MUTEX_ATTEMPTS; attempt += 1) {
-    const created = await createControlPlaneUpdateMutex(root, relativePath, now);
-    if (created !== undefined) return created;
+    const marker = newControlPlaneUpdateMutex(now);
+    if (await createExclusiveRunJson(root, relativePath, marker)) return { relative_path: relativePath, marker };
 
     const observed = await readControlPlaneUpdateMutex(root, relativePath);
     if (observed === undefined) continue;
     if (!isControlPlaneUpdateMutexStale(observed, now)) {
       throw mutexBusy(relativePath, "Runner control-plane state is being updated.");
     }
-    await recoverStaleControlPlaneUpdateMutex(root, relativePath, observed, now);
+    const recovered = await removeClaimedMarker(root, relativePath, observed,
+      (path) => readControlPlaneUpdateMutex(root, path), (value) => isControlPlaneUpdateMutexStale(value, now));
+    if (!recovered) throw mutexBusy(relativePath, "Runner control-plane update mutex changed during recovery.");
   }
   throw mutexBusy(relativePath, "Runner control-plane state update contention did not settle.");
 }
 
-async function createControlPlaneUpdateMutex(
-  root: string,
-  relativePath: string,
-  now: () => Date
-): Promise<ControlPlaneUpdateMutexHandle | undefined> {
-  const marker = newControlPlaneUpdateMutex(now);
-  const absolutePath = join(root, relativePath);
-  const temporaryPath = `${absolutePath}.tmp-${process.pid}-${Date.now()}-${randomUUID()}`;
-  try {
-    const handle = await open(
-      temporaryPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
-      0o600
-    );
-    try {
-      await handle.writeFile(`${JSON.stringify(marker)}\n`, "utf8");
-    } finally {
-      await handle.close();
-    }
-    // Publish only complete marker bytes. The hard link is the exclusive
-    // create-if-absent operation for the fixed mutex path.
-    await link(temporaryPath, absolutePath);
-    return { relative_path: relativePath, marker };
-  } catch (error) {
-    if (isAlreadyExistsOrLoop(error)) return undefined;
-    throw error;
-  } finally {
-    await rm(temporaryPath, { force: true }).catch(() => undefined);
-  }
-}
-
-async function releaseControlPlaneUpdateMutex(
-  root: string,
-  handle: ControlPlaneUpdateMutexHandle
-): Promise<void> {
-  const current = await readControlPlaneUpdateMutex(root, handle.relative_path);
-  if (current === undefined || !sameControlPlaneUpdateMutex(current, handle.marker)) return;
-
-  const quarantineRelativePath = `${handle.relative_path}.tmp-${randomUUID()}`;
-  try {
-    await rename(
-      join(root, handle.relative_path),
-      join(root, quarantineRelativePath)
-    );
-  } catch (error) {
-    if (isNotFoundError(error)) return;
-    throw error;
-  }
-
-  try {
-    const quarantined = await readControlPlaneUpdateMutex(root, quarantineRelativePath);
-    if (quarantined === undefined || !sameControlPlaneUpdateMutex(quarantined, handle.marker)) {
-      await restoreQuarantinedMutex(root, handle.relative_path, quarantineRelativePath);
-      return;
-    }
-    const replacement = await readControlPlaneUpdateMutex(root, handle.relative_path);
-    if (replacement !== undefined) {
-      await restoreQuarantinedMutex(root, handle.relative_path, quarantineRelativePath);
-      return;
-    }
-    await rm(join(root, quarantineRelativePath), { force: false });
-  } catch (error) {
-    await restoreQuarantinedMutex(root, handle.relative_path, quarantineRelativePath);
-    throw error;
-  }
-}
-
-async function recoverStaleControlPlaneUpdateMutex(
-  root: string,
-  relativePath: string,
-  observed: ControlPlaneUpdateMutex,
-  now: () => Date
-): Promise<void> {
-  const quarantineRelativePath = `${relativePath}.tmp-${randomUUID()}`;
-  try {
-    // Rename is the claim operation. If it loses a race, the next acquisition
-    // attempt re-reads the marker rather than deleting by path.
-    await rename(join(root, relativePath), join(root, quarantineRelativePath));
-  } catch (error) {
-    if (isNotFoundError(error)) return;
-    throw error;
-  }
-
-  try {
-    const quarantined = await readControlPlaneUpdateMutex(root, quarantineRelativePath);
-    if (
-      quarantined === undefined
-      || !sameControlPlaneUpdateMutex(quarantined, observed)
-      || !isControlPlaneUpdateMutexStale(quarantined, now)
-    ) {
-      await restoreQuarantinedMutex(root, relativePath, quarantineRelativePath);
-      throw mutexBusy(relativePath, "Runner control-plane update mutex changed during recovery.");
-    }
-
-    const latest = await readControlPlaneUpdateMutex(root, quarantineRelativePath);
-    if (
-      latest === undefined
-      || !sameControlPlaneUpdateMutex(latest, observed)
-      || !isControlPlaneUpdateMutexStale(latest, now)
-    ) {
-      await restoreQuarantinedMutex(root, relativePath, quarantineRelativePath);
-      throw mutexBusy(relativePath, "Runner control-plane update mutex changed during recovery.");
-    }
-
-    // A contender may have installed a new marker while the stale instance was
-    // quarantined. Preserve that marker and fail conservatively.
-    const replacement = await readControlPlaneUpdateMutex(root, relativePath);
-    if (replacement !== undefined) {
-      await restoreQuarantinedMutex(root, relativePath, quarantineRelativePath);
-      throw mutexBusy(relativePath, "Runner control-plane update mutex was replaced during recovery.");
-    }
-    await rm(join(root, quarantineRelativePath), { force: false });
-  } catch (error) {
-    await restoreQuarantinedMutex(root, relativePath, quarantineRelativePath);
-    throw error;
-  }
-}
-
 function newControlPlaneUpdateMutex(now: () => Date): ControlPlaneUpdateMutex {
-  const timestamp = controlPlaneMutexTimestamp(now);
+  const timestamp = clockDate(now).toISOString();
   return ControlPlaneUpdateMutexSchema.parse({
     schema_version: 1,
     owner_id: randomUUID(),
@@ -437,129 +304,17 @@ async function readControlPlaneUpdateMutex(
     }
     throw error;
   }
-  const createdAt = Date.parse(marker.created_at);
-  const updatedAt = Date.parse(marker.updated_at);
-  if (!Number.isFinite(createdAt) || !Number.isFinite(updatedAt) || updatedAt < createdAt) {
+  if (Date.parse(marker.updated_at) < Date.parse(marker.created_at)) {
     throw invalidState("Runner control-plane update mutex timestamps are invalid.", relativePath);
   }
   return marker;
 }
 
 function isControlPlaneUpdateMutexStale(marker: ControlPlaneUpdateMutex, now: () => Date): boolean {
-  const updatedAt = Date.parse(marker.updated_at);
-  const current = now();
-  const currentAt = current instanceof Date ? current.getTime() : Number.NaN;
-  if (!Number.isFinite(updatedAt) || !Number.isFinite(currentAt)) {
-    throw invalidState("Runner control-plane update mutex clock is invalid.");
-  }
-  return currentAt - updatedAt > CONTROL_PLANE_UPDATE_MUTEX_STALE_AFTER_MS;
-}
-
-function controlPlaneMutexTimestamp(now: () => Date): string {
-  const value = now();
-  if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
-    throw invalidState("control-plane update mutex clock returned an invalid timestamp.");
-  }
-  return value.toISOString();
-}
-
-async function restoreQuarantinedMutex(
-  root: string,
-  markerRelativePath: string,
-  quarantineRelativePath: string
-): Promise<void> {
-  const markerAbsolutePath = join(root, markerRelativePath);
-  const quarantineAbsolutePath = join(root, quarantineRelativePath);
-  let quarantineStat;
-  try {
-    quarantineStat = await lstat(quarantineAbsolutePath);
-  } catch (error) {
-    if (isNotFoundError(error)) return;
-    return;
-  }
-  if (!quarantineStat.isFile() || quarantineStat.isSymbolicLink()) return;
-
-  try {
-    const markerStat = await lstat(markerAbsolutePath);
-    if (sameFileIdentity(markerStat, quarantineStat)) {
-      await rm(quarantineAbsolutePath, { force: false }).catch(() => undefined);
-    }
-    return;
-  } catch (error) {
-    if (!isNotFoundError(error)) return;
-  }
-
-  // The original path is absent. A hard-link claim preserves the exact
-  // quarantined bytes and fails without overwriting a contender's marker.
-  try {
-    await link(quarantineAbsolutePath, markerAbsolutePath);
-  } catch {
-    return;
-  }
-  await rm(quarantineAbsolutePath, { force: false }).catch(() => undefined);
-}
-
-function sameControlPlaneUpdateMutex(
-  left: ControlPlaneUpdateMutex,
-  right: ControlPlaneUpdateMutex
-): boolean {
-  return left.schema_version === right.schema_version
-    && left.owner_id === right.owner_id
-    && left.lease_token === right.lease_token
-    && left.created_at === right.created_at
-    && left.updated_at === right.updated_at;
-}
-
-function sameFileIdentity(
-  left: { dev: number; ino: number },
-  right: { dev: number; ino: number }
-): boolean {
-  return left.dev !== 0
-    && left.ino !== 0
-    && left.dev === right.dev
-    && left.ino === right.ino;
-}
-
-async function createSafeState(
-  root: string,
-  relativePath: string,
-  value: AgentRunnerControlPlaneState
-): Promise<void> {
-  const absolutePath = join(root, relativePath);
-  const temporaryPath = `${absolutePath}.tmp-${process.pid}-${Date.now()}-${randomUUID()}`;
-  const content = `${JSON.stringify(value, null, 2)}\n`;
-  try {
-    await mkdir(join(root, relativePath.split("/").slice(0, -1).join("/")), { recursive: false })
-      .catch((error) => {
-        if (!isAlreadyExistsError(error)) throw error;
-      });
-    const handle = await open(
-      temporaryPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
-      0o600
-    );
-    try {
-      await handle.writeFile(content, "utf8");
-    } finally {
-      await handle.close();
-    }
-    // A hard link gives create-if-absent semantics while keeping the completed
-    // temporary bytes intact. It cannot overwrite a pre-existing artifact.
-    await link(temporaryPath, absolutePath);
-  } catch (error) {
-    if (isAlreadyExistsError(error)) {
-      throw stateAlreadyExists(relativePath);
-    }
-    throw error;
-  } finally {
-    await rm(temporaryPath, { force: true }).catch(() => undefined);
-  }
+  return clockDate(now).getTime() - Date.parse(marker.updated_at) > CONTROL_PLANE_UPDATE_MUTEX_STALE_AFTER_MS;
 }
 
 function parseState(raw: string, path: string): AgentRunnerControlPlaneState {
-  if (Buffer.byteLength(raw, "utf8") > MAX_CONTROL_PLANE_STATE_BYTES) {
-    throw invalidState("Runner control-plane state artifact exceeds its size limit.", path);
-  }
   try {
     return AgentRunnerControlPlaneStateSchema.parse(JSON.parse(raw));
   } catch (error) {

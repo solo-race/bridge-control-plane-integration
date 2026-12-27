@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { writeExclusiveJson, isAlreadyExistsError } from "../runtime/fs-helpers.js";
+import { clockDate } from "./clock.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { AGENT_RUNNER_RUNS_DIR, AgentRunnerRunIdSchema } from "./artifact-contracts.js";
 import { assertSafeRunDirectory, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
@@ -130,7 +131,7 @@ export class CancelIntentStore {
     if (operationId !== null && !ControlPlaneIdSchema.safeParse(operationId).success) {
       throw invalidCancelIntent("Cancel intent operation identity is invalid.");
     }
-    const timestamp = this.timestamp();
+    const timestamp = clockDate(this.now, invalidCancelIntent).toISOString();
     const record = parseRecord({
       schema_version: 1,
       repo_id: input.repoId,
@@ -243,16 +244,8 @@ export class CancelIntentStore {
 
   /** Never move `updated_at` backwards, whatever the injected clock reports. */
   private monotonicTimestamp(record: CancelIntentRecord): string {
-    const timestamp = this.timestamp();
-    return Date.parse(timestamp) < Date.parse(record.updated_at) ? record.updated_at : timestamp;
-  }
-
-  private timestamp(): string {
-    const value = this.now();
-    if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
-      throw invalidCancelIntent("Cancel intent clock returned an invalid timestamp.");
-    }
-    return value.toISOString();
+    const current = clockDate(this.now, invalidCancelIntent);
+    return current.getTime() < Date.parse(record.updated_at) ? record.updated_at : current.toISOString();
   }
 }
 

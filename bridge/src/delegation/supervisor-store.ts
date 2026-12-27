@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -9,13 +9,9 @@ import {
   MAX_BLOCKED_ADMISSION_RUNS,
   type AgentRunnerSupervisorState
 } from "./artifact-contracts.js";
-import {
-  atomicWriteJson,
-  hasFsErrorCode,
-  isAlreadyExistsError,
-  isNotFoundError
-} from "../runtime/fs-helpers.js";
-import { readSafeRunArtifact } from "./safe-artifact.js";
+import { atomicWriteJson, hasFsErrorCode } from "../runtime/fs-helpers.js";
+import { removeClaimedMarker } from "./marker.js";
+import { assertSafeRunDirectory, createExclusiveRunJson, readSafeRunArtifact } from "./safe-artifact.js";
 import { RepoReaderError } from "../runtime/errors.js";
 
 export const AGENT_RUNNER_SUPERVISOR_STATE_PATH = `${AGENT_RUNNER_RUNS_DIR}/.runner-supervisor.json`;
@@ -318,10 +314,7 @@ export class DelegationSupervisorStore {
    * same path.
    */
   private async writeState(state: AgentRunnerSupervisorState): Promise<void> {
-    const directory = join(this.root, AGENT_RUNNER_RUNS_DIR);
-    await mkdir(directory, { recursive: true });
-    const directoryStat = await lstat(directory);
-    if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) throw unsafeStateError();
+    await assertSafeRunDirectory(this.root, AGENT_RUNNER_RUNS_DIR);
     await atomicWriteJson(join(this.root, AGENT_RUNNER_SUPERVISOR_STATE_PATH), state);
   }
 
@@ -345,6 +338,8 @@ export class DelegationSupervisorStore {
       updated_at: now
     };
 
+    await mkdir(join(this.root, AGENT_RUNNER_RUNS_DIR), { recursive: true });
+    await assertSafeRunDirectory(this.root, AGENT_RUNNER_RUNS_DIR);
     const deadline = Date.now() + waitBudgetMs;
     let retryDelayMs = MUTEX_RETRY_DELAY_MS;
 
@@ -355,8 +350,9 @@ export class DelegationSupervisorStore {
       if (await this.createMutex(record)) return record;
 
       const observed = await this.readMutexFile(SUPERVISOR_MUTEX_RELATIVE_PATH);
-      if (observed && Date.now() - Date.parse(observed.updated_at) > MUTEX_STALE_AFTER_MS) {
-        await this.clearStaleMutex(observed);
+      if (observed && isStaleMutex(observed)) {
+        await removeClaimedMarker(this.root, SUPERVISOR_MUTEX_RELATIVE_PATH, observed,
+          (path) => this.readMutexFile(path), isStaleMutex);
         continue;
       }
       await delay(Math.min(retryDelayMs, Math.max(0, deadline - Date.now())));
@@ -370,15 +366,9 @@ export class DelegationSupervisorStore {
    * error, so an unusable path is never misread as contention.
    */
   private async createMutex(record: SupervisorMutex): Promise<boolean> {
-    await mkdir(join(this.root, AGENT_RUNNER_RUNS_DIR), { recursive: true });
     try {
-      await writeFile(join(this.root, SUPERVISOR_MUTEX_RELATIVE_PATH), `${JSON.stringify(record, null, 2)}\n`, {
-        encoding: "utf8",
-        flag: "wx"
-      });
-      return true;
+      return await createExclusiveRunJson(this.root, SUPERVISOR_MUTEX_RELATIVE_PATH, record);
     } catch (error) {
-      if (isAlreadyExistsError(error)) return false;
       // A create that races another process releasing the same path is
       // reported as EPERM/EACCES/EBUSY on Windows: that is contention, not a
       // broken deployment, so it retries inside the bounded acquisition loop.
@@ -387,29 +377,9 @@ export class DelegationSupervisorStore {
     }
   }
 
-  /**
-   * Remove a stale holder only after the quarantined bytes re-validate as the
-   * exact record that was observed, so a holder that changed in between keeps
-   * its claim and this writer fails closed instead of stealing it.
-   */
-  private async clearStaleMutex(observed: SupervisorMutex): Promise<void> {
-    const quarantineRelativePath = `${SUPERVISOR_MUTEX_RELATIVE_PATH}.stale-${observed.token}`;
-    try {
-      await rename(join(this.root, SUPERVISOR_MUTEX_RELATIVE_PATH), join(this.root, quarantineRelativePath));
-    } catch (error) {
-      if (isNotFoundError(error) || isAlreadyExistsError(error)) return;
-      throw mutexUnavailableError();
-    }
-    const confirmed = await this.readMutexFile(quarantineRelativePath);
-    if (confirmed?.token !== observed.token) return;
-    await rm(join(this.root, quarantineRelativePath), { force: true }).catch(() => undefined);
-  }
-
   /** Release only the mutex this call acquired; anything else is left alone. */
   private async releaseMutex(held: SupervisorMutex): Promise<void> {
-    const current = await this.readMutexFile(SUPERVISOR_MUTEX_RELATIVE_PATH).catch(() => undefined);
-    if (current?.token !== held.token) return;
-    await rm(join(this.root, SUPERVISOR_MUTEX_RELATIVE_PATH), { force: true }).catch(() => undefined);
+    await removeClaimedMarker(this.root, SUPERVISOR_MUTEX_RELATIVE_PATH, held, (path) => this.readMutexFile(path));
   }
 
   /**
@@ -419,26 +389,25 @@ export class DelegationSupervisorStore {
    * never be overwritten.
    */
   private async readMutexFile(relativePath: string): Promise<SupervisorMutex | undefined> {
-    const absolutePath = join(this.root, relativePath);
     try {
-      const stat = await lstat(absolutePath);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_MUTEX_BYTES) {
-        throw mutexUnavailableError();
-      }
-      return SupervisorMutexSchema.parse(JSON.parse(await readFile(absolutePath, "utf8")));
+      const raw = await readSafeRunArtifact(this.root, relativePath, MAX_MUTEX_BYTES);
+      return raw === undefined ? undefined : SupervisorMutexSchema.parse(JSON.parse(raw));
     } catch (error) {
       // A missing parent or a temporarily locked file is retried by the acquisition loop.
-      if (hasFsErrorCode(error, "ENOENT", "ENOTDIR", "EPERM", "EACCES", "EBUSY")) return undefined;
-      if (error instanceof SyntaxError || error instanceof z.ZodError) throw mutexUnavailableError();
+      if (hasFsErrorCode(error, "ENOTDIR", "EPERM", "EACCES", "EBUSY")) return undefined;
+      if (error instanceof SyntaxError || error instanceof z.ZodError
+        || error instanceof RepoReaderError && error.code === "AGENT_RUN_ARTIFACT_INVALID") throw mutexUnavailableError();
       throw error;
     }
   }
 }
 
-/** Mirrors the public staleness rule: an unparseable heartbeat is never live. */
+function isStaleMutex(marker: SupervisorMutex): boolean {
+  return Date.now() - Date.parse(marker.updated_at) > MUTEX_STALE_AFTER_MS;
+}
+
 function isStale(state: AgentRunnerSupervisorState, nowMs: number): boolean {
-  const heartbeatMs = Date.parse(state.heartbeat_at);
-  return !Number.isFinite(heartbeatMs) || nowMs - heartbeatMs > state.stale_after_ms;
+  return nowMs - Date.parse(state.heartbeat_at) > state.stale_after_ms;
 }
 
 /**
@@ -460,12 +429,11 @@ function isOwnedProcessLive(state: AgentRunnerSupervisorState, nowMs: number): b
  */
 function isForeignPublisherLive(
   state: AgentRunnerSupervisorState,
-  publisherId: string | undefined,
+  publisherId: string,
   nowMs: number
 ): boolean {
-  if (state.publisher_id === publisherId) return false;
-  if (isStale(state, nowMs)) return false;
-  return state.publisher_id === undefined || isOwnedProcessLive(state, nowMs);
+  if (state.publisher_id === undefined) return !isStale(state, nowMs);
+  return state.publisher_id !== publisherId && isOwnedProcessLive(state, nowMs);
 }
 
 /**

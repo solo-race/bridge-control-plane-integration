@@ -1,6 +1,6 @@
-import { mkdir, open, readdir } from "node:fs/promises";
+import { open, readdir } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { ZodError } from "zod";
 import {
   AGENT_RUNNER_RUNS_DIR,
@@ -21,7 +21,8 @@ import { RepoReaderError } from "../runtime/errors.js";
 import { parseCodexRunManifest, type CodexRunManifest } from "../services/codex-run-manifest.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
-import { assertSafeRunDirectory, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
+import { clockDate } from "./clock.js";
+import { assertSafeRunDirectory, assertSafeRunWrite, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 
 const MAX_STATUS_BYTES = 256 * 1024;
 const MAX_EVENTS_BYTES = 4 * 1024 * 1024;
@@ -126,7 +127,7 @@ export class DelegationRunStore {
     const status = AgentRunnerStatusSchema.parse({
       schema_version: 2,
       ...input,
-      updated_at: input.updated_at ?? this.now().toISOString()
+      updated_at: input.updated_at ?? clockDate(this.now).toISOString()
     });
     const path = runPaths(status.run_id).status_path;
     await writeSafeRunJson(this.root, path, status);
@@ -181,22 +182,25 @@ export class DelegationRunStore {
     const event = AgentRunnerEventSchema.parse({
       schema_version: 1,
       ...input,
-      timestamp: input.timestamp ?? this.now().toISOString(),
+      timestamp: input.timestamp ?? clockDate(this.now).toISOString(),
       ...(input.summary === undefined ? {} : { summary: redactSensitiveText(input.summary) })
     });
-    const path = join(this.root, runPaths(event.run_id).events_path);
-    const relativePath = runPaths(event.run_id).events_path;
-    const existing = await readSafeRunArtifact(this.root, relativePath, MAX_EVENTS_BYTES);
+    const { events_path } = runPaths(event.run_id);
+    await assertSafeRunWrite(this.root, events_path);
     const line = `${JSON.stringify(event)}\n`;
-    if (Buffer.byteLength(existing ?? "", "utf8") + Buffer.byteLength(line, "utf8") > MAX_EVENTS_BYTES) {
-      throw new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "Runner event artifact exceeds its size limit.");
-    }
-    await assertSafeRunDirectory(this.root, runPaths(event.run_id).run_dir);
-    await mkdir(dirname(path), { recursive: true });
-    const handle = await open(path, fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW, 0o600);
+    // Unlike an exclusive create, append may open an existing entry. Do not
+    // block on a swapped FIFO, and charge the size of the actual open file.
+    const handle = await open(
+      join(this.root, events_path),
+      fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+      0o600
+    );
     try {
       const stat = await handle.stat();
-      if (!stat.isFile()) throw new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "Runner event artifact is unsafe.");
+      if (!stat.isFile()) throw invalidArtifact(events_path);
+      if (stat.size + Buffer.byteLength(line, "utf8") > MAX_EVENTS_BYTES) {
+        throw new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "Runner event artifact exceeds its size limit.");
+      }
       await handle.write(line, undefined, "utf8");
     } finally {
       await handle.close();

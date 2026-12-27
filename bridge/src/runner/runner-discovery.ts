@@ -4,6 +4,7 @@ import { TERMINAL_RUNNER_STATUSES, type AgentRunnerName, type AgentRunnerStatus 
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
 import { isRunnerLockActive, isRunnerLockLost, RunnerLockStore, type RunnerLockOwnership } from "../delegation/runner-lock-store.js";
+import { clockDate } from "../delegation/clock.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import type { RootRegistry } from "../services/root-registry.js";
@@ -100,7 +101,7 @@ export class DelegationRunDiscovery {
   }
 
   async scan(): Promise<DiscoveryPass> {
-    const scannedAt = this.timestamp();
+    const scannedAt = clockDate(this.now).toISOString();
     const repos: RepoDiscoveryOutcome[] = [];
     const count = this.repoIds.length;
     const offset = count === 0 ? 0 : this.passIndex % count;
@@ -345,14 +346,6 @@ export class DelegationRunDiscovery {
         pushWarning(outcome, WARNING_LEASE_RELEASE_FAILED);
       }
     }
-  }
-
-  private timestamp(): string {
-    const value = this.now();
-    if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
-      throw new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "Runner discovery clock returned an invalid timestamp.");
-    }
-    return value.toISOString();
   }
 }
 

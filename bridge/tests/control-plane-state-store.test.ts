@@ -1,3 +1,4 @@
+import { writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -376,6 +377,42 @@ describe("ControlPlaneStateStore", () => {
     await expect(store.update(REPO_ID, RUN_ID, { operation_id: "operation-a" })).rejects.toBeDefined();
 
     expect(await readFile(path, "utf8")).toBe(before);
+    await expect(store.read(REPO_ID, RUN_ID)).resolves.toMatchObject({ operation_id: null });
+  });
+
+  test("a mutex with reversed timestamps is not a stale claim", async () => {
+    const { root } = await createFixture();
+    const store = createStore(root, fakeClock());
+    await store.write(baseInput());
+    const marker = { ...updateMutexMarker(INITIAL_TIME), updated_at: staleTimestamp() };
+    await writeFile(mutexPath(root), JSON.stringify(marker));
+
+    await expect(store.update(REPO_ID, RUN_ID, { operation_id: "operation-a" })).rejects.toMatchObject({
+      code: "AGENT_RUN_ARTIFACT_INVALID"
+    });
+    expect(await readState(mutexPath(root))).toEqual(marker);
+  });
+
+  test("restores a mutex that was refreshed between observation and quarantine", async () => {
+    const { root } = await createFixture();
+    await createStore(root, fakeClock()).write(baseInput());
+    const stale = updateMutexMarker(staleTimestamp());
+    const refreshed = { ...stale, updated_at: INITIAL_TIME };
+    const path = mutexPath(root);
+    await writeFile(path, JSON.stringify(stale));
+    let reads = 0;
+    const store = new ControlPlaneStateStore(root, {
+      now: () => {
+        // The first read creates our candidate; the second checks the incumbent.
+        if (++reads === 2) writeFileSync(path, JSON.stringify(refreshed));
+        return new Date(INITIAL_TIME);
+      }
+    });
+
+    await expect(store.update(REPO_ID, RUN_ID, { operation_id: "operation-a" })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_INVALID_REQUEST", retryable: true
+    });
+    expect(await readState(path)).toEqual(refreshed);
     await expect(store.read(REPO_ID, RUN_ID)).resolves.toMatchObject({ operation_id: null });
   });
 

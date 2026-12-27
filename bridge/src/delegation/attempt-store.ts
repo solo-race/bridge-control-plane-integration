@@ -2,6 +2,7 @@ import type { ControlPlaneRunner } from "../runner/control-plane-contracts.js";
 import { AgentRunnerAttemptSchema, type AgentRunnerAttempt } from "./artifact-contracts.js";
 import { readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 import { runPaths } from "./run-store.js";
+import { clockDate } from "./clock.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { ZodError } from "zod";
 
@@ -39,7 +40,7 @@ export class DelegationAttemptStore {
     const attempt = AgentRunnerAttemptSchema.parse({
       schema_version: 1,
       ...input,
-      updated_at: input.updated_at ?? this.now().toISOString()
+      updated_at: input.updated_at ?? clockDate(this.now, invalidAttempt).toISOString()
     });
     await writeSafeRunJson(this.root, attemptPath(attempt.run_id), attempt);
     return attempt;
@@ -64,7 +65,7 @@ export class DelegationAttemptStore {
       });
     }
 
-    const initialStartedAt = startedAt ?? this.timestamp();
+    const initialStartedAt = startedAt ?? clockDate(this.now, invalidAttempt).toISOString();
     return this.write({
       repo_id: repoId,
       run_id: runId,
@@ -80,7 +81,7 @@ export class DelegationAttemptStore {
   async settleStart(repoId: string, runId: string, startedAt: string | undefined, provider: ControlPlaneRunner): Promise<AgentRunnerAttempt> {
     const current = await this.read(repoId, runId);
     if (current === undefined) {
-      const initialStartedAt = startedAt ?? this.timestamp();
+      const initialStartedAt = startedAt ?? clockDate(this.now, invalidAttempt).toISOString();
       return this.write({
         repo_id: repoId,
         run_id: runId,
@@ -100,22 +101,14 @@ export class DelegationAttemptStore {
       started_at: current.started_at
     });
   }
-
-  private timestamp(): string {
-    const value = this.now();
-    if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
-      throw invalidAttempt();
-    }
-    return value.toISOString();
-  }
 }
 
 export function attemptPath(runId: string): string {
   return `${runPaths(runId).run_dir}/runner.attempt.json`;
 }
 
-function invalidAttempt(): RepoReaderError {
-  return new RepoReaderError("RUNNER_INTERACTION_INVALID", "Runner attempt identity does not match the selected run.");
+function invalidAttempt(message = "Runner attempt identity does not match the selected run."): RepoReaderError {
+  return new RepoReaderError("RUNNER_INTERACTION_INVALID", message);
 }
 
 function assertStartAttempt(attempt: AgentRunnerAttempt, repoId: string, runId: string, provider: ControlPlaneRunner): void {
