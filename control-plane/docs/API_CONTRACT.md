@@ -172,8 +172,8 @@ operations:
 - `inline`: default. The stdio server can submit, poll, and execute operations.
 - `client`: submit/status/read surface only. It never picks up queued durable
   operations and delegates control actions to the worker command queue.
-- `worker`: long-running scheduler. It owns app-server, leases, queue slots, and
-  resource locks.
+- `worker`: long-running scheduler. It owns app-server and enabled Pi RPC
+  processes, leases, queue slots, and resource locks.
 - `observe`: read-only heartbeat process for rollout checks. It never acquires
   leases.
 
@@ -219,6 +219,7 @@ Operation status adds:
 - `slotState`
 - `resourceLockState`
 - `operationRowAgeSeconds`
+- `executionObservation`
 - `turnFreshness`
 - `workerFreshness`
 - `stalenessMeaning`
@@ -239,14 +240,20 @@ If there are active running turns but no queued or blocked work,
 interpret active slots alone as a reason to create a retry or wait for a queue
 slot.
 
-`stalenessSeconds` remains as a compatibility alias for operation row age. New
-clients should read `stalenessMeaning`; a stale operation row is not enough to
-declare a stalled turn without `turnFreshness` and `workerFreshness` evidence.
+`stalenessSeconds` remains a compatibility alias for operation row age.
+Read `executionObservation.state` and `executionObservation.currentStatus`
+before treating a recorded `status` as current.
+`turnFreshness.lastObservationAgeSeconds` is independent of
+`turnFreshness.lastProgressAgeSeconds` and `workerFreshness.heartbeatAgeSeconds`.
+See [execution lifecycle](EXECUTION_LIFECYCLE.md) for the status fields,
+recovery decisions, interrupt examples and Runner/Bridge migration.
 
 Worker control commands run on a separate command lane from turn scheduling.
 `codex_get_worker_command_status` is a bounded SQLite read. Pass
 `include_result=false` for the command envelope alone. Otherwise the result
-is included subject to `max_result_chars`.
+is included subject to `max_result_chars`. A completed `codex_interrupt_turn`
+command is not proof of interruption. Check `result.requestAccepted`,
+`result.terminalConfirmed` and `result.interrupted`, then read the operation.
 
 ## External live-test client
 
@@ -612,9 +619,10 @@ Poll with `codex_get_workflow_status`. Review workflow status includes:
 - `reviewThreadId`
 - `reviewTurnId`
 
-Phases are `queued`, `starting_thread`, `starting_review`, `reviewing`,
-`completed`, `failed`, and `orphaned`. Recommended actions are `wait_review`,
-`read_review_report`, `answer_pending_interaction`, and `inspect_diagnostics`.
+Phases include `queued`, `starting_thread`, `starting_review`, `reviewing`,
+`recovery_pending`, `completed`, `failed`, and `orphaned`. Recommended actions
+are `wait_review`, `read_review_report`, `answer_pending_interaction`, and
+`inspect_diagnostics`.
 
 `codex_get_operation_status` for the internal `review_start` operation includes
 `reviewState`:
@@ -627,10 +635,10 @@ Phases are `queued`, `starting_thread`, `starting_review`, `reviewing`,
 - `reviewState.delivery`
 - `reviewState.startAttempted`
 
-If MCP restarts after `review/start` was attempted but before the review turn id
-is persisted, MCP does not start a second review blindly. It marks the operation
-`unknown_after_app_server_exit` and the workflow moves to `orphaned` with
-`nextRecommendedAction="inspect_diagnostics"`.
+If the `review/start` receipt is missing, a worker restart does not prove the
+review stopped. The operation stays in `recovery_pending` with its claim held.
+The original owner can still bind a matching late receipt. Poll the existing
+`reviewOperationId`; do not start a second review.
 
 When the review turn completes, MCP extracts the final assistant message into
 `finalReport`. Valid JSON is exposed as structured report data. Plain text is
@@ -705,9 +713,10 @@ Public defaults are conservative:
 - `CODEX_MCP_TURN_STALL_TIMEOUT_SECONDS=900`
 - `CODEX_MCP_STALLED_TURN_ACTION=diagnose_only`
 
-`diagnose_only` never interrupts a turn by itself. Agents should collect
-diagnostics and run repair actions with `dry_run=true` before retrying or
-interrupting work.
+The snapshot excludes currently observed turns and pending interactions. It
+reports `automaticInterruptEnabled=false` even if the configured mode is
+`interrupt`. The diagnostic threshold is not a runtime deadline. Collect
+diagnostics and preview repairs with `dry_run=true` before intervening.
 
 ## Session results
 

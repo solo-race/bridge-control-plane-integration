@@ -219,7 +219,8 @@ Recommended local shape:
 - every MCP client uses the same `CODEX_HOME` and `CODEX_MCP_STATE_DB`;
 - MCP client entries run with `CODEX_MCP_EXECUTION_MODE=client`;
 - one long-running `codex-control-plane-mcp-worker` process owns
-  `codex-app-server`, leases, queue slots, and resource locks;
+  Codex App Server and enabled Pi RPC processes, leases, queue slots, and
+  resource locks;
 - clients call `codex_submit_task`, then poll status. They do not execute queued
   operations themselves.
 
@@ -268,6 +269,12 @@ New status tools:
 `slotState.claimed=true` and a `slotClaim` with the worker id, slot type, and
 claim time. `codex_get_queue_status` separates queued work from running turn
 operations, auxiliary operations, active turn slots, and lock conflicts.
+
+Read `executionObservation` alongside `status`. A worker heartbeat does not
+confirm a particular turn. With `phase="recovery_pending"`, the recorded status
+may still be `running` even though the current status is unknown. Keep the same
+operation ID; do not resubmit or reclaim its slot. See
+[execution lifecycle and Runner migration](docs/EXECUTION_LIFECYCLE.md).
 
 When a workflow is waiting for capacity, `codex_get_workflow_status` mirrors the
 nested operation queue state in `workflowOperationQueueState`. Use
@@ -530,6 +537,8 @@ healthy. Use targeted cleanup for that debt instead of blocking new work.
 Status payloads now separate freshness signals:
 
 - `operationRowAgeSeconds`: age of the durable operation row;
+- `turnFreshness.lastObservationAgeSeconds`: age of the last observation,
+  including a successful runtime check;
 - `turnFreshness.lastProgressAgeSeconds`: age of the last turn progress event;
 - `workerFreshness.heartbeatAgeSeconds`: age of the worker heartbeat;
 - `stalenessMeaning="operation_row_age"` for the compatibility
@@ -560,7 +569,9 @@ MCP process and the worker. Without this setting, Pi is disabled. Calls without
 2. Poll `codex_get_operation_status(operation_id=...)` for progress and the
    terminal result. A prompt receipt means Pi accepted the turn, not that the
    answer is ready. A native command can instead finish as `handled` without a
-   model reply. Cancel with `codex_interrupt_turn(operation_id=...)`.
+   model reply. Request cancellation with `codex_interrupt_turn(operation_id=...)`.
+   Poll the operation for confirmation; an abort acknowledgement is not a
+   terminal result.
 3. For a follow-up, pass the returned `chatId` as `chat_id` with
    `runner="pi_rpc"` and `operation_type="send_message"`. Pi reuses the live
    process when available and otherwise reopens the saved session. If a
