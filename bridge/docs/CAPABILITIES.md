@@ -58,6 +58,7 @@ ChatGPT can:
 - list approved repositories and inspect their high-level structure;
 - search for code, text, usages, configuration, or likely entry points;
 - read one known file, a line range, or a bounded set of relevant files;
+- download an authorized file in resumable, SHA-256-verified byte ranges;
 - map file dependencies, symbol references, affected tests, and likely impact;
 - summarize repository-owned product context, scripts, architecture, and active
   work without treating old notes as current truth.
@@ -78,6 +79,7 @@ expiry.
 In `write` or `ship` mode, ChatGPT can:
 
 - create or precisely edit a single file;
+- [upload a text or binary file in chunks](WRITE_WORKFLOWS.md#resumable-file-delivery) without delegating a task;
 - apply one cohesive set of changes across multiple files;
 - use exact-match edits for focused replacements and insertions;
 - prepare transactional patchsets when explicit apply and rollback semantics

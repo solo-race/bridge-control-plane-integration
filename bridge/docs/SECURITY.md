@@ -91,6 +91,19 @@ secret scanning.
 Generated or normally excluded files require an explicit supported override.
 Secret-looking paths remain blocked even with that override.
 
+## Byte Transfers
+
+Downloads return original bytes to the client, not redacted text. Both
+directions reject detected secret content across the complete file, including
+matches split between chunks. This pattern check does not inspect compressed
+or encrypted payloads. Only transfer files you are authorized to share.
+The tools reject links, Git internals and nested repositories. Uploads also
+reject Delegation run paths and apply the write quota to the **whole file**.
+Incomplete uploads are stored in private OS temporary storage outside the
+exposed roots, not in the target tree. A later upload request for that root
+reclaims partials inactive for over 24 hours. Use `abort: true` to discard a
+partial sooner. See [file delivery](WRITE_WORKFLOWS.md#resumable-file-delivery).
+
 ## Write Protection
 
 File writes are opt-in per repository. Before a file-edit tool changes a file,

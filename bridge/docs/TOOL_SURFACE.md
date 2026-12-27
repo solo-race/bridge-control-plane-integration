@@ -227,6 +227,8 @@ Read limits can further constrain a chunk. The **entire** upload must fit
 per repository use private OS temporary storage outside exposed roots;
 inactive partials expire after 24 hours. Use authorized regular files, not
 links, Git internals or nested repositories. Uploads cannot change run state.
+See [Resumable file delivery](WRITE_WORKFLOWS.md#resumable-file-delivery)
+for a worked example, including recovery after a lost response.
 
 ### `repo_write_file`
 

@@ -123,6 +123,50 @@ The `pnpm run add -- <path> --mode write` and `--mode ship` shortcuts intentiona
 
 Use `repo_policy_explain` when a read, write, or cleanup policy question is blocked unexpectedly. It reports the effective read/write/cleanup policy, matched globs, stable block code, local git operation toggles, and next safe step without reading or mutating files. For stage, commit, or recovery path blockers, use `repo_git_review` plus the specific local operation tool result.
 
+## Resumable file delivery
+
+Use `repo_download_file` for exact byte ranges, including binary files, and
+`repo_upload_file` for writes. Neither requires a task, Git action, Runner or
+Plane. Offsets and sizes refer to **decoded bytes**, not Base64 characters.
+See [transfer limits](TOOL_SURFACE.md#repo_upload_file). Pass JSON to MCP
+directly, or to `gpt-repo tools invoke` on stdin as in this Bash example.
+
+This writes four bytes (`00 ff 01 02`) to a **new** `docs/sample.bin` in an
+approved writable repository named `app`. Use an existing directory.
+
+```bash
+sha=2f87beacb6a71f75e3243ce005faf5d99405e02b5e729c7c9c216ef2e2a0544a
+upload() {
+  printf '{"repo_id":"app","path":"docs/sample.bin","size_bytes":4,"sha256":"%s"%s}\n' "$sha" "$1" |
+    gpt-repo tools invoke repo_upload_file
+}
+upload ',"offset":0,"data_base64":"AP8="'
+upload ''   # Progress after a restart: next_offset=2, complete=false
+upload ',"offset":2,"data_base64":"AQI="'
+printf '{"repo_id":"app","path":"docs/sample.bin","offset":2,"expected_sha256":"%s"}\n' "$sha" |
+  gpt-repo tools invoke repo_download_file
+```
+
+Read `structuredContent` on success. The last call returns `AQI=`, the final
+two bytes, `next_offset: 4` and `complete: true`. The destination does not
+appear until the upload is verified. For an empty file send `offset: 0`
+and `data_base64: ""` with the empty file's hash.
+
+- **Download:** use `max_bytes: 0` for metadata only. Keep the original
+  `sha256` with the local partial file, pass it as `expected_sha256` when
+  resuming and request the next local offset. Verify `chunk_sha256` before
+  appending, and verify the final size and hash before using the file.
+  Start over if the source changed.
+- **Upload:** repeat the same path, size, hash and replacement precondition.
+  Supply `expected_old_sha256` to replace a different file and
+  `create_dirs: true` when needed. For early corruption detection include `chunk_sha256`.
+  On a lost response, query progress as above and resume at `next_offset`.
+  Identical retries are safe. A final checksum mismatch discards the partial;
+  restart at zero. To discard one voluntarily use `upload ',"abort":true'`.
+- **Progress:** display `next_offset / size_bytes` for nonempty files. Only
+  `complete: true` confirms the full transfer; `changed: false` can also
+  mean the verified file is already present.
+
 ## Actions
 
 `repo_write_file` uses `action`; `repo_write_changes` uses per-change `type`. The available operations are the same. `write` is the recommended main path when ChatGPT can provide complete final file content.
