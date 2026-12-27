@@ -8,7 +8,6 @@ import {
 } from "./errors.js";
 import { operation_request_from_row, pending_interaction_summary } from "./operation_payloads.js";
 import { response_for_worker } from "./pending_interactions.js";
-import { NO_SESSION_RESULT, tracked_result } from "./session_result.js";
 import { OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
 import { has_turn_receipt } from "./storage_operations.js";
 import type { ToolService } from "./tools.js";
@@ -361,8 +360,7 @@ export class ThreadLifecycleService {
   }
 
   // An RPC deadline or worker loss can follow the actual terminal event.
-  // Resolve the original target under its grant without sending another RPC
-  // or searching history while the command queue holds a write transaction.
+  // Resolve the original target under its grant without sending another RPC.
   settled_interrupt(args: Payload): Payload | null {
     if (!args.operation_id && !args.turn_id) return null;
     try {
@@ -372,17 +370,22 @@ export class ThreadLifecycleService {
       if (!row?.completed_at || !TURN_COMPLETION_OBSERVED_STATUSES.has(row.status)) return null;
       const interrupt = operation ? json_loads_dict(row.result_json).interrupt : json_loads_dict(row.interrupt_json);
       if (!interrupt?.requestedAt) return null;
-      if (row.status === "interrupted") interrupt.confirmedAt = row.completed_at;
-      const receipt = this.interrupt_receipt(row, args.operation_id ?? target?.operationId, interrupt);
-      // A raw Codex completion is not a successful operation without a
-      // result. Use the same persisted text, plan, artifact and tool evidence
-      // as turn status; Pi has already classified its own settlement.
-      if (!operation && row.status === "completed"
-        && !tracked_result(row, this.ctx.storage.get_tracked_turn_plans(row.turn_id)).produced) {
-        receipt.status = "failed";
-        receipt.lastError = NO_SESSION_RESULT;
+      const operationId = args.operation_id ?? target?.operationId;
+      // A generic completion can lack output, or have output or a failure
+      // recorded only in authorized hook/KB history. Use the normal resolver.
+      if (target && row.status === "completed") {
+        const turn = this.ctx.operations.codex_get_turn_status({
+          thread_id: row.thread_id, turn_id: row.turn_id, progress_events: 0,
+        });
+        const current = this.resolve_interrupt_target(args);
+        if (!turn.terminalEvidence?.trusted || current.turnId !== row.turn_id || current.threadId !== row.thread_id
+          || this.ctx.storage.get_tracked_turn(row.turn_id)?.process_generation !== row.process_generation) return null;
+        const receipt = this.interrupt_receipt(turn, operationId, turn.interruptState);
+        if (turn.lastError) receipt.lastError = turn.lastError;
+        return receipt;
       }
-      return receipt;
+      if (row.status === "interrupted") interrupt.confirmedAt = row.completed_at;
+      return this.interrupt_receipt(row, operationId, interrupt);
     } catch (error) {
       if (error instanceof CodexMcpError) return null;
       throw error;

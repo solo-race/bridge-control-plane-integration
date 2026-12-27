@@ -169,7 +169,9 @@ export class CentralWorker {
       const args = isObject(request.arguments) ? request.arguments : {};
       const duration = worker_command_timeout_seconds(args) * 1000;
       const directed = command_type === "codex_interrupt_turn" || command_type === "codex_answer_pending_interaction";
-      const expire = (status: string, updated_at: string) => storage.transaction(() => {
+      const expire = (status: string, updated_at: string) => {
+        // The authorized turn lookup can read history. Don't hold a write
+        // lock over it; the guarded update cannot replace a concurrent reply.
         const settled = status === "running" && command_type === "codex_interrupt_turn"
           ? this.service.lifecycle.settled_interrupt(args) : null;
         const now = now_iso();
@@ -177,11 +179,11 @@ export class CentralWorker {
           ok: true, commandId: command_id, commandType: command_type, status: "timed_out", commandTimedOut: true,
           nextRecommendedAction: "inspect_worker_command", recommendedPollAfterSeconds: 0, pollRecommended: false,
         };
-        storage.run(`UPDATE codex_worker_commands SET status = ?, result_json = ?, completed_at = ?, updated_at = ?, last_error = ?
+        storage.execute_write_with_retry(`UPDATE codex_worker_commands SET status = ?, result_json = ?, completed_at = ?, updated_at = ?, last_error = ?
           WHERE command_id = ? AND status = ? AND updated_at = ?`,
         [settled ? "completed" : "timed_out", JSON.stringify(redact_payload(result)), now, now,
           settled ? null : "Worker command timed out before completion.", command_id, status, updated_at]);
-      });
+      };
       if (directed) {
         if (Date.now() - (parse_iso(command.updated_at) ?? Date.now()) >= duration) {
           expire(command.status, command.updated_at);

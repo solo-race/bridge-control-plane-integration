@@ -1,4 +1,6 @@
 import { once } from "node:events";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { ServerConfig } from "../src/config.js";
 import { PROBE_AFTER_MS, PROBE_TIMEOUT_MS } from "../src/execution_observation.js";
@@ -254,20 +256,34 @@ it("reports an interrupted turn to a queued client even when the interrupt ACK m
   });
 });
 
-it.each([["empty", "failed"], ["tool", "completed"]])("preserves %s completion evidence when an interrupt loses its ACK", async (kind, expected) => {
-  const { operation_id, worker, status, client } = await dispatch(`interrupt ${kind} completion`);
+it.each([
+  ["empty", "failed", null], ["tool", "completed", "tool"], ["history", "completed", "assistant"],
+])("preserves %s completion evidence when an interrupt loses its ACK", async (kind, expected, source) => {
+  const { operation_id, worker, status, client, storage } = await dispatch(`interrupt ${kind === "tool" ? "tool" : "empty"} completion`);
+  if (kind === "history") {
+    const { thread_id, turn_id, cwd } = storage.get_operation(operation_id)!;
+    const dir = join(client.config.kb_history_projects_root, "Project", "threads", thread_id);
+    mkdirSync(dir, { recursive: true });
+    const now = new Date().toISOString();
+    writeFileSync(join(dir, turn_id + ".json"), JSON.stringify({
+      record_type: "turn", ids: { thread_id, turn_id }, status: "completed",
+      project: { name: "Project", key: "Project", cwd },
+      timestamps: { created_at_utc: now, updated_at_utc: now, completed_at_utc: now },
+      messages: [{ sequence: 1, role: "assistant", text: "report from the same attempt" }],
+    }));
+  }
   const { commandId } = await client.call("codex_interrupt_turn", { operation_id, timeout_seconds: 1 });
   await worker.process_worker_commands();
   const terminal = status();
   const error = kind === "empty" ? { lastError: "no_session_result" } : {};
   expect(terminal).toMatchObject({
     status: expected, ...error, reconciliationState: { trustedTerminal: true },
-    sessionResult: { produced: kind === "tool", source: kind === "tool" ? "tool" : null },
+    sessionResult: { produced: !!source, source },
   });
   expect(await client.call("codex_get_worker_command_status", { command_id: commandId })).toMatchObject({
     status: "completed", commandTimedOut: false, result: {
-      operationId: operation_id, requestAccepted: false, interrupted: false, terminalConfirmed: true,
-      status: terminal.status, ...error, pollRecommended: false,
+      operationId: operation_id, threadId: terminal.threadId, turnId: terminal.turnId,
+      requestAccepted: false, interrupted: false, terminalConfirmed: true, status: terminal.status, ...error, pollRecommended: false,
     },
   });
 });
