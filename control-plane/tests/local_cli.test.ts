@@ -281,11 +281,12 @@ describe("worktree-bound local delegation", { timeout: 30_000 }, () => {
     expect(JSON.parse(stdout).status).toBe("interrupted");
   });
 
-  it("interrupts stalled startup and active turns on deadlines without leaving work to replay", () => {
-    for (const prompt of ["stall before acceptance", "hold"]) {
+  it("only reports confirmed foreground interruptions and never replays stalled startup", () => {
+    for (const [prompt, status] of [["stall before acceptance", "unknown_after_app_server_exit"], ["hold", "interrupted"]]) {
       const result = call(["run", prompt, "--timeout", "1"], { code: 124 });
-      expect(result).toMatchObject({ ok: false, status: "interrupted", error: { code: "CODEX_TIMEOUT" } });
-      expect(call(["status", result.operationId]).status).toBe("interrupted");
+      expect(result).toMatchObject({ ok: false, status, error: { code: "CODEX_TIMEOUT" } });
+      expect(call(["status", result.operationId])).toMatchObject({ status, executionObservation: status === "interrupted"
+        ? { state: "terminal" } : { state: "unknown", process: { state: "exited" } } });
     }
   });
 

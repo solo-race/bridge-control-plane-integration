@@ -45,7 +45,8 @@ function fixture() {
 
 it("rechecks the interrupted attempt before returning either the command or its transcript", async () => {
   const { service, worker, storage, turn, other, project, config, poll, recent, hidden } = fixture();
-  turn({ status: "running" });
+  const app = await worker.service.app();
+  turn({ status: "running", process_generation: app.process_generation });
   storage.record_tracked_turn_message({
     thread_id, turn_id, event_hash: "message", event_type: "item/completed", role: "assistant",
     text: marker, created_at: now_iso(), payload_json: "{}",

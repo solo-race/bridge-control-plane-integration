@@ -597,9 +597,29 @@ export class CodexAppServerClient {
   }
 
   async turn_interrupt({ thread_id, turn_id, timeout_seconds = 30 }: Timed & { thread_id: string; turn_id: string }) {
-    const result = await this.call("turn/interrupt", { threadId: thread_id, turnId: turn_id }, timeout_seconds);
-    this.tracker.mark_turn_interrupted(turn_id, { reason: "Interrupted by MCP client request" });
-    return result;
+    // Never auto-start an app-server to interrupt an older process's turn.
+    const generation = this.process_generation;
+    const turn = this.storage.get_tracked_turn(turn_id);
+    if (!this.running || !turn || turn.thread_id !== thread_id || turn.process_generation !== generation
+      || !TURN_ACTIVE_STATUSES.has(turn.status)) throw send_failed("The target turn is not live on this app-server.");
+    const prior = json_loads_dict(turn.interrupt_json);
+    if (prior.requestedAt && !prior.rejectedAt && !prior.unconfirmedAt) return { alreadyRequested: true };
+    // Control traffic is neither execution progress nor evidence of settlement.
+    const request: Payload = { requestedAt: now_iso() };
+    const save = (start: boolean) => this.storage.run(`UPDATE tracked_turns SET interrupt_json = ?
+      WHERE turn_id = ? AND thread_id = ? AND process_generation = ?
+        AND (? OR (status = ? AND completed_at IS NULL))`,
+    [JSON.stringify(request), turn_id, thread_id, generation, Number(!start), turn.status]);
+    if (!save(true).changes) throw send_failed("The interrupt target changed before dispatch.");
+    try {
+      const result = await this.rpc("turn/interrupt", { threadId: thread_id, turnId: turn_id }, timeout_seconds);
+      request.acknowledgedAt = now_iso();
+      return as_object(result);
+    } catch (error) {
+      if (error instanceof CodexMcpError && error.details.rpcRejected) request.rejectedAt = now_iso();
+      else request.unconfirmedAt = now_iso();
+      throw error;
+    } finally { save(false); }
   }
 
   turn_steer({ thread_id, expected_turn_id, input_items, client_user_message_id, timeout_seconds = 60 }: Timed & {

@@ -106,6 +106,7 @@ it("requires confirmation from the live Pi executor when a lease is held", async
 
 it("interrupts the active turn through operation and workflow context and persists the evidence", async () => {
   const { service, storage } = fixture("running");
+  (await service.app()).tracker.register_turn({ thread_id: "thread", turn_id: "turn" });
   storage.create_workflow({
     workflow_id: "wf", thread_id: "thread", phase: "planning", status: "running", project_id: "p",
     created_at: now_iso(), updated_at: now_iso(), current_operation_id: "op", plan_turn_id: "old",
@@ -128,7 +129,8 @@ it("rejects missing, active and pending threads before performing a lifecycle wr
   expect((await service.call("codex_archive_thread", { thread_id: "thread" })).error.code).toBe("CODEX_BUSY");
   expect(service.app_server).toBeNull();
   const client = await service.app();
-  client.tracker.mark_turn_interrupted("turn", { reason: "done" });
+  client.tracker.register_turn({ thread_id: "thread", turn_id: "turn" });
+  client.tracker.record_event({ method: "turn/interrupted", params: { threadId: "thread", turnId: "turn" } });
   client.interactions.create({
     app_server_request_id: 1, method: COMMAND_APPROVAL_METHOD, process_generation: client.process_generation,
     params: { threadId: "thread", turnId: "turn" }, timeout_seconds: 10,

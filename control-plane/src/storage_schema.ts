@@ -604,6 +604,7 @@ const additions: Record<string, Record<string, string>> = {
     process_generation: "INTEGER",
   },
   tracked_turns: {
+    interrupt_json: "TEXT",
     execution_json: "TEXT",
     accepted_at: "TEXT",
     request_id: "TEXT",

@@ -69,6 +69,19 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "release/receipt": lateReceipt?.(); reply(); break;
     case "release/probe": lateProbe?.(); reply(); break;
     case "finish": finish("late completion"); reply(); break;
+    case "confirm interrupt":
+      event("turn/interrupted");
+      reply(); break;
+    case "turn/interrupt": {
+      if (prompt === "interrupt exit") process.exit(19);
+      if (prompt === "interrupt rejected") { emit({ id, error: { message: "not interruptible" } }); break; }
+      if (prompt === "interrupt race") finish("completed before interrupt");
+      if (prompt !== "interrupt ack" && prompt !== "interrupt timeout") {
+        emit({ method: "turn/completed", params: { ...params, turn: { id: params.turnId, status: "interrupted" } } });
+      }
+      if (prompt !== "interrupt timeout" && prompt !== "interrupt lost ack") reply({ method, params });
+      break;
+    }
     case "turn/start": {
       turnId = "turn-" + id;
       prompt = params.input[0].text;

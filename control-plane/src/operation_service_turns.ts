@@ -1,6 +1,6 @@
 import { existsSync, globSync } from "node:fs";
 import { basename, join } from "node:path";
-import { bounded_int, isObject, now_iso, optional_string, required_string, truncate_text, type Payload } from "./common.js";
+import { bounded_int, isObject, json_loads_dict, now_iso, optional_string, required_string, truncate_text, type Payload } from "./common.js";
 import { redact_text } from "./diagnostics.js";
 import { turn_not_found } from "./errors.js";
 import { execution_observation } from "./execution_observation.js";
@@ -228,6 +228,12 @@ export function turn_status_with_history_text(ctx: ToolService, args: Payload): 
     Object.assign(status, turn_progress_status_fields(ctx.storage, turn_id, { ...options, thread_id: status.threadId }));
   }
   const surface = "turn_status";
+  if (record?.interrupt_json) {
+    status.interruptState = json_loads_dict(record.interrupt_json);
+    if (status.status === "interrupted" && status.terminalEvidence?.trusted) {
+      status.interruptState.confirmedAt = status.terminalEvidence.observedAt;
+    }
+  }
   status.executionObservation = execution_observation(record, status.status, status.terminalEvidence?.observedAt);
   return [ctx.attach_agent_guidance(normalize_public_status_payload(status, { surface }), { surface }), raw];
 }

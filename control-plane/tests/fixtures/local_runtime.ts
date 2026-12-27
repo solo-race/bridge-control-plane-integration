@@ -62,6 +62,7 @@ async function codex(workspace: string) {
       finish(params.input[0].text);
     } else if (method === "turn/interrupt") {
       assert.equal(params.turnId, ids.turnId);
+      emit({ method: "turn/completed", params: { ...ids, turn: { id: ids.turnId, status: "interrupted" } } });
       reply();
     } else if (id === "question") {
       if (ask) assert.deepEqual(result.answers, { q: { answers: ["README.md"] } });

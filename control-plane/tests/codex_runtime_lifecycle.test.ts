@@ -209,3 +209,85 @@ it("does not overwrite newer activity with a delayed snapshot or query a revoked
   expect(status()).toMatchObject({ phase: "recovery_pending", slotState: { claimed: true },
     executionObservation: { currentStatus: null, reason: "observation_stale" } });
 });
+
+it("persists an interrupt ACK without completing the operation, then consumes only matching confirmation", async () => {
+  const { operation_id, status, client, worker, app, storage } = await dispatch("interrupt ack");
+  const before = status();
+  const { commandId } = await client.call("codex_interrupt_turn", { operation_id });
+  expect(status().interruptState).toBeUndefined();
+  await worker.process_worker_commands();
+  const command = await client.call("codex_get_worker_command_status", { command_id: commandId });
+  expect(command).toMatchObject({ status: "completed", result: {
+    requestAccepted: true, interrupted: false, terminalConfirmed: false, status: "running", pollRecommended: true,
+  } });
+  const pending = status();
+  expect(pending).toMatchObject({
+    status: "running", slotState: { claimed: true }, executionObservation: before.executionObservation,
+    interruptState: { requestedAt: expect.any(String), acknowledgedAt: expect.any(String) },
+    reconciliationState: { trustedTerminal: false },
+  });
+  expect(pending.interruptState.confirmedAt).toBeUndefined();
+  expect(await worker.service.call("codex_interrupt_turn", { operation_id })).toMatchObject({ interrupted: false });
+  expect(storage.list_app_server_events().filter(e => e.method === "turn/interrupt")).toHaveLength(1);
+  await app.request("confirm interrupt", {}, 2);
+  const confirmed = status();
+  expect(confirmed).toMatchObject({
+    status: "interrupted", slotState: { claimed: false }, pollRecommended: false,
+    interruptState: { ...pending.interruptState, confirmedAt: confirmed.completedAt }, reconciliationState: { trustedTerminal: true },
+  });
+  expect(storage.get_prompt_submission_by_operation(operation_id)?.status).toBe("interrupted");
+  expect(storage.list_resource_locks({ operation_id })).toEqual([]);
+  await app.request("finish", {}, 2);
+  expect(status()).toMatchObject({ status: "interrupted", completedAt: confirmed.completedAt });
+});
+
+it.each([["interrupt race", "completed"], ["interrupt exit", "unknown_after_app_server_exit"],
+  ["interrupt lost ack", "interrupted"]])("preserves actual evidence after %s", async (message, expected) => {
+  const { operation_id, worker, status, app } = await dispatch(message);
+  const result = await worker.service.call("codex_interrupt_turn", { operation_id, timeout_seconds: 1 });
+  if (message === "interrupt exit") await app.stop();
+  const terminal = status();
+  expect(terminal).toMatchObject({
+    status: expected, slotState: { claimed: false }, pollRecommended: false,
+    interruptState: { requestedAt: expect.any(String) },
+    reconciliationState: { trustedTerminal: message !== "interrupt exit" },
+  });
+  if (expected === "completed") expect(terminal.finalReport.text).toBe("completed before interrupt");
+  if (expected === "interrupted") {
+    expect(result).toMatchObject({ interrupted: true, requestAccepted: false, terminalConfirmed: true });
+    expect(terminal.interruptState).toMatchObject({ confirmedAt: terminal.completedAt, unconfirmedAt: expect.any(String) });
+  } else {
+    expect(result.interrupted).not.toBe(true);
+    expect(terminal.interruptState.confirmedAt).toBeUndefined();
+  }
+  if (message === "interrupt exit") expect(terminal.executionObservation.process).toMatchObject({ state: "exited", exitCode: 19 });
+  expect(status().completedAt).toBe(terminal.completedAt);
+});
+
+it.each([["interrupt timeout", "unconfirmedAt"], ["interrupt rejected", "rejectedAt"]])(
+  "does not infer interruption or free a slot on %s", async (message, field) => {
+    const { operation_id, status, worker, app } = await dispatch(message);
+    const result = await worker.service.call("codex_interrupt_turn", { operation_id, timeout_seconds: 1 });
+    expect(result.error).toBeDefined();
+    expect(status()).toMatchObject({ status: "running", slotState: { claimed: true }, interruptState: {
+      requestedAt: expect.any(String), [field]: expect.any(String),
+    } });
+    await app.request("finish", {}, 2);
+    expect(status()).toMatchObject({ status: "completed", finalReport: { text: "late completion" } });
+  },
+);
+
+it("never redirects a stop for a settled operation to another active turn on the same thread", async () => {
+  const { operation_id, status, worker, app, storage } = await dispatch("hold");
+  const { threadId: thread_id, turnId: turn_id } = status();
+  await app.request("finish", {}, 2);
+  app.tracker.register_turn({ thread_id, turn_id: "later" });
+  const stop = (args: object) => worker.service.call("codex_interrupt_turn", { operation_id, ...args });
+  for (const args of [{ turn_id: "later" }, { thread_id: "other", turn_id }]) {
+    expect(await stop(args)).toMatchObject({ error: { code: "INVALID_ARGUMENT" } });
+  }
+  expect(await stop({})).toMatchObject({ status: "completed", terminalConfirmed: true, interrupted: false, turnId: turn_id });
+  expect(storage.get_tracked_turn("later")?.status).toBe("running");
+  expect(storage.list_app_server_events().some(e => e.method === "turn/interrupt")).toBe(false);
+  expect(status().status).toBe("completed");
+});

@@ -140,7 +140,7 @@ function summary(state: Payload): Payload {
     result: report?.text ?? null, truncated: !!report?.truncated, pendingInteractions: state.pendingInteractions ?? [],
   };
   for (const key of ["operationId", "operationType", "projectId", "threadId", "turnId", "status",
-    "createdAt", "completedAt", "lastError", "sessionResult"]) result[key] = state[key] ?? null;
+    "createdAt", "completedAt", "lastError", "sessionResult", "phase", "executionObservation", "interruptState"]) result[key] = state[key] ?? null;
   return result;
 }
 
@@ -194,25 +194,19 @@ async function wait(service: ToolService, operationId: string, seconds: number, 
 }
 
 async function stop_foreground(service: ToolService, operation_id: string): Promise<void> {
-  // Normal worker shutdown can requeue an unaccepted request. Abort it and
-  // unblock any outstanding startup RPC before recording a final interruption.
-  const task = service.operation_tasks.get(operation_id);
-  if (task) {
-    task.controller.abort();
-    await Promise.allSettled([service.app_server?.stop(), task.promise]);
+  // A foreground deadline is not an interruption receipt. Ask this turn
+  // first, then close the dedicated foreground runtime if still unresolved.
+  const row = service.storage.get_operation(operation_id);
+  if (!row || OPERATION_TERMINAL_STATUSES.has(row.status)) return;
+  if (row.turn_id) {
+    await service.call("codex_interrupt_turn", { operation_id, thread_id: row.thread_id, turn_id: row.turn_id, timeout_seconds: 2 });
+    if (OPERATION_TERMINAL_STATUSES.has(status(service, operation_id).status)) return;
   }
-  const { storage } = service;
-  storage.transaction(() => {
-    const row = storage.get_operation(operation_id);
-    if (!row || OPERATION_TERMINAL_STATUSES.has(row.status)) return;
-    const now = now_iso();
-    const reason = "Foreground delegation stopped before settlement.";
-    if (row.turn_id) service.app_server?.tracker.mark_turn_interrupted(row.turn_id, { reason });
-    storage.update_operation(operation_id, {
-      status: "interrupted", phase: "interrupted", updated_at: now, completed_at: now, last_error: reason,
-    });
-    storage.update_prompt_submission_by_operation(operation_id, { status: "interrupted", updated_at: now });
-  });
+  const task = service.operation_tasks.get(operation_id);
+  task?.controller.abort();
+  await Promise.allSettled([service.app_server?.stop(), task?.promise]);
+  // Only a request known not to have been dispatched may be canceled locally.
+  service.storage.cancel_queued_operation(operation_id, { now: now_iso() });
 }
 
 async function run(service: ToolService, operation_id: string, seconds: number, signal: AbortSignal): Promise<Result> {

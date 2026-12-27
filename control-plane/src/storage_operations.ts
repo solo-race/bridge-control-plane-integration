@@ -213,7 +213,10 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
         const { changes } = this.run(`
           UPDATE codex_operations SET status = 'interrupted', phase = 'interrupted', updated_at = ?, completed_at = ?
           WHERE operation_id = ? AND status = 'queued' AND lease_owner IS NULL`, [now, now, operation_id]);
-        if (changes) this.update_prompt_submission_by_operation(operation_id, { status: "interrupted", updated_at: now });
+        if (changes) {
+          this.update_prompt_submission_by_operation(operation_id, { status: "interrupted", updated_at: now });
+          this.release_terminal_claim(operation_id, "interrupted", now);
+        }
         return changes > 0;
       });
     }

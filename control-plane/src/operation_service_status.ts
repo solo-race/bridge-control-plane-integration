@@ -221,6 +221,7 @@ export class OperationStatus {
     }
     attach_dedup(response, storage.get_prompt_submission_by_operation(operation_id));
     response.turnStatus = turn;
+    if (pi?.interrupt || turn?.interruptState) response.interruptState = pi?.interrupt ?? turn?.interruptState;
     if (turn && "sessionResult" in turn && OPERATION_TERMINAL_STATUSES.has(response.status)) {
       response.sessionResult = turn.sessionResult;
     }

@@ -329,6 +329,9 @@ export class TurnTracker {
   private ignore_update(turn: Payload, status: string | null, items: unknown): boolean {
     if (!this.owns(turn) || turn.status === "unknown_after_app_server_exit") return true;
     if (!turn.completed_at) return false;
+    // An interrupt racing a delivered result cannot retroactively cancel it.
+    if (turn.status === "completed" && status === "interrupted" && turn.interrupt_json
+      && tracked_result(turn, this.storage.get_tracked_turn_plans(turn.turn_id)).produced) return true;
     if (turn.status === "completed" && (!status || status === "completed")) {
       if (!Array.isArray(items) || !items.some(item => isObject(item) && item_matches(item, turn.thread_id, turn.turn_id)
         && !incomplete(item) && (execution_output_source(item)
@@ -628,16 +631,6 @@ export class TurnTracker {
   }
 
   running_turns(generation?: number) { return this.storage.get_running_tracked_turns(generation); }
-
-  mark_turn_interrupted(turn_id: string, { reason }: { reason: string }): void {
-    const turn = this.storage.get_tracked_turn(turn_id);
-    if (!turn) return;
-    const timestamp = now_iso();
-    this.storage.update_tracked_turn_status(turn_id, {
-      status: "interrupted", updated_at: timestamp, completed_at: timestamp, last_error: reason,
-    });
-    this.finish(turn_id, turn.thread_id);
-  }
 
   mark_active_turns_unknown({ process_generation, reason, disconnected = false, exitCode = null, signal = null }: {
     process_generation: number; reason: string; disconnected?: boolean; exitCode?: number | null; signal?: string | null;

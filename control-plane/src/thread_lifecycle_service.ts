@@ -8,7 +8,8 @@ import {
 } from "./errors.js";
 import { operation_request_from_row, pending_interaction_summary } from "./operation_payloads.js";
 import { response_for_worker } from "./pending_interactions.js";
-import { OPERATION_TERMINAL_STATUSES } from "./statuses.js";
+import { OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
+import { has_turn_receipt } from "./storage_operations.js";
 import type { ToolService } from "./tools.js";
 import { command_signal, type CommandArgs } from "./worker_service.js";
 
@@ -65,9 +66,8 @@ export class ThreadLifecycleService {
         return !!interaction && this.can_access_interaction(interaction);
       }
       if (type === "codex_interrupt_turn") {
-        // Pi sessions only have an operation receipt. Codex requests pin
-        // the exact turn, not whichever turn is currently active.
-        if (this.pi_interrupt_target(args)) return true;
+        // Queued operations and Pi sessions have no tracked Codex turn.
+        if (this.operation_only_target(args)) return true;
         const result = json_loads_dict(row.result_json);
         const turn_id = optional_string(args.turn_id) ?? optional_string(result.turnId);
         const thread_id = optional_string(args.thread_id) ?? optional_string(result.threadId);
@@ -186,13 +186,17 @@ export class ThreadLifecycleService {
   // the target before enqueueing, and check it again at worker dispatch.
   worker_arguments(tool_name: string, args: Payload): Payload {
     if (tool_name === "codex_answer_pending_interaction") return this.worker_answer(args);
-    if (this.ctx.config.bound_projects === null) return args;
     if (tool_name === "codex_interrupt_turn") {
-      const pi = this.pi_interrupt_target(args);
-      if (pi) return { ...args, project_id: pi.project_id, cwd: pi.cwd };
+      const bound = this.ctx.config.bound_projects !== null;
+      const operation = this.operation_only_target(args);
+      if (operation) return bound ? { ...args, project_id: operation.project_id, cwd: operation.cwd } : args;
+      // Bind even in standalone mode: a newer turn may start before dispatch.
+      if (!bound && args.turn_id && args.thread_id && !args.operation_id && !args.workflow_id) return args;
       const target = this.resolve_interrupt_target(args, true);
-      return { ...args, thread_id: target.threadId, turn_id: target.turnId, project_id: target.projectId, cwd: target.cwd };
+      return { ...args, thread_id: target.threadId, turn_id: target.turnId,
+        ...(bound ? { project_id: target.projectId, cwd: target.cwd } : {}) };
     }
+    if (this.ctx.config.bound_projects === null) return args;
     if (lifecycleActions.has(tool_name)) {
       const thread_id = required_string(args, "thread_id");
       const project = this.ctx.catalog.require_bound_thread(thread_id, optional_string(args.project_id));
@@ -245,58 +249,69 @@ export class ThreadLifecycleService {
     return row;
   }
 
-  private pi_interrupt_target(args: Payload): Payload | null {
+  private operation_only_target(args: Payload): Payload | null {
     const requested = optional_string(args.operation_id);
     if (!requested) return null;
     const operation = this.require_operation(requested);
-    if (operation_request_from_row(operation).runner !== "pi_rpc") return null;
+    if (operation_request_from_row(operation).runner !== "pi_rpc" && has_turn_receipt(operation)) return null;
     this.require_command_binding(args, operation.project_id);
     for (const field of ["thread_id", "turn_id", "workflow_id"]) {
       if (args[field] != null && args[field] !== "" && args[field] !== operation[field]) {
-        throw invalid_argument("Pi interrupt target does not match the operation.", { field });
+        throw invalid_argument("Interrupt target does not match the operation.", { field });
       }
     }
     return operation;
   }
 
   async codex_interrupt_turn(args: CommandArgs): Promise<Payload> {
-    const pi = this.pi_interrupt_target(args);
-    if (pi) return this.interrupt_pi_operation(pi, args);
+    args[command_signal]?.throwIfAborted();
+    const only = this.operation_only_target(args);
+    if (only) return this.interrupt_operation(only, args);
     const target = this.resolve_interrupt_target(args);
     const { threadId: thread_id, turnId: turn_id, operationId, workflowId } = target;
-    const timeout_seconds = bounded_int(args.timeout_seconds ?? 30, 1, 120);
-    const client = await this.ctx.app();
-    args[command_signal]?.throwIfAborted();
-    if (this.ctx.config.bound_projects !== null) this.resolve_interrupt_target({ ...args, thread_id, turn_id });
-    const appServerResult = await client.turn_interrupt({ thread_id, turn_id, timeout_seconds });
-    const turnStatus = client.tracker.get_turn_status(turn_id, { last_messages: 10, message_max_chars: 8000 });
-    const now = now_iso();
-    const fields = {
-      status: "interrupted", last_error: "Interrupted by MCP client request", updated_at: now, completed_at: now,
-    };
-    const { storage } = this.ctx;
-    storage.transaction(() => {
-      const operation = operationId && storage.get_operation(operationId);
-      if (operation && !OPERATION_TERMINAL_STATUSES.has(operation.status)) {
-        storage.update_operation(operationId, { ...fields, phase: "interrupted" });
+    const { storage, app_server } = this.ctx;
+    const operation = operationId && storage.get_operation(operationId);
+    const turn = storage.get_tracked_turn(turn_id)!;
+    let appServerResult;
+    if (TURN_ACTIVE_STATUSES.has(turn.status) && !OPERATION_TERMINAL_STATUSES.has(operation?.status)) {
+      if (!app_server) throw send_failed("The target turn is not live on this worker.");
+      const timeout_seconds = bounded_int(args.timeout_seconds ?? 30, 1, 120);
+      try {
+        appServerResult = await app_server.turn_interrupt({ thread_id, turn_id, timeout_seconds });
+      } catch (error) {
+        // A terminal event can win even when its RPC acknowledgement is lost.
+        if (!OPERATION_TERMINAL_STATUSES.has(storage.get_tracked_turn(turn_id)?.status)) throw error;
       }
-      const workflow = workflowId && storage.get_workflow(workflowId);
-      if (workflow && !["completed", "failed", "orphaned_after_app_server_exit"].includes(workflow.status)) {
-        storage.update_workflow(workflowId, { ...fields, phase: "failed" });
-      }
+    }
+    const turnStatus = this.ctx.operations.codex_get_turn_status({ turn_id, thread_id });
+    const terminalConfirmed = turnStatus.terminalEvidence?.trusted === true;
+    const interrupted = terminalConfirmed && turnStatus.status === "interrupted";
+    if (operation) this.ctx.operations.reconcile_operation_with_turn(operation, turnStatus);
+    if (interrupted && workflowId) storage.transaction(() => {
+      const workflow = storage.get_workflow(workflowId);
+      if (!workflow || OPERATION_TERMINAL_STATUSES.has(workflow.status) || workflow.status === "orphaned_after_app_server_exit") return;
+      if (workflow.current_operation_id ? workflow.current_operation_id !== operationId : workflow_turn(workflow) !== turn_id) return;
+      storage.update_workflow(workflowId, {
+        status: "interrupted", phase: "failed", last_error: "Interrupted by MCP client request",
+        updated_at: now_iso(), completed_at: turnStatus.completedAt,
+      });
     });
+    const pending = !OPERATION_TERMINAL_STATUSES.has(turnStatus.status);
     const result: Payload = {
-      ok: true, interrupted: true, thread_id, threadId: thread_id, turn_id, turnId: turn_id, operationId, workflowId,
-      interruptedTarget: target, status: turnStatus?.status || "interrupted", nextRecommendedAction: "inspect_diagnostics",
-      recommendedPollAfterSeconds: 0, pollRecommended: false, appServerResult, turnStatus,
+      ok: true, interrupted, terminalConfirmed, requestAccepted: !!turnStatus.interruptState?.acknowledgedAt,
+      thread_id, threadId: thread_id, turn_id, turnId: turn_id, operationId, workflowId,
+      interruptedTarget: target, status: turnStatus.status, interruptState: turnStatus.interruptState,
+      nextRecommendedAction: !pending ? "inspect_diagnostics" : operationId ? "poll_operation_status" : "poll_turn_status",
+      recommendedPollAfterSeconds: pending ? 2 : 0, pollRecommended: pending, appServerResult, turnStatus,
     };
     if (!args._from_repair) {
       const action = "interrupt_turn";
       const loop_guard = this.ctx.record_guidance_attempt({
-        action, args: { ...args, thread_id, turn_id }, result, status: "succeeded", count_attempt: true, force: true,
+        action, args: { ...args, thread_id, turn_id }, result,
+        status: interrupted ? "succeeded" : "completed_no_change", count_attempt: true, force: true,
       });
       result.loopGuard = loop_guard;
-      result.postRepairGuidance = build_post_repair_guidance({ changed: true, ...result }, {
+      result.postRepairGuidance = build_post_repair_guidance({ changed: interrupted, ...result }, {
         action, scope_type: loop_guard.scopeType, scope_id: loop_guard.scopeId, loop_guard,
       });
       result.postRepairGuidanceText = guidance_text(result.postRepairGuidance);
@@ -304,11 +319,15 @@ export class ThreadLifecycleService {
     return result;
   }
 
-  private async interrupt_pi_operation(operation: Payload, args: Payload): Promise<Payload> {
+  private async interrupt_operation(operation: Payload, args: Payload): Promise<Payload> {
     const operation_id = String(operation.operation_id);
+    let canceled = false;
     if (!OPERATION_TERMINAL_STATUSES.has(operation.status)) {
-      const canceled = operation.status === "queued" && this.ctx.storage.cancel_queued_operation(operation_id, { now: now_iso() });
+      canceled = operation.status === "queued" && this.ctx.storage.cancel_queued_operation(operation_id, { now: now_iso() });
       if (!canceled) {
+        if (operation_request_from_row(operation).runner !== "pi_rpc") {
+          throw send_failed("The operation has no confirmed turn to interrupt.", { operation_id });
+        }
         const task = this.ctx.operation_tasks.get(operation_id);
         const timeout = bounded_int(args.timeout_seconds ?? 30, 1, 120) * 1000;
         if (!task || !this.ctx.pi_runner?.interrupt(operation_id)) {
@@ -325,9 +344,14 @@ export class ThreadLifecycleService {
       }
       operation = this.ctx.storage.get_operation(operation_id) ?? operation;
     }
+    const interruptState = json_loads_dict(operation.result_json).interrupt;
+    const pending = !OPERATION_TERMINAL_STATUSES.has(operation.status);
     return {
       ok: true, interrupted: operation.status === "interrupted", operationId: operation_id, threadId: operation.thread_id,
-      turnId: operation.turn_id, status: operation.status, pollRecommended: false,
+      requestAccepted: canceled || !!interruptState?.acknowledgedAt, interruptState,
+      terminalConfirmed: TURN_COMPLETION_OBSERVED_STATUSES.has(operation.status),
+      turnId: operation.turn_id, status: operation.status, pollRecommended: pending,
+      nextRecommendedAction: pending ? "poll_operation_status" : "inspect_diagnostics", recommendedPollAfterSeconds: pending ? 2 : 0,
     };
   }
 
@@ -342,7 +366,7 @@ export class ThreadLifecycleService {
     let project_id: string | null = null;
     if (workflowId) {
       const workflow = this.require_workflow(workflowId);
-      if (bound && threadId && workflow.thread_id !== threadId) throw invalid_argument("Interrupt target does not match the workflow.");
+      if (threadId && workflow.thread_id !== threadId) throw invalid_argument("Interrupt target does not match the workflow.");
       project_id = workflow.project_id;
       source = "workflow";
       threadId ??= optional_string(workflow.thread_id);
@@ -352,21 +376,20 @@ export class ThreadLifecycleService {
     }
     if (operationId) {
       const operation = this.require_operation(operationId);
-      if (bound) {
-        if ((project_id && operation.project_id !== project_id) || (threadId && operation.thread_id !== threadId)
-          || (explicitTurn && operation.turn_id !== turnId) || (workflowId && operation.workflow_id !== workflowId)) {
-          throw invalid_argument("Interrupt target does not match the operation.");
-        }
-        if (!workflowId && operation.workflow_id) this.require_workflow(operation.workflow_id);
+      if ((bound && project_id && operation.project_id !== project_id) || (threadId && operation.thread_id !== threadId)
+        || (explicitTurn && operation.turn_id !== turnId) || (workflowId && operation.workflow_id !== workflowId)) {
+        throw invalid_argument("Interrupt target does not match the operation.");
       }
+      if (bound && !workflowId && operation.workflow_id) this.require_workflow(operation.workflow_id);
+      if (!explicitTurn && source === "workflow" && turnId !== operation.turn_id) source += "+active_turn";
       project_id = operation.project_id;
       if (source === "direct") source = "operation";
       threadId ??= optional_string(operation.thread_id);
-      turnId ??= optional_string(operation.turn_id);
+      turnId = optional_string(operation.turn_id);
       workflowId ??= optional_string(operation.workflow_id);
     }
     if (turnId && !threadId) threadId = optional_string(this.ctx.storage.get_tracked_turn(turnId)?.thread_id);
-    if (threadId && !explicitTurn) {
+    if (threadId && !explicitTurn && !operationId) {
       const active = optional_string(this.ctx.operations.active_turn_for_thread(threadId)?.turn_id);
       if (active && active !== turnId) {
         turnId = active;
@@ -378,10 +401,15 @@ export class ThreadLifecycleService {
       { thread_id: threadId, turn_id: turnId, operation_id: operationId, workflow_id: workflowId },
     );
     const target = { source, threadId, turnId, operationId, workflowId };
+    const turn = this.ctx.storage.get_tracked_turn(turnId);
+    if (!turn || turn.thread_id !== threadId) throw invalid_argument("Interrupt target does not match the thread.");
+    if (operationId) {
+      const generation = this.ctx.storage.get_operation(operationId)?.app_server_generation;
+      if (generation != null && turn.process_generation !== generation) throw invalid_argument("Interrupt target process changed.");
+    }
     if (bound) {
       const project = this.ctx.catalog.require_bound_thread(threadId, project_id);
-      const turn = this.ctx.storage.get_tracked_turn(turnId);
-      if (!turn || turn.thread_id !== threadId || turn.project_id !== project.project_id) {
+      if (turn.project_id !== project.project_id) {
         throw invalid_argument("Interrupt target does not match the thread.");
       }
       this.ctx.catalog.require_recorded_project(turn.project_id, turn.project_path);
