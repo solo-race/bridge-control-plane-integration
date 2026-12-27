@@ -272,7 +272,7 @@ export class CodexResultService {
     });
     const worktreeFingerprint = git
       ? modernBinding
-        ? await git.contentFingerprint(scopeEvidence.attributed_paths, observed || manifest.task.runner.requested_runner === "pi_rpc")
+        ? await git.contentFingerprint(scopeEvidence.attributed_paths, observed ? "review" : manifest.task.runner.requested_runner === "pi_rpc")
         : await git.reviewStateFingerprint()
       : undefined;
     const reviewState = buildCodexReviewState({

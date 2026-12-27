@@ -13,6 +13,9 @@ import { CodexReviewAttestationService } from "../src/services/codex-review-atte
 import { DelegationGateService } from "../src/services/delegation-gate-service.js";
 import { FileWriter } from "../src/services/file-writer.js";
 import { GitReviewService } from "../src/services/git-review-service.js";
+import { GitOperationsService } from "../src/services/git-operations-service.js";
+import { OperationsPolicy } from "../src/services/operations-policy.js";
+import { recordUserAcceptance } from "../src/services/user-acceptance.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
 import { sha256Text } from "../src/services/codex-task-policy.js";
 import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
@@ -20,13 +23,14 @@ import { PathSandbox } from "../src/services/path-sandbox.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { WritePolicy } from "../src/services/write-policy.js";
 import { createFakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
+import { productSelection } from "./fixtures/delegation-v3-fixtures.js";
 
 const dirs: string[] = [];
 afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-async function setup(scenario: string, runner: "pi_rpc" | "codex_app_server" = "codex_app_server", criteria?: string[]) {
+async function setup(scenario: string, runner: "pi_rpc" | "codex_app_server" = "codex_app_server", criteria?: string[], enforce = false) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "runner-receipt-")));
   dirs.push(directory);
   const root = join(directory, "repo");
@@ -35,6 +39,16 @@ async function setup(scenario: string, runner: "pi_rpc" | "codex_app_server" = "
   const write = (path: string, text: string) => writeFile(join(root, path), text);
   const read = (path: string) => readFile(join(root, path), "utf8");
   git("init");
+  if (enforce) {
+    const { primary_user, ...contract } = productSelection().snapshot;
+    await mkdir(join(root, "docs"));
+    await write("docs/ROADMAP.md", "Test governance.");
+    await write("docs/product-contract.json", JSON.stringify({
+      ...contract, primary_users: [primary_user], governance: { ...contract.governance, mode: "enforce" }
+    }));
+    git("config", "user.name", "Fixture");
+    git("config", "user.email", "fixture@example.test");
+  }
   await write("src/app.ts", "initial\n");
   git("add", ".");
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "initial");
@@ -219,6 +233,40 @@ test("review and Git gate use only the runner's bound result, including the inde
     technical_readiness: { checks: { baseline: "failed" } }, review_loop: { status: "blocked" },
     warnings: expect.arrayContaining(["CODEX_BASELINE_HEAD_MISMATCH"])
   });
+}, 30_000);
+
+test("a reviewed prompt can stage and commit the reviewed bytes, never an unrelated index version", async () => {
+  const { root, sandbox, input, run, git, policy, write } = await setup("execution-ok", "codex_app_server", undefined, true);
+  const paths = ["src/app.ts", "src/new.ts"];
+  await run(async () => {
+    for (const path of paths) await write(path, "export const reviewed = true;\n");
+  });
+  const operations = new OperationsPolicy({ enabled: true, git_stage_enabled: true, git_commit_enabled: true });
+  const service = new GitOperationsService(root, operations);
+  const gitReview = new GitReviewService(root, operations);
+  const review = () => new CodexResultService(sandbox, gitReview, root).review(input);
+  const first = await review();
+  if (first.review_state.status !== "available") throw new Error("Expected review state.");
+  const state = first.review_state.state_sha256;
+  const request = { repo_id: input.repo_id, expected_head_sha: first.review_state.head_sha };
+  await recordUserAcceptance(root, policy, first, state, "accepted");
+  await expect(service.stage({ ...request, paths })).rejects.toMatchObject({ code: "DELEGATION_REVIEW_GATE_BLOCKED" });
+  await new CodexReviewAttestationService(root, sandbox, gitReview, policy).write({
+    ...input, expected_review_state_sha256: state, product_verdict: "not_applicable", rationale: "Reviewed the actual diff."
+  });
+  await service.stage({ ...request, paths });
+  const commit = { ...request, message: "Commit reviewed work", expected_staged_paths: paths, dry_run: true };
+  await expect(service.commit(commit)).resolves.toMatchObject({ committed_paths: paths });
+  expect((await review()).outcomes?.user_acceptance).toBe("accepted");
+  await write("src/new.ts", "unreviewed\n");
+  git("add", "src/new.ts");
+  await write("src/new.ts", "export const reviewed = true;\n");
+  await expect(service.commit(commit)).rejects.toMatchObject({ code: "DELEGATION_REVIEW_GATE_BLOCKED" });
+  expect((await review()).outcomes?.user_acceptance).toBe("stale");
+  git("restore", "--staged", "--", ...paths);
+  const committed = await service.stageCommit({ ...request, paths, message: commit.message });
+  expect(committed.committed_paths).toEqual(paths);
+  expect(git("show", "HEAD:src/new.ts").toString()).toBe("export const reviewed = true;\n");
 }, 30_000);
 
 test("optional technical criteria do not require model assertions or count as automatically verified", async () => {

@@ -101,6 +101,25 @@ describe("GitService", () => {
     } satisfies Partial<RepoReaderError>);
   });
 
+  test("review bindings survive exact rename staging, but not an index-only mode change or deletion", async () => {
+    const root = await createGitFixture();
+    const service = new GitService(root);
+    const paths = ["src/app.ts", "src/renamed.ts"];
+    await rename(join(root, "src/app.ts"), join(root, "src/renamed.ts"));
+    const reviewed = await service.contentFingerprint(paths, "review");
+    const baseline = await service.contentFingerprint(paths, true);
+    await git(root, ["add", "-A"]);
+    expect(await service.contentFingerprint(paths, "review")).toBe(reviewed);
+    expect(await service.contentFingerprint(paths, true)).not.toBe(baseline);
+    await git(root, ["update-index", "--chmod=+x", "src/renamed.ts"]);
+    expect(await service.contentFingerprint(paths, "review")).not.toBe(reviewed);
+    await git(root, ["restore", "--staged", "--", ...paths]);
+    await git(root, ["restore", "src/app.ts"]);
+    const beforeDelete = await service.contentFingerprint(paths, "review");
+    await git(root, ["rm", "--cached", "src/app.ts"]);
+    expect(await service.contentFingerprint(paths, "review")).not.toBe(beforeDelete);
+  });
+
   test("truncates large diffs with warning", async () => {
     const root = await createGitFixture();
     await writeFile(join(root, "src", "app.ts"), Array.from({ length: 40 }, (_, index) => `line ${index}`).join("\n"));
