@@ -157,14 +157,21 @@ export const ControlPlaneObservationSchema = z.object({
 
 export type ControlPlaneObservation = z.infer<typeof ControlPlaneObservationSchema>;
 
-const ActionLabel = z.string().max(64).regex(/^[a-z0-9 _-]+$/).refine((value) => findSecretValues(value).length === 0);
+// Plane sends labels, not command lines. Ignore unfamiliar labels rather
+// than treating arbitrary text as a safe display value or a test receipt.
+const CommandLabel = z.string().max(64).regex(
+  /^(?:git (?:status|diff|log|show|add|commit|restore|switch|branch|fetch|pull|push)|(?:corepack )?(?:pnpm|npm|yarn|bun)(?: run)? (?:build|lint|typecheck|install)|(?:cargo|go|dotnet) build|tsc|eslint|rg|grep|cat|ls|find|sed|apply_patch)$/
+);
+const TestLabel = z.string().max(64).regex(
+  /^(?:(?:corepack )?(?:pnpm|npm|yarn|bun)(?: run)? test|(?:uv run |python3? -m )?pytest|(?:npx |pnpm exec )?(?:vitest(?: run)?|jest)|(?:cargo|go|dotnet) test|node --test)$/
+);
 export const ControlPlaneExecutionEvidenceSchema = z.object({
   truncated: z.boolean(),
   actions: z.array(z.object({
     kind: z.enum(["command", "read", "write", "search", "image", "agent", "tool"]),
     outcome: z.enum(["succeeded", "failed", "unknown"]),
-    command: ActionLabel.nullish(),
-    test: ActionLabel.nullable(),
+    command: CommandLabel.nullish().catch(undefined),
+    test: TestLabel.nullable().catch(null),
     exitCode: z.number().int().nullable(),
     durationMs: z.number().int().nonnegative().nullable(),
     observedAt: z.string().max(64).datetime({ offset: true })

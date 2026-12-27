@@ -48,6 +48,14 @@ describe("Plane operation status observations", () => {
     expect(projected.finalReport).toEqual({ text: "Done.", truncated: false });
     expect(projected.sessionResult).toEqual(terminal.sessionResult);
     expect(projected.executionEvidence).toEqual({ truncated: false, actions: [action] });
+    expect(ControlPlaneOperationResponseSchema.parse({
+      ...terminal, executionEvidence: { truncated: false, actions: [
+        { ...action, command: "git diff", test: "cat secrets" },
+        { ...action, command: "git show private", test: "corepack pnpm test" }
+      ] }
+    }).executionEvidence?.actions).toEqual([
+      { ...action, command: "git diff", test: null }, { ...action, test: "corepack pnpm test" }
+    ]);
     for (const change of [{ threadId: "other" }, { turnId: "other" }, { status: "running" }]) {
       expect(ControlPlaneOperationResponseSchema.parse({ ...terminal, ...change })).not.toHaveProperty("finalReport");
     }
@@ -118,6 +126,10 @@ describe("Plane operation status observations", () => {
     expect(publicAgentRunObservation("running", { executionObservation: current, communicationFailureAt: now.toISOString() }, now))
       .toMatchObject({ activity: "communication_failed", executionObservation: { state: "unknown", currentStatus: null } });
     expect(publicAgentRunObservation("unknown_after_app_server_exit", {}, now).activity).toBe("outcome_unknown");
+    expect(publicAgentRunObservation("completed", {
+      executionObservation: { state: "terminal", currentStatus: "completed" },
+      reconciliationState: { trustedTerminal: false }
+    }, now).activity).toBe("outcome_unknown");
     expect(publicAgentRunObservation("failed", {
       executionObservation: { ...current, state: "terminal", currentStatus: "failed", recordedStatus: "failed",
         process: { state: "exited", exitCode: 1, exitedAt: at } }

@@ -30,7 +30,8 @@ export function publicAgentRunObservation(status: Status, snapshot: Snapshot, no
   const exited = observed?.process?.state === "exited";
   const disconnected = observed?.connection === "disconnected" || observed?.connection === "unresponsive";
   const failed = !!snapshot.communicationFailureAt || (!stale && disconnected);
-  const lost = status === "unknown_after_app_server_exit" || status === "orphaned";
+  const lost = status === "unknown_after_app_server_exit" || status === "orphaned"
+    || (status === "completed" && snapshot.reconciliationState?.trustedTerminal === false);
   const settled = !lost && (observed?.state === "terminal" ||
     ["completed", "failed", "aborted", "cancelled", "canceled", "interrupted"].includes(status ?? ""));
   const current = observed?.state === "current" && observed.currentStatus !== null

@@ -323,6 +323,9 @@ export class AgentRunsService {
         run_id: record.run_id,
         ...(status || planeRevision ? { revision: (status?.revision ?? 0) + (planeRevision ?? 0) } : {}),
         ...(title ? { title } : {}),
+        ...(manifestVersion === 3 && record.runner.mode === "queued"
+          && (effectiveStatus === "running" || effectiveStatus === "awaiting_input")
+          ? { control_plane: { activity: "outcome_unknown" as const } } : {}),
         ...controlPlane,
         manifest_version: manifestVersion,
         runner,

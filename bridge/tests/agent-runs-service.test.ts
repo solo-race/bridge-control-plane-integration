@@ -18,6 +18,20 @@ const RUN_B = "2026-07-13T100000Z-queued-task";
 const RUN_C = "2026-07-13T110000Z-latest-task";
 
 describe("AgentRunsService", () => {
+  test("does not present an old running artifact as live without a Plane binding", async () => {
+    const { root } = await createRepoFixture();
+    await writeQueuedV3Run(root, RUN_B, { runner: "codex_app_server" });
+    await new AgentRunnerRunStore(root).writeStatus({
+      repo_id: "fixture", run_id: RUN_B, runner: "codex_app_server", status: "running",
+      ...runnerStatusBinding(RUN_B, 3), result_found: false,
+      validation: { status: "missing" },
+      commit: { attempted: false, allowed: false, status: "skipped" }
+    });
+    expect((await service(root).read({ repo_id: "fixture", run_id: RUN_B })).run).toMatchObject({
+      effective_status: "running", control_plane: { activity: "outcome_unknown" }
+    });
+  });
+
   test("reports the assigned Codex thread name without exposing private thread ids", async () => {
     const fixture = await createRepoFixture();
     const threadName = "SQLite migration [2026-07-13 10:00:00Z]";
