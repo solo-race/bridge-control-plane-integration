@@ -322,6 +322,8 @@ with the local HEAD when fresh counts are needed.
 
 **Fetches and merges into the checked-out branch.** The remote `branch`
 defaults to the local branch name. Start with a clean index and tracked files.
+Pull refuses changes that overlap ignored local files or private delegation
+run state. A failed merge can still leave refreshed remote-tracking refs.
 The default `--no-ff` creates a merge commit for incoming changes even when a
 fast-forward is possible. Conflicts stop with `GIT_MERGE_CONFLICT`; resolve
 or abort the merge locally. Set `ff_only: true` to refuse divergent histories
@@ -331,8 +333,8 @@ instead of creating a merge commit.
 
 **Publishes local HEAD to one required destination `branch`.** For example,
 `{"repo_id":"app","branch":"review/fix"}` creates or fast-forwards only
-`refs/heads/review/fix`. Choose a remote with a single push URL. The tool
-never pushes tags or other branches.
+`refs/heads/review/fix`. Choose a remote with a single push URL and normal
+same-name tracking mappings. The tool never pushes tags or other branches.
 Only set `force: true` on explicit user request. This uses a branch-specific
 `--force-with-lease` against the cached remote tip. A missing or stale tip
 blocks the rewrite; fetch and review new work before reconsidering it.

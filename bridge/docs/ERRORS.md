@@ -77,7 +77,7 @@ All tool errors return:
 | `RUNNER_STEER_REJECTED` | The selected run is not eligible for steering, its active turn does not match the binding, or Control Plane rejected the target. |
 | `RUNNER_STEER_RECEIPT_UNKNOWN` | The Bridge could not confirm the steer receipt and did not resend the message. Inspect Control Plane before attempting another steer. |
 | `WORK_SESSION_REPO_MISMATCH` | Requested work-session state belongs to a different repository id. |
-| `GIT_ERROR` | A git operation failed. |
+| `GIT_ERROR` | A Git operation failed. Remote actions omit raw Git output, which may contain credentials. Check the configured remote, Git access, and branch state before retrying. |
 | `INTERNAL_ERROR` | An unexpected failure was sanitized before returning to the caller. |
 
 ## Non-Envelope Skip Reasons

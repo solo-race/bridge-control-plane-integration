@@ -126,8 +126,10 @@ Permission mode summary:
 
 ### Git remote setup
 
-Register the Git worktree root. Use a configured remote (default `origin`) and
-make sure Git can authenticate non-interactively as the account running Bridge.
+Register the Git worktree root. Default pulls need Git with
+`merge-tree --write-tree` (Git 2.38+) to preview the merge safely.
+Use a configured remote (default `origin`) and make sure Git can authenticate
+non-interactively as the account running Bridge.
 For GitHub over HTTPS, for example, sign in locally with `gh auth login` and
 configure the helper with `gh auth setup-git`. Do not send credentials in
 tool calls. Git and the remote host handle access; no extra Bridge grant is

@@ -19,7 +19,7 @@ async function setup() {
   vi.stubEnv("HOME", sandbox);
   vi.stubEnv("XDG_CONFIG_HOME", sandbox);
   const fixture = await createGitRemoteFixture(sandbox);
-  return { ...fixture, service: new GitRemoteService(fixture.root, new OperationsPolicy(ship)) };
+  return { ...fixture, peer: join(sandbox, "peer"), service: new GitRemoteService(fixture.root, new OperationsPolicy(ship)) };
 }
 
 describe("GitRemoteService", { timeout: 15_000 }, () => {
@@ -112,6 +112,64 @@ describe("GitRemoteService", { timeout: 15_000 }, () => {
     expect(await readFile(join(root, "local.txt"), "utf8")).toBe("private");
   });
 
+  test("a directory replacement cannot remove an ignored descendant beside tracked files", async () => {
+    const { root, peer, service, advanceRemote } = await setup();
+    await mkdir(join(peer, "dir"));
+    const before = await advanceRemote("tracked", "main", "dir/base");
+    await service.pull({ ...repo, ff_only: true });
+    await writeFile(join(root, ".git", "info", "exclude"), "dir/private\n");
+    await writeFile(join(root, "dir", "private"), "local");
+    await git(peer, "rm", "-r", "dir");
+    await advanceRemote("replacement", "main", "dir");
+    await expect(service.pull(repo)).rejects.toMatchObject({ code: "GIT_ERROR", message: expect.stringMatching(/ignored/) });
+    expect(await git(root, "rev-parse", "HEAD")).toBe(before);
+    expect(await readFile(join(root, "dir", "private"), "utf8")).toBe("local");
+  });
+
+  test("protects ignored files inside untracked directories without blocking safe siblings", async () => {
+    const { root, peer, service, advanceRemote } = await setup();
+    await mkdir(join(root, "mixed"));
+    await mkdir(join(peer, "mixed"));
+    await writeFile(join(root, ".git", "info", "exclude"), "mixed/private\n");
+    await writeFile(join(root, "mixed", "private"), "local");
+    await writeFile(join(root, "mixed", "untracked"), "draft");
+    await advanceRemote("incoming", "danger", "mixed/private");
+    await expect(service.pull({ ...repo, branch: "danger" })).rejects.toMatchObject({
+      code: "GIT_ERROR", message: expect.stringMatching(/ignored/)
+    });
+    await git(peer, "rm", "mixed/private");
+    await mkdir(join(peer, "mixed"), { recursive: true });
+    await advanceRemote("safe", "main", "mixed/sibling");
+    await expect(service.pull(repo)).resolves.toMatchObject({ ok: true });
+    expect(await readFile(join(root, "mixed", "private"), "utf8")).toBe("local");
+    expect(await readFile(join(root, "mixed", "untracked"), "utf8")).toBe("draft");
+  });
+
+  test("checks the computed merge destination when a local directory rename redirects an incoming file", async () => {
+    const { root, peer, service, advanceRemote } = await setup();
+    await mkdir(join(peer, "before"));
+    await advanceRemote("tracked", "main", "before/base");
+    await service.pull({ ...repo, ff_only: true });
+    await git(root, "mv", "before", "after");
+    await git(root, "commit", "-m", "rename directory");
+    await writeFile(join(root, ".git", "info", "exclude"), "after/private\n");
+    await writeFile(join(root, "after", "private"), "local");
+    await advanceRemote("incoming", "main", "before/private");
+    await expect(service.pull(repo)).rejects.toMatchObject({ code: "GIT_ERROR", message: expect.stringMatching(/ignored/) });
+    expect(await readFile(join(root, "after", "private"), "utf8")).toBe("local");
+    expect(await git(root, "status", "--porcelain")).toBe("");
+  });
+
+  test.each([true, false])("cannot import private run state even when not ignored (ff_only: %s)", async (ff_only) => {
+    const { root, peer, service, base, advanceRemote } = await setup();
+    const dir = ".chatgpt/codex-runs/2026-12-27T000000Z-review";
+    await mkdir(join(peer, dir), { recursive: true });
+    await advanceRemote("untrusted", "main", `${dir}/review-gate.json`);
+    await expect(service.pull({ ...repo, ff_only })).rejects.toMatchObject({ code: "INTERNAL_ARTIFACT_BLOCKED" });
+    expect(await git(root, "rev-parse", "HEAD")).toBe(base);
+    await expect(readFile(join(root, dir, "review-gate.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   test("reports conflicting pulls without committing an automatic resolution", async () => {
     const { root, service, advanceRemote } = await setup();
     const local = await commitFile(root, "local");
@@ -179,6 +237,18 @@ describe("GitRemoteService", { timeout: 15_000 }, () => {
     expect(await git(remote, "rev-parse", "main")).toBe(head);
   });
 
+  test.each(["replace", "grafts"])("a normal push ignores local ancestry rewritten by %s", async (mode) => {
+    const { root, remote, service, advanceRemote } = await setup();
+    const head = await commitFile(root, "local");
+    const other = await advanceRemote();
+    await service.fetch(repo);
+    if (mode === "replace") await git(root, "replace", "--graft", head, other);
+    else await writeFile(join(root, ".git", "info", "grafts"), `${head} ${other}\n`);
+    expect(await git(root, "rev-parse", "HEAD^")).toBe(other);
+    await expect(service.push({ ...repo, branch: "main" })).rejects.toMatchObject({ code: "GIT_ERROR" });
+    expect(await git(remote, "rev-parse", "main")).toBe(other);
+  });
+
   test("neither parent repository discovery nor a remote name matching a local path broadens the target", async () => {
     const { root, service } = await setup();
     const nested = join(root, "nested");
@@ -206,6 +276,17 @@ describe("GitRemoteService", { timeout: 15_000 }, () => {
     await git(root, "config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*");
     await expect(service.push({ ...repo, branch: "new" })).rejects.toMatchObject({ code: "GIT_ERROR" });
     expect(await git(remote, "for-each-ref", "refs/heads/new")).toBe("");
+  });
+
+  test("push cannot update an unchecked symbolic tracking ref via a renamed mapping", async () => {
+    const { root, remote, base, service } = await setup();
+    await git(root, "branch", "unrelated");
+    await commitFile(root, "local");
+    await git(root, "symbolic-ref", "refs/remotes/origin/other", "refs/heads/unrelated");
+    await git(root, "config", "remote.origin.fetch", "+refs/heads/release:refs/remotes/origin/other");
+    await expect(service.push({ ...repo, branch: "release" })).rejects.toMatchObject({ code: "GIT_ERROR" });
+    expect(await git(root, "rev-parse", "unrelated")).toBe(base);
+    expect(await git(remote, "for-each-ref", "refs/heads/release")).toBe("");
   });
 
   test("rejects a push remote with multiple destinations before updating either one", async () => {

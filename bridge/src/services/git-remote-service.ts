@@ -1,3 +1,4 @@
+import { devNull } from "node:os";
 import {
   GitBranchSchema, GitFetchInputSchema, GitPullInputSchema, GitPushInputSchema,
   type GitFetchInput, type GitFetchResult, type GitPullInput, type GitPullResult,
@@ -5,11 +6,26 @@ import {
 } from "../contracts/git-remote.contract.js";
 import { hasShipOperations } from "../policies/operations-defaults.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { CODEX_RUN_DIR } from "./codex-run-paths.js";
 import { gitOperationEnv } from "./git-operation-safety.js";
 import type { OperationsPolicy } from "./operations-policy.js";
 import { runProcessWithTail } from "./process-exec.js";
 
 const TAIL_BYTES = 16 * 1024;
+const PATH_LIST_BYTES = 4 * 1024 * 1024;
+
+// A file replacing a directory can remove its descendants, and vice versa.
+function pathsOverlap(left: Set<string>, right: Set<string>): boolean {
+  function hasAncestor(paths: Set<string>, candidates: Set<string>) {
+    for (const path of paths) {
+      for (let end = path.length; end > 0; end = path.lastIndexOf("/", end - 1)) {
+        if (candidates.has(path.slice(0, end))) return true;
+      }
+    }
+    return false;
+  }
+  return hasAncestor(left, right) || hasAncestor(right, left);
+}
 
 export class GitRemoteService {
   constructor(private readonly root: string, private readonly policy: OperationsPolicy) {}
@@ -32,7 +48,7 @@ export class GitRemoteService {
     await this.assertClean();
     await this.fetchBranches(remote, branch);
     const fetched_sha = await this.trackingSha(remote, branch);
-    await this.checkIgnoredPaths(head_before, fetched_sha);
+    await this.checkMergePaths(head_before, fetched_sha, args.ff_only);
     // The worktree may have changed while the transport was running.
     if (await this.currentBranch() !== local_branch) {
       throw new RepoReaderError("GIT_HEAD_MISMATCH", "The checked-out branch changed during fetch.");
@@ -89,14 +105,15 @@ export class GitRemoteService {
     if (!url.trim() || Buffer.byteLength(url) >= TAIL_BYTES || url.trimEnd().includes("\n")) {
       throw new RepoReaderError("GIT_ERROR", "The remote must have a single destination for this action.");
     }
-    // Git also writes local tracking refs after push. Custom fetch mappings can target local heads.
+    // Push writes tracking refs too. Only the same-named tracking ref was checked for redirects.
     const mappings = await this.git(["config", "--null", "--get-all", `remote.${remote}.fetch`],
       "Cannot inspect remote tracking configuration.", { exitCodes: [0, 1] });
     if (Buffer.byteLength(mappings) >= TAIL_BYTES || mappings.split("\0").some(mapping => {
-      const target = mapping.split(":")[1];
-      return target && !target.startsWith(`refs/remotes/${remote}/`);
+      const [source, target] = mapping.replace(/^\+/, "").split(":");
+      return target && (!source.startsWith("refs/heads/")
+        || target !== `refs/remotes/${remote}/${source.slice("refs/heads/".length)}`);
     })) {
-      throw new RepoReaderError("GIT_ERROR", "Push requires tracking mappings confined to the selected remote.");
+      throw new RepoReaderError("GIT_ERROR", "Push requires name-preserving tracking mappings for the selected remote.");
     }
   }
 
@@ -141,25 +158,49 @@ export class GitRemoteService {
     }
   }
 
-  private async checkIgnoredPaths(head: string, fetched: string): Promise<void> {
-    // A non-fast-forward merge can overwrite ignored files even with --no-overwrite-ignore.
-    const ignored = await this.git(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory", "-z"]);
-    if (!ignored) return;
-    if (Buffer.byteLength(ignored) >= TAIL_BYTES || ignored.includes("\uFFFD")) {
-      throw new RepoReaderError("GIT_ERROR", "Cannot safely inspect ignored paths before merging.");
+  private async checkMergePaths(head: string, fetched: string, ffOnly = false): Promise<void> {
+    // ORT can redirect incoming files after a directory rename and overwrite ignored
+    // paths even with --no-overwrite-ignore. Preview the merge without touching the index.
+    const [tree, ...conflicts] = ffOnly ? [fetched] : await this.pathList([
+      "-c", "merge.default=text", "merge-tree", "--write-tree", "--no-messages", "--name-only", "-z", "HEAD", fetched
+    ], [0, 1]);
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree)) {
+      throw new RepoReaderError("GIT_ERROR", "Cannot determine the prospective merge tree.");
     }
-    const paths = ignored.slice(0, -1).split("\0").map(path => path.replace(/\/$/, ""));
-    await this.git([
-      "--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", "--no-renames", "--diff-filter=A", head, fetched, "--", ...paths
-    ], "Incoming changes overlap ignored local files or directories. Inspect them before pulling.");
+    const changed = new Set(await this.pathList([
+      "diff", "--no-ext-diff", "--ignore-submodules=none", "--no-renames", "--name-only", "-z", head, tree, "--"
+    ]));
+    for (const path of conflicts) changed.add(path);
+    if (pathsOverlap(changed, new Set([CODEX_RUN_DIR]))) {
+      throw new RepoReaderError("INTERNAL_ARTIFACT_BLOCKED", "Pull cannot modify private delegation run state.");
+    }
+    // Unlike ls-files --ignored --directory, this includes ignored children
+    // of untracked directories that also contain ordinary untracked files.
+    const status = await this.pathList(["status", "--porcelain=v1", "--ignored=matching", "--untracked-files=normal", "-z"]);
+    const ignored = new Set(status.filter(entry => entry.startsWith("!! ")).map(entry => entry.slice(3)));
+    if (pathsOverlap(changed, ignored)) {
+      throw new RepoReaderError("GIT_ERROR", "Incoming changes overlap ignored local files or directories. Inspect them before pulling.");
+    }
+  }
+
+  private async pathList(args: string[], exitCodes = [0]): Promise<string[]> {
+    const failure = "Cannot safely inspect paths before merging.";
+    const output = await this.git(args, failure, { exitCodes, tailBytes: PATH_LIST_BYTES });
+    if (Buffer.byteLength(output) >= PATH_LIST_BYTES || output.includes("\uFFFD")) {
+      throw new RepoReaderError("GIT_ERROR", failure);
+    }
+    return output.split("\0").filter(Boolean).map(path => path.replace(/\/$/, "").normalize().toLowerCase());
   }
 
   private async git(
     args: string[],
     failure = "Cannot inspect the Git worktree.",
-    options: { transport?: boolean; exitCodes?: number[] } = {}
+    options: { transport?: boolean; exitCodes?: number[]; tailBytes?: number } = {}
   ): Promise<string> {
     const env = gitOperationEnv();
+    // Determine ancestry from actual commits: local history overrides can bypass --no-force.
+    env.GIT_NO_REPLACE_OBJECTS = "1";
+    env.GIT_GRAFT_FILE = devNull;
     env.GIT_TERMINAL_PROMPT = "0";
     env.GIT_ASKPASS = "";
     env.SSH_ASKPASS_REQUIRE = "never";
@@ -172,7 +213,7 @@ export class GitRemoteService {
       }
     }
     const result = await runProcessWithTail({
-      executable: "git", args, cwd: this.root, env, timeout_ms: 120_000, tail_bytes: TAIL_BYTES
+      executable: "git", args, cwd: this.root, env, timeout_ms: 120_000, tail_bytes: options.tailBytes ?? TAIL_BYTES
     });
     // Git and its helpers can include credential-bearing URLs in either stream.
     if (result.timed_out) throw new RepoReaderError("GIT_ERROR", "Git timed out. Check repository state before retrying.");
