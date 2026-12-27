@@ -1,6 +1,6 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
+import { AgentRunnerRunIdSchema, TERMINAL_RUNNER_STATUSES } from "../delegation/artifact-contracts.js";
 import { DelegationRunStore } from "../delegation/run-store.js";
 import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
 import { parseCodexRunManifest, type CodexRunManifest, type CodexRunManifestV2 } from "./codex-run-manifest.js";
@@ -16,9 +16,6 @@ import {
 const MAX_CORRECTIVE_CHILDREN = 2 as const;
 const MAX_CORRECTIVE_SCAN_ENTRIES = 1_000 as const;
 const MAX_RESULT_BYTES = 128_000 as const;
-const TERMINAL_RUNNER_STATUSES = new Set([
-  "completed", "failed", "blocked_policy", "blocked_verification", "timed_out", "canceled", "committed"
-]);
 
 export type ReviewLoopMetadata = {
   status: "not_applicable" | "eligible" | "limit_reached" | "blocked";

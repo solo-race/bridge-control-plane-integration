@@ -1,4 +1,4 @@
-import type { AgentRunnerStatus } from "../delegation/artifact-contracts.js";
+import { TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { CANCEL_UNRESOLVED_WARNING } from "../delegation/cancel-intent-store.js";
 import { RUNNER_RECOVERY_GUIDANCE_REJECTED } from "../delegation/recovery-policy.js";
 import type { DelegationConsumer } from "./delegation-consumer.js";
@@ -74,17 +74,6 @@ export type RunProgressOptions = {
   onIdle: () => Promise<void>;
 };
 
-/** Mirrors the single-run entrypoint's terminal vocabulary. */
-const TERMINAL_STATUSES: Partial<Record<AgentRunnerStatus["status"], true>> = {
-  completed: true,
-  failed: true,
-  blocked_policy: true,
-  blocked_verification: true,
-  timed_out: true,
-  canceled: true,
-  committed: true
-};
-
 /**
  * Drive one admitted run through exactly the accepted single-run phases: claim
  * or reconcile, observe, and finalize through the shared result finalizer.
@@ -113,7 +102,7 @@ export async function progressAdmittedRun(
 
   // Discovery excludes terminal work, so this is only a claim/submit race
   // guard; the terminal event repair stays owned by the single-run entrypoint.
-  if (existingStatus !== undefined && TERMINAL_STATUSES[existingStatus.status] === true) {
+  if (existingStatus !== undefined && TERMINAL_RUNNER_STATUSES.has(existingStatus.status)) {
     return { kind: "terminal", status: existingStatus.status };
   }
   if (options.signal.aborted) {

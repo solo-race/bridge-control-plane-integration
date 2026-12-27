@@ -1,4 +1,4 @@
-import type { AgentRunnerStatus, AgentRunnerEventType } from "../delegation/artifact-contracts.js";
+import { TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus, type AgentRunnerEventType } from "../delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
 import { RootRegistry } from "../services/root-registry.js";
@@ -52,7 +52,7 @@ export async function runSingleDelegation(options: SingleRunOptions, registry?: 
     const selected = await consumer.selectOwnedForSingleRun(input);
     const existingStatus = selected.existingStatus;
 
-    if (existingStatus !== undefined && isTerminalStatus(existingStatus.status)) {
+    if (existingStatus !== undefined && TERMINAL_RUNNER_STATUSES.has(existingStatus.status)) {
       // Event repair is a durable mutation, so retain the same lease boundary
       // as every other single-run write even though terminal status itself is
       // never reopened.
@@ -146,20 +146,6 @@ export async function runSingleDelegation(options: SingleRunOptions, registry?: 
   } finally {
     await consumer.close();
   }
-}
-
-const TERMINAL_STATUSES = new Set<AgentRunnerStatus["status"]>([
-  "completed",
-  "failed",
-  "blocked_policy",
-  "blocked_verification",
-  "timed_out",
-  "canceled",
-  "committed"
-]);
-
-function isTerminalStatus(status: AgentRunnerStatus["status"]): boolean {
-  return TERMINAL_STATUSES.has(status);
 }
 
 /**

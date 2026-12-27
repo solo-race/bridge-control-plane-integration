@@ -23,7 +23,8 @@ export async function readReviewPathStates(
     return git.pathStates(manifest.baseline.initial_changed_paths, true);
   }
   if (!manifest.baseline.initial_path_states) return undefined;
-  return git.pathStates(claimedPaths.filter((path) => currentPaths.includes(path)));
+  const current = new Set(currentPaths);
+  return git.pathStates(claimedPaths.filter((path) => current.has(path)));
 }
 
 export function indexedBaselineDrift(manifest: DelegationRunManifestV3, currentPathStates: readonly GitPathState[]): string[] {
@@ -32,6 +33,21 @@ export function indexedBaselineDrift(manifest: DelegationRunManifestV3, currentP
   const currentStates = new Map(currentPathStates.map((state) => [state.path, state]));
   const paths = initialReviewPaths(manifest, manifest.run_id);
   return paths.filter((path) => stateChanged(baselineStates.get(path), currentStates.get(path)));
+}
+
+export function emptyScopeEvidence(): CodexReviewResult["scope_evidence"] {
+  return {
+    newly_observed_paths: [],
+    pre_existing_paths: [],
+    attributed_paths: [],
+    dirty_baseline_attributed_paths: [],
+    unattributed_paths: [],
+    out_of_scope_paths: [],
+    forbidden_paths: [],
+    claimed_but_not_observed: [],
+    observed_but_unreported: [],
+    attribution_ambiguous_paths: []
+  };
 }
 
 export function correlateCodexReviewPaths(input: {
@@ -49,7 +65,6 @@ export function correlateCodexReviewPaths(input: {
   const claimedPaths = uniqueSorted(input.claimedPaths.filter((path) => !isReviewOperationalArtifact(path, input.runId)));
   const initialPaths = initialReviewPaths(input.manifest, input.runId);
   const initialSet = new Set(initialPaths);
-  const currentSet = new Set(currentPaths);
   const claimedSet = new Set(claimedPaths);
   const preExisting = currentPaths.filter((path) => initialSet.has(path));
   const observedAfterBaseline = currentPaths.filter((path) => !initialSet.has(path));
@@ -65,26 +80,29 @@ export function correlateCodexReviewPaths(input: {
   if (input.manifest?.schema_version === 3 && (input.manifest.result_mode || input.manifest.task.runner.requested_runner === "pi_rpc")) {
     if (input.currentPathStates === undefined) throw new Error("Indexed review requires current Git path states.");
     const dirtyBaselineChanges = indexedBaselineDrift(input.manifest, input.currentPathStates);
-    const attributable = uniqueSorted([...observedAfterBaseline, ...dirtyBaselineChanges]);
-    const attributed = attributable.filter((path) => claimedSet.has(path));
+    const allChanges = uniqueSorted([...observedAfterBaseline, ...dirtyBaselineChanges]);
+    const attributed = allChanges.filter((path) => claimedSet.has(path));
     // Only a verified runner receipt has an exhaustive terminal path set.
     // Finalization and child creation must still check the entire worktree.
-    const observed = uniqueSorted([...(input.reviewingCompletedReceipt ? attributed : attributable), ...committed]);
+    const reviewPaths = input.reviewingCompletedReceipt ? attributed : allChanges;
+    const observed = committed.size ? uniqueSorted([...reviewPaths, ...committed]) : reviewPaths;
     const observedSet = new Set(observed);
+    const dirtySet = new Set(dirtyBaselineChanges);
     return {
       newly_observed_paths: observed,
       pre_existing_paths: initialPaths.filter((path) => !observedSet.has(path)),
       attributed_paths: attributed,
       dirty_baseline_attributed_paths: dirtyBaselineChanges.filter((path) => claimedSet.has(path)),
-      unattributed_paths: attributable.filter((path) => !observedSet.has(path)),
+      unattributed_paths: allChanges.filter((path) => !observedSet.has(path)),
       out_of_scope_paths: allowed.length === 0 ? [] : observed.filter((path) => !matchesAnyPattern(path, allowed)),
       forbidden_paths: observed.filter((path) => matchesAnyPattern(path, forbidden)),
       claimed_but_not_observed: claimedPaths.filter((path) => !observedSet.has(path)),
       observed_but_unreported: observed.filter((path) => !claimedSet.has(path)),
       attribution_ambiguous_paths: preExisting.filter((path) =>
-        committed.has(path) && claimedSet.has(path) && !dirtyBaselineChanges.includes(path))
+        committed.has(path) && claimedSet.has(path) && !dirtySet.has(path))
     };
   }
+  const currentSet = new Set(currentPaths);
   const baselineStates = input.manifest?.schema_version === 3 && input.manifest.baseline.initial_path_states
     ? new Map(input.manifest.baseline.initial_path_states.map((state) => [state.path, state]))
     : undefined;
@@ -94,12 +112,13 @@ export function correlateCodexReviewPaths(input: {
   const dirtyBaselineAttributed = baselineStates && currentStates
     ? preExisting.filter((path) => claimedSet.has(path) && stateChanged(baselineStates.get(path), currentStates.get(path)))
     : [];
-  const ambiguous = preExisting.filter((path) => claimedSet.has(path) && !dirtyBaselineAttributed.includes(path));
+  const dirtySet = new Set(dirtyBaselineAttributed);
+  const ambiguous = preExisting.filter((path) => claimedSet.has(path) && !dirtySet.has(path));
   const newlyAttributed = observedAfterBaseline.filter((path) => claimedSet.has(path));
   const attributed = uniqueSorted([...newlyAttributed, ...dirtyBaselineAttributed]);
   const modernAttribution = Boolean(baselineStates && currentStates);
   const effectiveAttributed = modernAttribution ? attributed : observedAfterBaseline;
-  const checkedPaths = uniqueSorted([...effectiveAttributed, ...committed]);
+  const checkedPaths = committed.size ? uniqueSorted([...effectiveAttributed, ...committed]) : effectiveAttributed;
 
   return {
     newly_observed_paths: effectiveAttributed,
@@ -123,112 +142,50 @@ function initialReviewPaths(manifest: CodexRunManifest | undefined, runId: strin
     : [];
 }
 
-export function correlateTechnicalAcceptance(
-  manifest: CodexRunManifest | undefined,
-  result: CodexParsedResult
-): AcceptanceEvidence {
-  if (!manifest || manifest.schema_version === 1) return emptyAcceptanceEvidence(false);
-  if (manifest.schema_version === 3) {
-    if (manifest.result_mode && !manifest.task.technical_acceptance_criteria.length) return emptyAcceptanceEvidence(false);
-    return correlateAcceptance(
-      manifest.task.technical_acceptance_criteria.map(({ id }) => id),
-      result.technical_acceptance_results,
-      true
-    );
+export function correlateReviewAcceptance(manifest: CodexRunManifest | undefined, result: CodexParsedResult) {
+  if (manifest?.schema_version !== 3) {
+    const ids = manifest?.schema_version === 2 ? manifest.acceptance_criteria.map(({ id }) => id) : undefined;
+    const acceptanceEvidence = correlateAcceptance(ids, result.acceptance_results);
+    return {
+      acceptanceEvidence,
+      technicalAcceptanceEvidence: acceptanceEvidence,
+      productAcceptanceEvidence: productEvidence(correlateAcceptance())
+    };
   }
-  return correlateAcceptance(
-    manifest.acceptance_criteria.map(({ id }) => id),
-    result.acceptance_results,
-    true
-  );
-}
 
-export function correlateProductAcceptance(
-  manifest: CodexRunManifest | undefined,
-  result: CodexParsedResult
-): ProductAcceptanceEvidence {
-  if (
-    !manifest
-    || manifest.schema_version !== 3
-    || !("product_alignment" in manifest.task)
-    || (manifest.result_mode && !manifest.task.product_alignment.product_acceptance_criteria.length)
-  ) {
-    return emptyProductAcceptanceEvidence(false);
-  }
-  const evidence = correlateAcceptance(
-    manifest.task.product_alignment.product_acceptance_criteria.map(({ id }) => id),
-    result.product_acceptance_results,
-    true
-  );
-  const { all_passed: agentAllPassed, ...rest } = evidence;
-  return { ...rest, agent_all_passed: agentAllPassed };
-}
-
-export function correlateCodexAcceptance(
-  manifest: CodexRunManifest | undefined,
-  result: CodexParsedResult
-): AcceptanceEvidence {
-  if (!manifest || manifest.schema_version === 1) return emptyAcceptanceEvidence(false);
-  if (manifest.schema_version === 3) {
-    const expectedIds = [
-      ...("product_alignment" in manifest.task
-        ? manifest.task.product_alignment.product_acceptance_criteria.map(({ id }) => id)
-        : []),
-      ...manifest.task.technical_acceptance_criteria.map(({ id }) => id)
-    ];
-    if (manifest.result_mode && !expectedIds.length) return emptyAcceptanceEvidence(false);
-    return correlateAcceptance(expectedIds, result.acceptance_results, true);
-  }
-  return correlateAcceptance(
-    manifest.acceptance_criteria.map(({ id }) => id),
-    result.acceptance_results,
-    true
-  );
-}
-
-export function emptyAcceptanceEvidence(bindingAvailable: boolean): CodexReviewResult["acceptance_evidence"] {
+  const technical = manifest.task.technical_acceptance_criteria.map(({ id }) => id);
+  const product = "product_alignment" in manifest.task
+    ? manifest.task.product_alignment.product_acceptance_criteria.map(({ id }) => id)
+    : undefined;
+  // A runner-observed task without criteria has no acceptance binding.
+  const bound = (ids: string[] | undefined) => manifest.result_mode && !ids?.length ? undefined : ids;
   return {
-    binding_available: bindingAvailable,
-    expected_ids: [],
-    reported_ids: [],
-    passed_ids: [],
-    failed_ids: [],
-    unverified_ids: [],
-    unknown_ids: [],
-    duplicate_ids: [],
-    missing_ids: [],
-    complete: false,
-    all_passed: false
+    acceptanceEvidence: correlateAcceptance(bound([...(product ?? []), ...technical]), result.acceptance_results),
+    technicalAcceptanceEvidence: correlateAcceptance(bound(technical), result.technical_acceptance_results),
+    productAcceptanceEvidence: productEvidence(correlateAcceptance(bound(product), result.product_acceptance_results))
   };
 }
 
-export function emptyProductAcceptanceEvidence(bindingAvailable: boolean): ProductAcceptanceEvidence {
-  return {
-    binding_available: bindingAvailable,
-    expected_ids: [],
-    reported_ids: [],
-    passed_ids: [],
-    failed_ids: [],
-    unverified_ids: [],
-    unknown_ids: [],
-    duplicate_ids: [],
-    missing_ids: [],
-    complete: false,
-    agent_all_passed: false
-  };
+function productEvidence({ all_passed, ...evidence }: AcceptanceEvidence): ProductAcceptanceEvidence {
+  return { ...evidence, agent_all_passed: all_passed };
 }
 
 function correlateAcceptance(
-  expectedIds: readonly string[],
-  entries: readonly AcceptanceEntry[] | undefined,
-  bindingAvailable: boolean
+  expectedIds?: readonly string[],
+  entries?: readonly AcceptanceEntry[]
 ): AcceptanceEvidence {
-  if (!entries) {
-    const complete = expectedIds.length === 0;
+  if (!expectedIds || !entries) {
+    const complete = expectedIds?.length === 0;
     return {
-      ...emptyAcceptanceEvidence(bindingAvailable),
-      expected_ids: [...expectedIds],
-      missing_ids: [...expectedIds],
+      binding_available: expectedIds !== undefined,
+      expected_ids: [...(expectedIds ?? [])],
+      reported_ids: [],
+      passed_ids: [],
+      failed_ids: [],
+      unverified_ids: [],
+      unknown_ids: [],
+      duplicate_ids: [],
+      missing_ids: [...(expectedIds ?? [])],
       complete,
       all_passed: complete
     };
@@ -244,12 +201,9 @@ function correlateAcceptance(
   const duplicateIds = uniqueSorted([...counts.entries()].filter(([, count]) => count > 1).map(([id]) => id));
   const missingIds = uniqueSorted(expectedIds.filter((id) => !counts.has(id)));
   const complete = unknownIds.length === 0 && duplicateIds.length === 0 && missingIds.length === 0;
-  const allPassed = complete
-    && failedIds.length === 0
-    && unverifiedIds.length === 0
-    && expectedIds.every((id) => passedIds.includes(id));
+  const allPassed = complete && entries.every(({ status }) => status === "passed");
   return {
-    binding_available: bindingAvailable,
+    binding_available: true,
     expected_ids: [...expectedIds],
     reported_ids: reportedIds,
     passed_ids: passedIds,

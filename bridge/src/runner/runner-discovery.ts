@@ -1,6 +1,6 @@
 import { hostname } from "node:os";
 import { ZodError } from "zod";
-import type { AgentRunnerName, AgentRunnerStatus } from "../delegation/artifact-contracts.js";
+import { TERMINAL_RUNNER_STATUSES, type AgentRunnerName, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
 import { RunnerLockStore, type RunnerLockOwnership } from "../delegation/runner-lock-store.js";
@@ -10,21 +10,6 @@ import type { RootRegistry } from "../services/root-registry.js";
 
 /** Hard per-pass bound on the runs inspected for one repository. */
 export const RUNNER_DISCOVERY_MAX_RUNS_PER_REPO = 50;
-
-/**
- * Terminal lifecycle states, mirroring the consumer's selection policy. The
- * consumer keeps its set private, so the vocabulary is duplicated here rather
- * than importing runner internals.
- */
-const TERMINAL_STATUSES: Partial<Record<AgentRunnerStatus["status"], true>> = {
-  completed: true,
-  failed: true,
-  blocked_policy: true,
-  blocked_verification: true,
-  timed_out: true,
-  canceled: true,
-  committed: true
-};
 
 const MAX_REPO_WARNINGS = 20;
 const MAX_STATUS_WARNINGS = 20;
@@ -239,7 +224,7 @@ export class DelegationRunDiscovery {
     if (run.runner.mode !== "queued") {
       return { kind: "skip", reason: "manual" };
     }
-    if (status !== undefined && TERMINAL_STATUSES[status.status] === true) {
+    if (status !== undefined && TERMINAL_RUNNER_STATUSES.has(status.status)) {
       return { kind: "skip", reason: "terminal" };
     }
 

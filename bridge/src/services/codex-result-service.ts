@@ -14,10 +14,9 @@ import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { readFilePrefix } from "./bounded-read.js";
 import {
-  correlateCodexAcceptance,
+  correlateReviewAcceptance,
   correlateCodexReviewPaths,
-  correlateProductAcceptance,
-  correlateTechnicalAcceptance,
+  emptyScopeEvidence,
   readReviewPathStates
 } from "./codex-review-evidence.js";
 import { applyCodexReviewReadiness, evaluateCodexTechnicalReadiness } from "./codex-review-readiness.js";
@@ -39,19 +38,6 @@ import {
   buildDelegationV3ProductEvidence,
   deriveCodexProductReview
 } from "./delegation-v3-product-evidence.js";
-
-const EMPTY_SCOPE: CodexReviewResult["scope_evidence"] = {
-  newly_observed_paths: [],
-  pre_existing_paths: [],
-  attributed_paths: [],
-  dirty_baseline_attributed_paths: [],
-  unattributed_paths: [],
-  out_of_scope_paths: [],
-  forbidden_paths: [],
-  claimed_but_not_observed: [],
-  observed_but_unreported: [],
-  attribution_ambiguous_paths: []
-};
 
 const EMPTY_RESULT: CodexParsedResult = {
   status: "unknown",
@@ -110,13 +96,13 @@ export class CodexResultService {
     }
     if (structuredText === undefined && legacyText === undefined) {
       const reviewLoop = await reviewLoopContext(this.root, this.sandbox, input.repo_id, manifest);
-      const acceptanceEvidence = correlateCodexAcceptance(manifest, EMPTY_RESULT);
-      const technicalAcceptanceEvidence = correlateTechnicalAcceptance(manifest, EMPTY_RESULT);
-      const productAcceptanceEvidence = correlateProductAcceptance(manifest, EMPTY_RESULT);
+      const emptyScope = emptyScopeEvidence();
+      const { acceptanceEvidence, technicalAcceptanceEvidence, productAcceptanceEvidence } =
+        correlateReviewAcceptance(manifest, EMPTY_RESULT);
       const technicalReadiness = evaluateCodexTechnicalReadiness({
         integrity,
         baselineVerified: false,
-        scope: EMPTY_SCOPE,
+        scope: emptyScope,
         technicalAcceptance: technicalAcceptanceEvidence,
         status: undefined,
         resultFound: false,
@@ -127,7 +113,7 @@ export class CodexResultService {
       const productEvidence = buildDelegationV3ProductEvidence({
         manifest,
         integrity,
-        scope: EMPTY_SCOPE
+        scope: emptyScope
       });
       const reviewState = buildCodexReviewState({
         manifest: manifest?.schema_version === 3 ? manifest : undefined,
@@ -136,7 +122,7 @@ export class CodexResultService {
         technicalReadiness,
         productReview,
         productEvidence,
-        scopeEvidence: EMPTY_SCOPE,
+        scopeEvidence: emptyScope,
         technicalAcceptance: technicalAcceptanceEvidence,
         productAcceptance: productAcceptanceEvidence
       });
@@ -158,7 +144,7 @@ export class CodexResultService {
         result_found: false,
         ...await outcomes(reviewState),
         integrity,
-        scope_evidence: EMPTY_SCOPE,
+        scope_evidence: emptyScope,
         acceptance_evidence: acceptanceEvidence,
         technical_acceptance_evidence: technicalAcceptanceEvidence,
         product_acceptance_evidence: productAcceptanceEvidence,
@@ -248,9 +234,8 @@ export class CodexResultService {
       reviewingCompletedReceipt: terminal?.status === "completed",
       currentPathStates
     });
-    const acceptanceEvidence = correlateCodexAcceptance(manifest, codexResult);
-    const technicalAcceptanceEvidence = correlateTechnicalAcceptance(manifest, codexResult);
-    const productAcceptanceEvidence = correlateProductAcceptance(manifest, codexResult);
+    const { acceptanceEvidence, technicalAcceptanceEvidence, productAcceptanceEvidence } =
+      correlateReviewAcceptance(manifest, codexResult);
     const readiness = applyCodexReviewReadiness({
       integrity,
       baselineVerified,

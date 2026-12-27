@@ -6,7 +6,7 @@ import {
   type DelegationRunRecord
 } from "../delegation/run-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { correlateCodexReviewPaths, readReviewPathStates } from "../services/codex-review-evidence.js";
+import { correlateCodexReviewPaths, emptyScopeEvidence, readReviewPathStates } from "../services/codex-review-evidence.js";
 import { GitService } from "../services/git-service.js";
 import type { SubmittedDelegationRun } from "./delegation-consumer-types.js";
 import { boundedStatusPaths, recordObservedExecution } from "./observed-execution.js";
@@ -112,7 +112,6 @@ export async function persistFinalizationDecision(
 
   if (input.decision.status === "verification_blocked") {
     const resultFound = input.decision.reason !== "missing_result";
-    const resultDetected = input.decision.reason !== "missing_result";
     const gitEvidence = await captureGitEvidence(input.root, input.run, [], false);
     return persistTerminal({
       store,
@@ -128,7 +127,7 @@ export async function persistFinalizationDecision(
       gitEvidence,
       allowAttribution: false,
       events: [
-        ...(resultDetected ? [{ eventType: "result_detected" as const, summary: RESULT_DETECTED_SUMMARY }] : []),
+        ...(resultFound ? [{ eventType: "result_detected" as const, summary: RESULT_DETECTED_SUMMARY }] : []),
         {
           eventType: "adapter_event" as const,
           summary: verificationBlockedSummary(input.decision.reason)
@@ -350,19 +349,4 @@ function assertRunningStatus(
       diagnostics: { reason: "finalization_requires_running" }
     });
   }
-}
-
-function emptyScopeEvidence(): ScopeEvidence {
-  return {
-    newly_observed_paths: [],
-    pre_existing_paths: [],
-    attributed_paths: [],
-    dirty_baseline_attributed_paths: [],
-    unattributed_paths: [],
-    out_of_scope_paths: [],
-    forbidden_paths: [],
-    claimed_but_not_observed: [],
-    observed_but_unreported: [],
-    attribution_ambiguous_paths: []
-  };
 }
