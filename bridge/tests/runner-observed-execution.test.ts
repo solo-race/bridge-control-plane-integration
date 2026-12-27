@@ -235,6 +235,37 @@ test("review and Git gate use only the runner's bound result, including the inde
   });
 }, 30_000);
 
+test("later work on other paths is not attributed to a completed run or its user decision", async () => {
+  const { root, sandbox, input, write, run, policy } = await setup("execution-ok");
+  await run(async () => { await write("src/app.ts", "reviewed\n"); });
+  const gitReview = new GitReviewService(root);
+  const review = () => new CodexResultService(sandbox, gitReview, root).review(input);
+  const first = await review();
+  if (first.review_state.status !== "available") throw new Error("Expected bound receipt");
+  const state = first.review_state.state_sha256;
+  await recordUserAcceptance(root, policy, first, state, "accepted");
+  await new CodexReviewAttestationService(root, sandbox, gitReview, policy).write({
+    ...input, expected_review_state_sha256: state, product_verdict: "not_applicable", rationale: "Reviewed src/app.ts."
+  });
+  await write("outside.txt", "created later\n");
+  await write("src/old.ts", "changed after the run\n");
+  expect(await review()).toMatchObject({
+    scope_evidence: {
+      attributed_paths: ["src/app.ts"], unattributed_paths: ["outside.txt", "src/old.ts"],
+      observed_but_unreported: [], out_of_scope_paths: []
+    },
+    technical_readiness: { status: "passed" },
+    review_state: { state_sha256: state }, review_attestation: { status: "valid" },
+    outcomes: { user_acceptance: "accepted" }
+  });
+  await write("src/app.ts", "already dirty\n");
+  expect(await review()).toMatchObject({
+    scope_evidence: { claimed_but_not_observed: ["src/app.ts"] },
+    technical_readiness: { status: "failed" }, review_attestation: { status: "stale" },
+    outcomes: { user_acceptance: "stale" }
+  });
+}, 30_000);
+
 test("a reviewed prompt can stage and commit the reviewed bytes, never an unrelated index version", async () => {
   const { root, sandbox, input, run, git, policy, write } = await setup("execution-ok", "codex_app_server", undefined, true);
   const paths = ["src/app.ts", "src/new.ts"];

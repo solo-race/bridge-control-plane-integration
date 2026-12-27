@@ -245,6 +245,7 @@ export class CodexResultService {
       currentPaths,
       committedPaths,
       claimedPaths: codexResult.changed_files,
+      reviewingCompletedReceipt: terminal?.status === "completed",
       currentPathStates
     });
     const acceptanceEvidence = correlateCodexAcceptance(manifest, codexResult);

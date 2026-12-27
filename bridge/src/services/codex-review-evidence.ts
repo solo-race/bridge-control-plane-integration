@@ -41,6 +41,7 @@ export function correlateCodexReviewPaths(input: {
   committedPaths?: readonly string[];
   claimedPaths: readonly string[];
   currentPathStates?: readonly GitPathState[];
+  reviewingCompletedReceipt?: boolean;
 }): CodexReviewResult["scope_evidence"] {
   // Run artifacts are expected on disk, but must never be hidden in commits.
   const committed = new Set(input.committedPaths);
@@ -65,14 +66,17 @@ export function correlateCodexReviewPaths(input: {
     if (input.currentPathStates === undefined) throw new Error("Indexed review requires current Git path states.");
     const dirtyBaselineChanges = indexedBaselineDrift(input.manifest, input.currentPathStates);
     const attributable = uniqueSorted([...observedAfterBaseline, ...dirtyBaselineChanges]);
-    const observed = uniqueSorted([...attributable, ...committed]);
+    const attributed = attributable.filter((path) => claimedSet.has(path));
+    // Only a verified runner receipt has an exhaustive terminal path set.
+    // Finalization and child creation must still check the entire worktree.
+    const observed = uniqueSorted([...(input.reviewingCompletedReceipt ? attributed : attributable), ...committed]);
     const observedSet = new Set(observed);
     return {
       newly_observed_paths: observed,
       pre_existing_paths: initialPaths.filter((path) => !observedSet.has(path)),
-      attributed_paths: attributable.filter((path) => claimedSet.has(path)),
+      attributed_paths: attributed,
       dirty_baseline_attributed_paths: dirtyBaselineChanges.filter((path) => claimedSet.has(path)),
-      unattributed_paths: [],
+      unattributed_paths: attributable.filter((path) => !observedSet.has(path)),
       out_of_scope_paths: allowed.length === 0 ? [] : observed.filter((path) => !matchesAnyPattern(path, allowed)),
       forbidden_paths: observed.filter((path) => matchesAnyPattern(path, forbidden)),
       claimed_but_not_observed: claimedPaths.filter((path) => !observedSet.has(path)),
