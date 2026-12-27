@@ -15,15 +15,17 @@ const DecisionSchema = z.object({
 
 /** An operator decision is neither a product review by ChatGPT nor permission to commit. */
 export async function readUserAcceptance(root: string, repoId: string, runId: string, state: CodexReviewState) {
+  const text = await readSafeRunArtifact(root, codexRunPaths(runId).acceptancePath, 4096);
+  if (text === undefined) return "pending" as const;
+  let record;
   try {
-    const text = await readSafeRunArtifact(root, codexRunPaths(runId).acceptancePath, 4096);
-    if (text === undefined) return "pending" as const;
-    const record = DecisionSchema.parse(JSON.parse(text));
-    if (record.repo_id !== repoId || record.run_id !== runId) return "unavailable" as const;
-    return state.status === "available" && state.state_sha256 === record.state_sha256 ? record.decision : "stale" as const;
-  } catch {
-    return "unavailable" as const;
+    record = DecisionSchema.parse(JSON.parse(text));
+  } catch (error) {
+    if (!(error instanceof SyntaxError || error instanceof z.ZodError)) throw error;
+    throw new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "User acceptance artifact is malformed.");
   }
+  if (record.repo_id !== repoId || record.run_id !== runId) return "unavailable" as const;
+  return state.status === "available" && state.state_sha256 === record.state_sha256 ? record.decision : "stale" as const;
 }
 
 // Only the local operator CLI can write this artifact; never take a model's

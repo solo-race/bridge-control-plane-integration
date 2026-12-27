@@ -17,6 +17,7 @@ import {
   type AgentRunsInput,
   type AgentRunsResult
 } from "../contracts/agent-runs.contract.js";
+import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
@@ -38,8 +39,6 @@ import { DelegationDriftService } from "./delegation-drift-service.js";
 const DEFAULT_PAGE_SIZE = 20;
 const DEFAULT_MAX_EVENTS = 25;
 const MAX_DISCOVERED_RUNS = 1_000;
-const MAX_MANIFEST_BYTES = 512 * 1024;
-const MAX_STATUS_BYTES = 256 * 1024;
 
 type LoadedSummary = { summary: AgentRunSummary; status?: AgentRunnerStatus; record: DelegationRunRecord };
 
@@ -230,7 +229,7 @@ export class AgentRunsService {
     if (input.run_id) {
       return this.runRevision(input.repo_id, input.run_id);
     }
-    const supervisor = await this.supervisor.read().catch(() => undefined);
+    const supervisor = await this.supervisor.read();
     const runIds = (await this.store.discoverRunIds())
       .sort((left, right) => right.localeCompare(left))
       .slice(0, MAX_DISCOVERED_RUNS);
@@ -242,10 +241,11 @@ export class AgentRunsService {
 
   private async runRevision(repoId: string, runId: string): Promise<number> {
     const [status, plane, cancel] = await Promise.all([
-      this.store.readStatus(runId).catch(() => undefined),
-      this.controlPlane.read(repoId, runId).catch(() => undefined),
-      this.cancels.read(repoId, runId).catch(() => undefined)
+      this.store.readStatus(runId),
+      this.controlPlane.read(repoId, runId),
+      this.cancels.read(repoId, runId)
     ]);
+    if (status && (status.run_id !== runId || status.repo_id !== repoId)) throw invalidArtifact(runId);
     return (status?.revision ?? 0) + observationRevision(plane, this.now()) + cancelRevision(cancel);
   }
 
@@ -259,7 +259,7 @@ export class AgentRunsService {
   }
 
   private async readSupervisor(): Promise<AgentRunsResult["supervisor"]> {
-    const state = await this.supervisor.read().catch(() => undefined);
+    const state = await this.supervisor.read();
     return state ? publicSupervisorState(state, this.now()) : undefined;
   }
 
@@ -293,8 +293,6 @@ export class AgentRunsService {
   }
 
   private async loadSummary(repoId: string, runId: string): Promise<LoadedSummary> {
-    const paths = runPaths(runId);
-    await this.assertRegularArtifact(paths.manifest_path, MAX_MANIFEST_BYTES);
     const record = await this.store.readRun(runId);
     if (record.repo_id !== repoId) throw invalidArtifact(runId);
 
@@ -310,9 +308,15 @@ export class AgentRunsService {
     ]);
     let reviewable = record.manifest.schema_version === 3 ? resultJson : resultMd || resultJson;
     if (resultJson && record.manifest.schema_version === 3 && record.manifest.result_mode) {
-      const text = await readSafeRunArtifact(this.root, record.result_json_path, 128_000).catch(() => undefined);
-      reviewable = text !== undefined && receiptMatches(status, text);
-      if (!reviewable) warnings.push("RUNNER_RECEIPT_MISMATCH");
+      try {
+        const text = await readSafeRunArtifact(this.root, record.result_json_path, DEFAULT_LIMITS.max_bytes_per_file);
+        reviewable = text !== undefined && receiptMatches(status, text);
+        if (!reviewable) warnings.push("RUNNER_RECEIPT_MISMATCH");
+      } catch (error) {
+        if (!(error instanceof RepoReaderError && error.code === "AGENT_RUN_ARTIFACT_INVALID")) throw error;
+        warnings.push("AGENT_RUN_RESULT_UNSAFE");
+        reviewable = false;
+      }
     }
     const rawCreatedAt = typeof record.manifest.created_at === "string" ? record.manifest.created_at : null;
     const createdAt = sanitizeAgentRunScalar(rawCreatedAt, 100);
@@ -406,15 +410,9 @@ export class AgentRunsService {
 
   private async readTrustedStatus(record: DelegationRunRecord, warnings: string[]): Promise<AgentRunnerStatus | undefined> {
     try {
-      await this.assertRegularArtifact(record.status_path, MAX_STATUS_BYTES);
-    } catch (error) {
-      if (isNotFoundError(error)) return undefined;
-      warnings.push("AGENT_RUN_STATUS_INVALID");
-      return undefined;
-    }
-    try {
       const status = await this.store.readStatus(record.run_id);
-      if (!status || status.repo_id !== record.repo_id || status.run_id !== record.run_id) {
+      if (!status) return undefined;
+      if (status.repo_id !== record.repo_id || status.run_id !== record.run_id) {
         warnings.push("AGENT_RUN_STATUS_ID_MISMATCH");
         return undefined;
       }
@@ -433,13 +431,6 @@ export class AgentRunsService {
     } catch {
       warnings.push("AGENT_RUN_STATUS_INVALID");
       return undefined;
-    }
-  }
-
-  private async assertRegularArtifact(path: string, maxBytes: number): Promise<void> {
-    const resolved = await this.sandbox.resolve(path);
-    if (!resolved.stat.isFile() || resolved.stat.isSymbolicLink() || Number(resolved.stat.size) > maxBytes) {
-      throw invalidArtifact(path);
     }
   }
 

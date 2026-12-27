@@ -104,7 +104,6 @@ export class ControlPlaneStateStore {
     validateLookupIdentity(repoId, runId);
     try {
       await assertSafeRunDirectory(this.root, paths.run_dir);
-      await assertExistingStateArtifactSafe(this.root, paths.control_plane_path);
       const raw = await readSafeRunArtifact(this.root, paths.control_plane_path, MAX_CONTROL_PLANE_STATE_BYTES);
       if (raw === undefined) return undefined;
       const state = parseState(raw, paths.control_plane_path);
@@ -268,21 +267,6 @@ export class ControlPlaneStateStore {
       await releaseControlPlaneUpdateMutex(this.root, handle);
     }
   }
-}
-
-async function assertExistingStateArtifactSafe(root: string, relativePath: string): Promise<void> {
-  try {
-    const stat = await lstat(join(root, relativePath));
-    if (!stat.isFile() || stat.isSymbolicLink()) {
-      throw invalidState("Runner control-plane state artifact is unsafe.", relativePath);
-    }
-  } catch (error) {
-    if (!isNotFoundError(error)) throw error;
-  }
-}
-
-export function controlPlaneStatePath(runId: string): string {
-  return runPaths(runId).control_plane_path;
 }
 
 export function controlPlaneUpdateMutexPath(runId: string): string {

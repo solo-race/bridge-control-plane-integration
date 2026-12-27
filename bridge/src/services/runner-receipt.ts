@@ -6,7 +6,7 @@ import { sha256Text } from "./codex-task-policy.js";
 
 // A model-written file, even valid V3 JSON, is never evidence of execution.
 export async function readObservedTerminal(root: string, manifest: DelegationRunManifestV3) {
-  const status = await new DelegationRunStore(root).readStatus(manifest.run_id).catch(() => undefined);
+  const status = await new DelegationRunStore(root).readStatus(manifest.run_id);
   if (!status?.execution || !TERMINAL_RUNNER_STATUSES.has(status.status)
     || (status.status === "completed" && status.execution.outcome !== "completed")
     || statusBindingMismatch({ repoId: manifest.repo_id, runId: manifest.run_id }, { manifest }, status)) return undefined;

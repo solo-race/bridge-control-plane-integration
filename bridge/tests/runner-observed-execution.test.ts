@@ -1,10 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { runConnectGptCli } from "../src/cli/connect-gpt.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
+import * as artifacts from "../src/delegation/safe-artifact.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { finalizeCompleted } from "../src/runner/git-evidence-finalizer.js";
 import { runSingleDelegation } from "../src/runner/single-run-entrypoint.js";
@@ -27,6 +28,7 @@ import { productSelection } from "./fixtures/delegation-v3-fixtures.js";
 
 const dirs: string[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
@@ -182,6 +184,49 @@ test.skipIf(process.platform === "win32")("keeps terminal status readable when G
   });
   expect(status.warnings).toContain("RUNNER_RECEIPT_UNREPRESENTABLE");
 }, 30_000);
+
+test("distinguishes absent evidence from malformed runner and operator records", async () => {
+  const { root, sandbox, paths, input, write } = await setup("execution-ok");
+  const service = new CodexResultService(sandbox, new GitReviewService(root), root);
+  expect(await service.review(input)).toMatchObject({ outcomes: { execution: "unknown", user_acceptance: "pending" } });
+  const decision = paths.run_dir + "/user-acceptance.json";
+  await write(decision, "{}");
+  await expect(service.review(input)).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
+  await rm(join(root, decision));
+  await write(paths.status_path, "{");
+  await expect(service.review(input)).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
+});
+
+test.skipIf(process.platform === "win32")("rejects dangling evidence links instead of treating them as absent", async () => {
+  const { root, paths } = await setup("execution-ok");
+  await symlink("absent", join(root, paths.status_path));
+  await expect(artifacts.readSafeRunArtifact(root, paths.status_path, 4096))
+    .rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
+  await expect(artifacts.writeSafeRunJson(root, paths.status_path, {}))
+    .rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
+});
+
+test("keeps a terminal observation but warns when artifact destinations are unsafe", async () => {
+  const { root, paths, run } = await setup("execution-ok");
+  const status = await run(async () => {
+    await mkdir(join(root, paths.run_dir, "runner.diff.json"));
+    await mkdir(join(root, paths.result_json_path));
+  });
+  expect(status).toMatchObject({ result_found: false, execution: { git_diff: null, result_sha256: null } });
+  expect(status.warnings).toEqual(expect.arrayContaining(["RUNNER_DIFF_UNAVAILABLE", "RUNNER_RECEIPT_WRITE_FAILED"]));
+});
+
+test.for(["runner.diff.json", "RESULT.json"])("surfaces unexpected failures writing %s", async (name) => {
+  const { run } = await setup("execution-ok");
+  const fault = name === "runner.diff.json" ? new TypeError("unexpected") : Object.assign(new Error("I/O"), { code: "EIO" });
+  const write = artifacts.writeSafeRunJson;
+  await expect(run(async () => {
+    vi.spyOn(artifacts, "writeSafeRunJson").mockImplementation(async (root, path, value) => {
+      if (path.endsWith("/" + name)) throw fault;
+      return write(root, path, value);
+    });
+  })).rejects.toBe(fault);
+});
 
 test("keeps scope failures separate and excludes sensitive and unauthorized content from saved patches", async () => {
   const { write, read, paths, run } = await setup("execution-ok");

@@ -1,44 +1,44 @@
 import { lstat, readFile, realpath } from "node:fs/promises";
-import { join, relative, resolve, sep } from "node:path";
+import { join } from "node:path";
+import { isPathWithinRoot } from "../services/path-sandbox.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { atomicWriteJson, isNotFoundError } from "../runtime/fs-helpers.js";
 
 // Shared boundary for repository-owned delegation artifacts.
 export async function readSafeRunArtifact(root: string, path: string, maxBytes: number): Promise<string | undefined> {
-  const absolute = join(root, path);
   try {
-    const [rootReal, targetReal, stat] = await Promise.all([realpath(root), realpath(absolute), lstat(absolute)]);
-    if (!isWithin(rootReal, targetReal) || !stat.isFile() || stat.isSymbolicLink() || stat.size > maxBytes) {
-      throw artifactError(path);
-    }
-    return await readFile(targetReal, "utf8");
+    const target = await existingRunFile(root, path, maxBytes);
+    return await readFile(target, "utf8");
   } catch (error) {
     if (isNotFoundError(error)) return undefined;
     throw error;
   }
 }
 
+async function existingRunFile(root: string, path: string, maxBytes?: number): Promise<string> {
+  const absolute = join(root, path);
+  // Check the entry itself first: a dangling symlink is unsafe, not absent.
+  const stat = await lstat(absolute);
+  if (!stat.isFile() || (maxBytes !== undefined && stat.size > maxBytes)) throw artifactError(path);
+  const [rootReal, targetReal] = await Promise.all([realpath(root), realpath(absolute)]);
+  if (!isPathWithinRoot(rootReal, targetReal)) throw artifactError(path);
+  return targetReal;
+}
+
 export async function assertSafeRunDirectory(root: string, path: string): Promise<void> {
   const absolute = join(root, path);
   const [rootReal, targetReal, stat] = await Promise.all([realpath(root), realpath(absolute), lstat(absolute)]);
-  if (!isWithin(rootReal, targetReal) || !stat.isDirectory() || stat.isSymbolicLink()) throw artifactError(path);
+  if (!isPathWithinRoot(rootReal, targetReal) || !stat.isDirectory() || stat.isSymbolicLink()) throw artifactError(path);
 }
 
 export async function writeSafeRunJson(root: string, path: string, value: unknown): Promise<void> {
   await assertSafeRunDirectory(root, path.split("/").slice(0, -1).join("/"));
-  const absolute = join(root, path);
   try {
-    const [rootReal, targetReal, stat] = await Promise.all([realpath(root), realpath(absolute), lstat(absolute)]);
-    if (!isWithin(rootReal, targetReal) || !stat.isFile() || stat.isSymbolicLink()) throw artifactError(path);
+    await existingRunFile(root, path);
   } catch (error) {
     if (!isNotFoundError(error)) throw error;
   }
-  await atomicWriteJson(absolute, value);
-}
-
-function isWithin(rootPath: string, targetPath: string): boolean {
-  const rel = relative(resolve(rootPath), resolve(targetPath));
-  return rel === "" || (!rel.startsWith("..") && !rel.includes(`..${sep}`));
+  await atomicWriteJson(join(root, path), value);
 }
 
 function artifactError(path: string): RepoReaderError {

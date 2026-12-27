@@ -476,6 +476,17 @@ describe("AgentRunsService", () => {
     expect(result.next_tool_payloads.repo_codex_review).toEqual({ repo_id: "fixture", run_id: RUN_B });
   });
 
+  test("reports invalid status instead of waiting on a fabricated revision", async () => {
+    const { root } = await createRepoFixture();
+    await writeRun(root, RUN_B, { mode: "queued", requested_runner: "codex_sdk" });
+    await writeFile(join(root, runArtifactPaths(RUN_B).status), "{ malformed");
+    const runs = new AgentRunsService(root, new PathSandbox(root), {
+      sleep: async () => { throw new Error("invalid status should not enter the wait loop"); }
+    });
+    await expect(runs.read({ repo_id: "fixture", run_id: RUN_B, wait_after_revision: 0 }))
+      .rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
+  });
+
   test("uses the selected run revision for detail waits and responses", async () => {
     const fixture = await createRepoFixture();
     await writeRun(fixture.root, RUN_B, { mode: "queued", requested_runner: "codex_sdk" });

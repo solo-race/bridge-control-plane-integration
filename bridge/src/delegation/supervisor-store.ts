@@ -14,6 +14,7 @@ import {
   isAlreadyExistsError,
   isNotFoundError
 } from "../runtime/fs-helpers.js";
+import { readSafeRunArtifact } from "./safe-artifact.js";
 import { RepoReaderError } from "../runtime/errors.js";
 
 export const AGENT_RUNNER_SUPERVISOR_STATE_PATH = `${AGENT_RUNNER_RUNS_DIR}/.runner-supervisor.json`;
@@ -154,16 +155,12 @@ export class DelegationSupervisorStore {
   constructor(private readonly root: string) {}
 
   async read(): Promise<AgentRunnerSupervisorState | undefined> {
+    const raw = await readSafeRunArtifact(this.root, AGENT_RUNNER_SUPERVISOR_STATE_PATH, MAX_STATE_BYTES);
+    if (raw === undefined) return undefined;
     try {
-      const absolutePath = join(this.root, AGENT_RUNNER_SUPERVISOR_STATE_PATH);
-      const stat = await lstat(absolutePath);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_STATE_BYTES) {
-        throw unsafeStateError();
-      }
-      return AgentRunnerSupervisorStateSchema.parse(JSON.parse(await readFile(absolutePath, "utf8")));
+      return AgentRunnerSupervisorStateSchema.parse(JSON.parse(raw));
     } catch (error) {
-      if (isNotFoundError(error)) return undefined;
-      if (error instanceof SyntaxError) throw unsafeStateError();
+      if (error instanceof SyntaxError || error instanceof z.ZodError) throw unsafeStateError();
       throw error;
     }
   }

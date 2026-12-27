@@ -9,7 +9,7 @@ import { RepoReaderError } from "../runtime/errors.js";
 import { correlateCodexReviewPaths, emptyScopeEvidence, readReviewPathStates } from "../services/codex-review-evidence.js";
 import { GitService } from "../services/git-service.js";
 import type { SubmittedDelegationRun } from "./delegation-consumer-types.js";
-import { boundedStatusPaths, recordObservedExecution } from "./observed-execution.js";
+import { boundedStatusPaths, isGitEvidenceError, recordObservedExecution } from "./observed-execution.js";
 import { ResultFinalizer } from "./result-finalizer.js";
 import type { ResultFinalizationDecision } from "./status-mapper.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
@@ -276,7 +276,8 @@ async function captureGitEvidence(
     const gateReasons = enforceGate ? gitGateReasons(scope) : [];
     if (committedPaths === undefined) gateReasons.push("baseline_head_mismatch");
     return { status, worktreeFingerprint, scope, gateReasons };
-  } catch {
+  } catch (error) {
+    if (!isGitEvidenceError(error)) throw error;
     return {
       scope: emptyScopeEvidence(),
       gateReasons: ["git_unavailable"]

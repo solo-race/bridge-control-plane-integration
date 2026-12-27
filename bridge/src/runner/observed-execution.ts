@@ -3,6 +3,9 @@ import type { RunnerExecution } from "../delegation/artifact-contracts.js";
 import type { DelegationRunRecord } from "../delegation/run-store.js";
 import { writeSafeRunJson } from "../delegation/safe-artifact.js";
 import { findSecretValues, PRIVATE_KEY_MARKER } from "../policies/secret-patterns.js";
+import { DEFAULT_LIMITS } from "../policies/limits.js";
+import { RepoReaderError } from "../runtime/errors.js";
+import { hasFsErrorCode } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { matchesAnyPattern, sha256Text } from "../services/codex-task-policy.js";
 import { runGitBounded } from "../services/git-exec.js";
@@ -14,6 +17,20 @@ type ObservedRun = DelegationRunRecord & { manifest: DelegationRunManifestV3 };
 const MAX_REPORT_CHARS = 16_384;
 const MAX_PATCH_BYTES = 256 * 1024;
 const MAX_FILES = 100;
+
+// Optional evidence can be unavailable without invalidating a bound turn.
+// Do not downgrade internal faults or unexpected I/O failures to warnings.
+export function isGitEvidenceError(error: unknown): boolean {
+  return error instanceof RepoReaderError
+    ? ["GIT_ERROR", "SIZE_LIMIT_EXCEEDED", "PATH_TRAVERSAL_REJECTED", "ABSOLUTE_PATH_REJECTED"].includes(error.code)
+    : hasFsErrorCode(error, "ENOENT", "EACCES", "EPERM");
+}
+
+function isArtifactWriteError(error: unknown): boolean {
+  return error instanceof RepoReaderError
+    ? error.code === "AGENT_RUN_ARTIFACT_INVALID"
+    : hasFsErrorCode(error, "ENOENT", "EACCES", "EPERM", "EROFS", "ENOSPC", "EDQUOT");
+}
 
 function executionOutcome(operation: ControlPlaneOperation): RunnerExecution["outcome"] {
   switch (operation.status) {
@@ -113,7 +130,8 @@ export async function recordObservedExecution(
     try {
       Object.assign(execution, await snapshotChanges(root, run, paths));
       if (execution.git_diff?.truncated) warnings.push("RUNNER_DIFF_TRUNCATED");
-    } catch {
+    } catch (error) {
+      if (!isGitEvidenceError(error) && !isArtifactWriteError(error)) throw error;
       warnings.push("RUNNER_DIFF_UNAVAILABLE");
     }
   }
@@ -132,11 +150,13 @@ export async function recordObservedExecution(
     scope_extension_required: [], blockers: completed ? [] : [`Runner execution: ${execution.outcome}.`], followups: []
   });
   // Do not publish a partial path list as if it were complete.
-  if (receipt.success && Buffer.byteLength(serialized(receipt.data)) <= 128_000) {
+  const text = receipt.success ? serialized(receipt.data) : undefined;
+  if (text && Buffer.byteLength(text) <= DEFAULT_LIMITS.max_bytes_per_file) {
     try {
       await writeSafeRunJson(root, run.result_json_path, receipt.data);
-      execution.result_sha256 = sha256Text(serialized(receipt.data));
-    } catch {
+      execution.result_sha256 = sha256Text(text);
+    } catch (error) {
+      if (!isArtifactWriteError(error)) throw error;
       warnings.push("RUNNER_RECEIPT_WRITE_FAILED");
     }
   } else {

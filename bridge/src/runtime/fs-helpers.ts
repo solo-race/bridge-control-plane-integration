@@ -37,11 +37,7 @@ export function isAlreadyExistsError(error: unknown): boolean {
   return hasFsErrorCode(error, "EEXIST");
 }
 
-function hasFsErrorCode(error: unknown, code: string): boolean {
-  return Boolean(
-    error
-      && typeof error === "object"
-      && "code" in error
-      && (error as { code?: unknown }).code === code
-  );
+export function hasFsErrorCode(error: unknown, ...codes: string[]): boolean {
+  return typeof error === "object" && error !== null && "code" in error
+    && typeof error.code === "string" && codes.includes(error.code);
 }

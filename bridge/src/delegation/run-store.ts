@@ -152,26 +152,19 @@ export class DelegationRunStore {
   }
 
   async readStatus(runId: string): Promise<AgentRunnerStatus | undefined> {
+    const { status_path } = runPaths(runId);
+    const raw = await readSafeRunArtifact(this.root, status_path, MAX_STATUS_BYTES);
+    if (raw === undefined) return undefined;
     try {
-      const raw = await readSafeRunArtifact(this.root, runPaths(runId).status_path, MAX_STATUS_BYTES);
-      if (raw === undefined) return undefined;
-      try {
-        const value = JSON.parse(raw) as unknown;
-        if (typeof value === "object" && value !== null && "schema_version" in value && value.schema_version === 1) {
-          const legacy = LegacyAgentRunnerStatusV1Schema.parse(value);
-          const run = await this.readRun(runId);
-          return normalizeLegacyStatus(legacy, run);
-        }
-        return AgentRunnerStatusSchema.parse(value);
-      } catch (error) {
-        if (error instanceof SyntaxError || error instanceof ZodError || error instanceof RepoReaderError) {
-          throw invalidArtifact(runPaths(runId).status_path);
-        }
-        throw error;
+      const value = JSON.parse(raw) as unknown;
+      if (typeof value === "object" && value !== null && "schema_version" in value && value.schema_version === 1) {
+        const legacy = LegacyAgentRunnerStatusV1Schema.parse(value);
+        return normalizeLegacyStatus(legacy, await this.readRun(runId));
       }
+      return AgentRunnerStatusSchema.parse(value);
     } catch (error) {
-      if (isNotFoundError(error)) {
-        return undefined;
+      if (error instanceof SyntaxError || error instanceof ZodError || error instanceof RepoReaderError) {
+        throw invalidArtifact(status_path);
       }
       throw error;
     }
