@@ -2429,6 +2429,7 @@ describe("tool registry contracts", () => {
             "next_steps",
             "next_tool_payloads",
             "ok",
+            "outcomes",
             "product_acceptance_evidence",
             "product_evidence",
             "product_review",

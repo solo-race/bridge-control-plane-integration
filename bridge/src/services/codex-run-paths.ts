@@ -20,6 +20,7 @@ export function codexRunPaths(runId: string) {
     resultJsonPath: `${normalized}/RESULT.json`,
     manifestPath: `${normalized}/run.json`,
     reviewPath: `${normalized}/review.json`,
+    acceptancePath: `${normalized}/user-acceptance.json`,
     reviewGatePath: `${normalized}/review-gate.json`
   };
 }

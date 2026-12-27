@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AgentRunnerNameSchema } from "../delegation/artifact-contracts.js";
+import { AgentRunnerNameSchema, RunnerExecutionSchema } from "../delegation/artifact-contracts.js";
 import {
   DelegationScopeExtensionV3Schema,
   DelegationTaskV3ToolInputSchema
@@ -400,6 +400,12 @@ export const CodexReviewResultSchema = z.object({
   result_json_path: z.string(),
   result_source: z.enum(["RESULT.json", "RESULT.md"]).optional(),
   result_found: z.boolean(),
+  outcomes: z.object({
+    execution: RunnerExecutionSchema.shape.outcome,
+    tests: RunnerExecutionSchema.shape.tests,
+    user_acceptance: z.enum(["pending", "accepted", "rejected", "stale", "unavailable"]),
+    runner_commit_allowed: z.boolean()
+  }).strict().optional(),
   integrity: CodexReviewIntegritySchema,
   scope_evidence: CodexReviewScopeSchema,
   acceptance_evidence: CodexAcceptanceEvidenceSchema,

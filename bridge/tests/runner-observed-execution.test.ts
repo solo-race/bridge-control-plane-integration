@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
+import { runConnectGptCli } from "../src/cli/connect-gpt.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { finalizeCompleted } from "../src/runner/git-evidence-finalizer.js";
@@ -172,6 +173,9 @@ test("review and Git gate use only the runner's bound result, including the inde
     product_verdict: "not_applicable", rationale: "Reviewed the indexed change."
   });
   expect((await gate()).status).toBe("passed");
+  expect((await review()).outcomes).toEqual({
+    execution: "completed", tests: "passed", user_acceptance: "pending", runner_commit_allowed: false
+  });
   await expect(new FileWriter(root, sandbox, policy).write({
     path: paths.status_path, content: "{}", action: "write"
   })).rejects.toMatchObject({ code: "INTERNAL_ARTIFACT_BLOCKED" });
@@ -197,4 +201,39 @@ test("review and Git gate use only the runner's bound result, including the inde
     technical_readiness: { checks: { baseline: "failed" } }, review_loop: { status: "blocked" },
     warnings: expect.arrayContaining(["CODEX_BASELINE_HEAD_MISMATCH"])
   });
+}, 30_000);
+
+test("only an explicit local decision records user acceptance and it expires with the reviewed state", async () => {
+  const { root, sandbox, paths, input, write, run, policy } = await setup("execution-red");
+  await run(async () => { await write("src/app.ts", "changed\n"); });
+  const review = () => new CodexResultService(sandbox, new GitReviewService(root), root).review(input);
+  const first = await review();
+  if (first.review_state.status !== "available") throw new Error("Expected bound receipt");
+  const state = first.review_state.state_sha256;
+  const config = join(root, "..", "repo.json");
+  const repo = { repo_id: input.repo_id, display_name: "fixture", root };
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const decide = (action: string, sha: string) => runConnectGptCli([
+    "runner", action, "--config", config, "--repo", input.repo_id, "--run", input.run_id, "--state", sha
+  ], { cwd: root, env: {}, stdout: line => stdout.push(line), stderr: line => stderr.push(line) });
+  await writeFile(config, JSON.stringify({ repos: [repo] }));
+  expect(await decide("accept", state)).toBe(1);
+  expect(stderr.pop()).toMatch(/disabled/);
+  await writeFile(config, JSON.stringify({ repos: [{ ...repo, writes: policy.config }] }));
+  expect(await decide("accept", "0".repeat(64))).toBe(1);
+  expect((await review()).outcomes?.user_acceptance).toBe("pending");
+  expect(await decide("reject", state)).toBe(0);
+  expect((await review()).outcomes?.user_acceptance).toBe("rejected");
+  expect(await decide("accept", state)).toBe(0);
+  expect(JSON.parse(stdout.at(-1)!)).toMatchObject({ decision: "accepted", state_sha256: state });
+  const accepted = await review();
+  expect(accepted.outcomes).toEqual({
+    execution: "completed", tests: "failed", user_acceptance: "accepted", runner_commit_allowed: false
+  });
+  expect(accepted.review_attestation.status).toBe("missing");
+  await expect(sandbox.resolve(paths.run_dir + "/user-acceptance.json")).rejects.toMatchObject({ code: "INTERNAL_ARTIFACT_BLOCKED" });
+  await write("src/app.ts", "different\n");
+  expect((await review()).outcomes?.user_acceptance).toBe("stale");
+  expect(await decide("accept", state)).toBe(1);
 }, 30_000);

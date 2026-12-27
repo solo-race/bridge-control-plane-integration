@@ -28,6 +28,7 @@ import { evaluateCodexRunIntegrity } from "./codex-run-integrity.js";
 import type { GitReviewService } from "./git-review-service.js";
 import { PathSandbox } from "./path-sandbox.js";
 import { SecretScanner } from "./secret-scanner.js";
+import { readUserAcceptance } from "./user-acceptance.js";
 import { codexRunPaths } from "./codex-run-paths.js";
 import { reviewLoopContext } from "./codex-lineage-service.js";
 import { GitService } from "./git-service.js";
@@ -85,6 +86,15 @@ export class CodexResultService {
 
     const observed = manifest?.schema_version === 3 && manifest.result_mode === "runner_observed";
     const terminal = observed && this.root ? await readObservedTerminal(this.root, manifest) : undefined;
+    const outcomes = async (state: CodexReviewResult["review_state"]) => {
+      if (!observed || !this.root) return {};
+      return { outcomes: {
+        execution: terminal?.execution?.outcome ?? "unknown" as const,
+        tests: terminal?.execution?.tests ?? "not_observed" as const,
+        user_acceptance: await readUserAcceptance(this.root, input.repo_id, input.run_id, state),
+        runner_commit_allowed: terminal?.commit.allowed ?? false
+      } };
+    };
     const rawResult = observed && this.root
       ? await readSafeRunArtifact(this.root, paths.resultJsonPath, DEFAULT_LIMITS.max_bytes_per_file)
       : await this.readOptionalText(paths.resultJsonPath, false);
@@ -145,6 +155,7 @@ export class CodexResultService {
         ...(manifest?.schema_version === 3 ? {} : { legacy_result_path: paths.resultPath }),
         result_json_path: paths.resultJsonPath,
         result_found: false,
+        ...await outcomes(reviewState),
         integrity,
         scope_evidence: EMPTY_SCOPE,
         acceptance_evidence: acceptanceEvidence,
@@ -331,6 +342,7 @@ export class CodexResultService {
       result_json_path: paths.resultJsonPath,
       result_source: resultSource,
       result_found: true,
+      ...await outcomes(reviewState),
       integrity,
       scope_evidence: scopeEvidence,
       acceptance_evidence: acceptanceEvidence,

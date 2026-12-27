@@ -44,7 +44,8 @@ type PermissionMode = "read" | "write" | "ship";
 const runnerUsage = [
   "  gpt-repo runner add <repo_id> [--enable] [--config <path>]",
   "  gpt-repo runner remove <repo_id> [--config <path>]",
-  "  gpt-repo runner list [--config <path>]"
+  "  gpt-repo runner list [--config <path>]",
+  "  gpt-repo runner accept|reject --repo <repo_id> --run <run_id> --state <review_state_sha256>"
 ];
 
 const usage = [
@@ -297,6 +298,11 @@ async function handleCheck(configPath: string, io: CliIo): Promise<number> {
 
 async function handleRunner(args: string[], configPath: string, io: CliIo): Promise<number> {
   const [action, repoId] = args;
+  if (action === "accept" || action === "reject") {
+    const { runnerAcceptance } = await import("./runner-acceptance.js");
+    io.stdout(JSON.stringify(await runnerAcceptance(configPath, action, args.slice(1))));
+    return 0;
+  }
   const enable = action === "add" && args.length === 3 && args[2] === "--enable";
   if (!((action === "list" && args.length === 1)
     || ((action === "add" || action === "remove") && repoId && (args.length === 2 || enable)))) {

@@ -12,6 +12,7 @@ const INTERNAL_RUN_FILES = new Set([
   "runner.answer-delivery.json",
   "runner.cancel.json",
   "runner.cancel.manual.json",
+  "user-acceptance.json",
   "review.json",
   "review-gate.json"
 ]);
