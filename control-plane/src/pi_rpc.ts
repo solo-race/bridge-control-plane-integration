@@ -151,7 +151,12 @@ async function* records(output: Readable): AsyncGenerator<Payload> {
       offset = newline + 1;
     }
   }
-  if (size) yield parse();
+  if (size) {
+    // A broken pipe can truncate a valid settlement in the middle of a
+    // frame. Do not confuse that EOF with a complete, invalid JSONL line.
+    try { yield parse(); }
+    catch (error) { throw new PiTransportError("Pi RPC closed mid-record.", "pi_ipc_closed", { cause: error }); }
+  }
 }
 
 type PiChild = ChildProcessByStdio<Writable, Readable, null>;
@@ -162,12 +167,14 @@ class Session {
   private output!: AsyncGenerator<Payload>;
   private closed!: Promise<void>;
   private closing?: Promise<void>;
+  private request_id = 0;
   readonly lifetime = new AbortController();
   operation_id: string | null = null;
   accepted = false;
   cancel_requested = false;
   abort_pending = false;
   on_interrupt?: PiRunOptions["on_interrupt"];
+  on_observation?: PiRunOptions["on_observation"];
   probe_pending: string | null = null;
   persisted = false;
   signal!: AbortSignal;
@@ -236,12 +243,21 @@ class Session {
   }
 
   async request(command: string, params?: Payload): Promise<Payload> {
-    this.send(command, command, params);
+    // Never accept an idle state replayed from an earlier prompt or an
+    // earlier selection check as confirmation of the current session.
+    const id = this.operation_id + ":" + command + ":" + ++this.request_id;
+    this.send(command, id, params);
+    let checkAt = performance.now() + PROBE_TIMEOUT_MS;
     for (;;) {
-      const record = await this.read();
+      const reading = this.read();
+      let record = await read_before(reading, checkAt);
+      if (!record) {
+        checkAt = Infinity;
+        this.on_observation?.({ kind: "unknown", connection: "unresponsive", reason: "pi_setup_unconfirmed" });
+        record = await reading;
+      }
       if (record.type === "extension_error") throw new PiRpcError(extension_error(record));
-      // A previous prompt's duplicate reply can precede the idle barrier.
-      if (record.type === "response" && record.id === command) return response_data(record, command, command);
+      if (record.type === "response" && record.id === id) return response_data(record, command, id);
     }
   }
 
@@ -283,7 +299,7 @@ class Session {
     }
   }
 
-  async turn(path: string, { operation_id, message, on_accepted, on_progress, on_observation }: PiRunOptions): Promise<PiTurnResult> {
+  async turn(path: string, { operation_id, message, on_accepted, on_progress }: PiRunOptions): Promise<PiTurnResult> {
     this.send("prompt", operation_id, { message });
     let text = "", preview = "", last_update = -Infinity, last_event = -Infinity;
     let result_source: PiTurnResult["result_source"] = null;
@@ -296,7 +312,7 @@ class Session {
       if (!this.accepted) return;
       if (this.probe_pending) superseded = true;
       else checkAt = performance.now() + PROBE_AFTER_MS;
-      if (method) on_observation?.({ kind: "progress", method, stage });
+      if (method) this.on_observation?.({ kind: "progress", method, stage });
     };
     // Only events for this prompt count. In particular, agent_end can contain
     // history from a previous turn and isn't proof the process is idle.
@@ -308,7 +324,7 @@ class Session {
         // the original stream, including a late reply or terminal event.
         checkAt = Infinity;
         if (!this.accepted || this.probe_pending) {
-          if (!superseded) on_observation?.({ kind: "unknown", connection: "unresponsive",
+          if (!superseded) this.on_observation?.({ kind: "unknown", connection: "unresponsive",
             reason: this.accepted ? "pi_probe_timeout" : "pi_prompt_unconfirmed" });
         } else {
           this.probe_pending = operation_id + ":state:" + ++probe;
@@ -327,7 +343,7 @@ class Session {
           if (this.probe_pending && record.id === this.probe_pending) {
             this.probe_pending = null;
             const event = probe_observation(record, path);
-            if (!superseded) on_observation?.(event);
+            if (!superseded) this.on_observation?.(event);
             checkAt = superseded || event.kind === "probe" ? performance.now() + PROBE_AFTER_MS : Infinity;
             break;
           }
@@ -497,6 +513,7 @@ export class PiRpcRunner {
     session.operation_id = operation_id;
     session.accepted = session.cancel_requested = session.abort_pending = false;
     session.on_interrupt = options.on_interrupt;
+    session.on_observation = options.on_observation;
     let keep = false, dispatched = false;
     let timer: NodeJS.Timeout | undefined;
     const abort = () => session.child?.stdout.destroy(session.signal.reason);
@@ -553,6 +570,7 @@ export class PiRpcRunner {
     } finally {
       clearTimeout(timer);
       session.on_interrupt = undefined;
+      session.on_observation = undefined;
       session.signal?.removeEventListener("abort", abort);
       if (keep) session.operation_id = null;
       else {

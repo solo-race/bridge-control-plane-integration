@@ -41,12 +41,21 @@ if (existsSync(join(root, "startup-approval"))) interaction("select");
 let boundPath = path;
 let quiet = "";
 let abortMode = "";
+let lastIdleId: string | undefined;
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, type: command, message, provider, modelId, level } = JSON.parse(line);
   appendFileSync(join(root, "commands"), line + "\n");
   const respond = (data: Payload = {}) => emit("response", { id, command, success: true, data });
   const reject = (error: string) => emit("response", { id, command, success: false, error });
   if (command === "get_state") {
+    if (existsSync(join(root, "hold-setup"))) await gate("setup-sent", "release-setup");
+    if (lastIdleId && existsSync(join(root, "duplicate-idle"))) {
+      emit("response", { id: lastIdleId, command, success: true, data: {
+        sessionFile: path, isStreaming: false, isCompacting: false, pendingMessageCount: 0,
+      } });
+      boundPath = "another-session";
+    }
+    lastIdleId = id;
     if (quiet === "timeout") continue;
     if (quiet === "late") await gate("probe-sent", "release-probe");
     if (quiet === "out-of-order") {
@@ -122,6 +131,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       continue;
     }
     respond({ disposition: "started" });
+    if (message === "truncated settlement") {
+      process.stdout.end('{"type":"agent_settled","aborted":');
+      break;
+    }
     if (message === "invalid") {
       process.stdout.write("not JSON\n");
       break;

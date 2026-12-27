@@ -42,13 +42,14 @@ function pi() {
 
 // Accelerate only the owner's quiet/probe/deadline clocks. The Pi fixture
 // still runs in a real subprocess; all status reads use a passive client.
-function quiet_turn(message: string) {
+function quiet_turn(message: string, gate?: string) {
   const fixture = pi();
   const { worker, status, submit, touch, commands } = fixture;
+  if (gate) touch(gate);
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
   onTestFinished(() => {
     vi.useRealTimers();
-    for (const gate of ["finish-quiet", "release-probe", "release-ack", "release-settlement"]) touch(gate);
+    for (const gate of ["finish-quiet", "release-probe", "release-ack", "release-settlement", "release-setup"]) touch(gate);
   });
   const id = submit(message, { timeout_seconds: 43200 }).operationId;
   worker.schedule_startable_operations();
@@ -161,6 +162,19 @@ it("does not claim an unacknowledged prompt is live or fail it on RPC delay", as
   await done;
   expect(read()).toMatchObject({ status: "completed", reconciliationState: { trustedTerminal: true } });
   expect(commands().filter(cmd => cmd.type === "prompt")).toHaveLength(1);
+});
+
+it("marks stalled Pi setup as unverified and waits for the original reply before prompt dispatch", async () => {
+  const { done, read, seen, commands, touch, wait } = quiet_turn("slow setup", "hold-setup");
+  await wait("setup-sent");
+  await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+  await seen({ state: "unknown", currentStatus: null, reason: "pi_setup_unconfirmed" });
+  expect(read()).toMatchObject({ phase: "recovery_pending", turnId: null, slotState: { claimed: true } });
+  expect(commands().map(cmd => cmd.type)).toEqual(["get_state"]);
+  touch("release-setup");
+  await done;
+  expect(read()).toMatchObject({ status: "completed", reconciliationState: { trustedTerminal: true } });
+  expect(commands().map(cmd => cmd.type)).toEqual(["get_state", "prompt"]);
 });
 
 it("keeps the first early Pi settlement but requires the matching prompt receipt to deliver it", async () => {
@@ -366,6 +380,10 @@ it("retains Pi claims after stdout EOF until actual exit, including unacknowledg
     status: "unknown_after_app_server_exit", attemptCount: 1, runnerState: { promptAcceptedAt: null },
     executionObservation: { process: { state: "exited", exitCode: 17, signal: null } },
     reconciliationState: { trustedTerminal: false },
+  });
+  expect(await run("truncated settlement")).toMatchObject({
+    status: "unknown_after_app_server_exit", reconciliationState: { trustedTerminal: false },
+    executionObservation: { state: "unknown", process: { state: "exited", exitCode: 0 } },
   });
 });
 

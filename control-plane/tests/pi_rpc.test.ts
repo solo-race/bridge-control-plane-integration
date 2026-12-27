@@ -140,6 +140,13 @@ it("does not reuse an unpersisted Pi process across checkouts", async () => {
   expect(contents("launches")).toHaveLength(1);
 });
 
+it("requires a fresh idle reply before reusing a Pi session", async () => {
+  await run("one");
+  touch("duplicate-idle");
+  await expect(run("no prompt", { resume: true })).rejects.toThrow("not bound");
+  expect(commands()).toEqual(["get_state", "prompt", "get_state"]);
+});
+
 it("blocks startup and turn interactions without responding to them", async () => {
   touch("startup-approval");
   await expect(run("no prompt")).rejects.toThrow("blocked (select)");
