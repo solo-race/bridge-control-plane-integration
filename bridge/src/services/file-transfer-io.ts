@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants, type BigIntStats, type Stats } from "node:fs";
-import { lstat, mkdir, open } from "node:fs/promises";
+import { lstat, mkdir, open, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { MAX_TRANSFER_BYTES } from "../contracts/file-transfer.contract.js";
 import { isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
@@ -24,6 +24,9 @@ export function transferPath(path: string): string {
   if (normalized === "." || normalized.endsWith("/")) {
     throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", "A regular file is required.");
   }
+  if (process.platform === "win32" && normalized.split("/").some(part => /[. ]$/.test(part))) {
+    throw new RepoReaderError("VALIDATION_ERROR", "Use canonical Windows path components.");
+  }
   if (isDelegationControlArtifact(normalized)) {
     throw new RepoReaderError("INTERNAL_ARTIFACT_BLOCKED", "Internal delegation control artifact blocked.");
   }
@@ -36,6 +39,9 @@ export function transferPath(path: string): string {
 // Check each parent before creating anything. Never follow an alias into a
 // different write glob, an internal run directory or a nested repository.
 export async function checkParents(root: string, path: string, mode: "existing" | "allow_missing" | "create") {
+  if (await realpath(root) !== root) {
+    throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "The approved repository root has moved.");
+  }
   const sandbox = new PathSandbox(root);
   let parent = "";
   for (const part of path.split("/").slice(0, -1)) {
@@ -43,7 +49,7 @@ export async function checkParents(root: string, path: string, mode: "existing" 
     const absolute = join(root, parent);
     try {
       const stat = await lstat(absolute);
-      if (stat.isSymbolicLink()) {
+      if (stat.isSymbolicLink() || await realpath(absolute) !== absolute) {
         throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "Transfers do not follow symbolic link parents.");
       }
       if (!stat.isDirectory() || (await sandbox.classifyBoundary(parent)).kind !== "normal") {
