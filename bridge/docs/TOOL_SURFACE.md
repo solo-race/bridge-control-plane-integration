@@ -335,9 +335,10 @@ instead of creating a merge commit.
 ### `repo_git_push`
 
 **Publishes local HEAD to one required destination `branch`.** For example,
-`{"repo_id":"app","branch":"review/fix"}` creates or fast-forwards only
-`refs/heads/review/fix`. Choose a remote with a single push URL and normal
-same-name tracking mappings. The tool never pushes tags or other branches.
+`{"repo_id":"app","branch":"review/fix"}` asks Git to create or fast-forward
+only `refs/heads/review/fix`. Choose a trusted remote with a single push URL
+and normal same-name tracking mappings. Bridge sends no other branch or tag
+updates. The remote server controls its own symbolic refs and hooks.
 Only set `force: true` on explicit user request. This uses a branch-specific
 `--force-with-lease` against the cached remote tip. A missing or stale tip
 blocks the rewrite; fetch and review new work before reconsidering it.
