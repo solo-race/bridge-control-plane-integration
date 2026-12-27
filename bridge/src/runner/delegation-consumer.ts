@@ -1,4 +1,5 @@
 import type { PendingInteractionsObservation } from "./pending-interaction-observation.js";
+import { ignoreArtifactReadError } from "../runtime/errors.js";
 import { TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { isRunnerLockActive, lockActive } from "../delegation/runner-lock-store.js";
@@ -33,19 +34,14 @@ export class DelegationConsumer {
 
   async claim(input: DelegationRunSelectionInput): Promise<ClaimedDelegationRun> {
     const selected = await this.session.selectStatic(input);
-    const hadLease = this.session.hasOwnedLease(selected);
-    let acquiredLease = false;
+    // Reject duplicate claims before a heartbeat so a no-op leaves the
+    // lifecycle artifacts byte-identical. Reread after refresh before mutation.
+    if (this.session.hasOwnedLease(selected)) {
+      const observed = await this.session.readSelectedStatus(selected, true);
+      assertClaimable(observed.existingStatus);
+    }
+    const acquiredLease = await this.session.ensureRecoveryLease(selected);
     try {
-      // A consumer that already owns this run may be retrying a duplicate
-      // claim. Inspect the current status under that ownership before sending
-      // another heartbeat so a rejected no-op leaves the lifecycle artifacts
-      // byte-identical. A pending/absent status still proceeds through the
-      // normal refresh and authoritative reread below before mutation.
-      if (hadLease) {
-        const observed = await this.session.readSelectedStatus(selected, true);
-        assertClaimable(observed.existingStatus);
-      }
-      acquiredLease = await this.session.ensureRecoveryLease(selected);
       const current = await this.session.readSelectedStatus(selected, true);
       assertClaimable(current.existingStatus);
 
@@ -66,7 +62,7 @@ export class DelegationConsumer {
         status
       };
     } catch (error) {
-      if (acquiredLease && !hadLease) await this.session.releaseLeaseQuietly(selected);
+      if (acquiredLease) await this.session.releaseLeaseQuietly(selected);
       throw error;
     }
   }
@@ -95,10 +91,20 @@ export class DelegationConsumer {
   /** Reconcile a claimed, running, or interaction-waiting run after a consumer restart. */
   async reconcileSubmission(input: DelegationRunSelectionInput): Promise<DelegationSubmissionResult> {
     const selected = await this.session.selectStatic(input);
-    const hadLease = this.session.hasOwnedLease(selected);
-    let acquiredLease = false;
+    let acquiredLease;
     try {
       acquiredLease = await this.session.ensureRecoveryLease(selected);
+    } catch (error) {
+      // A foreign lease permits only a read to classify terminal runs.
+      if (isRunnerLockActive(error)) {
+        const observed = await this.session.readSelectedStatus(selected, true).catch(ignoreArtifactReadError);
+        if (observed?.existingStatus && TERMINAL_RUNNER_STATUSES.has(observed.existingStatus.status)) {
+          throw policyBlocked("terminal_status", "Delegation run is not eligible for submission reconciliation.");
+        }
+      }
+      throw error;
+    }
+    try {
       const current = await this.session.readSelectedStatus(selected, true);
       const existingStatus = current.existingStatus;
       if (existingStatus === undefined || existingStatus.status === "pending") {
@@ -116,16 +122,7 @@ export class DelegationConsumer {
 
       return await this.reconcileAndConsume(current, existingStatus);
     } catch (error) {
-      if (isRunnerLockActive(error)) {
-        // Preserve the historical terminal-policy error for callers that
-        // encounter a foreign lease. This read only classifies the failure;
-        // no lifecycle or recovery mutation is permitted without ownership.
-        const observed = await this.session.readSelectedStatus(selected, true).catch(() => undefined);
-        if (observed?.existingStatus !== undefined && TERMINAL_RUNNER_STATUSES.has(observed.existingStatus.status)) {
-          throw policyBlocked("terminal_status", "Delegation run is not eligible for submission reconciliation.");
-        }
-      }
-      if (acquiredLease && !hadLease) await this.session.releaseLeaseQuietly(selected);
+      if (acquiredLease) await this.session.releaseLeaseQuietly(selected);
       throw error;
     }
   }
@@ -150,7 +147,7 @@ export class DelegationConsumer {
         && await hasPendingAnswerRecovery(this.session, selected);
       let submitted;
       if (!pendingAnswer) {
-        submitted = await reconcileOwnedSubmission(this.session, selected, status, status.status !== "awaiting_input");
+        submitted = await reconcileOwnedSubmission(this.session, selected, status);
         if ("submissionStopReason" in submitted) return submitted;
       }
       const observed = await this.consumePendingReply(selected, submitted);
@@ -181,23 +178,24 @@ export class DelegationConsumer {
    * expired window ends that run too - the outage outlived the documented
    * bound and there is no operation whose evidence could be missing. Anything
    * else - no episode, an unreadable deadline, no control-plane identity at
-   * all, an already terminal run, or a foreign lease - returns `undefined` and
-   * leaves the decision to the existing lifecycle writers.
+   * all, or an already terminal run - returns `undefined`. A foreign lease
+   * refuses the selection before any recovery decision is made.
    */
   async finalizeExhaustedRecovery(input: DelegationRunSelectionInput): Promise<AgentRunnerStatus | undefined> {
-    const selected = await this.session.selectStatic(input);
-    const attempt = await this.session.attemptsFor(selected.root).read(selected.repoId, selected.runId);
+    // The discovery pass can race a recovery by the previous owner. Recheck
+    // mutable evidence inside the same lease as the terminal write.
+    const owned = await this.selectOwnedForSingleRun(input);
+    const status = owned.existingStatus;
+    if (status === undefined || TERMINAL_RUNNER_STATUSES.has(status.status)) return undefined;
+    const attempt = await this.session.attemptsFor(owned.root).read(owned.repoId, owned.runId);
     if (attempt === undefined || attempt.recovery_attempts === 0) return undefined;
     if (!isRecoveryExpired(attempt, this.session.now())) return undefined;
-    const state = await new ControlPlaneStateStore(selected.root).read(selected.repoId, selected.runId);
+    const state = await new ControlPlaneStateStore(owned.root).read(owned.repoId, owned.runId);
     // The durable identity is what the episode was recorded under. A null
     // `operation_id` is exactly the first-contact outage, whose binding was
     // never written: it is retained as it stands, like every other field.
     if (state === undefined) return undefined;
 
-    const owned = await this.selectOwnedForSingleRun(input);
-    const status = owned.existingStatus;
-    if (status === undefined || TERMINAL_RUNNER_STATUSES.has(status.status)) return undefined;
     return await applyLifecycleStatus(
       this.session,
       {
@@ -208,7 +206,6 @@ export class DelegationConsumer {
         status,
         summary: RUNNER_RECOVERY_EXHAUSTED
       },
-      "failed",
       "failed"
     );
   }
@@ -220,11 +217,6 @@ export class DelegationConsumer {
    */
   async selectOwnedForSingleRun(input: DelegationRunSelectionInput): Promise<EligibleDelegationRun> {
     return this.session.selectOwnedForSingleRun(input);
-  }
-
-  /** Backward-compatible name for the ownership-aware single-run selection. */
-  async selectForSingleRun(input: DelegationRunSelectionInput): Promise<EligibleDelegationRun> {
-    return this.selectOwnedForSingleRun(input);
   }
 
   /** Refresh the lease owned by this consumer for a selected run. */
@@ -327,9 +319,7 @@ function buildClaimedStatus(selected: EligibleDelegationRun, timestamp: string) 
     ...baseStatus,
     schema_version: 2 as const,
     manifest_version: 3 as const,
-    review_requirement: selected.run.manifest.schema_version === 3
-      ? selected.run.manifest.review_requirement
-      : "technical_only" as const,
+    review_requirement: selected.run.manifest.review_requirement,
     repo_id: selected.repoId,
     run_id: selected.runId,
     runner: runnerFor(selected.run),

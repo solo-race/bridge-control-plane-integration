@@ -6,7 +6,6 @@ import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, onTestFinished, test, vi } from "vitest";
-import { EXIT_SERVER_ERROR } from "../src/cli/stdio-mcp.js";
 import { STDIO_SERVER_INSTRUCTIONS } from "../src/instructions.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { resolveRunnerStartup } from "../src/runner/runner-config.js";
@@ -387,7 +386,7 @@ describe("stdio MCP adapter", () => {
     });
 
     const exitCode = await waitForChildExit(child, 10_000);
-    expect(exitCode).toBe(EXIT_SERVER_ERROR);
+    expect(exitCode).toBe(1);
     expect(stdout).toBe("");
     expect(stderr).toContain('repo_id="unavailable"');
     expect(stderr).toContain('display_name="Unavailable repository"');
@@ -417,7 +416,7 @@ describe("stdio MCP adapter", () => {
     });
 
     const exitCode = await waitForChildExit(child, 10_000);
-    expect(exitCode).toBe(EXIT_SERVER_ERROR);
+    expect(exitCode).toBe(1);
     expect(stdout).toBe("");
     expect(stderr.trim().length).toBeGreaterThan(0);
     expect(stderr).toContain("[REDACTED_PATH]");

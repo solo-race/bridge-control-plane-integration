@@ -126,6 +126,10 @@ export function isArtifactReadError(error: unknown): boolean {
     || error instanceof ZodError || error instanceof SyntaxError || isFileReadError(error);
 }
 
+export function ignoreArtifactReadError(error: unknown): undefined {
+  if (!isArtifactReadError(error)) throw error;
+}
+
 export function toRepoReaderError(error: unknown): RepoReaderError {
   if (error instanceof RepoReaderError) {
     return error;

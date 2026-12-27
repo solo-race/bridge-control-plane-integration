@@ -1,12 +1,12 @@
 import { sha256 } from "../runtime/sha256.js";
-import { DelegationResultV3Schema, type DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
+import { DelegationResultV3Schema } from "../contracts/delegation-v3.contract.js";
 import type { RunnerExecution } from "../delegation/artifact-contracts.js";
-import type { DelegationRunRecord } from "../delegation/run-store.js";
+import type { DelegationV3RunRecord } from "./delegation-consumer-types.js";
 import { writeSafeRunJson } from "../delegation/safe-artifact.js";
 import { findSecretValues, PRIVATE_KEY_MARKER } from "../policies/secret-patterns.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { hasFsErrorCode } from "../runtime/fs-helpers.js";
+import { isFileWriteError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { matchesAnyPattern } from "../services/codex-task-policy.js";
 import { runGitBounded } from "../services/git-exec.js";
@@ -14,7 +14,6 @@ import { GitService, isGitEvidenceError } from "../services/git-service.js";
 import { IgnoreEngine } from "../services/ignore-engine.js";
 import type { ControlPlaneOperation } from "./control-plane-contracts.js";
 
-type ObservedRun = DelegationRunRecord & { manifest: DelegationRunManifestV3 };
 const MAX_REPORT_CHARS = 16_384;
 const MAX_PATCH_BYTES = 256 * 1024;
 const MAX_FILES = 100;
@@ -22,7 +21,7 @@ const MAX_FILES = 100;
 function isArtifactWriteError(error: unknown): boolean {
   return error instanceof RepoReaderError
     ? error.code === "AGENT_RUN_ARTIFACT_INVALID"
-    : hasFsErrorCode(error, "ENOENT", "EACCES", "EPERM", "EROFS", "ENOSPC", "EDQUOT");
+    : isFileWriteError(error);
 }
 
 function executionOutcome(operation: ControlPlaneOperation): RunnerExecution["outcome"] {
@@ -62,7 +61,7 @@ export function boundedStatusPaths(paths: string[]): string[] {
   return end < 0 ? paths : paths.slice(0, end);
 }
 
-async function snapshotChanges(root: string, run: ObservedRun, paths: string[]) {
+async function snapshotChanges(root: string, run: DelegationV3RunRecord, paths: string[]) {
   const { effective_scope: scope, effective_forbidden_paths: forbidden } = run.manifest.authorization;
   const ignore = new IgnoreEngine();
   const selected = boundedStatusPaths(paths.filter((path) => matchesAnyPattern(path, scope) && !matchesAnyPattern(path, forbidden)
@@ -101,7 +100,7 @@ async function snapshotChanges(root: string, run: ObservedRun, paths: string[]) 
  */
 export async function recordObservedExecution(
   root: string,
-  run: ObservedRun,
+  run: DelegationV3RunRecord,
   operation: ControlPlaneOperation,
   paths: string[] | undefined
 ): Promise<{ execution: RunnerExecution; warnings: string[] }> {

@@ -40,3 +40,13 @@ test("event append refuses nonregular entries before opening them for writing", 
   await expect(store.appendEvent(input)).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
   expect((await stat(path)).isDirectory()).toBe(true);
 });
+
+test("idempotent appends reject foreign or duplicate event evidence", async () => {
+  const { store, path } = await fixture();
+  const event = await store.appendEventIfAbsent(input);
+  await expect(store.appendEventIfAbsent(input)).resolves.toEqual(event);
+  for (const events of [[{ ...event, repo_id: "other" }], [{ ...event, run_id: input.run_id + "-other" }], [event, event]]) {
+    await writeFile(path, events.map((item) => JSON.stringify(item)).join("\n") + "\n");
+    await expect(store.appendEventIfAbsent(input)).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
+  }
+});

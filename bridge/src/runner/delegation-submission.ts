@@ -1,8 +1,5 @@
 import {
-  AgentRunnerAttemptSchema,
-  formatClientRequestId,
   MAX_HANDOFF_BYTES,
-  type AgentRunnerAttempt,
   type AgentRunnerControlPlaneState,
   type AgentRunnerStatus
 } from "../delegation/artifact-contracts.js";
@@ -15,9 +12,8 @@ import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.
 import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
 import { readResumeSourceBinding } from "../delegation/resume-source.js";
 import { DelegationRunStore } from "../delegation/run-store.js";
-import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { hasFsErrorCode } from "../runtime/fs-helpers.js";
+import { isFileWriteError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { GitService } from "../services/git-service.js";
 import { evaluateCodexRunIntegrity } from "../services/codex-run-integrity.js";
@@ -46,7 +42,7 @@ import {
   buildSubmittedObservation,
   connectHealthyAdapter,
   readBoundOperation,
-  buildRunningStatus,
+  buildObservedLifecycleStatus,
   controlPlaneCallFailed,
   controlPlaneOperationIdentityInvalid
 } from "./delegation-observation.js";
@@ -78,9 +74,9 @@ async function readReadyPreflight(adapter: CodexControlPlaneAdapter) {
   return preflight;
 }
 
-function generatedThreadName(title: string | undefined, runId: string): string {
+function generatedThreadName(title: string, runId: string): string {
   // eslint-disable-next-line no-control-regex -- Display a single-line title without any control characters.
-  const safeTitle = redactSensitiveText(title ?? "").replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 160);
+  const safeTitle = redactSensitiveText(title).replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 160);
   const timestamp = runId.slice(0, 10) + " " + runId.slice(11, 13) + ":" + runId.slice(13, 15) + ":" + runId.slice(15, 17) + "Z";
   return (safeTitle || "Delegation task") + " [" + timestamp + "]";
 }
@@ -101,40 +97,20 @@ function conclusiveSubmitRejection(
 
 function assertSubmittedOperation(
   operation: ControlPlaneOperation,
-  repoId: string,
-  runId: string,
   projectId: string | undefined,
   state: AgentRunnerControlPlaneState
 ): asserts operation is ControlPlaneOperation & { projectId: string } {
   const projectMismatch = operation.projectId === null
     || (projectId !== undefined && operation.projectId !== projectId);
   if (
-    operation.clientRequestId !== formatClientRequestId(repoId, runId)
+    operation.clientRequestId !== state.client_request_id
     || operation.operationType !== state.operation_type
     || (state.resume_thread_id !== undefined && operation.threadId !== state.resume_thread_id)
-    || operation.operationId.length === 0
     || projectMismatch
   ) {
     throw projectMismatch
       ? controlPlaneResponseInvalid("project_identity")
       : controlPlaneOperationIdentityInvalid();
-  }
-}
-
-function assertStartAttempt(attempt: AgentRunnerAttempt, repoId: string, runId: string, runner: ControlPlaneRunner): void {
-  const parsed = AgentRunnerAttemptSchema.safeParse(attempt);
-  if (
-    !parsed.success
-    || parsed.data.repo_id !== repoId
-    || parsed.data.run_id !== runId
-    || parsed.data.provider !== runner
-    || parsed.data.operation !== "start"
-    || parsed.data.turn_index !== 0
-  ) {
-    throw new RepoReaderError(
-      "RUNNER_INTERACTION_INVALID",
-      "Runner attempt is not a valid codex start checkpoint."
-    );
   }
 }
 
@@ -156,8 +132,7 @@ function controlPlaneResponseInvalid(category: "project_identity"): RepoReaderEr
 export async function reconcileOwnedSubmission(
   consumer: ConsumerSession,
   selected: EligibleDelegationRun,
-  status: AgentRunnerStatus,
-  allowSubmit: boolean
+  status: AgentRunnerStatus
 ): Promise<DelegationSubmissionResult> {
   const stateStore = new ControlPlaneStateStore(selected.root);
   const attemptStore = consumer.attemptsFor(selected.root);
@@ -165,10 +140,7 @@ export async function reconcileOwnedSubmission(
   const pi = runner === "pi_rpc";
   let state = await stateStore.read(selected.repoId, selected.runId);
   if (state !== undefined) assertSubmissionMode(selected, state);
-  const attempt = await attemptStore.read(selected.repoId, selected.runId);
-  if (attempt !== undefined) {
-    assertStartAttempt(attempt, selected.repoId, selected.runId, runner);
-  }
+  const attempt = await attemptStore.readStart(selected.repoId, selected.runId, runner);
 
   // A recorded stop intent outranks every submission decision. Closing the
   // run locally with the intent as its evidence is only safe when the run
@@ -180,7 +152,7 @@ export async function reconcileOwnedSubmission(
   // idempotently, and the bound path delivers the stop against the operation
   // it names.
   const hasOperationBinding = state !== undefined && state.operation_id !== null;
-  const manifest = selected.run.manifest as DelegationRunManifestV3;
+  const { manifest } = selected.run;
   // New observed runs and Pi checkpoint the target before submit. Accounting
   // alone is not evidence: it can start after a connection error.
   const mayHaveSubmitted = pi || manifest.result_mode
@@ -194,14 +166,11 @@ export async function reconcileOwnedSubmission(
     return await closeStoppedUnboundRun(consumer, selected, status, stopIntent);
   }
 
-  if (attempt?.state === "settled" && (state === undefined || state.operation_id === null)) {
+  if (attempt?.state === "settled" && !hasOperationBinding) {
     throw inconsistentStartAttempt();
   }
 
-  if (status.status === "awaiting_input" && (state === undefined || state.operation_id === null)) {
-    throw controlPlaneBindingMissing();
-  }
-  if (state?.operation_id === null && !allowSubmit) {
+  if (status.status === "awaiting_input" && !hasOperationBinding) {
     throw controlPlaneBindingMissing();
   }
   const controlPlane = consumer.requireControlPlane();
@@ -209,7 +178,7 @@ export async function reconcileOwnedSubmission(
   // Establish the durable run identity before opening the external control
   // plane. This leaves a validated checkpoint even if health/preflight or
   // the subsequent submit call fails.
-  if (state === undefined && allowSubmit) {
+  if (state === undefined) {
     const resumeFrom = selected.run.runner.resume_from_run_id;
     state = await stateStore.create({
       repo_id: selected.repoId,
@@ -217,7 +186,7 @@ export async function reconcileOwnedSubmission(
       provider: runner,
       ...(resumeFrom === undefined ? {} : { resume_from_run_id: resumeFrom }),
       ...(pi || resumeFrom !== undefined ? {} : {
-        thread_name: generatedThreadName(manifest.schema_version === 3 ? manifest.title : undefined, selected.runId)
+        thread_name: generatedThreadName(manifest.title, selected.runId)
       })
     });
   }
@@ -226,7 +195,7 @@ export async function reconcileOwnedSubmission(
   try {
     await connectHealthyAdapter(adapter);
 
-    if (state?.operation_id !== null && state !== undefined) {
+    if (state.operation_id !== null) {
       let expectedProjectId = state.project_id;
       if (expectedProjectId === null) {
         // Pi bindings always carry a project ID (enforced by the state schema),
@@ -262,16 +231,12 @@ export async function reconcileOwnedSubmission(
       return warnings.length === 0 ? reconciled : { ...reconciled, warnings };
     }
 
-    if (!allowSubmit) {
-      throw controlPlaneBindingMissing();
-    }
-
     let projectId: string | undefined;
     try {
       // Replays use the original target (explicit ID or cwd), not new configuration.
       if (pi) {
-        if (!state?.pi_cwd_submission) {
-          projectId = state?.project_id ?? consumer.registry.get(selected.repoId).pi_project_id;
+        if (!state.pi_cwd_submission) {
+          projectId = state.project_id ?? consumer.registry.get(selected.repoId).pi_project_id;
         }
       } else {
         projectId = (await readReadyPreflight(adapter)).projectId;
@@ -284,13 +249,10 @@ export async function reconcileOwnedSubmission(
         || attempt !== undefined
         || !(error instanceof RepoReaderError)
         || error.code !== "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
-        || error.diagnostics?.tool !== "codex_preflight_project_run"
-        || error.diagnostics?.upstream_code !== "INVALID_ARGUMENT"
+        || error.diagnostics.tool !== "codex_preflight_project_run"
+        || error.diagnostics.upstream_code !== "INVALID_ARGUMENT"
       ) throw error;
       return await closeRejectedSubmission(consumer, selected, status, error.code);
-    }
-    if (state === undefined) {
-      throw controlPlaneBindingMissing();
     }
     if (manifest.result_mode) {
       const paths = codexRunPaths(selected.runId);
@@ -376,7 +338,7 @@ export async function reconcileOwnedSubmission(
       operation = await adapter.submit(selected.runId, {
         resumeThreadId: state.resume_thread_id,
         threadName: pi
-          ? generatedThreadName(manifest.schema_version === 3 ? manifest.title : undefined, selected.runId)
+          ? generatedThreadName(manifest.title, selected.runId)
           : state.thread_name,
         model: selected.run.runner.model,
         reasoning_effort: selected.run.runner.reasoning_effort,
@@ -395,7 +357,7 @@ export async function reconcileOwnedSubmission(
       const detail = error.diagnostics.upstream_message;
       return await closeRejectedSubmission(consumer, selected, status, code, pi && typeof detail === "string" ? detail : undefined);
     }
-    assertSubmittedOperation(operation, selected.repoId, selected.runId, projectId, state);
+    assertSubmittedOperation(operation, projectId, state);
 
     state = await stateStore.bindSubmission({
       repo_id: state.repo_id,
@@ -435,9 +397,7 @@ async function convergeLocalSubmission(
   try {
     await recordSteeringRuntime(consumer.registry, selected.repoId, operation.operationId);
   } catch (error) {
-    if (!hasFsErrorCode(error, "EACCES", "EPERM", "EROFS", "ENOSPC", "EDQUOT", "ENOENT", "ENOTDIR", "EISDIR", "ELOOP", "EIO")) {
-      throw error;
-    }
+    if (!isFileWriteError(error)) throw error;
     if (!status.warnings.includes(STEERING_WRITE_FAILED)) {
       status = await store.writeStatus({
         ...status, revision: status.revision + 1, updated_at: consumer.now().toISOString(),
@@ -458,7 +418,7 @@ async function convergeLocalSubmission(
 
   let nextStatus = status;
   if (status.status === "claimed") {
-    nextStatus = await store.writeStatus(buildRunningStatus(status, new Date().toISOString()));
+    nextStatus = await store.writeStatus(buildObservedLifecycleStatus(status, "running", new Date().toISOString()));
   }
   if (nextStatus.status === "running") {
     await store.appendEventIfAbsent({
@@ -481,7 +441,7 @@ async function closeRejectedSubmission(
   if (intent !== undefined) return await closeStoppedUnboundRun(consumer, selected, status, intent);
   const subject = { repoId: selected.repoId, runId: selected.runId, root: selected.root, run: selected.run, status };
   const summary = detail ? `${code}: ${detail}` : code;
-  const failed = await applyLifecycleStatus(consumer, { ...subject, summary }, "failed", "failed");
+  const failed = await applyLifecycleStatus(consumer, { ...subject, summary }, "failed");
   return { ...subject, status: failed, submissionStopReason: "terminal" };
 }
 
@@ -511,7 +471,6 @@ async function closeStoppedUnboundRun(
       run: selected.run,
       status
     },
-    statusValue,
     statusValue
   );
   return {

@@ -37,6 +37,10 @@ export function isFileReadError(error: unknown): boolean {
   return hasFsErrorCode(error, "ENOENT", "ENOTDIR", "EISDIR", "ELOOP", "EACCES", "EPERM", "EIO", "ENAMETOOLONG");
 }
 
+export function isFileWriteError(error: unknown): boolean {
+  return isFileReadError(error) || hasFsErrorCode(error, "EROFS", "ENOSPC", "EDQUOT");
+}
+
 export function isAlreadyExistsError(error: unknown): boolean {
   return hasFsErrorCode(error, "EEXIST");
 }

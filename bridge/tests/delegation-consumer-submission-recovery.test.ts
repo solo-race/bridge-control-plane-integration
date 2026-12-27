@@ -26,10 +26,7 @@ const consumers: DelegationConsumer[] = [];
 const tempRoots: string[] = [];
 
 afterEach(async () => {
-  await Promise.all(consumers.splice(0).map(async (consumer) => {
-    const closable = consumer as DelegationConsumer & { close?: () => Promise<void> };
-    await closable.close?.();
-  }));
+  await Promise.all(consumers.splice(0).map((consumer) => consumer.close()));
   await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
@@ -397,10 +394,13 @@ describe("DelegationConsumer submission recovery", () => {
     expect((await readStatus(fixture.root, runId)).revision).toBe(first.status.revision);
   });
 
-  test("fails closed for awaiting_input with no durable operation binding", async () => {
+  test.each([false, true])("fails closed for awaiting_input with no durable operation binding (checkpoint: %s)", async (checkpoint) => {
     const fixture = await createFixture();
     const runId = "2026-08-28T140008Z-recover-awaiting-input-missing";
     await claimRun(fixture, runId);
+    const initialState = checkpoint ? await new ControlPlaneStateStore(fixture.root).create({
+      provider: "codex_app_server", repo_id: "fixture", run_id: runId
+    }) : undefined;
     const claimed = await readStatus(fixture.root, runId);
     await new DelegationRunStore(fixture.root).writeStatus({
       ...claimed,
@@ -414,7 +414,7 @@ describe("DelegationConsumer submission recovery", () => {
       diagnostics: { category: "operation_binding" }
     });
     expect((await readCalls(fixture.callLogPath))).toEqual([]);
-    expect(await readState(fixture.root, runId)).toBeUndefined();
+    expect(await readState(fixture.root, runId)).toEqual(initialState);
   });
 
   test("recovers a legacy claimed run with no Stage 4 artifacts", async () => {
@@ -453,6 +453,29 @@ describe("DelegationConsumer submission recovery", () => {
       });
       expect(await readCalls(fixture.callLogPath)).toEqual([]);
     }
+  });
+
+  test.each([
+    { provider: "pi_rpc" },
+    { operation: "resume" },
+    { turn_index: 1 }
+  ] as const)("rejects a valid but unbound start checkpoint %o before connecting", async (patch) => {
+    const fixture = await createFixture();
+    const runId = "2026-08-28T140026Z-wrong-start";
+    await claimRun(fixture, runId);
+    const attempts = new DelegationAttemptStore(fixture.root);
+    const attempt = await attempts.write({
+      repo_id: "fixture", run_id: runId, provider: "codex_app_server",
+      operation: "start", turn_index: 0, state: "in_flight",
+      started_at: new Date().toISOString(), ...patch
+    });
+    await makeStaleLock(fixture.root, runId);
+
+    await expect(createConsumer(fixture).reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_INTERACTION_INVALID"
+    });
+    expect(await readCalls(fixture.callLogPath)).toEqual([]);
+    expect(await readAttempt(fixture.root, runId)).toEqual(attempt);
   });
 
   test("rejects malformed durable binding or attempt state without submitting", async () => {

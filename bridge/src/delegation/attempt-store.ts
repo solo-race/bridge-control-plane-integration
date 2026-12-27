@@ -46,59 +46,39 @@ export class DelegationAttemptStore {
     return attempt;
   }
 
-  /**
-   * Checkpoint the initial start submission before calling the external
-   * control plane. Repeated calls keep the original start timestamp so the
-   * runtime budget cannot be reset by a retry or process restart.
-   */
-  async beginStart(repoId: string, runId: string, startedAt: string | undefined, provider: ControlPlaneRunner): Promise<AgentRunnerAttempt> {
-    const current = await this.read(repoId, runId);
-    if (current !== undefined) {
-      assertStartAttempt(current, repoId, runId, provider);
-      if (current.state === "settled") {
-        throw invalidAttempt();
-      }
-      return this.write({
-        ...current,
-        state: "in_flight",
-        started_at: current.started_at
-      });
+  async readStart(repoId: string, runId: string, provider: ControlPlaneRunner): Promise<AgentRunnerAttempt | undefined> {
+    const attempt = await this.read(repoId, runId);
+    if (attempt && (attempt.provider !== provider || attempt.operation !== "start" || attempt.turn_index !== 0)) {
+      throw invalidAttempt("Runner attempt is not a valid start checkpoint.");
     }
+    return attempt;
+  }
 
-    const initialStartedAt = startedAt ?? clockDate(this.now, invalidAttempt).toISOString();
+  /** Retries keep the original start timestamp and accumulated runtime charge. */
+  async beginStart(repoId: string, runId: string, startedAt: string | undefined, provider: ControlPlaneRunner): Promise<AgentRunnerAttempt> {
+    const current = await this.readStart(repoId, runId, provider);
+    if (current?.state === "settled") throw invalidAttempt("Cannot restart a settled attempt.");
+    return current ?? this.createStart(repoId, runId, startedAt, provider, "in_flight");
+  }
+
+  async settleStart(repoId: string, runId: string, startedAt: string | undefined, provider: ControlPlaneRunner): Promise<AgentRunnerAttempt> {
+    const current = await this.readStart(repoId, runId, provider);
+    if (!current) return this.createStart(repoId, runId, startedAt, provider, "settled");
+    if (current.state === "settled") return current;
+    return this.write({ ...current, state: "settled" });
+  }
+
+  private createStart(
+    repoId: string, runId: string, startedAt: string | undefined, provider: ControlPlaneRunner, state: AgentRunnerAttempt["state"]
+  ) {
     return this.write({
       repo_id: repoId,
       run_id: runId,
       provider,
       operation: "start",
       turn_index: 0,
-      state: "in_flight",
-      started_at: initialStartedAt
-    });
-  }
-
-  /** Settle the initial start checkpoint while preserving its start time. */
-  async settleStart(repoId: string, runId: string, startedAt: string | undefined, provider: ControlPlaneRunner): Promise<AgentRunnerAttempt> {
-    const current = await this.read(repoId, runId);
-    if (current === undefined) {
-      const initialStartedAt = startedAt ?? clockDate(this.now, invalidAttempt).toISOString();
-      return this.write({
-        repo_id: repoId,
-        run_id: runId,
-        provider,
-        operation: "start",
-        turn_index: 0,
-        state: "settled",
-        started_at: initialStartedAt
-      });
-    }
-
-    assertStartAttempt(current, repoId, runId, provider);
-    if (current.state === "settled") return current;
-    return this.write({
-      ...current,
-      state: "settled",
-      started_at: current.started_at
+      state,
+      started_at: startedAt ?? clockDate(this.now, invalidAttempt).toISOString()
     });
   }
 }
@@ -109,16 +89,4 @@ export function attemptPath(runId: string): string {
 
 function invalidAttempt(message = "Runner attempt identity does not match the selected run."): RepoReaderError {
   return new RepoReaderError("RUNNER_INTERACTION_INVALID", message);
-}
-
-function assertStartAttempt(attempt: AgentRunnerAttempt, repoId: string, runId: string, provider: ControlPlaneRunner): void {
-  if (
-    attempt.repo_id !== repoId
-    || attempt.run_id !== runId
-    || attempt.provider !== provider
-    || attempt.operation !== "start"
-    || attempt.turn_index !== 0
-  ) {
-    throw invalidAttempt();
-  }
 }

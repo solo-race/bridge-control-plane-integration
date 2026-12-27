@@ -144,7 +144,6 @@ export class DelegationRunStore {
         }
         events.push(event);
       } catch (error) {
-        if (error instanceof RepoReaderError) throw error;
         if (error instanceof SyntaxError || error instanceof ZodError) {
           throw invalidArtifact(relativePath);
         }
@@ -188,9 +187,7 @@ export class DelegationRunStore {
     input: Omit<AgentRunnerEventInput, "schema_version" | "timestamp"> & { timestamp?: string; schema_version?: 1 }
   ): Promise<AgentRunnerEvent> {
     const existing = await this.readEvents(input.run_id, input.repo_id);
-    const matching = existing.filter((event) =>
-      event.repo_id === input.repo_id && event.run_id === input.run_id && event.event_type === input.event_type
-    );
+    const matching = existing.filter((event) => event.event_type === input.event_type);
     if (matching.length > 1) {
       throw invalidArtifact(runPaths(input.run_id).events_path);
     }

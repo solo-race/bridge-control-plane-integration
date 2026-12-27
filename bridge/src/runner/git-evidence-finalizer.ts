@@ -8,11 +8,11 @@ import {
 import { RepoReaderError } from "../runtime/errors.js";
 import { correlateCodexReviewPaths, emptyScopeEvidence, readReviewPathStates } from "../services/codex-review-evidence.js";
 import { GitService, isGitEvidenceError } from "../services/git-service.js";
-import type { SubmittedDelegationRun } from "./delegation-consumer-types.js";
+import { statusBindingMismatch } from "./delegation-binding.js";
+import type { DelegationV3RunRecord, SubmittedDelegationRun } from "./delegation-consumer-types.js";
 import { boundedStatusPaths, recordObservedExecution } from "./observed-execution.js";
 import { ResultFinalizer } from "./result-finalizer.js";
 import type { ResultFinalizationDecision } from "./status-mapper.js";
-import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 
 type PersistFinalizationDecisionInput = {
   root: string;
@@ -32,7 +32,6 @@ type GitEvidenceGateReason =
 
 type ScopeEvidence = ReturnType<typeof correlateCodexReviewPaths>;
 type GitStatus = Awaited<ReturnType<GitService["status"]>>;
-type DelegationV3RunRecord = DelegationRunRecord & { manifest: DelegationRunManifestV3 };
 
 type GitEvidence = {
   status?: GitStatus;
@@ -46,7 +45,6 @@ const COMPLETED_SUMMARY = "Delegation v3 RESULT.json and Git evidence were verif
 const AGENT_BLOCKED_SUMMARY = "Delegation v3 RESULT.json reports blocked work.";
 
 export async function terminalEvidence({ root, run, operation }: SubmittedDelegationRun) {
-  assertV3Run(run);
   const observed = run.manifest.result_mode === "runner_observed";
   const git = await captureGitEvidence(root, run, [], observed);
   const fields = gitStatusFields(run, git, observed);
@@ -68,7 +66,6 @@ export async function terminalEvidence({ root, run, operation }: SubmittedDelega
 /** Old queued prompts retain their original completion protocol. */
 export async function finalizeCompleted(subject: SubmittedDelegationRun): Promise<AgentRunnerStatus> {
   const { root, run } = subject;
-  assertV3Run(run);
   if (!run.manifest.result_mode) {
     const decision = await new ResultFinalizer(root).finalize(run);
     return persistFinalizationDecision({ root, run, decision });
@@ -337,14 +334,7 @@ function assertRunningStatus(
   if (
     status === undefined
     || status.status !== "running"
-    || status.manifest_version !== 3
-    || status.repo_id !== run.repo_id
-    || status.run_id !== run.run_id
-    || status.runner !== run.runner.requested_runner
-    || status.review_requirement !== run.manifest.review_requirement
-    || status.prompt_path !== run.prompt_path
-    || status.result_json_path !== run.result_json_path
-    || status.legacy_result_path !== undefined
+    || statusBindingMismatch({ repoId: run.repo_id, runId: run.run_id }, run, status)
   ) {
     throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "Finalization requires the bound runner to be running.", {
       diagnostics: { reason: "finalization_requires_running" }

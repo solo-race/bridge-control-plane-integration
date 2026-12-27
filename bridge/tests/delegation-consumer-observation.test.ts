@@ -20,10 +20,7 @@ const consumers: DelegationConsumer[] = [];
 const tempRoots: string[] = [];
 
 afterEach(async () => {
-  await Promise.all(consumers.splice(0).map(async (consumer) => {
-    const closable = consumer as DelegationConsumer & { close?: () => Promise<void> };
-    await closable.close?.();
-  }));
+  await Promise.all(consumers.splice(0).map((consumer) => consumer.close()));
   await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 

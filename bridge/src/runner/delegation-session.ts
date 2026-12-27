@@ -10,7 +10,6 @@ import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.
 import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
 import { accrueAttemptRuntime, attemptRuntimeChargeMs, CHARGEABLE_RUNTIME_STATUSES } from "../delegation/runtime-accounting.js";
 import { isRunnerLockLost, lockActive, RunnerLockStore, type RunnerLockOwnership } from "../delegation/runner-lock-store.js";
-import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import type { RootRegistry } from "../services/root-registry.js";
 import { AgentRunRuntimeReader } from "../services/agent-run-runtime-reader.js";
@@ -24,15 +23,12 @@ import {
 import { controlPlaneObservation, type ControlPlaneOperation } from "./control-plane-contracts.js";
 import type {
   DelegationRunSelectionInput,
+  DelegationV3RunRecord,
   EligibleDelegationRun,
   DelegationConsumerControlPlaneOptions,
   DelegationConsumerOptions
 } from "./delegation-consumer-types.js";
 import { readBoundOperation, controlPlaneOperationIdentityInvalid } from "./delegation-observation.js";
-
-type DelegationV3RunRecord = DelegationRunRecord & {
-  manifest: DelegationRunManifestV3;
-};
 
 export type SubmittedOperationBinding = OperationBinding & {
   completionRecorded: boolean;
@@ -65,13 +61,11 @@ export class ConsumerSession {
    */
   async selectOwnedForSingleRun(input: DelegationRunSelectionInput): Promise<EligibleDelegationRun> {
     const selected = await this.selectStatic(input);
-    const hadLease = this.hasOwnedLease(selected);
-    let acquiredLease = false;
+    const acquiredLease = await this.ensureRecoveryLease(selected);
     try {
-      acquiredLease = await this.ensureRecoveryLease(selected);
       return await this.readSelectedStatus(selected, true);
     } catch (error) {
-      if (acquiredLease && !hadLease) await this.releaseLeaseQuietly(selected);
+      if (acquiredLease) await this.releaseLeaseQuietly(selected);
       throw error;
     }
   }
@@ -107,16 +101,13 @@ export class ConsumerSession {
   }
 
   async ensureRecoveryLease(selected: EligibleDelegationRun): Promise<boolean> {
-    const key = ownershipKey(selected.repoId, selected.runId);
-    const existing = this.ownedRunLeases.get(key);
-    const store = new RunnerLockStore(selected.root);
-    if (existing !== undefined) {
+    if (this.hasOwnedLease(selected)) {
       await this.refreshOwnedLease(selected);
       return false;
     }
 
     const lockHostname = hostname();
-    const lease = await store.acquire({
+    const lease = await new RunnerLockStore(selected.root).acquire({
       repo_id: selected.repoId,
       run_id: selected.runId,
       owner_id: `gpt-repo-runner:${process.pid}:${lockHostname}`.slice(0, 128),

@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { AnswerDeliveryStore } from "../src/delegation/answer-delivery-store.js";
 import { DelegationAttemptStore, attemptPath } from "../src/delegation/attempt-store.js";
 import {
@@ -43,6 +43,22 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer stop delivery", () => {
+  test("does not turn failure to persist an interrupt acknowledgement into a remote rejection", async () => {
+    const fixture = await createFixture({ statusSequence: ["running"], pollRecommended: false });
+    const runId = runIdFor("bound", "ack-write");
+    const consumer = await prepareBoundRun(fixture, runId);
+    await recordStopIntent(fixture, runId, "cancel_requested");
+    const failure = Object.assign(new Error("Cannot persist acknowledgement"), { code: "ENOSPC" });
+    const write = vi.spyOn(CancelIntentStore.prototype, "markAcknowledged").mockRejectedValueOnce(failure);
+    try {
+      await expect(consumer.reconcileSubmission({ repoId: REPO_ID, runId })).rejects.toBe(failure);
+      expect(await interruptCalls(fixture)).toHaveLength(1);
+      expect(await readIntent(fixture.root, runId)).toMatchObject({ state: "requested", interrupt_attempts: 1 });
+    } finally {
+      write.mockRestore();
+    }
+  });
+
   test("does not move a bound cancellation onto a different operation", async () => {
     const fixture = await createFixture({ statusSequence: ["running"], pollRecommended: false });
     const runId = runIdFor("bound", "wrong-operation");

@@ -1,5 +1,5 @@
 import { ZodError } from "zod";
-import { type DelegationResultV3 } from "../contracts/delegation-v3.contract.js";
+import type { DelegationResultV3, DelegationTaskV3 } from "../contracts/delegation-v3.contract.js";
 import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
 import { type DelegationRunRecord } from "../delegation/run-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
@@ -44,7 +44,7 @@ export async function inspectDelegationResult({ root, run }: InspectDelegationRe
     throw error;
   }
 
-  if (!acceptanceAligned(run, parsed.result)) return invalidResult("acceptance_mismatch", parsed.warnings);
+  if (!acceptanceAligned(run.manifest.task, parsed.result)) return invalidResult("acceptance_mismatch", parsed.warnings);
   return { status: "valid", result: parsed.result, warnings: parsed.warnings };
 }
 
@@ -72,16 +72,15 @@ export class ResultFinalizer {
   }
 }
 
-function acceptanceAligned(run: DelegationRunRecord, result: DelegationResultV3): boolean {
-  if (run.manifest.schema_version !== 3) return false;
-  const technicalIds = new Set(run.manifest.task.technical_acceptance_criteria.map(({ id }) => id));
-  const productIds = "product_alignment" in run.manifest.task
-    ? new Set(run.manifest.task.product_alignment.product_acceptance_criteria.map(({ id }) => id))
+function acceptanceAligned(task: DelegationTaskV3, result: DelegationResultV3): boolean {
+  const technicalIds = new Set(task.technical_acceptance_criteria.map(({ id }) => id));
+  const productIds = "product_alignment" in task
+    ? new Set(task.product_alignment.product_acceptance_criteria.map(({ id }) => id))
     : new Set<string>();
 
   if (result.status === "completed") {
-    return exactCriteria(result.technical_acceptance_criteria, technicalIds, true)
-      && exactCriteria(result.product_acceptance_criteria, productIds, true);
+    return exactCriteria(result.technical_acceptance_criteria, technicalIds)
+      && exactCriteria(result.product_acceptance_criteria, productIds);
   }
 
   return knownCriteria(result.technical_acceptance_criteria, technicalIds)
@@ -90,11 +89,10 @@ function acceptanceAligned(run: DelegationRunRecord, result: DelegationResultV3)
 
 function exactCriteria(
   entries: readonly { id: string; status: "passed" | "failed" | "unverified" }[],
-  expected: ReadonlySet<string>,
-  requirePassed: boolean
+  expected: ReadonlySet<string>
 ): boolean {
   return entries.length === expected.size
-    && entries.every(({ id, status }) => expected.has(id) && (!requirePassed || status === "passed"));
+    && entries.every(({ id, status }) => expected.has(id) && status === "passed");
 }
 
 function knownCriteria(

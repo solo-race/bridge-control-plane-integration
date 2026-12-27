@@ -6,9 +6,10 @@ import {
   isForeignPublisherRefusal,
   type SupervisorPublishInput
 } from "../delegation/supervisor-store.js";
-import { RepoReaderError, type RepoReaderErrorCode } from "../runtime/errors.js";
+import { ignoreArtifactReadError, RepoReaderError, type RepoReaderErrorCode } from "../runtime/errors.js";
 import { DelegationAttemptStore } from "../delegation/attempt-store.js";
-import type { AgentRunnerAttempt, AgentRunnerSupervisorState } from "../delegation/artifact-contracts.js";
+import { isRunnerLockLost } from "../delegation/runner-lock-store.js";
+import type { AgentRunnerSupervisorState } from "../delegation/artifact-contracts.js";
 import {
   isRecoveryDeferred,
   isRecoveryExpired,
@@ -379,20 +380,17 @@ export class DelegationRunnerDaemon {
    * normal progression path keeps every failure it already classifies.
    */
   private async applyRecoveryGate(admitted: AdmittedRun): Promise<"progress" | "deferred" | "exhausted"> {
-    let attempt: AgentRunnerAttempt | undefined;
-    try {
-      attempt = await new DelegationAttemptStore(admitted.root).read(admitted.repoId, admitted.runId);
-    } catch {
-      return "progress";
-    }
+    const attempt = await new DelegationAttemptStore(admitted.root)
+      .read(admitted.repoId, admitted.runId).catch(ignoreArtifactReadError);
     // Only a recorded episode - a positive attempt count and the deadlines that
     // come with it - may hold a launch or end a run. Anything else, including an
     // artifact this runner did not write, is left to the progression path.
     if (attempt === undefined || attempt.recovery_attempts === 0) return "progress";
-    if (isRecoveryExpired(attempt, Date.now())) {
+    const now = Date.now();
+    if (isRecoveryExpired(attempt, now)) {
       return await this.finalizeExhaustedRecovery(admitted) ? "exhausted" : "progress";
     }
-    return isRecoveryDeferred(attempt, Date.now()) ? "deferred" : "progress";
+    return isRecoveryDeferred(attempt, now) ? "deferred" : "progress";
   }
 
   /**
@@ -405,31 +403,25 @@ export class DelegationRunnerDaemon {
    * later pass of this or any other daemon can submit a second run against the
    * same repository while the evidence is missing. A refusal by the consumer -
    * ownership, lifecycle, or artifact state it will not write under - is
-   * reported as `false` and left to the progression path's own classification,
-   * so a failed gate can never change what the admission does next and never
-   * blocks anything.
+   * reported as `false` and left to the progression path's own classification.
+   * Once finalized, a failure to release or publish is a pass failure, not
+   * permission to progress the same run.
    */
   private async finalizeExhaustedRecovery(admitted: AdmittedRun): Promise<boolean> {
     try {
-      const finalized = await this.consumer.finalizeExhaustedRecovery({
-        repoId: admitted.repoId,
-        runId: admitted.runId
-      });
+      const finalized = await this.consumer.finalizeExhaustedRecovery(admitted);
       if (finalized === undefined) return false;
-      this.recordRepoWarning(admitted.repoId, RUNNER_RECOVERY_EXHAUSTED);
-      this.blockAdmission(admitted.repoId, admitted.runId);
-      // The block becomes durable before the admission is released, so no later
-      // pass of this or any other daemon can submit against the repository while
-      // the evidence is missing. The publication then happens after the release,
-      // so the record never shows this daemon still holding the ended run.
-      const store = this.supervisors.get(admitted.repoId);
-      if (store !== undefined) await this.flushAdmissionBlocks(admitted.repoId, store);
-      await this.releaseAdmission(admitted);
-      await this.publishSupervisor();
-      return true;
-    } catch {
-      return false;
+    } catch (error) {
+      if (error instanceof RepoReaderError && error.code !== "INTERNAL_ERROR") return false;
+      throw error;
     }
+    this.recordRepoWarning(admitted.repoId, RUNNER_RECOVERY_EXHAUSTED);
+    this.blockAdmission(admitted.repoId, admitted.runId);
+    const store = this.supervisors.get(admitted.repoId);
+    if (store !== undefined) await this.flushAdmissionBlocks(admitted.repoId, store);
+    await this.releaseAdmission(admitted);
+    await this.publishSupervisor();
+    return true;
   }
 
   /**
@@ -441,7 +433,7 @@ export class DelegationRunnerDaemon {
   private async seedAdmissionBlocks(): Promise<void> {
     if (this.supervisors.size === 0) return;
     await Promise.all([...this.supervisors].map(async ([repoId, store]) => {
-      const owner = await store.readOwnership().catch(() => undefined);
+      const owner = await store.readOwnership().catch(ignoreArtifactReadError);
       if (owner === undefined) return;
       this.blockedRunIds.set(repoId, new Set(owner.blocked_run_ids));
     }));
@@ -566,8 +558,13 @@ export class DelegationRunnerDaemon {
 
   /** Hold capacity until the token-bound lease release has settled. */
   private async releaseAdmission(admitted: AdmittedRun): Promise<void> {
-    await this.consumer.releaseOwned({ repoId: admitted.repoId, runId: admitted.runId }).catch(() => undefined);
-    this.admitted.delete(admitted.repoId);
+    try {
+      await this.consumer.releaseOwned(admitted);
+    } catch (error) {
+      if (!isRunnerLockLost(error)) throw error;
+    } finally {
+      this.admitted.delete(admitted.repoId);
+    }
   }
 
   /** Only the slot itself may refresh a lease while its consumer is in flight. */
@@ -628,7 +625,8 @@ export class DelegationRunnerDaemon {
     for (const repoId of startup.settings.repoIds) {
       try {
         supervisors.set(repoId, new DelegationSupervisorStore(startup.registry.get(repoId).root));
-      } catch {
+      } catch (error) {
+        if (!(error instanceof RepoReaderError && error.code === "UNKNOWN_REPO")) throw error;
         this.recordWarning(WARNING_SUPERVISOR_REPO_UNRESOLVED);
       }
     }
@@ -646,7 +644,7 @@ export class DelegationRunnerDaemon {
     if (this.supervisors.size === 0) return;
     const at = new Date().toISOString();
     await Promise.all([...this.supervisors].map(async ([repoId, store]) => {
-      const holder = await store.readOwnership().catch(() => undefined);
+      const holder = await store.readOwnership().catch(ignoreArtifactReadError);
       if (holder === undefined) {
         await this.publishRepo(repoId, store, at);
         return;
@@ -712,7 +710,7 @@ export class DelegationRunnerDaemon {
       // A contended, unavailable, or otherwise bounded failure is not proof
       // that ownership moved: keep it only while the record still names this
       // publisher, and otherwise fail closed for this repository.
-      const holder = await store.readPublisher().catch(() => undefined);
+      const holder = await store.readPublisher().catch(ignoreArtifactReadError);
       this.ownership.set(repoId, holder?.publisher_id === this.publisherId ? "owned" : "uncertain");
     }
   }
