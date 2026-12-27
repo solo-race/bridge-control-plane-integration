@@ -66,9 +66,16 @@ export class ThreadLifecycleService {
         return !!interaction && this.can_access_interaction(interaction);
       }
       if (type === "codex_interrupt_turn") {
-        // Queued operations and Pi sessions have no tracked Codex turn.
-        if (this.operation_only_target(args)) return true;
         const result = json_loads_dict(row.result_json);
+        if (args.operation_id) {
+          if (result.operationId && result.operationId !== args.operation_id) return false;
+          // A queued command may predate turn/start. Follow only that
+          // operation's own receipt, including its generation and grant.
+          const operation = this.operation_only_target(args);
+          const target = operation ? { turnId: operation.turn_id, threadId: operation.thread_id }
+            : this.resolve_interrupt_target(args);
+          return (!result.turnId || result.turnId === target.turnId) && (!result.threadId || result.threadId === target.threadId);
+        }
         const turn_id = optional_string(args.turn_id) ?? optional_string(result.turnId);
         const thread_id = optional_string(args.thread_id) ?? optional_string(result.threadId);
         if (!turn_id || !thread_id || (result.turnId && result.turnId !== turn_id)

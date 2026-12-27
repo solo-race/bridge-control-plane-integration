@@ -73,6 +73,29 @@ it("rechecks the interrupted attempt before returning either the command or its 
   await hidden(commandId);
 });
 
+it("keeps an operation-only interrupt visible when the turn arrives before the worker claims it", async () => {
+  const { service, worker, storage, config, other, poll, recent, hidden } = fixture();
+  const { operationId: operation_id } = worker.service.operations.codex_submit_task({
+    operation_type: "start_chat", project_id: "own", message: "leased before command pickup",
+  });
+  const { commandId } = await service.call(interrupt, { operation_id });
+  expect(await poll(commandId)).toMatchObject({ status: "queued" });
+  await worker.service.operations.run_operation(operation_id);
+  const receipt = storage.get_operation(operation_id)!;
+  expect(receipt.turn_id).toBeTruthy();
+  expect(await poll(commandId)).toMatchObject({ status: "queued" });
+  expect(await recent()).toContain(commandId);
+  await worker.process_worker_commands();
+  expect(await poll(commandId)).toMatchObject({
+    status: "completed", result: { interrupted: true, operationId: operation_id, turnId: receipt.turn_id },
+  });
+  storage.update_operation(operation_id, { app_server_generation: receipt.app_server_generation + 1 });
+  await hidden(commandId);
+  storage.update_operation(operation_id, { app_server_generation: receipt.app_server_generation });
+  config.bind_projects({ own: other });
+  await hidden(commandId);
+});
+
 it("authorizes a Pi interruption using the operation even before a turn is allocated", async () => {
   const { service, worker, storage, other, project, config, poll, hidden } = fixture();
   storage.create_operation({
