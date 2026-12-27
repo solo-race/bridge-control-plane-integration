@@ -8,7 +8,7 @@ import type { RootRegistry } from "../services/root-registry.js";
 import { SecretScanner } from "../services/secret-scanner.js";
 import { WritePolicy } from "../services/write-policy.js";
 import { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
-import { readSteeringRuntime } from "./steering-runtime.js";
+import { readSteeringRuntime, STEERING_WRITE_FAILED } from "./steering-runtime.js";
 import { matchesPlaneCwd } from "./control-plane-cwd.js";
 import { matchesBoundOperation, matchesSubmissionMode, statusBindingMismatch } from "./delegation-binding.js";
 
@@ -69,12 +69,16 @@ export async function steerCodexRun(
     throw rejected(`Control Plane operation binding does not match the selected ${backend} run.`);
   }
 
+  // Older runs and same-environment deployments need no private binding.
+  const routing = await readSteeringRuntime(registry, repoId, state.operation_id);
+  if (!routing && status.warnings.includes(STEERING_WRITE_FAILED)) {
+    throw rejected("The runner could not save its Plane steering binding. No steer was sent.");
+  }
   const adapter = new CodexControlPlaneAdapter({
     executablePath: controlPlane.executable,
     callTimeoutMs: controlPlane.call_timeout_ms,
     runner: requestedRunner,
-    // Older runs and same-environment deployments need no private binding.
-    routing: await readSteeringRuntime(registry, repoId, state.operation_id).catch(() => undefined),
+    routing,
     repository: { repoId, root: repo.root }
   });
   try {

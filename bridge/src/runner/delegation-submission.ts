@@ -23,7 +23,7 @@ import { codexRunPaths } from "../services/codex-run-paths.js";
 import { hasBoundReviewGate } from "../services/delegation-gate-service.js";
 import { indexedBaselineDrift } from "../services/codex-review-evidence.js";
 import type { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
-import { recordSteeringRuntime } from "./steering-runtime.js";
+import { recordSteeringRuntime, STEERING_WRITE_FAILED } from "./steering-runtime.js";
 import { runnerFor } from "./delegation-binding.js";
 import { controlPlaneObservation, type ControlPlaneOperation, type ControlPlaneRunner } from "./control-plane-contracts.js";
 import {
@@ -428,7 +428,18 @@ async function convergeLocalSubmission(
 ): Promise<SubmittedDelegationRun> {
   // Steering is optional: a private state directory unavailable to this account
   // must not turn an already accepted submission into a failed run.
-  await recordSteeringRuntime(consumer.registry, selected.repoId, operation.operationId).catch(() => undefined);
+  const store = new DelegationRunStore(selected.root);
+  try {
+    await recordSteeringRuntime(consumer.registry, selected.repoId, operation.operationId);
+  } catch (error) {
+    if (!(error instanceof Error && "syscall" in error)) throw error;
+    if (!status.warnings.includes(STEERING_WRITE_FAILED)) {
+      status = await store.writeStatus({
+        ...status, revision: status.revision + 1, updated_at: consumer.now().toISOString(),
+        warnings: [...status.warnings, STEERING_WRITE_FAILED]
+      });
+    }
+  }
   const observed = buildSubmittedObservation(selected, status, operation);
   if (status.status === "awaiting_input") {
     const mapped = await mapObservedOperation(consumer, observed, adapter);
@@ -440,7 +451,6 @@ async function convergeLocalSubmission(
     return await projectWaitingForUserInput(consumer, observed, adapter);
   }
 
-  const store = new DelegationRunStore(selected.root);
   let nextStatus = status;
   if (status.status === "claimed") {
     nextStatus = await store.writeStatus(buildRunningStatus(status, new Date().toISOString()));

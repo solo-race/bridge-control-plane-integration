@@ -24,6 +24,7 @@ test("only the matching operation can reuse the runner's private Plane selectors
   vi.stubEnv("CODEX_MCP_STATE_DB", db);
   vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", config);
   vi.stubEnv("CODEX_MCP_DEFAULT_MODEL", "not-a-routing-key");
+  expect(await readSteeringRuntime(registry, "repo", "op-1")).toBeUndefined();
   await recordSteeringRuntime(registry, "repo", "op-1");
   vi.stubEnv("CODEX_MCP_STATE_DB", undefined);
   vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", undefined);
@@ -44,4 +45,15 @@ test("only the matching operation can reuse the runner's private Plane selectors
   await recordSteeringRuntime(exposed, "repo", "op-3");
   expect(await readSteeringRuntime(exposed, "repo", "op-2")).toBeUndefined();
   expect(await readSteeringRuntime(registry, "repo", "op-2")).toBeDefined();
+
+  for (const content of [
+    "{private-data", "{}", '{"operationId":"op-2","routing":[]}',
+    '{"operationId":"op-2","routing":{"CODEX_MCP_STATE_DB":42}}'
+  ]) {
+    await writeFile(file, content);
+    await expect(readSteeringRuntime(registry, "repo", "op-2")).rejects.toMatchObject({ code: "RUNNER_CONFIG_INVALID" });
+  }
+  await rm(file);
+  await mkdir(file);
+  await expect(readSteeringRuntime(registry, "repo", "op-2")).rejects.toMatchObject({ code: "RUNNER_CONFIG_INVALID" });
 });

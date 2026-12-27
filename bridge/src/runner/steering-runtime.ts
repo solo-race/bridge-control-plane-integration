@@ -2,8 +2,10 @@ import { createHash } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 import { configExposureIssue } from "../config/store.js";
-import { atomicWriteFile } from "../runtime/fs-helpers.js";
+import { RepoReaderError } from "../runtime/errors.js";
+import { atomicWriteFile, isNotFoundError } from "../runtime/fs-helpers.js";
 import type { RootRegistry } from "../services/root-registry.js";
 
 // A separate HTTP/stdio Bridge does not inherit the runner service's environment.
@@ -13,7 +15,12 @@ export const PLANE_ROUTING_KEYS = [
   "CODEX_WORKSPACE_BRIDGE_CONFIG", "CODEX_CONTROL_PLANE_MCP_CONFIG", "CODEX_MCP_STATE_DB",
   "CODEX_HOME", "CODEX_MCP_PERMISSION_MODE", "CODEX_ALLOWED_ROOTS", "CODEX_PROJECTS_ROOT"
 ] as const;
-export type PlaneRouting = Partial<Record<typeof PLANE_ROUTING_KEYS[number], string>>;
+const BindingSchema = z.object({
+  operationId: z.string().min(1),
+  routing: z.partialRecord(z.enum(PLANE_ROUTING_KEYS), z.string())
+});
+export type PlaneRouting = z.infer<typeof BindingSchema>["routing"];
+export const STEERING_WRITE_FAILED = "RUNNER_STEERING_RUNTIME_WRITE_FAILED";
 
 async function routingPath(registry: RootRegistry, repoId: string) {
   if (!registry.configPath || !registry.delegationRunner?.enabled) return;
@@ -34,15 +41,14 @@ export async function recordSteeringRuntime(registry: RootRegistry, repoId: stri
 export async function readSteeringRuntime(
   registry: RootRegistry, repoId: string, operationId: string
 ): Promise<PlaneRouting | undefined> {
-  const path = await routingPath(registry, repoId);
-  if (!path) return;
-  const binding = JSON.parse(await readFile(path, "utf8"));
-  if (binding.operationId !== operationId) return;
-  const routing: PlaneRouting = {};
-  for (const key of PLANE_ROUTING_KEYS) {
-    const value = binding.routing[key];
-    if (value !== undefined && typeof value !== "string") return;
-    routing[key] = value;
+  let path: string | undefined;
+  try {
+    path = await routingPath(registry, repoId);
+    if (!path) return;
+    const binding = BindingSchema.parse(JSON.parse(await readFile(path, "utf8")));
+    if (binding.operationId === operationId) return binding.routing;
+  } catch (error) {
+    if (path && isNotFoundError(error)) return;
+    throw new RepoReaderError("RUNNER_CONFIG_INVALID", "The private Plane steering binding is invalid or unreadable.");
   }
-  return routing;
 }
