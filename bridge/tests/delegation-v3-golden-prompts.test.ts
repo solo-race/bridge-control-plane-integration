@@ -3,8 +3,7 @@ import { DelegationLineageV3Schema } from "../src/contracts/delegation-v3.contra
 import { auditDelegationTaskV3 } from "../src/services/delegation-v3-audit.js";
 import {
   buildDelegationProductBindingV3,
-  normalizeDelegationTaskV3,
-  normalizeDelegationTaskV3WithLineage
+  normalizeDelegationTaskV3
 } from "../src/services/delegation-v3-normalizer.js";
 import { renderDelegationPromptV3, type LegacyTemplate } from "../src/services/delegation-v3-renderer.js";
 import { effectiveForbiddenPatterns, sha256Text } from "../src/services/codex-task-policy.js";
@@ -117,13 +116,7 @@ describe("Delegation v3 golden prompt matrix", () => {
     const input = {
       ...productTaskInput("product_correction"),
       run_id: "2026-07-19T002000Z-lineage-child",
-      authorization_scope: ["src/**", "tests/**", "docs/**", "tools/**"],
-      lineage: {
-        kind: "scope_amendment" as const,
-        parent_run_id: parentRunId,
-        reason: "Add the exact area required by parent RESULT.json evidence.",
-        authorization_additions: ["tools/**"]
-      }
+      authorization_scope: ["src/**", "tests/**", "docs/**", "tools/**"]
     };
     const lineage = DelegationLineageV3Schema.parse({
       kind: "scope_amendment",
@@ -131,7 +124,7 @@ describe("Delegation v3 golden prompt matrix", () => {
       root_run_id: rootRunId,
       child_index: 1,
       max_children: 2,
-      reason: input.lineage.reason,
+      reason: "Add the exact area required by parent RESULT.json evidence.",
       parent_manifest_sha256: "b".repeat(64),
       root_manifest_sha256: "a".repeat(64),
       authorization_additions: ["tools/**"],
@@ -145,7 +138,7 @@ describe("Delegation v3 golden prompt matrix", () => {
         }]
       }
     });
-    const task = normalizeDelegationTaskV3WithLineage(input, lineage);
+    const task = { ...normalizeDelegationTaskV3(input), lineage };
     const binding = buildDelegationProductBindingV3(task, productSelection());
     const audit = auditDelegationTaskV3(task, binding, "advisory");
     const prompt = renderDelegationPromptV3({

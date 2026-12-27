@@ -1,4 +1,3 @@
-import { isRecord } from "../runtime/is-record.js";
 import { z } from "zod";
 import { AgentRunnerNameSchema, AgentRunnerRunIdSchema, CodexRunnerOptionsShape, PiRunnerModelOptionsShape } from "../delegation/artifact-contracts.js";
 import { ProductContextSnapshotSchema } from "./product-contract.contract.js";
@@ -603,11 +602,11 @@ export const DelegationWriteResultV3Schema = z.object({
   }).strict().optional()
 }).strict().superRefine(assertDelegationOutputAlignment);
 
-function assertDelegationToolTask(value: unknown, context: z.RefinementCtx): void {
-  const taskValue = isRecord(value)
-    ? Object.fromEntries(Object.entries(value).filter(([key]) => key !== "dry_run" && key !== "reason"))
-    : value;
-  const parsed = DelegationTaskV3InputSchema.safeParse(taskValue);
+function assertDelegationToolTask(value: Record<string, unknown>, context: z.RefinementCtx): void {
+  const task = { ...value };
+  delete task.dry_run;
+  delete task.reason;
+  const parsed = DelegationTaskV3InputSchema.safeParse(task);
   if (parsed.success) return;
   for (const issue of parsed.error.issues) {
     context.addIssue({
@@ -675,9 +674,6 @@ function assertTaskCollectionsUnique(value: TaskCollections, context: z.Refineme
   assertUniqueStrings(value.hard_constraints, context, ["hard_constraints"]);
   assertUniqueStrings(value.must_preserve, context, ["must_preserve"]);
   assertUniqueStrings(value.explicit_exclusions, context, ["explicit_exclusions"]);
-  if ("lineage" in value && value.lineage?.kind === "scope_amendment") {
-    assertUniqueStrings(value.lineage.authorization_additions, context, ["lineage", "authorization_additions"]);
-  }
   const technicalIds = value.technical_acceptance_criteria.flatMap((entry) => typeof entry === "string" || !entry.id ? [] : [entry.id]);
   assertUniqueStrings(technicalIds, context, ["technical_acceptance_criteria"]);
   if ("product_alignment" in value) {

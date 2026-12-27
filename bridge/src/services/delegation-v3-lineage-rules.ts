@@ -44,15 +44,6 @@ export function assertCanonicalEqual(actual: unknown, expected: unknown, message
   if (hashCanonical(actual) !== hashCanonical(expected)) throw lineageError(message);
 }
 
-export function patternCovers(parentPattern: string, childPattern: string): boolean {
-  if (parentPattern === childPattern) return true;
-  if (parentPattern.endsWith("/**")) {
-    const prefix = parentPattern.slice(0, -3).replace(/\/$/, "");
-    return childPattern === prefix || childPattern.startsWith(`${prefix}/`);
-  }
-  return false;
-}
-
 export function sameSet(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value) => right.includes(value));
 }

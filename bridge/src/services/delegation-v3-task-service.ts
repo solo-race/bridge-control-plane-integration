@@ -4,9 +4,6 @@ import { join } from "node:path";
 import {
   DelegationPreparedResultV3Schema,
   DelegationRunManifestV3Schema,
-  DelegationTaskV3InputSchema,
-  DelegationTaskV3ToolInputSchema,
-  DelegationTaskV3WriteToolInputSchema,
   DelegationWriteResultV3Schema,
   type DelegationProductBindingV3,
   type DelegationTaskV3,
@@ -69,20 +66,16 @@ export class DelegationV3TaskService {
     this.drift = new DelegationDriftService(root, sandbox);
   }
 
-  async prepare(rawInput: DelegationTaskV3ToolInput): Promise<z.infer<typeof DelegationPreparedResultV3Schema>> {
-    const input = DelegationTaskV3ToolInputSchema.parse(rawInput);
+  async prepare(input: DelegationTaskV3ToolInput): Promise<z.infer<typeof DelegationPreparedResultV3Schema>> {
     const resolved = await this.resolveTask(input);
     return DelegationPreparedResultV3Schema.parse(this.preparedResult(resolved));
   }
 
-  async write(rawInput: DelegationTaskV3WriteToolInput): Promise<z.infer<typeof DelegationWriteResultV3Schema>> {
-    const input = DelegationTaskV3WriteToolInputSchema.parse(rawInput);
-    const { dry_run: dryRunInput, reason, ...taskInput } = input;
-    const parsedTask = DelegationTaskV3ToolInputSchema.parse(taskInput);
-    const dryRun = dryRunInput ?? false;
-    const writeTask = () => this.writeTask(parsedTask, dryRun, reason);
-    if (!parsedTask.lineage) return writeTask();
-    const rootRunId = await this.lineage.rootRunIdForParent(parsedTask.repo_id, parsedTask.lineage.parent_run_id);
+  async write(input: DelegationTaskV3WriteToolInput): Promise<z.infer<typeof DelegationWriteResultV3Schema>> {
+    const { dry_run: dryRun = false, reason, ...taskInput } = input;
+    const writeTask = () => this.writeTask(taskInput, dryRun, reason);
+    if (!taskInput.lineage) return writeTask();
+    const rootRunId = await this.lineage.rootRunIdForParent(taskInput.repo_id, taskInput.lineage.parent_run_id);
     return withDelegationV3LineageLock(this.root, rootRunId, writeTask);
   }
 
@@ -212,7 +205,7 @@ export class DelegationV3TaskService {
       };
     }
 
-    const task = normalizeDelegationTaskV3(DelegationTaskV3InputSchema.parse({ ...input, run_id: runId }));
+    const task = normalizeDelegationTaskV3({ ...input, run_id: runId });
     const warnings: string[] = [];
     let productBinding: DelegationProductBindingV3;
     let mode: "advisory" | "enforce" = "advisory";

@@ -23,6 +23,7 @@ import * as legacyRenderer from "../src/legacy/codex-v2/renderer.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { prepareCodexTaskHandler, writeCodexTaskHandler } from "../src/tools/handlers/delegation.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
+import { RootRegistry } from "../src/services/root-registry.js";
 import { WritePolicy } from "../src/services/write-policy.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
 import { overspecifiedProductTaskInput, securityTaskInput } from "./fixtures/delegation-v3-fixtures.js";
@@ -122,6 +123,19 @@ function technicalTask() {
 }
 
 describe("DelegationV3TaskService", () => {
+  test("task tools reject invalid write controls and incompatible task fields before repo lookup", async () => {
+    const context = { registry: await RootRegistry.fromConfig({ repos: [] }) };
+    const input = { repo_id: "fixture", prompt: "Fix the build.", authorization_scope: ["src/**"] };
+    const invalid = { isError: true, structuredContent: { error: { code: "VALIDATION_ERROR" } } };
+    await expect(prepareCodexTaskHandler({ ...input, dry_run: true }, context)).resolves.toMatchObject(invalid);
+    for (const extra of [
+      { dry_run: "false" }, { reason: "bad\0reason" }, { assignment: "Conflicting request" },
+      { lineage: { kind: "corrective", parent_run_id: "2026-07-18T230000Z-parent", reason: "Fix", child_index: 2 } }
+    ]) {
+      await expect(writeCodexTaskHandler({ ...input, ...extra }, context)).resolves.toMatchObject(invalid);
+    }
+  });
+
   test("queues the original prompt and runner settings without product or acceptance forms", async () => {
     const { root } = await repoFixture(false);
     const service = taskService(root);
@@ -367,7 +381,7 @@ describe("DelegationV3TaskService", () => {
     const fixture = await repoFixture(true);
     const service = taskService(fixture.root);
 
-    const result = await service.write({ ...productTask(), dry_run: true });
+    const result = await service.write({ ...productTask(), dry_run: true, reason: "Check the handoff." });
 
     expect(result.dry_run).toBe(true);
     expect(result.written_paths).toEqual([]);

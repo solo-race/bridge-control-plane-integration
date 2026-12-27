@@ -312,6 +312,23 @@ describe("Delegation v3 contracts", () => {
     expect(delegationTaskSha256V3(first)).toBe(delegationTaskSha256V3(reordered));
   });
 
+  test("normalization never treats caller lineage as a server-resolved binding", () => {
+    expect(() => normalizeDelegationTaskV3({
+      ...technicalInput(),
+      lineage: { kind: "corrective", parent_run_id: "2026-07-18T230000Z-parent", reason: "Retry" }
+    })).toThrow("lineage must be resolved");
+    const duplicate = DelegationTaskV3InputSchema.safeParse({
+      ...technicalInput(),
+      lineage: {
+        kind: "scope_amendment", parent_run_id: "2026-07-18T230000Z-parent", reason: "Retry",
+        authorization_additions: ["docs/**", "docs/**"]
+      }
+    });
+    expect(duplicate.error?.issues).toEqual([
+      expect.objectContaining({ path: ["lineage", "authorization_additions"] })
+    ]);
+  });
+
   test("rejects duplicate explicit and normalized criterion ids", () => {
     const duplicateInput = productInput();
     duplicateInput.technical_acceptance_criteria = [

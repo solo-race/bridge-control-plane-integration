@@ -1,6 +1,7 @@
 import { CodexTaskInputSchema, CodexTaskWriteInputSchema, type CodexTask, type CodexTaskInput, type CodexTaskResult, type CodexTaskWrite, type CodexTaskWriteInput, type CodexTaskWriteResult } from "../../src/contracts/codex-task.contract.js";
 import { FileWriter } from "../../src/services/file-writer.js";
 import { GitService } from "../../src/services/git-service.js";
+import { globCovers } from "../../src/services/glob-service.js";
 import { PathSandbox } from "../../src/services/path-sandbox.js";
 import { codexRunPaths, createCodexRunId } from "../../src/services/codex-run-paths.js";
 import {
@@ -199,19 +200,10 @@ function assertCorrectiveScope(
   parent: CodexRunManifestV2,
   allowedPaths: readonly string[]
 ): void {
-  const invalidAllowed = allowedPaths.filter((child) => !parent.allowed_paths.some((parentPattern) => patternCovers(parentPattern, child)));
+  const invalidAllowed = allowedPaths.filter((child) => !parent.allowed_paths.some((parentPattern) => globCovers(parentPattern, child)));
   if (invalidAllowed.length > 0) {
     throw lineageError("Corrective child scope must preserve or narrow the parent allowed paths.", { paths: invalidAllowed });
   }
-}
-
-function patternCovers(parentPattern: string, childPattern: string): boolean {
-  if (parentPattern === childPattern) return true;
-  if (parentPattern.endsWith("/**")) {
-    const prefix = parentPattern.slice(0, -3).replace(/\/$/, "");
-    return childPattern.startsWith(`${prefix}/`);
-  }
-  return false;
 }
 
 function lineageError(message: string, diagnostics: Record<string, unknown> = {}): RepoReaderError {

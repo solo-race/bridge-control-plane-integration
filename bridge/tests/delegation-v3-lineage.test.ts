@@ -93,6 +93,26 @@ describe("Delegation v3 lineage", () => {
     });
   });
 
+  test("narrows each corrective glob against a single parent pattern and identifies uncovered paths", async () => {
+    const { root } = await lineageFixture();
+    const service = taskService(root);
+    const parent = await service.write(rootTask({ authorization_scope: ["src/**/*.ts", "**/*.md", "tests/*"] }));
+    await writeV3Result(root, parent.run_id, { status: "blocked" });
+    const review = await reviewService(root).review({ repo_id: "fixture", run_id: parent.run_id });
+    const payload = childPayload(review.next_tool_payloads?.repo_write_codex_task);
+    const narrowed = ["src/app.ts", "src/ui/*.test.ts", "docs/*.md", "tests/*.js"];
+    const uncovered = ["src/app.js", "docs/*", "tests/**/*.js"];
+    await expect(service.write({
+      ...payload, run_id: CHILD_ONE_ID, authorization_scope: [...narrowed, ...uncovered]
+    })).rejects.toMatchObject({
+      code: "RUNNER_POLICY_BLOCKED",
+      message: expect.stringContaining("matching file"),
+      diagnostics: { paths: uncovered }
+    });
+    const child = await service.write({ ...payload, run_id: CHILD_ONE_ID, authorization_scope: narrowed });
+    expect((await readV3Manifest(root, child.manifest_path)).authorization.effective_scope).toEqual(narrowed);
+  });
+
   test.each(["PROMPT.md", "RESULT.json"])("rejects an unsafe parent %s without treating it as missing", async (name) => {
     const { root } = await lineageFixture();
     const service = taskService(root);

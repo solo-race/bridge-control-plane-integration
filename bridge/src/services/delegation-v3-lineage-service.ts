@@ -12,13 +12,13 @@ import {
   type DelegationResultV3,
   type DelegationRunManifestV3,
   type DelegationTaskV3,
-  type DelegationTaskV3Input,
   type DelegationTaskV3ToolInput,
   type DelegationTaskV3ToolOutput
 } from "../contracts/delegation-v3.contract.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { parseCodexRunManifest } from "./codex-run-manifest.js";
 import { GitService } from "./git-service.js";
+import { globCovers } from "./glob-service.js";
 import { readDelegationHeadEvidence } from "./delegation-v3-commits.js";
 import { correlateCodexReviewPaths, readReviewPathStates } from "./codex-review-evidence.js";
 import { evaluateCodexRunIntegrity } from "./codex-run-integrity.js";
@@ -26,7 +26,6 @@ import { codexRunPaths } from "./codex-run-paths.js";
 import {
   delegationManifestSha256V3,
   normalizeDelegationTaskV3,
-  normalizeDelegationTaskV3WithLineage,
   parseDelegationResultV3
 } from "./delegation-v3-normalizer.js";
 import type { PathSandbox } from "./path-sandbox.js";
@@ -38,7 +37,6 @@ import {
   assertPreservedStrings,
   childTitle,
   lineageError,
-  patternCovers,
   productCorrectionAssignment,
   sameSet
 } from "./delegation-v3-lineage-rules.js";
@@ -125,7 +123,7 @@ export class DelegationV3LineageService {
     input: DelegationTaskV3ToolInput,
     runId: string
   ): Promise<ResolvedDelegationV3Child> {
-    const lineageInput = input.lineage;
+    const { lineage: lineageInput, ...taskInput } = input;
     if (!lineageInput) throw lineageError("Delegation v3 child resolution requires lineage input.");
     if (runId === lineageInput.parent_run_id) throw lineageError("A child run id must differ from its parent run id.");
     await this.assertChildRunIdAvailable(runId);
@@ -150,15 +148,11 @@ export class DelegationV3LineageService {
     }
 
     // Inherit the bound prompt locally instead of echoing it through review payloads.
-    const inheritedInput = root.task.task_kind === "prompt" && input.prompt === undefined
-      ? { ...input, prompt: root.task.prompt }
-      : input;
-    const baseInput = { ...inheritedInput };
-    delete baseInput.lineage;
     const candidate = normalizeDelegationTaskV3({
-      ...baseInput,
+      ...taskInput,
+      ...(root.task.task_kind === "prompt" && input.prompt === undefined ? { prompt: root.task.prompt } : {}),
       run_id: runId
-    } as DelegationTaskV3Input);
+    });
     this.assertInheritedRootContracts(root, candidate);
     this.assertParentPreservation(parent, candidate);
 
@@ -170,13 +164,8 @@ export class DelegationV3LineageService {
       childrenCreated + 1,
       receipt
     );
-    const task = normalizeDelegationTaskV3WithLineage(
-      { ...inheritedInput, run_id: runId } as DelegationTaskV3Input,
-      lineage
-    );
-
     return {
-      task,
+      task: { ...candidate, lineage },
       productBinding: root.product_binding,
       reviewRequirement: root.review_requirement,
       governanceMode: root.delegation_audit.mode,
@@ -309,12 +298,14 @@ export class DelegationV3LineageService {
 
     if (input.kind === "corrective") {
       const invalid = candidate.authorization_scope.filter((pattern) =>
-        !parent.authorization.effective_scope.some((parentPattern) => patternCovers(parentPattern, pattern))
+        !parent.authorization.effective_scope.some((parentPattern) => globCovers(parentPattern, pattern))
       );
       if (invalid.length > 0) {
-        throw lineageError("Corrective child authorization must preserve or narrow the parent effective authorization.", {
-          paths: invalid
-        });
+        throw lineageError(
+          "Corrective child authorization must preserve or narrow the parent effective authorization. "
+          + "Use the same pattern, a matching file, or narrow * within segments and at most one whole ** segment to literal directories.",
+          { paths: invalid }
+        );
       }
       return DelegationLineageV3Schema.parse({ kind: "corrective", ...shared });
     }
