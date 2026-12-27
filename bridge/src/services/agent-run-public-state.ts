@@ -28,6 +28,13 @@ export function sanitizeAgentRunStatus(status: AgentRunnerStatus, warnings: stri
   if (statusFieldsChanged(status, safeFields)) warnings.push("AGENT_RUN_STATUS_FIELDS_SANITIZED");
   return AgentRunnerStatusSchema.parse({
     ...status,
+    ...(status.execution ? {
+      execution: {
+        ...status.execution,
+        report: sanitizeScalar(status.execution.report, 16_384),
+        artifacts: status.execution.artifacts.filter(({ path }) => isSafeRepoPath(path))
+      }
+    } : {}),
     started_at: safeFields.started_at,
     updated_at: safeFields.updated_at,
     completed_at: safeFields.completed_at,
@@ -97,6 +104,7 @@ function statusFieldsChanged(
 function isSafeRepoPath(value: string): boolean {
   return value.length > 0
     && value.length <= 512
+    && redactSensitiveText(value) === value
     && !value.startsWith("/")
     && !/^[A-Za-z]:[\\/]/.test(value)
     && !value.includes("\\")

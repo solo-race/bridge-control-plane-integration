@@ -3,7 +3,7 @@ import { DelegationRunStore } from "../delegation/run-store.js";
 import { reanchorAttemptRuntime } from "../delegation/runtime-accounting.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import type { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
-import { readPiStoppedGitEvidence } from "./git-evidence-finalizer.js";
+import { terminalEvidence } from "./git-evidence-finalizer.js";
 import type { ConsumerSession } from "./delegation-session.js";
 import type {
   ClaimedDelegationRun,
@@ -164,8 +164,9 @@ async function mapObservedLifecycle(
   statusValue: LifecycleStatusValue,
   eventType: LifecycleEventType
 ): Promise<SubmittedDelegationRun> {
-  const evidence = observed.operation.runner === "pi_rpc"
-    ? await readPiStoppedGitEvidence(observed.root, observed.run)
+  const observedMode = observed.run.manifest.schema_version === 3 && observed.run.manifest.result_mode;
+  const evidence = observedMode || observed.operation.runner === "pi_rpc"
+    ? await terminalEvidence(observed)
     : undefined;
   if (evidence !== undefined) await consumer.refreshOwnedLease(observed);
   const status = await applyLifecycleStatus(
@@ -189,7 +190,7 @@ export async function applyLifecycleStatus(
   subject: LifecycleSubject,
   statusValue: LifecycleStatusValue,
   eventType: LifecycleEventType,
-  evidence?: Awaited<ReturnType<typeof readPiStoppedGitEvidence>>
+  evidence?: Awaited<ReturnType<typeof terminalEvidence>>
 ): Promise<AgentRunnerStatus> {
   const store = new DelegationRunStore(subject.root);
   if (TERMINAL_RUNNER_STATUSES.has(subject.status.status)) return subject.status;

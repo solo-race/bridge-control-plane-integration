@@ -97,6 +97,7 @@ test.for([
   expect((await plane.readCalls()).some(({ name }) => name === "codex_interrupt_turn")).toBe(false);
   const stopped = await consumer.pollSubmitted(candidate);
   expect(stopped.status.status).toBe("canceled");
+  expect(stopped.status.execution).toMatchObject({ outcome: "canceled", tests: "not_observed" });
   expect(await cancel()).toMatchObject({ status: "canceled", cancel_state: "already_terminal" });
   expect((await plane.readCalls()).filter(({ name }) => name === "codex_interrupt_turn")).toEqual([
     { name: "codex_interrupt_turn", args: { operation_id: "operation-1" } }

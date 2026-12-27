@@ -8,6 +8,9 @@ import {
 import { RepoReaderError } from "../runtime/errors.js";
 import { correlateCodexReviewPaths, readReviewPathStates } from "../services/codex-review-evidence.js";
 import { GitService } from "../services/git-service.js";
+import type { SubmittedDelegationRun } from "./delegation-consumer-types.js";
+import { recordObservedExecution } from "./observed-execution.js";
+import { ResultFinalizer } from "./result-finalizer.js";
 import type { ResultFinalizationDecision } from "./status-mapper.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 
@@ -42,16 +45,58 @@ const RESULT_DETECTED_SUMMARY = "Delegation v3 RESULT.json was detected and vali
 const COMPLETED_SUMMARY = "Delegation v3 RESULT.json and Git evidence were verified.";
 const AGENT_BLOCKED_SUMMARY = "Delegation v3 RESULT.json reports blocked work.";
 
-export async function readPiStoppedGitEvidence(root: string, run: DelegationRunRecord): Promise<{
-  fields: ReturnType<typeof gitStatusFields>;
-  warnings: string[];
-}> {
+export async function terminalEvidence({ root, run, operation }: SubmittedDelegationRun) {
   assertV3Run(run);
-  const evidence = await captureGitEvidence(root, run, [], false);
+  const observed = run.manifest.result_mode === "runner_observed";
+  const git = await captureGitEvidence(root, run, [], observed);
+  const fields = gitStatusFields(run, git, observed);
+  const warnings = gitEvidenceWarnings(git.gateReasons);
+  if (!observed) return { fields, warnings };
+  const { execution, warnings: recorded } = await recordObservedExecution(
+    root, run, operation, git.status ? git.scope.newly_observed_paths : undefined
+  );
+  if (fields.changed_paths && fields.changed_paths.length < git.scope.newly_observed_paths.length) {
+    warnings.push("AGENT_RUN_STATUS_PATHS_TRUNCATED");
+  }
   return {
-    fields: gitStatusFields(run, evidence, false),
-    warnings: gitEvidenceWarnings(evidence.gateReasons)
+    fields: { ...fields, execution, result_found: execution.result_sha256 !== null },
+    warnings: [...warnings, ...recorded],
+    blocked: git.gateReasons.length > 0 || execution.outcome !== "completed"
   };
+}
+
+/** Old queued prompts retain their original completion protocol. */
+export async function finalizeCompleted(subject: SubmittedDelegationRun): Promise<AgentRunnerStatus> {
+  const { root, run } = subject;
+  assertV3Run(run);
+  if (!run.manifest.result_mode) {
+    const decision = await new ResultFinalizer(root).finalize(run);
+    return persistFinalizationDecision({ root, run, decision });
+  }
+  const store = new DelegationRunStore(root);
+  const current = await store.readStatus(run.run_id);
+  assertRunningStatus(run, current);
+  const evidence = await terminalEvidence(subject);
+  const status = evidence.blocked ? "blocked_verification" : "completed";
+  const timestamp = new Date().toISOString();
+  const result = await store.writeStatus({
+    ...current,
+    status,
+    ...evidence.fields,
+    revision: current.revision + 1,
+    updated_at: timestamp,
+    completed_at: timestamp,
+    warnings: [...new Set([...current.warnings, ...evidence.warnings])]
+  });
+  const event = { repo_id: run.repo_id, run_id: run.run_id, timestamp };
+  if (result.result_found) {
+    await store.appendEvent({ ...event, event_type: "result_detected", summary: "Runner recorded an execution receipt." });
+  }
+  await store.appendEvent({
+    ...event, event_type: evidence.blocked ? "adapter_event" : "completed",
+    summary: evidence.blocked ? "Runner verification blocked. Inspect execution and Git evidence." : "Runner execution completed."
+  });
+  return result;
 }
 
 export async function persistFinalizationDecision(
@@ -179,7 +224,9 @@ async function persistTerminal(input: PersistTerminalInput): Promise<AgentRunner
 function gitStatusFields(run: DelegationV3RunRecord, evidence: GitEvidence | undefined, allowAttribution: boolean) {
   if (!evidence?.status || evidence.worktreeFingerprint === undefined) return {};
   const baseline = run.manifest.baseline;
-  const changedPaths = run.runner.requested_runner === "pi_rpc"
+  const changedPaths = run.manifest.result_mode
+    ? boundedStatusPaths(evidence.scope.newly_observed_paths)
+    : run.runner.requested_runner === "pi_rpc"
     ? evidence.gateReasons.includes("baseline_head_mismatch") ? [] : evidence.scope.newly_observed_paths
     : allowAttribution ? evidence.scope.attributed_paths : [];
   return {
@@ -189,6 +236,17 @@ function gitStatusFields(run: DelegationV3RunRecord, evidence: GitEvidence | und
     worktree_fingerprint_after: evidence.worktreeFingerprint,
     changed_paths: changedPaths
   };
+}
+
+// Leave room for the report, command receipts, and artifact hashes in the
+// 256 KiB status record. Review always uses the complete observed path set.
+function boundedStatusPaths(paths: string[]): string[] {
+  let bytes = 0;
+  const end = paths.findIndex((path) => {
+    bytes += Buffer.byteLength(JSON.stringify(path)) + 6;
+    return bytes > 48 * 1024;
+  });
+  return end < 0 ? paths : paths.slice(0, end);
 }
 
 async function captureGitEvidence(
@@ -210,14 +268,20 @@ async function captureGitEvidence(
       .concat(committedPaths ?? []);
     const currentPathStates = enforceGate || run.runner.requested_runner === "pi_rpc"
       ? await readReviewPathStates(git, run.manifest, currentPaths, claimedPaths) : undefined;
-    const scope = correlateCodexReviewPaths({
+    const input = {
       runId: run.run_id,
       manifest: run.manifest,
       currentPaths,
       committedPaths,
       claimedPaths,
       currentPathStates
-    });
+    };
+    const observed = correlateCodexReviewPaths(input);
+    // For runner-owned receipts, observed paths are the only claims. Retain
+    // ambiguity checks for committed paths overlapping an unchanged baseline.
+    const scope = run.manifest.result_mode
+      ? correlateCodexReviewPaths({ ...input, claimedPaths: observed.newly_observed_paths })
+      : observed;
     const gateReasons = enforceGate ? gitGateReasons(scope) : [];
     if (committedPaths === undefined) gateReasons.push("baseline_head_mismatch");
     return { status, worktreeFingerprint, scope, gateReasons };

@@ -174,6 +174,35 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
         return toolSuccess(malformed);
       }
       const operation = operations.get(args.operation_id) || operationFromCallLog(args.operation_id);
+      if (scenario.startsWith("execution-")) {
+        const failed = scenario === "execution-failed";
+        const red = scenario === "execution-red";
+        const status = operationWithStatus({
+          ...operation, threadId: operation.threadId ?? "thread-1", turnId: "turn-1"
+        }, failed ? "failed" : "completed");
+        return toolSuccess({
+          ...status,
+          executionObservation: {
+            state: "terminal", process: { state: "exited", exitCode: failed ? 12 : 0 }
+          },
+          reconciliationState: { trustedTerminal: scenario !== "execution-untrusted" },
+          sessionResult: { produced: !failed, source: failed ? null : "assistant" },
+          executionEvidence: {
+            truncated: scenario === "execution-truncated",
+            actions: [
+              { kind: "write", test: null, outcome: "succeeded", durationMs: 10, exitCode: null, observedAt: new Date().toISOString() },
+              {
+                kind: "command", test: "pnpm test", outcome: red ? "failed" : "succeeded", exitCode: red ? 1 : 0,
+                durationMs: 120, observedAt: new Date().toISOString(), rawArgs: "private command line"
+              }
+            ]
+          },
+          finalReport: {
+            text: "已完成。测试通过。 token=fixture_unsafe_secret", truncated: false,
+            threadId: status.threadId, turnId: scenario === "execution-foreign" ? "other" : status.turnId
+          }
+        });
+      }
       if (scenario === "observation-progress") {
         const poll = countCalls(name);
         if (poll === 3) return toolError("CODEX_STATE_BUSY", "State DB is busy.", true);

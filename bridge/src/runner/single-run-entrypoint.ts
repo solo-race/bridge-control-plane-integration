@@ -6,8 +6,7 @@ import { publicAgentRunObservation } from "../services/agent-run-observation.js"
 import { DelegationConsumer } from "./delegation-consumer.js";
 import type { DelegationPollStopReason, DelegationSubmissionResult } from "./delegation-consumer-types.js";
 import { controlPlaneObservation, type ControlPlaneOperation } from "./control-plane-contracts.js";
-import { persistFinalizationDecision } from "./git-evidence-finalizer.js";
-import { ResultFinalizer } from "./result-finalizer.js";
+import { finalizeCompleted } from "./git-evidence-finalizer.js";
 import { RepoReaderError } from "../runtime/errors.js";
 
 export type SingleRunOptions = {
@@ -93,12 +92,7 @@ export async function runSingleDelegation(options: SingleRunOptions, registry?: 
     }
 
     if (submitted.recoveryStopReason === "completed_observed") {
-      const decision = await new ResultFinalizer(submitted.root).finalize(submitted.run);
-      const finalizedStatus = await persistFinalizationDecision({
-        root: submitted.root,
-        run: submitted.run,
-        decision
-      });
+      const finalizedStatus = await finalizeCompleted(submitted);
       return {
         repoId: submitted.repoId,
         runId: submitted.runId,
@@ -137,12 +131,7 @@ export async function runSingleDelegation(options: SingleRunOptions, registry?: 
     let status = result.status.status;
 
     if (result.stopReason === "completed_observed") {
-      const decision = await new ResultFinalizer(result.root).finalize(result.run);
-      const finalizedStatus = await persistFinalizationDecision({
-        root: result.root,
-        run: result.run,
-        decision
-      });
+      const finalizedStatus = await finalizeCompleted(result);
       status = finalizedStatus.status;
     }
 

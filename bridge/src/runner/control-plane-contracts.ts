@@ -162,7 +162,7 @@ export const ControlPlaneExecutionEvidenceSchema = z.object({
   actions: z.array(z.object({
     kind: z.enum(["command", "read", "write", "search", "image", "agent", "tool"]),
     outcome: z.enum(["succeeded", "failed", "unknown"]),
-    test: z.string().max(64).regex(/^[a-z0-9 -]+$/).nullable(),
+    test: z.string().max(64).regex(/^[a-z0-9 -]+$/).refine((value) => findSecretValues(value).length === 0).nullable(),
     exitCode: z.number().int().nullable(),
     durationMs: z.number().int().nonnegative().nullable(),
     observedAt: z.string().max(64).datetime({ offset: true })

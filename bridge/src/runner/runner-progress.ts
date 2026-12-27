@@ -1,11 +1,9 @@
 import type { AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { CANCEL_UNRESOLVED_WARNING } from "../delegation/cancel-intent-store.js";
 import { RUNNER_RECOVERY_GUIDANCE_REJECTED } from "../delegation/recovery-policy.js";
-import type { DelegationRunRecord } from "../delegation/run-store.js";
 import type { DelegationConsumer } from "./delegation-consumer.js";
 import type { DiscoveredRunKind } from "./runner-discovery.js";
-import { persistFinalizationDecision } from "./git-evidence-finalizer.js";
-import { ResultFinalizer } from "./result-finalizer.js";
+import { finalizeCompleted } from "./git-evidence-finalizer.js";
 
 /**
  * Bounded codes a progressed run hands to the daemon's warning channel. A code
@@ -122,12 +120,6 @@ export async function progressAdmittedRun(
     return { kind: "stopped" };
   }
 
-  const finalizeCompleted = async (root: string, run: DelegationRunRecord): Promise<RunProgressOutcome> => {
-    const decision = await new ResultFinalizer(root).finalize(run);
-    const finalized = await persistFinalizationDecision({ root, run, decision });
-    return { kind: "terminal", status: finalized.status };
-  };
-
   let submitted;
   if (existingStatus === undefined || existingStatus.status === "pending") {
     await consumer.claim(input);
@@ -146,7 +138,7 @@ export async function progressAdmittedRun(
   passedWarnings = passThroughWarnings(submitted.warnings);
 
   if (submitted.recoveryStopReason === "completed_observed") {
-    return outcome(await finalizeCompleted(submitted.root, submitted.run));
+    return outcome({ kind: "terminal", status: (await finalizeCompleted(submitted)).status });
   }
   if (submitted.recoveryStopReason === "failed" || submitted.recoveryStopReason === "canceled") {
     return outcome({ kind: "terminal", status: submitted.status.status });
@@ -162,7 +154,7 @@ export async function progressAdmittedRun(
   passedWarnings = mergeWarnings(passedWarnings, passThroughWarnings(result.warnings));
   switch (result.stopReason) {
     case "completed_observed":
-      return outcome(await finalizeCompleted(result.root, result.run));
+      return outcome({ kind: "terminal", status: (await finalizeCompleted(result)).status });
     case "awaiting_input":
       return outcome({ kind: "parked", status: "awaiting_input" });
     case "failed":

@@ -1,0 +1,145 @@
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, test } from "vitest";
+import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
+import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { finalizeCompleted } from "../src/runner/git-evidence-finalizer.js";
+import { runSingleDelegation } from "../src/runner/single-run-entrypoint.js";
+import { AgentRunsService } from "../src/services/agent-runs-service.js";
+import { sha256Text } from "../src/services/codex-task-policy.js";
+import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
+import { PathSandbox } from "../src/services/path-sandbox.js";
+import { RootRegistry } from "../src/services/root-registry.js";
+import { WritePolicy } from "../src/services/write-policy.js";
+import { createFakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
+
+const dirs: string[] = [];
+afterEach(async () => {
+  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+async function setup(scenario: string, runner: "pi_rpc" | "codex_app_server" = "codex_app_server") {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "runner-receipt-")));
+  dirs.push(directory);
+  const root = join(directory, "repo");
+  await mkdir(join(root, "src"), { recursive: true });
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" });
+  const write = (path: string, text: string) => writeFile(join(root, path), text);
+  const read = (path: string) => readFile(join(root, path), "utf8");
+  git("init");
+  await write("src/app.ts", "initial\n");
+  git("add", ".");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "initial");
+  await write("src/old.ts", "untouched dirty file\n");
+  await write("src/app.ts", "already dirty\n");
+  const plane = await createFakeControlPlane({
+    directory, scenario, statusSequence: ["completed"], recommendedPollAfterSeconds: 0,
+    piProject: runner === "pi_rpc" ? { id: "mock-pi", cwd: root } : undefined
+  });
+  const writes = { enabled: true, allowed_globs: [".chatgpt/codex-runs/**"] };
+  const registry = await RootRegistry.fromConfig({
+    repos: [{ repo_id: "fixture", display_name: "Fixture", root, pi_project_id: "mock-pi", writes }],
+    delegation_runner: { enabled: true, repos: ["fixture"], control_plane: { executable: plane.executablePath } }
+  });
+  const sandbox = new PathSandbox(root);
+  const task = await new DelegationV3TaskService(root, sandbox, new WritePolicy(writes)).write({
+    repo_id: "fixture", prompt: "请修改项目，然后用自然语言报告。", authorization_scope: ["src/**"],
+    runner: { mode: "queued", requested_runner: runner }
+  });
+  const runId = task.run_id;
+  const paths = runPaths(runId);
+  const input = { repo_id: task.repo_id, run_id: runId };
+  const run = async (afterSubmit?: () => Promise<void>) => {
+    if (afterSubmit) {
+      const consumer = new DelegationConsumer({ registry, controlPlane: { executablePath: plane.executablePath } });
+      const selection = { repoId: input.repo_id, runId };
+      try {
+        await consumer.claim(selection);
+        await consumer.submitClaimed(selection);
+        await afterSubmit();
+        const observed = await consumer.pollSubmitted(selection);
+        expect(observed.stopReason).toBe("completed_observed");
+        return await finalizeCompleted(observed);
+      } finally {
+        await consumer.close();
+      }
+    }
+    await runSingleDelegation({
+      configPath: "", repoId: task.repo_id, runId, executablePath: plane.executablePath
+    }, registry);
+    return (await new DelegationRunStore(root).readStatus(runId))!;
+  };
+  return { root, sandbox, input, git, write, read, run, paths };
+}
+
+test.for(["pi_rpc", "codex_app_server"] as const)("records %s completion from observation, not model JSON", { timeout: 30_000 }, async (runner) => {
+  const fixture = await setup("execution-ok", runner);
+  const { root, sandbox, paths, git, read, write, run } = fixture;
+  const status = await run(async () => {
+    await write("src/app.ts", "staged content\n");
+    git("add", "src/app.ts");
+    await write("src/app.ts", "working tree\n");
+    await write("src/new.ts", "new artifact\n");
+    if (runner === "pi_rpc") await write(paths.result_json_path, "bogus agent JSON");
+  });
+  const result = await read(paths.result_json_path);
+  const diff = await read(paths.run_dir + "/runner.diff.json");
+  expect(status).toMatchObject({
+    status: "completed", result_found: true, changed_paths: ["src/app.ts", "src/new.ts"],
+    validation: { status: "missing" }, commit: { attempted: false, allowed: false },
+    execution: {
+      outcome: "completed", process_exit_code: 0, tests: "passed",
+      session_result: { produced: true, source: "assistant" },
+      artifacts: [
+        { path: "src/app.ts", sha256: sha256Text("working tree\n") },
+        { path: "src/new.ts", sha256: sha256Text("new artifact\n") }
+      ],
+      git_diff: { sha256: sha256Text(diff), truncated: false, changed_count: 2 },
+      result_sha256: sha256Text(result),
+      report: expect.stringContaining("已完成。")
+    }
+  });
+  expect(JSON.parse(diff)).toMatchObject({
+    worktree: expect.stringContaining("+working tree"), index: expect.stringContaining("+staged content")
+  });
+  await expect(sandbox.resolve(paths.run_dir + "/runner.diff.json")).rejects.toMatchObject({ code: "INTERNAL_ARTIFACT_BLOCKED" });
+  expect(JSON.parse(result)).toMatchObject({
+    summary: status.execution!.report, changed_files: status.changed_paths,
+    tests: ["pnpm test: succeeded (exit 0)"], connected_changes: []
+  });
+  const detail = await new AgentRunsService(root, sandbox).read(fixture.input);
+  expect(detail.run?.status?.execution).toEqual(status.execution);
+  expect(JSON.stringify([detail, status, result])).not.toMatch(/fixture_unsafe_secret|private command line|bogus agent/);
+  expect(await run()).toEqual(status);
+});
+
+test.for([
+  ["execution-red", "completed", "completed", "failed"],
+  ["execution-truncated", "completed", "completed", "unknown"],
+  ["execution-untrusted", "blocked_verification", "unknown", "passed"],
+  ["execution-failed", "failed", "failed", "passed"],
+  ["execution-foreign", "completed", "completed", "passed"],
+  ["valid", "completed", "completed", "not_observed"]
+])("separates execution, tests and report identity: %s", { timeout: 30_000 }, async ([scenario, status, outcome, tests]) => {
+  const { run } = await setup(scenario!);
+  const terminal = await run();
+  expect(terminal).toMatchObject({ status, execution: { outcome, tests }, commit: { allowed: false } });
+  if (scenario === "execution-foreign" || scenario === "valid") expect(terminal.execution!.report).toBeNull();
+  if (scenario === "execution-failed") expect(terminal.execution!.process_exit_code).toBe(12);
+});
+
+test("keeps scope failures separate and excludes sensitive and unauthorized content from saved patches", async () => {
+  const { write, read, paths, run } = await setup("execution-ok");
+  const status = await run(async () => {
+    await write("outside.txt", "out of scope\n");
+    await write("src/app.ts", "token=secret_value_goes_here\n");
+  });
+  expect(status).toMatchObject({
+    status: "blocked_verification",
+    execution: { outcome: "completed", git_diff: { truncated: true, changed_count: 2 } }
+  });
+  expect(status.warnings).toContain("CODEX_SCOPE_OUT_OF_SCOPE_PATHS");
+  expect(await read(paths.run_dir + "/runner.diff.json")).not.toMatch(/secret_value_goes_here|outside.txt|out of scope/);
+}, 30_000);

@@ -1,5 +1,11 @@
 import { z } from "zod";
-import { ControlPlaneObservationSchema, ControlPlaneOperationStatusValueSchema, ControlPlaneRunnerSchema } from "../runner/control-plane-contracts.js";
+import {
+  ControlPlaneExecutionEvidenceSchema,
+  ControlPlaneObservationSchema,
+  ControlPlaneOperationStatusValueSchema,
+  ControlPlaneRunnerSchema,
+  ControlPlaneSessionResultSchema
+} from "../runner/control-plane-contracts.js";
 
 export const AGENT_RUNNER_RUNS_DIR = ".chatgpt/codex-runs";
 
@@ -129,6 +135,32 @@ export const LegacyAgentRunnerStatusV1Schema = z.object({
   warnings: z.array(z.string()).default([])
 }).strict();
 
+const DigestSchema = z.string().regex(/^[a-f0-9]{64}$/);
+
+// A turn ending is independent of what was tested, the human decision and
+// the repository's commit gate. Never infer one of these from another.
+export const RunnerExecutionSchema = z.object({
+  operation_status: ControlPlaneOperationStatusValueSchema,
+  outcome: z.enum(["completed", "failed", "canceled", "unknown"]),
+  process_exit_code: z.number().int().nullable(),
+  session_result: ControlPlaneSessionResultSchema.nullable(),
+  evidence: ControlPlaneExecutionEvidenceSchema.nullable(),
+  tests: z.enum(["not_observed", "unknown", "passed", "failed"]),
+  report: z.string().max(16_384).nullable(),
+  report_truncated: z.boolean(),
+  result_sha256: DigestSchema.nullable(),
+  git_diff: z.object({
+    sha256: DigestSchema,
+    truncated: z.boolean(),
+    changed_count: z.number().int().nonnegative()
+  }).strict().nullable(),
+  artifacts: z.array(z.object({
+    path: z.string().min(1).max(512),
+    sha256: DigestSchema
+  }).strict()).max(100)
+}).strict();
+export type RunnerExecution = z.infer<typeof RunnerExecutionSchema>;
+
 export const AgentRunnerStatusSchema = z.object({
   schema_version: z.literal(2).default(2),
   manifest_version: z.union([z.literal(1), z.literal(2), z.literal(3)]),
@@ -145,6 +177,7 @@ export const AgentRunnerStatusSchema = z.object({
   legacy_result_path: z.string().min(1).optional(),
   result_json_path: z.string().min(1),
   result_found: z.boolean(),
+  execution: RunnerExecutionSchema.optional(),
   head_before: z.string().nullable().default(null),
   head_after: z.string().nullable().default(null),
   worktree_fingerprint_before: z.string().nullable().default(null),

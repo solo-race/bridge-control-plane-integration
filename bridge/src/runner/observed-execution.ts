@@ -1,0 +1,132 @@
+import { DelegationResultV3Schema, type DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
+import type { RunnerExecution } from "../delegation/artifact-contracts.js";
+import type { DelegationRunRecord } from "../delegation/run-store.js";
+import { writeSafeRunJson } from "../delegation/safe-artifact.js";
+import { findSecretValues, PRIVATE_KEY_MARKER } from "../policies/secret-patterns.js";
+import { redactSensitiveText } from "../runtime/result-envelope.js";
+import { matchesAnyPattern, sha256Text } from "../services/codex-task-policy.js";
+import { runGitBounded } from "../services/git-exec.js";
+import { GitService } from "../services/git-service.js";
+import { IgnoreEngine } from "../services/ignore-engine.js";
+import type { ControlPlaneOperation } from "./control-plane-contracts.js";
+
+type ObservedRun = DelegationRunRecord & { manifest: DelegationRunManifestV3 };
+const MAX_REPORT_CHARS = 16_384;
+const MAX_PATCH_BYTES = 256 * 1024;
+const MAX_FILES = 100;
+
+function executionOutcome(operation: ControlPlaneOperation): RunnerExecution["outcome"] {
+  switch (operation.status) {
+    case "completed": return operation.reconciliationState?.trustedTerminal === false ? "unknown" : "completed";
+    case "failed":
+    case "aborted": return "failed";
+    case "cancelled":
+    case "canceled":
+    case "interrupted": return "canceled";
+    default: return "unknown";
+  }
+}
+
+function testOutcome(evidence: RunnerExecution["evidence"]): RunnerExecution["tests"] {
+  const tests = evidence?.actions.filter((action) => action.test !== null) ?? [];
+  if (tests.some(({ outcome, exitCode }) => outcome === "failed" || (exitCode !== null && exitCode !== 0))) return "failed";
+  if (evidence?.truncated) return "unknown";
+  if (!tests.length) return "not_observed";
+  return tests.every(({ outcome, exitCode }) => outcome === "succeeded" && exitCode === 0) ? "passed" : "unknown";
+}
+
+// Match writeSafeRunJson's exact UTF-8 representation, not the agent's text.
+function serialized(value: unknown): string {
+  return JSON.stringify(value, null, 2) + "\n";
+}
+
+async function snapshotChanges(root: string, run: ObservedRun, paths: string[]) {
+  const { effective_scope: scope, effective_forbidden_paths: forbidden } = run.manifest.authorization;
+  const ignore = new IgnoreEngine();
+  const selected = paths.filter((path) => matchesAnyPattern(path, scope) && !matchesAnyPattern(path, forbidden)
+    && !ignore.isIgnored(path) && !ignore.isSensitiveCandidate(path) && redactSensitiveText(path) === path
+    && Buffer.byteLength(path) <= 512).slice(0, MAX_FILES);
+  const base = run.manifest.baseline.head_sha;
+  // A worktree patch alone misses staged-only changes. Untracked and binary
+  // outputs are represented by file digests, never by arbitrary raw bytes.
+  const patch = async (staged: boolean) => {
+    if (!selected.length) return "";
+    const result = await runGitBounded({
+      root,
+      args: ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
+        ...(staged ? ["--cached"] : []), base, "--", ...selected],
+      max_stdout_bytes: MAX_PATCH_BYTES, allow_stdout_truncation: true,
+      env: { PATH: process.env.PATH ?? "", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" }
+    });
+    if (result.stdout_truncated || result.stdout.match(PRIVATE_KEY_MARKER) || findSecretValues(result.stdout).length) return null;
+    return result.stdout;
+  };
+  const [states, worktree, index] = await Promise.all([
+    new GitService(root).pathStates(selected, true), patch(false), patch(true)
+  ]);
+  const truncated = selected.length < paths.length || worktree === null || index === null;
+  const snapshot = { base, truncated, worktree, index, states };
+  await writeSafeRunJson(root, `${run.run_dir}/runner.diff.json`, snapshot);
+  return {
+    git_diff: { sha256: sha256Text(serialized(snapshot)), truncated, changed_count: paths.length },
+    artifacts: states.filter((state) => state.kind === "file").map(({ path, content_sha256 }) => ({ path, sha256: content_sha256 }))
+  };
+}
+
+/**
+ * Write a compatibility receipt for review/lineage, never read it to decide
+ * whether execution finished. The only narrative is the bound turn's report.
+ */
+export async function recordObservedExecution(
+  root: string,
+  run: ObservedRun,
+  operation: ControlPlaneOperation,
+  paths: string[] | undefined
+): Promise<{ execution: RunnerExecution; warnings: string[] }> {
+  const warnings: string[] = [];
+  const evidence = operation.executionEvidence ?? null;
+  const report = redactSensitiveText(operation.finalReport?.text ?? "").replaceAll("\0", "").trim();
+  const execution: RunnerExecution = {
+    operation_status: operation.status,
+    outcome: executionOutcome(operation),
+    process_exit_code: operation.executionObservation?.process?.exitCode ?? null,
+    session_result: operation.sessionResult ?? null,
+    evidence,
+    tests: testOutcome(evidence),
+    report: report.slice(0, MAX_REPORT_CHARS) || null,
+    report_truncated: !!operation.finalReport?.truncated || report.length > MAX_REPORT_CHARS,
+    result_sha256: null, git_diff: null, artifacts: []
+  };
+  if (paths) {
+    try {
+      Object.assign(execution, await snapshotChanges(root, run, paths));
+      if (execution.git_diff?.truncated) warnings.push("RUNNER_DIFF_TRUNCATED");
+    } catch {
+      warnings.push("RUNNER_DIFF_UNAVAILABLE");
+    }
+  }
+  const commands = evidence?.actions.filter(({ kind }) => kind === "command") ?? [];
+  const label = (action: typeof commands[number]) =>
+    `${action.test ?? "command"}: ${action.outcome} (exit ${action.exitCode ?? "unknown"})`;
+  const completed = execution.outcome === "completed";
+  const summary = execution.report ?? `Runner execution: ${execution.outcome}. No final report was observed.`;
+  const receipt = DelegationResultV3Schema.safeParse({
+    schema_version: 3, repo_id: run.repo_id, run_id: run.run_id,
+    status: completed ? "completed" : "blocked",
+    summary, changed_files: paths ?? [],
+    commands_run: commands.map(label), tests: commands.filter(({ test }) => test !== null).map(label),
+    scope_extension_required: [], blockers: completed ? [] : [`Runner execution: ${execution.outcome}.`], followups: []
+  });
+  // Do not publish a partial path list as if it were complete.
+  if (receipt.success && Buffer.byteLength(serialized(receipt.data)) <= 128_000) {
+    try {
+      await writeSafeRunJson(root, run.result_json_path, receipt.data);
+      execution.result_sha256 = sha256Text(serialized(receipt.data));
+    } catch {
+      warnings.push("RUNNER_RECEIPT_WRITE_FAILED");
+    }
+  } else {
+    warnings.push("RUNNER_RECEIPT_UNREPRESENTABLE");
+  }
+  return { execution, warnings };
+}
