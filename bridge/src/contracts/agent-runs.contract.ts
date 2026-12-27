@@ -10,6 +10,7 @@ import {
 import { RepoInputSchema } from "./repo.contract.js";
 import { DelegationDriftSummarySchema } from "./delegation-drift.contract.js";
 import { ControlPlaneOperationStatusValueSchema } from "../runner/control-plane-contracts.js";
+import { CancelIntentReasonSchema, CancelIntentStateSchema } from "../delegation/cancel-intent-store.js";
 
 export const AgentRunEffectiveStatusSchema = z.enum([
   "manual",
@@ -120,6 +121,13 @@ export const AgentRunSummarySchema = z.object({
   control_plane_status: ControlPlaneOperationStatusValueSchema.optional()
     .describe("Last recorded Control Plane operation status, separate from the local lifecycle and verification verdict."),
   control_plane: AgentRunControlPlaneSchema.optional(),
+  cancel: z.object({
+    state: CancelIntentStateSchema,
+    reason: CancelIntentReasonSchema,
+    requested_at: z.string().datetime(),
+    acknowledged_at: z.string().datetime().nullable(),
+    interrupt_attempts: z.number().int().nonnegative()
+  }).strict().optional().describe("Local stop intent and delivery, not proof of a stopped turn."),
   prompt_path: z.string(),
   legacy_result_path: z.string().optional(),
   result_json_path: z.string(),

@@ -1307,7 +1307,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": false,
             },
-            "description": "Use this when asked to cancel a bound run. Confirm the outcome via repo_agent_runs.",
+            "description": "Use this when canceling queued or active work. Confirm via repo_agent_runs.",
             "inputKeys": [
               "repo_id",
               "run_id",

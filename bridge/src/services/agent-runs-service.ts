@@ -7,6 +7,7 @@ import {
 import { createHash } from "node:crypto";
 import { DelegationRunStore, runPaths, type DelegationRunRecord } from "../delegation/run-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
+import { CancelIntentStore, MAX_INTERRUPT_ATTEMPTS, type CancelIntentRecord } from "../delegation/cancel-intent-store.js";
 import { DelegationInteractionStore } from "../delegation/interaction-store.js";
 import {
   AgentRunsInputSchema,
@@ -49,6 +50,7 @@ type AgentRunsRuntimeOptions = AgentRunRuntimeReaderOptions & {
 export class AgentRunsService {
   private readonly store: DelegationRunStore;
   private readonly controlPlane: ControlPlaneStateStore;
+  private readonly cancels: CancelIntentStore;
   private readonly eventReader: AgentRunEventsReader;
   private readonly interactions: DelegationInteractionStore;
   private readonly runtimeReader: AgentRunRuntimeReader;
@@ -64,6 +66,7 @@ export class AgentRunsService {
   ) {
     this.store = new DelegationRunStore(root);
     this.controlPlane = new ControlPlaneStateStore(root);
+    this.cancels = new CancelIntentStore(root);
     this.eventReader = new AgentRunEventsReader(sandbox);
     this.interactions = new DelegationInteractionStore(root);
     this.runtimeReader = new AgentRunRuntimeReader(root, options);
@@ -236,11 +239,12 @@ export class AgentRunsService {
   }
 
   private async runRevision(repoId: string, runId: string): Promise<number> {
-    const [status, plane] = await Promise.all([
+    const [status, plane, cancel] = await Promise.all([
       this.store.readStatus(runId).catch(() => undefined),
-      this.controlPlane.read(repoId, runId).catch(() => undefined)
+      this.controlPlane.read(repoId, runId).catch(() => undefined),
+      this.cancels.read(repoId, runId).catch(() => undefined)
     ]);
-    return (status?.revision ?? 0) + observationRevision(plane, this.now());
+    return (status?.revision ?? 0) + observationRevision(plane, this.now()) + cancelRevision(cancel);
   }
 
   private listRevision(supervisorRevision: number | undefined, summaries: Pick<AgentRunSummary, "run_id" | "revision">[]): number {
@@ -293,10 +297,14 @@ export class AgentRunsService {
     if (record.repo_id !== repoId) throw invalidArtifact(runId);
 
     const warnings: string[] = [];
-    const [resultMd, resultJson, status] = await Promise.all([
+    const [resultMd, resultJson, status, intent] = await Promise.all([
       record.legacy_result_path ? this.artifactPresent(record.legacy_result_path, warnings) : Promise.resolve(false),
       this.artifactPresent(record.result_json_path, warnings),
-      this.readTrustedStatus(record, warnings)
+      this.readTrustedStatus(record, warnings),
+      this.cancels.read(repoId, runId).catch(() => {
+        warnings.push("AGENT_RUN_CANCEL_INVALID");
+        return undefined;
+      })
     ]);
     let reviewable = record.manifest.schema_version === 3 ? resultJson : resultMd || resultJson;
     if (resultJson && record.manifest.schema_version === 3 && record.manifest.result_mode) {
@@ -321,7 +329,13 @@ export class AgentRunsService {
     return {
       summary: {
         run_id: record.run_id,
-        ...(status || planeRevision ? { revision: (status?.revision ?? 0) + (planeRevision ?? 0) } : {}),
+        ...(status || planeRevision || intent ? {
+          revision: (status?.revision ?? 0) + (planeRevision ?? 0) + cancelRevision(intent)
+        } : {}),
+        ...(intent ? { cancel: {
+          state: intent.state, reason: intent.reason, requested_at: intent.requested_at,
+          acknowledged_at: intent.acknowledged_at, interrupt_attempts: intent.interrupt_attempts
+        } } : {}),
         ...(title ? { title } : {}),
         ...(manifestVersion === 3 && record.runner.mode === "queued"
           && (effectiveStatus === "running" || effectiveStatus === "awaiting_input")
@@ -455,6 +469,14 @@ export class AgentRunsService {
       return isNotFoundError(error) ? "missing" : "unsafe";
     }
   }
+}
+
+// A manual request can supersede an unresolved one-shot budget interrupt.
+// Keep the wait cursor increasing across that transition as well as retries.
+function cancelRevision(intent?: CancelIntentRecord): number {
+  if (!intent) return 0;
+  const base = intent.single_attempt ? 1 : MAX_INTERRUPT_ATTEMPTS + 3;
+  return base + intent.interrupt_attempts + Number(intent.state !== "requested");
 }
 
 function latestReviewable(runs: readonly LoadedSummary[]): LoadedSummary | undefined {

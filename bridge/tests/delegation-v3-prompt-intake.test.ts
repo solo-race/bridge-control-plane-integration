@@ -82,24 +82,58 @@ test.for([
     ...(requested_runner === "pi_rpc" ? { runner: "pi_rpc", timeout_seconds: 300 } : {})
   });
 
-  const cancel = async () => {
+  const cancel = async (runId = written.run_id) => {
     const result = await client.callTool({
-      name: "repo_cancel_codex_task", arguments: { repo_id: input.repo_id, run_id: written.run_id }
+      name: "repo_cancel_codex_task", arguments: { repo_id: input.repo_id, run_id: runId }
     });
     return toolContracts.repo_cancel_codex_task.output.parse(result.structuredContent);
+  };
+  const readRun = async (runId: string, revision?: number) => {
+    const result = await client.callTool({
+      name: "repo_agent_runs", arguments: {
+        repo_id: input.repo_id, run_id: runId,
+        ...(revision === undefined ? {} : { wait_after_revision: revision, wait_timeout_ms: 1_000 })
+      }
+    });
+    return toolContracts.repo_agent_runs.output.parse(result.structuredContent).run!;
   };
   expect((await client.callTool({
     name: "repo_cancel_codex_task", arguments: { repo_id: input.repo_id, run_id: written.run_id, operation_id: "other" }
   })).isError).toBe(true);
+  const before = await readRun(written.run_id);
   const receipt = await cancel();
   expect(receipt).toMatchObject({ status: "running", cancel_state: "requested", lease: "live" });
   expect(await cancel()).toEqual(receipt);
+  const requested = await readRun(written.run_id, before.revision);
+  expect(requested.revision).toBeGreaterThan(before.revision!);
+  expect(requested.cancel).toMatchObject({ state: "requested", interrupt_attempts: 0, acknowledged_at: null });
   expect((await plane.readCalls()).some(({ name }) => name === "codex_interrupt_turn")).toBe(false);
   const stopped = await consumer.pollSubmitted(candidate);
   expect(stopped.status.status).toBe("canceled");
   expect(stopped.status.execution).toMatchObject({ outcome: "canceled", tests: "not_observed" });
   expect(await cancel()).toMatchObject({ status: "canceled", cancel_state: "already_terminal" });
+  const settled = await readRun(written.run_id, requested.revision);
+  expect(settled.cancel).toEqual({
+    state: "acked", reason: "cancel_requested", requested_at: receipt.requested_at,
+    acknowledged_at: expect.any(String), interrupt_attempts: 1
+  });
   expect((await plane.readCalls()).filter(({ name }) => name === "codex_interrupt_turn")).toEqual([
     { name: "codex_interrupt_turn", args: { operation_id: "operation-1" } }
   ]);
+
+  const other = await client.callTool({
+    name: "repo_write_codex_task", arguments: { ...input, title: "Cancel before claim" }
+  });
+  const queued = toolContracts.repo_write_codex_task.output.parse(other.structuredContent);
+  const launches = await plane.readLaunches();
+  const pending = await cancel(queued.run_id);
+  expect(pending).toMatchObject({ cancel_state: "requested", lease: "none" });
+  expect(await cancel(queued.run_id)).toEqual(pending);
+  const target = { repoId: input.repo_id, runId: queued.run_id };
+  const offline = new DelegationConsumer({ registry });
+  onTestFinished(() => offline.close());
+  await offline.claim(target);
+  expect(await offline.submitClaimed(target)).toMatchObject({ submissionStopReason: "stopped", status: { status: "canceled" } });
+  expect(await readRun(queued.run_id)).toMatchObject({ effective_status: "canceled", cancel: { interrupt_attempts: 0 } });
+  expect(await plane.readLaunches()).toEqual(launches);
 });

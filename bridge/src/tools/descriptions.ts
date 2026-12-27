@@ -40,7 +40,7 @@ export const descriptions = {
   repo_agent_runs: "Use this when checking live activity, stale observations, runtime, questions or results.",
   repo_write_agent_reply: "Use this when answering current structured questions. Replies must be complete.",
   repo_steer_codex_turn: "Use this when the user approves steering the bound Codex or Pi RPC turn within scope. Accepted is not delivered.",
-  repo_cancel_codex_task: "Use this when asked to cancel a bound run. Confirm the outcome via repo_agent_runs.",
+  repo_cancel_codex_task: "Use this when canceling queued or active work. Confirm via repo_agent_runs.",
   repo_codex_review: "Use this when reviewing execution evidence, scope, Git changes and any requested criteria. Not acceptance.",
   repo_write_codex_review: "Use this when recording the state-bound verdict from repo_codex_review. Never commits.",
   repo_write_integration_review: "Use this when the owner approves integrating multiple attested runs in one worktree. Verifies exact HEAD, paths, scope, validation and verdicts before issuing a local commit pathset.",

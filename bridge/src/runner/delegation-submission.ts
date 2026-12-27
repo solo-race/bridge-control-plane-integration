@@ -150,7 +150,6 @@ export async function reconcileOwnedSubmission(
   status: AgentRunnerStatus,
   allowSubmit: boolean
 ): Promise<DelegationSubmissionResult> {
-  const controlPlane = consumer.requireControlPlane();
   const stateStore = new ControlPlaneStateStore(selected.root);
   const attemptStore = consumer.attemptsFor(selected.root);
   const runner = runnerFor(selected.run);
@@ -195,6 +194,7 @@ export async function reconcileOwnedSubmission(
   if (state?.operation_id === null && !allowSubmit) {
     throw controlPlaneBindingMissing();
   }
+  const controlPlane = consumer.requireControlPlane();
 
   // Establish the durable run identity before opening the external control
   // plane. This leaves a validated checkpoint even if health/preflight or
@@ -330,6 +330,13 @@ export async function reconcileOwnedSubmission(
       if (state.project_id !== projectId || state.resume_thread_id === undefined) {
         throw controlPlaneResponseInvalid("project_identity");
       }
+    }
+    // A request can arrive while health, preflight or the resume lookup is
+    // in flight. Do not launch new work to cancel it. If a prior submission
+    // is uncertain, retain the original request identity for reconciliation.
+    if (!mayHaveSubmitted) {
+      const intent = await loadStopIntent(consumer, selected.repoId, selected.runId);
+      if (intent) return await closeStoppedUnboundRun(consumer, selected, status, intent);
     }
     await attemptStore.beginStart(
       selected.repoId,

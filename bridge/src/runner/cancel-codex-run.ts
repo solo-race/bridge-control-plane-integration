@@ -54,8 +54,11 @@ export async function requestLocalCancellation(
     repo_id: repoId, run_id: runId, status: status?.status ?? null,
     lease: !lock ? "none" : locks.isStale(lock) ? "stale" : "live"
   } as const;
-  if (!status || status.status === "pending") return { ...receipt, cancel_state: "not_submitted" };
-  if (TERMINAL_RUNNER_STATUSES.has(status.status)) return { ...receipt, cancel_state: "already_terminal" };
+  // The unified CLI and Bridge have checked the current queue grant. A
+  // pre-claim intent lets the lease holder close the run before submission.
+  // Keep the standalone, unscoped CLI's historical no-op for pending jobs.
+  if (!policy && (!status || status.status === "pending")) return { ...receipt, cancel_state: "not_submitted" };
+  if (status && TERMINAL_RUNNER_STATUSES.has(status.status)) return { ...receipt, cancel_state: "already_terminal" };
 
   const binding = await new ControlPlaneStateStore(root).read(repoId, runId);
   if (binding && !matchesSubmissionMode(run, binding)) {

@@ -531,7 +531,8 @@ models, or resume the external process.
 Request cancellation by `repo_id` and `run_id`. The same binding and intent
 as the operator CLI are used. The runner owning the lease interrupts the bound
 Plane operation; `requested` does **not** mean stopped. Check `repo_agent_runs`
-for confirmation. `not_submitted` does not remove an unclaimed queue entry.
+for confirmation. Before submission, the lease holder closes a canceled queue
+entry locally. `run.cancel` shows delivery separately from the observed outcome.
 Callers cannot choose a process or Plane operation ID.
 
 ### `repo_steer_codex_turn`
