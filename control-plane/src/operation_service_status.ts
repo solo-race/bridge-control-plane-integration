@@ -90,6 +90,7 @@ function queue_state(storage: McpStorage, operation: Payload): Payload {
     slotState: terminal || !Object.keys(slot).length ? { claimed: false } : slot,
     workerState: {
       workerId: worker_id, status: worker?.status ?? null, role: worker?.role ?? null,
+      effectiveStatus: worker ? worker_row_to_tool(worker).effectiveStatus : null,
       lastHeartbeatAt: worker?.last_heartbeat_at ?? null, stalenessSeconds: staleness_seconds(worker?.last_heartbeat_at),
     },
     resourceLockState: {
