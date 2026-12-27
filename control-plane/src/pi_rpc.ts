@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { isObject, type Payload } from "./common.js";
 import { WINDOWS_CMD } from "./config.js";
-import { pi_action, test_command, type ObservedAction } from "./execution_evidence.js";
+import { command_label, pi_action, test_command, type ObservedAction } from "./execution_evidence.js";
 import { PROBE_AFTER_MS, PROBE_TIMEOUT_MS, type ExecutionEvent } from "./execution_observation.js";
 import { NO_SESSION_RESULT, has_output, nonblank } from "./session_result.js";
 
@@ -309,7 +309,7 @@ class Session {
     let reading: Promise<Payload> | null = null;
     let checkAt = performance.now() + PROBE_TIMEOUT_MS;
     let probe = 0, superseded = false;
-    const tests = new Map<string, string>();
+    const commands = new Map<string, { test: string | null; label: string | null }>();
     const activity = (method?: string, stage?: string, actions?: ObservedAction[]) => {
       if (!this.accepted) return;
       if (this.probe_pending) superseded = true;
@@ -397,8 +397,9 @@ class Session {
           activity(record.type, "waiting_for_model");
           break;
         case "tool_execution_start": {
-          const test = record.toolName === "bash" && test_command(record.args?.command);
-          if (test && record.toolCallId && tests.size < 64) tests.set(record.toolCallId, test);
+          if (record.toolName === "bash" && record.toolCallId && commands.size < 64) {
+            commands.set(record.toolCallId, { test: test_command(record.args?.command), label: command_label(record.args?.command) });
+          }
           activity(record.type, "executing_tool");
           break;
         }
@@ -410,8 +411,8 @@ class Session {
           break;
         case "tool_execution_end":
           if (!record.isError && has_output(record.result)) result_source ??= "tool";
-          activity(record.type, "waiting_for_model", [pi_action(record, tests.get(record.toolCallId) ?? null)]);
-          tests.delete(record.toolCallId);
+          activity(record.type, "waiting_for_model", [pi_action(record, commands.get(record.toolCallId))]);
+          commands.delete(record.toolCallId);
           break;
         case "agent_end":
           activity(record.type, "settling");

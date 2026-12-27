@@ -28,7 +28,7 @@ function executionOutcome(operation: ControlPlaneOperation): RunnerExecution["ou
 }
 
 function testOutcome(evidence: RunnerExecution["evidence"]): RunnerExecution["tests"] {
-  const tests = evidence?.actions.filter((action) => action.test !== null) ?? [];
+  const tests = evidence?.actions.filter((action) => action.kind === "command" && action.test !== null) ?? [];
   if (tests.some(({ outcome, exitCode }) => outcome === "failed" || (exitCode !== null && exitCode !== 0))) return "failed";
   if (evidence?.truncated) return "unknown";
   if (!tests.length) return "not_observed";
@@ -107,7 +107,7 @@ export async function recordObservedExecution(
   }
   const commands = evidence?.actions.filter(({ kind }) => kind === "command") ?? [];
   const label = (action: typeof commands[number]) =>
-    `${action.test ?? "command"}: ${action.outcome} (exit ${action.exitCode ?? "unknown"})`;
+    `${action.test ?? action.command ?? "command"}: ${action.outcome} (exit ${action.exitCode ?? "unknown"})`;
   const completed = execution.outcome === "completed";
   const summary = execution.report ?? `Runner execution: ${execution.outcome}. No final report was observed.`;
   const receipt = DelegationResultV3Schema.safeParse({

@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { future_iso, now_iso, type Payload } from "../src/common.js";
+import { command_label, observed_action, test_command } from "../src/execution_evidence.js";
 import { record_payload } from "../src/hook_installer.js";
 import { McpStorage } from "../src/storage.js";
 import { TurnTracker } from "../src/turn_tracker.js";
@@ -345,6 +346,7 @@ it("persists bounded, attributed tool outcomes without trusting prose or returni
   tracker.record_event({ method: "turn/completed", params: { ...ids, turn: { id: turn_id, items: [
     item, { ...item, id: "conditional", command: "pytest || true", exitCode: 0 },
     { ...item, id: "run 2", command: "uv run pytest", exitCode: 0 },
+    { ...item, id: "run 3", command: "git diff -- private-arg", exitCode: 0 },
     { ...item, id: "foreign", turnId: "other" },
     { type: "agentMessage", text: "All tests passed" },
   ] } } });
@@ -353,10 +355,23 @@ it("persists bounded, attributed tool outcomes without trusting prose or returni
       { kind: "command", outcome: "failed", test: "corepack pnpm test", exitCode: 1, durationMs: 345 },
       { kind: "command", outcome: "succeeded", test: null },
       { kind: "command", outcome: "succeeded", test: "uv run pytest", exitCode: 0 },
+      { kind: "command", outcome: "succeeded", command: "git diff", test: null, exitCode: 0 },
     ] } });
     expect(JSON.stringify(read.executionEvidence)).not.toMatch(/private-|run 1|key/);
   }
   expect(storage.get_tracked_turn(turn_id)?.execution_json).not.toMatch(/private-|run 1/);
+});
+
+it("does not count test discovery, help, shell expressions or canceled commands as passing tests", () => {
+  for (const raw of ["pytest --version", "pytest --collect-only", "vitest list", "jest --listTests",
+    "npm test -- --help", "node --test --help", "cargo test --no-run", "pnpm test || true", "go test; true"]) {
+    expect(test_command(raw)).toBeNull();
+  }
+  expect(test_command('/bin/sh -c "python3 -m pytest tests/"')).toBe("python3 -m pytest");
+  expect(observed_action({ type: "commandExecution", command: "npm test", status: "canceled", exitCode: 0 }))
+    .toMatchObject({ test: "npm test", outcome: "failed" });
+  expect(command_label("corepack pnpm --dir private-dir run typecheck")).toBe("corepack pnpm run typecheck");
+  expect(command_label("git diff-custom")).toBeNull();
 });
 
 it("bounds evidence recovered from a terminal-only snapshot and reports truncation", () => {
