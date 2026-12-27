@@ -1,11 +1,6 @@
-import { lstat } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
 import { receiptMatches } from "./runner-receipt.js";
-import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
-import {
-  AGENT_RUNNER_RUNS_DIR,
-  type AgentRunnerStatus
-} from "../delegation/artifact-contracts.js";
+import { readSafeRunArtifact, resolveRunsDirectory } from "../delegation/safe-artifact.js";
+import type { AgentRunnerStatus, AgentRunnerSupervisorState } from "../delegation/artifact-contracts.js";
 import { createHash } from "node:crypto";
 import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
@@ -26,7 +21,6 @@ import { AgentRunEventsReader } from "./agent-run-events-reader.js";
 import { AgentRunRuntimeReader, type AgentRunRuntimeReaderOptions } from "./agent-run-runtime-reader.js";
 import { observationRevision, publicAgentRunObservation } from "./agent-run-observation.js";
 import { DelegationSupervisorStore } from "../delegation/supervisor-store.js";
-import type { AgentRunnerSupervisorState } from "../delegation/artifact-contracts.js";
 import { encodeListCursor, parseListCursor } from "./agent-runs-cursor.js";
 import {
   boundedAgentRunWarnings,
@@ -80,14 +74,15 @@ export class AgentRunsService {
 
   async read(input: AgentRunsInput): Promise<AgentRunsResult> {
     await this.waitForRevision(input);
-    await this.assertRunsRoot(input.run_id);
-    const supervisor = await this.readSupervisor();
-    return input.run_id ? this.detail(input, supervisor) : this.list(input, supervisor);
+    if (!input.run_id) return this.list(input);
+    await resolveRunsDirectory(this.root);
+    return this.detail(input, await this.readSupervisor());
   }
 
-  private async list(input: AgentRunsInput, supervisor: AgentRunsResult["supervisor"]): Promise<AgentRunsResult> {
+  private async list(input: AgentRunsInput): Promise<AgentRunsResult> {
     const warnings: string[] = [];
     const discovered = await this.store.discoverRunIds();
+    const supervisor = await this.readSupervisor();
     const runIds = discovered.slice(-MAX_DISCOVERED_RUNS).reverse();
     if (discovered.length > runIds.length) warnings.push("AGENT_RUN_DISCOVERY_TRUNCATED");
 
@@ -215,11 +210,12 @@ export class AgentRunsService {
   }
 
   private async currentRevision(input: AgentRunsInput): Promise<number> {
-    await this.assertRunsRoot(input.run_id);
     if (input.run_id) {
+      await resolveRunsDirectory(this.root);
       return this.runRevision(input.repo_id, input.run_id);
     }
-    const [supervisor, discovered] = await Promise.all([this.supervisor.read(), this.store.discoverRunIds()]);
+    const discovered = await this.store.discoverRunIds();
+    const supervisor = await this.supervisor.read();
     const runIds = discovered.slice(-MAX_DISCOVERED_RUNS).reverse();
     // Each run reads three artifacts. Keep open files bounded and retain list order.
     const revisions: RunRevision[] = [];
@@ -441,20 +437,6 @@ export class AgentRunsService {
     warnings.push("AGENT_RUN_RESULT_UNSAFE");
     return false;
   }
-
-  private async assertRunsRoot(runId?: string): Promise<void> {
-    try {
-      // Resolve the parent inside the sandbox, but never follow a runs-root link,
-      // even a dangling one that realpath would report as missing.
-      const parent = await this.sandbox.resolve(dirname(AGENT_RUNNER_RUNS_DIR));
-      const stat = await lstat(join(parent.absolutePath, basename(AGENT_RUNNER_RUNS_DIR)));
-      if (stat.isDirectory()) return;
-    } catch (error) {
-      if (isNotFoundError(error)) return;
-      if (!isArtifactReadError(error)) throw error;
-    }
-    throw invalidArtifact(runId);
-  }
 }
 
 // A manual request can supersede an unresolved one-shot budget interrupt.
@@ -493,8 +475,8 @@ function publicSupervisorState(
   };
 }
 
-function invalidArtifact(runId?: string): RepoReaderError {
+function invalidArtifact(runId: string): RepoReaderError {
   return new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "Selected agent run artifact is missing, malformed, mismatched, or unsafe.", {
-    diagnostics: runId ? { run_id: runId } : { path: AGENT_RUNNER_RUNS_DIR }
+    diagnostics: { run_id: runId }
   });
 }

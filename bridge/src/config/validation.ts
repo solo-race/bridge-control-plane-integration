@@ -1,10 +1,10 @@
-import { stat } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
-import { realpath } from "node:fs/promises";
+import { AGENT_RUNNER_RUNS_DIR } from "../policies/delegation-control-artifacts.js";
 import { hasShipOperations } from "../policies/operations-defaults.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
-import { CODEX_RUN_DIR, codexRunPaths } from "../services/codex-run-paths.js";
+import { codexRunPaths } from "../services/codex-run-paths.js";
 import { WritePolicy } from "../services/write-policy.js";
 import { RepoReaderConfigSchema, type RepoReaderConfig } from "./schema.js";
 import { configExposureIssue } from "./store.js";
@@ -52,7 +52,7 @@ export function runnerRepoIssue(config: RepoReaderConfig, repoId: string): Confi
     if (!(error instanceof RepoReaderError)) throw error;
     return {
       code: "RUNNER_WRITE_POLICY",
-      message: `repo_id="${repoId}" must allow writes to Delegation artifacts under ${CODEX_RUN_DIR}: ${error.message}`
+      message: `repo_id="${repoId}" must allow writes to Delegation artifacts under ${AGENT_RUNNER_RUNS_DIR}: ${error.message}`
     };
   }
 }

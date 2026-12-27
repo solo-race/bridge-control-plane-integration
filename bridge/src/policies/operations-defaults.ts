@@ -1,3 +1,5 @@
+import { AGENT_RUNNER_RUNS_DIR } from "./delegation-control-artifacts.js";
+
 export const DEFAULT_OPERATIONS_POLICY = {
   enabled: false,
   git_stage_enabled: false,
@@ -12,7 +14,7 @@ export const DEFAULT_OPERATIONS_POLICY = {
     ".chatgpt/backups/**",
     ".chatgpt/audits/**",
     ".chatgpt/backlog/**",
-    ".chatgpt/codex-runs/**",
+    `${AGENT_RUNNER_RUNS_DIR}/**`,
     "coverage/**",
     "dist/**",
     "test-results/**"

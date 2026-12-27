@@ -2,13 +2,12 @@ import { randomUUID } from "node:crypto";
 import { z, ZodError } from "zod";
 import {
   AgentRunnerControlPlaneStateSchema,
-  AgentRunnerRunIdSchema,
   type AgentRunnerControlPlaneState
 } from "./artifact-contracts.js";
 import type { AgentRunnerControlPlaneProjection } from "./artifact-contracts.js";
 import { removeClaimedMarker } from "./marker.js";
 import { assertSafeRunDirectory, createExclusiveRunJson, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
-import { runPaths } from "./run-store.js";
+import { runPaths } from "../services/codex-run-paths.js";
 import { clockDate, nextTimestamp } from "./clock.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
@@ -100,7 +99,7 @@ export class ControlPlaneStateStore {
   /** Read a state artifact; absence of the run or artifact is not an error. */
   async read(repoId: string, runId: string): Promise<AgentRunnerControlPlaneState | undefined> {
     const paths = runPaths(runId);
-    validateLookupIdentity(repoId, runId);
+    validateRepoId(repoId);
     try {
       await assertSafeRunDirectory(this.root, paths.run_dir);
       const raw = await readSafeRunArtifact(this.root, paths.control_plane_path, MAX_CONTROL_PLANE_STATE_BYTES);
@@ -325,18 +324,15 @@ function parseState(raw: string, path: string): AgentRunnerControlPlaneState {
   }
 }
 
-function validateLookupIdentity(repoId: string, runId: string): void {
+function validateRepoId(repoId: string): void {
   if (typeof repoId !== "string" || repoId.length < 1 || repoId.length > 200 || /[\0\r\n]/.test(repoId)) {
     throw invalidState("Invalid control-plane repository identity.");
-  }
-  if (!AgentRunnerRunIdSchema.safeParse(runId).success) {
-    throw invalidState("Invalid control-plane run identity.");
   }
 }
 
 function validateCreateInput(input: ControlPlaneStateCreateInput): void {
   assertKnownFields(input, CREATE_FIELDS);
-  validateLookupIdentity(input.repo_id, input.run_id);
+  validateRepoId(input.repo_id);
   if (input.schema_version !== undefined && input.schema_version !== 1) {
     throw invalidState("Control-plane schema version is immutable.");
   }
@@ -347,7 +343,7 @@ function validateCreateInput(input: ControlPlaneStateCreateInput): void {
 
 function validateUpdateInput(input: ControlPlaneStateUpdateInput): void {
   assertKnownFields(input, UPDATE_FIELDS);
-  validateLookupIdentity(input.repo_id, input.run_id);
+  validateRepoId(input.repo_id);
   if (input.schema_version !== undefined && input.schema_version !== 1) {
     throw invalidState("Control-plane schema version is immutable.");
   }

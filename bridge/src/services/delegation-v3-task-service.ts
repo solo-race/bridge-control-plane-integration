@@ -12,7 +12,8 @@ import {
 } from "../contracts/delegation-v3.contract.js";
 import type { z } from "zod";
 import { RepoReaderError } from "../runtime/errors.js";
-import { MAX_HANDOFF_BYTES } from "../delegation/artifact-contracts.js";
+import { resolveRunsDirectory } from "../delegation/safe-artifact.js";
+import { AGENT_RUNNER_RUNS_DIR, MAX_HANDOFF_BYTES } from "../delegation/artifact-contracts.js";
 import { isAlreadyExistsError } from "../runtime/fs-helpers.js";
 import { readResumeSourceBinding } from "../delegation/resume-source.js";
 import { FileWriter } from "./file-writer.js";
@@ -34,7 +35,7 @@ import {
   normalizeDelegationTaskV3,
   reviewRequirementForDelegationTaskV3
 } from "./delegation-v3-normalizer.js";
-import { CODEX_RUN_DIR, codexRunPaths, createCodexRunId } from "./codex-run-paths.js";
+import { codexRunPaths, createCodexRunId } from "./codex-run-paths.js";
 import { isReviewOperationalArtifact } from "./codex-review-evidence.js";
 import { DelegationGateService } from "./delegation-gate-service.js";
 import {
@@ -140,11 +141,12 @@ export class DelegationV3TaskService {
     const promptFile = { ...file, path: paths.promptPath, content: prompt };
     const manifestFile = { ...file, path: paths.manifestPath, content: manifestText };
     const gate = { manifest, write_policy: this.writePolicy, expected_missing: true };
+    await resolveRunsDirectory(this.root);
     await this.writer.write({ ...promptFile, dry_run: true });
     await this.writer.write({ ...manifestFile, dry_run: true });
     await this.gates.ensureGate({ ...gate, dry_run: true });
     if (!dryRun) {
-      await mkdir(join(this.root, CODEX_RUN_DIR), { recursive: true });
+      await mkdir(join(this.root, AGENT_RUNNER_RUNS_DIR), { recursive: true });
       try {
         await mkdir(join(this.root, paths.runDir));
       } catch (error) {

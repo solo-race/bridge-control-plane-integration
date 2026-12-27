@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AgentRunnerNameSchema, RunnerExecutionSchema } from "../delegation/artifact-contracts.js";
+import { AgentRunnerNameSchema, AgentRunnerRunIdSchema, RunnerExecutionSchema } from "../delegation/artifact-contracts.js";
 import {
   DelegationScopeExtensionV3Schema,
   DelegationTaskV3ToolInputSchema
@@ -40,8 +40,7 @@ export const CodexRepoPathSchema = CodexRepoPatternSchema.refine(
 
 const RepoPathListSchema = z.array(CodexRepoPatternSchema).max(MAX_LIST_ITEMS).default([]);
 const BoundedTextListSchema = z.array(ShortTextSchema).max(MAX_LIST_ITEMS).default([]);
-export const CodexRunIdSchema = z.string()
-  .regex(/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z-[a-z0-9][a-z0-9-]{0,79}$/)
+export const CodexRunIdSchema = AgentRunnerRunIdSchema
   .describe("Stable repo-local Codex run id. Generated when omitted.");
 
 const AcceptanceCriterionInputSchema = z.union([

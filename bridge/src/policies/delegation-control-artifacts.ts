@@ -1,6 +1,7 @@
 import { posix } from "node:path";
 
-const AGENT_RUN_PREFIX = ".chatgpt/codex-runs/";
+export const AGENT_RUNNER_RUNS_DIR = ".chatgpt/codex-runs";
+const AGENT_RUN_PREFIX = `${AGENT_RUNNER_RUNS_DIR}/`;
 
 const INTERNAL_RUN_FILES = new Set([
   "runner.session.json",

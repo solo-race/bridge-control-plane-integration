@@ -1,9 +1,8 @@
-import { open, readdir } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import { join } from "node:path";
 import { ZodError } from "zod";
 import {
-  AGENT_RUNNER_RUNS_DIR,
   MAX_HANDOFF_BYTES,
   AgentRunnerEventSchema,
   AgentRunnerMetadataSchema,
@@ -17,12 +16,15 @@ import {
   type AgentRunnerStatusInput,
   type LegacyAgentRunnerStatusV1
 } from "./artifact-contracts.js";
+import { runPaths } from "../services/codex-run-paths.js";
+import { isRecord } from "../runtime/is-record.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { parseCodexRunManifest, type CodexRunManifest } from "../services/codex-run-manifest.js";
-import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { clockDate } from "./clock.js";
-import { assertSafeRunDirectory, assertSafeRunWrite, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
+import { assertSafeRunDirectory, assertSafeRunWrite, readRunEntries, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
+
+export { runPaths };
 
 const MAX_STATUS_BYTES = 256 * 1024;
 const MAX_EVENTS_BYTES = 4 * 1024 * 1024;
@@ -56,27 +58,11 @@ export class DelegationRunStore {
 
   /** Valid run directories in ascending run-id order. */
   async discoverRunIds(): Promise<string[]> {
-    const runsDir = join(this.root, AGENT_RUNNER_RUNS_DIR);
-    let entries;
-    try {
-      entries = await readdir(runsDir, { withFileTypes: true });
-    } catch (error) {
-      if (isNotFoundError(error)) {
-        return [];
-      }
-      throw error;
-    }
-
-    const runIds: string[] = [];
-    for (const entry of entries) {
-      if (!entry.isDirectory()) {
-        continue;
-      }
-      if (AgentRunnerRunIdSchema.safeParse(entry.name).success) {
-        runIds.push(entry.name);
-      }
-    }
-    return runIds.sort((a, b) => a.localeCompare(b));
+    const entries = await readRunEntries(this.root);
+    return entries
+      .filter((entry) => entry.isDirectory() && AgentRunnerRunIdSchema.safeParse(entry.name).success)
+      .map(({ name }) => name)
+      .sort((a, b) => a.localeCompare(b));
   }
 
   async readRun(runId: string): Promise<DelegationRunRecord> {
@@ -96,30 +82,20 @@ export class DelegationRunStore {
     if (manifest.run_id !== runId) {
       throw new RepoReaderError("RUNNER_RUN_ID_INVALID", "Runner manifest run_id does not match its directory.");
     }
-    const defaultPaths = runPaths(manifest.run_id);
-    const legacyResultPath = manifest.schema_version === 3
-      ? undefined
-      : validateManifestArtifactPath(manifest.result_path, defaultPaths.legacy_result_path, "legacy_result_path");
-    const resultJsonPathValue = manifest.schema_version === 3
-      ? manifest.result_json_path
-      : typeof manifest.result_json_path === "string" ? manifest.result_json_path : undefined;
-    if (manifest.schema_version === 3 && manifest.manifest_path !== defaultPaths.manifest_path) {
-      throw new RepoReaderError("RUNNER_RUN_ID_INVALID", "Delegation v3 manifest path must stay within its run artifact directory.");
+    const { legacy_result_path, ...commonPaths } = paths;
+    assertManifestPath(manifest.prompt_path, paths.prompt_path, "prompt_path");
+    assertManifestPath(manifest.result_json_path, paths.result_json_path, "result_json_path");
+    assertManifestPath(manifest.manifest_path, paths.manifest_path, "manifest_path");
+    if (manifest.schema_version !== 3) {
+      assertManifestPath(manifest.result_path, legacy_result_path, "legacy_result_path");
     }
     return {
       repo_id: manifest.repo_id,
       run_id: manifest.run_id,
       manifest,
       runner: AgentRunnerMetadataSchema.parse(manifest.schema_version === 3 ? manifest.task.runner : manifest.runner ?? { mode: "manual" }),
-      run_dir: defaultPaths.run_dir,
-      manifest_path: defaultPaths.manifest_path,
-      prompt_path: validateManifestArtifactPath(manifest.prompt_path, defaultPaths.prompt_path, "prompt_path"),
-      ...(legacyResultPath ? { legacy_result_path: legacyResultPath } : {}),
-      result_json_path: validateManifestArtifactPath(resultJsonPathValue, defaultPaths.result_json_path, "result_json_path"),
-      status_path: defaultPaths.status_path,
-      events_path: defaultPaths.events_path,
-      lock_path: defaultPaths.lock_path,
-      control_plane_path: defaultPaths.control_plane_path
+      ...commonPaths,
+      ...(manifest.schema_version === 3 ? {} : { legacy_result_path })
     };
   }
 
@@ -140,7 +116,7 @@ export class DelegationRunStore {
     if (raw === undefined) return undefined;
     try {
       const value = JSON.parse(raw) as unknown;
-      if (typeof value === "object" && value !== null && "schema_version" in value && value.schema_version === 1) {
+      if (isRecord(value) && value.schema_version === 1) {
         const legacy = LegacyAgentRunnerStatusV1Schema.parse(value);
         return normalizeLegacyStatus(legacy, await this.readRun(runId));
       }
@@ -273,42 +249,12 @@ function invalidArtifact(path: string): RepoReaderError {
   });
 }
 
-export function runPaths(runId: string) {
-  const parsedRunId = AgentRunnerRunIdSchema.safeParse(runId);
-  if (!parsedRunId.success) {
-    throw new RepoReaderError("RUNNER_RUN_ID_INVALID", "Invalid agent runner run id.");
-  }
-  const runDir = `${AGENT_RUNNER_RUNS_DIR}/${parsedRunId.data}`;
-  return {
-    run_dir: runDir,
-    prompt_path: `${runDir}/PROMPT.md`,
-    legacy_result_path: `${runDir}/RESULT.md`,
-    result_json_path: `${runDir}/RESULT.json`,
-    manifest_path: `${runDir}/run.json`,
-    status_path: `${runDir}/runner.status.json`,
-    events_path: `${runDir}/runner.events.jsonl`,
-    lock_path: `${runDir}/runner.lock.json`,
-    control_plane_path: `${runDir}/runner.control-plane.json`
-  };
-}
-
-function validateManifestArtifactPath(
-  value: string | undefined,
+function assertManifestPath(
+  value: unknown,
   expectedPath: string,
-  fieldName: "prompt_path" | "legacy_result_path" | "result_json_path"
-): string {
-  if (value === undefined) {
-    return expectedPath;
-  }
-  if (!isSafeRepoRelativePath(value) || value !== expectedPath) {
+  fieldName: "prompt_path" | "legacy_result_path" | "result_json_path" | "manifest_path"
+): void {
+  if (value !== undefined && value !== expectedPath) {
     throw new RepoReaderError("RUNNER_RUN_ID_INVALID", `Runner manifest ${fieldName} must stay within its run artifact directory.`);
   }
-  return value;
-}
-
-function isSafeRepoRelativePath(value: string): boolean {
-  if (value.length === 0 || value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value) || value.includes("\\")) {
-    return false;
-  }
-  return value.split("/").every((part) => part.length > 0 && part !== "." && part !== "..");
 }

@@ -8,7 +8,6 @@ import {
   baselineSha256,
   bindPromptToBaseline,
   effectiveForbiddenPatterns,
-  isCodexRunArtifact,
   numberedAcceptanceCriteria,
   sha256Text,
   type CodexBaseline
@@ -106,7 +105,7 @@ export class LegacyCodexV2TaskFixture {
   ): Promise<CodexTaskWriteResult> {
     const basePrepared = this.prepareTask(input, lineage);
     const dryRun = input.dry_run ?? false;
-    const baseline = await this.captureBaseline(basePrepared.run_id);
+    const baseline = await this.captureBaseline();
     const promptMarkdown = bindPromptToBaseline(basePrepared.prompt_markdown, baseline);
     const prepared: CodexTaskResult = {
       ...basePrepared,
@@ -155,7 +154,7 @@ export class LegacyCodexV2TaskFixture {
     };
   }
 
-  private async captureBaseline(runId: string) {
+  private async captureBaseline() {
     const [status, worktreeFingerprint] = await Promise.all([
       this.git.status(),
       this.git.worktreeFingerprint()
@@ -163,7 +162,7 @@ export class LegacyCodexV2TaskFixture {
     const initialChangedPaths = status.files
       .flatMap((file) => [file.original_path, file.path])
       .filter((path): path is string => typeof path === "string")
-      .filter((path) => !isCodexRunArtifact(path, runId) && !path.startsWith(".chatgpt/"));
+      .filter((path) => !path.startsWith(".chatgpt/"));
     return {
       head_sha: status.head_sha,
       worktree_fingerprint: worktreeFingerprint,

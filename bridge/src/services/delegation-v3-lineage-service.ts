@@ -1,6 +1,5 @@
 import { readObservedTerminal, receiptMatches } from "./runner-receipt.js";
-import { readdir } from "node:fs/promises";
-import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
+import { countLineageChildren, MAX_LINEAGE_CHILDREN } from "./lineage-children.js";
 import type { CodexReviewResult } from "../contracts/codex-task.contract.js";
 import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
 import {
@@ -44,8 +43,6 @@ import { sha256Text } from "./codex-task-policy.js";
 import { createRunLock } from "./run-lock.js";
 import { unique } from "./unique.js";
 
-export const MAX_DELEGATION_V3_CHILDREN = 2 as const;
-const MAX_LINEAGE_SCAN_ENTRIES = 1_000 as const;
 const MAX_MANIFEST_BYTES = 512 * 1024;
 const MAX_RESULT_BYTES = 128 * 1024;
 const MAX_PROMPT_BYTES = 512 * 1024;
@@ -138,12 +135,12 @@ export class DelegationV3LineageService {
     await this.assertStoredLineageBinding(parent, root);
     const receipt = await this.readResult(parent);
     await this.assertTerminalParent(parent, receipt?.result);
-    const childrenCreated = await this.countChildren(root.run_id);
-    if (childrenCreated >= MAX_DELEGATION_V3_CHILDREN) {
+    const childrenCreated = await countLineageChildren(this.rootPath, 3, root.run_id);
+    if (childrenCreated >= MAX_LINEAGE_CHILDREN) {
       throw lineageError("The shared Delegation v3 child-run limit has been reached.", {
         root_run_id: root.run_id,
         children_created: childrenCreated,
-        max_children: MAX_DELEGATION_V3_CHILDREN
+        max_children: MAX_LINEAGE_CHILDREN
       });
     }
 
@@ -200,7 +197,7 @@ export class DelegationV3LineageService {
           root_run_id: rootRunId,
           next_parent_run_id: null,
           children_created: 0,
-          max_children: MAX_DELEGATION_V3_CHILDREN,
+          max_children: MAX_LINEAGE_CHILDREN,
           next_child_index: null,
           next_child_kind: null,
           allowed_paths: [],
@@ -210,13 +207,13 @@ export class DelegationV3LineageService {
         }
       };
     }
-    const childrenCreated = await this.countChildren(root.run_id);
+    const childrenCreated = await countLineageChildren(this.rootPath, 3, root.run_id);
     const baseMetadata = {
       parent_run_id: manifest.task.lineage?.parent_run_id ?? null,
       root_run_id: root.run_id,
       next_parent_run_id: manifest.run_id,
       children_created: childrenCreated,
-      max_children: MAX_DELEGATION_V3_CHILDREN,
+      max_children: MAX_LINEAGE_CHILDREN,
       allowed_paths: [] as string[],
       authorization_scope: [...manifest.authorization.effective_scope],
       scope_extension_required: result?.scope_extension_required ?? [],
@@ -238,7 +235,7 @@ export class DelegationV3LineageService {
         }
       };
     }
-    if (childrenCreated >= MAX_DELEGATION_V3_CHILDREN) {
+    if (childrenCreated >= MAX_LINEAGE_CHILDREN) {
       return {
         metadata: {
           status: "limit_reached",
@@ -290,7 +287,7 @@ export class DelegationV3LineageService {
       parent_run_id: parent.run_id,
       root_run_id: root.run_id,
       child_index: childIndex,
-      max_children: MAX_DELEGATION_V3_CHILDREN,
+      max_children: MAX_LINEAGE_CHILDREN,
       reason: input.reason.trim(),
       parent_manifest_sha256: delegationManifestSha256V3(parent),
       root_manifest_sha256: delegationManifestSha256V3(root)
@@ -499,7 +496,6 @@ export class DelegationV3LineageService {
   }
 
   private async readManifest(repoId: string, runId: string): Promise<DelegationRunManifestV3> {
-    if (!AgentRunnerRunIdSchema.safeParse(runId).success) throw lineageError("Invalid Delegation v3 run id.");
     const path = codexRunPaths(runId).manifestPath;
     let text: string | undefined;
     try {
@@ -522,7 +518,7 @@ export class DelegationV3LineageService {
       throw lineageError("Delegation v3 parent manifest contains invalid JSON.");
     }
     const manifest = parseCodexRunManifest(value);
-    if (manifest.schema_version !== 3 || manifest.repo_id !== repoId) {
+    if (manifest.schema_version !== 3 || manifest.repo_id !== repoId || manifest.run_id !== runId) {
       throw lineageError("Delegation v3 children require a matching schema-version 3 parent run.");
     }
     return manifest;
@@ -540,31 +536,6 @@ export class DelegationV3LineageService {
       result: parseDelegationResultV3(text, manifest.repo_id, manifest.run_id),
       text
     };
-  }
-
-  private async countChildren(rootRunId: string): Promise<number> {
-    const runsDir = `${this.rootPath}/.chatgpt/codex-runs`;
-    let entries;
-    try {
-      entries = await readdir(runsDir, { withFileTypes: true });
-    } catch (error) {
-      if (isNotFoundError(error)) return 0;
-      throw error;
-    }
-    if (entries.length > MAX_LINEAGE_SCAN_ENTRIES) return MAX_DELEGATION_V3_CHILDREN;
-    let count = 0;
-    for (const entry of entries) {
-      if (!entry.isDirectory() || !AgentRunnerRunIdSchema.safeParse(entry.name).success) continue;
-      try {
-        const text = await readSafeRunArtifact(this.rootPath, codexRunPaths(entry.name).manifestPath, MAX_MANIFEST_BYTES);
-        if (!text) continue;
-        const manifest = parseCodexRunManifest(JSON.parse(text) as unknown);
-        if (manifest.schema_version === 3 && manifest.task.lineage?.root_run_id === rootRunId) count += 1;
-      } catch {
-        // Malformed unrelated run artifacts do not weaken the bounded lineage count.
-      }
-    }
-    return count;
   }
 
   private buildNextTaskPayload(

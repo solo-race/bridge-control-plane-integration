@@ -1,7 +1,7 @@
 import type { ControlPlaneRunner } from "../runner/control-plane-contracts.js";
 import { AgentRunnerAttemptSchema, type AgentRunnerAttempt } from "./artifact-contracts.js";
 import { readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
-import { runPaths } from "./run-store.js";
+import { runDirectory } from "../services/codex-run-paths.js";
 import { clockDate } from "./clock.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { ZodError } from "zod";
@@ -104,7 +104,7 @@ export class DelegationAttemptStore {
 }
 
 export function attemptPath(runId: string): string {
-  return `${runPaths(runId).run_dir}/runner.attempt.json`;
+  return `${runDirectory(runId)}/runner.attempt.json`;
 }
 
 function invalidAttempt(message = "Runner attempt identity does not match the selected run."): RepoReaderError {

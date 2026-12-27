@@ -4,7 +4,7 @@ import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
 import { isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
 import type { GitPathState, GitService } from "./git-service.js";
 import type { CodexRunManifest } from "./codex-run-manifest.js";
-import { effectiveForbiddenPatterns, isCodexRunArtifact, matchesAnyPattern } from "./codex-task-policy.js";
+import { effectiveForbiddenPatterns, matchesAnyPattern } from "./codex-task-policy.js";
 import { uniqueSorted } from "./unique.js";
 
 type AcceptanceEntry = NonNullable<CodexParsedResult["acceptance_results"]>[number];
@@ -237,8 +237,6 @@ export function isReviewOperationalArtifact(path: string, runId: string): boolea
   // Sibling and parent runs may have generated receipts in the same worktree.
   const run = /^\.chatgpt\/codex-runs\/([^/]+)\/(.+)$/.exec(normalized);
   if (!run || (run[1] !== runId && !AgentRunnerRunIdSchema.safeParse(run[1]).success)) return false;
-  return isCodexRunArtifact(normalized, run[1]!)
-    || run[2] === "runner.status.json"
-    || run[2] === "runner.events.jsonl"
+  return ["PROMPT.md", "run.json", "RESULT.json", "RESULT.md", "runner.status.json", "runner.events.jsonl"].includes(run[2]!)
     || /^interactions\/turn-\d{4}\.question\.json$/.test(run[2]!);
 }

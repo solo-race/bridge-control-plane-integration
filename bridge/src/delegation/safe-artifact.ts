@@ -1,11 +1,37 @@
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { link, lstat, open, realpath, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { link, lstat, open, readdir, realpath, rm } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { readFilePrefix } from "../services/bounded-read.js";
-import { isPathWithinRoot } from "../services/path-sandbox.js";
-import { RepoReaderError } from "../runtime/errors.js";
+import { isPathWithinRoot, PathSandbox } from "../services/path-sandbox.js";
+import { AGENT_RUNNER_RUNS_DIR } from "../policies/delegation-control-artifacts.js";
+import { isArtifactReadError, RepoReaderError } from "../runtime/errors.js";
 import { atomicWriteJson, isAlreadyExistsOrLoop, isNotFoundError } from "../runtime/fs-helpers.js";
+
+// Resolve the parent inside the sandbox, but never follow a runs-root link,
+// including a dangling link that realpath would report as missing.
+export async function resolveRunsDirectory(root: string): Promise<string | undefined> {
+  try {
+    const parent = await new PathSandbox(root).resolve(dirname(AGENT_RUNNER_RUNS_DIR));
+    const path = join(parent.absolutePath, basename(AGENT_RUNNER_RUNS_DIR));
+    if ((await lstat(path)).isDirectory()) return path;
+  } catch (error) {
+    if (isNotFoundError(error)) return undefined;
+    if (!isArtifactReadError(error)) throw error;
+  }
+  throw artifactError(AGENT_RUNNER_RUNS_DIR);
+}
+
+export async function readRunEntries(root: string) {
+  const path = await resolveRunsDirectory(root);
+  if (!path) return [];
+  try {
+    return await readdir(path, { withFileTypes: true });
+  } catch (error) {
+    if (isNotFoundError(error)) return [];
+    throw error;
+  }
+}
 
 // Shared boundary for repository-owned delegation artifacts.
 export async function readSafeRunArtifact(root: string, path: string, maxBytes: number): Promise<string | undefined> {

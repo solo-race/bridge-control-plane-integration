@@ -4,12 +4,12 @@ import { join } from "node:path";
 import {
   AgentInteractionQuestionSchema,
   AgentInteractionReplySchema,
-  AgentRunnerRunIdSchema,
   AgentRunnerSessionSchema,
   type AgentInteractionQuestion,
   type AgentInteractionReply,
   type AgentRunnerSession
 } from "./artifact-contracts.js";
+import { runDirectory } from "../services/codex-run-paths.js";
 import { isPathWithinRoot } from "../services/path-sandbox.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { atomicWriteJson, isAlreadyExistsError, isNotFoundError, writeExclusiveJson } from "../runtime/fs-helpers.js";
@@ -152,12 +152,6 @@ export function interactionPaths(runId: string, turnIndex: number) {
 
 export function sessionPath(runId: string): string {
   return `${runDirectory(runId)}/runner.session.json`;
-}
-
-function runDirectory(runId: string): string {
-  const parsed = AgentRunnerRunIdSchema.safeParse(runId);
-  if (!parsed.success) throw interactionError("Invalid agent runner run id.");
-  return `.chatgpt/codex-runs/${parsed.data}`;
 }
 
 function assertBinding(actualRepo: string, actualRun: string, repoId: string, runId: string): void {

@@ -1,8 +1,8 @@
+import { runDirectory } from "../services/codex-run-paths.js";
 import { isRecord } from "../runtime/is-record.js";
 import { writeExclusiveJson, isAlreadyExistsError } from "../runtime/fs-helpers.js";
 import { clockDate, nextTimestamp } from "./clock.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { AgentRunnerRunIdSchema } from "./artifact-contracts.js";
 import { assertSafeRunDirectory, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 
 const MAX_ANSWER_DELIVERY_BYTES = 16 * 1024;
@@ -37,7 +37,7 @@ export class AnswerDeliveryStore {
   constructor(private readonly root: string, private readonly now: () => Date = () => new Date()) {}
 
   async read(repoId: string, runId: string): Promise<AnswerDeliveryRecord | undefined> {
-    validateIdentity(repoId, runId);
+    validateRepoId(repoId);
     const raw = await readSafeRunArtifact(this.root, answerDeliveryPath(runId), MAX_ANSWER_DELIVERY_BYTES);
     if (raw === undefined) return undefined;
     let value: unknown;
@@ -53,7 +53,7 @@ export class AnswerDeliveryStore {
 
   /** Create the immutable target intent before any upstream answer call. */
   async createIntent(input: AnswerDeliveryIntentInput): Promise<AnswerDeliveryRecord> {
-    validateIdentity(input.repo_id, input.run_id);
+    validateRepoId(input.repo_id);
     const timestamp = input.created_at ?? input.updated_at ?? clockDate(this.now, invalidDelivery).toISOString();
     const updatedAt = input.updated_at ?? timestamp;
     if (timestamp !== updatedAt) {
@@ -166,16 +166,7 @@ export class AnswerDeliveryStore {
 }
 
 export function answerDeliveryPath(runId: string): string {
-  if (!AgentRunnerRunIdSchema.safeParse(runId).success) {
-    throw invalidDelivery("Invalid agent runner run id.");
-  }
   return `${runDirectory(runId)}/runner.answer-delivery.json`;
-}
-
-function runDirectory(runId: string): string {
-  const parsed = AgentRunnerRunIdSchema.safeParse(runId);
-  if (!parsed.success) throw invalidDelivery("Invalid agent runner run id.");
-  return `.chatgpt/codex-runs/${parsed.data}`;
 }
 
 function parseRecord(value: unknown): AnswerDeliveryRecord {
@@ -225,12 +216,9 @@ function sameTarget(left: AnswerDeliveryRecord, right: AnswerDeliveryRecord): bo
     && left.interaction_id === right.interaction_id;
 }
 
-function validateIdentity(repoId: string, runId: string): void {
+function validateRepoId(repoId: string): void {
   if (typeof repoId !== "string" || repoId.length < 1 || repoId.length > 200 || /[\0\r\n]/.test(repoId)) {
     throw invalidDelivery("Invalid answer delivery repository identity.");
-  }
-  if (!AgentRunnerRunIdSchema.safeParse(runId).success) {
-    throw invalidDelivery("Invalid answer delivery run identity.");
   }
 }
 

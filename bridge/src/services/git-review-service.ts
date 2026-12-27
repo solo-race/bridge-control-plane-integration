@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { GitReviewInput, GitReviewResult } from "../contracts/git-review.contract.js";
 import { ValidateResultSchema, ValidationIdSchema } from "../contracts/validation.contract.js";
 import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
+import { AGENT_RUNNER_RUNS_DIR } from "../policies/delegation-control-artifacts.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { isArtifactReadError, RepoReaderError } from "../runtime/errors.js";
 import { IgnoreEngine } from "./ignore-engine.js";
@@ -396,7 +397,7 @@ function isGeneratedPath(path: string): boolean {
 }
 
 function isLocalCodexArtifactPath(path: string): boolean {
-  return path.startsWith(".chatgpt/codex-runs/");
+  return path.startsWith(`${AGENT_RUNNER_RUNS_DIR}/`);
 }
 
 type GitDiff = Awaited<ReturnType<GitService["diff"]>>;

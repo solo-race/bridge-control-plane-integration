@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, symlink, unlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
@@ -90,6 +90,21 @@ describe("Delegation v3 lineage", () => {
       code: "RUNNER_POLICY_BLOCKED",
       message: "Delegation v3 parent manifest is unavailable.",
       diagnostics: { parent_run_id: missingParentRunId }
+    });
+  });
+
+  test("rejects a parent manifest copied into another run directory", async () => {
+    const { root } = await lineageFixture();
+    const service = taskService(root);
+    const parent = await service.write(rootTask());
+    const alias = join(root, ".chatgpt", "codex-runs", CHILD_ONE_ID);
+    await mkdir(alias);
+    await copyFile(join(root, parent.manifest_path), join(alias, "run.json"));
+    await expect(service.prepare({
+      ...rootTask(), run_id: CHILD_TWO_ID,
+      lineage: { kind: "corrective", parent_run_id: CHILD_ONE_ID, reason: "Verify parent binding." }
+    })).rejects.toMatchObject({
+      code: "RUNNER_POLICY_BLOCKED", message: expect.stringContaining("matching schema-version 3 parent")
     });
   });
 

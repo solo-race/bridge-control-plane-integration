@@ -1,8 +1,9 @@
 import { z } from "zod";
+import { runDirectory } from "../services/codex-run-paths.js";
 import { writeExclusiveJson, isAlreadyExistsError } from "../runtime/fs-helpers.js";
 import { clockDate } from "./clock.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { AGENT_RUNNER_RUNS_DIR, AgentRunnerRunIdSchema } from "./artifact-contracts.js";
+import { AgentRunnerRunIdSchema } from "./artifact-contracts.js";
 import { assertSafeRunDirectory, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 
 const MAX_CANCEL_INTENT_BYTES = 16 * 1024;
@@ -86,7 +87,7 @@ export class CancelIntentStore {
   }
 
   private async readActive(repoId: string, runId: string): Promise<StoredCancelIntent | undefined> {
-    validateIdentity(repoId, runId);
+    validateRepoId(repoId);
     const path = cancelIntentPath(runId);
     const record = await this.readAt(repoId, runId, path);
     if (record === undefined) return undefined;
@@ -123,7 +124,7 @@ export class CancelIntentStore {
     input: CancelIntentRequestInput,
     authorizeWrite?: (path: string, bytes: number) => void
   ): Promise<CancelIntentRecord> {
-    validateIdentity(input.repoId, input.runId);
+    validateRepoId(input.repoId);
     if (!CancelIntentReasonSchema.safeParse(input.reason).success) {
       throw invalidCancelIntent("Cancel intent reason is not part of the recorded vocabulary.");
     }
@@ -257,12 +258,6 @@ function manualCancelIntentPath(runId: string): string {
   return `${runDirectory(runId)}/runner.cancel.manual.json`;
 }
 
-function runDirectory(runId: string): string {
-  const parsed = AgentRunnerRunIdSchema.safeParse(runId);
-  if (!parsed.success) throw invalidCancelIntent("Invalid agent runner run id.");
-  return `${AGENT_RUNNER_RUNS_DIR}/${parsed.data}`;
-}
-
 function parseRecord(value: unknown): CancelIntentRecord {
   const parsed = CancelIntentRecordSchema.safeParse(value);
   if (!parsed.success) {
@@ -271,12 +266,9 @@ function parseRecord(value: unknown): CancelIntentRecord {
   return parsed.data;
 }
 
-function validateIdentity(repoId: string, runId: string): void {
+function validateRepoId(repoId: string): void {
   if (!RepoIdSchema.safeParse(repoId).success) {
     throw invalidCancelIntent("Invalid cancel intent repository identity.");
-  }
-  if (!AgentRunnerRunIdSchema.safeParse(runId).success) {
-    throw invalidCancelIntent("Invalid cancel intent run identity.");
   }
 }
 

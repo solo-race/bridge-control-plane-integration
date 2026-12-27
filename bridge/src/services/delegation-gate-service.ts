@@ -1,6 +1,4 @@
 import { readObservedTerminal, receiptMatches } from "./runner-receipt.js";
-import { readdir } from "node:fs/promises";
-import { join } from "node:path";
 import { ZodError } from "zod";
 import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
 import {
@@ -15,11 +13,10 @@ import {
   type CodexReviewAttestationAny
 } from "../contracts/codex-review-attestation.contract.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
-import { RepoReaderError } from "../runtime/errors.js";
-import { isNotFoundError } from "../runtime/fs-helpers.js";
-import { readSafeRunArtifact, writeSafeRunJson } from "../delegation/safe-artifact.js";
+import { isArtifactReadError, RepoReaderError } from "../runtime/errors.js";
+import { readRunEntries, readSafeRunArtifact, writeSafeRunJson } from "../delegation/safe-artifact.js";
 import { parseCodexRunManifest } from "./codex-run-manifest.js";
-import { CODEX_RUN_DIR, codexRunPaths } from "./codex-run-paths.js";
+import { codexRunPaths } from "./codex-run-paths.js";
 import {
   parseDelegationManifestV3,
   parseDelegationResultV3
@@ -209,7 +206,7 @@ export class DelegationGateService {
 
   private async discoverRunIds(): Promise<{ run_ids: string[]; truncated: boolean; warnings: string[] }> {
     try {
-      const entries = (await readdir(join(this.root, CODEX_RUN_DIR), { withFileTypes: true }))
+      const entries = (await readRunEntries(this.root))
         .filter((entry) => entry.isDirectory())
         .map(({ name }) => name)
         .sort((left, right) => right.localeCompare(left));
@@ -220,7 +217,7 @@ export class DelegationGateService {
         warnings: truncated ? ["DELEGATION_GATE_DISCOVERY_TRUNCATED"] : []
       };
     } catch (error) {
-      if (isNotFoundError(error)) return { run_ids: [], truncated: false, warnings: [] };
+      if (!isArtifactReadError(error)) throw error;
       return { run_ids: [], truncated: true, warnings: ["DELEGATION_GATE_DISCOVERY_UNSAFE"] };
     }
   }

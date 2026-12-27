@@ -9,7 +9,7 @@ import {
 } from "./artifact-contracts.js";
 import { removeClaimedMarker } from "./marker.js";
 import { assertSafeRunDirectory, createExclusiveRunJson, readSafeRunArtifact } from "./safe-artifact.js";
-import { runPaths } from "./run-store.js";
+import { runPaths } from "../services/codex-run-paths.js";
 import { clockDate } from "./clock.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isAlreadyExistsOrLoop, isNotFoundError } from "../runtime/fs-helpers.js";

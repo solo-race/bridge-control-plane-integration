@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ZodError, type ZodType } from "zod";
 import type { CodexSteerReceipt } from "../contracts/codex-steer.contract.js";
 import { AgentRunnerRunIdSchema, type AgentRunnerMetadata } from "../delegation/artifact-contracts.js";
-import { runPaths } from "../delegation/run-store.js";
+import { runPaths } from "../services/codex-run-paths.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import type { PlaneRouting } from "./steering-runtime.js";
 import { ControlPlaneClient } from "./control-plane-client.js";

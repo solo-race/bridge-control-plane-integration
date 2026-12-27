@@ -4,9 +4,9 @@ import {
   type GitFetchInput, type GitFetchResult, type GitPullInput, type GitPullResult,
   type GitPushInput, type GitPushResult
 } from "../contracts/git-remote.contract.js";
+import { AGENT_RUNNER_RUNS_DIR } from "../policies/delegation-control-artifacts.js";
 import { hasShipOperations } from "../policies/operations-defaults.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { CODEX_RUN_DIR } from "./codex-run-paths.js";
 import { gitOperationEnv } from "./git-operation-safety.js";
 import type { OperationsPolicy } from "./operations-policy.js";
 import { runProcessWithTail } from "./process-exec.js";
@@ -192,7 +192,7 @@ export class GitRemoteService {
       "diff", "--no-ext-diff", "--ignore-submodules=none", "--no-renames", "--name-only", "-z", head, tree, "--"
     ]));
     for (const path of conflicts) changed.add(path);
-    if (pathsOverlap(changed, new Set([CODEX_RUN_DIR]))) {
+    if (pathsOverlap(changed, new Set([AGENT_RUNNER_RUNS_DIR]))) {
       throw new RepoReaderError("INTERNAL_ARTIFACT_BLOCKED", "Pull cannot modify private delegation run state.");
     }
     // Unlike ls-files --ignored --directory, this includes ignored children

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { access, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
@@ -198,6 +198,16 @@ describe("DelegationV3TaskService", () => {
     expect(before[0]).toContain(JSON.parse(before[1]!).task.prompt);
     await expect(write("Replacement.")).rejects.toMatchObject({ code: "WRITE_TARGET_EXISTS" });
     expect(await read()).toEqual(before);
+  });
+
+  test("a linked runs directory cannot receive a task that discovery would reject", async () => {
+    const { root } = await repoFixture(false);
+    await mkdir(join(root, ".chatgpt"), { recursive: true });
+    await symlink(join(root, "src"), join(root, ".chatgpt", "codex-runs"), "dir");
+    const run_id = "2026-07-18T230000Z-unsafe";
+    const task = { repo_id: "fixture", run_id, prompt: "Inspect.", authorization_scope: ["src/**"] };
+    await expect(taskService(root).write(task)).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
+    await expect(access(join(root, "src", run_id))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   test("a denied review gate never leaves a discoverable queued task", async () => {

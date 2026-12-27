@@ -77,10 +77,3 @@ export function bindPromptToBaseline(prompt: string, baseline: CodexBaseline): s
 export function matchesAnyPattern(path: string, patterns: readonly string[]): boolean {
   return patterns.some((pattern) => matchesGlob(path, pattern));
 }
-
-export function isCodexRunArtifact(path: string, runId: string): boolean {
-  return path === `.chatgpt/codex-runs/${runId}/PROMPT.md`
-    || path === `.chatgpt/codex-runs/${runId}/run.json`
-    || path === `.chatgpt/codex-runs/${runId}/RESULT.json`
-    || path === `.chatgpt/codex-runs/${runId}/RESULT.md`;
-}
