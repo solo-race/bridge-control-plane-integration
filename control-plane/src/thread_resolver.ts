@@ -4,7 +4,6 @@ import { is_allowed_path, project_id_for_path } from "./config.js";
 import { Chat } from "./models.js";
 import type { McpStorage } from "./storage.js";
 
-export { HOOK_HISTORY_PREFIX } from "./hook_history.js";
 export const TRACKED_TURN_HISTORY_PREFIX = "tracked_turn:";
 
 export class ThreadResolution {

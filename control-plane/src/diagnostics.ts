@@ -2,8 +2,6 @@ import { readFileSync } from "node:fs";
 import { extname } from "node:path";
 import { isObject, sha256, staleness_seconds, type Payload } from "./common.js";
 
-export { now_iso } from "./common.js";
-
 const SECRET_FIELDS = new Set(["authorization", "auth", "bearer"]);
 const ACCOUNT_PRIVATE_FIELDS = new Set([
   "accountid", "balance", "chatgptaccountid", "email", "identityid", "limitid",

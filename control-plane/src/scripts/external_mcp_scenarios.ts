@@ -1,9 +1,10 @@
 import { basename } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isObject, type Payload } from "../common.js";
+import { OPERATION_TERMINAL_STATUSES } from "../statuses.js";
 import { TERMINAL_COMMAND_STATUSES, utc_now } from "./external_mcp_common.js";
 import {
-  LiveRun, TERMINAL_OPERATION_STATUSES, active_slots, count, evidence, quick_write_prompt, stamp,
+  LiveRun, active_slots, count, evidence, quick_write_prompt, stamp,
 } from "./external_mcp_report.js";
 
 function long_running_prompt(id: string, seconds: number, n: number): string {
@@ -108,7 +109,7 @@ export async function run_parallel_stress_scenario(run: LiveRun): Promise<Payloa
   });
   result.samples = samples;
   result.lastStatuses = statuses;
-  const pending = Object.keys(operations).filter(name => !TERMINAL_OPERATION_STATUSES.has(statuses[name]?.result?.status));
+  const pending = Object.keys(operations).filter(name => !OPERATION_TERMINAL_STATUSES.has(statuses[name]?.result?.status));
   if (pending.length) {
     run.finding("codex_get_operation_status", "parallel stress terminal completion",
       "all stress operations reach terminal state before scenario timeout", "nonterminal=" + JSON.stringify(pending.toSorted()),
@@ -129,7 +130,7 @@ async function wait_for_operation(run: LiveRun, operation_id: string, mode: "ter
       operation_id, last_messages: 2, message_max_chars: 1000, progress_events: 5,
     }, 15);
     if (mode === "turn" && latest.result?.threadId && latest.result?.turnId) break;
-    if (TERMINAL_OPERATION_STATUSES.has(latest.result?.status)) break;
+    if (OPERATION_TERMINAL_STATUSES.has(latest.result?.status)) break;
     await sleep(mode === "turn" ? 5000 : 10_000);
   }
   return latest;
@@ -190,7 +191,7 @@ export async function run_steer_interrupt_scenario(run: LiveRun): Promise<Payloa
   const statuses = await run.poll_statuses(operations, { timeout: 180, interval: 10 });
   result.lastStatuses = statuses;
   for (const [name, status] of Object.entries(statuses)) {
-    if (!TERMINAL_OPERATION_STATUSES.has(status.result?.status)) {
+    if (!OPERATION_TERMINAL_STATUSES.has(status.result?.status)) {
       run.finding("codex_get_operation_status", "steer/interrupt terminal " + name, "operation reaches terminal after interrupt",
         "status=" + (status.result?.status ?? "None"), evidence(status_compact(status)), "S1");
     }

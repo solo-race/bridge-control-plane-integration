@@ -2,12 +2,13 @@ import { describe, expect, test } from "vitest";
 import { type Payload } from "../src/common.js";
 import {
   extract_review_thread_id, extract_review_turn_id, fallback_terminal_should_replace_live,
-  is_sqlite_busy_exception, mark_recovered_terminal_evidence, merge_turn_messages, operation_client_request_id,
+  mark_recovered_terminal_evidence, merge_turn_messages, normalize_turn_status,
+  operation_client_request_id,
   operation_next_action, operation_poll_after, operation_reconciliation_state, operation_request_from_row,
   operation_request_payload, operation_review_start_attempted, operation_row_to_tool, operation_tool_args,
   plan_row_to_tool, review_target_from_args, review_target_label,
   review_turn_initial_status, stable_mtime_ns, terminal_evidence_from_status,
-  turn_status_has_trusted_terminal_evidence, turn_status_with_final_message,
+  turn_status_has_trusted_terminal_evidence,
 } from "../src/operation_payloads.js";
 
 describe("operation and turn reconciliation", () => {
@@ -16,8 +17,9 @@ describe("operation and turn reconciliation", () => {
   const failure = { ...complete, status: "failed" };
 
   test("final text and unobserved terminal labels cannot settle an operation", () => {
-    expect(turn_status_with_final_message(" running ", "final output")).toBe("running");
-    expect(turn_status_with_final_message(null, "final output")).toBe("unknown");
+    expect(normalize_turn_status(" Running ")).toBe("running");
+    expect(normalize_turn_status(null)).toBe("unknown");
+    expect(turn_status_has_trusted_terminal_evidence({ status: "running", finalMessage: "final output" })).toBe(false);
     expect(terminal_evidence_from_status("completed", { ...observed, observed_at: null }))
       .toEqual({ trusted: false, source: null, method: null, observedAt: null });
     expect(turn_status_has_trusted_terminal_evidence({ status: "completed", completed_at: "t" })).toBe(false);
@@ -51,9 +53,6 @@ describe("operation and turn reconciliation", () => {
     expect(merge_turn_messages({ status: "running", hasMore: true }, fallback, { source: "mixed" })).toEqual({
       latestMessages: ["text"], last_messages: ["text"], source: "mixed", status: "running", hasMore: false,
     });
-    expect(is_sqlite_busy_exception(new Error("database table is locked"))).toBe(true);
-    expect(is_sqlite_busy_exception({ errcode: 517 })).toBe(true);
-    expect(is_sqlite_busy_exception(new Error("no such column"))).toBe(false);
   });
 });
 
@@ -73,7 +72,7 @@ describe("durable request projections", () => {
     expect(operation_tool_args({ client_request_id: "id", operation_type: "type", _private: 1 }))
       .toEqual({ first_message_timeout_seconds: 0, _private: 1 });
     expect(operation_tool_args({ first_message_timeout_seconds: 7 })).toEqual({ first_message_timeout_seconds: 7 });
-    for (const request_json of ["[1]", "null", "{bad", "42"]) expect(operation_request_from_row({ request_json })).toEqual({});
+    for (const request_json of ["[1]", "[]", "null", "{", "{bad", "42"]) expect(operation_request_from_row({ request_json })).toEqual({});
   });
 
   test("projects only public request values and safe state while retaining aliases and nulls", () => {

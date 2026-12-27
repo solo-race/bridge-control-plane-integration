@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ProjectChatCatalog, project_id_for_path } from "../src/catalog.js";
-import { ServerConfig } from "../src/config.js";
+import { ProjectChatCatalog } from "../src/catalog.js";
+import { project_id_for_path, ServerConfig } from "../src/config.js";
 import { build_fts_query, SearchIndex } from "../src/search.js";
 import { McpStorage } from "../src/storage.js";
 

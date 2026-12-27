@@ -6,8 +6,8 @@ import { event_to_tool, redact_payload, redact_text } from "./diagnostics.js";
 import {
   CodexMcpError, busy, invalid_argument, pending_interaction_not_found, pending_interaction_unavailable, send_failed, thread_not_found,
 } from "./errors.js";
-import { operation_request_from_row, pending_interaction_summary } from "./operation_payloads.js";
-import { response_for_worker } from "./pending_interactions.js";
+import { operation_request_from_row } from "./operation_payloads.js";
+import { interaction_row_to_tool, response_for_worker } from "./pending_interactions.js";
 import { OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
 import { has_turn_receipt } from "./storage_operations.js";
 import type { ToolService } from "./tools.js";
@@ -153,7 +153,7 @@ export class ThreadLifecycleService {
         if (rows.size >= limit) break;
       }
     }
-    return [...rows.values()].map(pending_interaction_summary);
+    return [...rows.values()].map(interaction_row_to_tool);
   }
 
   codex_list_pending_interactions(args: Payload): Payload {
@@ -182,7 +182,7 @@ export class ThreadLifecycleService {
     const limit = bounded_int(args.limit ?? 50, 1, 200);
     const filter = { thread_id, turn_id, project_id, status, limit };
     const unassigned = this.ctx.config.bound_projects !== null && (operationId || workflowId) && !thread_id && !turn_id;
-    const interactions = unassigned ? [] : this.visible_interactions(filter).map(pending_interaction_summary);
+    const interactions = unassigned ? [] : this.visible_interactions(filter).map(interaction_row_to_tool);
     return {
       ok: true, operationId, workflowId, threadId: thread_id, turnId: turn_id, interactions,
       returned_count: interactions.length, returnedCount: interactions.length,

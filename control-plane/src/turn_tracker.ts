@@ -713,7 +713,7 @@ export class TurnTracker {
     });
   }
 
-  mark_interaction_resolved(_method: string, params: Payload): void {
+  mark_interaction_resolved(params: Payload): void {
     const turn_id = String(params.turnId || this.active.get(params.threadId) || "");
     if (!turn_id) return;
     const turn = this.storage.get_tracked_turn(turn_id);
@@ -725,11 +725,6 @@ export class TurnTracker {
         execution_json: execution_json(turn, { kind: "progress", method: "interaction_resolved", stage: "waiting_for_model" }, at),
       });
     }
-  }
-
-  mark_approval_auto_declined(params: Payload, _options: { reason: string }): void {
-    void _options; // The historical API accepts a reason but records the generic waiting message.
-    this.mark_pending_interaction("item/commandExecution/requestApproval", params);
   }
 
   private mirror_turn_started(options: RegisterTurn, status: string, timestamp: string) {

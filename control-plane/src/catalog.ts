@@ -11,11 +11,10 @@ import { HOOK_HISTORY_PREFIX, HookHistoryReader, type HookThreadRecord } from ".
 import { KbHistoryReader, type KbThreadRecord } from "./kb_history.js";
 import { Chat, Project } from "./models.js";
 import type { McpStorage } from "./storage.js";
+import { TRACKED_TURN_HISTORY_PREFIX } from "./thread_resolver.js";
 import {
   infer_transcript_tail_status, iter_transcript_files, mtime_iso, read_session_meta, type StatusEvidence,
 } from "./transcripts.js";
-
-export { project_id_for_path };
 
 const PRIORITY = new Map(["registry", "kb_history", "hook_history", "transcript_index", "sqlite", "disk_scan",
   "app_server", "mixed"].map((name, index) => [name, index + 1]));
@@ -39,7 +38,7 @@ function chat_status(status: string): string {
 }
 
 function virtual_history(path: string): boolean {
-  return path.startsWith(HOOK_HISTORY_PREFIX) || path.startsWith("tracked_turn:");
+  return path.startsWith(HOOK_HISTORY_PREFIX) || path.startsWith(TRACKED_TURN_HISTORY_PREFIX);
 }
 
 function merge_history(
@@ -261,7 +260,14 @@ export class ProjectChatCatalog {
   get_chat(chat_id: string, project_id?: string | null): Chat | null {
     this.ensure_refreshed();
     const id = project_id && (this.resolve_project_ref(project_id)?.project_id ?? project_id);
-    const chat = this.chats.get(chat_id) ?? [...this.chats.values()].find(c => c.thread_id === chat_id);
+    let chat = this.chats.get(chat_id);
+    if (!chat) {
+      for (const candidate of this.chats.values()) {
+        if (candidate.thread_id !== chat_id) continue;
+        chat = candidate;
+        break;
+      }
+    }
     return chat && (!id || chat.project_id === id) ? chat : null;
   }
 
@@ -273,7 +279,7 @@ export class ProjectChatCatalog {
   locate_transcript(chat: Chat): string | null {
     const path = chat.transcript_path;
     if (this.config.bound_projects !== null) {
-      if (path !== "tracked_turn:" + chat.thread_id) return null;
+      if (path !== TRACKED_TURN_HISTORY_PREFIX + chat.thread_id) return null;
       try { this.require_recorded_project(chat.project_id, chat.project_path); }
       catch { return null; }
       return path;
@@ -296,7 +302,7 @@ export class ProjectChatCatalog {
     if (path.startsWith(HOOK_HISTORY_PREFIX)) {
       return this.hook_history.infer_thread_status(this.hook_history.thread_id_from_uri(path) || chat.thread_id);
     }
-    if (path.startsWith("tracked_turn:")) return [chat.status, "medium", ["status inferred from tracked_turn journal"]];
+    if (path.startsWith(TRACKED_TURN_HISTORY_PREFIX)) return [chat.status, "medium", ["status inferred from tracked_turn journal"]];
     let stat;
     try { stat = statSync(path); }
     catch { return ["unknown", "low", ["transcript stat failed"]]; }

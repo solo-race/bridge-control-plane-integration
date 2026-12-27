@@ -5,8 +5,6 @@ import { load_deepseek_settings } from "./deepseek_client.js";
 import { invalid_argument } from "./errors.js";
 import { type Chat, TranscriptMessage, type TranscriptTurn } from "./models.js";
 
-export { last_line as last_source_line } from "./chat_summarizer.js";
-
 export function chat_to_tool(chat: Chat, { include_preview, title_max_chars, preview_max_chars }: {
   include_preview: boolean; title_max_chars: number; preview_max_chars: number;
 }): Payload {

@@ -21,7 +21,6 @@ export const app_server_busy = errorFactory("CODEX_BUSY", true);
 export const send_failed = errorFactory("CODEX_SEND_FAILED");
 export const state_busy = errorFactory("CODEX_STATE_BUSY", true);
 export const timeout = errorFactory("CODEX_TIMEOUT", true);
-export const summary_failed = errorFactory("CODEX_SUMMARY_FAILED", true);
 export const pending_interaction_unavailable = errorFactory("CODEX_PENDING_INTERACTION_UNAVAILABLE", true);
 export const thread_not_found = (thread_id: string) =>
   new CodexMcpError("CODEX_THREAD_NOT_FOUND", "Codex thread was not found: " + thread_id, { thread_id });

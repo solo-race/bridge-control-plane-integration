@@ -1,21 +1,23 @@
 import { statSync } from "node:fs";
 import type { ProjectChatCatalog } from "./catalog.js";
 import {
-  budget_for_result, chat_to_tool, compact_message, filter_output_messages, last_message_by_role, last_source_line,
+  budget_for_result, chat_to_tool, compact_message, filter_output_messages, last_message_by_role,
   latest_turn, limit_tail, message_to_tool, messages_to_markdown, output_title, select_messages, split_selected_messages,
   summary_cache_key, summary_filter_version, summary_to_markdown, with_budget,
 } from "./chat_payloads.js";
-import { summarize_chat_history } from "./chat_summarizer.js";
+import { last_source_line, summarize_chat_history } from "./chat_summarizer.js";
 import { bounded_int, now_iso, optional_string, type Payload, required_string, truncate_text } from "./common.js";
 import { path_key, type ServerConfig } from "./config.js";
 import { redact_text } from "./diagnostics.js";
 import { invalid_argument, project_not_found, thread_not_found, transcript_not_found } from "./errors.js";
+import { HOOK_HISTORY_PREFIX } from "./hook_history.js";
 import { get_logger } from "./logging_utils.js";
 import { type Chat, type Project, TranscriptMessage, TranscriptSummary, TranscriptTurn } from "./models.js";
-import { pending_interaction_summary, plan_row_to_tool, stable_mtime_ns } from "./operation_payloads.js";
+import { plan_row_to_tool, stable_mtime_ns } from "./operation_payloads.js";
+import { interaction_row_to_tool } from "./pending_interactions.js";
 import { SearchIndex, SearchIndexStatus } from "./search.js";
 import type { McpStorage } from "./storage.js";
-import { HOOK_HISTORY_PREFIX, type ThreadResolver, TRACKED_TURN_HISTORY_PREFIX } from "./thread_resolver.js";
+import { type ThreadResolver, TRACKED_TURN_HISTORY_PREFIX } from "./thread_resolver.js";
 import { import_transcript_to_tracking } from "./transcript_importer.js";
 import { mtime_iso, type ParseOptions, parse_transcript } from "./transcripts.js";
 import { latest_plan_item } from "./turn_tracker.js";
@@ -132,7 +134,7 @@ export class ChatService {
       const [inferred, initial_confidence, evidence] = catalog.infer_chat_status(chat, active_window);
       let status = inferred;
       let confidence = initial_confidence;
-      const pending = storage.list_pending_interactions({ thread_id, status: "pending", limit: 10 }).map(pending_interaction_summary);
+      const pending = storage.list_pending_interactions({ thread_id, status: "pending", limit: 10 }).map(interaction_row_to_tool);
       const pending_question = pending.find(item => item.kind === "user_input") ?? null;
       if (pending.length && !ACTIVE.has(status)) {
         status = pending_question ? "waiting_for_user_input" : "waiting_for_approval";

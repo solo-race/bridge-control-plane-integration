@@ -9,7 +9,8 @@ import { check, redact_payload } from "./diagnostics.js";
 import { DiagnosticScope } from "./diagnostic_scope.js";
 import { invalid_argument } from "./errors.js";
 import { execution_observation } from "./execution_observation.js";
-import { operation_request_from_row, pending_interaction_summary, turn_status_has_trusted_terminal_evidence } from "./operation_payloads.js";
+import { operation_request_from_row, turn_status_has_trusted_terminal_evidence } from "./operation_payloads.js";
+import { interaction_row_to_tool } from "./pending_interactions.js";
 import { OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_TERMINAL_STATUSES } from "./statuses.js";
 import type { ToolService } from "./tools.js";
 import { progress_event_to_tool, turn_progress_status_fields, visible_turn_last_error } from "./turn_tracker.js";
@@ -104,7 +105,7 @@ export class DiagnosticEvidence {
     const { threadId: thread_id, turnId: turn_id } = context;
     const filter = { thread_id, turn_id, status: "pending", limit };
     return thread_id || turn_id ? this.ctx.lifecycle.pending_interactions_for_context(filter)
-      : this.ctx.lifecycle.visible_interactions(filter).map(pending_interaction_summary);
+      : this.ctx.lifecycle.visible_interactions(filter).map(interaction_row_to_tool);
   }
 
   active_turns_snapshot(app_status: Payload): Payload[] {

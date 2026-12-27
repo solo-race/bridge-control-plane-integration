@@ -289,7 +289,7 @@ it("combines same-attempt outputs with terminal records only after interactions 
   tracker.mark_pending_interaction("item/tool/requestUserInput", ids);
   expect(status("combined").status).toBe("waiting_for_user_input");
   expect(status("combined")).not.toHaveProperty("sessionResult");
-  tracker.mark_interaction_resolved("item/tool/requestUserInput", ids);
+  tracker.mark_interaction_resolved(ids);
   for (const result of [status("combined"), status("combined")]) {
     expect(result).toMatchObject({ status: "completed", sessionResult: { source: "assistant" }, finalReport: { text: "answer" } });
   }

@@ -4,9 +4,9 @@ import {
 } from "./common.js";
 import { canonical_existing_path, is_allowed_path, path_key } from "./config.js";
 import { busy, invalid_argument, project_not_found, send_failed, state_busy, thread_not_found } from "./errors.js";
-import { is_sqlite_busy_exception, operation_client_request_id, operation_request_payload } from "./operation_payloads.js";
+import { operation_client_request_id, operation_request_payload } from "./operation_payloads.js";
 import { dedup_metadata_for_result } from "./operation_service_prompts.js";
-import { retry } from "./storage_database.js";
+import { is_sqlite_busy, retry } from "./storage_database.js";
 import {
   apply_plan_mode_runtime_policy, DEFAULT_TOOL_START_TIMEOUT_SECONDS, PI_SELECTION_FIELDS, PI_THINKING_LEVELS,
   sandbox_value_from_policy, validate_output_schema,
@@ -347,7 +347,7 @@ export function submit_task(ctx: ToolService, input: Payload): Payload {
   try {
     result = retry(persist, 8, 50, 750);
   } catch (error) {
-    if (!is_sqlite_busy_exception(error)) throw error;
+    if (!is_sqlite_busy(error)) throw error;
     if (writing_prompt) throw state_busy("MCP state DB is busy while recording prompt submission. Retry the same client_request_id.", {
       client_request_id: explicit_id, operationType: kind,
     });

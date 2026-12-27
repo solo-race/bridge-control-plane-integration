@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { is_sqlite_busy, McpStorage } from "../src/storage.js";
+import { McpStorage } from "../src/storage.js";
+import { is_sqlite_busy } from "../src/storage_database.js";
 
 let path: string;
 let storage: McpStorage;
@@ -113,6 +114,9 @@ it("rolls back failures and distinguishes lock contention from permanent errors"
     })).toThrow(/UNIQUE/);
     expect(storage.connection.isTransaction).toBe(false);
     expect(storage.get("SELECT * FROM schema_migrations")).toBeNull();
+    expect(is_sqlite_busy(new Error("database table is locked"))).toBe(true);
+    expect(is_sqlite_busy({ errcode: 517 })).toBe(true);
+    expect(is_sqlite_busy(new Error("no such column"))).toBe(false);
     expect(is_sqlite_busy(new Error("syntax error"))).toBe(false);
   } finally {
     other.close();

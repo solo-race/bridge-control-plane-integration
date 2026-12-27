@@ -1,13 +1,14 @@
 import { existsSync } from "node:fs";
 import { bounded_int, canonical_json, isObject, new_id, now_iso, optional_string, type Payload } from "./common.js";
 import {
-  diagnosis_confidence, diagnostic_log_path, filter_operations_for_context, health_next_action, operation_summary_to_tool,
-  prompt_submission_summary_to_tool, recent_error_events, recommended_actions_from_checks, rotated_log_paths,
+  diagnosis_confidence, filter_operations_for_context, health_next_action, operation_summary_to_tool,
+  prompt_submission_summary_to_tool, recent_error_events, recommended_actions_from_checks,
   since_iso, unique_strings, workflow_summary_to_tool,
 } from "./diagnostic_payloads.js";
 import { DiagnosticEvidence } from "./diagnostic_service_evidence.js";
 import { analyze_context, event_to_tool, overall_status, read_log_files, redact_payload, redact_text } from "./diagnostics.js";
 import { execution_observation } from "./execution_observation.js";
+import { diagnostic_log_path, rotated_log_paths } from "./logging_utils.js";
 import { runtime_health_subset } from "./runtime_capabilities.js";
 import { contract_version_block } from "./tool_schemas.js";
 

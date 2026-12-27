@@ -1,4 +1,4 @@
-import { json_loads_dict, optional_string, type Payload } from "./common.js";
+import { optional_string, type Payload } from "./common.js";
 import { path_key } from "./config.js";
 
 export function operation_consumes_turn_slot(operation: Payload, request: Payload): boolean {
@@ -15,24 +15,6 @@ export function operation_is_write_turn(
   return request.runner === "pi_rpc" || inherit_permissions ||
     ["workspace-write", "danger-full-access", "respect_existing"].includes(String(request.sandbox || "").trim());
 }
-
-interface LockOptions {
-  operation_id: string;
-  thread_id: string;
-  project_id: string | null;
-  worker_id: string | null;
-  created_at: string;
-  expires_at: string;
-}
-
-export function thread_active_lock(options: LockOptions): Payload {
-  return {
-    lock_key: `thread:${options.thread_id}:active-turn`, ...options,
-    lock_mode: "exclusive", worker_id: options.worker_id || "planned",
-  };
-}
-
-export const operation_request_from_json = json_loads_dict;
 
 export function project_key(operation: Payload): string {
   return operation.project_id ? String(operation.project_id) : operation.cwd ? path_key(operation.cwd) : "unknown";

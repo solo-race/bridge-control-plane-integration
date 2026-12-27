@@ -71,9 +71,13 @@ it("atomically replaces resource locks and never steals another operation's acti
   for (const id of ["one", "two"]) storage.ensure_thread_active_lock_for_operation(id, {
     ...base, thread_id: "th", project_id: "proj",
   });
-  expect(storage.list_resource_locks({ operation_id: "one" })).toMatchObject([
+  const locks = storage.list_resource_locks({ operation_id: "one" });
+  expect(locks).toMatchObject([
     { thread_id: "th", project_id: "proj" }, { thread_id: "th", project_id: "proj" },
   ]);
+  expect(locks).toContainEqual(expect.objectContaining({
+    lock_key: "thread:th:active-turn", lock_mode: "exclusive", worker_id: "w",
+  }));
   expect(storage.list_resource_locks()).toHaveLength(3);
   storage.release_resource_locks_for_operation("one");
   expect(storage.cleanup_resource_locks({ now: "t2" })).toBe(0);

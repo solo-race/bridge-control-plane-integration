@@ -3,13 +3,11 @@ import {
   truncate_text, type Payload,
 } from "./common.js";
 import { invalid_argument } from "./errors.js";
-import { interaction_row_to_tool } from "./pending_interactions.js";
 import { plan_quality_payload } from "./plan_quality.js";
 import {
   OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES,
   TURN_COMPLETION_OBSERVED_STATUSES,
 } from "./statuses.js";
-import { is_sqlite_busy } from "./storage_database.js";
 import { PI_SELECTION_FIELDS, runtime_policy_public_fields, safe_digest } from "./tool_inputs.js";
 
 function hasValue(value: unknown): boolean {
@@ -19,16 +17,14 @@ function hasValue(value: unknown): boolean {
   return Boolean(value);
 }
 
-export function turn_status_with_final_message(status: unknown, final_message?: string | null): string {
-  // Assistant output alone is not a completion event.
-  void final_message;
-  return String(status || "unknown").trim().toLowerCase() || "unknown";
+export function normalize_turn_status(status: unknown): string {
+  return String(status || "").trim().toLowerCase() || "unknown";
 }
 
 export function terminal_evidence_from_status(status: unknown, { source, observed_at, method }: {
   source: string; observed_at: unknown; method: string;
 }): Payload {
-  const trusted = TURN_COMPLETION_OBSERVED_STATUSES.has(turn_status_with_final_message(status)) && hasValue(observed_at);
+  const trusted = TURN_COMPLETION_OBSERVED_STATUSES.has(normalize_turn_status(status)) && hasValue(observed_at);
   return {
     trusted, source: trusted ? source : null, method: trusted ? method : null,
     observedAt: trusted ? observed_at : null,
@@ -36,7 +32,7 @@ export function terminal_evidence_from_status(status: unknown, { source, observe
 }
 
 export function turn_status_has_trusted_terminal_evidence(status: Payload | null | undefined): boolean {
-  if (!isObject(status) || !TURN_COMPLETION_OBSERVED_STATUSES.has(turn_status_with_final_message(status.status))) return false;
+  if (!isObject(status) || !TURN_COMPLETION_OBSERVED_STATUSES.has(normalize_turn_status(status.status))) return false;
   if (isObject(status.terminalEvidence)) return hasValue(status.terminalEvidence.trusted);
   return hasValue(status.completedAt || status.completed_at) && hasValue(status.completionObserved);
 }
@@ -50,7 +46,7 @@ export function fallback_terminal_should_replace_live(
   if (["waiting_for_approval", "waiting_for_user_input"].includes(status) || hasValue(live.pendingInteractions)) {
     return false;
   }
-  if (turn_status_has_trusted_terminal_evidence(live) && status !== "unknown_after_app_server_exit") {
+  if (turn_status_has_trusted_terminal_evidence(live)) {
     // A hook or transcript can correct a generic completion to a failure, never vice versa.
     return status === "completed" && fallback?.status !== "completed" &&
       TURN_COMPLETION_OBSERVED_STATUSES.has(fallback?.status);
@@ -65,10 +61,6 @@ export function mark_recovered_terminal_evidence(status: Payload): void {
   }
   status.completion_observed = true;
   status.completionObserved = true;
-}
-
-export function is_sqlite_busy_exception(exc: unknown): boolean {
-  return is_sqlite_busy(exc) || /database (?:table )?is (?:locked|busy)/i.test(String(exc));
 }
 
 export function merge_turn_messages(live: Payload, fallback: Payload, { source }: { source: string }): Payload {
@@ -292,7 +284,7 @@ export function review_target_from_args(args: Payload): Payload {
 }
 
 export function review_turn_initial_status(turn: Payload | null): string {
-  const status = turn_status_with_final_message(turn?.status?.type ?? turn?.status);
+  const status = normalize_turn_status(turn?.status?.type ?? turn?.status);
   if (["completed", "complete", "done"].includes(status)) return "completed";
   if (["failed", "error"].includes(status)) return "failed";
   return ["interrupted", "cancelled", "canceled", "aborted"].includes(status) ? status : "running";
@@ -313,8 +305,6 @@ export function review_target_label(target: Payload): string {
 export function operation_review_start_attempted(operation: Payload): boolean {
   return hasValue(operation_request_from_row(operation)._review_start_attempted);
 }
-
-export const pending_interaction_summary = interaction_row_to_tool;
 
 export function plan_row_to_tool(row: Payload, max_chars: number): Payload {
   const raw = String(row.text || "");

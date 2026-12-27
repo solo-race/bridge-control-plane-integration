@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ProjectChatCatalog, project_id_for_path } from "../src/catalog.js";
-import { ServerConfig } from "../src/config.js";
+import { ProjectChatCatalog } from "../src/catalog.js";
+import { project_id_for_path, ServerConfig } from "../src/config.js";
 import { McpStorage } from "../src/storage.js";
 import { ThreadResolver } from "../src/thread_resolver.js";
 
@@ -72,6 +72,10 @@ it("combines allowed state rows, rollouts and archived flags without touching ex
   expect(cached.get_chat("visible", "example")).toEqual(chats[0]);
   expect(cached.list_project_chats(project)).toEqual(chats);
   expect(refresh).not.toHaveBeenCalled();
+  storage.run("UPDATE chats SET thread_id = 'alternate' WHERE chat_id = 'visible'");
+  const reloaded = new ProjectChatCatalog(config, storage);
+  expect(reloaded.get_chat("alternate", "example")?.chat_id).toBe("visible");
+  expect(reloaded.get_chat("alternate", "foreign")).toBeNull();
 });
 
 it("filters stale cache rows and resolves old project IDs, names and canonical paths", () => {

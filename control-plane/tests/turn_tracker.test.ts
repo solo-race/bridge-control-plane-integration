@@ -141,7 +141,7 @@ it("redacts progress before storage, summarizes usage and preserves delivery wit
 it("clears obsolete waiting indicators and does not resolve other generations", async () => {
   tracker.mark_pending_interaction("item/tool/requestUserInput", { threadId: "thread" });
   expect(status()).toMatchObject({ status: "waiting_for_user_input", lastError: "Waiting for MCP client response." });
-  tracker.mark_interaction_resolved("item/tool/requestUserInput", params);
+  tracker.mark_interaction_resolved(params);
   expect(status()).toMatchObject({ status: "running", lastError: null });
   expect(visible_turn_last_error({ status: "completed", last_error: "Waiting for OpenClaw response." })).toBeNull();
   expect(await tracker.wait_first_message("turn", 0.001)).toEqual([null, true]);
@@ -159,7 +159,7 @@ it("does not let a stale approval change a foreign or already settled turn", () 
   tracker.mark_pending_interaction(method, foreign);
   expect(status().status).toBe("running");
   tracker.mark_pending_interaction(method, params);
-  tracker.mark_interaction_resolved(method, foreign);
+  tracker.mark_interaction_resolved(foreign);
   expect(status().status).toBe("waiting_for_approval");
   event("turn/completed");
   tracker.mark_pending_interaction(method, params);

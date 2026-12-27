@@ -6,12 +6,9 @@ import {
 import { canonical_existing_path, is_allowed_path, path_key, type ServerConfig } from "./config.js";
 import { invalid_argument } from "./errors.js";
 import { prompt_hash } from "./prompt_dedup.js";
-import { OPERATION_ACTIVE_STATUSES } from "./statuses.js";
 
-export { canonical_json };
 export const UI_RELOAD_NOTE = "Desktop UI may not visually update until restart/reload for UI-started chats.";
 export const DEFAULT_TOOL_START_TIMEOUT_SECONDS = 300;
-export const DEFAULT_FIRST_MESSAGE_TIMEOUT_SECONDS = 0;
 export const PI_SELECTION_FIELDS = ["provider", "model_id", "thinking_level"];
 export const PI_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 export const OPERATION_LEASE_TTL_SECONDS = 120;
@@ -21,8 +18,6 @@ export const IMAGE_INPUT_URL_MAX_CHARS = 8192;
 export const SUPPORTED_IMAGE_INPUT_SUFFIXES = new Set([".gif", ".jpeg", ".jpg", ".png", ".webp"]);
 export const SUPPORTED_IMAGE_INPUT_DETAILS = new Set(["auto", "low", "high", "original"]);
 export const GOAL_COMPLETION_ACTIONS = new Set(["clear", "set_complete", "leave"]);
-export const TRACKED_TURN_HISTORY_PREFIX = "tracked_turn:";
-export const PROMPT_OPERATION_ACTIVE_STATUSES = OPERATION_ACTIVE_STATUSES;
 
 // Image deduplication must retain all nanoseconds, including the low bits lost
 // by a JS number. Only the digest, never the bigint, belongs on the wire.

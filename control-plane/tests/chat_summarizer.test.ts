@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import {
-  chunk_text, filter_meaningful_messages_for_summary, limit_recent_messages_for_single_request,
-  redact_sensitive_text, render_messages_for_summary, split_before_latest_user, summarize_chat_history,
+  filter_meaningful_messages_for_summary, redact_sensitive_text, split_before_latest_user, summarize_chat_history,
 } from "../src/chat_summarizer.js";
 import { ServerConfig } from "../src/config.js";
 import { type CompletionMessage, DeepSeekClientError } from "../src/deepseek_client.js";
@@ -59,10 +58,19 @@ test("only sends meaningful roles; strips secrets before the single summary requ
 
 test("recent limit, character budget and ordinal renumbering match rendered Unicode length", async () => {
   const messages = Array.from({ length: 13 }, (_, i) => message("user", "🙂".repeat(1000) + "msg" + i, i + 1));
-  const max_chars = Array.from(render_messages_for_summary(messages.slice(2))).length;
-  const cutoff = (chars: number) => limit_recent_messages_for_single_request(messages, { max_messages: 15, max_chars: chars });
-  expect(cutoff(max_chars)).toEqual(messages.slice(2));
-  expect(cutoff(max_chars - 1)).toEqual(messages.slice(3));
+  const expected = messages.slice(2).map(({ text }, index) => {
+    const line = index + 3;
+    return `[#${index + 1} role=user time=date${line} turn_id=turn lines=${line}-${line}]\n${text}`;
+  }).join("\n\n");
+  const max_chars = Array.from(expected).length;
+  const cutoff = (chars: number) => summarize_chat_history(messages,
+    new ServerConfig({ ...config, deepseek_max_input_chars_per_chunk: chars }), { client });
+  expect(await cutoff(max_chars)).toMatchObject({
+    source_line_start: 3, messages_summarized: 11, estimated_chars_sent_to_deepseek: max_chars,
+  });
+  expect(client.chat_completion.mock.calls[0][0][1].content.endsWith(expected)).toBe(true);
+  expect(await cutoff(max_chars - 1)).toMatchObject({ source_line_start: 4, messages_summarized: 10 });
+  client.chat_completion.mockClear();
   const summary = await summarize_chat_history(messages, new ServerConfig({ ...config, deepseek_recent_messages_limit: 3 }), { client });
   expect(summary).toMatchObject({ status: "ok", messages_summarized: 3, messages_omitted_due_to_limit: 10, chunks: 1 });
   const prompt = client.chat_completion.mock.calls[0][0][1].content;
@@ -100,11 +108,14 @@ test("remote errors are warnings, not fallbacks to unsummarized history", async 
   expect(await summarize()).toMatchObject({ status: "failed", text: "", warnings: ["DeepSeek returned an empty summary."] });
 });
 
-test("chunking preserves code points and common credentials are removed", () => {
-  const text = "🙂".repeat(25_000);
-  const chunks = chunk_text(text, { max_chars: 10_000 });
-  expect(chunks).toHaveLength(3);
-  expect(chunks.join("")).toBe(text);
+test("summary rendering truncates long messages without splitting code points", async () => {
+  const text = "🙂".repeat(12_000);
+  await summarize_chat_history([message("user", text + "🙂")], config, { client });
+  const prompt = client.chat_completion.mock.calls[0][0][1].content;
+  expect(prompt.endsWith(text + "\n[message truncated before summarization]")).toBe(true);
+});
+
+test("common credentials are removed", () => {
   expect(redact_sensitive_text("api_key=abc123 Authorization: Bearer value+xyz/ sk-" + "123456789012"))
     .toBe("api_key=[redacted] Authorization: Bearer [redacted] sk-[redacted]");
 });

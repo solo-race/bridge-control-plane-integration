@@ -473,7 +473,7 @@ export class CodexAppServerClient {
       await this.send({ jsonrpc: "2.0", id, result }, {
         jsonrpc: "2.0", id, result: redact_response_for_storage(method, params, result),
       });
-      if (child === this.process) this.tracker.mark_interaction_resolved(method, params);
+      if (child === this.process) this.tracker.mark_interaction_resolved(params);
     } catch (error) {
       if (child !== this.process || !this.running) return;
       const reason = message(error);

@@ -3,8 +3,7 @@ import { execution_observation } from "./execution_observation.js";
 import { OPERATION_ACTIVE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
 
-export const ACTIVE_QUEUE_STATUSES = new Set(["scheduled", "running"]);
-export const ACTIVE_TURN_CANDIDATE_STATUSES = new Set(TURN_ACTIVE_STATUSES);
+const ACTIVE_QUEUE_STATUSES = new Set(["scheduled", "running"]);
 
 export function worker_active_turns_snapshot(storage: Pick<McpStorage, "all">, { limit = 100 } = {}): Payload {
   const rows = storage.all(`
@@ -21,10 +20,10 @@ export function worker_active_turns_snapshot(storage: Pick<McpStorage, "all">, {
         AND (ops.app_server_generation IS NULL OR ops.app_server_generation = turns.process_generation)
      WHERE sched.queue_status IN ('scheduled', 'running')
         OR ops.status IN (${[...OPERATION_ACTIVE_STATUSES].map(() => "?").join(",")})
-        OR turns.status IN (${[...ACTIVE_TURN_CANDIDATE_STATUSES].map(() => "?").join(",")})
+        OR turns.status IN (${[...TURN_ACTIVE_STATUSES].map(() => "?").join(",")})
      ORDER BY COALESCE(turns.updated_at, ops.updated_at) DESC
      LIMIT ?
-  `, [...OPERATION_ACTIVE_STATUSES, ...ACTIVE_TURN_CANDIDATE_STATUSES, limit]);
+  `, [...OPERATION_ACTIVE_STATUSES, ...TURN_ACTIVE_STATUSES, limit]);
   const active: Payload[] = [];
   const excluded: Payload[] = [];
   const seen = new Set<string>();

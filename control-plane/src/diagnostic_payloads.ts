@@ -2,9 +2,6 @@ import { canonical_json, now_iso, sha256, staleness_seconds, type Payload } from
 import { config_path, type ServerConfig } from "./config.js";
 import { visible_turn_last_error } from "./turn_tracker.js";
 
-export { json_loads_dict } from "./common.js";
-export { diagnostic_log_path, rotated_log_paths } from "./logging_utils.js";
-
 export function since_iso(minutes: number): string {
   return now_iso(Date.now() - minutes * 60_000);
 }

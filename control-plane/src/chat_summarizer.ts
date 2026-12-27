@@ -1,4 +1,4 @@
-import type { Payload } from "./common.js";
+import { truncate_text, type Payload } from "./common.js";
 import type { ServerConfig } from "./config.js";
 import {
   type CompletionMessage, type CompletionOptions, DeepSeekClient, DeepSeekClientError,
@@ -8,10 +8,10 @@ import { get_logger } from "./logging_utils.js";
 import type { TranscriptMessage } from "./models.js";
 
 const LOG = get_logger("chat_summarizer");
-export const MAX_RENDERED_MESSAGE_CHARS = 12_000;
+const MAX_RENDERED_MESSAGE_CHARS = 12_000;
 export const MEANINGFUL_SUMMARY_ROLES = new Set(["user", "assistant", "system"]);
 
-export interface SummaryClient {
+interface SummaryClient {
   chat_completion(messages: CompletionMessage[], options: CompletionOptions): Promise<{ content: string; model?: string }>;
 }
 
@@ -21,7 +21,7 @@ export interface ChatHistorySplit {
   latest_user_index: number | null;
 }
 
-export class HistorySummaryResult {
+class HistorySummaryResult {
   mode = "before_latest_user";
   provider = "deepseek";
   model = DEFAULT_MODEL;
@@ -56,9 +56,7 @@ export async function summarize_chat_history(messages: TranscriptMessage[], conf
   { client }: { client?: SummaryClient } = {}): Promise<HistorySummaryResult> {
   const settings = load_deepseek_settings(config);
   const meaningful = filter_meaningful_messages_for_summary(messages);
-  const limited = limit_recent_messages_for_single_request(meaningful, {
-    max_messages: config.deepseek_recent_messages_limit, max_chars: config.deepseek_max_input_chars_per_chunk,
-  });
+  const { limited, chars, rendered } = render_recent_history(meaningful, config);
   const result = new HistorySummaryResult();
   result.model = settings.model;
   result.messages_seen = messages.length;
@@ -66,7 +64,7 @@ export async function summarize_chat_history(messages: TranscriptMessage[], conf
   result.messages_filtered_out = messages.length - meaningful.length;
   result.messages_omitted_due_to_limit = meaningful.length - limited.length;
   result.source_line_start = first_line(limited);
-  result.source_line_end = last_line(limited);
+  result.source_line_end = last_source_line(limited);
 
   if (!limited.length) {
     if (!messages.length) result.warnings.push("No history exists before the latest user/orchestrator message.");
@@ -75,8 +73,6 @@ export async function summarize_chat_history(messages: TranscriptMessage[], conf
     return result;
   }
 
-  const rendered = render_messages_for_summary(limited);
-  const chars = Array.from(rendered).length;
   if (limited.length <= config.deepseek_small_history_message_limit || chars <= config.deepseek_small_history_chars) {
     result.status = "skipped_small_history";
     result.text = local_small_history_summary(limited);
@@ -123,32 +119,37 @@ export function filter_meaningful_messages_for_summary(messages: TranscriptMessa
   return messages.filter(message => MEANINGFUL_SUMMARY_ROLES.has(message.role) && message.text?.trim());
 }
 
-export function limit_recent_messages_for_single_request(messages: TranscriptMessage[],
-  { max_messages, max_chars }: { max_messages: number; max_chars: number }): TranscriptMessage[] {
-  const count = Math.min(messages.length, Math.max(max_messages, 1));
-  const budget = Math.max(max_chars, 10_000);
-  let used = 0;
-  // Adding to the front increases the total ordinal width by the width of
-  // the next ordinal, independent of which message receives that ordinal.
+function render_recent_history(messages: TranscriptMessage[], config: ServerConfig) {
+  const count = Math.min(messages.length, Math.max(config.deepseek_recent_messages_limit, 1));
+  const budget = Math.max(config.deepseek_max_input_chars_per_chunk, 10_000);
+  const bodies: string[] = [];
+  const prefix = (ordinal: number) => "[#" + ordinal + " ";
+  let chars = 0;
+  // Select newest first. The combined width of ordinals 1..n is the same
+  // in either order, so each body only needs to be redacted and rendered once.
   for (let i = 1; i <= count; i++) {
-    used += Array.from(render_message(messages[messages.length - i], i)).length + (i > 1 ? 2 : 0);
-    if (used > budget) return messages.slice(messages.length - i + 1);
+    const body = render_message_body(messages[messages.length - i]);
+    const size = prefix(i).length + Array.from(body).length + (i > 1 ? 2 : 0);
+    if (chars + size > budget) break;
+    chars += size;
+    bodies.push(body);
   }
-  return messages.slice(messages.length - count);
+  const limited = messages.slice(messages.length - bodies.length);
+  const rendered = bodies.reverse().map((body, i) => prefix(i + 1) + body).join("\n\n");
+  return { limited, chars, rendered };
 }
 
-export function local_small_history_summary(messages: TranscriptMessage[]): string {
+function local_small_history_summary(messages: TranscriptMessage[]): string {
   const parts: string[] = [];
   for (const message of messages) {
     const text = redact_sensitive_text(message.text || "").trim().replace(/[\r\n]/g, " ");
-    const chars = Array.from(text);
-    if (text) parts.push(message.role + ": " + (chars.length > 500 ? chars.slice(0, 500).join("").trimEnd() + "..." : text));
+    if (text) parts.push(message.role + ": " + truncate_text(text, 500)[0]);
   }
   return parts.join("\n");
 }
 
-function render_message(message: TranscriptMessage, ordinal: number): string {
-  const metadata = ["#" + ordinal, "role=" + message.role];
+function render_message_body(message: TranscriptMessage): string {
+  const metadata = ["role=" + message.role];
   if (message.created_at) metadata.push("time=" + message.created_at);
   if (message.turn_id) metadata.push("turn_id=" + message.turn_id);
   if (message.source_line_start) metadata.push("lines=" + message.source_line_start + "-" + (message.source_line_end || message.source_line_start));
@@ -159,11 +160,7 @@ function render_message(message: TranscriptMessage, ordinal: number): string {
       text = chars.slice(0, MAX_RENDERED_MESSAGE_CHARS).join("") + "\n[message truncated before summarization]";
     }
   }
-  return "[" + metadata.join(" ") + "]\n" + text;
-}
-
-export function render_messages_for_summary(messages: TranscriptMessage[]): string {
-  return messages.map((message, index) => render_message(message, index + 1)).join("\n\n");
+  return metadata.join(" ") + "]\n" + text;
 }
 
 export function redact_sensitive_text(value: string): string {
@@ -174,32 +171,7 @@ export function redact_sensitive_text(value: string): string {
     .replace(/\b\d{8,}:[A-Za-z0-9_-]{20,}\b/g, "[telegram-token-redacted]");
 }
 
-export function chunk_text(text: string, { max_chars }: { max_chars: number }): string[] {
-  const limit = Math.max(max_chars, 10_000);
-  if (Array.from(text).length <= limit) return [text];
-  const chunks: string[] = [];
-  let current: string[] = [];
-  let used = 0;
-  for (const block of text.split("\n\n")) {
-    const chars = Array.from(block);
-    if (current.length && used + chars.length + 2 > limit) {
-      chunks.push(current.join("\n\n"));
-      current = [];
-      used = 0;
-    }
-    if (chars.length + 2 > limit) {
-      for (let start = 0; start < chars.length; start += limit) chunks.push(chars.slice(start, start + limit).join(""));
-    } else {
-      current.push(block);
-      used += chars.length + 2;
-    }
-  }
-  if (current.length) chunks.push(current.join("\n\n"));
-  return chunks;
-}
-
-export function summary_messages(history: string, { chunk_label }: { chunk_label?: string } = {}): CompletionMessage[] {
-  const label = chunk_label ? "\nЭто " + chunk_label + "." : "";
+function summary_messages(history: string): CompletionMessage[] {
   return [
     {
       role: "system",
@@ -211,28 +183,16 @@ export function summary_messages(history: string, { chunk_label }: { chunk_label
     {
       role: "user",
       content: "Сожми следующую историю до короткого summary. "
-        + "Формат: 5-12 bullets или компактные абзацы, только полезный контекст." + label + "\n\n" + history,
+        + "Формат: 5-12 bullets или компактные абзацы, только полезный контекст.\n\n" + history,
     },
   ];
 }
 
-export function reduce_messages(partials: string[]): CompletionMessage[] {
-  const joined = partials.map((text, index) => "Частичное summary " + (index + 1) + ":\n" + text).join("\n\n---\n\n");
-  return [
-    {
-      role: "system",
-      content: "Ты объединяешь частичные summary истории Codex-чата. "
-        + "Пиши по-русски, без повторов, только факты и текущий полезный контекст. Не включай секреты.",
-    },
-    { role: "user", content: "Объедини эти summary в одно короткое итоговое summary:\n\n" + joined },
-  ];
-}
-
-export function first_line(messages: TranscriptMessage[]): number | null {
+function first_line(messages: TranscriptMessage[]): number | null {
   return messages.find(item => item.source_line_start != null)?.source_line_start ?? null;
 }
 
-export function last_line(messages: TranscriptMessage[]): number | null {
+export function last_source_line(messages: TranscriptMessage[]): number | null {
   const last = messages.findLast(item => item.source_line_end != null || item.source_line_start != null);
   return last?.source_line_end ?? last?.source_line_start ?? null;
 }

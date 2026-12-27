@@ -8,9 +8,10 @@ import { execution_observation } from "./execution_observation.js";
 import type { Project, TranscriptSummary } from "./models.js";
 import {
   fallback_terminal_should_replace_live, mark_recovered_terminal_evidence, merge_turn_messages,
-  pending_interaction_summary, plan_row_to_tool, terminal_evidence_from_status,
-  turn_status_has_trusted_terminal_evidence, turn_status_with_final_message,
+  normalize_turn_status, plan_row_to_tool, terminal_evidence_from_status,
+  turn_status_has_trusted_terminal_evidence,
 } from "./operation_payloads.js";
+import { interaction_row_to_tool } from "./pending_interactions.js";
 import { assistant_text, NO_SESSION_RESULT, session_result, tracked_result } from "./session_result.js";
 import { normalize_public_status_payload } from "./status_assembler.js";
 import type { ToolService } from "./tools.js";
@@ -53,7 +54,7 @@ function tracked_status(ctx: ToolService, turn: Payload, options: TurnOptions): 
     .filter(m => optional_string(m.text)).map(m => ({
       role: m.role, created_at: m.created_at, text: truncate_text(m.text, message_max_chars)[0],
     }));
-  const status = turn_status_with_final_message(turn.status);
+  const status = normalize_turn_status(turn.status);
   const terminalEvidence = terminal_evidence_from_status(status, {
     source: "app_server", observed_at: turn.completed_at, method: "turn_lifecycle_event",
   });
@@ -61,7 +62,7 @@ function tracked_status(ctx: ToolService, turn: Payload, options: TurnOptions): 
     ? truncate_text(assistant_text(turn), message_max_chars)[0] : null;
   const raw_plans = storage.get_tracked_turn_plans(turn_id);
   const plans = raw_plans.map(row => plan_row_to_tool(row, message_max_chars));
-  const pending = storage.pending_for_turn(turn).map(pending_interaction_summary);
+  const pending = storage.pending_for_turn(turn).map(interaction_row_to_tool);
   return {
     ok: true, thread_id: turn.thread_id, threadId: turn.thread_id, turn_id, turnId: turn_id,
     chat_id: turn.chat_id, chatId: turn.chat_id, project_id: turn.project_id, projectId: turn.project_id,

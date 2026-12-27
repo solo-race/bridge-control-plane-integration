@@ -294,11 +294,6 @@ export function parse_transcript(path: string, options: ParseOptions = {}): Tran
   return summary;
 }
 
-export function latest_transcript_mtime(path: string | null | undefined): number {
-  if (!path) return 0;
-  try { return statSync(path).mtimeMs / 1000; } catch { return 0; }
-}
-
 export function mtime_iso(ns: bigint): string | null {
   if (!ns) return null;
   const us = (ns + 500n) / 1000n;

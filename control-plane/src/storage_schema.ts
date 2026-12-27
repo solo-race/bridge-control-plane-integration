@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 
 // Keep the on-disk layout compatible with control-plane 0.2.x databases.
 // Indexes depending on migrated columns must be created after adding them.
-export const SCHEMA = `
+const SCHEMA = `
 CREATE TABLE IF NOT EXISTS projects(
   project_id TEXT PRIMARY KEY,
   name TEXT NOT NULL,

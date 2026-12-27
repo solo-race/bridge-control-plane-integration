@@ -2,10 +2,10 @@ import { appendFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ProjectChatCatalog, project_id_for_path } from "../src/catalog.js";
+import { ProjectChatCatalog } from "../src/catalog.js";
 import { ChatService } from "../src/chat_service.js";
 import type { Payload } from "../src/common.js";
-import { ServerConfig } from "../src/config.js";
+import { project_id_for_path, ServerConfig } from "../src/config.js";
 import { PendingInteractionManager, TOOL_USER_INPUT_METHOD } from "../src/pending_interactions.js";
 import { McpStorage } from "../src/storage.js";
 import { ThreadResolver } from "../src/thread_resolver.js";

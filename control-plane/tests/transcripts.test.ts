@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import {
-  infer_transcript_tail_status, iter_transcript_files, latest_transcript_mtime, parse_transcript, read_session_meta,
+  infer_transcript_tail_status, iter_transcript_files, parse_transcript, read_session_meta,
 } from "../src/transcripts.js";
 
 let dir: string, path: string;
@@ -94,7 +94,6 @@ it("does not turn failures or empty patches into successful evidence", () => {
 it("distinguishes missing, active and archived rollouts", () => {
   expect(parse_transcript(path).parse_errors).toBe(1);
   expect(read_session_meta(path)).toBeNull();
-  expect(latest_transcript_mtime(path)).toBe(0);
   expect(infer_transcript_tail_status(path)).toEqual(["unknown", "low", ["failed to read transcript tail"]]);
   const active = join(dir, "sessions"), archived = join(dir, "archived");
   mkdirSync(join(active, "day"), { recursive: true });
@@ -104,5 +103,4 @@ it("distinguishes missing, active and archived rollouts", () => {
   for (const file of [current, old, join(active, "ignore.json")]) writeFileSync(file, "");
   expect([...iter_transcript_files(active, archived)]).toEqual([[current, false], [old, true]]);
   expect([...iter_transcript_files(active, archived, false)]).toEqual([[current, false]]);
-  expect(latest_transcript_mtime(old)).toBeGreaterThan(0);
 });

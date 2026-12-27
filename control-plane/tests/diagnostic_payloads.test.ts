@@ -5,12 +5,12 @@ import { afterEach, expect, test, vi } from "vitest";
 import { ServerConfig } from "../src/config.js";
 import {
   canonical_repair_action, config_fingerprint, config_fingerprint_summary, diagnosis_confidence,
-  diagnostic_log_path, filter_operations_for_context, health_next_action, operation_summary_to_tool,
-  prompt_submission_summary_to_tool, recent_error_events, recommended_actions_from_checks, rotated_log_paths,
+  filter_operations_for_context, health_next_action, operation_summary_to_tool,
+  prompt_submission_summary_to_tool, recent_error_events, recommended_actions_from_checks,
   since_iso, timeline_entry, tracked_turn_summary_to_tool, unique_strings, workflow_summary_to_tool,
 } from "../src/diagnostic_payloads.js";
 import { read_log_files } from "../src/diagnostics.js";
-import { configure_logging, get_logger, SafeRotatingFileHandler } from "../src/logging_utils.js";
+import { configure_logging, diagnostic_log_path, get_logger, rotated_log_paths, SafeRotatingFileHandler } from "../src/logging_utils.js";
 
 afterEach(() => { vi.unstubAllEnvs(); vi.useRealTimers(); });
 

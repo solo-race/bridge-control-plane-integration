@@ -2,6 +2,7 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, writ
 import { basename, delimiter, dirname, join, normalize } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { canonical_json, isObject, type Payload } from "../common.js";
+import { OPERATION_TERMINAL_STATUSES } from "../statuses.js";
 import {
   REPO_ROOT, current_git_commit, local_mcp_entry_env, post_daemon, utc_now, work_paths,
 } from "./external_mcp_common.js";
@@ -50,10 +51,6 @@ export function quick_write_prompt(id: string): string {
 Создай файл quick_result.json с JSON-полями: scenarioId="${id}", completed=true, filesCreated=["quick_result.json"].
 Не запрашивай подтверждений.`;
 }
-
-export const TERMINAL_OPERATION_STATUSES = new Set([
-  "completed", "failed", "aborted", "cancelled", "canceled", "interrupted", "orphaned", "unknown_after_app_server_exit",
-]);
 
 export function evidence(value: unknown, max_chars = 1000): string {
   return JSON.stringify(value ?? null).slice(0, max_chars);
@@ -221,7 +218,7 @@ export class LiveRun {
         if (durable) this.public_response_findings("codex_get_operation_status", "durable status response safety " + name, statuses[name].result);
       }
       await sample?.(statuses);
-      if (Object.values(statuses).every(status => TERMINAL_OPERATION_STATUSES.has(status.result?.status))) break;
+      if (Object.values(statuses).every(status => OPERATION_TERMINAL_STATUSES.has(status.result?.status))) break;
       await sleep(interval * 1000);
     }
     return statuses;
