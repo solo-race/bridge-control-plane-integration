@@ -14,7 +14,9 @@ import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-st
 import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { AgentRunsService } from "../src/services/agent-runs-service.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
+import { PathSandbox } from "../src/services/path-sandbox.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
@@ -31,6 +33,28 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer polling", () => {
+  test("retains 11h48m accrued before a terminal poll in both public projections", async () => {
+    const fixture = await createFixture("operation-status-failed");
+    const runId = "2026-12-20T120000Z-long-run";
+    const duration = (11 * 60 + 48) * 60_000;
+    let clock = Date.now();
+    const { consumer } = await prepareSubmitted(fixture, runId, undefined, () => new Date(clock));
+    const attempts = new DelegationAttemptStore(fixture.root);
+    const submitted = (await attempts.read("fixture", runId))!;
+    const start = Date.parse(submitted.started_at);
+    await attempts.write({ ...submitted, updated_at: new Date(start + 516).toISOString() });
+    clock = start + duration;
+    expect((await pollSubmitted(consumer, runId)).stopReason).toBe("failed");
+    expect(await attempts.read("fixture", runId)).toMatchObject({ runtime_active_ms: duration });
+    const service = new AgentRunsService(fixture.root, new PathSandbox(fixture.root), {
+      now: () => new Date(clock + 86_400_000)
+    });
+    const detail = await service.read({ repo_id: "fixture", run_id: runId });
+    const list = await service.read({ repo_id: "fixture" });
+    expect(detail.run?.runtime).toMatchObject({ active_runtime_ms: duration, remaining_runtime_ms: null });
+    expect(list.runs?.[0]?.runtime).toEqual(detail.run?.runtime);
+  });
+
   test("persists changing observations even when the external status stays running", async () => {
     const fixture = await createFixture("observation-progress");
     const runId = "2026-12-20T120000Z-observation";

@@ -1,5 +1,5 @@
 import { DelegationAttemptStore } from "../delegation/attempt-store.js";
-import type { AgentRunnerStatus } from "../delegation/artifact-contracts.js";
+import { TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { DelegationInteractionStore } from "../delegation/interaction-store.js";
 import { attemptRuntimeChargeMs, CHARGEABLE_RUNTIME_STATUSES } from "../delegation/runtime-accounting.js";
 import type { DelegationRunRecord } from "../delegation/run-store.js";
@@ -46,8 +46,17 @@ export class AgentRunRuntimeReader {
           // The anchor never rewinds past `started_at`, so a retry, restart, or
           // projection checkpoint cannot count the same interval twice.
           activeRuntimeMs += attemptRuntimeChargeMs(attempt, this.now().getTime());
-        } else if (attempt.state === "settled" && !sessionFound) {
-          activeRuntimeMs += elapsedMs(attempt.started_at, Date.parse(attempt.updated_at));
+        } else if (TERMINAL_RUNNER_STATUSES.has(status.status)) {
+          // A settled *start* means Plane accepted the request. updated_at
+          // can still be that submission timestamp after hours of polling.
+          // Checkpoints absorb the charge and reset the attempt accumulator;
+          // only the latter's residual is owed, never time since the last poll.
+          activeRuntimeMs += attempt.runtime_active_ms;
+          if (!sessionFound && attempt.state === "settled"
+            && !attempt.runtime_active_ms && attempt.runtime_active_at === undefined) {
+            // Older first turns may have no runtime checkpoints at all.
+            activeRuntimeMs += elapsedMs(attempt.started_at, Date.parse(status.completed_at ?? attempt.updated_at));
+          }
         }
       }
     } catch {
