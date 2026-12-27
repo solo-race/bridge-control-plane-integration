@@ -9,6 +9,8 @@ import { ZodError } from "zod";
 import { planeCommand } from "../cli/plane-path.js";
 import { PLANE_ROUTING_KEYS, type PlaneRouting } from "./steering-runtime.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { isRecord } from "../runtime/is-record.js";
+import { firstMcpText } from "../runtime/mcp-content.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import {
   ControlPlaneErrorResponseSchema,
@@ -115,9 +117,8 @@ export class ControlPlaneClient {
         undefined,
         { timeout: this.callTimeoutMs }
       );
-      const resultRecord: Record<string, unknown> = isRecord(result) ? result : {};
-      if (resultRecord.isError === true) {
-        const payload = extractToolPayload(resultRecord, false);
+      if (result.isError === true) {
+        const payload = extractToolPayload(result, false);
         // The fork marks an unsuccessful readiness report as an MCP tool error,
         // even when it supplies the complete preflight report.
         if (tool === "codex_preflight_project_run" && payload.ok === false
@@ -126,7 +127,7 @@ export class ControlPlaneClient {
         }
         throw upstreamCallError(tool, payload);
       }
-      return extractToolPayload(resultRecord, true);
+      return extractToolPayload(result, true);
     } catch (error) {
       if (error instanceof RepoReaderError) throw error;
       if (this.connectionState() === "exited") throw processExitedError();
@@ -267,11 +268,10 @@ async function validateExecutable(executablePath: string) {
 
 function extractToolPayload(result: Record<string, unknown>, requirePayload: boolean): Record<string, unknown> {
   if (isRecord(result.structuredContent)) return result.structuredContent;
-  const content = Array.isArray(result.content) ? result.content : [];
-  const textEntry = content.find((entry) => isRecord(entry) && entry.type === "text" && typeof entry.text === "string");
-  if (isRecord(textEntry) && typeof textEntry.text === "string") {
+  const text = firstMcpText(result.content);
+  if (text !== undefined) {
     try {
-      const parsed: unknown = JSON.parse(textEntry.text);
+      const parsed: unknown = JSON.parse(text);
       if (isRecord(parsed)) return parsed;
     } catch {
       // The controlled error below intentionally excludes raw upstream text.
@@ -351,8 +351,4 @@ function controlPlaneEnvironment(runner: ControlPlaneRunner, routing?: PlaneRout
   }
   environment.CODEX_MCP_EXECUTION_MODE = "client";
   return environment;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

@@ -271,7 +271,7 @@ it("defers hook failures while live work continues and preserves explicit errors
   expect(active).not.toHaveProperty("sessionResult");
   tracker.record_event({ method: "turn/completed", params: { threadId: thread_id, turnId: "live" } });
   expect(status("live")).toMatchObject({ status: "failed", lastError: "runtime failed", sessionResult: { produced: true } });
-  for (const failure of ["failed", "interrupted", "aborted"]) {
+  for (const failure of ["failed", "interrupted", "aborted", "cancelled", "canceled"]) {
     seed(failure, { status: failure, phase: failure, last_error: "runtime stopped", completed_at: now_iso() });
     tracker.record_event({ method: "turn/completed", params: { threadId: thread_id,
       turn: { id: failure, items: [{ type: "agentMessage", text: "late success" }] } } });

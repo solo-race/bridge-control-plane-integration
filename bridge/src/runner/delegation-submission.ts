@@ -16,6 +16,7 @@ import { readResumeSourceBinding } from "../delegation/resume-source.js";
 import { DelegationRunStore } from "../delegation/run-store.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { hasFsErrorCode } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { GitService } from "../services/git-service.js";
 import { evaluateCodexRunIntegrity } from "../services/codex-run-integrity.js";
@@ -433,7 +434,9 @@ async function convergeLocalSubmission(
   try {
     await recordSteeringRuntime(consumer.registry, selected.repoId, operation.operationId);
   } catch (error) {
-    if (!(error instanceof Error && "syscall" in error)) throw error;
+    if (!hasFsErrorCode(error, "EACCES", "EPERM", "EROFS", "ENOSPC", "EDQUOT", "ENOENT", "ENOTDIR", "EISDIR", "ELOOP", "EIO")) {
+      throw error;
+    }
     if (!status.warnings.includes(STEERING_WRITE_FAILED)) {
       status = await store.writeStatus({
         ...status, revision: status.revision + 1, updated_at: consumer.now().toISOString(),

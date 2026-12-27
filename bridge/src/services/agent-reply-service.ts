@@ -1,28 +1,23 @@
 import { timingSafeEqual } from "node:crypto";
 import { DelegationInteractionStore, interactionPaths } from "../delegation/interaction-store.js";
-import { DelegationRunStore, runPaths } from "../delegation/run-store.js";
+import { DelegationRunStore } from "../delegation/run-store.js";
 import type { AgentReplyInput, AgentReplyResult } from "../contracts/agent-reply.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { AgentRunsService } from "./agent-runs-service.js";
-import { PathSandbox } from "./path-sandbox.js";
+import type { PathSandbox } from "./path-sandbox.js";
 
 export class AgentReplyService {
   private readonly runs: DelegationRunStore;
   private readonly interactions: DelegationInteractionStore;
   private readonly agentRuns: AgentRunsService;
 
-  constructor(
-    root: string,
-    private readonly sandbox: PathSandbox
-  ) {
+  constructor(root: string, sandbox: PathSandbox) {
     this.runs = new DelegationRunStore(root);
     this.interactions = new DelegationInteractionStore(root);
     this.agentRuns = new AgentRunsService(root, sandbox);
   }
 
   async write(input: AgentReplyInput): Promise<AgentReplyResult> {
-    await this.assertRegular(runPaths(input.run_id).manifest_path);
-    await this.assertRegular(runPaths(input.run_id).status_path);
     const [run, status, session, question] = await Promise.all([
       this.runs.readRun(input.run_id),
       this.runs.readStatus(input.run_id),
@@ -67,13 +62,6 @@ export class AgentReplyService {
       next_tool_payloads: { repo_agent_runs: { repo_id: input.repo_id, run_id: input.run_id } },
       warnings: []
     };
-  }
-
-  private async assertRegular(path: string): Promise<void> {
-    const resolved = await this.sandbox.resolve(path);
-    if (!resolved.stat.isFile() || resolved.stat.isSymbolicLink()) {
-      throw new RepoReaderError("RUNNER_INTERACTION_INVALID", "Required runner artifact is unsafe.");
-    }
   }
 }
 

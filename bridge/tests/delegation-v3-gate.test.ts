@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -293,6 +293,47 @@ describe("RNV-03C shared delegation gate", () => {
       governance_mode: "enforce"
     });
     expect(decision.blocking_reasons).toContain("DELEGATION_REVIEW_GATE_INVALID");
+    expect(decision.warnings).toContain("DELEGATION_GATE_MANIFEST_INVALID");
+  });
+
+  test.each(["run.json", "RESULT.json", "review-gate.json", "review.json", "PROMPT.md"])(
+    "preserves the invalid artifact error for symlinked %s instead of treating it as missing",
+    async (name) => {
+      const fixture = await gateFixture("enforce");
+      const written = await writeTechnicalRun(fixture.root, RUN_A);
+      await changeAndResult(fixture.root, RUN_A, "export const unsafeEvidence = true;\n");
+      await attestTechnical(fixture.root, RUN_A);
+      const path = `.chatgpt/codex-runs/${RUN_A}/${name}`;
+      await unlink(join(fixture.root, path));
+      await symlink(join(fixture.root, "docs", "guide.md"), join(fixture.root, path));
+
+      await expect(new DelegationGateService(fixture.root).evaluate({
+        repo_id: "fixture",
+        paths: ["src/app.ts"],
+        operation: "stage"
+      })).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID", diagnostics: { path } });
+      if (name === "review-gate.json") {
+        await unlink(join(fixture.root, written.manifest_path));
+        await expect(new DelegationGateService(fixture.root).evaluate({
+          repo_id: "fixture",
+          paths: ["src/app.ts"],
+          operation: "stage"
+        })).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID", diagnostics: { path } });
+      }
+    }
+  );
+
+  test("does not treat a malformed result as an absent claim", async () => {
+    const fixture = await gateFixture("enforce");
+    await writeTechnicalRun(fixture.root, RUN_A);
+    await changeAndResult(fixture.root, RUN_A, "export const malformedClaim = true;\n");
+    await writeFile(join(fixture.root, ".chatgpt", "codex-runs", RUN_A, "RESULT.json"), "{ malformed\n");
+
+    await expect(new DelegationGateService(fixture.root).evaluate({
+      repo_id: "fixture",
+      paths: ["src/app.ts"],
+      operation: "stage"
+    })).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
   });
 
   test("tracked operational .chatgpt changes do not stale a content-bound attestation", async () => {

@@ -51,6 +51,13 @@ test("a failed private binding write preserves the accepted operation but stops 
   expect((await fixture.controlPlane.readCalls()).slice(fixture.priorCalls)).toEqual([]);
 }, planeTestTimeoutMs);
 
+test("an unexpected steering binding failure is not treated as a private write failure", async () => {
+  const error = Object.assign(new Error("unexpected binding failure"), { syscall: "open" });
+  vi.spyOn(steering, "recordSteeringRuntime").mockRejectedValueOnce(error);
+
+  await expect(prepare("steer-accepted")).rejects.toBe(error);
+}, planeTestTimeoutMs);
+
 test("a routing read error stops steering before contacting Plane", async () => {
   const fixture = await prepare("steer-accepted");
   vi.spyOn(steering, "readSteeringRuntime").mockRejectedValueOnce(new Error("unreadable steering binding"));

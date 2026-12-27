@@ -1,3 +1,4 @@
+import { isRecord } from "../runtime/is-record.js";
 import { z } from "zod";
 import { ControlPlaneRunnerSchema } from "../runner/control-plane-contracts.js";
 import { isAbsolute } from "node:path";
@@ -155,8 +156,4 @@ function migrateLegacyShipValidation(value: unknown): unknown {
       ? configuredGlobs
       : SHIP_VALIDATION_TEST_PATH_GLOBS
   };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

@@ -9,7 +9,7 @@ import { DelegationAttemptStore } from "../delegation/attempt-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
 import { accrueAttemptRuntime, attemptRuntimeChargeMs, CHARGEABLE_RUNTIME_STATUSES } from "../delegation/runtime-accounting.js";
-import { RunnerLockStore, type RunnerLockOwnership } from "../delegation/runner-lock-store.js";
+import { isRunnerLockLost, lockActive, RunnerLockStore, type RunnerLockOwnership } from "../delegation/runner-lock-store.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import type { RootRegistry } from "../services/root-registry.js";
@@ -421,10 +421,6 @@ export function policyBlocked(reason: string, message: string): RepoReaderError 
   return new RepoReaderError("RUNNER_POLICY_BLOCKED", message, { diagnostics: { reason } });
 }
 
-export function lockActive(reason: string, message: string): RepoReaderError {
-  return new RepoReaderError("RUNNER_LOCK_ACTIVE", message, { diagnostics: { reason } });
-}
-
 export function controlPlaneBindingMissing(): RepoReaderError {
   return new RepoReaderError(
     "RUNNER_CONTROL_PLANE_NOT_FOUND",
@@ -435,12 +431,4 @@ export function controlPlaneBindingMissing(): RepoReaderError {
 
 function ownershipKey(repoId: string, runId: string): string {
   return JSON.stringify([repoId, runId]);
-}
-
-function isRunnerLockLost(error: unknown): boolean {
-  return error instanceof RepoReaderError && error.code === "RUNNER_LOCK_LOST";
-}
-
-export function isRunnerLockActive(error: unknown): boolean {
-  return error instanceof RepoReaderError && error.code === "RUNNER_LOCK_ACTIVE";
 }

@@ -2,9 +2,11 @@ import { execFile } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
 import { access, lstat, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { RepoReaderError } from "../runtime/errors.js";
+import { isNotFoundError } from "../runtime/fs-helpers.js";
+import { isPathWithinRoot } from "./path-sandbox.js";
 
 const execFileAsync = promisify(execFile);
 const VERSION_FILE_LIMIT = 256;
@@ -76,7 +78,7 @@ export class NodeRuntimeResolver {
       const parsed = JSON.parse(await readFile(join(this.root, "package.json"), "utf8")) as unknown;
       return parsed && typeof parsed === "object" ? parsed as { volta?: { node?: unknown }; engines?: { node?: unknown } } : undefined;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      if (isNotFoundError(error)) return undefined;
       throw new RepoReaderError("VALIDATION_PROFILE_UNAVAILABLE", "Validation requires a readable package.json.", {
         diagnostics: { recovery_hint: error instanceof Error ? error.message : "package.json could not be read" }
       });
@@ -126,7 +128,7 @@ export class NodeRuntimeResolver {
   private async isSafeRuntimeExecutable(executable: string, runtimeRoot: string, version: string): Promise<boolean> {
     try {
       const [resolvedRoot, resolvedExecutable] = await Promise.all([realpath(runtimeRoot), realpath(executable)]);
-      if (!isWithin(resolvedRoot, resolvedExecutable)) return false;
+      if (!isPathWithinRoot(resolvedRoot, resolvedExecutable)) return false;
       const info = await stat(resolvedExecutable);
       if (!info.isFile()) return false;
       await access(resolvedExecutable, fsConstants.X_OK);
@@ -146,9 +148,4 @@ function exactVersion(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const match = /^=?v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(value.trim());
   return match ? `${match[1]}.${match[2]}.${match[3]}` : undefined;
-}
-
-function isWithin(root: string, candidate: string): boolean {
-  const fromRoot = relative(root, candidate);
-  return fromRoot === "" || (fromRoot !== ".." && !fromRoot.startsWith(`..${sep}`) && !isAbsolute(fromRoot));
 }

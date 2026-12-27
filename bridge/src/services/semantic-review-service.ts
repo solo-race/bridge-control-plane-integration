@@ -1,5 +1,6 @@
 import type { SemanticFinding, SemanticReviewInput, SemanticReviewResult, SemanticRiskCategory } from "../contracts/semantic-review.contract.js";
 import { FailureEvidenceLoader } from "./failure-evidence-loader.js";
+import { isTestPath } from "./file-classifier.js";
 import { GitService } from "./git-service.js";
 import { PathSandbox, validateRepoPath } from "./path-sandbox.js";
 import { detectSemanticRisks, type ReviewDiffFile } from "./semantic-risk-detectors.js";
@@ -156,10 +157,6 @@ function mergeDiffFiles(staged: ReviewDiffFile[], unstaged: ReviewDiffFile[]): R
 
 function hasBehaviorChange(hunks: string[]): boolean {
   return hunks.some((hunk) => hunk.split("\n").some((line) => /^[+-](?![+-])/.test(line) && !/^\s*(?:\/\/|\/\*|\*|#|$)/.test(line.slice(1))));
-}
-
-function isTestPath(path: string): boolean {
-  return /(^|\/)(__tests__|tests?|spec)(\/|$)|\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(path);
 }
 
 function compareFindings(left: SemanticFinding, right: SemanticFinding): number {

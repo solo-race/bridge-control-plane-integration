@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { access, lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
-import { delimiter, isAbsolute, join, relative, sep } from "node:path";
+import { delimiter, join } from "node:path";
 import ignore from "ignore";
 import type { ValidateInput, ValidateResult, ValidationProfile } from "../contracts/validation.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { atomicWriteJson } from "../runtime/fs-helpers.js";
+import { atomicWriteJson, isNotFoundError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
+import { isRecord } from "../runtime/is-record.js";
 import { OperationsPolicy } from "./operations-policy.js";
-import { validateRepoPath } from "./path-sandbox.js";
+import { isPathWithinRoot, validateRepoPath } from "./path-sandbox.js";
 import { IgnoreEngine } from "./ignore-engine.js";
 import { GitService, isGitEvidenceError } from "./git-service.js";
 import { NodeRuntimeResolver, type NodeRuntimeResolverOptions, type NodeRuntimeSource } from "./node-runtime-resolver.js";
@@ -100,7 +101,7 @@ export class ValidationService {
     try {
       parsed = JSON.parse(await readFile(join(this.root, "package.json"), "utf8"));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      if (isNotFoundError(error)) {
         return {};
       }
       throw new RepoReaderError("VALIDATION_PROFILE_UNAVAILABLE", "Validation requires a readable package.json or a detected Python test suite.", {
@@ -109,7 +110,7 @@ export class ValidationService {
     }
 
     const scripts = (parsed as { scripts?: unknown }).scripts;
-    if (!scripts || typeof scripts !== "object" || Array.isArray(scripts)) {
+    if (!isRecord(scripts)) {
       return {};
     }
     return Object.fromEntries(
@@ -256,12 +257,12 @@ export class ValidationService {
   }
 
   private async isSafeLocalExecutable(candidate: string): Promise<boolean> {
-    if (!isWithinRoot(this.root, candidate)) return false;
+    if (!isPathWithinRoot(this.root, candidate)) return false;
     try {
       const linkInfo = await lstat(candidate);
       if (!linkInfo.isFile() && !linkInfo.isSymbolicLink()) return false;
       const [resolvedRoot, resolved] = await Promise.all([realpath(this.root), realpath(candidate)]);
-      if (!isWithinRoot(resolvedRoot, resolved) || !(await stat(resolved)).isFile()) return false;
+      if (!isPathWithinRoot(resolvedRoot, resolved) || !(await stat(resolved)).isFile()) return false;
       await access(resolved, fsConstants.X_OK);
       return true;
     } catch {
@@ -345,11 +346,6 @@ function tail(value: string | Buffer | undefined): string | undefined {
 
 function createValidationId(): string {
   return `validation-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
-}
-
-function isWithinRoot(root: string, candidate: string): boolean {
-  const pathFromRoot = relative(root, candidate);
-  return pathFromRoot === "" || (!pathFromRoot.startsWith(`..${sep}`) && pathFromRoot !== ".." && !isAbsolute(pathFromRoot));
 }
 
 async function isExecutableOnPath(name: "python3" | "py"): Promise<boolean> {

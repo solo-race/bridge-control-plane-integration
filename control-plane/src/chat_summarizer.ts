@@ -41,7 +41,6 @@ class HistorySummaryResult {
   source_line_start: number | null = null;
   source_line_end: number | null = null;
   warnings: string[] = [];
-  chunks = 0;
 
   to_tool(): Payload { return { ...this }; }
 }
@@ -88,7 +87,6 @@ export async function summarize_chat_history(messages: TranscriptMessage[], conf
     return result;
   }
 
-  result.chunks = 1;
   result.estimated_chars_sent_to_deepseek = chars;
   result.deepseek_calls = 1;
   LOG.info("summary start messages_seen=%d summarized=%d chars=%d model=%s", messages.length, limited.length, chars, settings.model);

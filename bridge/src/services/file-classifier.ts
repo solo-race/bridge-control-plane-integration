@@ -27,6 +27,10 @@ export type FileClassification = {
   is_generated: boolean;
 };
 
+export function isTestPath(path: string): boolean {
+  return /(^|\/)(__tests__|tests?|spec)(\/|$)|\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(path);
+}
+
 export class FileClassifier {
   constructor(private readonly ignoreEngine = new IgnoreEngine()) {}
 

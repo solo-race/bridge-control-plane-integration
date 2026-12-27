@@ -269,7 +269,10 @@ export class ChatService {
     const cache_key = summary_cache_key(thread_id, source.path, source.size, source.mtime_ns, boundary_line, config);
     const now = now_iso();
     const cached = force ? null : storage.get_summary_cache(cache_key, now);
-    if (cached) return { ...cached, cache_hit: true, cache_key, deepseek_calls: 0, estimated_chars_sent_to_deepseek: 0 };
+    if (cached) {
+      delete cached.chunks; // Older cache entries still carry this retired field.
+      return { ...cached, cache_hit: true, cache_key, deepseek_calls: 0, estimated_chars_sent_to_deepseek: 0 };
+    }
 
     const result = await summarize_chat_history(input, config);
     result.cache_key = cache_key;

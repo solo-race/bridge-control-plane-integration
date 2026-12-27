@@ -1,3 +1,4 @@
+import { isRecord } from "../runtime/is-record.js";
 import { z } from "zod";
 import { AgentRunnerNameSchema, AgentRunnerRunIdSchema, CodexRunnerOptionsShape, PiRunnerModelOptionsShape } from "../delegation/artifact-contracts.js";
 import { ProductContextSnapshotSchema } from "./product-contract.contract.js";
@@ -603,7 +604,7 @@ export const DelegationWriteResultV3Schema = z.object({
 }).strict().superRefine(assertDelegationOutputAlignment);
 
 function assertDelegationToolTask(value: unknown, context: z.RefinementCtx): void {
-  const taskValue = typeof value === "object" && value !== null && !Array.isArray(value)
+  const taskValue = isRecord(value)
     ? Object.fromEntries(Object.entries(value).filter(([key]) => key !== "dry_run" && key !== "reason"))
     : value;
   const parsed = DelegationTaskV3InputSchema.safeParse(taskValue);

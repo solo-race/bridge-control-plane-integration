@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { isRecord } from "../runtime/is-record.js";
 import packageJson from "../../package.json" with { type: "json" };
 import { createRuntimeContext, resolveLocalConfigPath } from "../runtime/bootstrap.js";
 import { redactSensitiveText, createErrorEnvelope } from "../runtime/result-envelope.js";
@@ -121,14 +122,10 @@ export async function readBoundedJsonObject(
   } catch {
     throw new RepoReaderError("VALIDATION_ERROR", "stdin must contain exactly one valid JSON document.");
   }
-  if (!isJsonObject(parsed)) {
+  if (!isRecord(parsed)) {
     throw new RepoReaderError("VALIDATION_ERROR", "Tool input must be a JSON object.");
   }
   return parsed;
-}
-
-function isJsonObject(value: unknown): value is JsonObject {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function writeJson(output: Output, value: unknown): void {

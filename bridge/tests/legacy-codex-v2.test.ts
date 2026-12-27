@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
 import { CodexStructuredResultSchema, CodexTaskInputSchema } from "../src/contracts/codex-task.contract.js";
+import { runPaths } from "../src/delegation/run-store.js";
 import { LegacyCodexV2TaskFixture, renderCodexManifest } from "./fixtures/legacy-codex-v2-task-service.js";
 import { CodexResultService } from "../src/services/codex-result-service.js";
 import { GitReviewService } from "../src/services/git-review-service.js";
@@ -319,6 +320,29 @@ describe("legacy Codex v2 compatibility", () => {
       runner: { mode: "queued", requested_runner: "codex_sdk" }
     })).rejects.toMatchObject({ code: "RUNNER_POLICY_BLOCKED" });
     expect(second.written_paths).toHaveLength(2);
+  });
+
+  test("an invalid parent status is not replaced by legacy result evidence", async () => {
+    const { root } = await createRepoFixture();
+    await initializeGit(root);
+    const service = createTaskService(root);
+    const parent = await service.write({
+      repo_id: "demo",
+      title: "Baseline parent",
+      objective: "Implement the baseline change.",
+      run_id: "2026-06-04T081500Z-lineage-parent",
+      allowed_paths: ["src/**"]
+    });
+    await writeStructuredResult(root, parent);
+    await writeFile(join(root, runPaths(parent.run_id).status_path), "{ malformed\n");
+
+    await expect(service.write({
+      repo_id: "demo",
+      title: "Corrective child",
+      objective: "Correct the baseline implementation.",
+      run_id: "2026-06-04T081501Z-lineage-child-one",
+      parent_run_id: parent.run_id
+    })).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
   });
 
   test("fails closed when the corrective lineage scan exceeds its entry cap", async () => {

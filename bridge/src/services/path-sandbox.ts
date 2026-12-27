@@ -3,6 +3,7 @@ import { lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, posix, relative, sep } from "node:path";
 import { isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { hasFsErrorCode } from "../runtime/fs-helpers.js";
 import { normalizeRepoPath } from "./ignore-engine.js";
 
 export type BoundaryClassification =
@@ -51,8 +52,8 @@ export class PathSandbox {
       if (dotGit.isFile()) {
         return { kind: "submodule", path: normalized };
       }
-    } catch {
-      // Absence of .git means normal boundary.
+    } catch (error) {
+      if (!hasFsErrorCode(error, "ENOENT", "ENOTDIR")) throw error;
     }
 
     return { kind: "normal", path: normalized };
@@ -76,6 +77,15 @@ export function validateRepoPath(repoPath: string): string {
     throw new RepoReaderError("PATH_TRAVERSAL_REJECTED", `Path traversal is not allowed: ${repoPath}`);
   }
   return normalized === "." ? "." : normalized.replace(/^\.\//, "");
+}
+
+export function isNormalizedRepoPath(path: string): boolean {
+  try {
+    return validateRepoPath(path) === path;
+  } catch (error) {
+    if (error instanceof RepoReaderError) return false;
+    throw error;
+  }
 }
 
 export function isPathWithinRoot(rootPath: string, targetPath: string): boolean {

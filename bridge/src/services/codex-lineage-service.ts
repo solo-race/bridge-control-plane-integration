@@ -1,8 +1,11 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { ZodError } from "zod";
 import { AgentRunnerRunIdSchema, TERMINAL_RUNNER_STATUSES } from "../delegation/artifact-contracts.js";
 import { DelegationRunStore } from "../delegation/run-store.js";
 import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
+import { RepoReaderError } from "../runtime/errors.js";
+import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { parseCodexRunManifest, type CodexRunManifest, type CodexRunManifestV2 } from "./codex-run-manifest.js";
 import type { PathSandbox } from "./path-sandbox.js";
 import { parseLegacyCodexResult, parseStructuredCodexResult } from "./codex-result-parser.js";
@@ -110,7 +113,7 @@ export async function reviewLoopContext(
 }
 
 async function terminalParentAvailable(root: string, repoId: string, parent: CodexRunManifestV2): Promise<boolean> {
-  const status = await new DelegationRunStore(root).readStatus(parent.run_id).catch(() => undefined);
+  const status = await new DelegationRunStore(root).readStatus(parent.run_id);
   if (
     status
     && status.repo_id === repoId
@@ -124,16 +127,17 @@ async function terminalParentAvailable(root: string, repoId: string, parent: Cod
     return true;
   }
 
-  const structured = await readSafeRunArtifact(root, parent.result_json_path, MAX_RESULT_BYTES).catch(() => undefined);
+  const structured = await readSafeRunArtifact(root, parent.result_json_path, MAX_RESULT_BYTES);
   if (structured !== undefined) {
     try {
       parseStructuredCodexResult(structured, repoId, parent.run_id);
       return true;
-    } catch {
+    } catch (error) {
+      if (!(error instanceof RepoReaderError || error instanceof ZodError)) throw error;
       return false;
     }
   }
-  const legacy = await readSafeRunArtifact(root, parent.result_path, MAX_RESULT_BYTES).catch(() => undefined);
+  const legacy = await readSafeRunArtifact(root, parent.result_path, MAX_RESULT_BYTES);
   return legacy !== undefined && parseLegacyCodexResult(legacy).status !== "unknown";
 }
 
@@ -142,8 +146,9 @@ async function countChildren(root: string, parentRunId: string): Promise<number>
   let entries;
   try {
     entries = await readdir(runsDir, { withFileTypes: true });
-  } catch {
-    return 0;
+  } catch (error) {
+    if (isNotFoundError(error)) return 0;
+    throw error;
   }
   if (entries.length > MAX_CORRECTIVE_SCAN_ENTRIES) return MAX_CORRECTIVE_CHILDREN;
   let count = 0;

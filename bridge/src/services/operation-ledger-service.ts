@@ -5,7 +5,7 @@ import { OperationLedgerEntrySchema, type OperationLedgerEntry } from "../contra
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { OPERATION_LEDGER_PATH } from "./operation-receipt-service.js";
-import { validateRepoPath } from "./path-sandbox.js";
+import { isNormalizedRepoPath } from "./path-sandbox.js";
 
 const DEFAULT_LIMIT = 20;
 
@@ -88,17 +88,9 @@ function isSafeLedgerEntry(entry: OperationLedgerEntry): boolean {
     ...(entry.rollback_hint?.paths ?? []).map((hint) => hint.path)
   ];
   return (
-    paths.every(isSafeRepoPath)
+    paths.every(isNormalizedRepoPath)
     && redactSensitiveText(entry.summary) === entry.summary
     && (!entry.rollback_hint || redactSensitiveText(entry.rollback_hint.reason) === entry.rollback_hint.reason)
     && (entry.rollback_hint?.paths ?? []).every((hint) => redactSensitiveText(hint.reason) === hint.reason)
   );
-}
-
-function isSafeRepoPath(path: string): boolean {
-  try {
-    return validateRepoPath(path) === path && !path.startsWith("/");
-  } catch {
-    return false;
-  }
 }

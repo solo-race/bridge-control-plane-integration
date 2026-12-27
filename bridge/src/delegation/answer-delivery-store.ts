@@ -1,3 +1,4 @@
+import { isRecord } from "../runtime/is-record.js";
 import { writeExclusiveJson, isAlreadyExistsError } from "../runtime/fs-helpers.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { AgentRunnerRunIdSchema } from "./artifact-contracts.js";
@@ -247,10 +248,6 @@ function validateIdentity(repoId: string, runId: string): void {
   if (!AgentRunnerRunIdSchema.safeParse(runId).success) {
     throw invalidDelivery("Invalid answer delivery run identity.");
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isControlPlaneId(value: unknown): value is string {

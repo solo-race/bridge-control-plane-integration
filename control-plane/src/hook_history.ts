@@ -1,6 +1,7 @@
 import { type Payload, parse_iso } from "./common.js";
 import { canonical_existing_path, clean_windows_path, is_allowed_path, normcase, type ServerConfig } from "./config.js";
 import { TranscriptMessage, TranscriptSummary, TranscriptTurn } from "./models.js";
+import { TURN_FAILURE_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
 import type { StatusEvidence } from "./transcripts.js";
 
@@ -39,7 +40,7 @@ function latest_turn(turns: Payload[]): Payload | null {
 
 function chat_status(status: string): string {
   const normalized = status.trim().toLowerCase();
-  if (["failed", "aborted", "cancelled", "canceled", "interrupted"].includes(normalized)) return "failed";
+  if (TURN_FAILURE_STATUSES.has(normalized)) return "failed";
   return normalized === "completed" ? "idle" : normalized || "unknown";
 }
 

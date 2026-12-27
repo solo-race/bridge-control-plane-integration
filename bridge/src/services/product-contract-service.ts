@@ -1,3 +1,4 @@
+import { isRecord } from "../runtime/is-record.js";
 import { createHash } from "node:crypto";
 import {
   ProductContextSelectionInputSchema,
@@ -298,8 +299,4 @@ function diagnosticMessage(code: ProductContractDiagnosticCode): string {
     case "PRODUCT_CONTRACT_SELECTION_INVALID":
       return "Requested product user or job identifiers are not present in the configured product contract.";
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

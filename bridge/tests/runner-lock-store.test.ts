@@ -10,7 +10,7 @@ import {
 import {
   RUNNER_LOCK_STALE_AFTER_MS,
   RunnerLockStore,
-  type RunnerLockAcquireInput
+  type RunnerLockOwnerInput
 } from "../src/delegation/runner-lock-store.js";
 import { runPaths } from "../src/delegation/run-store.js";
 
@@ -510,12 +510,12 @@ function createStore(
 function ownerInput(
   runId: string,
   ownerId: string,
-  metadata: Pick<RunnerLockAcquireInput, "pid" | "hostname"> = {}
-): RunnerLockAcquireInput {
+  metadata: Pick<RunnerLockOwnerInput, "pid" | "hostname"> = {}
+): RunnerLockOwnerInput {
   return {
-    repoId: REPO_ID,
-    runId,
-    ownerId,
+    repo_id: REPO_ID,
+    run_id: runId,
+    owner_id: ownerId,
     ...metadata
   };
 }
@@ -524,7 +524,7 @@ function acquire(
   store: RunnerLockStore,
   runId: string,
   ownerId: string,
-  metadata: Pick<RunnerLockAcquireInput, "pid" | "hostname"> = {}
+  metadata: Pick<RunnerLockOwnerInput, "pid" | "hostname"> = {}
 ): Promise<AgentRunnerLock> {
   return store.acquire(ownerInput(runId, ownerId, metadata));
 }

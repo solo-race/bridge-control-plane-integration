@@ -1,6 +1,7 @@
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { FileClassifier } from "./file-classifier.js";
-import { isExcludedByGlob, matchesGlob } from "./glob-service.js";
+import { isExcludedByGlob, isIncludedByGlob } from "./glob-service.js";
+import { parseOffsetCursor } from "./offset-cursor.js";
 import { IgnoreEngine } from "./ignore-engine.js";
 import { PathSandbox } from "./path-sandbox.js";
 import { RepoTreeService } from "./repo-tree-service.js";
@@ -48,7 +49,7 @@ export class TaskInventoryService {
   async inventory(options: TaskInventoryOptions = {}) {
     const maxResults = Math.min(options.max_results ?? this.limits.maxSearchResults, this.limits.maxSearchResults);
     const labels = new Set(options.labels ?? DEFAULT_LABELS);
-    const start = parseCursor(options.cursor);
+    const start = parseOffsetCursor(options.cursor);
     const warnings: string[] = [];
     const treeService = new RepoTreeService(this.sandbox);
     const tasks: TaskInventoryItem[] = [];
@@ -71,7 +72,7 @@ export class TaskInventoryService {
         if (entry.type !== "file") {
           continue;
         }
-        if (!isIncluded(entry.path, options.include_globs) || isExcludedByGlob(entry.path, options.exclude_globs)) {
+        if (!isIncludedByGlob(entry.path, options.include_globs) || isExcludedByGlob(entry.path, options.exclude_globs)) {
           continue;
         }
         if (this.ignoreEngine.isSensitiveCandidate(entry.path)) {
@@ -181,21 +182,6 @@ function contextFor(lines: string[], index: number): string | undefined {
   const after = lines[index + 1]?.trim();
   const context = [before, after].filter(Boolean).join(" ");
   return context || undefined;
-}
-
-function isIncluded(path: string, includeGlobs: string[] = []): boolean {
-  if (includeGlobs.length === 0) {
-    return true;
-  }
-  return includeGlobs.some((glob) => matchesGlob(path, glob));
-}
-
-function parseCursor(cursor?: string): number {
-  if (!cursor) {
-    return 0;
-  }
-  const parsed = Number.parseInt(cursor, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
 function kindOrder(kind: TaskKind): number {

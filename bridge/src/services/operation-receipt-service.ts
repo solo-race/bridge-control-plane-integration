@@ -12,7 +12,7 @@ import {
 } from "../contracts/operation-receipt.contract.js";
 import { atomicWriteJson, isNotFoundError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
-import { validateRepoPath } from "./path-sandbox.js";
+import { isNormalizedRepoPath, validateRepoPath } from "./path-sandbox.js";
 
 export const LAST_WRITE_RECEIPT_PATH = ".chatgpt/operations/last-write.json";
 export const OPERATION_LEDGER_PATH = ".chatgpt/operations/ledger.jsonl";
@@ -156,7 +156,7 @@ function isSafeReceipt(receipt: OperationReceipt): boolean {
     ...receipt.modified_paths
   ];
   return (
-    paths.every(isSafeRepoPath)
+    paths.every(isNormalizedRepoPath)
     && redactSensitiveText(receipt.summary) === receipt.summary
   );
 }
@@ -173,14 +173,6 @@ function safeText(value: string): string {
 function assertSafeText(value: string): void {
   if (redactSensitiveText(value) !== value) {
     throw new Error("Unsafe receipt text.");
-  }
-}
-
-function isSafeRepoPath(path: string): boolean {
-  try {
-    return validateRepoPath(path) === path && !path.startsWith("/");
-  } catch {
-    return false;
   }
 }
 

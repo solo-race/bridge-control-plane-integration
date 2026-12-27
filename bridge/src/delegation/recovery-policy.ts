@@ -136,9 +136,7 @@ const MAX_CODE_LENGTH = 200;
  * The three transport codes are transient by construction and the error object
  * cannot narrow them; `retryable` and the busy upstream code can only widen the
  * set, by promoting a rejected request whose upstream reason was a bounded busy
- * condition. A code-only caller (the daemon, which sees no error object) uses
- * {@link isTransientRecoveryCode} and therefore never promotes a rejected
- * request.
+ * condition.
  */
 export function transientRecoveryCode(evidence: RecoveryFailureEvidence): RepoReaderErrorCode | undefined {
   if (evidence.code === RETRYABLE_REQUEST_CODE) {
@@ -146,16 +144,7 @@ export function transientRecoveryCode(evidence: RecoveryFailureEvidence): RepoRe
     const busy = typeof upstreamCode === "string" && BUSY_UPSTREAM_CODES[upstreamCode] === true;
     return evidence.retryable === true || busy ? evidence.code : undefined;
   }
-  return isTransientRecoveryCode(evidence.code) ? evidence.code : undefined;
-}
-
-/**
- * Code-only classification, for callers that hold just a bounded code. A
- * rejected request is not in the set: without its upstream reason it cannot be
- * told apart from a malformed one.
- */
-export function isTransientRecoveryCode(code: RepoReaderErrorCode): boolean {
-  return TRANSIENT_RECOVERY_CODES[code] === true;
+  return TRANSIENT_RECOVERY_CODES[evidence.code] === true ? evidence.code : undefined;
 }
 
 /**

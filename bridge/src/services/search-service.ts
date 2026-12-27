@@ -3,7 +3,7 @@ import { z } from "zod";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { FileClassifier } from "./file-classifier.js";
-import { isExcludedByGlob, matchesGlob } from "./glob-service.js";
+import { isExcludedByGlob, isIncludedByGlob } from "./glob-service.js";
 import { IgnoreEngine } from "./ignore-engine.js";
 import { PathSandbox } from "./path-sandbox.js";
 import { encodeTreeCursor, RepoTreeService } from "./repo-tree-service.js";
@@ -63,7 +63,7 @@ export class SearchService {
       if (entry.type !== "file") {
         continue;
       }
-      if (!isIncluded(entry.path, options.include_globs) || isExcludedByGlob(entry.path, options.exclude_globs)) {
+      if (!isIncludedByGlob(entry.path, options.include_globs) || isExcludedByGlob(entry.path, options.exclude_globs)) {
         continue;
       }
       if (this.ignoreEngine.isSensitiveCandidate(entry.path)) {
@@ -129,13 +129,6 @@ function createMatcher(options: SearchOptions): { column: (line: string) => numb
       return index >= 0 ? index + 1 : undefined;
     }
   };
-}
-
-function isIncluded(path: string, includeGlobs: string[] = []): boolean {
-  if (includeGlobs.length === 0) {
-    return true;
-  }
-  return includeGlobs.some((glob) => matchesGlob(path, glob));
 }
 
 function encodeCursor(cursor: ScanCursor): string {

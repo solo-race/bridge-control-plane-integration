@@ -45,7 +45,7 @@ test("only sends meaningful roles; strips secrets before the single summary requ
   expect(filter_meaningful_messages_for_summary(messages)).toEqual([messages[0], messages[4]]);
   const summary = await summarize_chat_history(messages, config, { client });
   expect(summary.to_tool()).toMatchObject({
-    status: "ok", text: "Краткое summary", model: "test", chunks: 1,
+    status: "ok", text: "Краткое summary", model: "test",
     messages_seen: 5, messages_summarized: 2, messages_filtered_out: 3, messages_omitted_due_to_limit: 0,
     source_line_start: 1, source_line_end: 5, deepseek_calls: 1,
   });
@@ -72,7 +72,7 @@ test("recent limit, character budget and ordinal renumbering match rendered Unic
   expect(await cutoff(max_chars - 1)).toMatchObject({ source_line_start: 4, messages_summarized: 10 });
   client.chat_completion.mockClear();
   const summary = await summarize_chat_history(messages, new ServerConfig({ ...config, deepseek_recent_messages_limit: 3 }), { client });
-  expect(summary).toMatchObject({ status: "ok", messages_summarized: 3, messages_omitted_due_to_limit: 10, chunks: 1 });
+  expect(summary).toMatchObject({ status: "ok", messages_summarized: 3, messages_omitted_due_to_limit: 10, deepseek_calls: 1 });
   const prompt = client.chat_completion.mock.calls[0][0][1].content;
   expect(prompt).toContain("msg10");
   expect(prompt).not.toContain("msg9");

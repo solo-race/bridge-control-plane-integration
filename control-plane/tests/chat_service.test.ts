@@ -184,7 +184,11 @@ it("caches successful summaries with exact nanoseconds, rolls forward on append,
     return Response.json({ choices: [{ message: { content: "summary #" + prompts.length } }] });
   }));
   const first = await service.codex_get_chat({ chat_id });
+  expect(first.history_summary).not.toHaveProperty("chunks");
+  storage.run("UPDATE summary_cache SET summary_json = json_set(summary_json, '$.chunks', 1) WHERE cache_key = ?",
+    [first.history_summary.cache_key]);
   const second = await service.codex_get_chat({ chat_id });
+  expect(second.history_summary).not.toHaveProperty("chunks");
   expect(first).toMatchObject({
     history_summary: { cache_hit: false, text: "summary #1" }, source: "transcript+deepseek_summary",
     budget: { cache_hit: false, deepseek_calls: 1 },

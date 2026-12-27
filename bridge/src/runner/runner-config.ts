@@ -8,9 +8,9 @@ import {
 } from "../config/schema.js";
 import { readConfigDocument, resolveConfigPath } from "../config/store.js";
 import { runnerProjectIdIssue, runnerRepoIssue } from "../config/validation.js";
-import { AGENT_RUNNER_LOCK_STALE_AFTER_MS } from "../delegation/runner-lock-store.js";
+import { RUNNER_LOCK_STALE_AFTER_MS } from "../delegation/runner-lock-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { isNotFoundError } from "../runtime/fs-helpers.js";
+import { hasFsErrorCode, isNotFoundError } from "../runtime/fs-helpers.js";
 import { RootRegistry } from "../services/root-registry.js";
 
 /** Mirrors the control-plane client default for one request/response exchange. */
@@ -88,7 +88,7 @@ export async function resolveRunnerStartup(source: RunnerStartupSource): Promise
     if (isNotFoundError(error)) {
       return { enabled: false, reason: "missing_configuration", configPath };
     }
-    if (error instanceof Error && "code" in error && (error.code === "EACCES" || error.code === "EPERM")) {
+    if (hasFsErrorCode(error, "EACCES", "EPERM")) {
       throw invalidConfiguration("config", "permission_denied");
     }
     throw invalidConfiguration("config", error instanceof SyntaxError ? "invalid_json" : "unreadable_config");
@@ -152,7 +152,7 @@ function resolveSettings(
   if (runner.supervisor_stale_after_ms < 2 * runner.heartbeat_interval_ms) {
     throw invalidConfiguration("supervisor_stale_after_ms", "incompatible_thresholds");
   }
-  if (runner.heartbeat_interval_ms > AGENT_RUNNER_LOCK_STALE_AFTER_MS / 2) {
+  if (runner.heartbeat_interval_ms > RUNNER_LOCK_STALE_AFTER_MS / 2) {
     throw invalidConfiguration("heartbeat_interval_ms", "incompatible_thresholds");
   }
 

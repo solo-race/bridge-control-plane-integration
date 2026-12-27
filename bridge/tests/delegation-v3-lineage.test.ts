@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
@@ -91,6 +91,22 @@ describe("Delegation v3 lineage", () => {
       message: "Delegation v3 parent manifest is unavailable.",
       diagnostics: { parent_run_id: missingParentRunId }
     });
+  });
+
+  test.each(["PROMPT.md", "RESULT.json"])("rejects an unsafe parent %s without treating it as missing", async (name) => {
+    const { root } = await lineageFixture();
+    const service = taskService(root);
+    const parent = await service.write(rootTask());
+    await writeV3Result(root, parent.run_id, { status: "blocked" });
+    const path = `.chatgpt/codex-runs/${parent.run_id}/${name}`;
+    await unlink(join(root, path));
+    await symlink(join(root, "docs", "guide.md"), join(root, path));
+
+    await expect(service.prepare({
+      ...rootTask(),
+      run_id: CHILD_ONE_ID,
+      lineage: { kind: "corrective", parent_run_id: parent.run_id, reason: "Validate unsafe parent evidence." }
+    })).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID", diagnostics: { path } });
   });
 
   test("writes a corrective child with inherited root contracts, bounded authorization, fresh baseline, and lineage prompt", async () => {

@@ -16,7 +16,10 @@ import { safe_json_list } from "./operation_service_prompts.js";
 import { turn_options, turn_status_with_history_text } from "./operation_service_turns.js";
 import { assistant_text, NO_SESSION_RESULT } from "./session_result.js";
 import { normalize_public_status_payload } from "./status_assembler.js";
-import { OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_TERMINAL_STATUSES } from "./statuses.js";
+import {
+  ACTIVE_QUEUE_STATUSES, OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES,
+  TURN_FAILURE_STATUSES, TURN_TERMINAL_STATUSES,
+} from "./statuses.js";
 import type { McpStorage } from "./storage.js";
 import { has_turn_receipt, UNKNOWN_STEER } from "./storage_operations.js";
 import { report_for_status, stored_final_report_json } from "./tool_inputs.js";
@@ -35,8 +38,6 @@ interface ReportOptions {
   message_max_chars: number;
   history_text?: string | null;
 }
-const failures = new Set(["failed", "aborted", "cancelled", "canceled", "interrupted"]);
-
 function queue_state(storage: McpStorage, operation: Payload): Payload {
   const { operation_id, status } = operation;
   const thread_id = optional_string(operation.thread_id), project_id = optional_string(operation.project_id);
@@ -74,7 +75,7 @@ function queue_state(storage: McpStorage, operation: Payload): Payload {
     } catch { /* A claimed lock may be owned by another operation. */ }
   }
   let slot = json_loads_dict(schedule.slot_claim_json);
-  if (!Object.keys(slot).length && !terminal && consumes && ["scheduled", "running"].includes(schedule.queue_status)) {
+  if (!Object.keys(slot).length && !terminal && consumes && ACTIVE_QUEUE_STATUSES.has(schedule.queue_status)) {
     slot = {
       claimed: true, workerId: worker_id, projectKey: project_id || (operation.cwd ? path_key(operation.cwd) : null),
       threadId: thread_id, turnId: optional_string(operation.turn_id), claimedAt: schedule.scheduled_at,
@@ -360,7 +361,7 @@ export class OperationStatus {
     const current = String(operation.status || ""), state = String(turn_status.status || "");
     // An explicit runtime failure/cancellation is immutable. An empty
     // settlement, however, can be corrected by late same-attempt evidence.
-    if (failures.has(current) && operation.last_error !== NO_SESSION_RESULT) return operation;
+    if (TURN_FAILURE_STATUSES.has(current) && operation.last_error !== NO_SESSION_RESULT) return operation;
     const trusted = turn_status_has_trusted_terminal_evidence(turn_status);
     let { completed_at, last_error, latest_report_hash, final_report_json } = operation;
     let status = current, phase = String(operation.phase || current || "unknown");
@@ -379,7 +380,7 @@ export class OperationStatus {
       completed_at = turn_status.completedAt || turn_status.completed_at || completed_at || now_iso();
       if (state === "completed") last_error = null;
       else {
-        if (failures.has(state)) {
+        if (TURN_FAILURE_STATUSES.has(state)) {
           if (last_error === NO_SESSION_RESULT) last_error = null;
           latest_report_hash = final_report_json = null;
         }

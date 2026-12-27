@@ -5,7 +5,6 @@ import {
   isRecoveryDeferred,
   isRecoveryExpired,
   isRejectedGuidanceAction,
-  isTransientRecoveryCode,
   nextAttemptDelayMs,
   observationEndsRecoveryEpisode,
   OBSERVATION_GUIDANCE_ACTION_SET,
@@ -87,7 +86,7 @@ describe("bounded recovery policy", () => {
         expected: "RUNNER_CONTROL_PLANE_CALL_FAILED"
       },
       {
-        evidence: { code: "RUNNER_CONTROL_PLANE_STARTUP_FAILED", retryable: true, diagnostics: { category: "startup" } },
+        evidence: { code: "RUNNER_CONTROL_PLANE_STARTUP_FAILED", retryable: false, diagnostics: { category: "startup" } },
         expected: "RUNNER_CONTROL_PLANE_STARTUP_FAILED"
       },
       {
@@ -122,6 +121,10 @@ describe("bounded recovery policy", () => {
         expected: undefined
       },
       {
+        evidence: { code: "RUNNER_CONTROL_PLANE_INVALID_REQUEST", retryable: false },
+        expected: undefined
+      },
+      {
         evidence: { code: "RUNNER_CONTROL_PLANE_INVALID_REQUEST", retryable: true },
         expected: "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
       },
@@ -143,16 +146,6 @@ describe("bounded recovery policy", () => {
     for (const { evidence, expected } of table) {
       expect(transientRecoveryCode(evidence), JSON.stringify(evidence)).toBe(expected);
     }
-
-    // Code-only classification, which is what the daemon can see, never
-    // promotes a rejected request: without its upstream reason it cannot be
-    // told apart from a malformed one.
-    expect(isTransientRecoveryCode("RUNNER_CONTROL_PLANE_CALL_FAILED")).toBe(true);
-    expect(isTransientRecoveryCode("RUNNER_CONTROL_PLANE_STARTUP_FAILED")).toBe(true);
-    expect(isTransientRecoveryCode("RUNNER_CONTROL_PLANE_PROCESS_EXITED")).toBe(true);
-    expect(isTransientRecoveryCode("RUNNER_CONTROL_PLANE_INVALID_REQUEST")).toBe(false);
-    expect(isTransientRecoveryCode("RUNNER_CONTROL_PLANE_NOT_FOUND")).toBe(false);
-    expect(isTransientRecoveryCode("RUNNER_CONTROL_PLANE_RESPONSE_INVALID")).toBe(false);
   });
 
   test("accepts observation guidance and flags every repair-shaped action", () => {

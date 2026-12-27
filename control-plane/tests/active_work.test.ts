@@ -31,3 +31,23 @@ it("uses tracked status, deduplicates turns and excludes ancillary or terminal o
     expect(worker_active_turns_snapshot(db, { limit: 0 }).activeTurns).toEqual([]);
   } finally { db.close(); }
 });
+
+it("discovers scheduled and running turns from the queue alone", () => {
+  const db = new McpStorage(":memory:");
+  try {
+    for (const queue_status of ["queued", "scheduled", "running"]) {
+      const operation_id = queue_status;
+      db.create_operation({
+        operation_id, operation_type: "start_chat", status: "unknown", phase: "unknown",
+        turn_id: operation_id, thread_id: "th", request_json: "{}", created_at: "a", updated_at: "b",
+      });
+      db.upsert_operation_scheduling({
+        operation_id, queue_status, agent_id: null, queued_reason: null, resource_keys: [],
+        priority: "normal", estimated_cost_class: "normal", created_at: "a", updated_at: "b",
+      });
+    }
+    const result = worker_active_turns_snapshot(db);
+    expect(result.activeTurns.map(({ queueStatus }: { queueStatus: string }) => queueStatus).sort()).toEqual(["running", "scheduled"]);
+    expect(result.excludedRecords).toEqual([]);
+  } finally { db.close(); }
+});

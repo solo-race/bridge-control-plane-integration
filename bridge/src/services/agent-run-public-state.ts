@@ -3,6 +3,7 @@ import {
   type AgentRunnerMetadata,
   type AgentRunnerStatus
 } from "../delegation/artifact-contracts.js";
+import { isRepoRelativeFilePath } from "../policies/repo-relative-file-path.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 
 const MAX_PUBLIC_CHANGED_PATHS = 100;
@@ -102,13 +103,7 @@ function statusFieldsChanged(
 }
 
 function isSafeRepoPath(value: string): boolean {
-  return value.length > 0
-    && value.length <= 512
-    && redactSensitiveText(value) === value
-    && !value.startsWith("/")
-    && !/^[A-Za-z]:[\\/]/.test(value)
-    && !value.includes("\\")
-    && value.split("/").every((part) => part.length > 0 && part !== "." && part !== "..");
+  return isRepoRelativeFilePath(value) && value.length <= 512 && redactSensitiveText(value) === value;
 }
 
 function sanitizeScalar(value: string | null | undefined, maxLength: number): string | null {

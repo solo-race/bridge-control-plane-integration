@@ -1,3 +1,4 @@
+import { isRecord } from "../runtime/is-record.js";
 import {
   DelegationResultV3Schema,
   DelegationRunManifestV3Schema,
@@ -221,10 +222,6 @@ function normalizeDelegationResultV3Compatibility(value: unknown): { value: unkn
     value: normalized,
     warnings: replacedVerified ? ["DELEGATION_V3_STATUS_VERIFIED_NORMALIZED"] : []
   };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function normalizeCriteria(

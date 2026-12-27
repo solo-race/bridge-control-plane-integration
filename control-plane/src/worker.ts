@@ -11,7 +11,7 @@ import { CodexMcpError } from "./errors.js";
 import { operation_consumes_turn_slot, operation_is_write_turn, operation_thread_id, project_key } from "./lock_planner.js";
 import { configure_logging, get_logger } from "./logging_utils.js";
 import { operation_request_from_row } from "./operation_payloads.js";
-import { OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES } from "./statuses.js";
+import { ACTIVE_QUEUE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES } from "./statuses.js";
 import { OPERATION_LEASE_TTL_SECONDS } from "./tool_inputs.js";
 import { WORKER_COMMAND_TOOLS } from "./tool_schemas.js";
 import { ToolService } from "./tools.js";
@@ -430,6 +430,7 @@ export class CentralWorker {
   cleanup_terminal_scheduling(): void {
     const { storage, operations, config_fingerprint } = this.service;
     const terminal = [...OPERATION_TERMINAL_STATUSES];
+    const unsettled_queue = ["queued", ...ACTIVE_QUEUE_STATUSES];
     // The owner can disappear after journaling the final event but before
     // the next Runner poll. Project only exact persisted receipts through
     // the same result/history and permission checks as a normal status read.
@@ -451,8 +452,8 @@ export class CentralWorker {
     const rows = storage.all(`
       SELECT sched.operation_id, ops.status FROM codex_operation_scheduling AS sched
       JOIN codex_operations AS ops ON ops.operation_id = sched.operation_id
-      WHERE ops.status IN (${terminal.map(() => "?")}) AND sched.queue_status IN ('queued', 'scheduled', 'running')
-      LIMIT 100`, terminal);
+      WHERE ops.status IN (${terminal.map(() => "?")}) AND sched.queue_status IN (${unsettled_queue.map(() => "?")})
+      LIMIT 100`, [...terminal, ...unsettled_queue]);
     const updated_at = now_iso();
     for (const row of rows) {
       storage.update_operation_scheduling(row.operation_id, { queue_status: row.status, queued_reason: null, updated_at });

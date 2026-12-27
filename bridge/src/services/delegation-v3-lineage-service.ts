@@ -454,7 +454,7 @@ export class DelegationV3LineageService {
   }
 
   private async assertRunIntegrity(manifest: DelegationRunManifestV3): Promise<void> {
-    const prompt = await readSafeRunArtifact(this.rootPath, manifest.prompt_path, MAX_PROMPT_BYTES).catch(() => undefined);
+    const prompt = await readSafeRunArtifact(this.rootPath, manifest.prompt_path, MAX_PROMPT_BYTES);
     const paths = codexRunPaths(manifest.run_id);
     const evaluated = evaluateCodexRunIntegrity(manifest, prompt, paths);
     if (!evaluated.integrity.manifest_bound) {
@@ -540,8 +540,8 @@ export class DelegationV3LineageService {
   private async readResult(
     manifest: DelegationRunManifestV3
   ): Promise<{ result: DelegationResultV3; text: string } | undefined> {
-    const text = await readSafeRunArtifact(this.rootPath, manifest.result_json_path, MAX_RESULT_BYTES).catch(() => undefined);
-    if (!text) return undefined;
+    const text = await readSafeRunArtifact(this.rootPath, manifest.result_json_path, MAX_RESULT_BYTES);
+    if (text === undefined) return undefined;
     if (manifest.result_mode && !receiptMatches(await readObservedTerminal(this.rootPath, manifest), text)) {
       throw lineageError("Parent receipt does not match the runner's terminal observation.");
     }
@@ -556,8 +556,9 @@ export class DelegationV3LineageService {
     let entries;
     try {
       entries = await readdir(runsDir, { withFileTypes: true });
-    } catch {
-      return 0;
+    } catch (error) {
+      if (isNotFoundError(error)) return 0;
+      throw error;
     }
     if (entries.length > MAX_LINEAGE_SCAN_ENTRIES) return MAX_DELEGATION_V3_CHILDREN;
     let count = 0;

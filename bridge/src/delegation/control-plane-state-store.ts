@@ -12,7 +12,7 @@ import type { AgentRunnerControlPlaneProjection } from "./artifact-contracts.js"
 import { assertSafeRunDirectory, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 import { runPaths } from "./run-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { isAlreadyExistsError, isNotFoundError } from "../runtime/fs-helpers.js";
+import { isAlreadyExistsError, isAlreadyExistsOrLoop, isNotFoundError } from "../runtime/fs-helpers.js";
 
 export const MAX_CONTROL_PLANE_STATE_BYTES = 64 * 1024;
 
@@ -802,17 +802,4 @@ function mutexBusy(path: string, message: string): RepoReaderError {
     retryable: true,
     diagnostics: { path }
   });
-}
-
-function isAlreadyExistsOrLoop(error: unknown): boolean {
-  return isAlreadyExistsError(error) || hasErrorCode(error, "ELOOP");
-}
-
-function hasErrorCode(error: unknown, code: string): boolean {
-  return Boolean(
-    error
-      && typeof error === "object"
-      && "code" in error
-      && (error as { code?: unknown }).code === code
-  );
 }

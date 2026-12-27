@@ -399,10 +399,17 @@ it("releases locks and scheduling for terminal, non-slot and inactive turns, not
   for (const [turn_id, status] of [["active", "waiting_for_user_input"], ["done", "completed"]]) {
     storage.upsert_tracked_turn({ turn_id, thread_id: "thread", status, started_at: now_iso(), updated_at: now_iso() });
   }
+  for (const queue_status of ["scheduled", "running", "blocked"]) {
+    add(queue_status, { status: "completed" });
+    storage.update_operation_scheduling(queue_status, { queue_status, queued_reason: null, updated_at: now_iso() });
+  }
   worker.cleanup_terminal_scheduling();
   worker.cleanup_terminal_locks();
   expect(storage.list_resource_locks().map(row => row.operation_id).sort()).toEqual(["live", "pi"]);
-  expect(storage.get_operation_scheduling("terminal")).toMatchObject({ queue_status: "completed", queued_reason: null });
+  for (const operation_id of ["terminal", "scheduled", "running"]) {
+    expect(storage.get_operation_scheduling(operation_id)).toMatchObject({ queue_status: "completed", queued_reason: null });
+  }
+  expect(storage.get_operation_scheduling("blocked")?.queue_status).toBe("blocked");
 });
 
 it("reclaims an expired scheduling slot but never releases a peer's live lease", async () => {

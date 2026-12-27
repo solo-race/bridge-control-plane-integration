@@ -8,6 +8,7 @@ import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-st
 import { DelegationSupervisorStore as AgentRunnerSupervisorStore } from "../src/delegation/supervisor-store.js";
 import { AgentRunsInputSchema, AgentRunsResultSchema } from "../src/contracts/agent-runs.contract.js";
 import { RepoReaderError } from "../src/runtime/errors.js";
+import { AgentReplyService } from "../src/services/agent-reply-service.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
@@ -586,6 +587,23 @@ describe("AgentRunsService", () => {
     await expect(service(fixture.root).read({ repo_id: "fixture", run_id: RUN_A })).rejects.toMatchObject({
       code: "AGENT_RUN_ARTIFACT_INVALID"
     } satisfies Partial<RepoReaderError>);
+  });
+
+  test("reply distinguishes a missing status from an unsafe status", async () => {
+    const { root } = await createRepoFixture();
+    await writeRun(root, RUN_A, { mode: "queued", requested_runner: "codex_sdk" });
+    const replies = new AgentReplyService(root, new PathSandbox(root));
+    const input = {
+      repo_id: "fixture", run_id: RUN_A, turn_index: 1,
+      expected_question_sha256: "a".repeat(64), answers: [{ question_id: "q-choice", answer: "Yes" }]
+    };
+
+    await expect(replies.write(input)).rejects.toMatchObject({ code: "RUNNER_REPLY_STALE" });
+
+    const paths = runArtifactPaths(RUN_A);
+    await symlink(join(root, paths.manifest), join(root, paths.status));
+
+    await expect(replies.write(input)).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
   });
 
   test("ignores symlink run entries", async () => {

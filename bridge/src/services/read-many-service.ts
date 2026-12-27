@@ -3,6 +3,7 @@ import { PathSandbox } from "./path-sandbox.js";
 import { FileReader } from "./file-reader.js";
 import { RepoTreeService } from "./repo-tree-service.js";
 import { isExcludedByGlob, matchesGlob } from "./glob-service.js";
+import { parseOffsetCursor } from "./offset-cursor.js";
 import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
 
 export type ReadManyOptions = {
@@ -37,7 +38,7 @@ export class ReadManyService {
 
     const reader = new FileReader(this.sandbox);
     const paths = await this.expandPaths(options);
-    const start = parseCursor(options.cursor);
+    const start = parseOffsetCursor(options.cursor);
     const maxFiles = Math.min(options.max_files ?? this.limits.max_files, this.limits.max_files);
     const maxTotalBytes = options.max_total_bytes ?? this.limits.max_total_bytes;
     const end = Math.min(start + maxFiles, paths.length);
@@ -92,12 +93,4 @@ export class ReadManyService {
       .filter((path) => !isExcludedByGlob(path, options.exclude_globs))
       .sort((a, b) => explicitPaths.includes(a) && explicitPaths.includes(b) ? 0 : a.localeCompare(b));
   }
-}
-
-function parseCursor(cursor?: string): number {
-  if (!cursor) {
-    return 0;
-  }
-  const parsed = Number.parseInt(cursor, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }

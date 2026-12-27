@@ -297,22 +297,6 @@ export const AgentTurnAnswerSchema = z.object({
   answer: BoundedInteractionTextSchema
 }).strict();
 
-export const AgentTurnOutcomeSchema = z.discriminatedUnion("outcome", [
-  z.object({ outcome: z.literal("completed"), summary: z.string().min(1).max(2_000) }).strict(),
-  z.object({ outcome: z.literal("blocked"), summary: z.string().min(1).max(2_000) }).strict(),
-  z.object({
-    outcome: z.literal("needs_input"),
-    summary: z.string().min(1).max(2_000).optional(),
-    questions: z.array(AgentTurnQuestionSchema).min(1).max(3)
-  }).strict()
-]).superRefine((value, context) => {
-  if (value.outcome !== "needs_input") return;
-  const ids = value.questions.map(({ question_id }) => question_id);
-  if (new Set(ids).size !== ids.length) {
-    context.addIssue({ code: "custom", path: ["questions"], message: "Each question_id must be unique within a turn." });
-  }
-});
-
 export const AgentRunnerSessionSchema = z.object({
   schema_version: z.literal(1),
   repo_id: z.string().min(1).max(200),

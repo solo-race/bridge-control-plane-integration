@@ -10,11 +10,10 @@ import { plan_quality_payload } from "./plan_quality.js";
 import { assistant_text, execution_output_source, keep_settled_turn, nonblank, tracked_result } from "./session_result.js";
 import {
   TURN_ACTIVE_STATUSES as ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES as COMPLETION_OBSERVED_STATUSES,
-  TURN_TERMINAL_STATUSES as TERMINAL_STATUSES,
+  TURN_FAILURE_STATUSES, TURN_TERMINAL_STATUSES as TERMINAL_STATUSES,
 } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
 
-const FAILURE_STATUSES = new Set([...COMPLETION_OBSERVED_STATUSES].filter(status => status !== "completed"));
 export const WAITING_FOR_CLIENT_ERROR = "Waiting for MCP client response.";
 const ITEM_STATUS_PROGRESS_METHODS = new Set(["item/started", "item/created", "item/updated", "item/completed", "item/failed", "item/status/updated"]);
 const TOOLS = new Set(["commandExecution", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall",
@@ -88,7 +87,7 @@ function item_matches(item: Payload, thread_id: string, turn_id: string): boolea
 
 function incomplete(item: Payload): boolean {
   const status = normalize_status(item.status);
-  return ACTIVE_STATUSES.has(status) || FAILURE_STATUSES.has(status);
+  return ACTIVE_STATUSES.has(status) || TURN_FAILURE_STATUSES.has(status);
 }
 
 function ms_to_iso(value: unknown): string | null {
@@ -423,7 +422,7 @@ export class TurnTracker {
       final_message = items.assistant || after.last_assistant_message;
       result_source = items.result_source;
     }
-    const failed = FAILURE_STATUSES.has(status);
+    const failed = TURN_FAILURE_STATUSES.has(status);
     const fields = {
       status, updated_at: received_at, completed_at: terminal ? after.completed_at || received_at : null, final_message,
       execution_json: execution_json(after, { kind: after.execution_json && after.status === status ? "probe" : "progress", method, actions }, received_at),

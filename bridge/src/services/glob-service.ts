@@ -2,6 +2,10 @@ export function matchesGlob(path: string, glob: string): boolean {
   return globToRegExp(glob).test(path);
 }
 
+export function isIncludedByGlob(path: string, includeGlobs: string[] = []): boolean {
+  return includeGlobs.length === 0 || includeGlobs.some((glob) => matchesGlob(path, glob));
+}
+
 export function isExcludedByGlob(path: string, excludeGlobs: string[] = []): boolean {
   return excludeGlobs.some((glob) => matchesGlob(path, glob));
 }

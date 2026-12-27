@@ -1,5 +1,6 @@
 import { TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
+import { isRunnerLockActive, lockActive } from "../delegation/runner-lock-store.js";
 import { DelegationRunStore } from "../delegation/run-store.js";
 import { isRecoveryExpired, RUNNER_RECOVERY_EXHAUSTED } from "../delegation/recovery-policy.js";
 import type {
@@ -14,7 +15,7 @@ import type {
   SubmittedDelegationRun
 } from "./delegation-consumer-types.js";
 import { runnerFor } from "./delegation-binding.js";
-import { ConsumerSession, policyBlocked, lockActive, isRunnerLockActive } from "./delegation-session.js";
+import { ConsumerSession, policyBlocked } from "./delegation-session.js";
 import { observeSubmitted, withSubmittedObservation } from "./delegation-observation.js";
 import { hasPendingAnswerRecovery, consumePendingReply } from "./delegation-answers.js";
 import { projectWaitingForUserInput, readValidatedPendingInteractions } from "./delegation-interactions.js";

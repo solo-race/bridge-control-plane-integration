@@ -1,3 +1,4 @@
+import { isRecord } from "../runtime/is-record.js";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { CodeIndexAction, CodeIndexResult } from "../contracts/code-index.contract.js";
 import type { CodeIntelligenceProvider, SymbolContextInput } from "../contracts/symbol-context.contract.js";
@@ -164,8 +165,4 @@ function dedupeTrace(entries: Array<{ name: string; hop: number }>): Array<{ nam
 
 function positiveInt(value: unknown): number | undefined {
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

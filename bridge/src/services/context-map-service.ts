@@ -328,7 +328,7 @@ function dedupeByPath<T extends { path: string }>(items: T[]): T[] {
   return result;
 }
 
-function goalTerms(goal: string): string[] {
+export function goalTerms(goal: string): string[] {
   return goal
     .toLowerCase()
     .split(/[^a-z0-9åäö]+/i)

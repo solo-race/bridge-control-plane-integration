@@ -4,7 +4,7 @@ import {
 import { redact_text } from "./diagnostics.js";
 import { CodexMcpError } from "./errors.js";
 import { classify_plan_text } from "./plan_quality.js";
-import { OPERATION_TERMINAL_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
+import { OPERATION_TERMINAL_STATUSES, TURN_FAILURE_STATUSES } from "./statuses.js";
 import { safe_digest } from "./tool_inputs.js";
 
 export function workflow_goal_hash(objective: string | null, token_budget: number | null): string | null {
@@ -69,10 +69,6 @@ function waitingPhase(interactions: Payload[], workflow: Payload): Phase {
 const lost = "unknown_after_app_server_exit";
 const orphaned = "orphaned_after_app_server_exit";
 
-function failedTurn(status: string): boolean {
-  return status !== "completed" && TURN_COMPLETION_OBSERVED_STATUSES.has(status);
-}
-
 export function derive_workflow_phase(workflow: Payload, {
   plan_turn, execution_turn, latest_plan, pending_interactions, plan_operation, execution_operation,
 }: {
@@ -93,14 +89,14 @@ export function derive_workflow_phase(workflow: Payload, {
     const status = String((execution_turn ?? execution_operation)?.status || "unknown");
     if (status === "completed") return ["completed", "completed", null];
     if (execution_turn != null) {
-      if (failedTurn(status)) return ["failed", status, execution_turn.lastError || lastError];
+      if (TURN_FAILURE_STATUSES.has(status)) return ["failed", status, execution_turn.lastError || lastError];
       if (status === lost) return [orphaned, orphaned, execution_turn.lastError || lastError];
     }
     return ["executing", status === "unknown" ? "executing" : status, null];
   }
 
   const status = String(plan_turn?.status || "unknown");
-  if (failedTurn(status)) return ["failed", status, plan_turn?.lastError || lastError];
+  if (TURN_FAILURE_STATUSES.has(status)) return ["failed", status, plan_turn?.lastError || lastError];
   if (status === lost) return [orphaned, orphaned, plan_turn?.lastError || lastError];
   if (latest_plan?.status === "completed") {
     const quality = latest_plan.planQuality || latest_plan.quality || classify_plan_text(latest_plan.markdown || latest_plan.text);
@@ -130,7 +126,7 @@ export function derive_review_workflow_phase(workflow: Payload, {
   if (review_turn != null) {
     const status = String(review_turn.status || "unknown");
     if (status === "completed") return ["completed", "completed", null];
-    if (failedTurn(status) || status === lost) {
+    if (TURN_FAILURE_STATUSES.has(status) || status === lost) {
       return [status === lost ? "orphaned" : "failed", status, review_turn.lastError || review_turn.last_error || lastError];
     }
     if (status !== "unknown") {

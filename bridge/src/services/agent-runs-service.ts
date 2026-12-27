@@ -5,7 +5,7 @@ import {
   type AgentRunnerStatus
 } from "../delegation/artifact-contracts.js";
 import { createHash } from "node:crypto";
-import { DelegationRunStore, runPaths, type DelegationRunRecord } from "../delegation/run-store.js";
+import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { CancelIntentStore, MAX_INTERRUPT_ATTEMPTS, type CancelIntentRecord } from "../delegation/cancel-intent-store.js";
 import { DelegationInteractionStore } from "../delegation/interaction-store.js";
@@ -114,7 +114,7 @@ export class AgentRunsService {
       }
     }
 
-    const statuses = normalizedStatuses(input.statuses ?? []);
+    const statuses = input.statuses ?? [];
     const afterRunId = parseListCursor(input.cursor, input.repo_id, statuses);
     const matching = loaded.filter(({ summary }) => statuses.length === 0 || statuses.includes(summary.effective_status));
     const afterCursor = afterRunId ? matching.filter(({ summary }) => summary.run_id < afterRunId) : matching;
@@ -155,7 +155,6 @@ export class AgentRunsService {
     }
     let loaded: LoadedSummary;
     try {
-      await this.assertRunDirectory(runId);
       loaded = await this.loadSummary(input.repo_id, runId);
     } catch {
       throw invalidArtifact(runId);
@@ -437,13 +436,6 @@ export class AgentRunsService {
     }
   }
 
-  private async assertRunDirectory(runId: string): Promise<void> {
-    const resolved = await this.sandbox.resolve(runPaths(runId).run_dir);
-    if (!resolved.stat.isDirectory() || resolved.stat.isSymbolicLink()) {
-      throw invalidArtifact(runId);
-    }
-  }
-
   private async artifactPresent(path: string, warnings: string[]): Promise<boolean> {
     try {
       const resolved = await this.sandbox.resolve(path);
@@ -478,10 +470,6 @@ function cancelRevision(intent?: CancelIntentRecord): number {
 function latestReviewable(runs: readonly LoadedSummary[]): LoadedSummary | undefined {
   return runs.find(({ summary }) => summary.result_presence.reviewable && ["completed", "committed"].includes(summary.effective_status))
     ?? runs.find(({ summary }) => summary.result_presence.reviewable);
-}
-
-function normalizedStatuses(statuses: readonly AgentRunEffectiveStatus[]): AgentRunEffectiveStatus[] {
-  return [...new Set(statuses)].sort((left, right) => left.localeCompare(right));
 }
 
 function emptyList(

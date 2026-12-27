@@ -6,14 +6,15 @@ import { redact_payload } from "./diagnostics.js";
 import { invalid_argument } from "./errors.js";
 import { operation_consumes_turn_slot } from "./lock_planner.js";
 import { get_logger } from "./logging_utils.js";
-import { OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES } from "./statuses.js";
+import {
+  ACTIVE_QUEUE_STATUSES, OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES,
+} from "./statuses.js";
 import type { McpStorage } from "./storage.js";
 import type { ToolService } from "./tools.js";
 
 const log = get_logger("worker_service");
-const SLOT_STARTING_STATUSES = ["starting_app_server", "starting_thread", "starting_review", "starting_turn"];
+const SLOT_STARTING_STATUSES = [...OPERATION_STARTABLE_STATUSES].filter(status => status !== "queued");
 const isLiveWorker = (worker: Payload) => worker.role === "worker" && worker.effectiveStatus === "running";
-const isRunning = (status: string) => status === "running" || status === "scheduled";
 const isBlockedByLock = (reason: string) => reason === "resource_lock_conflict" || reason === "write_project_slot_limit";
 
 // Internal cancellation is not part of the public JSON contract. A symbol
@@ -84,7 +85,7 @@ export class WorkerService {
       queueReasons[reason] = (queueReasons[reason] ?? 0) + 1;
     }
     const queuedOperations = operations.filter(entry => entry.queueStatus === "queued");
-    const running = operations.filter(entry => isRunning(entry.queueStatus));
+    const running = operations.filter(entry => ACTIVE_QUEUE_STATUSES.has(entry.queueStatus));
     const runningOperations = running.filter(queue_entry_consumes_turn_slot);
     const auxiliaryOperations = running.filter(entry => !queue_entry_consumes_turn_slot(entry));
     const blockedByLocks = queuedOperations.filter(entry => isBlockedByLock(entry.queuedReason));
@@ -179,7 +180,7 @@ function operation_summary(row: Payload): Payload {
 
 export function operation_scheduling_row_to_tool(row: Payload): Payload {
   let slotClaim = json_loads_dict(row.slot_claim_json);
-  if (!Object.keys(slotClaim).length && isRunning(row.queue_status) && operation_consumes_turn_slot(row, json_loads_dict(row.request_json))) {
+  if (!Object.keys(slotClaim).length && ACTIVE_QUEUE_STATUSES.has(row.queue_status) && operation_consumes_turn_slot(row, json_loads_dict(row.request_json))) {
     slotClaim = {
       claimed: true, workerId: row.worker_id, threadId: row.thread_id, turnId: row.turn_id,
       claimedAt: row.scheduled_at, source: "derived_from_running_operation",
@@ -276,7 +277,8 @@ export function annotate_worker_compatibility(entry: Payload, fingerprints: Set<
 }
 
 function queue_entry_should_be_visible(entry: Payload, storage: McpStorage): boolean {
-  if (OPERATION_TERMINAL_STATUSES.has(entry.operationStatus) || !(entry.queueStatus === "queued" || isRunning(entry.queueStatus))) return false;
+  if (OPERATION_TERMINAL_STATUSES.has(entry.operationStatus) ||
+      (entry.queueStatus !== "queued" && !ACTIVE_QUEUE_STATUSES.has(entry.queueStatus))) return false;
   const turnId = optional_string(entry.turnId);
   const tracked = turnId ? storage.get_tracked_turn(turnId) : null;
   return !tracked || TURN_ACTIVE_STATUSES.has(tracked.status);

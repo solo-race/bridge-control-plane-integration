@@ -53,4 +53,14 @@ describe("PathSandbox", () => {
 
     expect(result).toEqual({ kind: "nested_repo", path: "vendor/lib" });
   });
+
+  test("does not mistake filesystem errors for an absent .git marker", async () => {
+    const root = await mkdtemp(join(tmpdir(), "repo-reader-"));
+    await writeFile(join(root, "file.txt"), "");
+    await symlink("loop", join(root, "loop"), "dir");
+    const sandbox = new PathSandbox(root);
+
+    await expect(sandbox.classifyBoundary("file.txt")).resolves.toEqual({ kind: "normal", path: "file.txt" });
+    await expect(sandbox.classifyBoundary("loop")).rejects.toMatchObject({ code: "ELOOP" });
+  });
 });

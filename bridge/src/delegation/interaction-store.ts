@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
-import { join, relative, resolve, sep } from "node:path";
+import { join } from "node:path";
 import {
   AgentInteractionQuestionSchema,
   AgentInteractionReplySchema,
@@ -10,6 +10,7 @@ import {
   type AgentInteractionReply,
   type AgentRunnerSession
 } from "./artifact-contracts.js";
+import { isPathWithinRoot } from "../services/path-sandbox.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { atomicWriteJson, isAlreadyExistsError, isNotFoundError, writeExclusiveJson } from "../runtime/fs-helpers.js";
 
@@ -102,7 +103,7 @@ export class DelegationInteractionStore {
     const absolute = join(this.root, path);
     try {
       const [stat, rootReal, targetReal] = await Promise.all([lstat(absolute), realpath(this.root), realpath(absolute)]);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_INTERACTION_BYTES || !isWithin(rootReal, targetReal)) {
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_INTERACTION_BYTES || !isPathWithinRoot(rootReal, targetReal)) {
         throw interactionError("Interaction artifact is not a safe bounded regular file.");
       }
       return await readFile(targetReal, "utf8");
@@ -115,7 +116,7 @@ export class DelegationInteractionStore {
   private async assertSafeRunDirectory(runId: string): Promise<void> {
     const path = join(this.root, runDirectory(runId));
     const [stat, rootReal, targetReal] = await Promise.all([lstat(path), realpath(this.root), realpath(path)]);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || !isWithin(rootReal, targetReal)) {
+    if (!stat.isDirectory() || stat.isSymbolicLink() || !isPathWithinRoot(rootReal, targetReal)) {
       throw interactionError("Agent run directory is unsafe.");
     }
   }
@@ -134,7 +135,7 @@ export class DelegationInteractionStore {
     const path = join(this.root, runDirectory(runId), "interactions");
     await mkdir(path, { recursive: true });
     const [stat, rootReal, targetReal] = await Promise.all([lstat(path), realpath(this.root), realpath(path)]);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || !isWithin(rootReal, targetReal)) {
+    if (!stat.isDirectory() || stat.isSymbolicLink() || !isPathWithinRoot(rootReal, targetReal)) {
       throw interactionError("Agent interaction directory is unsafe.");
     }
   }
@@ -175,11 +176,6 @@ function assertInteractionBinding(
 
 function sha256(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
-}
-
-function isWithin(rootPath: string, targetPath: string): boolean {
-  const rel = relative(resolve(rootPath), resolve(targetPath));
-  return rel === "" || (!rel.startsWith("..") && !rel.includes(`..${sep}`));
 }
 
 function interactionError(message: string): RepoReaderError {

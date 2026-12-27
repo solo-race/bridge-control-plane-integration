@@ -1,3 +1,4 @@
+import { isRecord } from "../runtime/is-record.js";
 import type {
   AgentRunnerControlPlaneProjection,
   AgentInteractionQuestion,
@@ -162,17 +163,17 @@ function exactUserInputResponseMatches(
   response: unknown,
   expectedAnswers: Record<string, string>
 ): boolean {
-  if (!isPlainRecord(response) || JSON.stringify(Object.keys(response).sort()) !== JSON.stringify(["answers"])) {
+  if (!isRecord(response) || JSON.stringify(Object.keys(response).sort()) !== JSON.stringify(["answers"])) {
     return false;
   }
   const answerMap = response.answers;
-  if (!isPlainRecord(answerMap)) return false;
+  if (!isRecord(answerMap)) return false;
   const expectedIds = Object.keys(expectedAnswers).sort();
   const actualIds = Object.keys(answerMap).sort();
   if (JSON.stringify(actualIds) !== JSON.stringify(expectedIds)) return false;
   for (const questionId of expectedIds) {
     const entry = answerMap[questionId];
-    if (!isPlainRecord(entry) || JSON.stringify(Object.keys(entry).sort()) !== JSON.stringify(["answers"])) {
+    if (!isRecord(entry) || JSON.stringify(Object.keys(entry).sort()) !== JSON.stringify(["answers"])) {
       return false;
     }
     if (!Array.isArray(entry.answers) || entry.answers.length !== 1 || entry.answers[0] !== expectedAnswers[questionId]) {
@@ -180,10 +181,6 @@ function exactUserInputResponseMatches(
     }
   }
   return true;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isResolvedAnswerDeliveryEvidence(evidence: AnswerDeliveryEvidence): boolean {

@@ -259,7 +259,7 @@ export class CodexResultService {
     const worktreeFingerprint = git
       ? modernBinding
         ? await git.contentFingerprint(scopeEvidence.attributed_paths, observed ? "review" : manifest.task.runner.requested_runner === "pi_rpc")
-        : await git.worktreeFingerprint()
+        : await git.worktreeFingerprint(status?.files)
       : undefined;
     const reviewState = buildCodexReviewState({
       manifest: manifest?.schema_version === 3 ? manifest : undefined,

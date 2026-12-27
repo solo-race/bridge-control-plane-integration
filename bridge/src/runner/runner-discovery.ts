@@ -3,7 +3,7 @@ import { ZodError } from "zod";
 import { TERMINAL_RUNNER_STATUSES, type AgentRunnerName, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
-import { RunnerLockStore, type RunnerLockOwnership } from "../delegation/runner-lock-store.js";
+import { isRunnerLockActive, isRunnerLockLost, RunnerLockStore, type RunnerLockOwnership } from "../delegation/runner-lock-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import type { RootRegistry } from "../services/root-registry.js";
@@ -422,14 +422,6 @@ function isArtifactInvalid(error: unknown): boolean {
     return error.code === "AGENT_RUN_ARTIFACT_INVALID" || error.code === "RUNNER_RUN_ID_INVALID";
   }
   return error instanceof ZodError || error instanceof SyntaxError;
-}
-
-function isRunnerLockActive(error: unknown): boolean {
-  return error instanceof RepoReaderError && error.code === "RUNNER_LOCK_ACTIVE";
-}
-
-function isRunnerLockLost(error: unknown): boolean {
-  return error instanceof RepoReaderError && error.code === "RUNNER_LOCK_LOST";
 }
 
 function pushWarning(outcome: RepoDiscoveryOutcome, code: string): void {

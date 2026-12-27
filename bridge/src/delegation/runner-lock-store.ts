@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { link, lstat, mkdir, open, readFile, realpath, rename, rm } from "node:fs/promises";
-import { join, relative, resolve, sep } from "node:path";
+import { join } from "node:path";
 import { ZodError } from "zod";
 import {
   AgentRunnerLockSchema,
@@ -10,32 +10,21 @@ import {
 import { assertSafeRunDirectory } from "./safe-artifact.js";
 import { runPaths } from "./run-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { isAlreadyExistsError, isAlreadyExistsOrLoop, isNotFoundError } from "../runtime/fs-helpers.js";
+import { isPathWithinRoot } from "../services/path-sandbox.js";
 
 /** The lease is considered stale only after this implementation-owned interval. */
 export const RUNNER_LOCK_STALE_AFTER_MS = 7 * 24 * 60 * 60 * 1_000;
 
-export const AGENT_RUNNER_LOCK_STALE_AFTER_MS = RUNNER_LOCK_STALE_AFTER_MS;
-
 const MAX_LOCK_BYTES = 16 * 1024;
 
-type RunnerLockOwnerInputSnake = {
+export type RunnerLockOwnerInput = {
   repo_id: string;
   run_id: string;
   owner_id: string;
   pid?: number | null;
   hostname?: string | null;
 };
-
-type RunnerLockOwnerInputCamel = {
-  repoId: string;
-  runId: string;
-  ownerId: string;
-  pid?: number | null;
-  hostname?: string | null;
-};
-
-export type RunnerLockOwnerInput = RunnerLockOwnerInputSnake | RunnerLockOwnerInputCamel;
-export type RunnerLockAcquireInput = RunnerLockOwnerInput;
 
 export type RunnerLockOwnership = Pick<
   AgentRunnerLock,
@@ -60,12 +49,11 @@ export class RunnerLockStore {
   }
 
   /** Acquire a new lease, replacing an already-expired lease through the private replacement path. */
-  async acquire(input: RunnerLockAcquireInput): Promise<AgentRunnerLock> {
+  async acquire(input: RunnerLockOwnerInput): Promise<AgentRunnerLock> {
     const lock = this.newLock(input);
-    const normalized = normalizeOwnerInput(input);
-    const paths = runPaths(normalized.run_id);
+    const paths = runPaths(input.run_id);
     await assertSafeRunDirectory(this.root, paths.run_dir);
-    await this.ensureReplacementAvailable(normalized.repo_id, normalized.run_id);
+    await this.ensureReplacementAvailable(input.repo_id, input.run_id);
 
     try {
       await createExclusiveArtifact(this.root, paths.lock_path, lock);
@@ -76,7 +64,7 @@ export class RunnerLockStore {
 
     let current: AgentRunnerLock | undefined;
     try {
-      current = await this.read(normalized.repo_id, normalized.run_id);
+      current = await this.read(input.repo_id, input.run_id);
     } catch {
       // Stage 2 historically reported any pre-existing or ambiguous lock as
       // active. Preserve that fail-closed public behavior while the store's
@@ -87,7 +75,7 @@ export class RunnerLockStore {
     if (current === undefined) {
       // A clean release may have won between the exclusive create and read.
       // Reconcile an orphaned replacement marker before retrying the create.
-      await this.ensureReplacementAvailable(normalized.repo_id, normalized.run_id);
+      await this.ensureReplacementAvailable(input.repo_id, input.run_id);
       try {
         await createExclusiveArtifact(this.root, paths.lock_path, lock);
         return lock;
@@ -101,7 +89,7 @@ export class RunnerLockStore {
       throw lockActive("existing_lock", "Delegation run is already owned by a runner.");
     }
 
-    return this.replaceStale(normalized, current, lock);
+    return this.replaceStale(current, lock);
   }
 
   /** Read and validate the private lock, returning undefined only when absent. */
@@ -118,9 +106,7 @@ export class RunnerLockStore {
 
   /** Determine staleness from the validated updated_at field only. */
   isStale(lock: AgentRunnerLock): boolean {
-    const parsed = AgentRunnerLockSchema.safeParse(lock);
-    if (!parsed.success) throw invalidLock("runner.lock.json");
-    const updatedAt = Date.parse(parsed.data.updated_at);
+    const updatedAt = Date.parse(lock.updated_at);
     const now = this.now().getTime();
     if (!Number.isFinite(updatedAt) || !Number.isFinite(now)) {
       throw invalidLock("runner.lock.json");
@@ -174,7 +160,7 @@ export class RunnerLockStore {
       }
       await rm(join(this.root, paths.lock_path), { force: false });
     } catch (error) {
-      if (isNotFound(error)) {
+      if (isNotFoundError(error)) {
         throw lockLost("release", "Runner lease is no longer present.");
       }
       throw error;
@@ -183,17 +169,16 @@ export class RunnerLockStore {
     }
   }
 
-  private newLock(input: RunnerLockAcquireInput): AgentRunnerLock {
-    const normalized = normalizeOwnerInput(input);
+  private newLock(input: RunnerLockOwnerInput): AgentRunnerLock {
     const timestamp = this.timestamp();
     return AgentRunnerLockSchema.parse({
       schema_version: 1,
-      repo_id: normalized.repo_id,
-      run_id: normalized.run_id,
-      owner_id: normalized.owner_id,
+      repo_id: input.repo_id,
+      run_id: input.run_id,
+      owner_id: input.owner_id,
       lease_token: randomUUID(),
-      pid: normalized.pid ?? null,
-      hostname: normalized.hostname ?? null,
+      pid: input.pid ?? null,
+      hostname: input.hostname ?? null,
       acquired_at: timestamp,
       updated_at: timestamp
     });
@@ -243,7 +228,7 @@ export class RunnerLockStore {
     } catch (error) {
       // Another contender may have claimed or cleaned the marker first. Never
       // fall back to an unsafe read-then-delete sequence.
-      if (isNotFound(error)) return;
+      if (isNotFoundError(error)) return;
       if (isAlreadyExistsOrLoop(error)) {
         throw lockActive("stale_replacement_in_progress", "Delegation run is already owned by a runner.");
       }
@@ -288,12 +273,10 @@ export class RunnerLockStore {
   }
 
   private async replaceStale(
-    input: RunnerLockAcquireInput,
     observed: AgentRunnerLock,
     replacement: AgentRunnerLock
   ): Promise<AgentRunnerLock> {
-    const normalized = normalizeOwnerInput(input);
-    const paths = runPaths(normalized.run_id);
+    const paths = runPaths(replacement.run_id);
     const replacementRelativePath = `${paths.lock_path}.replace`;
     try {
       await createExclusiveArtifact(this.root, replacementRelativePath, replacement);
@@ -305,7 +288,7 @@ export class RunnerLockStore {
     }
 
     try {
-      const prepared = await this.read(normalized.repo_id, normalized.run_id);
+      const prepared = await this.read(replacement.repo_id, replacement.run_id);
       if (
         prepared === undefined
         || !sameLock(prepared, observed)
@@ -318,7 +301,7 @@ export class RunnerLockStore {
       // The replacement path serializes contenders; this second read closes
       // the window in which an owner or another writer changes the original
       // after the preparation read has returned.
-      const latest = await this.read(normalized.repo_id, normalized.run_id);
+      const latest = await this.read(replacement.repo_id, replacement.run_id);
       if (latest === undefined || !sameLock(latest, prepared) || !this.isStale(latest)) {
         throw lockActive("lock_changed", "Delegation run is already owned by a runner.");
       }
@@ -327,7 +310,7 @@ export class RunnerLockStore {
         join(this.root, replacementRelativePath),
         join(this.root, paths.lock_path)
       );
-      const acquired = await this.read(normalized.repo_id, normalized.run_id);
+      const acquired = await this.read(replacement.repo_id, replacement.run_id);
       if (acquired === undefined || !sameLock(acquired, replacement)) {
         throw lockLost("replacement", "Runner lease replacement could not be verified.");
       }
@@ -377,7 +360,7 @@ export class RunnerLockStore {
 async function createExclusiveArtifact(root: string, path: string, value: AgentRunnerLock): Promise<void> {
   const absolute = join(root, path);
   await mkdir(join(root, path.split("/").slice(0, -1).join("/")), { recursive: false }).catch((error) => {
-    if (!isAlreadyExists(error)) throw error;
+    if (!isAlreadyExistsError(error)) throw error;
   });
   const handle = await open(
     absolute,
@@ -399,7 +382,7 @@ async function readLockArtifact(root: string, path: string): Promise<AgentRunner
   try {
     stat = await lstat(absolute);
   } catch (error) {
-    if (isNotFound(error)) return undefined;
+    if (isNotFoundError(error)) return undefined;
     throw error;
   }
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_LOCK_BYTES) {
@@ -407,7 +390,7 @@ async function readLockArtifact(root: string, path: string): Promise<AgentRunner
   }
   try {
     const [rootReal, targetReal] = await Promise.all([realpath(root), realpath(absolute)]);
-    if (!isWithin(rootReal, targetReal)) {
+    if (!isPathWithinRoot(rootReal, targetReal)) {
       throw invalidLock(path);
     }
     const raw = await readFile(targetReal, "utf8");
@@ -419,7 +402,7 @@ async function readLockArtifact(root: string, path: string): Promise<AgentRunner
       throw error;
     }
   } catch (error) {
-    if (isNotFound(error)) return undefined;
+    if (isNotFoundError(error)) return undefined;
     throw error;
   }
 }
@@ -449,8 +432,7 @@ async function restoreQuarantinedArtifact(
   let quarantineStat;
   try {
     quarantineStat = await lstat(quarantineAbsolutePath);
-  } catch (error) {
-    if (isNotFound(error)) return;
+  } catch {
     return;
   }
 
@@ -461,7 +443,7 @@ async function restoreQuarantinedArtifact(
     }
     return;
   } catch (error) {
-    if (!isNotFound(error)) return;
+    if (!isNotFoundError(error)) return;
   }
 
   // The original path is absent. A hard-link claim preserves the exact
@@ -503,18 +485,13 @@ function sameLock(a: AgentRunnerLock, b: AgentRunnerLock): boolean {
     && a.updated_at === b.updated_at;
 }
 
-function isWithin(rootPath: string, targetPath: string): boolean {
-  const rel = relative(resolve(rootPath), resolve(targetPath));
-  return rel === "" || (!rel.startsWith("..") && !rel.includes(`..${sep}`));
-}
-
 function invalidLock(path: string): RepoReaderError {
   return new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "Runner lock artifact is malformed or unsafe.", {
     diagnostics: { path }
   });
 }
 
-function lockActive(reason: string, message: string): RepoReaderError {
+export function lockActive(reason: string, message: string): RepoReaderError {
   return new RepoReaderError("RUNNER_LOCK_ACTIVE", message, { diagnostics: { reason } });
 }
 
@@ -522,34 +499,10 @@ function lockLost(reason: string, message: string): RepoReaderError {
   return new RepoReaderError("RUNNER_LOCK_LOST", message, { diagnostics: { reason } });
 }
 
-function isAlreadyExistsOrLoop(error: unknown): boolean {
-  return isAlreadyExists(error) || hasErrorCode(error, "ELOOP");
+export function isRunnerLockActive(error: unknown): boolean {
+  return error instanceof RepoReaderError && error.code === "RUNNER_LOCK_ACTIVE";
 }
 
-function isAlreadyExists(error: unknown): boolean {
-  return hasErrorCode(error, "EEXIST");
-}
-
-function isNotFound(error: unknown): boolean {
-  return hasErrorCode(error, "ENOENT");
-}
-
-function hasErrorCode(error: unknown, code: string): boolean {
-  return Boolean(
-    error
-      && typeof error === "object"
-      && "code" in error
-      && (error as { code?: unknown }).code === code
-  );
-}
-
-function normalizeOwnerInput(input: RunnerLockOwnerInput): RunnerLockOwnerInputSnake {
-  if ("repo_id" in input) return input;
-  return {
-    repo_id: input.repoId,
-    run_id: input.runId,
-    owner_id: input.ownerId,
-    pid: input.pid,
-    hostname: input.hostname
-  };
+export function isRunnerLockLost(error: unknown): boolean {
+  return error instanceof RepoReaderError && error.code === "RUNNER_LOCK_LOST";
 }

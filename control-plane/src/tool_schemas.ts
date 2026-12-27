@@ -4,6 +4,7 @@ import {
 import { VERSION, bounded_optional_text, canonical_json, sha256, type Payload } from "./common.js";
 import { invalid_argument } from "./errors.js";
 import { GENERIC_OUTPUT_SCHEMA } from "./protocol.js";
+import { ACTIVE_QUEUE_STATUSES } from "./statuses.js";
 
 export const CONTRACT_VERSION = "1";
 export const SERVER_NAME = "codex-control-plane-mcp";
@@ -570,7 +571,7 @@ const INPUT_SCHEMAS: Record<ToolName, InputSchema> = {
   codex_get_queue_status: schema({
     status: {
       type: ["string", "null"],
-      enum: ["queued", "scheduled", "running", "completed", "failed", "blocked", null],
+      enum: ["queued", ...ACTIVE_QUEUE_STATUSES, "completed", "failed", "blocked", null],
       default: null,
     },
     limit: { type: "integer", minimum: 1, maximum: 500, default: 100 },

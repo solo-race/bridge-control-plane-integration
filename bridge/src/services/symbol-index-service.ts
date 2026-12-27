@@ -13,6 +13,7 @@ import {
   type SymbolImport,
   type SymbolLocation
 } from "../contracts/symbol-context.contract.js";
+import { isRepoRelativeFilePath } from "../policies/repo-relative-file-path.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { atomicWriteJson, isNotFoundError } from "../runtime/fs-helpers.js";
@@ -30,7 +31,7 @@ const CACHE_ROOT = ".chatgpt/index/symbols";
 const MAX_INDEX_DEFINITIONS = 10_000;
 const MAX_INDEX_RELATIONS = 25_000;
 const MAX_INDEX_IMPORTS = 10_000;
-const SafeRepoPathSchema = z.string().max(500).refine(isSafeRepoPath, { message: "Expected a safe repo-relative path." });
+const SafeRepoPathSchema = z.string().max(500).refine(isRepoRelativeFilePath, { message: "Expected a safe repo-relative path." });
 const SafeIdSchema = z.string().min(1).max(800).refine((value) => !value.includes("\n") && !value.includes("\r"));
 const SymbolIndexCacheSchema = z.object({
   schema_version: z.literal(1),
@@ -301,12 +302,4 @@ function withWarnings(index: SymbolIndex, warnings: string[]): SymbolIndex {
 
 function dedupeBy<T>(items: T[], key: (item: T) => string): T[] {
   return [...new Map(items.map((item) => [key(item), item])).values()];
-}
-
-function isSafeRepoPath(value: string): boolean {
-  return value.length > 0
-    && !value.startsWith("/")
-    && !/^[A-Za-z]:[\\/]/.test(value)
-    && !value.includes("\\")
-    && value.split("/").every((part) => part.length > 0 && part !== "." && part !== "..");
 }
