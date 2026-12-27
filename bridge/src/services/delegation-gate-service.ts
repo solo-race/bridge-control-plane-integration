@@ -39,20 +39,23 @@ const MAX_REVIEW_BYTES = 128 * 1024;
 const MAX_RESULT_BYTES = 256 * 1024;
 const MAX_PROMPT_BYTES = 512 * 1024;
 
-export type DelegationGateOperation = "review" | "ship" | "stage" | "commit" | "stage_commit" | "runner_commit";
+export type DelegationGateOperation = "review" | "ship" | "stage" | "commit" | "stage_commit";
+
+function parseReviewGate(text: string): DelegationReviewGate | undefined {
+  try {
+    return DelegationReviewGateSchema.parse(JSON.parse(text));
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof ZodError) return undefined;
+    throw error;
+  }
+}
 
 export async function hasBoundReviewGate(root: string, manifest: DelegationRunManifestV3): Promise<boolean> {
   const path = codexRunPaths(manifest.run_id).reviewGatePath;
   const text = await readSafeRunArtifact(root, path, MAX_GATE_BYTES);
   if (text === undefined) return false;
-  let gate: DelegationReviewGate;
-  try {
-    gate = DelegationReviewGateSchema.parse(JSON.parse(text));
-  } catch (error) {
-    if (!(error instanceof SyntaxError || error instanceof ZodError)) throw error;
-    return false;
-  }
-  return hashCanonical(gate) === hashCanonical(buildDelegationReviewGate(manifest));
+  const gate = parseReviewGate(text);
+  return gate !== undefined && hashCanonical(gate) === hashCanonical(buildDelegationReviewGate(manifest));
 }
 
 export class DelegationGateService {
@@ -192,8 +195,8 @@ export class DelegationGateService {
     const existing = await readSafeRunArtifact(this.root, paths.reviewGatePath, MAX_GATE_BYTES);
     if (existing !== undefined) {
       if (input.expected_missing) throw new RepoReaderError("WRITE_TARGET_EXISTS", "Run id already in use. Choose a new run_id.");
-      const parsed = DelegationReviewGateSchema.parse(JSON.parse(existing) as unknown);
-      if (parsed.gate_sha256 !== delegationReviewGateSha256(parsed) || hashCanonical(parsed) !== hashCanonical(gate)) {
+      const parsed = parseReviewGate(existing);
+      if (!parsed || parsed.gate_sha256 !== delegationReviewGateSha256(parsed) || hashCanonical(parsed) !== hashCanonical(gate)) {
         throw new RepoReaderError("DELEGATION_REVIEW_GATE_INVALID", "Existing review gate does not match the bound Delegation v3 manifest.", {
           diagnostics: { run_id: input.manifest.run_id }
         });
@@ -304,11 +307,8 @@ export class DelegationGateService {
     const paths = codexRunPaths(runId);
     const gateText = await readSafeRunArtifact(this.root, paths.reviewGatePath, MAX_GATE_BYTES);
     if (gateText === undefined) return undefined;
-    let gate: DelegationReviewGate;
-    try {
-      gate = DelegationReviewGateSchema.parse(JSON.parse(gateText) as unknown);
-    } catch (error) {
-      if (!(error instanceof SyntaxError || error instanceof ZodError)) throw error;
+    const gate = parseReviewGate(gateText);
+    if (!gate) {
       throw new RepoReaderError("DELEGATION_REVIEW_GATE_INVALID", "Orphaned review gate is malformed.", {
         diagnostics: { run_id: runId }
       });
@@ -347,15 +347,9 @@ export class DelegationGateService {
     if (gateText === undefined) {
       return runDecision(input, mode, "missing_gate", "unavailable", ["DELEGATION_REVIEW_GATE_MISSING"]);
     }
-    let gate: DelegationReviewGate;
-    try {
-      gate = DelegationReviewGateSchema.parse(JSON.parse(gateText) as unknown);
-    } catch (error) {
-      if (!(error instanceof SyntaxError || error instanceof ZodError)) throw error;
-      return runDecision(input, mode, "invalid_gate", "tampered", ["DELEGATION_REVIEW_GATE_INVALID"]);
-    }
+    const gate = parseReviewGate(gateText);
     if (
-      gate.gate_sha256 !== delegationReviewGateSha256(gate)
+      !gate || gate.gate_sha256 !== delegationReviewGateSha256(gate)
       || hashCanonical(gate) !== hashCanonical(buildDelegationReviewGate(input.manifest))
     ) {
       return runDecision(input, mode, "invalid_gate", "tampered", ["DELEGATION_REVIEW_GATE_INVALID"]);

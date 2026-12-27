@@ -274,6 +274,19 @@ describe("RNV-03C shared delegation gate", () => {
     expect(decision.applicable_runs[0]).toMatchObject({ status: "passed", review_status: "valid" });
   });
 
+  test.each(["{ malformed", "{}"])("ensureGate rejects an existing malformed gate (%s) without replacing it", async (text) => {
+    const { root } = await gateFixture("enforce");
+    const manifest = await writeProductRun(root, RUN_A);
+    const path = join(root, ".chatgpt", "codex-runs", RUN_A, "review-gate.json");
+    await writeFile(path, text);
+
+    await expect(new DelegationGateService(root).ensureGate({
+      manifest,
+      write_policy: new WritePolicy({ enabled: true, allowed_globs: [".chatgpt/codex-runs/**"] })
+    })).rejects.toMatchObject({ code: "DELEGATION_REVIEW_GATE_INVALID", diagnostics: { run_id: RUN_A } });
+    expect(await readFile(path, "utf8")).toBe(text);
+  });
+
   test("a valid enforce gate still blocks when its bound manifest is removed or malformed", async () => {
     const fixture = await gateFixture("enforce");
     const written = await writeTechnicalRun(fixture.root, RUN_A);

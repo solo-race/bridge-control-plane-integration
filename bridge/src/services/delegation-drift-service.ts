@@ -7,6 +7,7 @@ import {
   type DelegationDriftSummary
 } from "../contracts/delegation-drift.contract.js";
 import type { DelegationResultV3, DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
+import { isArtifactReadError } from "../runtime/errors.js";
 import type { PathSandbox } from "./path-sandbox.js";
 import { ProductContractService } from "./product-contract-service.js";
 import { codexReviewAttestationAnySha256 } from "./codex-review-state.js";
@@ -63,8 +64,8 @@ export class DelegationDriftService {
     }
     observations.sort(compareObservations);
 
-    const productContext = await new ProductContractService(this.sandbox).load().catch(() => undefined);
-    const checkpoint = checkpointFor(observations, productContext?.status === "configured"
+    const productContext = await new ProductContractService(this.sandbox).load();
+    const checkpoint = checkpointFor(observations, productContext.status === "configured"
       ? {
           mode: productContext.contract.governance.mode,
           threshold: productContext.contract.governance.checkpoint_every_root_runs
@@ -126,7 +127,8 @@ export class DelegationDriftService {
       try {
         const record = await this.store.readRun(runId);
         if (record.repo_id === repoId) records.push(record);
-      } catch {
+      } catch (error) {
+        if (!isArtifactReadError(error)) throw error;
         warnings.push(`DELEGATION_DRIFT_RUN_INVALID:${runId}`);
       }
     }
@@ -137,14 +139,14 @@ export class DelegationDriftService {
     try {
       const text = await readSafeRunArtifact(this.root, manifest.result_json_path, MAX_RESULT_BYTES);
       if (text === undefined) return undefined;
-      if (manifest.result_mode && !receiptMatches(await readObservedTerminal(this.root, manifest), text)) {
-        throw new Error("Receipt binding mismatch.");
+      if (!manifest.result_mode || receiptMatches(await readObservedTerminal(this.root, manifest), text)) {
+        return parseDelegationResultV3(text, manifest.repo_id, manifest.run_id);
       }
-      return parseDelegationResultV3(text, manifest.repo_id, manifest.run_id);
-    } catch {
-      warnings.push(`DELEGATION_DRIFT_RESULT_INVALID:${manifest.run_id}`);
-      return undefined;
+    } catch (error) {
+      if (!isArtifactReadError(error)) throw error;
     }
+    warnings.push(`DELEGATION_DRIFT_RESULT_INVALID:${manifest.run_id}`);
+    return undefined;
   }
 
   private async readReview(manifest: DelegationRunManifestV3, warnings: string[]): Promise<Observation["review"]> {
@@ -153,18 +155,18 @@ export class DelegationDriftService {
       if (text === undefined) return undefined;
       const review = CodexReviewAttestationAnySchema.parse(JSON.parse(text) as unknown);
       if (
-        review.repo_id !== manifest.repo_id
-        || review.run_id !== manifest.run_id
-        || review.review_requirement !== manifest.review_requirement
-        || review.review_sha256 !== codexReviewAttestationAnySha256(review)
+        review.repo_id === manifest.repo_id
+        && review.run_id === manifest.run_id
+        && review.review_requirement === manifest.review_requirement
+        && review.review_sha256 === codexReviewAttestationAnySha256(review)
       ) {
-        throw new Error("Review binding mismatch.");
+        return { product_verdict: review.product_verdict, reviewed_at: review.reviewed_at };
       }
-      return { product_verdict: review.product_verdict, reviewed_at: review.reviewed_at };
-    } catch {
-      warnings.push(`DELEGATION_DRIFT_REVIEW_INVALID:${manifest.run_id}`);
-      return undefined;
+    } catch (error) {
+      if (!isArtifactReadError(error)) throw error;
     }
+    warnings.push(`DELEGATION_DRIFT_REVIEW_INVALID:${manifest.run_id}`);
+    return undefined;
   }
 }
 

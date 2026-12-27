@@ -16,15 +16,15 @@ export function sanitizeAgentRunStatus(status: AgentRunnerStatus, warnings: stri
   const safeValidationArtifact = validationArtifact && isSafeRepoPath(validationArtifact) ? validationArtifact : null;
   if (validationArtifact && !safeValidationArtifact) warnings.push("AGENT_RUN_STATUS_ARTIFACT_OMITTED");
   const safeFields = {
-    started_at: sanitizeScalar(status.started_at, 100),
-    updated_at: sanitizeScalar(status.updated_at, 100)!,
-    completed_at: sanitizeScalar(status.completed_at, 100),
-    head_before: sanitizeScalar(status.head_before, 200),
-    head_after: sanitizeScalar(status.head_after, 200),
-    worktree_fingerprint_before: sanitizeScalar(status.worktree_fingerprint_before, 500),
-    worktree_fingerprint_after: sanitizeScalar(status.worktree_fingerprint_after, 500),
-    validation_profile: sanitizeScalar(status.validation.profile, 100),
-    commit_sha: sanitizeScalar(status.commit.commit_sha, 200)
+    started_at: sanitizeAgentRunScalar(status.started_at, 100),
+    updated_at: sanitizeAgentRunScalar(status.updated_at, 100)!,
+    completed_at: sanitizeAgentRunScalar(status.completed_at, 100),
+    head_before: sanitizeAgentRunScalar(status.head_before, 200),
+    head_after: sanitizeAgentRunScalar(status.head_after, 200),
+    worktree_fingerprint_before: sanitizeAgentRunScalar(status.worktree_fingerprint_before, 500),
+    worktree_fingerprint_after: sanitizeAgentRunScalar(status.worktree_fingerprint_after, 500),
+    validation_profile: sanitizeAgentRunScalar(status.validation.profile, 100),
+    commit_sha: sanitizeAgentRunScalar(status.commit.commit_sha, 200)
   };
   if (statusFieldsChanged(status, safeFields)) warnings.push("AGENT_RUN_STATUS_FIELDS_SANITIZED");
   return AgentRunnerStatusSchema.parse({
@@ -32,7 +32,7 @@ export function sanitizeAgentRunStatus(status: AgentRunnerStatus, warnings: stri
     ...(status.execution ? {
       execution: {
         ...status.execution,
-        report: sanitizeScalar(status.execution.report, 16_384),
+        report: sanitizeAgentRunScalar(status.execution.report, 16_384),
         artifacts: status.execution.artifacts.filter(({ path }) => isSafeRepoPath(path))
       }
     } : {}),
@@ -104,8 +104,4 @@ function statusFieldsChanged(
 
 function isSafeRepoPath(value: string): boolean {
   return isRepoRelativeFilePath(value) && value.length <= 512 && redactSensitiveText(value) === value;
-}
-
-function sanitizeScalar(value: string | null | undefined, maxLength: number): string | null {
-  return sanitizeAgentRunScalar(value, maxLength);
 }

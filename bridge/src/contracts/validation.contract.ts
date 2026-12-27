@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { RepoInputSchema } from "./repo.contract.js";
 
+export const ValidationIdSchema = z.string().regex(/^validation-[A-Za-z0-9-]{1,160}$/);
 export const ValidationProfileSchema = z.enum(["test", "build", "lint", "typecheck", "smoke", "all"]);
 export const ValidationCommandStatusSchema = z.enum(["passed", "failed", "skipped"]);
 export const NodeRuntimeSourceSchema = z.enum(["package.json#volta.node", ".node-version", ".nvmrc", "package.json#engines.node"]);

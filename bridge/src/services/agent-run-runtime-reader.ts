@@ -4,6 +4,7 @@ import { DelegationInteractionStore } from "../delegation/interaction-store.js";
 import { attemptRuntimeChargeMs, CHARGEABLE_RUNTIME_STATUSES } from "../delegation/runtime-accounting.js";
 import type { DelegationRunRecord } from "../delegation/run-store.js";
 import { describeAgentRuntimeBudget, type DelegationRuntimeBudget } from "../delegation/runtime-budget.js";
+import { isArtifactReadError } from "../runtime/errors.js";
 
 export type AgentRunRuntimeReaderOptions = {
   now?: () => Date;
@@ -33,7 +34,8 @@ export class AgentRunRuntimeReader {
       sessionFound = session !== undefined;
       activeRuntimeMs = session?.active_runtime_ms ?? 0;
       persistedMaxRuntimeMs = session?.max_runtime_ms;
-    } catch {
+    } catch (error) {
+      if (!isArtifactReadError(error)) throw error;
       warnings.push("AGENT_RUN_RUNTIME_INVALID");
     }
 
@@ -59,7 +61,8 @@ export class AgentRunRuntimeReader {
           }
         }
       }
-    } catch {
+    } catch (error) {
+      if (!isArtifactReadError(error)) throw error;
       warnings.push("AGENT_RUN_RUNTIME_INVALID");
     }
 

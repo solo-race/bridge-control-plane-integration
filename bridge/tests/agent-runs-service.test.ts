@@ -1,6 +1,6 @@
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { DelegationAttemptStore as AgentRunnerAttemptStore } from "../src/delegation/attempt-store.js";
 import { DelegationInteractionStore as AgentRunnerInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationRunStore as AgentRunnerRunStore } from "../src/delegation/run-store.js";
@@ -168,6 +168,20 @@ describe("AgentRunsService", () => {
 
     expect(result.revision).not.toBe(0);
     expect(result.supervisor?.revision).toBe(1);
+  });
+
+  test.each(["link", "dangling link", "file"])("rejects a runs-root %s before listing, waiting, or reading detail", async (kind) => {
+    const { root } = await createRepoFixture();
+    await mkdir(join(root, ".chatgpt"));
+    const path = join(root, ".chatgpt", "codex-runs");
+    if (kind === "file") await writeFile(path, "not a directory");
+    else await symlink(join(root, kind === "link" ? "src" : "absent"), path, "dir");
+    const runs = new AgentRunsService(root, new PathSandbox(root), {
+      sleep: async () => { throw new Error("unsafe roots must not be polled"); }
+    });
+    for (const input of [{}, { run_id: RUN_A }, { wait_after_revision: 0 }, { run_id: RUN_A, wait_after_revision: 0 }]) {
+      await expect(runs.read({ repo_id: "fixture", ...input })).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
+    }
   });
 
   test("projects the durable admission block as bounded run ids", async () => {
@@ -401,6 +415,39 @@ describe("AgentRunsService", () => {
     expect(list.runs?.[0]?.warnings).toContain("AGENT_RUN_STATUS_INVALID");
     expect(detail.run?.events).toEqual([]);
     expect(detail.warnings).toContain("AGENT_RUN_EVENT_INVALID");
+  });
+
+  test("does not mask unexpected status-reader failures as invalid artifacts in list or detail", async () => {
+    const { root } = await createRepoFixture();
+    await writeRun(root, RUN_A, { mode: "manual" });
+    const bug = new TypeError("unexpected reader failure");
+    const status = vi.spyOn(AgentRunnerRunStore.prototype, "readStatus").mockRejectedValue(bug);
+    onTestFinished(() => status.mockRestore());
+
+    await expect(service(root).read({ repo_id: "fixture", run_id: RUN_A })).rejects.toBe(bug);
+    await expect(service(root).read({ repo_id: "fixture" })).rejects.toBe(bug);
+  });
+
+  test("does not substitute a runtime budget when the attempt reader throws unexpectedly", async () => {
+    const { root } = await createRepoFixture();
+    await writeQueuedV3Run(root, RUN_B);
+    const bug = new TypeError("unexpected attempt failure");
+    const attempt = vi.spyOn(AgentRunnerAttemptStore.prototype, "read").mockRejectedValueOnce(bug);
+    onTestFinished(() => attempt.mockRestore());
+
+    await expect(service(root).read({ repo_id: "fixture", run_id: RUN_B })).rejects.toBe(bug);
+  });
+
+  test("retains legacy runner metadata and warns about a missing pending interaction", async () => {
+    const { root } = await createRepoFixture();
+    const runner = { mode: "queued", requested_runner: "codex_sdk", auto_start: false, commit_after_green: true } as const;
+    await writeRun(root, RUN_B, runner);
+    await writeStatus(root, RUN_B, "fixture", "awaiting_input");
+
+    const detail = await service(root).read({ repo_id: "fixture", run_id: RUN_B });
+    expect(detail.run?.runner).toEqual(runner);
+    expect(detail.run?.interaction).toBeUndefined();
+    expect(detail.warnings).toContain("AGENT_RUN_INTERACTION_INVALID");
   });
 
   test("never trusts mismatched status or event identities", async () => {
@@ -663,7 +710,7 @@ async function writeRun(
   }, null, 2)}\n`);
 }
 
-async function writeStatus(root: string, runId: string, repoId: string, status: "completed", revision = 0): Promise<void> {
+async function writeStatus(root: string, runId: string, repoId: string, status: "completed" | "awaiting_input", revision = 0): Promise<void> {
   const paths = runArtifactPaths(runId);
   await writeFile(join(root, paths.status), `${JSON.stringify({
     schema_version: 1,

@@ -1,12 +1,13 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { CodexReviewAttestationV2Schema } from "../src/contracts/codex-review-attestation.contract.js";
 import {
   DelegationRunManifestV3Schema,
   type DelegationRunManifestV3,
   type DelegationTaskV3
 } from "../src/contracts/delegation-v3.contract.js";
+import { DelegationRunStore } from "../src/delegation/run-store.js";
 import { DelegationDriftService } from "../src/services/delegation-drift-service.js";
 import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
 import { delegationTaskSha256V3 } from "../src/services/delegation-v3-normalizer.js";
@@ -56,6 +57,35 @@ function productContract(checkpointEveryRootRuns = 3) {
 }
 
 describe("DelegationDriftService", () => {
+  test("warns for malformed artifacts without masking unexpected run store failures", async () => {
+    const { root } = await createRepoFixture();
+    await writeQueuedV3Run(root, ROOT_A);
+    const paths = codexRunPaths(ROOT_A);
+    await writeFile(join(root, paths.reviewPath), "{");
+    await writeFile(join(root, paths.resultJsonPath), "{}");
+    expect((await service(root).analyze("fixture")).warnings).toEqual([
+      `DELEGATION_DRIFT_RESULT_INVALID:${ROOT_A}`,
+      `DELEGATION_DRIFT_REVIEW_INVALID:${ROOT_A}`
+    ]);
+
+    const bug = new TypeError("unexpected store failure");
+    const spy = vi.spyOn(DelegationRunStore.prototype, "readRun").mockRejectedValueOnce(bug);
+    try {
+      await expect(service(root).analyze("fixture")).rejects.toBe(bug);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test("does not turn unexpected product contract failures into an unavailable checkpoint", async () => {
+    const fixture = await createRepoFixture();
+    const sandbox = new PathSandbox(fixture.root);
+    const bug = new TypeError("unexpected loader failure");
+    vi.spyOn(sandbox, "resolve").mockRejectedValueOnce(bug);
+
+    await expect(new DelegationDriftService(fixture.root, sandbox).analyze("fixture")).rejects.toBe(bug);
+  });
+
   test("returns bounded no-history evidence without inventing a trend", async () => {
     const fixture = await createRepoFixture();
     await writeFile(join(fixture.root, "docs", "product-contract.json"), `${JSON.stringify(productContract(), null, 2)}\n`);

@@ -56,9 +56,10 @@ export const AgentRunnerMetadataSchema = z.object({
   resume_from_run_id: AgentRunnerRunIdSchema.optional(),
   ...CodexRunnerOptionsShape,
   ...PiRunnerModelOptionsShape,
-  auto_start: z.boolean().optional(),
   max_runtime_ms: z.number().int().positive().optional(),
   validation_profile: z.string().min(1).optional(),
+  // Read-only compatibility for v1 runner metadata, not execution or commit authority.
+  auto_start: z.boolean().optional(),
   commit_after_green: z.boolean().optional()
 }).strict();
 

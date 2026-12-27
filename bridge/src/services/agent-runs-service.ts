@@ -1,3 +1,5 @@
+import { lstat } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { receiptMatches } from "./runner-receipt.js";
 import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
 import {
@@ -17,7 +19,7 @@ import type {
   AgentRunsResult
 } from "../contracts/agent-runs.contract.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
-import { RepoReaderError } from "../runtime/errors.js";
+import { isArtifactReadError, RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { AgentRunEventsReader } from "./agent-run-events-reader.js";
@@ -78,23 +80,12 @@ export class AgentRunsService {
 
   async read(input: AgentRunsInput): Promise<AgentRunsResult> {
     await this.waitForRevision(input);
+    await this.assertRunsRoot(input.run_id);
     const supervisor = await this.readSupervisor();
     return input.run_id ? this.detail(input, supervisor) : this.list(input, supervisor);
   }
 
   private async list(input: AgentRunsInput, supervisor: AgentRunsResult["supervisor"]): Promise<AgentRunsResult> {
-    const rootState = await this.runsRootState();
-    if (rootState !== "ready") {
-      const driftSummary = await this.drift.analyze(input.repo_id, { records: [] });
-      return emptyList(
-        input.repo_id,
-        rootState === "missing" ? [] : ["AGENT_RUNS_DIRECTORY_UNSAFE"],
-        this.listRevision(supervisor?.revision, []),
-        supervisor,
-        driftSummary
-      );
-    }
-
     const warnings: string[] = [];
     const discovered = await this.store.discoverRunIds();
     const runIds = discovered.slice(-MAX_DISCOVERED_RUNS).reverse();
@@ -107,7 +98,8 @@ export class AgentRunsService {
         const run = await this.loadSummary(input.repo_id, runId);
         loaded.push(run);
         revisions.push(run.summary);
-      } catch {
+      } catch (error) {
+        if (!isArtifactReadError(error)) throw error;
         warnings.push(`AGENT_RUN_INVALID:${runId}`);
         // Match the wait cursor's set of discovered ids even when a manifest cannot be displayed.
         revisions.push({ run_id: runId, revision: await this.runRevision(input.repo_id, runId) });
@@ -150,13 +142,11 @@ export class AgentRunsService {
 
   private async detail(input: AgentRunsInput, supervisor: AgentRunsResult["supervisor"]): Promise<AgentRunsResult> {
     const runId = input.run_id!;
-    if (await this.runsRootState() !== "ready") {
-      throw invalidArtifact(runId);
-    }
     let loaded: LoadedSummary;
     try {
       loaded = await this.loadSummary(input.repo_id, runId);
-    } catch {
+    } catch (error) {
+      if (!isArtifactReadError(error)) throw error;
       throw invalidArtifact(runId);
     }
     const eventPage = await this.eventReader.read(
@@ -225,6 +215,7 @@ export class AgentRunsService {
   }
 
   private async currentRevision(input: AgentRunsInput): Promise<number> {
+    await this.assertRunsRoot(input.run_id);
     if (input.run_id) {
       return this.runRevision(input.repo_id, input.run_id);
     }
@@ -274,9 +265,9 @@ export class AgentRunsService {
     if (status?.status !== "awaiting_input") return undefined;
     try {
       const session = await this.interactions.readSession(repoId, runId);
-      if (!session || session.turn_index < 1) throw new Error("Missing current runner session.");
+      if (!session || session.turn_index < 1) throw invalidArtifact(runId);
       const pending = await this.interactions.readQuestion(repoId, runId, session.turn_index);
-      if (!pending) throw new Error("Missing current runner question.");
+      if (!pending) throw invalidArtifact(runId);
       if (await this.interactions.readReply(repoId, runId, session.turn_index)) return undefined;
       return {
         status: "awaiting_input",
@@ -288,7 +279,8 @@ export class AgentRunsService {
         })),
         question_sha256: pending.sha256
       };
-    } catch {
+    } catch (error) {
+      if (!isArtifactReadError(error)) throw error;
       warnings.push("AGENT_RUN_INTERACTION_INVALID");
       return undefined;
     }
@@ -303,12 +295,13 @@ export class AgentRunsService {
       record.legacy_result_path ? this.artifactPresent(record.legacy_result_path, warnings) : Promise.resolve(false),
       this.artifactPresent(record.result_json_path, warnings),
       this.readTrustedStatus(record, warnings),
-      this.cancels.read(repoId, runId).catch(() => {
+      this.cancels.read(repoId, runId).catch((error) => {
+        if (!isArtifactReadError(error)) throw error;
         warnings.push("AGENT_RUN_CANCEL_INVALID");
         return undefined;
       })
     ]);
-    let reviewable = record.manifest.schema_version === 3 ? resultJson : resultMd || resultJson;
+    let reviewable = resultMd || resultJson;
     if (resultJson && record.manifest.schema_version === 3 && record.manifest.result_mode) {
       try {
         const text = await readSafeRunArtifact(this.root, record.result_json_path, DEFAULT_LIMITS.max_bytes_per_file);
@@ -327,7 +320,6 @@ export class AgentRunsService {
     const title = sanitizeAgentRunScalar(rawTitle, 160) ?? undefined;
     if (rawTitle && title !== rawTitle) warnings.push("AGENT_RUN_TITLE_TRUNCATED");
     const manifestVersion = record.manifest.schema_version;
-    if (manifestVersion === 3 && resultMd) warnings.push("DELEGATION_V3_LEGACY_RESULT_IGNORED");
     const effectiveStatus: AgentRunEffectiveStatus = status?.status ?? record.runner.mode;
     const runner = publicAgentRunnerMetadata(record.runner, warnings);
     const { revision: planeRevision, ...controlPlane } = await this.readPublicControlPlane(record, warnings);
@@ -404,7 +396,8 @@ export class AgentRunsService {
         return projection;
       }
       return { ...projection, thread_name: state.thread_name };
-    } catch {
+    } catch (error) {
+      if (!isArtifactReadError(error)) throw error;
       warnings.push("AGENT_RUN_CONTROL_PLANE_STATE_INVALID");
       return {};
     }
@@ -430,7 +423,8 @@ export class AgentRunsService {
         return undefined;
       }
       return sanitizeAgentRunStatus(status, warnings);
-    } catch {
+    } catch (error) {
+      if (!isArtifactReadError(error)) throw error;
       warnings.push("AGENT_RUN_STATUS_INVALID");
       return undefined;
     }
@@ -439,23 +433,27 @@ export class AgentRunsService {
   private async artifactPresent(path: string, warnings: string[]): Promise<boolean> {
     try {
       const resolved = await this.sandbox.resolve(path);
-      if (resolved.stat.isFile() && !resolved.stat.isSymbolicLink()) return true;
-      warnings.push("AGENT_RUN_RESULT_UNSAFE");
-      return false;
+      if (resolved.stat.isFile()) return true;
     } catch (error) {
       if (isNotFoundError(error)) return false;
-      warnings.push("AGENT_RUN_RESULT_UNSAFE");
-      return false;
+      if (!isArtifactReadError(error)) throw error;
     }
+    warnings.push("AGENT_RUN_RESULT_UNSAFE");
+    return false;
   }
 
-  private async runsRootState(): Promise<"ready" | "missing" | "unsafe"> {
+  private async assertRunsRoot(runId?: string): Promise<void> {
     try {
-      const resolved = await this.sandbox.resolve(AGENT_RUNNER_RUNS_DIR);
-      return resolved.stat.isDirectory() && !resolved.stat.isSymbolicLink() ? "ready" : "unsafe";
+      // Resolve the parent inside the sandbox, but never follow a runs-root link,
+      // even a dangling one that realpath would report as missing.
+      const parent = await this.sandbox.resolve(dirname(AGENT_RUNNER_RUNS_DIR));
+      const stat = await lstat(join(parent.absolutePath, basename(AGENT_RUNNER_RUNS_DIR)));
+      if (stat.isDirectory()) return;
     } catch (error) {
-      return isNotFoundError(error) ? "missing" : "unsafe";
+      if (isNotFoundError(error)) return;
+      if (!isArtifactReadError(error)) throw error;
     }
+    throw invalidArtifact(runId);
   }
 }
 
@@ -472,35 +470,11 @@ function latestReviewable(runs: readonly LoadedSummary[]): LoadedSummary | undef
     ?? runs.find(({ summary }) => summary.result_presence.reviewable);
 }
 
-function emptyList(
-  repoId: string,
-  warnings: string[],
-  revision = 0,
-  supervisor?: AgentRunsResult["supervisor"],
-  driftSummary?: AgentRunsResult["drift_summary"]
-): AgentRunsResult {
-  return {
-    ok: true,
-    repo_id: repoId,
-    mode: "list",
-    runs: [],
-    ...(driftSummary ? { drift_summary: driftSummary } : {}),
-    matched_count: 0,
-    returned_count: 0,
-    truncated: false,
-    revision,
-    ...(supervisor ? { supervisor } : {}),
-    next_tool_payloads: {},
-    warnings
-  };
-}
-
 function publicSupervisorState(
   state: AgentRunnerSupervisorState,
   now: Date
 ): NonNullable<AgentRunsResult["supervisor"]> {
-  const heartbeatMs = Date.parse(state.heartbeat_at);
-  const stale = !Number.isFinite(heartbeatMs) || now.getTime() - heartbeatMs > state.stale_after_ms;
+  const stale = now.getTime() - Date.parse(state.heartbeat_at) > state.stale_after_ms;
   const readiness = state.status === "ready" || state.status === "running" ? "ready" : state.status;
   return {
     readiness,
@@ -519,8 +493,8 @@ function publicSupervisorState(
   };
 }
 
-function invalidArtifact(runId: string): RepoReaderError {
+function invalidArtifact(runId?: string): RepoReaderError {
   return new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "Selected agent run artifact is missing, malformed, mismatched, or unsafe.", {
-    diagnostics: { run_id: runId }
+    diagnostics: runId ? { run_id: runId } : { path: AGENT_RUNNER_RUNS_DIR }
   });
 }

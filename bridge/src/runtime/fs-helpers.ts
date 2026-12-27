@@ -33,6 +33,10 @@ export function isNotFoundError(error: unknown): boolean {
   return hasFsErrorCode(error, "ENOENT");
 }
 
+export function isFileReadError(error: unknown): boolean {
+  return hasFsErrorCode(error, "ENOENT", "ENOTDIR", "EISDIR", "ELOOP", "EACCES", "EPERM", "EIO", "ENAMETOOLONG");
+}
+
 export function isAlreadyExistsError(error: unknown): boolean {
   return hasFsErrorCode(error, "EEXIST");
 }

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test, vi } from "vitest";
+import * as artifacts from "../src/delegation/safe-artifact.js";
 import { CleanupService } from "../src/services/cleanup-service.js";
 import { GitOperationsService } from "../src/services/git-operations-service.js";
 import { GitReviewService } from "../src/services/git-review-service.js";
@@ -41,6 +42,7 @@ describe("GitReviewService", () => {
 
     expect(result.detail).toBe("compact");
     expect(result.clean).toBe(true);
+    expect(result.ship_readiness.validation).toEqual({ status: "missing" });
     expect(result.changed_paths).toEqual([]);
     expect(result.recommendation).toMatchObject({
       ready_to_stage: false,
@@ -662,6 +664,50 @@ describe("GitReviewService", () => {
     expect(direct.truncation_reason).toBe("max_bytes");
     expect(direct.warnings.join(" ")).toContain("Git completed successfully");
     expect(await new GitService(fixture.root).worktreeFingerprint()).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  test("ship readiness rejects malformed or unsafe validation evidence instead of reporting it missing", async () => {
+    const { root } = await createGitFixture();
+    const path = ".chatgpt/validation/latest.json";
+    const service = new GitReviewService(root);
+    const invalid = { code: "VALIDATION_ERROR", diagnostics: { path } };
+    await mkdir(join(root, ".chatgpt", "validation"), { recursive: true });
+    for (const raw of ["{", "null", '{"status":"passed"}']) {
+      await writeFile(join(root, path), raw);
+      await expect(service.review({ repo_id: "fixture" })).rejects.toMatchObject(invalid);
+    }
+    const other = await createGitFixture();
+    await mkdir(join(other.root, path), { recursive: true });
+    await expect(new GitReviewService(other.root).review({ repo_id: "fixture" })).rejects.toMatchObject(invalid);
+  });
+
+  test("ship readiness propagates unexpected reader failures", async () => {
+    const { root } = await createGitFixture();
+    const bug = new TypeError("unexpected reader failure");
+    const reader = vi.spyOn(artifacts, "readSafeRunArtifact").mockRejectedValueOnce(bug);
+    try {
+      await expect(new GitReviewService(root).review({ repo_id: "fixture" })).rejects.toBe(bug);
+    } finally {
+      reader.mockRestore();
+    }
+  });
+
+  test("ship readiness cannot reuse successful validation for another repository or an unavailable HEAD", async () => {
+    const { root, head } = await createGitFixture();
+    await mkdir(join(root, ".chatgpt", "validation"), { recursive: true });
+    for (const binding of [{ repo_id: "other", head_sha: head }, { repo_id: "fixture" }]) {
+      await writeFile(join(root, ".chatgpt", "validation", "latest.json"), JSON.stringify({
+        schema_version: 1,
+        validation_id: "validation-old",
+        profile: "all",
+        status: "passed",
+        worktree_fingerprint: "clean",
+        artifact_path: ".chatgpt/validation/validation-old/result.json",
+        ...binding
+      }));
+      const result = await new GitReviewService(root).review({ repo_id: "fixture" });
+      expect(result.ship_readiness.validation.status).toBe("stale");
+    }
   });
 
   test("ship readiness includes stale validation evidence when latest validation head differs", async () => {

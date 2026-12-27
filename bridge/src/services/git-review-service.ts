@@ -1,7 +1,10 @@
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
 import ignore from "ignore";
+import { z } from "zod";
 import type { GitReviewInput, GitReviewResult } from "../contracts/git-review.contract.js";
+import { ValidateResultSchema, ValidationIdSchema } from "../contracts/validation.contract.js";
+import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
+import { DEFAULT_LIMITS } from "../policies/limits.js";
+import { isArtifactReadError, RepoReaderError } from "../runtime/errors.js";
 import { IgnoreEngine } from "./ignore-engine.js";
 import { GitService } from "./git-service.js";
 import { OperationsPolicy } from "./operations-policy.js";
@@ -9,6 +12,17 @@ import { validateRepoPath } from "./path-sandbox.js";
 import { DelegationGateService } from "./delegation-gate-service.js";
 
 type StatusFile = GitReviewResult["changed_paths"][number];
+
+const LATEST_VALIDATION_PATH = ".chatgpt/validation/latest.json";
+const LatestValidationSchema = ValidateResultSchema.pick({
+  repo_id: true, profile: true, focused: true, test_paths: true, status: true
+}).extend({
+  schema_version: z.literal(1),
+  validation_id: ValidationIdSchema,
+  head_sha: z.string().min(1).optional(),
+  worktree_fingerprint: z.string().min(1).optional(),
+  artifact_path: z.string()
+}).refine((value) => value.artifact_path === `.chatgpt/validation/${value.validation_id}/result.json`);
 
 const STAGED_RECOVERY_WARNING = "STAGED_RECOVERY_REQUIRES_UNSTAGE_FIRST";
 const STAGED_RECOVERY_GUIDANCE = [
@@ -104,7 +118,7 @@ export class GitReviewService {
     cleanupPaths.sort();
     discardPaths.sort();
     if (hasUntrackedExcludedPaths) warnings.push("UNTRACKED_PATHS_EXCLUDED");
-    const shipReadiness = await this.readShipReadiness(status.head_sha, worktreeFingerprint);
+    const shipReadiness = await this.readShipReadiness(input.repo_id, status.head_sha, worktreeFingerprint);
     if (shipReadiness.validation.status === "stale") {
       warnings.push("VALIDATION_STALE");
     }
@@ -328,50 +342,33 @@ export class GitReviewService {
     return !this.ignoreEngine.isSensitiveCandidate(path.path);
   }
 
-  private async readShipReadiness(headSha: string, worktreeFingerprint: string): Promise<NonNullable<GitReviewResult["ship_readiness"]>> {
+  private async readShipReadiness(repoId: string, headSha: string, worktreeFingerprint: string): Promise<GitReviewResult["ship_readiness"]> {
+    let latest: z.infer<typeof LatestValidationSchema>;
     try {
-      const raw = await readFile(join(this.root, ".chatgpt", "validation", "latest.json"), "utf8");
-      const parsed = JSON.parse(raw) as {
-        validation_id?: unknown;
-        profile?: unknown;
-        focused?: unknown;
-        test_paths?: unknown;
-        status?: unknown;
-        head_sha?: unknown;
-        worktree_fingerprint?: unknown;
-        artifact_path?: unknown;
-      };
-      const validationStatus = parsed.status === "passed" || parsed.status === "failed" || parsed.status === "skipped"
-        ? parsed.status
-        : undefined;
-      const validationHead = typeof parsed.head_sha === "string" ? parsed.head_sha : undefined;
-      const validationFingerprint = typeof parsed.worktree_fingerprint === "string" ? parsed.worktree_fingerprint : undefined;
-      const fingerprintStale = validationFingerprint ? validationFingerprint !== worktreeFingerprint : worktreeFingerprint !== "clean";
-      const status = validationHead && validationHead !== headSha
-        ? "stale"
-        : fingerprintStale
-          ? "stale"
-        : validationStatus === "passed"
-          ? "passed"
-          : validationStatus === "failed"
-            ? "failed"
-            : "missing";
-      return {
-        validation: {
-          status,
-          ...(typeof parsed.validation_id === "string" ? { validation_id: parsed.validation_id } : {}),
-          ...(validationStatus ? { validation_status: validationStatus } : {}),
-          ...(typeof parsed.profile === "string" ? { profile: parsed.profile } : {}),
-          ...(parsed.focused === true ? { focused: true } : {}),
-          ...(Array.isArray(parsed.test_paths) && parsed.test_paths.every((path) => typeof path === "string") ? { test_paths: parsed.test_paths as string[] } : {}),
-          ...(validationHead ? { head_sha: validationHead } : {}),
-          ...(validationFingerprint ? { worktree_fingerprint: validationFingerprint } : {}),
-          ...(typeof parsed.artifact_path === "string" ? { artifact_path: parsed.artifact_path } : {})
-        }
-      };
-    } catch {
-      return { validation: { status: "missing" } };
+      const raw = await readSafeRunArtifact(this.root, LATEST_VALIDATION_PATH, DEFAULT_LIMITS.max_bytes_per_file);
+      if (raw === undefined) return { validation: { status: "missing" } };
+      latest = LatestValidationSchema.parse(JSON.parse(raw));
+    } catch (error) {
+      if (!isArtifactReadError(error)) throw error;
+      throw new RepoReaderError("VALIDATION_ERROR", "Latest validation evidence is malformed or unreadable.", {
+        diagnostics: { path: LATEST_VALIDATION_PATH }
+      });
     }
+    const stale = latest.repo_id !== repoId || latest.head_sha !== headSha
+      || (latest.worktree_fingerprint ?? "clean") !== worktreeFingerprint;
+    return {
+      validation: {
+        status: stale ? "stale" : latest.status === "skipped" ? "missing" : latest.status,
+        validation_status: latest.status,
+        validation_id: latest.validation_id,
+        profile: latest.profile,
+        ...(latest.focused ? { focused: true } : {}),
+        ...(latest.test_paths ? { test_paths: latest.test_paths } : {}),
+        ...(latest.head_sha ? { head_sha: latest.head_sha } : {}),
+        ...(latest.worktree_fingerprint ? { worktree_fingerprint: latest.worktree_fingerprint } : {}),
+        artifact_path: latest.artifact_path
+      }
+    };
   }
 }
 

@@ -1,8 +1,7 @@
 import { z } from "zod";
 import { RepoInputSchema } from "./repo.contract.js";
 import { SymbolConfidenceSchema } from "./symbol-context.contract.js";
-
-const ValidationIdSchema = z.string().regex(/^validation-[A-Za-z0-9-]{1,160}$/);
+import { ValidationIdSchema } from "./validation.contract.js";
 
 export const FailureDiagnoseInputSchema = RepoInputSchema.extend({
   validation_id: ValidationIdSchema.optional().describe("Optional validation id; omit to inspect the latest saved validation artifact."),

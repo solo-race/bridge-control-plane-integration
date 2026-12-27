@@ -1,4 +1,5 @@
 import { ZodError } from "zod";
+import { isFileReadError } from "./fs-helpers.js";
 
 export type RepoReaderErrorCode =
   | "UNKNOWN_REPO"
@@ -115,6 +116,11 @@ export class RepoReaderError extends Error {
     this.retryable = options.retryable ?? false;
     this.diagnostics = options.diagnostics ?? {};
   }
+}
+
+export function isArtifactReadError(error: unknown): boolean {
+  return (error instanceof RepoReaderError && error.code !== "INTERNAL_ERROR")
+    || error instanceof ZodError || error instanceof SyntaxError || isFileReadError(error);
 }
 
 export function toRepoReaderError(error: unknown): RepoReaderError {
