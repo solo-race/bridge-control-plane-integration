@@ -106,13 +106,15 @@ it("keeps a settlement delivered just before EOF but never sends another prompt 
   expect(commands()).toEqual(["get_state", "prompt", "get_state", "prompt"]);
 });
 
-it("requires abort receipt and settlement, sends abort once, and cancels before dispatch", async () => {
-  const active = run("cancel", { operation_id: "op" });
+it("waits for settlement after abort ACK, sends abort once, and cancels before dispatch", async () => {
+  const on_interrupt = vi.fn();
+  const active = run("cancel", { operation_id: "op", on_interrupt });
   await vi.waitFor(() => expect(on_progress).toHaveBeenCalled(), { timeout: 3000 });
   expect(runner.interrupt("other")).toBe(false);
   expect(runner.interrupt("op")).toBe(true);
   expect(runner.interrupt("op")).toBe(true);
   await wait("abort-received");
+  await vi.waitFor(() => expect(on_interrupt.mock.calls).toEqual([["requested"], ["acknowledged"]]));
   expect(runner.interrupt("op")).toBe(true);
   await expect(run("busy")).rejects.toThrow("already active");
   touch("finish-abort");

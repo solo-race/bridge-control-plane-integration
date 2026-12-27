@@ -48,7 +48,7 @@ function quiet_turn(message: string) {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
   onTestFinished(() => {
     vi.useRealTimers();
-    for (const gate of ["finish-quiet", "release-probe", "release-ack"]) touch(gate);
+    for (const gate of ["finish-quiet", "release-probe", "release-ack", "release-settlement"]) touch(gate);
   });
   const id = submit(message, { timeout_seconds: 43200 }).operationId;
   worker.schedule_startable_operations();
@@ -161,6 +161,83 @@ it("does not claim an unacknowledged prompt is live or fail it on RPC delay", as
   await done;
   expect(read()).toMatchObject({ status: "completed", reconciliationState: { trustedTerminal: true } });
   expect(commands().filter(cmd => cmd.type === "prompt")).toHaveLength(1);
+});
+
+it("keeps the first early Pi settlement but requires the matching prompt receipt to deliver it", async () => {
+  const { done, read, seen, touch, wait } = quiet_turn("early settlement");
+  await wait("early-terminal");
+  await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+  await seen({ state: "unknown", reason: "pi_prompt_unconfirmed" });
+  expect(read()).toMatchObject({ reconciliationState: { trustedTerminal: false }, slotState: { claimed: true } });
+  expect(read().finalReport).toBeUndefined();
+  touch("release-ack");
+  await done;
+  expect(read()).toMatchObject({ status: "completed", finalReport: { text: "original result" },
+    reconciliationState: { trustedTerminal: true }, executionObservation: { method: "agent_settled" } });
+});
+
+it("delivers an interrupted Pi settlement before cleanup even if abort ACK is lost", async () => {
+  const { id, done, read, seen, commands, worker, wait, touch, storage } = quiet_turn("cancel lost ack");
+  await seen({ method: "text_delta" });
+  expect(worker.service.pi_runner!.interrupt(id)).toBe(true);
+  await wait("settled-without-ack");
+  await seen({ method: "agent_settled", state: "terminal", currentStatus: "interrupted" });
+  const terminal = read();
+  expect(terminal).toMatchObject({ status: "interrupted", slotState: { claimed: false }, reconciliationState: { trustedTerminal: true } });
+  expect(JSON.parse(storage.get_operation(id)!.result_json).interrupt).toEqual({
+    requestedAt: expect.any(String), confirmedAt: terminal.completedAt,
+  });
+  expect(worker.service.operation_tasks.has(id)).toBe(true);
+  touch("release-settlement");
+  await done;
+  expect(read().completedAt).toBe(terminal.completedAt);
+  expect(commands().filter(cmd => cmd.type === "abort")).toHaveLength(1);
+});
+
+it.each([["late", "acknowledgedAt"], ["rejected", "rejectedAt"]])(
+  "does not let a %s Pi abort overwrite a completion or poison the next turn", async (mode, field) => {
+    const { worker, commands, storage, submit, status, run } = pi();
+    const id = submit("cancel " + mode).operationId;
+    worker.schedule_startable_operations();
+    const done = worker.service.operation_tasks.get(id)!.promise;
+    await vi.waitFor(() => expect(status(id).executionObservation.method).toBe("text_delta"), { timeout: 4000 });
+    expect(worker.service.pi_runner!.interrupt(id)).toBe(true);
+    expect(worker.service.pi_runner!.interrupt(id)).toBe(true);
+    await done;
+    const terminal = status(id);
+    expect(terminal).toMatchObject({ status: "completed", finalReport: { text: "won the race" },
+      reconciliationState: { trustedTerminal: true }, slotState: { claimed: false } });
+    expect(JSON.parse(storage.get_operation(id)!.result_json).interrupt).toEqual({
+      requestedAt: expect.any(String), [field]: expect.any(String),
+    });
+    const next = await run("next", { operation_type: "send_message", chat_id: terminal.chatId });
+    expect(next).toMatchObject({ status: "completed", finalReport: { text: expect.stringMatching(/:next$/) } });
+    expect(status(id)).toMatchObject({ status: "completed", completedAt: terminal.completedAt, latestReportHash: terminal.latestReportHash });
+    expect(commands().filter(cmd => cmd.type === "abort")).toHaveLength(1);
+  },
+);
+
+it.each(["ack only", "exit"])("does not infer Pi cancellation from %s when the budget expires", async mode => {
+  const { id, done, read, seen, commands, worker, storage } = quiet_turn("cancel " + mode);
+  await seen({ method: "text_delta" });
+  expect(worker.service.pi_runner!.interrupt(id)).toBe(true);
+  if (mode === "ack only") {
+    await vi.waitFor(() => expect(JSON.parse(storage.get_operation(id)!.result_json).interrupt).toMatchObject({
+      requestedAt: expect.any(String), acknowledgedAt: expect.any(String),
+    }));
+    expect(read()).toMatchObject({ status: "running", slotState: { claimed: true }, reconciliationState: { trustedTerminal: false } });
+    await vi.advanceTimersByTimeAsync(43200 * 1000);
+  }
+  await done;
+  const result = read();
+  expect(result).toMatchObject({ status: "unknown_after_app_server_exit", slotState: { claimed: false }, pollRecommended: false,
+    reconciliationState: { trustedTerminal: false }, executionObservation: { state: "unknown", currentStatus: null,
+      process: { state: "exited", exitCode: mode === "exit" ? 23 : 0 } } });
+  if (mode === "ack only") expect(result.executionObservation.reason).toBe("pi_deadline_expired");
+  else await vi.advanceTimersByTimeAsync(43200 * 1000);
+  expect(read().completedAt).toBe(result.completedAt);
+  expect(JSON.parse(storage.get_operation(id)!.result_json).interrupt).not.toHaveProperty("confirmedAt");
+  expect(commands().filter(cmd => cmd.type === "abort")).toHaveLength(1);
 });
 
 it("keeps Pi leases through agent_end, resumes the same session across worker restarts and refuses lost state", async () => {

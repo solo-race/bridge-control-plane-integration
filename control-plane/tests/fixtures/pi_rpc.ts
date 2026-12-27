@@ -40,6 +40,7 @@ async function gate(started: string, finish: string) {
 if (existsSync(join(root, "startup-approval"))) interaction("select");
 let boundPath = path;
 let quiet = "";
+let abortMode = "";
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, type: command, message, provider, modelId, level } = JSON.parse(line);
   appendFileSync(join(root, "commands"), line + "\n");
@@ -74,6 +75,29 @@ for await (const line of createInterface({ input: process.stdin })) {
     thinkingLevel = model.id === "limited" && level === "xhigh" ? "medium" : level;
     respond();
   } else if (command === "abort") {
+    if (abortMode === "lost ack") {
+      emit("agent_settled", { aborted: true });
+      await gate("settled-without-ack", "release-settlement");
+      continue;
+    }
+    if (abortMode === "late" || abortMode === "rejected") {
+      if (abortMode === "rejected") reject("No longer running");
+      else { respond(); respond(); }
+      assistant("won the race");
+      emit("agent_settled", { aborted: false });
+      emit("agent_settled", { aborted: true });
+      assistant("after settlement");
+      respond();
+      continue;
+    }
+    if (abortMode === "ack only") {
+      respond();
+      continue;
+    }
+    if (abortMode === "exit") {
+      respond();
+      process.exit(23);
+    }
     respond();
     await gate("abort-received", "finish-abort");
     emit("agent_end");
@@ -81,6 +105,15 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (command === "prompt") {
     if (message === "exit before ack") process.exit(17);
     if (message === "late ack") await gate("prompt-sent", "release-ack");
+    if (message === "early settlement") {
+      assistant("original result");
+      emit("agent_settled", { aborted: false });
+      assistant("wrong result");
+      emit("agent_settled", { aborted: true });
+      await gate("early-terminal", "release-ack");
+      respond({ disposition: "started" });
+      continue;
+    }
     if (message.startsWith("handled")) {
       interaction("setStatus");
       if (message === "handled error") emit("extension_error", { error: "Synthetic command failure" });
@@ -102,6 +135,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       continue;
     }
     emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "fixture progress" } });
+    if (message.startsWith("cancel ")) {
+      abortMode = message.slice(7);
+      continue;
+    }
     if (message.startsWith("quiet ")) {
       quiet = message.slice(6);
       if (quiet === "tool") emit("tool_execution_start", { toolCallId: "long-render" });

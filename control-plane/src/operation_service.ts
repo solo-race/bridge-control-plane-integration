@@ -366,6 +366,7 @@ export class OperationService extends OperationStatus {
       }
       update(row => {
         const completed_at = now_iso();
+        if (status === "interrupted" && state.interrupt) state.interrupt.confirmedAt = completed_at;
         this.transition(operation_id, status, {
           last_error: error ? redact_text(error, { max_chars: 500 }) : null, result_json: JSON.stringify(state),
           execution_json: exit ? execution_json(row, exit, completed_at) : state.settledAt
@@ -390,6 +391,16 @@ export class OperationService extends OperationStatus {
           dispatched = true;
         },
         on_selection: selection => { state.prePromptSelection = selection; },
+        on_interrupt: stage => {
+          const updated_at = now_iso();
+          state.interrupt = { ...state.interrupt, [stage + "At"]: updated_at };
+          update(() => storage.update_operation(operation_id, { result_json: JSON.stringify(state), updated_at }));
+        },
+        on_settled: settled => {
+          state.settledAt = now_iso();
+          state.sessionResult = session_result(settled.result_source);
+          finish(settled.status, settled.error, settled.text);
+        },
         on_accepted: disposition => {
           state.promptAcceptedAt = now_iso();
           state.promptDisposition = disposition;
@@ -427,6 +438,8 @@ export class OperationService extends OperationStatus {
         },
       });
     } catch (error) {
+      // Never recast a storage/cleanup error as a second business outcome.
+      if (state.settledAt) throw error;
       const stopped = signal?.aborted || (error instanceof Error && error.name === "AbortError");
       const timeout = error instanceof Error && error.name === "TimeoutError";
       const detail = stopped ? "Worker stopped during the Pi turn; it was not retried."
@@ -437,10 +450,7 @@ export class OperationService extends OperationStatus {
       } else finish(uncertain ? "unknown_after_app_server_exit" : "failed", detail);
       return;
     }
-    if (result.settled) {
-      state.settledAt = now_iso();
-      state.sessionResult = session_result(result.result_source);
-    }
-    finish(result.status, result.error, result.text);
+    // Native handled commands and pre-dispatch cancellation have no agent.
+    if (!result.settled) finish(result.status, result.error, result.text);
   }
 }

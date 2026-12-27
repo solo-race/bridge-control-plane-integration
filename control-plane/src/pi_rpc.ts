@@ -31,6 +31,8 @@ export interface PiRunOptions {
   on_accepted: (disposition: string) => void;
   on_progress: (text: string) => void;
   on_observation?: (event: ExecutionEvent) => void;
+  on_interrupt?: (stage: "requested" | "acknowledged" | "rejected") => void;
+  on_settled?: (result: PiTurnResult) => void;
   on_selection: (selection: Record<string, string>) => void;
   before_prompt: () => void;
   provider?: string | null;
@@ -165,6 +167,7 @@ class Session {
   accepted = false;
   cancel_requested = false;
   abort_pending = false;
+  on_interrupt?: PiRunOptions["on_interrupt"];
   probe_pending: string | null = null;
   persisted = false;
   signal!: AbortSignal;
@@ -237,7 +240,8 @@ class Session {
     for (;;) {
       const record = await this.read();
       if (record.type === "extension_error") throw new PiRpcError(extension_error(record));
-      if (record.type === "response") return response_data(record, command, command);
+      // A previous prompt's duplicate reply can precede the idle barrier.
+      if (record.type === "response" && record.id === command) return response_data(record, command, command);
     }
   }
 
@@ -271,6 +275,7 @@ class Session {
   }
 
   request_abort(): void {
+    if (!this.cancel_requested) this.on_interrupt?.("requested");
     this.cancel_requested = true;
     if (this.accepted && !this.abort_pending) {
       this.send("abort", this.operation_id + ":abort");
@@ -295,7 +300,7 @@ class Session {
     };
     // Only events for this prompt count. In particular, agent_end can contain
     // history from a previous turn and isn't proof the process is idle.
-    while (!this.accepted || !settled || this.abort_pending) {
+    while (!this.accepted || !settled) {
       reading ??= this.read();
       const record = await read_before(reading, checkAt);
       if (!record) {
@@ -314,6 +319,9 @@ class Session {
         continue;
       }
       reading = null;
+      // A fast settlement can precede the prompt receipt. Freeze the first
+      // terminal record while still requiring the accepted prompt identity.
+      if (settled && record.type !== "response") continue;
       switch (record.type) {
         case "response": {
           if (this.probe_pending && record.id === this.probe_pending) {
@@ -324,12 +332,15 @@ class Session {
             break;
           }
           if (record.command === "get_state") break; // Old or duplicate reply.
-          if (record.id === operation_id + ":abort" && this.abort_pending) {
-            response_data(record, "abort", operation_id + ":abort");
-            this.abort_pending = false;
+          if (record.id === operation_id + ":abort") {
+            if (this.abort_pending && record.command === "abort") {
+              this.abort_pending = false;
+              // Neither an ACK nor a refusal determines the turn's outcome.
+              this.on_interrupt?.(record.success === true ? "acknowledged" : "rejected");
+            }
             break;
           }
-          if (this.accepted) throw new PiRpcError("Pi RPC sent an unexpected response during the turn.");
+          if (record.id !== operation_id || this.accepted) break;
           const { disposition } = response_data(record, "prompt", operation_id);
           if (disposition !== "started" && disposition !== "handled") throw new PiRpcError("Pi RPC did not start the requested prompt.");
           on_accepted(disposition);
@@ -350,7 +361,7 @@ class Session {
           if (event?.type === "text_delta" && typeof event.delta === "string") {
             preview = Array.from(preview + event.delta).slice(-2000).join("");
             const now = performance.now();
-            if (now - last_update >= 250) {
+            if (this.accepted && now - last_update >= 250) {
               on_progress(preview);
               activity();
               last_update = now;
@@ -485,6 +496,7 @@ export class PiRpcRunner {
     }
     session.operation_id = operation_id;
     session.accepted = session.cancel_requested = session.abort_pending = false;
+    session.on_interrupt = options.on_interrupt;
     let keep = false, dispatched = false;
     let timer: NodeJS.Timeout | undefined;
     const abort = () => session.child?.stdout.destroy(session.signal.reason);
@@ -521,10 +533,13 @@ export class PiRpcRunner {
         options.before_prompt();
         dispatched = true;
         result = await session.turn(path, options);
+        // A lost abort ACK must not hide an already confirmed settlement,
+        // even if the process takes time to retire or the worker stops.
+        if (result.settled) options.on_settled?.(result);
       }
       session.persisted = persisted || !!statSync(path, { throwIfNoEntry: false })?.isFile();
-      // Don't let a late probe reply reach a subsequent prompt's reader.
-      keep = !session.probe_pending;
+      // Never reuse a stream with an outstanding control request.
+      keep = !session.probe_pending && !session.abort_pending;
       return result;
     } catch (error) {
       if (dispatched && (session.signal.aborted || error instanceof PiTransportError)) {
@@ -537,6 +552,7 @@ export class PiRpcRunner {
       throw error;
     } finally {
       clearTimeout(timer);
+      session.on_interrupt = undefined;
       session.signal?.removeEventListener("abort", abort);
       if (keep) session.operation_id = null;
       else {
