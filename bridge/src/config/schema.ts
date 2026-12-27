@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { ControlPlaneRunnerSchema } from "../runner/control-plane-contracts.js";
 import { isAbsolute } from "node:path";
-import { DEFAULT_OPERATIONS_POLICY, SHIP_VALIDATION_TEST_PATH_GLOBS } from "../policies/operations-defaults.js";
+import { DEFAULT_OPERATIONS_POLICY, hasShipOperations, SHIP_VALIDATION_TEST_PATH_GLOBS } from "../policies/operations-defaults.js";
 import { DEFAULT_WRITE_POLICY } from "../policies/write-defaults.js";
 
 const PositiveIntSchema = z.number().int().positive();
@@ -146,11 +146,7 @@ function migrateLegacyShipValidation(value: unknown): unknown {
   if (!isRecord(value) || Object.prototype.hasOwnProperty.call(value, "validation_enabled")) {
     return value;
   }
-  const shipLike = operationEnabled(value, "enabled")
-    && operationEnabled(value, "git_stage_enabled")
-    && operationEnabled(value, "git_commit_enabled")
-    && operationEnabled(value, "cleanup_enabled");
-  if (!shipLike) return value;
+  if (!hasShipOperations(value)) return value;
   const configuredGlobs = value.validation_test_path_globs;
   return {
     ...value,
@@ -159,13 +155,6 @@ function migrateLegacyShipValidation(value: unknown): unknown {
       ? configuredGlobs
       : SHIP_VALIDATION_TEST_PATH_GLOBS
   };
-}
-
-function operationEnabled(
-  value: Record<string, unknown>,
-  field: "enabled" | "git_stage_enabled" | "git_commit_enabled" | "cleanup_enabled"
-): boolean {
-  return (value[field] ?? DEFAULT_OPERATIONS_POLICY[field]) === true;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -1,6 +1,7 @@
 import { stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { realpath } from "node:fs/promises";
+import { hasShipOperations } from "../policies/operations-defaults.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { CODEX_RUN_DIR, codexRunPaths } from "../services/codex-run-paths.js";
@@ -166,7 +167,7 @@ export async function validateConfigDocument(document: unknown, configPath: stri
     }
 
     const rawOperations = getRawOperations(rawRepos[index]);
-    if (isShipLikeWithoutValidation(rawOperations)) {
+    if (hasShipOperations(rawOperations) && !rawOperations?.validation_enabled) {
       const explicitlyDisabled = hasOwn(rawOperations, "validation_enabled");
       warnings.push({
         code: "VALIDATION_NOT_ENABLED",
@@ -175,7 +176,8 @@ export async function validateConfigDocument(document: unknown, configPath: stri
           : `Repo "${repo.repo_id}" uses legacy ship-like local operations with operations.validation_enabled omitted. Runtime config enables validation for this legacy shape; add validation_enabled explicitly to silence this warning.`
       });
     }
-    if (isShipLikeWithoutFocusedValidation(repo.operations)) {
+    if (hasShipOperations(repo.operations) && repo.operations?.validation_enabled
+      && !repo.operations.validation_test_path_globs?.length) {
       warnings.push({
         code: "SHIP_VALIDATION_TEST_PATHS_NOT_CONFIGURED",
         message: `Repo "${repo.repo_id}" enables ship-like local operations without operations.validation_test_path_globs. Add focused test path globs for trusted ship-mode repos.`
@@ -186,16 +188,6 @@ export async function validateConfigDocument(document: unknown, configPath: stri
   const exposure = await configExposureIssue(configPath, seenRoots.keys());
   if (exposure) issues.push(exposure);
   return { config, issues, warnings };
-}
-
-function isShipLikeWithoutValidation(operations: RepoReaderConfig["repos"][number]["operations"]): boolean {
-  return Boolean(
-    operations?.enabled
-      && operations.git_stage_enabled
-      && operations.git_commit_enabled
-      && operations.cleanup_enabled
-      && !operations.validation_enabled
-  );
 }
 
 function getRawRepos(document: unknown): unknown[] {
@@ -215,17 +207,6 @@ function getRawOperations(repo: unknown): RepoReaderConfig["repos"][number]["ope
 
 function hasOwn(value: unknown, key: string): boolean {
   return typeof value === "object" && value !== null && Object.prototype.hasOwnProperty.call(value, key);
-}
-
-function isShipLikeWithoutFocusedValidation(operations: RepoReaderConfig["repos"][number]["operations"]): boolean {
-  return Boolean(
-    operations?.enabled
-      && operations.git_stage_enabled
-      && operations.git_commit_enabled
-      && operations.cleanup_enabled
-      && operations.validation_enabled
-      && (operations.validation_test_path_globs?.length ?? 0) === 0
-  );
 }
 
 async function looksLikeGitRepository(root: string): Promise<boolean> {
