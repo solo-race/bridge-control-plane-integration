@@ -88,33 +88,33 @@ export class OperationTargets {
   resolve_known_thread_context(thread_id: string, project_id?: string | null): Payload | null {
     const { catalog, storage, config } = this.ctx;
     const turn = storage.get_latest_tracked_turn_for_thread(thread_id);
-    const operation = storage.get_latest_operation_for_thread(thread_id);
-    const hook = storage.get_hook_thread(thread_id);
     const requested = project_id && (catalog.get_project(project_id)?.project_id || project_id);
-    let owner = optional_string(turn?.project_id) || requested;
+    let owner = optional_string(turn?.project_id);
     let path = optional_string(turn?.project_path);
     let chat_id = optional_string(turn?.chat_id) || thread_id;
     let status = optional_string(turn?.status);
     let source = "tracked_turn";
-    if (!path && operation) {
+    const operation = !path && storage.get_latest_operation_for_thread(thread_id);
+    if (operation) {
       source = "operation";
       owner = optional_string(operation.project_id) || owner;
       path = optional_string(operation.cwd);
       chat_id = optional_string(operation.chat_id) || optional_string(operation.thread_id) || thread_id;
       status = optional_string(operation.status);
     }
-    if (!path && hook) {
+    const hook = !path && config.hook_history_enabled && storage.get_hook_thread(thread_id);
+    if (hook) {
       source = "hook_history";
       path = optional_string(hook.project_path);
-      if (path && !owner) owner = project_id_for_path(path);
       status = "completed";
     }
-    if (requested && owner && requested !== owner) return null;
     const effective = canonical_existing_path(path);
     if (!effective || !is_allowed_path(effective, config.allowed_roots)) return null;
+    owner ??= catalog.history_project_id(effective);
+    if (requested && requested !== owner) return null;
     return {
-      threadId: thread_id, chatId: chat_id, projectId: owner || project_id_for_path(effective),
-      projectPath: effective, status, source, trackedTurn: turn, operation, hookThread: hook,
+      threadId: thread_id, chatId: chat_id, projectId: owner,
+      projectPath: effective, status, source,
     };
   }
 

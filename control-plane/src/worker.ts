@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { worker_active_turns_snapshot } from "./active_work.js";
-import { future_iso, isObject, json_loads_dict, now_iso, optional_string, parse_iso, type Payload } from "./common.js";
+import { future_iso, isObject, json_loads_dict, now_iso, optional_string, parse_iso, stored_resource_keys, type Payload } from "./common.js";
 import { path_key, ServerConfig } from "./config.js";
 import { redact_payload, redact_text } from "./diagnostics.js";
 import { CodexMcpError } from "./errors.js";
@@ -15,7 +15,7 @@ import { ACTIVE_QUEUE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSE
 import { OPERATION_LEASE_TTL_SECONDS } from "./tool_inputs.js";
 import { WORKER_COMMAND_TOOLS } from "./tool_schemas.js";
 import { ToolService } from "./tools.js";
-import { active_turn_operations, command_signal, json_list } from "./worker_service.js";
+import { active_turn_operations, command_signal } from "./worker_service.js";
 
 const log = get_logger("worker");
 const RESOURCE_LOCK_TTL_SECONDS = 6 * 60 * 60;
@@ -393,9 +393,9 @@ export class CentralWorker {
     if (thread_id) keys.add(`thread:${thread_id}:active-turn`);
     if (operation_is_write_turn(operation, request, { inherit_permissions: this.service.config.inherit_permissions })) {
       const pi = request.runner === "pi_rpc";
-      const resources = pi ? [] : json_list(scheduling.resource_keys_json);
-      if (resources.length) {
-        for (const key of resources) keys.add(`resource:${project}:${path_key(String(key))}:write`);
+      const resources = pi ? [] : stored_resource_keys(scheduling.resource_keys_json).map(path_key);
+      if (resources.length && resources.every(Boolean)) {
+        for (const key of resources) keys.add(`resource:${project}:${key}:write`);
       } else {
         keys.add(`${pi ? "pi-project" : "project"}:${project}:write`);
       }

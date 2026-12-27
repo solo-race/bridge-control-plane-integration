@@ -1,4 +1,4 @@
-import { isObject, new_id, now_iso, optional_string, type Payload } from "./common.js";
+import { isObject, new_id, now_iso, optional_string, stored_resource_keys, type Payload } from "./common.js";
 import { duplicate_prompt_active, invalid_argument } from "./errors.js";
 import { DEFAULT_PROMPT_SIMILARITY_THRESHOLD, normalize_prompt, prompt_hash, prompt_similarity } from "./prompt_dedup.js";
 import { tracked_result } from "./session_result.js";
@@ -26,17 +26,8 @@ interface PromptSubmission {
   allow_historical_continuation?: boolean;
 }
 
-export function safe_json_list(value: unknown): unknown[] {
-  try {
-    const data: unknown = JSON.parse(String(value));
-    if (Array.isArray(data)) return data;
-  } catch { /* A missing optional scheduling entry has no resource keys. */ }
-  return [];
-}
-
-function dedup_decision(current: string[], existing: unknown[]): Payload {
-  const keys = (list: unknown[]) => new Set(list.filter(item => String(item).trim())
-    .map(item => String(item).toUpperCase().toLowerCase()));
+function dedup_decision(current: string[], existing: string[]): Payload {
+  const keys = (list: string[]) => new Set(list.map(item => item.toUpperCase().toLowerCase()));
   const left = keys(current);
   const right = keys(existing);
   const overlap = [...left].filter(key => right.has(key)).sort();
@@ -144,7 +135,7 @@ export class OperationPrompts {
       const effective_status = this.effective_status(row);
       const active = OPERATION_ACTIVE_STATUSES.has(effective_status);
       const scheduling = row.operation_id ? storage.get_operation_scheduling(row.operation_id) : null;
-      const dedupDecision = dedup_decision(options.resource_keys ?? [], safe_json_list(scheduling?.resource_keys_json));
+      const dedupDecision = dedup_decision(options.resource_keys ?? [], stored_resource_keys(scheduling?.resource_keys_json));
       if (active && dedupDecision.reason === "disjoint_resource_keys") continue;
       matches.push({ ...row, similarity, effective_status, active, dedupDecision });
     }

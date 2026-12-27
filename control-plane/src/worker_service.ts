@@ -1,5 +1,5 @@
 import {
-  bounded_int, canonical_json, isObject, json_loads_dict, optional_string, required_string, staleness_seconds, type Payload,
+  bounded_int, canonical_json, isObject, json_loads_dict, optional_string, required_string, staleness_seconds, stored_resource_keys, type Payload,
 } from "./common.js";
 import { path_key, type ServerConfig } from "./config.js";
 import { redact_payload } from "./diagnostics.js";
@@ -174,7 +174,7 @@ function operation_summary(row: Payload): Payload {
   return {
     operationId: row.operation_id, operationType: row.operation_type, projectId: row.project_id,
     cwdKey: row.cwd ? path_key(row.cwd) : null, threadId: row.thread_id, turnId: row.turn_id,
-    agentId: row.agent_id, resourceKeys: json_list(row.resource_keys_json),
+    agentId: row.agent_id, resourceKeys: stored_resource_keys(row.resource_keys_json),
   };
 }
 
@@ -204,13 +204,6 @@ function resource_lock_row_to_tool(row: Payload): Payload {
     lockKey: row.lock_key, operationId: row.operation_id, threadId: row.thread_id, projectId: row.project_id,
     lockMode: row.lock_mode, workerId: planned ? null : row.worker_id, planned, expiresAt: row.expires_at, createdAt: row.created_at,
   };
-}
-
-export function json_list(value: unknown): unknown[] {
-  try {
-    const parsed: unknown = JSON.parse(String(value));
-    return Array.isArray(parsed) ? parsed : [];
-  } catch { return []; }
 }
 
 // Count Unicode code points without allocating an array for an unbounded

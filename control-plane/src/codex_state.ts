@@ -49,14 +49,15 @@ export class CodexStateReader {
   list_threads(): CodexThreadRow[] {
     if (!existsSync(this.state_db_path)) return [];
     let connection: DatabaseSync | undefined;
+    let rows: Payload[];
     try {
       connection = new DatabaseSync(this.state_db_path, { readOnly: true, timeout: 5000 });
       connection.exec("PRAGMA query_only=ON");
-      return connection.prepare(`
+      rows = connection.prepare(`
         SELECT id, rollout_path, cwd, title, preview, created_at_ms, updated_at_ms,
                archived, source, thread_source, model, reasoning_effort, sandbox_policy, approval_mode
         FROM threads ORDER BY updated_at_ms DESC
-      `).all().map(thread_row);
+      `).all();
     } catch (error) {
       throw new CodexMcpError("CODEX_INTERNAL_STATE_READ_ERROR",
         "Failed to read Codex state database: " + (error instanceof Error ? error.message : error),
@@ -64,5 +65,6 @@ export class CodexStateReader {
     } finally {
       connection?.close();
     }
+    return rows.map(thread_row);
   }
 }

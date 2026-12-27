@@ -11,12 +11,24 @@ export function isObject(value: unknown): value is Payload {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-export function json_loads_dict(value: unknown): Payload {
+function optional_json(value: unknown): unknown {
+  if (typeof value !== "string") return;
   try {
-    const data: unknown = JSON.parse(String(value));
-    if (isObject(data)) return data;
-  } catch { /* Missing or malformed optional cache payload. */ }
-  return {};
+    return JSON.parse(value);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+}
+
+export function json_loads_dict(value: unknown): Payload {
+  const data = optional_json(value);
+  return isObject(data) ? data : {};
+}
+
+// An absent or malformed schedule must not grant a narrower write lock.
+export function stored_resource_keys(value: unknown): string[] {
+  const data = optional_json(value);
+  return Array.isArray(data) && data.every(key => typeof key === "string" && key.trim()) ? data : [];
 }
 
 export function sha256(value: string | Uint8Array): string {

@@ -1,6 +1,6 @@
 import {
   future_iso, isObject, json_loads_dict, now_iso, optional_string, parse_iso, required_string, sha256,
-  staleness_seconds, type Payload,
+  staleness_seconds, stored_resource_keys, type Payload,
 } from "./common.js";
 import { path_key } from "./config.js";
 import { DiagnosticScope } from "./diagnostic_scope.js";
@@ -12,7 +12,6 @@ import {
   operation_next_action, operation_poll_after, operation_reconciliation_state, operation_request_from_row,
   operation_row_to_tool, turn_status_has_trusted_terminal_evidence,
 } from "./operation_payloads.js";
-import { safe_json_list } from "./operation_service_prompts.js";
 import { turn_options, turn_status_with_history_text, turn_unavailable } from "./operation_service_turns.js";
 import { assistant_text, NO_SESSION_RESULT } from "./session_result.js";
 import { normalize_public_status_payload } from "./status_assembler.js";
@@ -86,7 +85,7 @@ function queue_state(storage: McpStorage, operation: Payload): Payload {
   const queueState = {
     queueStatus: schedule.queue_status, queuedReason: schedule.queued_reason, priority: schedule.priority,
     estimatedCostClass: schedule.estimated_cost_class, agentId: schedule.agent_id, workerId: worker_id,
-    resourceKeys: safe_json_list(schedule.resource_keys_json), scheduledAt: schedule.scheduled_at, updatedAt: schedule.updated_at,
+    resourceKeys: stored_resource_keys(schedule.resource_keys_json), scheduledAt: schedule.scheduled_at, updatedAt: schedule.updated_at,
   };
   const compatibility: Payload = { ...queueState, submitterConfigFingerprint: operation.submitter_config_fingerprint };
   annotate_worker_compatibility(compatibility, live_worker_fingerprints(storage.list_workers({ limit: 100 }).map(worker_row_to_tool)));

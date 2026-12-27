@@ -101,10 +101,6 @@ export function turn_start_input_items(message: string, args: Payload): Payload[
   return Array.isArray(args._input_items) ? structuredClone(args._input_items) : [{ type: "text", text: message }];
 }
 
-function output_schema_digest(schema: Payload): string {
-  return safe_digest(schema);
-}
-
 function schema_type_includes(schema_type: unknown, expected: string): boolean {
   return schema_type === expected || (Array.isArray(schema_type) && schema_type.includes(expected));
 }
@@ -181,7 +177,7 @@ export function validate_output_schema(value: unknown): [Payload | null, Payload
   validate_output_schema_node(schema, { path: "$" });
   return [schema, {
     provided: true, applied: true, source: "request", parseStatus: "pending",
-    schemaHash: output_schema_digest(schema), schemaChars: size,
+    schemaHash: safe_digest(schema), schemaChars: size,
   }];
 }
 

@@ -6,11 +6,12 @@ import {
   canonical_existing_path, is_absolute_path, is_allowed_path, is_directory, normcase,
   path_key, project_id_for_path, type ServerConfig,
 } from "./config.js";
-import { invalid_argument, project_not_found, thread_not_found } from "./errors.js";
+import { CodexMcpError, invalid_argument, project_not_found, thread_not_found } from "./errors.js";
 import { HOOK_HISTORY_PREFIX, HookHistoryReader, type HookThreadRecord } from "./hook_history.js";
 import { KbHistoryReader, type KbThreadRecord } from "./kb_history.js";
 import { Chat, Project } from "./models.js";
 import type { McpStorage } from "./storage.js";
+import { is_sqlite_busy } from "./storage_database.js";
 import { TRACKED_TURN_HISTORY_PREFIX } from "./thread_resolver.js";
 import {
   infer_transcript_tail_status, iter_transcript_files, mtime_iso, read_session_meta, type StatusEvidence,
@@ -18,6 +19,15 @@ import {
 
 const PRIORITY = new Map(["registry", "kb_history", "hook_history", "transcript_index", "sqlite", "disk_scan",
   "app_server", "mixed"].map((name, index) => [name, index + 1]));
+
+function file_error(error: unknown): boolean {
+  return isObject(error) && typeof error.syscall === "string" && typeof error.code === "string";
+}
+
+export function history_unavailable(error: unknown): boolean {
+  return file_error(error) || is_sqlite_busy(error) || (error instanceof CodexMcpError
+    && (error.code === "CODEX_INTERNAL_STATE_READ_ERROR" || error.code === "CODEX_TRANSCRIPT_NOT_FOUND"));
+}
 
 function compare(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
@@ -96,6 +106,17 @@ export class ProjectChatCatalog {
 
   get has_refreshed(): boolean {
     return this.refreshed && this.loaded_bindings === this.config.bound_projects;
+  }
+
+  // Use only when a recorded target or journal can stand on its own.
+  try_refresh(): boolean {
+    try {
+      this.refresh();
+      return true;
+    } catch (error) {
+      if (!history_unavailable(error)) throw error;
+      return false;
+    }
   }
 
   refresh(): void {
@@ -250,6 +271,10 @@ export class ProjectChatCatalog {
     return ref ? this.get_project(ref)?.project_id ?? null : null;
   }
 
+  history_project_id(path: string): string {
+    return this.projects_by_path_key.get(path_key(path))?.project_id ?? project_id_for_path(path);
+  }
+
   list_project_chats(project_id: string, include_archived = false): Chat[] {
     this.ensure_refreshed();
     const id = this.resolve_project_ref(project_id)?.project_id ?? project_id;
@@ -303,7 +328,10 @@ export class ProjectChatCatalog {
     if (path.startsWith(TRACKED_TURN_HISTORY_PREFIX)) return [chat.status, "medium", ["status inferred from tracked_turn journal"]];
     let stat;
     try { stat = statSync(path); }
-    catch { return ["unknown", "low", ["transcript stat failed"]]; }
+    catch (error) {
+      if (!file_error(error)) throw error;
+      return ["unknown", "low", ["transcript stat failed"]];
+    }
     const kb = stat.isDirectory();
     const mtime = kb ? Number(this.kb_history.fingerprint(path).max_mtime_ns) / 1e6 : stat.mtimeMs;
     if ((!kb || mtime) && Date.now() - mtime > active_window_minutes * 60_000) {
@@ -426,7 +454,7 @@ export class ProjectChatCatalog {
     if (!path || !existsSync(path) || !is_allowed_path(path, this.config.allowed_roots)
       || project.project_id === project_id_for_path(path)) return project;
     const project_key = path_key(path);
-    try { this.refresh(); } catch { return project; }
+    if (!this.try_refresh()) return project;
     const refreshed = this.resolve_project_ref(ref, false) || this.projects_by_path_key.get(project_key);
     if (refreshed) this.project_aliases.set(project.project_id, refreshed);
     return refreshed || project;
@@ -435,7 +463,10 @@ export class ProjectChatCatalog {
   private projects_from_registry(): Project[] {
     let data: unknown;
     try { data = JSON.parse(readFileSync(this.config.projects_registry_path, "utf8").replace(/^\uFEFF/, "")); }
-    catch { return []; }
+    catch (error) {
+      if (error instanceof SyntaxError || file_error(error)) return [];
+      throw error;
+    }
     if (!Array.isArray(data)) return [];
     const result: Project[] = [];
     for (const item of data) {

@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ProjectChatCatalog } from "../src/catalog.js";
 import { project_id_for_path, ServerConfig } from "../src/config.js";
+import { CodexMcpError } from "../src/errors.js";
 import { McpStorage } from "../src/storage.js";
 import { ThreadResolver } from "../src/thread_resolver.js";
 
@@ -191,12 +192,35 @@ it("accepts only recorded starts, forks and owned turns, not queued sends or rea
   expect(catalog.require_bound_thread("fresh", project, project).project_id).toBe("first");
   expect(resolver.resolve("fresh", "second")).toBeNull();
   const resolution = resolver.resolve("fresh", "first")!;
-  expect(resolution.to_tool()).toEqual({ source: "tracked_turn", requestedThreadId: "fresh", canonicalThreadId: "fresh",
-    aliasResolved: false, projectId: "first", projectPath: project });
+  expect(resolution.source).toBe("tracked_turn");
+  expect(resolution.chat).toMatchObject({ chat_id: "fresh", thread_id: "fresh", project_id: "first", project_path: project });
   expect(catalog.infer_chat_status(resolution.chat)).toEqual(["running", "medium", ["status inferred from tracked_turn journal"]]);
   config.bind_projects({ first: second });
   expect(() => catalog.require_bound_thread("fresh")).toThrow("no longer valid");
   expect(resolver.resolve("fresh")).toBeNull();
+});
+
+it("does not relabel journal or hook records with an unrelated requested project", () => {
+  const other = join(projects, "Other");
+  mkdirSync(other);
+  catalog.refresh();
+  const project_id = project_id_for_path(project);
+  storage.upsert_tracked_turn({ turn_id: "turn", thread_id: "fresh", project_id, project_path: project, status: "running" });
+  storage.upsert_hook_thread({ thread_id: "hook", project_path: project });
+  for (const thread of ["fresh", "hook"]) {
+    expect(resolver.resolve(thread, project_id_for_path(other), { refresh_catalog: false })).toBeNull();
+    expect(resolver.resolve(thread, project_id, { refresh_catalog: false })?.chat.project_id).toBe(project_id);
+  }
+});
+
+it("falls back to the local journal for unavailable history, not resolver bugs", () => {
+  catalog.refresh();
+  storage.upsert_tracked_turn({ turn_id: "turn", thread_id: "fresh", project_path: project, status: "running" });
+  const refresh = vi.spyOn(catalog, "refresh");
+  refresh.mockImplementationOnce(() => { throw new CodexMcpError("CODEX_INTERNAL_STATE_READ_ERROR", "unavailable"); });
+  expect(resolver.resolve("fresh")?.source).toBe("tracked_turn");
+  refresh.mockImplementationOnce(() => { throw new TypeError("broken projection"); });
+  expect(() => resolver.resolve("fresh")).toThrow("broken projection");
 });
 
 it("resolves new threads through refresh or local journal before hook/KB history", () => {

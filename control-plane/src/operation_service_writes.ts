@@ -70,7 +70,7 @@ export class OperationWrites {
         cwd = canonical_existing_path(chat.project_path);
         [status, confidence] = catalog.infer_chat_status(chat);
       } else {
-        const known = operations.resolve_known_thread_context(chat_id, project_id);
+        const known = operations.targets.resolve_known_thread_context(chat_id, project_id);
         if (!known) throw thread_not_found(chat_id);
         chat_id = known.chatId;
         thread_id = known.threadId;
@@ -147,7 +147,7 @@ export class OperationWrites {
         project_id = project.project_id;
         cwd = project.path;
       }
-      const active = operations.active_turn_for_thread(thread_id);
+      const active = operations.targets.active_turn_for_thread(thread_id);
       if (active) throw busy(thread_id, active.status || "running");
       if (storage.get(`SELECT 1 FROM codex_operations WHERE thread_id = ? AND status = 'running'
           AND phase = 'recovery_pending' AND turn_id IS NULL`, [thread_id])) throw busy(thread_id, "recovery_pending");

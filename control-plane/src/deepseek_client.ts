@@ -140,13 +140,13 @@ function parse_response(data: unknown, { fallback_model }: { fallback_model: str
   };
 }
 
-async function safe_error_body(response: Response, api_key: string, limit = 1000): Promise<string> {
+async function safe_error_body(response: Response, api_key: string): Promise<string> {
   if (!response.body) return "";
   const reader = response.body.getReader();
-  const bytes = Buffer.alloc(limit);
+  const bytes = Buffer.alloc(1000);
   let size = 0;
   try {
-    while (size < limit) {
+    while (size < bytes.length) {
       const { done, value } = await reader.read();
       if (done) break;
       size += Buffer.from(value.buffer, value.byteOffset, value.byteLength).copy(bytes, size);

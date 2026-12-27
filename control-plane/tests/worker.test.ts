@@ -306,6 +306,16 @@ it("serializes broad writes and overlapping resource keys and lets disjoint writ
   expect(worker.can_start_operation(add("safe", {}, { sandbox: "read-only" }, ["one"])).allowed).toBe(true);
 });
 
+it("retains the project lock when stored resource hints are malformed or unresolvable", () => {
+  const { worker, project_id, config } = setup();
+  const operation = { operation_type: "start_chat", project_id };
+  const write = { sandbox: "workspace-write" };
+  for (const resource_keys_json of ["{", "null", '["one", 1]', '[" "]', JSON.stringify([config.state_db_path + "/child"])]) {
+    expect(worker.locks_for_operation(operation, write, { resource_keys_json }))
+      .toMatchObject([{ lock_key: `project:${project_id}:write` }]);
+  }
+});
+
 it("keeps a live writer's scope exclusive after its lock TTL or a worker upgrade", () => {
   const { worker, add, storage } = setup();
   const write = { sandbox: "workspace-write" };

@@ -29,14 +29,6 @@ export class OperationService extends OperationStatus {
   readonly prompts = new OperationPrompts(this.ctx);
   readonly writes = new OperationWrites(this.ctx);
 
-  active_turn_for_thread(thread_id: string): Payload | null {
-    return this.targets.active_turn_for_thread(thread_id);
-  }
-
-  resolve_known_thread_context(thread_id: string, project_id?: string | null): Payload | null {
-    return this.targets.resolve_known_thread_context(thread_id, project_id);
-  }
-
   codex_submit_task(args: Payload): Payload { return submit_task(this.ctx, args); }
   codex_send_message(args: Payload): Promise<Payload> { return this.writes.codex_send_message(args); }
   codex_start_chat(args: Payload): Promise<Payload> { return this.writes.codex_start_chat(args); }
@@ -207,7 +199,7 @@ export class OperationService extends OperationStatus {
     storage.update_operation_scheduling(operation_id, { queue_status, queued_reason, updated_at: now_iso(), worker_id });
   }
 
-  private async run_codex_operation(operation: Payload, payload: Payload, signal?: AbortSignal): Promise<void> {
+  private async run_codex_operation(operation: Payload, payload: Payload, signal: AbortSignal): Promise<void> {
     const { operation_id, thread_id, cwd } = operation;
     let kind = operation.operation_type;
     // If the thread was recorded before a restart, resume it. Do not start
@@ -237,10 +229,10 @@ export class OperationService extends OperationStatus {
         "MCP server restarted after thread/fork attempt before forked thread id was persisted.");
       return;
     }
-    signal?.throwIfAborted();
+    signal.throwIfAborted();
     if (!this.transition(operation_id, "starting_app_server")) return;
     await this.ctx.app();
-    signal?.throwIfAborted();
+    signal.throwIfAborted();
     const args = operation_tool_args(payload);
     let result: Payload;
     if (kind === "steer_turn") {
@@ -340,7 +332,7 @@ export class OperationService extends OperationStatus {
     }
   }
 
-  private async run_pi_operation(operation: Payload, payload: Payload, signal?: AbortSignal): Promise<void> {
+  private async run_pi_operation(operation: Payload, payload: Payload, signal: AbortSignal): Promise<void> {
     const { storage, config, catalog, pi_runner } = this.ctx;
     const { operation_id, thread_id, project_id } = operation;
     const turn_id = "pi:" + operation_id;
@@ -439,7 +431,7 @@ export class OperationService extends OperationStatus {
     } catch (error) {
       // Never recast a storage/cleanup error as a second business outcome.
       if (state.settledAt) throw error;
-      const stopped = signal?.aborted || (error instanceof Error && error.name === "AbortError");
+      const stopped = signal.aborted || (error instanceof Error && error.name === "AbortError");
       const timeout = error instanceof Error && error.name === "TimeoutError";
       const detail = stopped ? "Worker stopped during the Pi turn; it was not retried."
         : timeout ? "Pi RPC timed out; the prompt was not retried." : message(error);

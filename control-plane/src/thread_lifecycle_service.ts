@@ -45,10 +45,7 @@ export class ThreadLifecycleService {
     const turn = row.turn_id && storage.get_tracked_turn(row.turn_id);
     if (!turn || (project_id && project_id !== turn.project_id) || (row.thread_id && row.thread_id !== turn.thread_id)
       || (turn.process_generation != null && row.process_generation !== turn.process_generation)) return false;
-    try {
-      catalog.require_recorded_project(turn.project_id, turn.project_path);
-      return true;
-    } catch { return false; }
+    return !!catalog.recorded_project(turn.project_id, turn.project_path);
   }
 
   // A command may retain transcript or interaction text long after the
@@ -71,10 +68,9 @@ export class ThreadLifecycleService {
           if (result.operationId && result.operationId !== args.operation_id) return false;
           // A queued command may predate turn/start. Follow only that
           // operation's own receipt, including its generation and grant.
-          const operation = this.operation_only_target(args);
-          const target = operation ? { turnId: operation.turn_id, threadId: operation.thread_id }
-            : this.resolve_interrupt_target(args);
-          return (!result.turnId || result.turnId === target.turnId) && (!result.threadId || result.threadId === target.threadId);
+          const { turn, operation } = this.resolve_interrupt_target(args);
+          const row = turn ?? operation;
+          return (!result.turnId || result.turnId === row.turn_id) && (!result.threadId || result.threadId === row.thread_id);
         }
         const turn_id = optional_string(args.turn_id) ?? optional_string(result.turnId);
         const thread_id = optional_string(args.thread_id) ?? optional_string(result.threadId);
@@ -195,13 +191,12 @@ export class ThreadLifecycleService {
     if (tool_name === "codex_answer_pending_interaction") return this.worker_answer(args);
     if (tool_name === "codex_interrupt_turn") {
       const bound = this.ctx.config.bound_projects !== null;
-      const operation = this.operation_only_target(args);
-      if (operation) return bound ? { ...args, project_id: operation.project_id, cwd: operation.cwd } : args;
       // Bind even in standalone mode: a newer turn may start before dispatch.
       if (!bound && args.turn_id && args.thread_id && !args.operation_id && !args.workflow_id) return args;
-      const target = this.resolve_interrupt_target(args, true);
-      return { ...args, thread_id: target.threadId, turn_id: target.turnId,
-        ...(bound ? { project_id: target.projectId, cwd: target.cwd } : {}) };
+      const { turn, operation } = this.resolve_interrupt_target(args);
+      if (!turn) return bound ? { ...args, project_id: operation.project_id, cwd: operation.cwd } : args;
+      return { ...args, thread_id: turn.thread_id, turn_id: turn.turn_id,
+        ...(bound ? { project_id: turn.project_id, cwd: turn.project_path } : {}) };
     }
     if (this.ctx.config.bound_projects === null) return args;
     if (lifecycleActions.has(tool_name)) {
@@ -256,29 +251,12 @@ export class ThreadLifecycleService {
     return row;
   }
 
-  private operation_only_target(args: Payload): Payload | null {
-    const requested = optional_string(args.operation_id);
-    if (!requested) return null;
-    const operation = this.require_operation(requested);
-    if (operation_request_from_row(operation).runner !== "pi_rpc" && has_turn_receipt(operation)) return null;
-    this.require_command_binding(args, operation.project_id);
-    for (const field of ["thread_id", "turn_id", "workflow_id"]) {
-      if (args[field] != null && args[field] !== "" && args[field] !== operation[field]) {
-        throw invalid_argument("Interrupt target does not match the operation.", { field });
-      }
-    }
-    return operation;
-  }
-
   async codex_interrupt_turn(args: CommandArgs): Promise<Payload> {
     args[command_signal]?.throwIfAborted();
-    const only = this.operation_only_target(args);
-    if (only) return this.interrupt_operation(only, args);
-    const target = this.resolve_interrupt_target(args);
+    const { target, turn, operation } = this.resolve_interrupt_target(args);
+    if (!turn) return this.interrupt_operation(operation, args);
     const { threadId: thread_id, turnId: turn_id, operationId, workflowId } = target;
     const { storage, app_server } = this.ctx;
-    const operation = operationId && storage.get_operation(operationId);
-    const turn = storage.get_tracked_turn(turn_id)!;
     let appServerResult;
     if (TURN_ACTIVE_STATUSES.has(turn.status) && !OPERATION_TERMINAL_STATUSES.has(operation?.status)) {
       if (!app_server) throw send_failed("The target turn is not live on this worker.");
@@ -364,11 +342,10 @@ export class ThreadLifecycleService {
   settled_interrupt(args: Payload): Payload | null {
     if (!args.operation_id && !args.turn_id) return null;
     try {
-      const operation = this.operation_only_target(args);
-      const target = operation ? null : this.resolve_interrupt_target(args);
-      const row = operation ?? this.ctx.storage.get_tracked_turn(target!.turnId);
-      if (!row?.completed_at || !TURN_COMPLETION_OBSERVED_STATUSES.has(row.status)) return null;
-      const interrupt = operation ? json_loads_dict(row.result_json).interrupt : json_loads_dict(row.interrupt_json);
+      const { turn: tracked, target, operation } = this.resolve_interrupt_target(args);
+      const row = tracked ?? operation;
+      if (!row.completed_at || !TURN_COMPLETION_OBSERVED_STATUSES.has(row.status)) return null;
+      const interrupt = tracked ? json_loads_dict(row.interrupt_json) : json_loads_dict(row.result_json).interrupt;
       if (!interrupt?.requestedAt) return null;
       const operationId = args.operation_id ?? target?.operationId;
       // A generic completion can lack output, or have output or a failure
@@ -377,9 +354,9 @@ export class ThreadLifecycleService {
         const turn = this.ctx.operations.codex_get_turn_status({
           thread_id: row.thread_id, turn_id: row.turn_id, progress_events: 0,
         }, row.process_generation);
-        const current = this.resolve_interrupt_target(args);
-        if (!turn.terminalEvidence?.trusted || current.turnId !== row.turn_id || current.threadId !== row.thread_id
-          || this.ctx.storage.get_tracked_turn(row.turn_id)?.process_generation !== row.process_generation) return null;
+        const current = this.resolve_interrupt_target(args).turn;
+        if (!turn.terminalEvidence?.trusted || !current || current.turn_id !== row.turn_id || current.thread_id !== row.thread_id
+          || current.process_generation !== row.process_generation) return null;
         const receipt = this.interrupt_receipt(turn, operationId, turn.interruptState);
         if (turn.lastError) receipt.lastError = turn.lastError;
         return receipt;
@@ -403,7 +380,7 @@ export class ThreadLifecycleService {
     };
   }
 
-  resolve_interrupt_target(args: Payload, include_binding = false): Payload {
+  private resolve_interrupt_target(args: Payload) {
     let threadId = optional_string(args.thread_id);
     let turnId = optional_string(args.turn_id);
     const explicitTurn = !!turnId;
@@ -412,6 +389,16 @@ export class ThreadLifecycleService {
     let source = "direct";
     const bound = this.ctx.config.bound_projects !== null;
     let project_id: string | null = null;
+    let operation = operationId ? this.require_operation(operationId) : null;
+    if (operation && (operation_request_from_row(operation).runner === "pi_rpc" || !has_turn_receipt(operation))) {
+      this.require_command_binding(args, operation.project_id);
+      for (const field of ["thread_id", "turn_id", "workflow_id"]) {
+        if (args[field] != null && args[field] !== "" && args[field] !== operation[field]) {
+          throw invalid_argument("Interrupt target does not match the operation.", { field });
+        }
+      }
+      return { operation, turn: null, target: null };
+    }
     if (workflowId) {
       const workflow = this.require_workflow(workflowId);
       if (threadId && workflow.thread_id !== threadId) throw invalid_argument("Interrupt target does not match the workflow.");
@@ -423,7 +410,7 @@ export class ThreadLifecycleService {
         ?? optional_string(workflow.execution_operation_id) ?? optional_string(workflow.plan_operation_id);
     }
     if (operationId) {
-      const operation = this.require_operation(operationId);
+      operation ??= this.require_operation(operationId);
       if ((bound && project_id && operation.project_id !== project_id) || (threadId && operation.thread_id !== threadId)
         || (explicitTurn && operation.turn_id !== turnId) || (workflowId && operation.workflow_id !== workflowId)) {
         throw invalid_argument("Interrupt target does not match the operation.");
@@ -436,11 +423,13 @@ export class ThreadLifecycleService {
       turnId = optional_string(operation.turn_id);
       workflowId ??= optional_string(operation.workflow_id);
     }
-    if (turnId && !threadId) threadId = optional_string(this.ctx.storage.get_tracked_turn(turnId)?.thread_id);
+    let turn = turnId ? this.ctx.storage.get_tracked_turn(turnId) : null;
+    threadId ??= optional_string(turn?.thread_id);
     if (threadId && !explicitTurn && !operationId) {
-      const active = optional_string(this.ctx.operations.active_turn_for_thread(threadId)?.turn_id);
-      if (active && active !== turnId) {
-        turnId = active;
+      const active = this.ctx.operations.targets.active_turn_for_thread(threadId);
+      if (active && active.turn_id !== turnId) {
+        turn = active;
+        turnId = active.turn_id;
         source += "+active_turn";
       }
     }
@@ -449,12 +438,9 @@ export class ThreadLifecycleService {
       { thread_id: threadId, turn_id: turnId, operation_id: operationId, workflow_id: workflowId },
     );
     const target = { source, threadId, turnId, operationId, workflowId };
-    const turn = this.ctx.storage.get_tracked_turn(turnId);
     if (!turn || turn.thread_id !== threadId) throw invalid_argument("Interrupt target does not match the thread.");
-    if (operationId) {
-      const generation = this.ctx.storage.get_operation(operationId)?.app_server_generation;
-      if (generation != null && turn.process_generation !== generation) throw invalid_argument("Interrupt target process changed.");
-    }
+    const generation = operation?.app_server_generation;
+    if (generation != null && turn.process_generation !== generation) throw invalid_argument("Interrupt target process changed.");
     if (bound) {
       const project = this.ctx.catalog.require_bound_thread(threadId, project_id);
       if (turn.project_id !== project.project_id) {
@@ -462,48 +448,44 @@ export class ThreadLifecycleService {
       }
       this.ctx.catalog.require_recorded_project(turn.project_id, turn.project_path);
       this.require_command_binding(args, turn.project_id);
-      if (include_binding) return { ...target, projectId: turn.project_id, cwd: turn.project_path };
     }
-    return target;
+    return { target, operation, turn };
   }
 
   resolve_lifecycle_thread_context({ thread_id, project_id = null }: Thread): Payload {
     const { catalog, config, thread_resolver, operations } = this.ctx;
-    if (config.bound_projects !== null) catalog.require_bound_thread(thread_id, project_id);
+    if (config.bound_projects !== null) {
+      const project = catalog.require_bound_thread(thread_id, project_id);
+      return { projectId: project.project_id, projectPath: project.path };
+    }
     const canonical = (project_id && catalog.get_project(project_id)?.project_id) || project_id;
-    const resolution = thread_resolver.resolve(thread_id, canonical, { refresh_catalog: true });
-    const known = operations.resolve_known_thread_context(thread_id, canonical);
-    if (!resolution && !known) throw thread_not_found(thread_id);
-    const chat = resolution?.chat ?? null;
-    const projectId = optional_string(chat ? chat.project_id : known?.projectId) || canonical;
+    const chat = thread_resolver.resolve(thread_id, canonical)?.chat;
+    const path = optional_string(chat?.project_path);
+    const known = path ? null : operations.targets.resolve_known_thread_context(thread_id, canonical);
+    if (!chat && !known) throw thread_not_found(thread_id);
+    const projectId = chat?.project_id || known?.projectId || canonical;
     if (canonical && projectId && canonical !== projectId) throw thread_not_found(thread_id);
-    const projectPath = optional_string(chat?.project_path) ?? optional_string(known?.projectPath);
-    let source = resolution?.source || optional_string(known?.source) || "operation";
-    if (resolution && known && !optional_string(chat?.project_path)) source += "+" + (optional_string(known.source) || "known_thread");
-    return {
-      threadId: thread_id, projectId, projectPath, archived: chat?.archived == null ? null : !!chat.archived,
-      source, chat, threadResolution: resolution?.to_tool() ?? null,
-    };
+    return { projectId, projectPath: path ?? known?.projectPath ?? null };
   }
 
   assert_thread_lifecycle_safe(thread_id: string): void {
-    const active = this.ctx.operations.active_turn_for_thread(thread_id);
+    const active = this.ctx.operations.targets.active_turn_for_thread(thread_id);
     if (active) throw busy(thread_id, active.status || "running");
     if (this.pending_interactions_for_context({ thread_id, turn_id: null, limit: 1 }).length) {
       throw busy(thread_id, "pending_interaction");
     }
   }
 
-  thread_lifecycle_state({ thread_id, project_id = null, expected_archived = null }:
+  private thread_lifecycle_state({ thread_id, project_id = null, expected_archived = null }:
     Thread & { expected_archived?: boolean | null }): Payload {
     const { storage, operations, thread_resolver } = this.ctx;
     const resolution = thread_resolver.resolve(thread_id, project_id, { refresh_catalog: false });
     const chat = resolution?.chat;
     const tracked = storage.get_latest_tracked_turn_for_thread(thread_id);
-    const known = operations.resolve_known_thread_context(thread_id, project_id);
+    const known = chat?.project_id || tracked?.project_id ? null : operations.targets.resolve_known_thread_context(thread_id, project_id);
     const pending = this.pending_interactions_for_context({ thread_id, turn_id: null });
-    const active = operations.active_turn_for_thread(thread_id);
-    const hook = storage.get_hook_thread(thread_id);
+    const active = operations.targets.active_turn_for_thread(thread_id);
+    const hook = !chat && !tracked && this.ctx.config.hook_history_enabled && storage.get_hook_thread(thread_id);
     return {
       known: !!(chat || tracked || hook || known), threadId: thread_id,
       projectId: chat?.project_id || optional_string(tracked?.project_id) || optional_string(known?.projectId) || project_id,
@@ -514,21 +496,7 @@ export class ThreadLifecycleService {
     };
   }
 
-  create_lifecycle_action({ action_type, thread_id, project_id, request, status }: Thread & {
-    action_type: Action; request: Payload; status: string;
-  }): Payload {
-    const now = now_iso();
-    const row = {
-      action_id: new_id("tla_"), action_type, thread_id, project_id, status, created_at: now, updated_at: now,
-      request_json: canonical_json(request, true),
-    };
-    this.ctx.storage.create_thread_lifecycle_action(row);
-    return this.ctx.storage.get_thread_lifecycle_action(row.action_id) ?? row;
-  }
-
-  thread_lifecycle_action_to_tool(action: Payload, {
-    include_events = false, expected_archived = null,
-  }: { include_events?: boolean; expected_archived?: boolean | null } = {}): Payload {
+  private thread_lifecycle_action_to_tool(action: Payload, include_events = false): Payload {
     const result = json_loads_dict(action.result_json);
     const { action_type, thread_id, project_id } = action;
     const status = action.status || "unknown";
@@ -538,9 +506,7 @@ export class ThreadLifecycleService {
       ok: true, actionId: action.action_id, actionType: action_type, threadId: thread_id, projectId: project_id,
       status, createdAt: action.created_at, updatedAt: action.updated_at, completedAt: action.completed_at,
       lastError: action.last_error, appServerGeneration: action.app_server_generation, observedEventId: action.observed_event_id,
-      targetTurnId: action.target_turn_id, threadState: result.threadState ?? this.thread_lifecycle_state({
-        thread_id, project_id, expected_archived,
-      }),
+      targetTurnId: action.target_turn_id, threadState: result.threadState ?? this.thread_lifecycle_state({ thread_id, project_id }),
       nextRecommendedAction: next, recommendedPollAfterSeconds: status === "running" ? 5 : 0,
       pollRecommended: !terminal.has(status),
     };
@@ -563,11 +529,14 @@ export class ThreadLifecycleService {
     const bound = this.ctx.config.bound_projects !== null;
     if (bound) this.require_command_binding(args, context.projectId);
     this.assert_thread_lifecycle_safe(thread_id);
-    const action = this.create_lifecycle_action({
-      action_type, thread_id, project_id: context.projectId, status: "starting",
-      request: { thread_id, project_id, timeout_seconds, ...(!compact && { refresh_catalog }), ...(bound && { cwd: context.projectPath }) },
-    });
     const { storage } = this.ctx;
+    const action_id = new_id("tla_");
+    const created_at = now_iso();
+    const request = { thread_id, project_id, timeout_seconds, ...(!compact && { refresh_catalog }), ...(bound && { cwd: context.projectPath }) };
+    storage.create_thread_lifecycle_action({
+      action_id, action_type, thread_id, project_id: context.projectId, status: "starting",
+      created_at, updated_at: created_at, request_json: canonical_json(request, true),
+    });
     const signal = args[command_signal];
     let appServerResult: Payload;
     try {
@@ -586,30 +555,29 @@ export class ThreadLifecycleService {
       }
     } catch (error) {
       const now = now_iso();
-      storage.update_thread_lifecycle_action(action.action_id, {
+      storage.update_thread_lifecycle_action(action_id, {
         status: "failed", updated_at: now, completed_at: now, last_error: redact_text(error instanceof Error ? error.message : error),
         app_server_generation: this.ctx.app_server?.process_generation ?? null,
       });
       throw error;
     }
-    if (!compact && refresh_catalog) {
-      try { this.ctx.catalog.refresh(); } catch { /* The acknowledged archive is authoritative. */ }
-    }
     const now = now_iso();
     const threadState = this.thread_lifecycle_state({ thread_id, project_id: context.projectId, expected_archived });
-    storage.update_thread_lifecycle_action(action.action_id, {
+    storage.update_thread_lifecycle_action(action_id, {
       status: compact ? "running" : "completed", updated_at: now, completed_at: compact ? null : now,
       result_json: JSON.stringify({ appServerResult, threadState }), last_error: null,
       app_server_generation: appServerResult._processGeneration || this.ctx.app_server?.process_generation,
     });
-    return this.thread_lifecycle_action_to_tool(storage.get_thread_lifecycle_action(action.action_id) ?? action, { expected_archived });
+    // Record the acknowledgement before the optional history refresh.
+    if (!compact && refresh_catalog) this.ctx.catalog.try_refresh();
+    return this.thread_lifecycle_action_to_tool(storage.get_thread_lifecycle_action(action_id)!);
   }
 
   codex_archive_thread(args: Payload): Promise<Payload> { return this.run_thread_lifecycle_action("archive", args); }
   codex_unarchive_thread(args: Payload): Promise<Payload> { return this.run_thread_lifecycle_action("unarchive", args); }
   codex_start_thread_compaction(args: Payload): Promise<Payload> { return this.run_thread_lifecycle_action("compact", args); }
 
-  reconcile_thread_compaction_action(action: Payload): Payload {
+  private reconcile_thread_compaction_action(action: Payload): Payload {
     if (action.action_type !== "compact" || action.status !== "running") return action;
     const { storage, app_server } = this.ctx;
     const events = storage.list_app_server_events({ thread_id: action.thread_id, since: action.created_at, limit: 500 });
@@ -658,9 +626,7 @@ export class ThreadLifecycleService {
       this.ctx.catalog.require_recorded_project(action.project_id, cwd);
       this.ctx.catalog.require_bound_thread(action.thread_id, action.project_id, cwd);
     }
-    return this.thread_lifecycle_action_to_tool(this.reconcile_thread_compaction_action(action), {
-      include_events: !!args.include_events,
-    });
+    return this.thread_lifecycle_action_to_tool(this.reconcile_thread_compaction_action(action), !!args.include_events);
   }
 }
 

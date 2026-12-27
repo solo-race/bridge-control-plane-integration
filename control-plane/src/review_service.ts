@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { history_unavailable } from "./catalog.js";
 import {
   bounded_int, canonical_json, isObject, json_loads_dict, new_id, now_iso, optional_string, required_string, type Payload,
 } from "./common.js";
@@ -393,7 +394,8 @@ export class ReviewService {
       const chat = catalog.get_chat(thread_id);
       if (!chat) return false;
       loaded = chats.load_chat_summary(chat, { archived: chat.archived });
-    } catch {
+    } catch (error) {
+      if (!history_unavailable(error)) throw error;
       return false;
     }
     const [summary, source] = loaded;

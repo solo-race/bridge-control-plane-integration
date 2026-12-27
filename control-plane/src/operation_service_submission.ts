@@ -22,16 +22,16 @@ export interface SchedulingOptions {
 }
 
 function resource_keys_value(value: unknown): string[] {
-  if (value == null || value === "") return [];
+  if (value == null) return [];
   if (!Array.isArray(value)) throw invalid_argument("resource_keys must be an array of strings.");
+  if (value.length > 50) throw invalid_argument("Too many resource_keys.", { maxItems: 50, actualItems: value.length });
   const keys = new Set<string>();
   for (const [index, raw] of value.entries()) {
-    const key = String(raw || "").trim();
+    const key = typeof raw === "string" ? raw.trim() : "";
     if (!key) throw invalid_argument("resource_keys entries must be non-empty strings.", { index });
     if (Array.from(key).length > 300) throw invalid_argument("resource_keys entry is too long.", { index, maxLength: 300 });
     keys.add(key.replace(/\s+/gu, " "));
   }
-  if (keys.size > 50) throw invalid_argument("Too many resource_keys.", { maxItems: 50, actualItems: keys.size });
   return [...keys];
 }
 
