@@ -410,8 +410,6 @@ describe("runner daemon bounded recovery", () => {
       return status?.status === "failed" ? status : undefined;
     }, WAIT_TIMEOUT_MS);
     expect(failed).toMatchObject({ status: "failed" });
-    const failedEvents = (await readEvents(fixture, exhaustedRunId)).filter((event) => event.event_type === "failed");
-    expect(failedEvents.map((event) => event.summary)).toEqual([RUNNER_RECOVERY_EXHAUSTED]);
 
     // The block is durable and names exactly the run whose window expired: its
     // upstream operation may still be live, so the repository stays closed.
@@ -420,6 +418,9 @@ describe("runner daemon bounded recovery", () => {
       return state?.blocked_run_ids.includes(exhaustedRunId) === true ? state : undefined;
     }, WAIT_TIMEOUT_MS);
     expect(blocked.blocked_run_ids).toEqual([exhaustedRunId]);
+    // Status is written before the event. Publishing the block waits for both writes.
+    const failedEvents = (await readEvents(fixture, exhaustedRunId)).filter((event) => event.event_type === "failed");
+    expect(failedEvents.map((event) => event.summary)).toEqual([RUNNER_RECOVERY_EXHAUSTED]);
 
     // A second run of the same repository is queued while the block stands. The
     // pass simply finds no candidate: the run is never submitted, no upstream
