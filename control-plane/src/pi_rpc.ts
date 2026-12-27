@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { isObject, type Payload } from "./common.js";
 import { WINDOWS_CMD } from "./config.js";
+import { pi_action, test_command, type ObservedAction } from "./execution_evidence.js";
 import { PROBE_AFTER_MS, PROBE_TIMEOUT_MS, type ExecutionEvent } from "./execution_observation.js";
 import { NO_SESSION_RESULT, has_output, nonblank } from "./session_result.js";
 
@@ -308,11 +309,12 @@ class Session {
     let reading: Promise<Payload> | null = null;
     let checkAt = performance.now() + PROBE_TIMEOUT_MS;
     let probe = 0, superseded = false;
-    const activity = (method?: string, stage?: string) => {
+    const tests = new Map<string, string>();
+    const activity = (method?: string, stage?: string, actions?: ObservedAction[]) => {
       if (!this.accepted) return;
       if (this.probe_pending) superseded = true;
       else checkAt = performance.now() + PROBE_AFTER_MS;
-      if (method) this.on_observation?.({ kind: "progress", method, stage });
+      if (method) this.on_observation?.({ kind: "progress", method, stage, actions });
     };
     // Only events for this prompt count. In particular, agent_end can contain
     // history from a previous turn and isn't proof the process is idle.
@@ -394,9 +396,12 @@ class Session {
         case "message_start":
           activity(record.type, "waiting_for_model");
           break;
-        case "tool_execution_start":
+        case "tool_execution_start": {
+          const test = record.toolName === "bash" && test_command(record.args?.command);
+          if (test && record.toolCallId && tests.size < 64) tests.set(record.toolCallId, test);
           activity(record.type, "executing_tool");
           break;
+        }
         case "tool_execution_update":
           if (performance.now() - last_event >= 250) {
             activity(record.type, "executing_tool");
@@ -405,7 +410,8 @@ class Session {
           break;
         case "tool_execution_end":
           if (!record.isError && has_output(record.result)) result_source ??= "tool";
-          activity(record.type, "waiting_for_model");
+          activity(record.type, "waiting_for_model", [pi_action(record, tests.get(record.toolCallId) ?? null)]);
+          tests.delete(record.toolCallId);
           break;
         case "agent_end":
           activity(record.type, "settling");

@@ -1,4 +1,5 @@
 import { json_loads_dict, parse_iso, type Payload } from "./common.js";
+import { append_actions, type ObservedAction } from "./execution_evidence.js";
 import { OPERATION_STARTABLE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
 
 // Quiet turns are queried, never interrupted. If the owner goes away, readers
@@ -8,7 +9,7 @@ export const PROBE_TIMEOUT_MS = 10_000;
 const FRESH_FOR_MS = PROBE_AFTER_MS + 3 * PROBE_TIMEOUT_MS;
 
 export type ExecutionEvent =
-  | { kind: "progress" | "probe"; stage?: string; method?: string }
+  | { kind: "progress" | "probe"; stage?: string; method?: string; actions?: ObservedAction[] }
   | { kind: "unknown"; reason: string; connection?: "disconnected" | "unresponsive" | "unknown" | "connected" }
   | { kind: "exit"; reason: string; exitCode: number | null; signal: string | null };
 
@@ -25,6 +26,7 @@ export function execution_json(row: Payload | null, event: ExecutionEvent, at: s
     process: { state: event.connection && event.connection !== "unknown" ? "running" : "unknown" },
   });
   return JSON.stringify({
+    evidence: append_actions(previous.evidence, event.actions, at),
     lastObservedAt: at, lastProgressAt: event.kind === "progress" ? at : previous.lastProgressAt,
     stage: event.stage ?? previous.stage ?? "waiting_for_model", method: event.method ?? event.kind,
     process: { state: "running" }, connection: "connected",

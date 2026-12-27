@@ -197,6 +197,11 @@ for await (const line of createInterface({ input: process.stdin })) {
           emit("tool_execution_end", { result: { content: [{ text: "Oops" }] }, isError: true });
           break;
         case "receipt earlier": assistant("Not JSON, but a result."); assistant("   "); break;
+        case "receipt tests":
+          emit("tool_execution_start", { toolCallId: "tool1", toolName: "bash", args: { command: "node --test private-file" } });
+          emit("tool_execution_end", { toolCallId: "tool1", toolName: "bash", result: { details: { exitCode: 1 } }, isError: true });
+          assistant("Reported completion");
+          break;
         case "receipt tool": emit("tool_execution_end", { result: { content: [{ text: "ok" }] }, isError: false }); break;
         case "receipt tool result": emit("message_end", { message: { role: "toolResult", content: [{ type: "image", data: "ok" }] } }); break;
         case "receipt failed": assistant("partial", { stopReason: "error", errorMessage: "model failed" }); assistant("more"); break;

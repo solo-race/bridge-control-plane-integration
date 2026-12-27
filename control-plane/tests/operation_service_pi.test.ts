@@ -565,3 +565,13 @@ it("rejects unsupported Pi controls, leases and selections before dispatch", () 
   ]) expect(() => submit("bad", args)).toThrow();
   expect(storage.list_operations()).toEqual([]);
 });
+
+it("keeps observed Pi test failures separate from successful natural language delivery", async () => {
+  const { run, connection } = pi();
+  const result = await run("receipt tests");
+  expect(result).toMatchObject({ status: "completed", finalReport: { text: "Reported completion" },
+    executionEvidence: { truncated: false, actions: [{ kind: "command", test: "node --test", exitCode: 1, outcome: "failed" }] } });
+  expect(JSON.stringify(result.executionEvidence)).not.toContain("private-file");
+  const again = await connection("client").call("codex_get_operation_status", { operation_id: result.operationId, progress_events: 0 });
+  expect(again.executionEvidence).toEqual(result.executionEvidence);
+});

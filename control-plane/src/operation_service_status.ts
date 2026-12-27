@@ -236,6 +236,18 @@ export class OperationStatus {
     if (turn && "sessionResult" in turn && OPERATION_TERMINAL_STATUSES.has(response.status)) {
       response.sessionResult = turn.sessionResult;
     }
+    if (turn && turn_id && OPERATION_TERMINAL_STATUSES.has(response.status)) {
+      const receipt = pi ? latest : storage.get_tracked_turn(turn_id);
+      if (receipt && receipt.thread_id === thread_id && (pi || latest.app_server_generation == null
+        || receipt.process_generation === latest.app_server_generation)) {
+        const evidence = json_loads_dict(receipt.execution_json).evidence;
+        if (evidence) response.executionEvidence = {
+          truncated: evidence.truncated,
+          actions: evidence.actions.map(({ kind, outcome, test, exitCode, durationMs, observedAt }: Payload) =>
+            ({ kind, outcome, test, exitCode, durationMs, observedAt })),
+        };
+      }
+    }
     response.reconciliationState = operation_reconciliation_state(latest, turn);
     response.latestMessages = turn?.latestMessages?.length ? turn.latestMessages : turn?.last_messages || [];
     if (turn && "progressEvents" in turn) Object.assign(response, {

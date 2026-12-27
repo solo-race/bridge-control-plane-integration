@@ -331,3 +331,40 @@ it("never stores a truncated or cross-attempt report, or leaks its structured ta
     expect(full.latestReportHash).toBeTruthy();
   }
 });
+
+it("persists bounded, attributed tool outcomes without trusting prose or returning arguments", () => {
+  const { tracker, status, thread_id, storage } = recovery();
+  const turn_id = "tested";
+  tracker.register_turn({ thread_id, turn_id });
+  const ids = { threadId: thread_id, turnId: turn_id };
+  const item = { id: "run 1", type: "commandExecution", command: "/bin/bash -lc 'corepack pnpm --dir bridge test private-arg'",
+    exitCode: 1, durationMs: 345, aggregatedOutput: "private-output" };
+  tracker.record_event({ method: "item/completed", params: { ...ids, item } });
+  tracker.record_event({ method: "item/completed", params: { threadId: thread_id, item: { ...item, id: "unbound" } } });
+  expect(status(turn_id)).not.toHaveProperty("executionEvidence");
+  tracker.record_event({ method: "turn/completed", params: { ...ids, turn: { id: turn_id, items: [
+    item, { ...item, id: "conditional", command: "pytest || true", exitCode: 0 },
+    { ...item, id: "run 2", command: "uv run pytest", exitCode: 0 },
+    { ...item, id: "foreign", turnId: "other" },
+    { type: "agentMessage", text: "All tests passed" },
+  ] } } });
+  for (const read of [status(turn_id), status(turn_id)]) {
+    expect(read).toMatchObject({ status: "completed", executionEvidence: { truncated: false, actions: [
+      { kind: "command", outcome: "failed", test: "corepack pnpm test", exitCode: 1, durationMs: 345 },
+      { kind: "command", outcome: "succeeded", test: null },
+      { kind: "command", outcome: "succeeded", test: "uv run pytest", exitCode: 0 },
+    ] } });
+    expect(JSON.stringify(read.executionEvidence)).not.toMatch(/private-|run 1|key/);
+  }
+  expect(storage.get_tracked_turn(turn_id)?.execution_json).not.toMatch(/private-|run 1/);
+});
+
+it("bounds evidence recovered from a terminal-only snapshot and reports truncation", () => {
+  const { tracker, status, thread_id } = recovery();
+  tracker.record_thread_snapshot({ id: thread_id, turns: [{ id: "snapshot", status: "completed", items: [
+    ...Array.from({ length: 120 }, (_, i) => ({ type: "fileChange", id: String(i), status: "completed" })),
+    { type: "agentMessage", text: "done" },
+  ] }] });
+  expect(status("snapshot").executionEvidence.truncated).toBe(true);
+  expect(status("snapshot").executionEvidence.actions).toHaveLength(64);
+});
