@@ -1,0 +1,83 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, test } from "vitest";
+import { createMcpServer } from "../src/register.js";
+import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { DelegationRunDiscovery } from "../src/runner/runner-discovery.js";
+import { RootRegistry } from "../src/services/root-registry.js";
+import { toolContracts } from "../src/tools/contracts.js";
+import { createFakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
+
+test.for([
+  {
+    requested_runner: "codex_app_server",
+    options: { model: "fixture-model", reasoning_effort: "high", sandbox: "read-only", approval_policy: "on-request" }
+  },
+  {
+    requested_runner: "pi_rpc",
+    options: { provider: "fixture", model_id: "fixture-model", thinking_level: "low" }
+  }
+])("MCP queues a raw prompt with its scope and $requested_runner settings intact", { timeout: 30_000 }, async ({ requested_runner, options }, { onTestFinished }) => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "prompt-intake-")));
+  onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const root = join(dir, "repo");
+  await mkdir(root);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" });
+  git("init");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "--allow-empty", "-m", "initial");
+  const plane = await createFakeControlPlane({
+    directory: dir,
+    piProject: requested_runner === "pi_rpc" ? { id: "mock-pi", cwd: root } : undefined
+  });
+  const registry = await RootRegistry.fromConfig({
+    repos: [{
+      repo_id: "fixture", display_name: "Fixture", root, pi_project_id: "mock-pi",
+      writes: { enabled: true, allowed_globs: [".chatgpt/codex-runs/**"] }
+    }],
+    delegation_runner: { enabled: true, repos: ["fixture"], control_plane: { executable: plane.executablePath } }
+  });
+  const server = createMcpServer({ registry });
+  const client = new Client({ name: "prompt-intake-test", version: "1.0.0" });
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  onTestFinished(async () => { await client.close(); await server.close(); });
+  await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+  const { tools } = await client.listTools();
+  const input = {
+    repo_id: "fixture", prompt: "请检查项目结构并报告发现，不修改文件。",
+    authorization_scope: ["src/**"], runner: { mode: "queued", requested_runner, max_runtime_ms: 300_000, ...options }
+  };
+  const writeSchema = tools.find((tool) => tool.name === "repo_write_codex_task")!.inputSchema;
+  expect(writeSchema.properties).toHaveProperty("prompt");
+  expect(writeSchema.required).toEqual(["repo_id", "authorization_scope"]);
+  const preview = await client.callTool({ name: "repo_prepare_codex_task", arguments: input });
+  const prepared = toolContracts.repo_prepare_codex_task.output.parse(preview.structuredContent);
+  const response = await client.callTool({
+    name: "repo_write_codex_task", arguments: { ...input, run_id: prepared.run_id }
+  });
+  const written = toolContracts.repo_write_codex_task.output.parse(response.structuredContent);
+  expect(written).toMatchObject({ task_kind: "prompt", run_id: prepared.run_id, review_requirement: "technical_only" });
+  expect(await readFile(join(root, written.prompt_path), "utf8")).toContain(input.prompt);
+  expect(await plane.readLaunches()).toEqual([]);
+
+  const scan = await new DelegationRunDiscovery({ registry, repoIds: ["fixture"] }).scan();
+  const candidate = scan.repos[0]!.candidates[0]!;
+  expect(candidate).toMatchObject({
+    kind: "queued", runId: written.run_id,
+    run: { runner: input.runner, manifest: { task: input, authorization: { effective_scope: input.authorization_scope } } }
+  });
+  const consumer = new DelegationConsumer({
+    registry, controlPlane: { executablePath: plane.executablePath, callTimeoutMs: 10_000 }
+  });
+  onTestFinished(() => consumer.close());
+  await consumer.claim(candidate);
+  await consumer.submitClaimed(candidate);
+  const submit = (await plane.readCalls()).find(({ name }) => name === "codex_submit_task")!;
+  expect(submit.args).toMatchObject({
+    cwd: root, message: expect.stringContaining(written.prompt_path), ...options,
+    ...(requested_runner === "pi_rpc" ? { runner: "pi_rpc", timeout_seconds: 300 } : {})
+  });
+});
