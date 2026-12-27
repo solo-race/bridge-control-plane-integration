@@ -62,7 +62,7 @@ function legacyDelegationMigrationError(tool: ToolName, input: unknown): RepoRea
   if (legacyFields.length === 0) return undefined;
   return new RepoReaderError(
     "VALIDATION_ERROR",
-    "Codex Task v2 creation fields are no longer accepted. Use task_kind, assignment, outcome, kind-specific product/technical/security context, starting_points, authorization_scope, explicit exclusions, PACs, and TACs. Historical v1/v2 runs remain reviewable.",
+    "Codex Task v2 creation fields are no longer accepted. Use prompt, authorization_scope and runner, or a structured Delegation v3 task. Historical v1/v2 runs remain reviewable.",
     { diagnostics: { recovery_hint: `Remove legacy fields: ${legacyFields.join(", ")}` } }
   );
 }

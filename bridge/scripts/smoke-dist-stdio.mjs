@@ -7,7 +7,7 @@ import process from "node:process";
 import { URL } from "node:url";
 
 const PROTOCOL_VERSION = "2025-06-18";
-const STDIO_PROFILE_TOOL_COUNT = 29;
+const STDIO_PROFILE_TOOL_COUNT = 31;
 const RESPONSE_TIMEOUT_MS = 10_000;
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 

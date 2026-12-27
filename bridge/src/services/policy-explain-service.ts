@@ -93,11 +93,11 @@ export class PolicyExplainService {
     const matchedDefaultExcludes = matchingGlobs(path, [...DEFAULT_EXCLUDES]);
     if (matchedDefaultExcludes.length > 0) {
       return blocked("DEFAULT_EXCLUDE_BLOCKED", `${path} is blocked by default read excludes unless the relevant tool uses override_default_excludes.`, matchedDefaultExcludes, [
-        "Use override_default_excludes: true with repo_fetch_file, repo_preview_image, or repo_review_document.",
+        "Use override_default_excludes: true with repo_fetch_file, repo_download_file, repo_preview_image, or repo_review_document.",
         "Search, tree, and read_many respect default excludes by default."
       ]);
     }
-    return allowed("ALLOWED", `${path} can be read if it is a regular file that passes the selected tool's checks: UTF-8 text, PNG/JPEG, or PDF/DOCX/XLSX.`, [], []);
+    return allowed("ALLOWED", `${path} can be read if it is a regular file that passes the selected tool's checks: UTF-8 text, PNG/JPEG, PDF/DOCX/XLSX, or verified byte ranges via repo_download_file.`, [], []);
   }
 
   private explainWrite(path: string | undefined, pathError: RepoReaderError | undefined, policy: WritePolicy): Decision {
@@ -111,7 +111,7 @@ export class PolicyExplainService {
     }
     try {
       policy.assertAllowed({ path, bytes: 0, action: "write" });
-      return allowed("ALLOWED", `${path} is writable by repo_write_file/repo_write_changes when content also passes size and secret scans.`, matchingGlobs(path, policy.config.allowed_globs), []);
+      return allowed("ALLOWED", `${path} is writable by repo_write_file/repo_write_changes or repo_upload_file (outside delegation state) when content also passes size and secret scans.`, matchingGlobs(path, policy.config.allowed_globs), []);
     } catch (error) {
       const repoError = error instanceof RepoReaderError ? error : new RepoReaderError("INTERNAL_ERROR", "Unexpected policy error.");
       return blocked(repoError.code, repoError.message, matchingGlobs(path, policy.config.denied_globs), writeNotes(repoError.code));

@@ -96,6 +96,13 @@ function sanitizeDiagnostics(diagnostics: Record<string, unknown>): Record<strin
   copyShaDiagnostic(diagnostics, safe, "current_sha256");
   copyShaDiagnostic(diagnostics, safe, "expected_old_sha256");
   copySafeTextDiagnostic(diagnostics, safe, "recovery_hint");
+  const { reason, next_offset } = diagnostics;
+  if (typeof reason === "string" && ["FILE_CHANGED", "CHUNK_CHECKSUM_MISMATCH", "CHECKSUM_MISMATCH", "UPLOAD_OFFSET_MISMATCH"].includes(reason)) {
+    safe.reason = reason;
+    if (typeof next_offset === "number" && Number.isSafeInteger(next_offset) && next_offset >= 0) {
+      safe.next_offset = next_offset;
+    }
+  }
 
   return Object.keys(safe).length > 0 ? safe : undefined;
 }

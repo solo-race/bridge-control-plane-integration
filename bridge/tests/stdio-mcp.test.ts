@@ -203,13 +203,13 @@ describe("stdio MCP adapter", () => {
     expect(await git(remote, "for-each-ref", "refs/heads/cancelled")).toBe("");
   }, SPAWN_TIMEOUT_MS);
 
-  test("adds only the three delegation tools with --enable-delegation", async ({ onTestFinished }) => {
+  test("adds only the four delegation tools with --enable-delegation", async ({ onTestFinished }) => {
     const sandbox = await mkdtemp(join(tmpdir(), "gpt-repo-stdio-"));
     onTestFinished(() => rm(sandbox, { recursive: true, force: true }));
     const configPath = await writeConfig(sandbox, "config.json", []);
     const client = await connectStdioServer(configPath, "--enable-delegation");
     const { tools } = await client.listTools();
-    const delegation = ["repo_prepare_codex_task", "repo_write_codex_task", "repo_agent_runs"];
+    const delegation = ["repo_prepare_codex_task", "repo_write_codex_task", "repo_agent_runs", "repo_cancel_codex_task"];
     expect(tools.map((tool) => tool.name)).toEqual(
       toolRegistry.filter((tool) => tool.tier === "default" || delegation.includes(tool.name)).map((tool) => tool.name)
     );

@@ -1,6 +1,6 @@
 # Tools And Workflows
 
-GPT Repo MCP exposes 53 focused repository tools to ChatGPT. You normally do
+GPT Repo MCP exposes 56 focused repository tools to ChatGPT. You normally do
 not need to call them by name. Describe the outcome you want, and ChatGPT uses
 the connector's instructions and tool descriptions to choose an appropriate
 workflow.
@@ -72,13 +72,13 @@ automatic push, automatic deployment, blind force push, or branch deletion.
 | Goal | Tools | Count |
 | --- | --- | ---: |
 | Access and policy | Repository discovery and effective-policy explanation | 2 |
-| Understand and plan | Tree, search, reads, context, indexing, briefs, inventory, decisions, and planning | 13 |
-| Edit and continue | Direct writes, work sessions, handoffs, and latest-write evidence | 7 |
+| Understand and plan | Tree, search, reads, context, indexing, briefs, inventory, decisions, and planning | 14 |
+| Edit and continue | Direct writes, work sessions, handoffs, and latest-write evidence | 8 |
 | Validate and review | Approved checks, diagnosis, semantic review, ship review, and Git evidence | 8 |
 | Sync Git | Fetch, pull, or push one designated branch | 3 |
 | Complete or recover | Local Git completion, recovery, cleanup, and operation history | 8 |
 | Transactional patchsets | Prepare, apply, review, and roll back a bounded change set | 4 |
-| External-agent coordination | Prepare tasks, inspect results, answer questions, steer Codex or Pi, and record reviews | 8 |
+| External-agent coordination | Prepare tasks, inspect results, answer questions, steer or cancel Codex or Pi, and record reviews | 9 |
 
 ## Access And Policy
 
@@ -127,6 +127,15 @@ separate 1,000,000-byte scan budget; exceeding either limit returns a
 still require the bounded whole-file secret check. When a range ends before
 the whole file has been read, `sha256` is empty and `total_lines` is a lower
 bound, with a warning. Use a full-file read when you need the file hash.
+
+### `repo_download_file`
+
+**Read-only byte ranges.** Pass `repo_id` and `path` for the first chunk, or
+`max_bytes: 0` for metadata. Decode `data_base64` at `offset`, check
+`chunk_sha256`, then request `offset: next_offset` with the first response's
+`sha256` as `expected_sha256`. Stop at `complete: true` and verify the full
+size and SHA-256. Restart if the source changes. This is independent of
+delegation; it supports binary files and does not redact or return secret matches.
 
 ### `repo_preview_image`
 
@@ -201,6 +210,23 @@ including relevant files, ordered steps, test strategy, and open questions. It
 does not edit files or make the plan authoritative.
 
 ## Edit And Continue
+
+### `repo_upload_file`
+
+**Policy-controlled binary write.** Send `repo_id`, `path`, full decoded
+`size_bytes` and lowercase hex `sha256` on each call. To replace existing bytes,
+also supply `expected_old_sha256`; use `create_dirs: true` for missing parents.
+Add `offset`, `data_base64` and optionally `chunk_sha256` per chunk. Start at
+zero, follow `next_offset`, and omit chunk fields to query progress after
+interruption. Retrying identical bytes is safe. Use `abort: true` to discard
+a partial upload. Only a complete verified file is published.
+
+Both directions allow up to 64 KiB per decoded chunk and 32 MiB per file.
+Read limits can further constrain a chunk. The **entire** upload must fit
+`writes.max_bytes_per_write` (default 1 MiB). Up to 16 unfinished uploads
+per repository use private OS temporary storage outside exposed roots;
+inactive partials expire after 24 hours. Use authorized regular files, not
+links, Git internals or nested repositories. Uploads cannot change run state.
 
 ### `repo_write_file`
 
@@ -430,13 +456,27 @@ and lifecycle.
 
 ### `repo_prepare_codex_task`
 
-**Read-only preview.** Validates a bounded external-agent task, authorization
-scope, preservation rules, exclusions, acceptance criteria, and approved
-validation before writing any artifact.
+**Read-only preview.** Supply an original `prompt` (up to 32,000 characters)
+and an explicit `authorization_scope`. Use the same input for the write tool;
+preview is optional. Structured tasks are still supported. Product contracts and
+product or technical acceptance criteria are not needed to delegate a prompt.
 
-Delegation v3 limits `assignment` to 4,000 characters and
-`relevant_context` to 2,000. Reference long specifications by repository
-path rather than pasting them into the task.
+```json
+{
+  "repo_id": "demo",
+  "prompt": "Fix the empty-state label and report what you tested.",
+  "authorization_scope": ["src/**", "tests/**"],
+  "runner": {
+    "mode": "queued", "requested_runner": "codex_app_server",
+    "model": "configured-model", "reasoning_effort": "high",
+    "max_runtime_ms": 3600000, "sandbox": "workspace-write",
+    "approval_policy": "on-request"
+  }
+}
+```
+
+Use an available model or omit the model override. Scope, runner allowlists,
+sandbox, approval settings, secrets and repository policy remain in effect.
 
 ### `repo_write_codex_task`
 
@@ -466,10 +506,14 @@ options before setting them.
 ### `repo_agent_runs`
 
 **Read-only.** Lists bounded run state or reads one selected run with sanitized
-events and current structured questions. For a bound Codex run, the optional
-`control_plane_status` is the last recorded upstream operation status.
-`effective_status` still reports the bridge's local lifecycle and verification;
-an upstream status update alone does not advance the local lifecycle revision.
+events and current structured questions. `effective_status` describes the local
+lifecycle; `control_plane_status` is history, **not** proof of live work.
+Use `control_plane.activity` and its `executionObservation`,
+`reconciliationState` and `interruptState` to distinguish waiting for a model,
+tool execution, approval, process exit, communication failure and unknown
+outcome. A stale observation cannot establish live activity.
+`runtime.active_runtime_ms` records active budget time, not liveness; terminal
+totals no longer advance.
 When a local runner daemon publishes
 supervisor evidence for the repository, the same response reports its readiness,
 liveness, upstream worker status, heartbeat, last scan, and active run. It does
@@ -481,6 +525,14 @@ environment values, or the daemon's publisher identity.
 **Writes a bounded local reply artifact.** Answers the exact current structured
 questions for an external run. It cannot change scope, supply commands, select
 models, or resume the external process.
+
+### `repo_cancel_codex_task`
+
+Request cancellation by `repo_id` and `run_id`. The same binding and intent
+as the operator CLI are used. The runner owning the lease interrupts the bound
+Plane operation; `requested` does **not** mean stopped. Check `repo_agent_runs`
+for confirmation. `not_submitted` does not remove an unclaimed queue entry.
+Callers cannot choose a process or Plane operation ID.
 
 ### `repo_steer_codex_turn`
 

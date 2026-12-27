@@ -6,7 +6,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { createMcpServer } from "../src/register.js";
-import { cancelCodexRun } from "../src/runner/cancel-codex-run.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { DelegationRunDiscovery } from "../src/runner/runner-discovery.js";
 import { RootRegistry } from "../src/services/root-registry.js";
@@ -83,7 +82,15 @@ test.for([
     ...(requested_runner === "pi_rpc" ? { runner: "pi_rpc", timeout_seconds: 300 } : {})
   });
 
-  const cancel = () => cancelCodexRun(registry, { repo_id: input.repo_id, run_id: written.run_id });
+  const cancel = async () => {
+    const result = await client.callTool({
+      name: "repo_cancel_codex_task", arguments: { repo_id: input.repo_id, run_id: written.run_id }
+    });
+    return toolContracts.repo_cancel_codex_task.output.parse(result.structuredContent);
+  };
+  expect((await client.callTool({
+    name: "repo_cancel_codex_task", arguments: { repo_id: input.repo_id, run_id: written.run_id, operation_id: "other" }
+  })).isError).toBe(true);
   const receipt = await cancel();
   expect(receipt).toMatchObject({ status: "running", cancel_state: "requested", lease: "live" });
   expect(await cancel()).toEqual(receipt);

@@ -128,7 +128,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": true,
             },
-            "description": "Use this when repository access is blocked or policy capabilities are unclear. It explains effective read, write, cleanup, validation, and Git-operation policy without mutation.",
+            "description": "Use this when checking effective read, write, cleanup, validation and Git policies.",
             "inputKeys": [
               "operation",
               "path",
@@ -179,7 +179,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": true,
             },
-            "description": "Use this when inspecting receipt history. Prefer repo_last_write for the latest write.",
+            "description": "Use this when inspecting receipt history. Use repo_last_write for the latest.",
             "inputKeys": [
               "after_operation_id",
               "cursor",
@@ -283,6 +283,72 @@ describe("MCP contract", () => {
               "warnings",
             ],
             "title": "Fetch one file",
+          },
+          {
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true,
+            },
+            "description": "Use this when reading exact bytes. Resume with next_offset and expected_sha256.",
+            "inputKeys": [
+              "expected_sha256",
+              "max_bytes",
+              "offset",
+              "override_default_excludes",
+              "path",
+              "repo_id",
+            ],
+            "name": "repo_download_file",
+            "outputKeys": [
+              "chunk_sha256",
+              "complete",
+              "data_base64",
+              "next_offset",
+              "offset",
+              "ok",
+              "path",
+              "sha256",
+              "size_bytes",
+              "warnings",
+            ],
+            "title": "Download a verified file chunk",
+          },
+          {
+            "annotations": {
+              "destructiveHint": true,
+              "idempotentHint": false,
+              "openWorldHint": false,
+              "readOnlyHint": false,
+            },
+            "description": "Use this when uploading base64 chunks. Repeat size and SHA-256 without data to resume.",
+            "inputKeys": [
+              "abort",
+              "chunk_sha256",
+              "create_dirs",
+              "data_base64",
+              "expected_old_sha256",
+              "offset",
+              "path",
+              "repo_id",
+              "sha256",
+              "size_bytes",
+            ],
+            "name": "repo_upload_file",
+            "outputKeys": [
+              "aborted",
+              "changed",
+              "complete",
+              "created",
+              "next_offset",
+              "ok",
+              "path",
+              "sha256",
+              "size_bytes",
+              "warnings",
+            ],
+            "title": "Upload a verified file chunk",
           },
           {
             "annotations": {
@@ -1047,7 +1113,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": true,
             },
-            "description": "Use this when previewing a product-grounded Delegation v3 task before writing it. Use complete review-provided payloads for lineage children.",
+            "description": "Use this when previewing a scoped prompt or structured Delegation v3 task before writing it.",
             "inputKeys": [
               "assignment",
               "authorization_scope",
@@ -1058,6 +1124,7 @@ describe("MCP contract", () => {
               "must_preserve",
               "outcome",
               "product_alignment",
+              "prompt",
               "relevant_context",
               "repo_id",
               "run_id",
@@ -1096,7 +1163,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": false,
             },
-            "description": "Use this when the user explicitly requests durable Codex or implementation-agent delegation. It writes bound Delegation v3 artifacts but never starts a runner, commits, or pushes.",
+            "description": "Use this when asked for durable Codex or Pi delegation. Supply prompt, authorization_scope and runner. No runner starts here.",
             "inputKeys": [
               "assignment",
               "authorization_scope",
@@ -1108,6 +1175,7 @@ describe("MCP contract", () => {
               "must_preserve",
               "outcome",
               "product_alignment",
+              "prompt",
               "reason",
               "relevant_context",
               "repo_id",
@@ -1150,7 +1218,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": true,
             },
-            "description": "Use this when inspecting agent lifecycle, runtime, questions, events, drift, or checkpoint state. It is read-only and never selects work.",
+            "description": "Use this when checking live activity, stale observations, runtime, questions or results.",
             "inputKeys": [
               "cursor",
               "events_after",
@@ -1188,7 +1256,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": false,
             },
-            "description": "Use this when answering the exact current structured questions for an awaiting-input run. It rejects stale or incomplete replies and only writes the reply artifact.",
+            "description": "Use this when answering current structured questions. Replies must be complete.",
             "inputKeys": [
               "answers",
               "expected_question_sha256",
@@ -1234,12 +1302,37 @@ describe("MCP contract", () => {
           },
           {
             "annotations": {
+              "destructiveHint": true,
+              "idempotentHint": false,
+              "openWorldHint": false,
+              "readOnlyHint": false,
+            },
+            "description": "Use this when asked to cancel a bound run. Confirm the outcome via repo_agent_runs.",
+            "inputKeys": [
+              "repo_id",
+              "run_id",
+            ],
+            "name": "repo_cancel_codex_task",
+            "outputKeys": [
+              "cancel_state",
+              "lease",
+              "ok",
+              "reason",
+              "repo_id",
+              "requested_at",
+              "run_id",
+              "status",
+            ],
+            "title": "Request cancellation of a bound run",
+          },
+          {
+            "annotations": {
               "destructiveHint": false,
               "idempotentHint": true,
               "openWorldHint": false,
               "readOnlyHint": true,
             },
-            "description": "Use this when an implementation agent has finished. It validates bound result, scope, Git state, TAC/PAC evidence, technical readiness, and product-review requirements without self-approving product claims.",
+            "description": "Use this when reviewing execution evidence, scope, Git changes and any requested criteria. Not acceptance.",
             "inputKeys": [
               "max_files",
               "repo_id",
@@ -1280,7 +1373,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": false,
             },
-            "description": "Use this when recording the state-bound qualitative review returned by repo_codex_review. It validates the exact state and writes review evidence without staging or committing.",
+            "description": "Use this when recording the state-bound verdict from repo_codex_review. Never commits.",
             "inputKeys": [
               "dry_run",
               "evidence",
@@ -1319,7 +1412,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": false,
             },
-            "description": "Use this when the owner explicitly approves integrating multiple currently attested Delegation v3 runs in one worktree, and only for that integration case. It requires exact run, HEAD, pathset, validation, product-verdict, semantic, scope, and content state, then writes an opaque pathset for one atomic local commit; it is not a force or skip-review path.",
+            "description": "Use this when the owner approves integrating multiple attested runs in one worktree. Verifies exact HEAD, paths, scope, validation and verdicts before issuing a local commit pathset.",
             "inputKeys": [
               "commit_message",
               "dry_run",
@@ -1814,6 +1907,41 @@ describe("MCP contract", () => {
         next_tool_payloads: {},
         warnings: ["NO_LAST_WRITE_RECEIPT"]
       });
+    } finally {
+      await close();
+    }
+  });
+
+  test("transfers exact binary ranges and resumes interrupted uploads without a task", async () => {
+    const { client, close } = await connectFixtureServer();
+    try {
+      await client.listTools();
+      const file = { repo_id: "fixture", path: "docs/example.bin" };
+      const bytes = Buffer.from([0, 255, 10, 128, 1, 2, 3, 4]);
+      const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+      const id = { ...file, size_bytes: bytes.length, sha256: digest(bytes) };
+      const upload = (args: Record<string, unknown>) =>
+        client.callTool({ name: "repo_upload_file", arguments: { ...id, ...args } });
+      const download = (args: Record<string, unknown>) =>
+        client.callTool({ name: "repo_download_file", arguments: { ...file, ...args } });
+      const first = bytes.subarray(0, 4);
+      const rest = bytes.subarray(4);
+      const partial = await upload({ offset: 0, data_base64: first.toString("base64"), chunk_sha256: digest(first) });
+      expect(partial.structuredContent).toMatchObject({ next_offset: 4, complete: false, changed: false });
+      expect(JSON.stringify(partial)).not.toContain(first.toString("base64"));
+      expect((await download({})).isError).toBe(true);
+      expect(await upload({ offset: 5, data_base64: "AQ==" })).toMatchObject({
+        isError: true, structuredContent: { error: { diagnostics: { reason: "UPLOAD_OFFSET_MISMATCH", next_offset: 4 } } }
+      });
+      expect((await upload({})).structuredContent).toMatchObject({ next_offset: 4, complete: false });
+      expect((await upload({ offset: 4, data_base64: rest.toString("base64") })).structuredContent)
+        .toMatchObject({ next_offset: 8, complete: true, created: true, sha256: id.sha256 });
+      expect((await download({ max_bytes: 4 })).structuredContent)
+        .toMatchObject({ next_offset: 4, data_base64: first.toString("base64"), chunk_sha256: digest(first), sha256: id.sha256 });
+      expect((await download({ offset: 4, expected_sha256: id.sha256 })).structuredContent)
+        .toMatchObject({ next_offset: 8, complete: true, chunk_sha256: digest(rest), data_base64: rest.toString("base64") });
+      expect((await download({ offset: 4 })).isError).toBe(true);
+      expect((await upload({ path: "forbidden.bin", offset: 0, data_base64: bytes.toString("base64") })).isError).toBe(true);
     } finally {
       await close();
     }

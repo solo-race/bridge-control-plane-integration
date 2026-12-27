@@ -5,6 +5,7 @@ import { ChangePlanInputSchema, ChangePlanResultSchema } from "../contracts/chan
 import { CodeIndexInputSchema, CodeIndexResultSchema } from "../contracts/code-index.contract.js";
 import { CleanupPathsInputSchema, CleanupPathsResultSchema } from "../contracts/cleanup.contract.js";
 import { CodexReviewInputSchema, CodexReviewResultSchema } from "../contracts/codex-task.contract.js";
+import { CodexCancelInputSchema, CodexCancelResultSchema } from "../contracts/codex-cancel.contract.js";
 import { CodexSteerInputSchema, CodexSteerResultSchema } from "../contracts/codex-steer.contract.js";
 import { CodexReviewWriteInputSchema, CodexReviewWriteResultSchema } from "../contracts/codex-review-attestation.contract.js";
 import {
@@ -16,6 +17,7 @@ import {
 import { ContextMapInputSchema, ContextMapResultSchema } from "../contracts/context-map.contract.js";
 import { DecisionLogInputSchema, DecisionLogResultSchema } from "../contracts/decision.contract.js";
 import { DocumentReviewInputSchema, DocumentReviewResultSchema } from "../contracts/document-review.contract.js";
+import { DownloadFileInputSchema, DownloadFileResultSchema, UploadFileInputSchema, UploadFileResultSchema } from "../contracts/file-transfer.contract.js";
 import { FetchFileInputSchema, FileContentSchema, ReadManyInputSchema, ReadManyResultSchema } from "../contracts/file.contract.js";
 import { FailureDiagnoseInputSchema, FailureDiagnoseResultSchema } from "../contracts/failure-diagnose.contract.js";
 import { GitCommitInputSchema, GitCommitResultSchema, GitRecoverInputSchema, GitRecoverResultSchema, GitRestorePathsInputSchema, GitRestorePathsResultSchema, GitStageCommitInputSchema, GitStageCommitResultSchema, GitStageInputSchema, GitStageResultSchema, GitUnstageInputSchema, GitUnstageResultSchema } from "../contracts/git-operations.contract.js";
@@ -74,6 +76,14 @@ export const toolContracts = {
   repo_fetch_file: {
     input: FetchFileInputSchema,
     output: FileContentSchema
+  },
+  repo_download_file: {
+    input: DownloadFileInputSchema,
+    output: DownloadFileResultSchema
+  },
+  repo_upload_file: {
+    input: UploadFileInputSchema,
+    output: UploadFileResultSchema
   },
   repo_preview_image: {
     input: ImagePreviewInputSchema,
@@ -202,6 +212,10 @@ export const toolContracts = {
   repo_steer_codex_turn: {
     input: CodexSteerInputSchema,
     output: CodexSteerResultSchema
+  },
+  repo_cancel_codex_task: {
+    input: CodexCancelInputSchema,
+    output: CodexCancelResultSchema
   },
   repo_codex_review: {
     input: CodexReviewInputSchema,
