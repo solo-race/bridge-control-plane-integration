@@ -102,14 +102,13 @@ describe("runProcessWithTail", () => {
     expect(result.stderr_tail).toMatch(/ENOENT|not found/i);
   });
 
+  // Install the signal handlers before the short timeout: starting a Node
+  // runtime can itself take longer than 100 ms on a busy host.
   test.skipIf(windowsSignalSemantics)("allows a process to exit during the SIGTERM grace period", async () => {
     const result = await runProcessWithTail({
       ...baseInput,
-      executable: process.execPath,
-      args: [
-        "-e",
-        "process.on('SIGTERM', () => { process.stderr.write('terminated'); process.exit(0); }); process.stdout.write('ready'); setInterval(() => {}, 1000);"
-      ],
+      executable: "/bin/sh",
+      args: ["-c", "trap 'printf terminated >&2; exit 0' TERM; printf ready; sleep 2"],
       timeout_ms: 100
     });
 
@@ -122,11 +121,8 @@ describe("runProcessWithTail", () => {
   test.skipIf(windowsSignalSemantics)("escalates to a forced kill when SIGTERM is ignored", async () => {
     const result = await runProcessWithTail({
       ...baseInput,
-      executable: process.execPath,
-      args: [
-        "-e",
-        "process.on('SIGTERM', () => {}); process.stdout.write('ready'); setTimeout(() => process.exit(0), 1200);"
-      ],
+      executable: "/bin/sh",
+      args: ["-c", "trap '' TERM; printf ready; exec sleep 2"],
       timeout_ms: 100
     });
 
@@ -137,20 +133,11 @@ describe("runProcessWithTail", () => {
   }, 3_000);
 
   test.skipIf(windowsSignalSemantics)("forces an inherited child-process tree to release captured pipes", async () => {
-    const grandchildScript =
-      "process.on('SIGTERM', () => {}); setTimeout(() => process.exit(0), 1200);";
-    const parentScript = [
-      "const { spawn } = require('node:child_process');",
-      `spawn(${JSON.stringify(process.execPath)}, ['-e', ${JSON.stringify(grandchildScript)}], { stdio: 'inherit' });`,
-      "process.on('SIGTERM', () => {});",
-      "process.stdout.write('tree-ready');",
-      "setTimeout(() => process.exit(0), 1200);"
-    ].join(" ");
-
     const result = await runProcessWithTail({
       ...baseInput,
-      executable: process.execPath,
-      args: ["-e", parentScript],
+      executable: "/bin/sh",
+      // The grandchild inherits both pipes and the ignored signal.
+      args: ["-c", "trap '' TERM; (printf tree-ready; exec sleep 2) & wait"],
       timeout_ms: 100
     });
 
