@@ -1,5 +1,8 @@
+import { getEventListeners } from "node:events";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { runProcessWithTail } from "../src/services/process-exec.js";
 
 const baseInput = {
@@ -14,8 +17,10 @@ const windowsSignalSemantics = process.platform === "win32";
 
 describe("runProcessWithTail", () => {
   test("captures bounded output from a normal exit", async () => {
+    const { signal } = new AbortController();
     const result = await runProcessWithTail({
       ...baseInput,
+      signal,
       executable: process.execPath,
       args: ["-e", "process.stdout.write('before-after'); process.stderr.write('warning');"],
       timeout_ms: 2_000,
@@ -28,6 +33,60 @@ describe("runProcessWithTail", () => {
       stdout_tail: "after",
       stderr_tail: "rning"
     });
+    expect(getEventListeners(signal, "abort")).toHaveLength(0);
+  });
+
+  test("rejects a pre-aborted request before spawning", async () => {
+    const signal = AbortSignal.abort();
+    await expect(runProcessWithTail({
+      ...baseInput,
+      signal,
+      executable: process.execPath,
+      // Node would throw ERR_INVALID_ARG_VALUE if this reached spawn.
+      args: ["\0"],
+      timeout_ms: 2_000
+    })).rejects.toMatchObject({ name: "AbortError" });
+    expect(getEventListeners(signal, "abort")).toHaveLength(0);
+  });
+
+  test("stops a running process tree before rejecting with the cancellation reason", async ({ onTestFinished }) => {
+    const cwd = await mkdtemp(join(tmpdir(), "bridge-abort-"));
+    const controller = new AbortController();
+    const grandchild = [
+      "const fs = require('node:fs');",
+      "process.on('SIGTERM', () => { fs.writeFileSync('stopped', 'yes'); process.exit(0); });",
+      "fs.writeFileSync('ready', String(process.ppid));",
+      "setTimeout(() => process.exit(0), 5000);"
+    ].join(" ");
+    const parent = [
+      "process.on('SIGTERM', () => {});",
+      `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(grandchild)}], { stdio: 'inherit' });`,
+      "setTimeout(() => process.exit(0), 5000);"
+    ].join(" ");
+    const running = runProcessWithTail({
+      ...baseInput,
+      cwd,
+      signal: controller.signal,
+      executable: process.execPath,
+      args: ["-e", parent],
+      timeout_ms: 3_000
+    });
+    onTestFinished(async () => {
+      controller.abort();
+      await running.catch(() => {});
+      await rm(cwd, { recursive: true, force: true });
+    });
+    const pid = await vi.waitFor(async () => {
+      const value = await readFile(join(cwd, "ready"), "utf8");
+      expect(value).toMatch(/^\d+$/);
+      return Number(value);
+    }, { timeout: 2_000 });
+    const reason = new Error("Request cancelled");
+    controller.abort(reason);
+    await expect(running).rejects.toBe(reason);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+    expect(() => process.kill(pid, 0)).toThrow();
+    if (!windowsSignalSemantics) expect(await readFile(join(cwd, "stopped"), "utf8")).toBe("yes");
   });
 
   test("returns spawn failures without waiting for the timeout", async () => {

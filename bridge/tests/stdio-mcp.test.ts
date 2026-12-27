@@ -2,10 +2,10 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, onTestFinished, test, vi } from "vitest";
 import { EXIT_SERVER_ERROR } from "../src/cli/stdio-mcp.js";
 import { STDIO_SERVER_INSTRUCTIONS } from "../src/instructions.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
@@ -125,24 +125,9 @@ describe("stdio MCP adapter", () => {
     expect(file.text).not.toContain("Decoy repository");
   }, SPAWN_TIMEOUT_MS);
 
-  test("ships explicit Git actions on the default profile without an extra authorization step", async ({ onTestFinished }) => {
-    const sandbox = await mkdtemp(join(tmpdir(), "gpt-repo-stdio-git-"));
-    onTestFinished(async () => {
-      vi.unstubAllEnvs();
-      await rm(sandbox, { recursive: true, force: true, maxRetries: 3 });
-    });
-    vi.stubEnv("HOME", sandbox);
-    vi.stubEnv("XDG_CONFIG_HOME", sandbox);
-    const { root, remote, base, advanceRemote } = await createGitRemoteFixture(sandbox);
+  test("ships explicit Git actions on the default profile without an extra authorization step", async () => {
+    const { client, root, remote, base, advanceRemote } = await connectGitFixture();
     const next = await advanceRemote();
-    const configPath = await writeConfig(sandbox, "config.json", [
-      {
-        repo_id: "ship", display_name: "Ship", root, writes: { enabled: true },
-        operations: { enabled: true, git_stage_enabled: true, git_commit_enabled: true, cleanup_enabled: true, validation_enabled: false }
-      },
-      { repo_id: "write", display_name: "Write", root: join(sandbox, "peer"), writes: { enabled: true } }
-    ]);
-    const client = await connectStdioServer(configPath);
     // Discovery makes the SDK validate structuredContent even on tool errors.
     await client.listTools();
     const call = (name: string, args: Record<string, unknown> = {}) =>
@@ -192,6 +177,30 @@ describe("stdio MCP adapter", () => {
       isError: true, structuredContent: { ok: false, error: { code: "GIT_MERGE_CONFLICT" } }
     });
     expect(await git(root, "status", "--porcelain")).toBe("UU tracked.txt");
+  }, SPAWN_TIMEOUT_MS);
+
+  test.skipIf(process.platform === "win32")("cancels a Git push during a local pre-push hook", async () => {
+    const { client, root, remote } = await connectGitFixture();
+    const gitDir = join(root, ".git");
+    // Wait for Git itself to exit, not just for the client to stop waiting.
+    await writeFile(join(gitDir, "hooks", "pre-push"), [
+      "#!/bin/sh",
+      "echo $PPID > .git/push-pid",
+      "sleep 10"
+    ].join("\n"), { mode: 0o755 });
+    const controller = new AbortController();
+    const push = client.callTool({
+      name: "repo_git_push", arguments: { repo_id: "ship", branch: "cancelled" }
+    }, undefined, { signal: controller.signal });
+    const pid = await vi.waitFor(async () => {
+      const value = await readFile(join(gitDir, "push-pid"), "utf8");
+      expect(value).toMatch(/^\d+\s*$/);
+      return Number(value);
+    }, { timeout: 5_000 });
+    controller.abort();
+    await expect(push).rejects.toThrow(/abort/i);
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5_000 });
+    expect(await git(remote, "for-each-ref", "refs/heads/cancelled")).toBe("");
   }, SPAWN_TIMEOUT_MS);
 
   test("adds only the three delegation tools with --enable-delegation", async ({ onTestFinished }) => {
@@ -442,6 +451,26 @@ describe("stdio MCP adapter", () => {
     }
   }, SPAWN_TIMEOUT_MS);
 });
+
+async function connectGitFixture() {
+  const sandbox = await mkdtemp(join(tmpdir(), "gpt-repo-stdio-git-"));
+  onTestFinished(async () => {
+    vi.unstubAllEnvs();
+    await rm(sandbox, { recursive: true, force: true, maxRetries: 3 });
+  });
+  vi.stubEnv("HOME", sandbox);
+  vi.stubEnv("XDG_CONFIG_HOME", sandbox);
+  const { root, remote, base, advanceRemote } = await createGitRemoteFixture(sandbox);
+  const configPath = await writeConfig(sandbox, "config.json", [
+    {
+      repo_id: "ship", display_name: "Ship", root, writes: { enabled: true },
+      operations: { enabled: true, git_stage_enabled: true, git_commit_enabled: true, cleanup_enabled: true, validation_enabled: false }
+    },
+    { repo_id: "write", display_name: "Write", root: join(sandbox, "peer"), writes: { enabled: true } }
+  ]);
+  const client = await connectStdioServer(configPath);
+  return { client, root, remote, base, advanceRemote };
+}
 
 async function connectStdioServer(configPath: string, ...args: string[]): Promise<Client> {
   const transport = new StdioClientTransport({

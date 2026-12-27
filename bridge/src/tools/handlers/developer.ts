@@ -182,23 +182,23 @@ export const gitStatusHandler: ToolHandler = async (input, context) => safeTool<
   return createSuccessEnvelope(result, result.clean ? "Repository is clean." : `Repository has ${result.files.length} changed files.`);
 });
 
-export const gitFetchHandler: ToolHandler = async (input, context) => safeTool<GitFetchInput>("repo_git_fetch", input, async (args) => {
+export const gitFetchHandler: ToolHandler = async (input, context, signal) => safeTool<GitFetchInput>("repo_git_fetch", input, async (args) => {
   const repo = context.registry.get(args.repo_id);
-  const result = await new GitRemoteService(repo.root, new OperationsPolicy(repo.operations)).fetch(args);
+  const result = await new GitRemoteService(repo.root, new OperationsPolicy(repo.operations), signal).fetch(args);
   audit({ tool: "repo_git_fetch", repo_id: args.repo_id });
   return createSuccessEnvelope(result, result.branch ? `Fetched ${result.remote}/${result.branch} at ${result.fetched_sha}.` : `Fetched branches from ${result.remote}.`);
 });
 
-export const gitPullHandler: ToolHandler = async (input, context) => safeTool<GitPullInput>("repo_git_pull", input, async (args) => {
+export const gitPullHandler: ToolHandler = async (input, context, signal) => safeTool<GitPullInput>("repo_git_pull", input, async (args) => {
   const repo = context.registry.get(args.repo_id);
-  const result = await new GitRemoteService(repo.root, new OperationsPolicy(repo.operations)).pull(args);
+  const result = await new GitRemoteService(repo.root, new OperationsPolicy(repo.operations), signal).pull(args);
   audit({ tool: "repo_git_pull", repo_id: args.repo_id });
   return createSuccessEnvelope(result, `Pulled ${result.remote}/${result.branch} into ${result.local_branch} (${result.strategy}). HEAD: ${result.head_after}.`);
 });
 
-export const gitPushHandler: ToolHandler = async (input, context) => safeTool<GitPushInput>("repo_git_push", input, async (args) => {
+export const gitPushHandler: ToolHandler = async (input, context, signal) => safeTool<GitPushInput>("repo_git_push", input, async (args) => {
   const repo = context.registry.get(args.repo_id);
-  const result = await new GitRemoteService(repo.root, new OperationsPolicy(repo.operations)).push(args);
+  const result = await new GitRemoteService(repo.root, new OperationsPolicy(repo.operations), signal).push(args);
   audit({ tool: "repo_git_push", repo_id: args.repo_id, counts: { force_with_lease: Number(result.force_with_lease) } });
   return createSuccessEnvelope(result, `Pushed ${result.head_sha} to ${result.remote}/${result.branch}${result.force_with_lease ? " with lease" : ""}.`);
 });

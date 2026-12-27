@@ -40,11 +40,14 @@ function registrationConfig(tool: ToolDefinition) {
 
 const catalogConfigs = new Map(toolRegistry.map((tool) => [tool, registrationConfig(tool)]));
 
+// SDK 1.x passes the signal directly; the stateless SDK uses its request context.
+type ToolRequest = { signal: AbortSignal } | { mcpReq: { signal: AbortSignal } };
+
 type CatalogToolRegistrar = {
   registerTool(
     name: string,
     config: ReturnType<typeof registrationConfig>,
-    handler: (args: unknown) => ReturnType<ToolDefinition["handler"]>
+    handler: (args: unknown, request: ToolRequest) => ReturnType<ToolDefinition["handler"]>
   ): unknown;
 };
 
@@ -54,6 +57,7 @@ export function registerMcpTools(
   tools: readonly ToolDefinition[] = toolRegistry
 ): void {
   for (const tool of tools) {
-    server.registerTool(tool.name, catalogConfigs.get(tool) ?? registrationConfig(tool), (args) => tool.handler(args, context));
+    server.registerTool(tool.name, catalogConfigs.get(tool) ?? registrationConfig(tool), (args, request) =>
+      tool.handler(args, context, "mcpReq" in request ? request.mcpReq.signal : request.signal));
   }
 }

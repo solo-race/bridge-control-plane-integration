@@ -28,7 +28,11 @@ function pathsOverlap(left: Set<string>, right: Set<string>): boolean {
 }
 
 export class GitRemoteService {
-  constructor(private readonly root: string, private readonly policy: OperationsPolicy) {}
+  constructor(
+    private readonly root: string,
+    private readonly policy: OperationsPolicy,
+    private readonly signal?: AbortSignal
+  ) {}
 
   async fetch(input: GitFetchInput): Promise<GitFetchResult> {
     const { remote = "origin", branch } = GitFetchInputSchema.parse(input);
@@ -63,6 +67,7 @@ export class GitRemoteService {
         "-m", `Merge remote-tracking branch '${remote}/${branch}'`, "--", fetched_sha
       ], args.ff_only ? "Git could not fast-forward the current branch." : "Git merge failed. Inspect local Git status before retrying.");
     } catch (error) {
+      if (this.signal?.aborted) throw error;
       if (await this.git(["ls-files", "--unmerged", "-z"])) {
         throw new RepoReaderError("GIT_MERGE_CONFLICT", "Pull stopped at merge conflicts. Resolve or abort the merge locally.");
       }
@@ -213,7 +218,12 @@ export class GitRemoteService {
       }
     }
     const result = await runProcessWithTail({
-      executable: "git", args, cwd: this.root, env, timeout_ms: 120_000, tail_bytes: options.tailBytes ?? TAIL_BYTES
+      executable: "git", args, cwd: this.root, env, signal: this.signal, timeout_ms: 120_000,
+      tail_bytes: options.tailBytes ?? TAIL_BYTES
+    }).catch(() => {
+      throw new RepoReaderError("GIT_ERROR", this.signal?.aborted
+        ? "Git action cancelled. Check local and remote state before retrying."
+        : failure);
     });
     // Git and its helpers can include credential-bearing URLs in either stream.
     if (result.timed_out) throw new RepoReaderError("GIT_ERROR", "Git timed out. Check repository state before retrying.");
