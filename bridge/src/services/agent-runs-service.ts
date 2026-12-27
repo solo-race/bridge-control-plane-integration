@@ -9,13 +9,12 @@ import { DelegationRunStore, runPaths, type DelegationRunRecord } from "../deleg
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { CancelIntentStore, MAX_INTERRUPT_ATTEMPTS, type CancelIntentRecord } from "../delegation/cancel-intent-store.js";
 import { DelegationInteractionStore } from "../delegation/interaction-store.js";
-import {
-  AgentRunsInputSchema,
-  type AgentRunDetail,
-  type AgentRunEffectiveStatus,
-  type AgentRunSummary,
-  type AgentRunsInput,
-  type AgentRunsResult
+import type {
+  AgentRunDetail,
+  AgentRunEffectiveStatus,
+  AgentRunSummary,
+  AgentRunsInput,
+  AgentRunsResult
 } from "../contracts/agent-runs.contract.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
@@ -39,7 +38,9 @@ import { DelegationDriftService } from "./delegation-drift-service.js";
 const DEFAULT_PAGE_SIZE = 20;
 const DEFAULT_MAX_EVENTS = 25;
 const MAX_DISCOVERED_RUNS = 1_000;
+const REVISION_BATCH_SIZE = 32;
 
+type RunRevision = Pick<AgentRunSummary, "run_id" | "revision">;
 type LoadedSummary = { summary: AgentRunSummary; status?: AgentRunnerStatus; record: DelegationRunRecord };
 
 type AgentRunsRuntimeOptions = AgentRunRuntimeReaderOptions & {
@@ -75,8 +76,7 @@ export class AgentRunsService {
     this.sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
   }
 
-  async read(rawInput: AgentRunsInput): Promise<AgentRunsResult> {
-    const input = AgentRunsInputSchema.parse(rawInput);
+  async read(input: AgentRunsInput): Promise<AgentRunsResult> {
     await this.waitForRevision(input);
     const supervisor = await this.readSupervisor();
     return input.run_id ? this.detail(input, supervisor) : this.list(input, supervisor);
@@ -96,12 +96,12 @@ export class AgentRunsService {
     }
 
     const warnings: string[] = [];
-    const discovered = (await this.store.discoverRunIds()).sort((left, right) => right.localeCompare(left));
-    const runIds = discovered.slice(0, MAX_DISCOVERED_RUNS);
+    const discovered = await this.store.discoverRunIds();
+    const runIds = discovered.slice(-MAX_DISCOVERED_RUNS).reverse();
     if (discovered.length > runIds.length) warnings.push("AGENT_RUN_DISCOVERY_TRUNCATED");
 
     const loaded: LoadedSummary[] = [];
-    const revisions: Pick<AgentRunSummary, "run_id" | "revision">[] = [];
+    const revisions: RunRevision[] = [];
     for (const runId of runIds) {
       try {
         const run = await this.loadSummary(input.repo_id, runId);
@@ -229,14 +229,17 @@ export class AgentRunsService {
     if (input.run_id) {
       return this.runRevision(input.repo_id, input.run_id);
     }
-    const supervisor = await this.supervisor.read();
-    const runIds = (await this.store.discoverRunIds())
-      .sort((left, right) => right.localeCompare(left))
-      .slice(0, MAX_DISCOVERED_RUNS);
-    return this.listRevision(supervisor?.revision, await Promise.all(runIds.map(async (runId) => ({
-      run_id: runId,
-      revision: await this.runRevision(input.repo_id, runId)
-    }))));
+    const [supervisor, discovered] = await Promise.all([this.supervisor.read(), this.store.discoverRunIds()]);
+    const runIds = discovered.slice(-MAX_DISCOVERED_RUNS).reverse();
+    // Each run reads three artifacts. Keep open files bounded and retain list order.
+    const revisions: RunRevision[] = [];
+    for (let index = 0; index < runIds.length; index += REVISION_BATCH_SIZE) {
+      const batch = runIds.slice(index, index + REVISION_BATCH_SIZE);
+      revisions.push(...await Promise.all(batch.map(async (run_id) => ({
+        run_id, revision: await this.runRevision(input.repo_id, run_id)
+      }))));
+    }
+    return this.listRevision(supervisor?.revision, revisions);
   }
 
   private async runRevision(repoId: string, runId: string): Promise<number> {
@@ -249,7 +252,7 @@ export class AgentRunsService {
     return (status?.revision ?? 0) + observationRevision(plane, this.now()) + cancelRevision(cancel);
   }
 
-  private listRevision(supervisorRevision: number | undefined, summaries: Pick<AgentRunSummary, "run_id" | "revision">[]): number {
+  private listRevision(supervisorRevision: number | undefined, summaries: RunRevision[]): number {
     if (supervisorRevision === undefined && summaries.length === 0) return 0;
     const runs = summaries.map(({ run_id, revision }) => ({ run_id, revision: revision ?? 0 }));
     const digest = createHash("sha256")

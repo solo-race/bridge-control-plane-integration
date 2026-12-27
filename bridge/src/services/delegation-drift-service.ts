@@ -118,7 +118,7 @@ export class DelegationDriftService {
   }
 
   private async discoverRecords(repoId: string, warnings: string[]): Promise<DelegationRunRecord[]> {
-    const discovered = (await this.store.discoverRunIds()).sort((left, right) => left.localeCompare(right));
+    const discovered = await this.store.discoverRunIds();
     const runIds = discovered.slice(-MAX_DISCOVERED_RUNS);
     if (discovered.length > runIds.length) warnings.push("DELEGATION_DRIFT_DISCOVERY_TRUNCATED");
     const records: DelegationRunRecord[] = [];

@@ -53,25 +53,7 @@ export class DelegationRunStore {
     this.now = options.now ?? (() => new Date());
   }
 
-  async discoverRuns(): Promise<DelegationRunRecord[]> {
-    const runIds = await this.discoverRunIds();
-    const records: DelegationRunRecord[] = [];
-    for (const runId of runIds) {
-      try {
-        records.push(await this.readRun(runId));
-      } catch (error) {
-        if (error instanceof RepoReaderError && error.code === "RUNNER_RUN_ID_INVALID") {
-          continue;
-        }
-        if (isNotFoundError(error)) {
-          continue;
-        }
-        throw error;
-      }
-    }
-    return records.sort((a, b) => a.run_id.localeCompare(b.run_id));
-  }
-
+  /** Valid run directories in ascending run-id order. */
   async discoverRunIds(): Promise<string[]> {
     const runsDir = join(this.root, AGENT_RUNNER_RUNS_DIR);
     let entries;

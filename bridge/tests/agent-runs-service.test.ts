@@ -528,6 +528,9 @@ describe("AgentRunsService", () => {
 
   test("wakes list waits when a run changes below an independent supervisor revision", async () => {
     const fixture = await createRepoFixture();
+    // The changed run is outside both the first page and the first revision batch.
+    await Promise.all(Array.from({ length: 33 }, (_, index) =>
+      writeRun(fixture.root, `${RUN_C}-${index}`, { mode: "manual" })));
     await writeRun(fixture.root, RUN_B, { mode: "queued", requested_runner: "codex_sdk" });
     await writeStatus(fixture.root, RUN_B, "fixture", "completed", 1);
     const supervisor = new AgentRunnerSupervisorStore(fixture.root);
@@ -555,6 +558,7 @@ describe("AgentRunsService", () => {
       }
     }).read({ repo_id: "fixture", wait_after_revision: initialRevision, wait_timeout_ms: 1_000 });
 
+    expect(updated).toBe(true);
     expect(result.revision).not.toBe(initialRevision);
     expect(result.supervisor?.revision).toBe(5);
   });

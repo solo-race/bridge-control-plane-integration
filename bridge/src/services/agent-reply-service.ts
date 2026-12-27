@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { DelegationInteractionStore, interactionPaths } from "../delegation/interaction-store.js";
 import { DelegationRunStore, runPaths } from "../delegation/run-store.js";
-import { AgentReplyInputSchema, type AgentReplyInput, type AgentReplyResult } from "../contracts/agent-reply.contract.js";
+import type { AgentReplyInput, AgentReplyResult } from "../contracts/agent-reply.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { AgentRunsService } from "./agent-runs-service.js";
 import { PathSandbox } from "./path-sandbox.js";
@@ -20,8 +20,7 @@ export class AgentReplyService {
     this.agentRuns = new AgentRunsService(root, sandbox);
   }
 
-  async write(rawInput: AgentReplyInput): Promise<AgentReplyResult> {
-    const input = AgentReplyInputSchema.parse(rawInput);
+  async write(input: AgentReplyInput): Promise<AgentReplyResult> {
     await this.assertRegular(runPaths(input.run_id).manifest_path);
     await this.assertRegular(runPaths(input.run_id).status_path);
     const [run, status, session, question] = await Promise.all([
