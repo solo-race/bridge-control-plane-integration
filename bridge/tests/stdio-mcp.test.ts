@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { access, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { EXIT_SERVER_ERROR } from "../src/cli/stdio-mcp.js";
 import { STDIO_SERVER_INSTRUCTIONS } from "../src/instructions.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
@@ -18,6 +18,7 @@ import { STDIO_TOOL_PROFILE } from "../src/tools/stdio-tool-profile.js";
 import { technicalTaskInput } from "./fixtures/delegation-v3-fixtures.js";
 import { writeV3Result } from "./fixtures/delegation-v3-run-fixture.js";
 import { createFakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
+import { createGitRemoteFixture, git } from "./fixtures/git-remote-fixture.js";
 
 /**
  * The native stdio adapter is exercised through the tsx loader against the
@@ -122,6 +123,53 @@ describe("stdio MCP adapter", () => {
     expect(file.path).toBe("README.md");
     expect(file.text).toContain("Fixture repository");
     expect(file.text).not.toContain("Decoy repository");
+  }, SPAWN_TIMEOUT_MS);
+
+  test("ships explicit Git actions on the default profile without an extra authorization step", async ({ onTestFinished }) => {
+    const sandbox = await mkdtemp(join(tmpdir(), "gpt-repo-stdio-git-"));
+    onTestFinished(async () => {
+      vi.unstubAllEnvs();
+      await rm(sandbox, { recursive: true, force: true, maxRetries: 3 });
+    });
+    vi.stubEnv("HOME", sandbox);
+    vi.stubEnv("XDG_CONFIG_HOME", sandbox);
+    const { root, remote, base, advanceRemote } = await createGitRemoteFixture(sandbox);
+    const next = await advanceRemote();
+    const configPath = await writeConfig(sandbox, "config.json", [
+      {
+        repo_id: "ship", display_name: "Ship", root, writes: { enabled: true },
+        operations: { enabled: true, git_stage_enabled: true, git_commit_enabled: true, cleanup_enabled: true, validation_enabled: false }
+      },
+      { repo_id: "write", display_name: "Write", root: join(sandbox, "peer"), writes: { enabled: true } }
+    ]);
+    const client = await connectStdioServer(configPath);
+    const call = (name: string, args: Record<string, unknown> = {}) =>
+      client.callTool({ name, arguments: { repo_id: "ship", ...args } });
+
+    for (const name of ["repo_git_fetch", "repo_git_pull", "repo_git_push"]) {
+      const denied = await call(name, { repo_id: "write", branch: "main" });
+      expect(denied.structuredContent).toMatchObject({ ok: false, error: { code: "OPERATIONS_DISABLED" } });
+      expect((await call(name, { branch: "main", args: ["--all"] })).isError).toBe(true);
+    }
+    expect((await call("repo_git_push")).isError).toBe(true);
+    expect((await call("repo_policy_explain")).structuredContent).toMatchObject({
+      operations: { git_remote_available: true, validation_enabled: false }
+    });
+
+    const fetch = await call("repo_git_fetch", { branch: "main" });
+    expect(toolContracts.repo_git_fetch.output.parse(fetch.structuredContent)).toMatchObject({ fetched_sha: next });
+    expect(await git(root, "rev-parse", "HEAD")).toBe(base);
+    const pull = await call("repo_git_pull", { expected_head_sha: base });
+    const merged = toolContracts.repo_git_pull.output.parse(pull.structuredContent);
+    expect(merged).toMatchObject({ strategy: "no-ff", head_before: base, fetched_sha: next });
+    expect(await git(root, "show", "-s", "--format=%P", merged.head_after)).toBe(`${base} ${next}`);
+    const branch = "review/selected";
+    const push = await call("repo_git_push", { branch, expected_head_sha: merged.head_after });
+    expect(toolContracts.repo_git_push.output.parse(push.structuredContent)).toEqual({
+      ok: true, remote: "origin", branch, head_sha: merged.head_after, force_with_lease: false
+    });
+    expect(await git(remote, "rev-parse", branch)).toBe(merged.head_after);
+    expect(await git(remote, "rev-parse", "main")).toBe(next);
   }, SPAWN_TIMEOUT_MS);
 
   test("adds only the three delegation tools with --enable-delegation", async ({ onTestFinished }) => {

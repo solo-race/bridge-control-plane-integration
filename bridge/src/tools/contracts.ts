@@ -20,6 +20,7 @@ import { FetchFileInputSchema, FileContentSchema, ReadManyInputSchema, ReadManyR
 import { FailureDiagnoseInputSchema, FailureDiagnoseResultSchema } from "../contracts/failure-diagnose.contract.js";
 import { GitCommitInputSchema, GitCommitResultSchema, GitRecoverInputSchema, GitRecoverResultSchema, GitRestorePathsInputSchema, GitRestorePathsResultSchema, GitStageCommitInputSchema, GitStageCommitResultSchema, GitStageInputSchema, GitStageResultSchema, GitUnstageInputSchema, GitUnstageResultSchema } from "../contracts/git-operations.contract.js";
 import { GitAheadBehindInputSchema, GitAheadBehindResultSchema, GitDiffInputSchema, GitDiffResultSchema, GitStatusInputSchema, GitStatusResultSchema } from "../contracts/git.contract.js";
+import { GitFetchInputSchema, GitFetchResultSchema, GitPullInputSchema, GitPullResultSchema, GitPushInputSchema, GitPushResultSchema } from "../contracts/git-remote.contract.js";
 import { GitReviewInputSchema, GitReviewResultSchema } from "../contracts/git-review.contract.js";
 import { HandoffInputSchema, HandoffResultSchema } from "../contracts/handoff.contract.js";
 import { IntegrationReviewWriteInputSchema, IntegrationReviewWriteResultSchema } from "../contracts/integration-review.contract.js";
@@ -117,6 +118,18 @@ export const toolContracts = {
   repo_git_ahead_behind: {
     input: GitAheadBehindInputSchema,
     output: GitAheadBehindResultSchema
+  },
+  repo_git_fetch: {
+    input: GitFetchInputSchema,
+    output: GitFetchResultSchema
+  },
+  repo_git_pull: {
+    input: GitPullInputSchema,
+    output: GitPullResultSchema
+  },
+  repo_git_push: {
+    input: GitPushInputSchema,
+    output: GitPushResultSchema
   },
   repo_git_diff: {
     input: GitDiffInputSchema,

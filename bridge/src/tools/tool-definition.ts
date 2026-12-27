@@ -2,6 +2,7 @@ import type { ToolHandler } from "./handler-support.js";
 import {
   nonDestructiveMutationAnnotations,
   readOnlyAnnotations,
+  remoteGitAnnotations,
   safeMutationAnnotations,
   writeAnnotations
 } from "./annotations.js";
@@ -20,6 +21,7 @@ export type ToolTier = "default" | "specialist";
 export type ToolCapability = "code_intelligence";
 export type ToolAnnotationSet =
   | typeof readOnlyAnnotations
+  | typeof remoteGitAnnotations
   | typeof writeAnnotations
   | typeof safeMutationAnnotations
   | typeof nonDestructiveMutationAnnotations;

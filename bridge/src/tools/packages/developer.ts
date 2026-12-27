@@ -1,10 +1,13 @@
-import { readOnlyAnnotations, writeAnnotations } from "../annotations.js";
+import { readOnlyAnnotations, remoteGitAnnotations, writeAnnotations } from "../annotations.js";
 import {
   changePlanHandler,
   contextMapHandler,
   currentWorkSessionHandler,
   fetchFileHandler,
   gitDiffHandler,
+  gitFetchHandler,
+  gitPullHandler,
+  gitPushHandler,
   gitReviewHandler,
   gitStatusHandler,
   lastWriteHandler,
@@ -43,6 +46,9 @@ export const developerTools = [
   defineTool({ name: "repo_symbol_context", title: "Inspect symbol context", package: "developer", tier: "default", annotations: readOnlyAnnotations, handler: symbolContextHandler }),
   defineTool({ name: "repo_ship_review", title: "Review ship readiness", package: "developer", tier: "default", annotations: readOnlyAnnotations, handler: shipReviewHandler }),
   defineTool({ name: "repo_git_status", title: "Read git status", package: "developer", tier: "default", annotations: readOnlyAnnotations, handler: gitStatusHandler }),
+  defineTool({ name: "repo_git_fetch", title: "Fetch remote branches", package: "developer", tier: "default", annotations: remoteGitAnnotations, handler: gitFetchHandler, preserveInputSchema: true }),
+  defineTool({ name: "repo_git_pull", title: "Pull into the current branch", package: "developer", tier: "default", annotations: remoteGitAnnotations, handler: gitPullHandler, preserveInputSchema: true }),
+  defineTool({ name: "repo_git_push", title: "Push HEAD to one branch", package: "developer", tier: "default", annotations: remoteGitAnnotations, handler: gitPushHandler, preserveInputSchema: true }),
   defineTool({ name: "repo_git_diff", title: "Read git diff", package: "developer", tier: "default", annotations: readOnlyAnnotations, handler: gitDiffHandler }),
   defineTool({ name: "repo_git_review", title: "Plan git review", package: "developer", tier: "default", annotations: readOnlyAnnotations, handler: gitReviewHandler }),
   defineTool({ name: "repo_write_stage_commit", title: "Stage and commit reviewed paths", package: "developer", tier: "default", annotations: writeAnnotations, handler: writeStageCommitHandler }),

@@ -1,12 +1,12 @@
 # Tools And Workflows
 
-GPT Repo MCP exposes 50 focused repository tools to ChatGPT. You normally do
+GPT Repo MCP exposes 53 focused repository tools to ChatGPT. You normally do
 not need to call them by name. Describe the outcome you want, and ChatGPT uses
 the connector's instructions and tool descriptions to choose an appropriate
 workflow.
 
 This guide explains what the tools enable, when ChatGPT uses them, which calls
-have local side effects, and where the safety boundaries are. For exact machine
+have local or remote side effects, and where the safety boundaries are. For exact machine
 schemas, inspect the connected server through ChatGPT Developer Mode or the
 [MCP Inspector](#inspect-exact-schemas).
 
@@ -42,6 +42,7 @@ review, and an approved local commit.
 | Validate | Runs a repository-approved check | `repo_validate` |
 | Review | Examines Git state, the real diff, and readiness evidence | `repo_git_review`, `repo_ship_review` |
 | Finish | Creates one reviewed local commit | `repo_write_stage_commit` |
+| Sync on request | Fetches branches, pulls changes, or publishes HEAD to one named branch | `repo_git_fetch`, `repo_git_pull`, `repo_git_push` |
 | Recover | Reverses only the reviewed affected paths | `repo_write_recover` |
 
 Specialist tools for code indexing, transactional patchsets, work continuity,
@@ -56,6 +57,7 @@ repository work.
 | Read-only | `read`, `write`, or `ship` | Reads bounded repository or Git evidence without changing local state |
 | File or local-note write | `write` or `ship` | Changes approved files or creates approved local working metadata |
 | Validation or local Git mutation | `ship` | Runs an approved profile, recovers paths, stages files, or creates a local commit |
+| Git remote action | `ship` | Contacts a configured remote using Git/gh credentials, without a separate Bridge grant |
 | Optional code indexing | Explicit approval and configured provider | Starts or checks bounded indexing for the approved repository |
 
 The ChatGPT host normally presents an approval prompt for calls with local side
@@ -64,16 +66,17 @@ repository, path, permission, current state, size, secret, validation, and Git
 requirements before acting.
 
 No tool provides arbitrary shell execution, unrestricted filesystem access,
-automatic push, automatic deployment, force operations, or branch management.
+automatic push, automatic deployment, blind force push, or branch deletion.
 
 ## Tool Groups
 
 | Goal | Tools | Count |
 | --- | --- | ---: |
 | Access and policy | Repository discovery and effective-policy explanation | 2 |
-| Understand and plan | Tree, search, reads, context, indexing, briefs, inventory, decisions, and planning | 11 |
+| Understand and plan | Tree, search, reads, context, indexing, briefs, inventory, decisions, and planning | 13 |
 | Edit and continue | Direct writes, work sessions, handoffs, and latest-write evidence | 7 |
 | Validate and review | Approved checks, diagnosis, semantic review, ship review, and Git evidence | 8 |
+| Sync Git | Fetch, pull, or push one designated branch | 3 |
 | Complete or recover | Local Git completion, recovery, cleanup, and operation history | 8 |
 | Transactional patchsets | Prepare, apply, review, and roll back a bounded change set | 4 |
 | External-agent coordination | Prepare tasks, inspect results, answer questions, steer Codex or Pi, and record reviews | 8 |
@@ -89,8 +92,8 @@ does not scan repository contents.
 ### `repo_policy_explain`
 
 **Read-only.** Explains what ChatGPT may read, write, validate, recover, clean,
-stage, or commit for a repository and optional path. Use it when a capability
-is unexpectedly blocked or before enabling broader access.
+stage, or commit for a repository and optional path. `operations.git_remote_available`
+indicates ship-mode access, not whether the Git host will accept a request.
 
 ## Understand And Plan
 
@@ -293,6 +296,39 @@ evidence for reviewing what actually changed.
 **Read-only.** Reviews current Git status and diff, identifies risk, considers
 validation and applicable review gates, and returns exact completion or
 recovery payloads when safe. It does not mutate Git itself.
+
+## Sync Git
+
+These are explicit **ship-mode** actions, available over HTTP and stdio.
+Provide `repo_id` and optionally a configured `remote` name (default `origin`).
+Git handles authentication through existing credentials such as a configured
+`gh` helper. Do not send URLs, tokens, refspecs or command-line flags. For pull
+and push, `expected_head_sha` optionally pins the starting local commit.
+
+### `repo_git_fetch`
+
+**Updates remote-tracking refs.** Pass a short `branch` name for one branch
+and its `fetched_sha`, or omit it for all branches. Does not merge, prune,
+fetch tags or change the worktree. Use before comparing a cached origin ref
+with the local HEAD when fresh counts are needed.
+
+### `repo_git_pull`
+
+**Fetches and merges into the checked-out branch.** The remote `branch`
+defaults to the local branch name. Start with a clean index and tracked files.
+The default `--no-ff` creates a merge commit for incoming changes even when a
+fast-forward is possible. Conflicts stop with `GIT_MERGE_CONFLICT`; resolve
+or abort the merge locally. Set `ff_only: true` to refuse divergent histories
+instead of creating a merge commit.
+
+### `repo_git_push`
+
+**Publishes local HEAD to one required destination `branch`.** For example,
+`{"repo_id":"app","branch":"review/fix"}` creates or fast-forwards only
+`refs/heads/review/fix`. The tool never pushes tags or other branches.
+Only set `force: true` on explicit user request. This uses a branch-specific
+`--force-with-lease` against the cached remote tip. A missing or stale tip
+blocks the rewrite; fetch and review new work before reconsidering it.
 
 ## Complete Or Recover
 

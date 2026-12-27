@@ -1,5 +1,6 @@
 import ignore from "ignore";
 import { DEFAULT_EXCLUDES } from "../policies/default-excludes.js";
+import { hasShipOperations } from "../policies/operations-defaults.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import type { RepoConfig } from "./root-registry.js";
 import { IgnoreEngine } from "./ignore-engine.js";
@@ -39,6 +40,7 @@ export class PolicyExplainService {
       enabled: operationsPolicy.config.enabled,
       git_stage_enabled: operationsPolicy.config.git_stage_enabled,
       git_commit_enabled: operationsPolicy.config.git_commit_enabled,
+      git_remote_available: hasShipOperations(operationsPolicy.config),
       validation_enabled: operationsPolicy.config.validation_enabled,
       cleanup_enabled: operationsPolicy.config.cleanup_enabled,
       max_paths_per_operation: operationsPolicy.config.max_paths_per_operation
@@ -234,7 +236,7 @@ function guidance(path: string | undefined, read: Decision, write: Decision, cle
     items.push("Enable operations.validation_enabled for trusted repositories that should run allowlisted validation profiles.");
   }
   if (!operationsEnabled) {
-    items.push("Use --mode ship for trusted repositories when local validation, stage, commit, recover, and cleanup operations should be enabled.");
+    items.push("Use --mode ship for trusted repositories to enable validation, stage, commit, recover, cleanup and explicit Git fetch, pull and push.");
   }
   return items;
 }

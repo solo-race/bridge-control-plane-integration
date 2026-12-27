@@ -12,6 +12,11 @@ export const writeAnnotations = {
   idempotentHint: false
 } as const;
 
+export const remoteGitAnnotations = {
+  ...writeAnnotations,
+  openWorldHint: true
+} as const;
+
 export const safeMutationAnnotations = {
   readOnlyHint: false,
   destructiveHint: false,

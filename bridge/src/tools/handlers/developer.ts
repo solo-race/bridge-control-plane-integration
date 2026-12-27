@@ -5,6 +5,7 @@ import { FailureDiagnoseService } from "../../services/failure-diagnose-service.
 import { FileReader } from "../../services/file-reader.js";
 import { FileWriter } from "../../services/file-writer.js";
 import { GitOperationsService } from "../../services/git-operations-service.js";
+import { GitRemoteService } from "../../services/git-remote-service.js";
 import { GitReviewService } from "../../services/git-review-service.js";
 import { GitService } from "../../services/git-service.js";
 import { HandoffService } from "../../services/handoff-service.js";
@@ -30,6 +31,7 @@ import type { ChangePlanInput } from "../../contracts/change-plan.contract.js";
 import type { ContextMapInput } from "../../contracts/context-map.contract.js";
 import type { DocumentReviewInput } from "../../contracts/document-review.contract.js";
 import type { GitRecoverInput, GitStageCommitInput } from "../../contracts/git-operations.contract.js";
+import type { GitFetchInput, GitPullInput, GitPushInput } from "../../contracts/git-remote.contract.js";
 import type { GitReviewInput } from "../../contracts/git-review.contract.js";
 import type { HandoffInput } from "../../contracts/handoff.contract.js";
 import type { ImagePreviewInput } from "../../contracts/image-preview.contract.js";
@@ -178,6 +180,27 @@ export const gitStatusHandler: ToolHandler = async (input, context) => safeTool<
   const result = await new GitService(repo.root).status();
   audit({ tool: "repo_git_status", repo_id: args.repo_id, counts: result.counts });
   return createSuccessEnvelope(result, result.clean ? "Repository is clean." : `Repository has ${result.files.length} changed files.`);
+});
+
+export const gitFetchHandler: ToolHandler = async (input, context) => safeTool<GitFetchInput>("repo_git_fetch", input, async (args) => {
+  const repo = context.registry.get(args.repo_id);
+  const result = await new GitRemoteService(repo.root, new OperationsPolicy(repo.operations)).fetch(args);
+  audit({ tool: "repo_git_fetch", repo_id: args.repo_id });
+  return createSuccessEnvelope(result, result.branch ? `Fetched ${result.remote}/${result.branch} at ${result.fetched_sha}.` : `Fetched branches from ${result.remote}.`);
+});
+
+export const gitPullHandler: ToolHandler = async (input, context) => safeTool<GitPullInput>("repo_git_pull", input, async (args) => {
+  const repo = context.registry.get(args.repo_id);
+  const result = await new GitRemoteService(repo.root, new OperationsPolicy(repo.operations)).pull(args);
+  audit({ tool: "repo_git_pull", repo_id: args.repo_id });
+  return createSuccessEnvelope(result, `Pulled ${result.remote}/${result.branch} into ${result.local_branch} (${result.strategy}). HEAD: ${result.head_after}.`);
+});
+
+export const gitPushHandler: ToolHandler = async (input, context) => safeTool<GitPushInput>("repo_git_push", input, async (args) => {
+  const repo = context.registry.get(args.repo_id);
+  const result = await new GitRemoteService(repo.root, new OperationsPolicy(repo.operations)).push(args);
+  audit({ tool: "repo_git_push", repo_id: args.repo_id, counts: { force_with_lease: Number(result.force_with_lease) } });
+  return createSuccessEnvelope(result, `Pushed ${result.head_sha} to ${result.remote}/${result.branch}${result.force_with_lease ? " with lease" : ""}.`);
 });
 
 export const gitDiffHandler: ToolHandler = async (input, context) => safeTool<GitDiffInput>("repo_git_diff", input, async (args) => {

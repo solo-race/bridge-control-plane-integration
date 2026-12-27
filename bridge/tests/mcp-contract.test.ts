@@ -38,6 +38,9 @@ describe("MCP contract", () => {
         "detail=full only for granular dry-run payloads or expert diagnostics",
         "Dry-run is optional preview",
         "Omit optional reason by default",
+        "Pull defaults to --no-ff; stop on conflicts",
+        "Push only to the user-designated branch",
+        "Use force=true (with lease) only on explicit user request",
         "do not push",
         "do not run shell commands"
       ]) expect(SERVER_INSTRUCTIONS).toContain(clause);
@@ -60,7 +63,9 @@ describe("MCP contract", () => {
         expect(tool.description).toEqual(expect.stringMatching(/^Use this when/));
         expect(tool.inputSchema).toBeDefined();
         expect(tool.outputSchema).toBeDefined();
-        if (isMutatingToolName(tool.name)) {
+        if (["repo_git_fetch", "repo_git_pull", "repo_git_push"].includes(tool.name)) {
+          expect(tool.annotations).toMatchObject({ ...writeAnnotations, openWorldHint: true });
+        } else if (isMutatingToolName(tool.name)) {
           expect(tool.annotations).toMatchObject(
             tool.name === "repo_code_index"
               ? safeMutationAnnotations
@@ -547,7 +552,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": true,
             },
-            "description": "Use this when checking branch, HEAD, cleanliness, or changed-file status. It does not read file contents.",
+            "description": "Use this when checking branch, HEAD or changed paths.",
             "inputKeys": [
               "repo_id",
             ],
@@ -568,7 +573,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": true,
             },
-            "description": "Use this when you need ahead/behind counts for local HEAD versus a cached origin branch, without fetching or calling GitHub.",
+            "description": "Use this when comparing HEAD to a cached origin branch without fetching.",
             "inputKeys": [
               "origin_branch",
               "repo_id",
@@ -580,6 +585,81 @@ describe("MCP contract", () => {
               "origin_ref",
             ],
             "title": "Compare local HEAD with cached origin",
+          },
+          {
+            "annotations": {
+              "destructiveHint": true,
+              "idempotentHint": false,
+              "openWorldHint": true,
+              "readOnlyHint": false,
+            },
+            "description": "Use this when refreshing remote-tracking branches without merging (ship mode).",
+            "inputKeys": [
+              "branch",
+              "remote",
+              "repo_id",
+            ],
+            "name": "repo_git_fetch",
+            "outputKeys": [
+              "branch",
+              "fetched_sha",
+              "ok",
+              "remote",
+            ],
+            "title": "Fetch remote branches",
+          },
+          {
+            "annotations": {
+              "destructiveHint": true,
+              "idempotentHint": false,
+              "openWorldHint": true,
+              "readOnlyHint": false,
+            },
+            "description": "Use this when pulling into the current branch (ship mode). Defaults to --no-ff; stop on conflicts.",
+            "inputKeys": [
+              "branch",
+              "expected_head_sha",
+              "ff_only",
+              "remote",
+              "repo_id",
+            ],
+            "name": "repo_git_pull",
+            "outputKeys": [
+              "branch",
+              "fetched_sha",
+              "head_after",
+              "head_before",
+              "local_branch",
+              "ok",
+              "remote",
+              "strategy",
+            ],
+            "title": "Pull into the current branch",
+          },
+          {
+            "annotations": {
+              "destructiveHint": true,
+              "idempotentHint": false,
+              "openWorldHint": true,
+              "readOnlyHint": false,
+            },
+            "description": "Use this when asked to push HEAD to one designated branch (ship mode). Force only by explicit user request, with lease.",
+            "inputKeys": [
+              "branch",
+              "expected_head_sha",
+              "force",
+              "remote",
+              "repo_id",
+            ],
+            "name": "repo_git_push",
+            "outputKeys": [
+              "branch",
+              "force_with_lease",
+              "head_sha",
+              "ok",
+              "remote",
+            ],
+            "title": "Push HEAD to one branch",
           },
           {
             "annotations": {
@@ -621,7 +701,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": true,
             },
-            "description": "Use this when reviewing current Git state or planning commit and recovery without mutation. Compact is default; detail=full adds granular and dry-run payloads.",
+            "description": "Use this when reviewing Git state or planning commit and recovery. Compact by default; detail=full adds dry-run and granular payloads.",
             "inputKeys": [
               "detail",
               "max_files",
@@ -652,7 +732,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": false,
             },
-            "description": "Use this when explicitly restoring reviewed unstaged tracked paths. Prefer repo_write_recover for normal composite recovery.",
+            "description": "Use this when restoring reviewed unstaged paths separately. Prefer repo_write_recover.",
             "inputKeys": [
               "dry_run",
               "expected_head_sha",
@@ -678,7 +758,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": false,
             },
-            "description": "Use this when reviewed paths must be staged separately. Prefer the composite stage-and-commit payload when available.",
+            "description": "Use this when staging reviewed paths separately. Prefer repo_write_stage_commit.",
             "inputKeys": [
               "dry_run",
               "expected_head_sha",
@@ -704,7 +784,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": false,
             },
-            "description": "Use this when reviewed paths must be unstaged separately. Prefer repo_write_recover for normal composite recovery.",
+            "description": "Use this when unstaging reviewed paths separately. Prefer repo_write_recover.",
             "inputKeys": [
               "dry_run",
               "expected_head_sha",
@@ -730,7 +810,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": false,
             },
-            "description": "Use this when committing an exact already-staged path set locally. It verifies HEAD and staged paths and never pushes.",
+            "description": "Use this when committing an exact staged set locally. Never pushes.",
             "inputKeys": [
               "dry_run",
               "expected_head_sha",
@@ -758,7 +838,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": false,
             },
-            "description": "Use this when review returns the canonical stage-and-commit payload. Normal review supplies explicit paths; multi-run integration supplies only its opaque review_pathset_id. The server rechecks exact HEAD, bytes, paths, gates, and staged set, creates one local commit, and never pushes.",
+            "description": "Use this when review returns the canonical stage-and-commit payload: explicit paths, or just review_pathset_id for multi-run integration. Rechecks HEAD, bytes, paths, gates and staged set; commits locally, never pushes.",
             "inputKeys": [
               "dry_run",
               "expected_head_sha",
