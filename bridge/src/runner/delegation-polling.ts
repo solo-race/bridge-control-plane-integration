@@ -1,15 +1,8 @@
-import type { AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { CANCEL_UNRESOLVED_WARNING } from "../delegation/cancel-intent-store.js";
-import {
-  accrueAttemptRuntime,
-  attemptRuntimeChargeMs,
-  CHARGEABLE_RUNTIME_STATUSES
-} from "../delegation/runtime-accounting.js";
 import { sleepUntil } from "./runner-sleep.js";
 import type { ConsumerSession } from "./delegation-session.js";
 import type {
   DelegationRunSelectionInput,
-  EligibleDelegationRun,
   DelegationPollStopReason,
   DelegationPollOptions,
   PolledDelegationRun
@@ -80,7 +73,6 @@ export async function pollSubmitted(
       const operation = await consumer.readAndCacheOperation(adapter, context);
       guidance = guidanceWarning(operation.nextRecommendedAction) ?? guidance;
       observations += 1;
-      await accrueRuntimeCharge(consumer, context.selected, status);
 
       const mapped = await mapObservedOperation(
         consumer,
@@ -135,7 +127,7 @@ export async function pollSubmitted(
       // The durable runtime checkpoint and lease liveness both run before the
       // wait: a long recommendation must neither lose the runtime it already
       // consumed nor starve the caller's heartbeat.
-      await accrueRuntimeCharge(consumer, context.selected, status);
+      await consumer.accrueRuntimeCharge(context.selected, status);
       await options.onIdle?.();
       if (options.signal?.aborted) {
         return finish("stop_requested");
@@ -161,32 +153,4 @@ export async function pollSubmitted(
   } finally {
     await adapter.close();
   }
-}
-
-/**
- * Checkpoint the runtime charged since the attempt's last anchor. Only
- * statuses whose wall-clock intervals are charged accrue. The cap is what is
- * left *before* the unpersisted interval, so charging that interval can never
- * exceed the budget and can never reopen budget it already consumed.
- */
-async function accrueRuntimeCharge(
-  consumer: ConsumerSession,
-  selected: EligibleDelegationRun,
-  status: AgentRunnerStatus
-): Promise<void> {
-  if (CHARGEABLE_RUNTIME_STATUSES[status.status] !== true) return;
-  const attemptStore = consumer.attemptsFor(selected.root);
-  const attempt = await attemptStore.read(selected.repoId, selected.runId);
-  if (attempt === undefined) return;
-
-  const now = consumer.now();
-  const budget = await consumer.runtimeReaderFor(selected.root).read(selected.run, status, []);
-  const unchargedMs = attemptRuntimeChargeMs(attempt, now.getTime()) - attempt.runtime_active_ms;
-  const remainingBeforeMs = budget.effective_max_runtime_ms === null
-    ? null
-    : Math.max(0, budget.effective_max_runtime_ms - (budget.active_runtime_ms - unchargedMs));
-  await accrueAttemptRuntime(attemptStore, selected.repoId, selected.runId, {
-    now,
-    remainingMs: remainingBeforeMs
-  });
 }

@@ -13,6 +13,7 @@ import type {
 } from "./delegation-consumer-types.js";
 import {
   type LifecycleStatusValue,
+  TERMINAL_OPERATION_STATUSES,
   withSubmittedObservation,
   buildRunningStatus,
   buildObservedLifecycleStatus,
@@ -62,6 +63,15 @@ export async function mapObservedOperation(
   observed: SubmittedDelegationRun,
   adapter: CodexControlPlaneAdapter
 ): Promise<MappedObservation> {
+  // Polling, a one-shot observation and answer recovery all converge here.
+  // Snapshot the active charge before a lifecycle transition freezes it.
+  const { status, reconciliationState } = observed.operation;
+  if (status !== "completed" || !consumer.bindingFor(observed).completionRecorded) {
+    const terminalAt = TERMINAL_OPERATION_STATUSES.has(status) && reconciliationState?.trustedTerminal
+      ? reconciliationState.terminalEventAt
+      : undefined;
+    await consumer.accrueRuntimeCharge(observed, observed.status, terminalAt);
+  }
   switch (observed.operation.status) {
     case "queued":
     case "starting_app_server":

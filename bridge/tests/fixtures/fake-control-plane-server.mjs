@@ -179,6 +179,14 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
         if (poll === 3) return toolError("CODEX_STATE_BUSY", "State DB is busy.", true);
         return toolSuccess(observedOperation(operation, poll));
       }
+      if (scenario === "observation-late-trusted" || scenario === "observation-late-untrusted") {
+        return toolSuccess({
+          ...operationWithStatus(operation, "failed"),
+          reconciliationState: {
+            trustedTerminal: scenario === "observation-late-trusted", terminalEventAt: "2026-12-20T12:00:00.000000+00:00"
+          }
+        });
+      }
       if (scenario.startsWith("steer-pi-") && operation.runner === "pi_rpc" && operation.operationType !== "steer_turn") {
         return toolSuccess(piSteerTarget(operation));
       }

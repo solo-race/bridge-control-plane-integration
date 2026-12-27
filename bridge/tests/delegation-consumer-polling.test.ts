@@ -33,6 +33,27 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer polling", () => {
+  test.each([
+    ["observation-late-trusted", "pollSubmitted", 2],
+    ["observation-late-trusted", "observeAndMapSubmitted", 2],
+    ["observation-late-untrusted", "pollSubmitted", 3]
+  ] as const)("charges a late %s report via %s through the last authoritative endpoint", async (scenario, method, hours) => {
+    const fixture = await createFixture(scenario);
+    const runId = "2026-12-20T100000Z-late-poll";
+    const hour = 3_600_000;
+    const now = () => new Date("2026-12-20T13:00:00Z");
+    const { consumer } = await prepareSubmitted(fixture, runId, 4 * hour, now);
+    const store = new DelegationAttemptStore(fixture.root);
+    await store.write({
+      ...(await store.read("fixture", runId))!, started_at: "2026-12-20T10:00:00.000Z",
+      runtime_active_ms: hour, runtime_active_at: "2026-12-20T11:00:00.000Z"
+    });
+    await consumer[method]({ repoId: "fixture", runId });
+    const detail = await new AgentRunsService(fixture.root, new PathSandbox(fixture.root), { now })
+      .read({ repo_id: "fixture", run_id: runId });
+    expect(detail.run?.runtime).toMatchObject({ active_runtime_ms: hours * hour, remaining_runtime_ms: (4 - hours) * hour });
+  }, 30_000);
+
   test("retains 11h48m accrued before a terminal poll in both public projections", async () => {
     const fixture = await createFixture("operation-status-failed");
     const runId = "2026-12-20T120000Z-long-run";

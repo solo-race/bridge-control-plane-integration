@@ -8,6 +8,7 @@ import {
 import { DelegationAttemptStore } from "../delegation/attempt-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
+import { accrueAttemptRuntime, attemptRuntimeChargeMs, CHARGEABLE_RUNTIME_STATUSES } from "../delegation/runtime-accounting.js";
 import { RunnerLockStore, type RunnerLockOwnership } from "../delegation/runner-lock-store.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
@@ -207,8 +208,8 @@ export class ConsumerSession {
   }
 
   /** The budget reader the public status path uses; the daemon reuses it verbatim. */
-  runtimeReaderFor(root: string): AgentRunRuntimeReader {
-    return new AgentRunRuntimeReader(root, { now: this.now });
+  runtimeReaderFor(root: string, now = this.now): AgentRunRuntimeReader {
+    return new AgentRunRuntimeReader(root, { now });
   }
 
   /**
@@ -221,6 +222,26 @@ export class ConsumerSession {
   ): Promise<number | null> {
     const budget = await this.runtimeReaderFor(selected.root).read(selected.run, status, []);
     return budget.remaining_runtime_ms;
+  }
+
+  /** Charge through observation, not a delayed poll of a trusted terminal event. */
+  async accrueRuntimeCharge(selected: EligibleDelegationRun, status: AgentRunnerStatus, terminalAt?: string | null): Promise<void> {
+    if (CHARGEABLE_RUNTIME_STATUSES[status.status] !== true) return;
+    const store = this.attemptsFor(selected.root);
+    const attempt = await store.read(selected.repoId, selected.runId);
+    if (attempt === undefined) return;
+
+    const now = this.now();
+    const end = terminalAt ? Date.parse(terminalAt) : NaN;
+    const until = end >= Date.parse(attempt.started_at) && end < now.getTime() ? new Date(end) : now;
+    // Cap accrual at what remained *before* this unpersisted interval. Use
+    // the same instant for both reads so an offline gap never eats the cap.
+    const budget = await this.runtimeReaderFor(selected.root, () => until).read(selected.run, status, []);
+    const unchargedMs = attemptRuntimeChargeMs(attempt, until.getTime()) - attempt.runtime_active_ms;
+    const remainingMs = budget.effective_max_runtime_ms === null
+      ? null
+      : Math.max(0, budget.effective_max_runtime_ms - (budget.active_runtime_ms - unchargedMs));
+    await accrueAttemptRuntime(store, selected.repoId, selected.runId, { now: until, remainingMs });
   }
 
   async readAndCacheOperation(
