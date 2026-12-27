@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { createMcpServer } from "../src/register.js";
+import { cancelCodexRun } from "../src/runner/cancel-codex-run.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { DelegationRunDiscovery } from "../src/runner/runner-discovery.js";
 import { RootRegistry } from "../src/services/root-registry.js";
@@ -31,6 +32,7 @@ test.for([
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "--allow-empty", "-m", "initial");
   const plane = await createFakeControlPlane({
     directory: dir,
+    statusSequence: ["running", "interrupted"], recommendedPollAfterSeconds: 0,
     piProject: requested_runner === "pi_rpc" ? { id: "mock-pi", cwd: root } : undefined
   });
   const registry = await RootRegistry.fromConfig({
@@ -80,4 +82,16 @@ test.for([
     cwd: root, message: expect.stringContaining(written.prompt_path), ...options,
     ...(requested_runner === "pi_rpc" ? { runner: "pi_rpc", timeout_seconds: 300 } : {})
   });
+
+  const cancel = () => cancelCodexRun(registry, { repo_id: input.repo_id, run_id: written.run_id });
+  const receipt = await cancel();
+  expect(receipt).toMatchObject({ status: "running", cancel_state: "requested", lease: "live" });
+  expect(await cancel()).toEqual(receipt);
+  expect((await plane.readCalls()).some(({ name }) => name === "codex_interrupt_turn")).toBe(false);
+  const stopped = await consumer.pollSubmitted(candidate);
+  expect(stopped.status.status).toBe("canceled");
+  expect(await cancel()).toMatchObject({ status: "canceled", cancel_state: "already_terminal" });
+  expect((await plane.readCalls()).filter(({ name }) => name === "codex_interrupt_turn")).toEqual([
+    { name: "codex_interrupt_turn", args: { operation_id: "operation-1" } }
+  ]);
 });

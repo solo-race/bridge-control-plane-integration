@@ -9,6 +9,10 @@ import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { RunnerLockStore } from "../src/delegation/runner-lock-store.js";
 import { DelegationSupervisorStore } from "../src/delegation/supervisor-store.js";
 import { runCodexCancelCli } from "../src/cli/run-codex-cancel.js";
+import { CodexCancelInputSchema, CodexCancelResultSchema } from "../src/contracts/codex-cancel.contract.js";
+import { cancelCodexRun } from "../src/runner/cancel-codex-run.js";
+import { RootRegistry } from "../src/services/root-registry.js";
+import type { WritePolicyConfig } from "../src/services/write-policy.js";
 import { createFakeControlPlane, type FakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
 import { runnerStatusBinding, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
@@ -299,6 +303,81 @@ describe("cancel intent transitions", () => {
     const attempted = await store.recordInterruptAttempt(REPO_ID, RUN_ID);
     expect(attempted).toMatchObject({ interrupt_attempts: 1, acknowledged_at: null });
     expect(JSON.parse(await readFile(artifactPath, "utf8"))).toEqual(attempted);
+  });
+});
+
+describe("Bridge cancellation", () => {
+  const input = { repo_id: REPO_ID, run_id: RUN_ID };
+  const registryFor = (root: string, writes: WritePolicyConfig = { enabled: true }, repos = [REPO_ID]) =>
+    RootRegistry.fromConfig({
+      repos: [{ repo_id: REPO_ID, display_name: "Cancel fixture", root, writes }],
+      delegation_runner: { enabled: true, repos }
+    });
+
+  test("accepts only a selected run, not arbitrary targets or local operator actions", () => {
+    expect(CodexCancelInputSchema.parse(input)).toEqual(input);
+    for (const extra of [{ operation_id: "other" }, { clear_admission_block: true }, { run_id: "../other" }]) {
+      expect(CodexCancelInputSchema.safeParse({ ...input, ...extra }).success).toBe(false);
+    }
+  });
+
+  test("requires a current runner and write grant even outside the unified CLI", async () => {
+    const fixture = await createFixture();
+    await createRun(fixture, RUN_ID, "running");
+    const before = await snapshotRunDirectory(fixture.root, RUN_ID);
+    for (const [writes, repos, code] of [
+      [{ enabled: true }, [], "RUNNER_POLICY_BLOCKED"],
+      [{ enabled: false }, [REPO_ID], "WRITE_DISABLED"],
+      [{ enabled: true, allowed_globs: ["docs/**"] }, [REPO_ID], "WRITE_NOT_ALLOWED_GLOB"],
+      [{ enabled: true, max_bytes_per_write: 1 }, [REPO_ID], "SIZE_LIMIT_EXCEEDED"]
+    ] as [WritePolicyConfig, string[], string][]) {
+      const registry = await registryFor(fixture.root, writes, repos);
+      await expect(cancelCodexRun(registry, input)).rejects.toMatchObject({ code });
+    }
+    expect(await snapshotRunDirectory(fixture.root, RUN_ID)).toEqual(before);
+    expect(await fixture.controlPlane.readLaunches()).toEqual([]);
+  });
+
+  test("rejects a mismatched manifest, status, or Plane binding before recording intent", async () => {
+    const fixture = await createFixture();
+    const registry = await registryFor(fixture.root);
+    const reject = async () => {
+      await expect(cancelCodexRun(registry, input)).rejects.toMatchObject({ code: "RUNNER_POLICY_BLOCKED" });
+      expect(await new CancelIntentStore(fixture.root).read(REPO_ID, RUN_ID)).toBeUndefined();
+    };
+    await writeQueuedV3Run(fixture.root, RUN_ID, { repo_id: "other", runner: "codex_app_server" });
+    await reject();
+    await createRun(fixture, RUN_ID, "running");
+    const runs = new DelegationRunStore(fixture.root);
+    const status = (await runs.readStatus(RUN_ID))!;
+    await runs.writeStatus({ ...status, runner: "pi_rpc" });
+    await reject();
+    await runs.writeStatus(status);
+    await new ControlPlaneStateStore(fixture.root).create({
+      ...input, provider: "pi_rpc", project_id: "other-project", operation_id: "foreign"
+    });
+    await reject();
+  });
+
+  test("checks the manual fallback path and reuses the first request without a working Plane", async () => {
+    const fixture = await createFixture();
+    await createRun(fixture, RUN_ID, "awaiting_input");
+    const store = new CancelIntentStore(fixture.root);
+    await store.requestCancel({ repoId: REPO_ID, runId: RUN_ID, reason: "runtime_budget_exhausted", singleAttempt: true });
+    await store.markUnresolved(REPO_ID, RUN_ID);
+    const denied = await registryFor(fixture.root, { enabled: true, denied_globs: ["**/runner.cancel.manual.json"] });
+    await expect(cancelCodexRun(denied, input)).rejects.toMatchObject({ code: "WRITE_DENIED_GLOB" });
+    expect(await store.read(REPO_ID, RUN_ID)).toMatchObject({ state: "unresolved" });
+
+    const registry = await registryFor(fixture.root);
+    const receipt = await cancelCodexRun(registry, input);
+    expect(CodexCancelResultSchema.parse({ ok: true, ...receipt })).toMatchObject({
+      ...input, status: "awaiting_input", cancel_state: "requested", reason: "cancel_requested", lease: "none"
+    });
+    await expect(cancelCodexRun(registry, input)).resolves.toEqual(receipt);
+    await store.markAcknowledged(REPO_ID, RUN_ID, { commandId: "private-command" });
+    await expect(cancelCodexRun(registry, input)).resolves.toEqual({ ...receipt, cancel_state: "acked" });
+    expect(await fixture.controlPlane.readLaunches()).toEqual([]);
   });
 });
 

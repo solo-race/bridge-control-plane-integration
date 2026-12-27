@@ -22,8 +22,8 @@ export const CANCEL_UNRESOLVED_WARNING = "RUNNER_CANCEL_UNRESOLVED";
 
 const ControlPlaneIdSchema = z.string().min(1).max(MAX_CONTROL_PLANE_ID_LENGTH).regex(/^[^\0\r\n]+$/);
 const RepoIdSchema = z.string().min(1).max(200).regex(/^[^\0\r\n]+$/);
-const CancelIntentStateSchema = z.enum(["requested", "acked", "unresolved"]);
-const CancelIntentReasonSchema = z.enum(["cancel_requested", "runtime_budget_exhausted"]);
+export const CancelIntentStateSchema = z.enum(["requested", "acked", "unresolved"]);
+export const CancelIntentReasonSchema = z.enum(["cancel_requested", "runtime_budget_exhausted"]);
 
 export type CancelIntentState = z.infer<typeof CancelIntentStateSchema>;
 export type CancelIntentReason = z.infer<typeof CancelIntentReasonSchema>;
@@ -119,7 +119,10 @@ export class CancelIntentStore {
    * already exists is returned unchanged. An operator can record one new
    * manual intent after an unresolved automatic intent, without rewriting it.
    */
-  async requestCancel(input: CancelIntentRequestInput): Promise<CancelIntentRecord> {
+  async requestCancel(
+    input: CancelIntentRequestInput,
+    authorizeWrite?: (path: string, bytes: number) => void
+  ): Promise<CancelIntentRecord> {
     validateIdentity(input.repoId, input.runId);
     if (!CancelIntentReasonSchema.safeParse(input.reason).success) {
       throw invalidCancelIntent("Cancel intent reason is not part of the recorded vocabulary.");
@@ -144,9 +147,15 @@ export class CancelIntentStore {
       acknowledged_at: null
     });
     await assertSafeRunDirectory(this.root, runDirectory(record.run_id));
-    const existing = await this.createOrRead(record, cancelIntentPath(record.run_id));
+    // A manual retry may create a different private file. Apply the caller's
+    // grant to the actual path and serialized bytes before either write.
+    const create = (path: string) => {
+      authorizeWrite?.(path, Buffer.byteLength(JSON.stringify(record, null, 2)) + 1);
+      return this.createOrRead(record, path);
+    };
+    const existing = await create(cancelIntentPath(record.run_id));
     if (input.reason === "cancel_requested" && existing.single_attempt && existing.state === "unresolved") {
-      return await this.createOrRead(record, manualCancelIntentPath(record.run_id));
+      return await create(manualCancelIntentPath(record.run_id));
     }
     return existing;
   }

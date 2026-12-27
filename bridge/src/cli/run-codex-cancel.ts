@@ -1,15 +1,10 @@
 #!/usr/bin/env node
 
 import { resolve } from "node:path";
-import { AgentRunnerRunIdSchema, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
-import { CancelIntentStore, cancelIntentPath } from "../delegation/cancel-intent-store.js";
-import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
-import { DelegationRunStore } from "../delegation/run-store.js";
-import { RunnerLockStore } from "../delegation/runner-lock-store.js";
+import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
 import { AGENT_RUNNER_SUPERVISOR_STATE_PATH, DelegationSupervisorStore } from "../delegation/supervisor-store.js";
-import { statusBindingMismatch } from "../runner/delegation-binding.js";
+import { cancelCodexRun, cancellationPolicy, requestLocalCancellation } from "../runner/cancel-codex-run.js";
 import { RootRegistry } from "../services/root-registry.js";
-import { WritePolicy } from "../services/write-policy.js";
 import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
 import { isDirectCliEntry } from "./entrypoint.js";
 
@@ -17,18 +12,6 @@ const USAGE = "Usage: run-codex-cancel --config <path> --repo <repo_id> --run <r
 const VALUE_OPTIONS: Record<string, true> = { "--config": true, "--repo": true, "--run": true };
 /** Bounded, explicit operator actions that carry no value of their own. */
 const FLAG_OPTIONS: Record<string, true> = { "--clear-admission-block": true };
-
-const TERMINAL_STATUSES: Partial<Record<AgentRunnerStatus["status"], true>> = {
-  completed: true,
-  failed: true,
-  blocked_policy: true,
-  blocked_verification: true,
-  timed_out: true,
-  canceled: true,
-  committed: true
-};
-
-type LeaseState = "live" | "none" | "stale";
 
 export type RunCodexCancelCliIo = {
   cwd?: string;
@@ -58,21 +41,12 @@ export async function runCodexCancelCli(
   try {
     const options = parseArguments(argv, io.cwd ?? process.cwd());
     const registry = await RootRegistry.fromFile(options.configPath);
-    const repo = registry.get(options.repoId);
-    const { root } = repo;
+    const { root } = registry.get(options.repoId);
     // A unified cancellation may write only to a currently opted-in root. It
     // still needs no working upstream executable, even after a worker failure.
     const workspaceConfig = process.env.CODEX_WORKSPACE_BRIDGE_CONFIG;
-    if (workspaceConfig !== undefined) {
-      const runner = registry.delegationRunner;
-      if (workspaceConfig !== options.configPath || !runner?.enabled || !runner.repos.includes(options.repoId)) {
-        throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "This repository is not enabled for the Delegation runner.");
-      }
-      new WritePolicy(repo.writes).assertAllowed({
-        path: options.clearAdmissionBlock ? AGENT_RUNNER_SUPERVISOR_STATE_PATH : cancelIntentPath(options.runId),
-        bytes: 0,
-        action: "write"
-      });
+    if (workspaceConfig !== undefined && workspaceConfig !== options.configPath) {
+      throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "This repository is not enabled for the Delegation runner.");
     }
 
     // The admission-block clear is an operator reconciliation, not a stop
@@ -81,6 +55,11 @@ export async function runCodexCancelCli(
     // artifact it consults, and the run is "known" exactly while it is listed
     // as blocked there.
     if (options.clearAdmissionBlock) {
+      if (workspaceConfig !== undefined) {
+        cancellationPolicy(registry, options.repoId).assertAllowed({
+          path: AGENT_RUNNER_SUPERVISOR_STATE_PATH, bytes: 0, action: "write"
+        });
+      }
       const cleared = await new DelegationSupervisorStore(root).clearAdmissionBlock(options.runId);
       if (cleared.state === undefined) {
         stderr("Error: No runner supervisor record exists for this repository.");
@@ -99,55 +78,11 @@ export async function runCodexCancelCli(
       return 0;
     }
 
-    const runStore = new DelegationRunStore(root);
-    const run = await runStore.readRun(options.runId);
-    const status = await runStore.readStatus(options.runId);
-    if (workspaceConfig !== undefined && (run.repo_id !== options.repoId || (status && statusBindingMismatch(options, run, status)))) {
-      throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "The run does not match the selected repository and run ID.");
-    }
-    const lease = await readLeaseState(root, options.repoId, options.runId);
-
-    if (status !== undefined && TERMINAL_STATUSES[status.status] === true) {
-      stdout(JSON.stringify({
-        repo_id: options.repoId,
-        run_id: options.runId,
-        status: status.status,
-        cancel_state: "already_terminal",
-        lease
-      }));
-      return 0;
-    }
-
-    if (status === undefined || status.status === "pending") {
-      // A locally unsubmitted run has no runner turn to stop. The transition
-      // that marks such a run canceled belongs to the process that owns
-      // submission, so this stage writes nothing.
-      stdout(JSON.stringify({
-        repo_id: options.repoId,
-        run_id: options.runId,
-        status: status?.status ?? null,
-        cancel_state: "not_submitted",
-        lease
-      }));
-      return 0;
-    }
-
-    const binding = await new ControlPlaneStateStore(root).read(options.repoId, options.runId);
-    const record = await new CancelIntentStore(root).requestCancel({
-      repoId: options.repoId,
-      runId: options.runId,
-      reason: "cancel_requested",
-      operationId: binding?.operation_id ?? null
-    });
-    stdout(JSON.stringify({
-      repo_id: options.repoId,
-      run_id: options.runId,
-      status: status.status,
-      cancel_state: record.state,
-      reason: record.reason,
-      requested_at: record.requested_at,
-      lease
-    }));
+    const input = { repo_id: options.repoId, run_id: options.runId };
+    const receipt = workspaceConfig === undefined
+      ? await requestLocalCancellation(root, input)
+      : await cancelCodexRun(registry, input);
+    stdout(JSON.stringify(receipt));
     return 0;
   } catch (error) {
     if (error instanceof CliUsageError) {
@@ -158,13 +93,6 @@ export async function runCodexCancelCli(
     stderr(`Error: ${toRepoReaderError(error).message}`);
     return 1;
   }
-}
-
-async function readLeaseState(root: string, repoId: string, runId: string): Promise<LeaseState> {
-  const store = new RunnerLockStore(root);
-  const lock = await store.read(repoId, runId);
-  if (lock === undefined) return "none";
-  return store.isStale(lock) ? "stale" : "live";
 }
 
 function parseArguments(
