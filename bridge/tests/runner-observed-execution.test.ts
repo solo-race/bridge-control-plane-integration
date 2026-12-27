@@ -78,8 +78,21 @@ async function setup(scenario: string, runner: "pi_rpc" | "codex_app_server" = "
     }, registry);
     return (await new DelegationRunStore(root).readStatus(runId))!;
   };
-  return { root, sandbox, input, git, write, read, run, paths, policy: new WritePolicy(writes) };
+  return { root, sandbox, input, git, write, read, run, paths, plane, policy: new WritePolicy(writes) };
 }
+
+test.for(["index", "worktree", "prompt", "gate"])("rejects a changed %s before attributing a queued Codex task", { timeout: 30_000 }, async (kind) => {
+  const { root, run, plane, paths, git, write, input } = await setup("execution-ok");
+  if (kind === "index") git("add", "src/app.ts");
+  if (kind === "worktree") await write("src/other.ts", "changed before execution");
+  if (kind === "prompt") await write(paths.prompt_path, "replaced");
+  if (kind === "gate") await write(paths.run_dir + "/review-gate.json", "{}");
+  expect(await run()).toMatchObject({ status: "failed", result_found: false, changed_paths: [] });
+  const events = await new DelegationRunStore(root).readEvents(input.run_id, input.repo_id);
+  expect(events.at(-1)?.summary).toBe(kind === "index" || kind === "worktree"
+    ? "CODEX_BASELINE_CHANGED_BEFORE_SUBMISSION" : "RUNNER_HANDOFF_CHANGED_BEFORE_SUBMISSION");
+  expect((await plane.readCalls()).some(({ name }) => name === "codex_submit_task")).toBe(false);
+});
 
 test.for(["pi_rpc", "codex_app_server"] as const)("records %s completion from observation, not model JSON", { timeout: 30_000 }, async (runner) => {
   const fixture = await setup("execution-ok", runner);

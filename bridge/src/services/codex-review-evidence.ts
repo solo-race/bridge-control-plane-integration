@@ -26,7 +26,7 @@ export async function readReviewPathStates(
   return git.pathStates(claimedPaths.filter((path) => currentPaths.includes(path)));
 }
 
-export function piBaselineDrift(manifest: DelegationRunManifestV3, currentPathStates: readonly GitPathState[]): string[] {
+export function indexedBaselineDrift(manifest: DelegationRunManifestV3, currentPathStates: readonly GitPathState[]): string[] {
   // These manifests require a complete indexed baseline.
   const baselineStates = new Map(manifest.baseline.initial_path_states!.map((state) => [state.path, state]));
   const currentStates = new Map(currentPathStates.map((state) => [state.path, state]));
@@ -63,7 +63,7 @@ export function correlateCodexReviewPaths(input: {
 
   if (input.manifest?.schema_version === 3 && (input.manifest.result_mode || input.manifest.task.runner.requested_runner === "pi_rpc")) {
     if (input.currentPathStates === undefined) throw new Error("Indexed review requires current Git path states.");
-    const dirtyBaselineChanges = piBaselineDrift(input.manifest, input.currentPathStates);
+    const dirtyBaselineChanges = indexedBaselineDrift(input.manifest, input.currentPathStates);
     const attributable = uniqueSorted([...observedAfterBaseline, ...dirtyBaselineChanges]);
     const observed = uniqueSorted([...attributable, ...committed]);
     const observedSet = new Set(observed);

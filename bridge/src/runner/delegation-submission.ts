@@ -10,13 +10,17 @@ import {
   type CancelIntentRecord
 } from "../delegation/cancel-intent-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
+import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
 import { readResumeSourceBinding } from "../delegation/resume-source.js";
 import { DelegationRunStore } from "../delegation/run-store.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { GitService } from "../services/git-service.js";
-import { piBaselineDrift } from "../services/codex-review-evidence.js";
+import { evaluateCodexRunIntegrity } from "../services/codex-run-integrity.js";
+import { codexRunPaths } from "../services/codex-run-paths.js";
+import { hasBoundReviewGate } from "../services/delegation-gate-service.js";
+import { indexedBaselineDrift } from "../services/codex-review-evidence.js";
 import type { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
 import { recordSteeringRuntime } from "./steering-runtime.js";
 import { runnerFor } from "./delegation-binding.js";
@@ -56,7 +60,9 @@ import {
 type SubmitRejectionCode = "CODEX_PROJECT_NOT_FOUND" | "INVALID_ARGUMENT";
 type SubmissionRejectionCode = SubmitRejectionCode
   | "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
-  | "PI_BASELINE_CHANGED_BEFORE_SUBMISSION";
+  | "PI_BASELINE_CHANGED_BEFORE_SUBMISSION"
+  | "CODEX_BASELINE_CHANGED_BEFORE_SUBMISSION"
+  | "RUNNER_HANDOFF_CHANGED_BEFORE_SUBMISSION";
 
 async function readReadyPreflight(adapter: CodexControlPlaneAdapter) {
   const preflight = await adapter.preflight();
@@ -171,9 +177,10 @@ export async function reconcileOwnedSubmission(
   // idempotently, and the bound path delivers the stop against the operation
   // it names.
   const hasOperationBinding = state !== undefined && state.operation_id !== null;
-  // Pi checkpoints the request target before submit. Runtime accounting
+  const manifest = selected.run.manifest as DelegationRunManifestV3;
+  // New observed runs and Pi checkpoint the target before submit. Accounting
   // alone is not evidence: it can start after a connection error.
-  const mayHaveSubmitted = pi
+  const mayHaveSubmitted = pi || manifest.result_mode
     ? state?.project_id != null || state?.pi_cwd_submission === true
     : attempt !== undefined;
   let stopIntent = await loadStopIntent(consumer, selected.repoId, selected.runId);
@@ -200,7 +207,6 @@ export async function reconcileOwnedSubmission(
   // plane. This leaves a validated checkpoint even if health/preflight or
   // the subsequent submit call fails.
   if (state === undefined && allowSubmit) {
-    const manifest = selected.run.manifest;
     const resumeFrom = selected.run.runner.resume_from_run_id;
     state = await stateStore.create({
       repo_id: selected.repoId,
@@ -283,21 +289,34 @@ export async function reconcileOwnedSubmission(
     if (state === undefined) {
       throw controlPlaneBindingMissing();
     }
-    if (pi && !mayHaveSubmitted) {
-      const manifest = selected.run.manifest as DelegationRunManifestV3;
+    if (manifest.result_mode) {
+      const paths = codexRunPaths(selected.runId);
+      const [prompt, gateBound] = await Promise.all([
+        readSafeRunArtifact(selected.root, paths.promptPath, 512 * 1024),
+        hasBoundReviewGate(selected.root, manifest)
+      ]);
+      if (!gateBound || !evaluateCodexRunIntegrity(manifest, prompt, paths).integrity.manifest_bound) {
+        // A lost submit acknowledgement could hide a live operation. Never
+        // turn an uncertain replay into a spurious local terminal.
+        if (mayHaveSubmitted) throw policyBlocked("handoff_changed", "Restore the bound task before retrying submission.");
+        return await closeRejectedSubmission(consumer, selected, status, "RUNNER_HANDOFF_CHANGED_BEFORE_SUBMISSION");
+      }
+    }
+    if ((pi || manifest.result_mode) && !mayHaveSubmitted) {
       const git = new GitService(selected.root);
       const [gitStatus, fingerprint, currentPathStates] = await Promise.all([
         git.status(), git.worktreeFingerprint(), git.pathStates(manifest.baseline.initial_changed_paths, true)
       ]);
-      const changedPaths = piBaselineDrift(manifest, currentPathStates);
+      const changedPaths = indexedBaselineDrift(manifest, currentPathStates);
       if (gitStatus.head_sha !== manifest.baseline.head_sha
         || fingerprint !== manifest.baseline.worktree_fingerprint
         || changedPaths.length > 0) {
-        return await closeRejectedSubmission(consumer, selected, status, "PI_BASELINE_CHANGED_BEFORE_SUBMISSION");
+        return await closeRejectedSubmission(consumer, selected, status,
+          pi ? "PI_BASELINE_CHANGED_BEFORE_SUBMISSION" : "CODEX_BASELINE_CHANGED_BEFORE_SUBMISSION");
       }
       if (state.operation_type === "start_chat") {
         await consumer.refreshOwnedLease(selected);
-        state = await stateStore.update(selected.repoId, selected.runId, projectId === undefined
+        state = await stateStore.update(selected.repoId, selected.runId, pi && projectId === undefined
           ? { pi_cwd_submission: true }
           : { project_id: projectId });
       }
@@ -350,7 +369,6 @@ export async function reconcileOwnedSubmission(
       const piBudget = pi
         ? (await consumer.runtimeReaderFor(selected.root).read(selected.run, status, [])).effective_max_runtime_ms
         : null;
-      const manifest = selected.run.manifest;
       operation = await adapter.submit(selected.runId, {
         resumeThreadId: state.resume_thread_id,
         threadName: pi

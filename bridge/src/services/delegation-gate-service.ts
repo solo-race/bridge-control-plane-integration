@@ -42,6 +42,18 @@ const MAX_PROMPT_BYTES = 512 * 1024;
 
 export type DelegationGateOperation = "review" | "ship" | "stage" | "commit" | "stage_commit" | "runner_commit";
 
+export async function hasBoundReviewGate(root: string, manifest: DelegationRunManifestV3): Promise<boolean> {
+  const path = codexRunPaths(manifest.run_id).reviewGatePath;
+  const text = await readSafeRunArtifact(root, path, MAX_GATE_BYTES);
+  if (!text) return false;
+  try {
+    const gate = DelegationReviewGateSchema.parse(JSON.parse(text));
+    return hashCanonical(gate) === hashCanonical(buildDelegationReviewGate(manifest));
+  } catch {
+    return false;
+  }
+}
+
 export class DelegationGateService {
   private readonly git: GitService;
 
@@ -169,6 +181,7 @@ export class DelegationGateService {
     manifest: DelegationRunManifestV3;
     write_policy: WritePolicy;
     dry_run?: boolean;
+    expected_missing?: boolean;
   }): Promise<{ gate: DelegationReviewGate; gate_path: string; written: boolean }> {
     const gate = buildDelegationReviewGate(input.manifest);
     const paths = codexRunPaths(input.manifest.run_id);
@@ -176,6 +189,7 @@ export class DelegationGateService {
     input.write_policy.assertAllowed({ path: paths.reviewGatePath, bytes, action: "write" });
     const existing = await readSafeRunArtifact(this.root, paths.reviewGatePath, MAX_GATE_BYTES);
     if (existing !== undefined) {
+      if (input.expected_missing) throw new RepoReaderError("WRITE_TARGET_EXISTS", "Run id already in use. Choose a new run_id.");
       const parsed = DelegationReviewGateSchema.parse(JSON.parse(existing) as unknown);
       if (parsed.gate_sha256 !== delegationReviewGateSha256(parsed) || hashCanonical(parsed) !== hashCanonical(gate)) {
         throw new RepoReaderError("DELEGATION_REVIEW_GATE_INVALID", "Existing review gate does not match the bound Delegation v3 manifest.", {

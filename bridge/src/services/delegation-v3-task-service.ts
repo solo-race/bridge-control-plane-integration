@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
 import {
   DelegationPreparedResultV3Schema,
   DelegationRunManifestV3Schema,
@@ -14,6 +16,7 @@ import {
 } from "../contracts/delegation-v3.contract.js";
 import type { z } from "zod";
 import { RepoReaderError } from "../runtime/errors.js";
+import { isAlreadyExistsError } from "../runtime/fs-helpers.js";
 import { readResumeSourceBinding } from "../delegation/resume-source.js";
 import { FileWriter } from "./file-writer.js";
 import { GitService } from "./git-service.js";
@@ -34,7 +37,7 @@ import {
   normalizeDelegationTaskV3,
   reviewRequirementForDelegationTaskV3
 } from "./delegation-v3-normalizer.js";
-import { codexRunPaths, createCodexRunId } from "./codex-run-paths.js";
+import { CODEX_RUN_DIR, codexRunPaths, createCodexRunId } from "./codex-run-paths.js";
 import { isReviewOperationalArtifact } from "./codex-review-evidence.js";
 import { DelegationGateService } from "./delegation-gate-service.js";
 import {
@@ -92,7 +95,7 @@ export class DelegationV3TaskService {
   ): Promise<z.infer<typeof DelegationWriteResultV3Schema>> {
     const resolved = await this.resolveTask(taskInput);
     const observed = resolved.task.runner.mode === "queued";
-    const baseline = await this.captureBaseline(resolved.task.run_id!, observed || resolved.task.runner.requested_runner === "pi_rpc");
+    const baseline = await this.captureBaseline(resolved.task.run_id!, observed);
     const effectiveForbidden = effectiveForbiddenPatterns(resolved.task.forbidden_paths);
     const paths = codexRunPaths(resolved.task.run_id!);
     const promptWithoutBaseline = renderDelegationPromptV3({
@@ -137,34 +140,30 @@ export class DelegationV3TaskService {
     const warnings = [...resolved.warnings];
     const writtenPaths: string[] = [];
 
-    const promptWrite = await this.writer.write({
-      path: paths.promptPath,
-      action: "write",
-      content: prompt,
-      create_dirs: true,
-      dry_run: dryRun,
-      reason
-    });
-    warnings.push(...promptWrite.warnings);
-    if (!dryRun && promptWrite.changed) writtenPaths.push(paths.promptPath);
-
-    const manifestWrite = await this.writer.write({
-      path: paths.manifestPath,
-      action: "write",
-      content: manifestText,
-      create_dirs: true,
-      dry_run: dryRun,
-      reason
-    });
-    warnings.push(...manifestWrite.warnings);
-    if (!dryRun && manifestWrite.changed) writtenPaths.push(paths.manifestPath);
-
-    const gateWrite = await this.gates.ensureGate({
-      manifest,
-      write_policy: this.writePolicy,
-      dry_run: dryRun
-    });
-    if (!dryRun && gateWrite.written) writtenPaths.push(gateWrite.gate_path);
+    // Check the entire handoff before making a discoverable task. A second
+    // client using the same run id must never replace an existing request.
+    const file = { action: "write", create_dirs: true, expected_missing: true, reason } as const;
+    const promptFile = { ...file, path: paths.promptPath, content: prompt };
+    const manifestFile = { ...file, path: paths.manifestPath, content: manifestText };
+    const gate = { manifest, write_policy: this.writePolicy, expected_missing: true };
+    await this.writer.write({ ...promptFile, dry_run: true });
+    await this.writer.write({ ...manifestFile, dry_run: true });
+    await this.gates.ensureGate({ ...gate, dry_run: true });
+    if (!dryRun) {
+      await mkdir(join(this.root, CODEX_RUN_DIR), { recursive: true });
+      try {
+        await mkdir(join(this.root, paths.runDir));
+      } catch (error) {
+        if (!isAlreadyExistsError(error)) throw error;
+        throw new RepoReaderError("WRITE_TARGET_EXISTS", "Run id already in use. Choose a new run_id.");
+      }
+      const promptWrite = await this.writer.write(promptFile);
+      const gateWrite = await this.gates.ensureGate(gate);
+      // Discovery keys off run.json. Publish it last.
+      const manifestWrite = await this.writer.write(manifestFile);
+      warnings.push(...promptWrite.warnings, ...manifestWrite.warnings);
+      writtenPaths.push(paths.promptPath, paths.manifestPath, gateWrite.gate_path);
+    }
 
     return DelegationWriteResultV3Schema.parse({
       ...this.preparedResult(resolved),

@@ -166,6 +166,38 @@ describe("DelegationV3TaskService", () => {
     await expect(store.readStatus(written.run_id)).resolves.toBeUndefined();
   });
 
+  test("only one submission can publish a run id, without overwriting a previous prompt or manifest", async () => {
+    const { root } = await repoFixture(false);
+    const input = {
+      run_id: "2026-07-18T230000Z-same-task", repo_id: "fixture", authorization_scope: ["src/**"],
+      runner: { mode: "queued", requested_runner: "codex_app_server" } as const
+    };
+    const write = (prompt: string) => taskService(root).write({ ...input, prompt });
+    const attempts = await Promise.allSettled([write("First task."), write("Other task.")]);
+    expect(attempts.filter(({ status }) => status === "fulfilled")).toHaveLength(1);
+    expect(attempts.find(({ status }) => status === "rejected")).toMatchObject({ reason: { code: "WRITE_TARGET_EXISTS" } });
+    const read = async () => {
+      const paths = codexRunPaths(input.run_id);
+      return Promise.all([paths.promptPath, paths.manifestPath, paths.reviewGatePath].map((path) => readFile(join(root, path), "utf8")));
+    };
+    const before = await read();
+    expect(before[0]).toContain(JSON.parse(before[1]!).task.prompt);
+    await expect(write("Replacement.")).rejects.toMatchObject({ code: "WRITE_TARGET_EXISTS" });
+    expect(await read()).toEqual(before);
+  });
+
+  test("a denied review gate never leaves a discoverable queued task", async () => {
+    const { root } = await repoFixture(false);
+    const policy = new WritePolicy({ enabled: true, denied_globs: ["**/review-gate.json"] });
+    const service = new DelegationV3TaskService(root, new PathSandbox(root), policy);
+    const input = {
+      run_id: "2026-07-18T230000Z-denied-gate", repo_id: "fixture", prompt: "Inspect.", authorization_scope: ["src/**"],
+      runner: { mode: "queued", requested_runner: "codex_app_server" } as const
+    };
+    await expect(service.write(input)).rejects.toMatchObject({ code: "WRITE_DENIED_GLOB" });
+    await expect(access(join(root, codexRunPaths(input.run_id).runDir))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   test("raw prompts still use the repository write and secret policies", async () => {
     const { root } = await repoFixture(false);
     const input = { repo_id: "fixture", prompt: "Fix the build.", authorization_scope: ["src/**"] };
