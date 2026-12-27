@@ -90,6 +90,25 @@ test("independent partials support queries, explicit abort and stale scratch cle
   expect(await readdir(scratch)).toEqual([]);
 });
 
+test("bounds pending uploads and recovers an interrupted cross-process request", async () => {
+  const { service, scratch } = await setup();
+  const inputs = Array.from({ length: 17 }, (_, i) => upload(`file-${i}`));
+  for (const input of inputs.slice(0, 16)) {
+    await service.upload({ ...input, ...chunk(0, "file") });
+  }
+  const next = { ...inputs[16], ...chunk(0, "file") };
+  await expect(service.upload(next)).rejects.toMatchObject({ code: "SIZE_LIMIT_EXCEEDED" });
+  await service.upload({ ...inputs[0], abort: true });
+  expect(await service.upload(next)).toMatchObject({ next_offset: 4 });
+  const busy = join(scratch, ".busy");
+  await mkdir(busy);
+  await expect(service.upload(inputs[16])).rejects.toMatchObject({ retryable: true });
+  await utimes(busy, 0, 0);
+  await expect(service.upload(inputs[16])).rejects.toMatchObject({ retryable: true });
+  expect(await service.upload(inputs[16])).toMatchObject({ next_offset: 4 });
+  expect(await service.upload({ ...inputs[16], ...chunk(4, "-16") })).toMatchObject({ complete: true });
+});
+
 test("checks offsets, overlap, chunk and file SHA-256 with recoverable progress", async () => {
   const { path, service } = await setup();
   const input = upload("abcde");

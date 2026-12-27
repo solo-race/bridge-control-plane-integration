@@ -1,10 +1,10 @@
-import { appendFile, lstat, mkdir, open, readdir, readFile, realpath, rm, rmdir } from "node:fs/promises";
+import { appendFile, lstat, mkdir, open, readdir, realpath, rm, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { UploadFileInput } from "../contracts/file-transfer.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isAlreadyExistsError, isNotFoundError } from "../runtime/fs-helpers.js";
-import { assertTransferContent, sha256 } from "./file-transfer-io.js";
+import { assertTransferContent, readTransferBytes, sha256 } from "./file-transfer-io.js";
 import { isPathWithinRoot } from "./path-sandbox.js";
 import type { RootRegistry } from "./root-registry.js";
 import { createRunLock } from "./run-lock.js";
@@ -77,6 +77,15 @@ class UploadPrefix {
     await rm(this.file, { force: true });
   }
 
+  private async read(bytes: Buffer, position = 0) {
+    const file = await open(this.file, "r");
+    try {
+      await readTransferBytes(file, bytes, position);
+    } finally {
+      await file.close();
+    }
+  }
+
   // The final chunk is never appended to scratch. If publication fails,
   // the previous offset is still valid and the same final chunk can be resent.
   async receive(input: UploadFileInput, chunk: Buffer) {
@@ -84,24 +93,21 @@ class UploadPrefix {
     if (offset > this.received) throw this.offsetError();
     const overlap = Math.min(this.received - offset, chunk.length);
     if (overlap) {
-      const file = await open(this.file, "r");
-      try {
-        const bytes = Buffer.alloc(overlap);
-        const { bytesRead } = await file.read(bytes, 0, overlap, offset);
-        if (bytesRead !== overlap || !bytes.equals(chunk.subarray(0, overlap))) throw this.offsetError();
-      } finally {
-        await file.close();
-      }
+      const bytes = Buffer.alloc(overlap);
+      await this.read(bytes, offset);
+      if (!bytes.equals(chunk.subarray(0, overlap))) throw this.offsetError();
       if (overlap === chunk.length) return { next: this.received };
     }
 
     const suffix = chunk.subarray(overlap);
     const next = this.received + suffix.length;
-    const contents = next === input.size_bytes
-      ? this.received ? Buffer.concat([await readFile(this.file), suffix]) : suffix
-      : undefined;
+    const contents = next === input.size_bytes ? Buffer.alloc(next) : undefined;
+    if (contents) {
+      if (this.received) await this.read(contents.subarray(0, this.received));
+      suffix.copy(contents, this.received);
+    }
     try {
-      if (contents && (contents.length !== input.size_bytes || sha256(contents) !== input.sha256)) {
+      if (contents && sha256(contents) !== input.sha256) {
         throw new RepoReaderError("VALIDATION_ERROR", "File size or SHA-256 mismatch. Restart the upload.", {
           retryable: true, diagnostics: { reason: "CHECKSUM_MISMATCH", next_offset: 0 }
         });

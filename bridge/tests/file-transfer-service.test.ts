@@ -79,6 +79,16 @@ test("scans the entire file before any metadata or range, including split secret
   }
 });
 
+test("never splits scanner input within a long credential line, including late batches", async () => {
+  const { service, path } = await setup();
+  const head = Buffer.alloc(MAX_CHUNK_BYTES + 1, "\n");
+  const line = Buffer.alloc(MAX_CHUNK_BYTES - 3, " ");
+  const token = Buffer.from('password="synthetic-value"\n');
+  await writeFile(path, Buffer.concat([head, line, token]));
+  await expect(service.download({ ...file, max_bytes: 0 })).rejects
+    .toMatchObject({ code: "SECRET_CANDIDATE_BLOCKED" });
+});
+
 test("only returns authorized regular files, even when exclusions are overridden", async () => {
   const { service, root, path } = await setup();
   await writeFile(path, "hello");

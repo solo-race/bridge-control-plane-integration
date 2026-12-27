@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { constants, type BigIntStats, type Stats } from "node:fs";
-import { lstat, mkdir, open, realpath } from "node:fs/promises";
+import { lstat, mkdir, open, realpath, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
-import { MAX_TRANSFER_BYTES } from "../contracts/file-transfer.contract.js";
+import { MAX_CHUNK_BYTES, MAX_TRANSFER_BYTES } from "../contracts/file-transfer.contract.js";
 import { isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
 import { PRIVATE_KEY_MARKER } from "../policies/secret-patterns.js";
 import { RepoReaderError } from "../runtime/errors.js";
@@ -69,9 +69,16 @@ export async function checkParents(root: string, path: string, mode: "existing" 
 // Exact byte transfers cannot redact. Scan the complete file, not just the
 // requested range: tokens and private key markers can span any chunk boundary.
 export function assertTransferContent(bytes: Buffer): void {
-  const text = bytes.toString("utf8");
-  if (text.search(PRIVATE_KEY_MARKER) !== -1 || scanner.hasSecretValue(text)) {
-    throw new RepoReaderError("SECRET_CANDIDATE_BLOCKED", "Secret content cannot be transferred.");
+  // Decode in line-aligned batches so a large binary does not need a second
+  // full-size UTF-16 copy. PEM blocks can span lines; either marker is blocked.
+  for (let start = 0; start < bytes.length;) {
+    const newline = bytes.indexOf(0x0a, start + MAX_CHUNK_BYTES);
+    const end = newline === -1 ? bytes.length : newline + 1;
+    const text = bytes.toString("utf8", start, end);
+    if (text.search(PRIVATE_KEY_MARKER) !== -1 || scanner.hasSecretValue(text)) {
+      throw new RepoReaderError("SECRET_CANDIDATE_BLOCKED", "Secret content cannot be transferred.");
+    }
+    start = end;
   }
 }
 
@@ -83,6 +90,14 @@ function changed(): RepoReaderError {
   return new RepoReaderError("VALIDATION_ERROR", "File changed during transfer. Retry from the beginning.", {
     retryable: true, diagnostics: { reason: "FILE_CHANGED" }
   });
+}
+
+export async function readTransferBytes(file: FileHandle, bytes: Buffer, position = 0) {
+  for (let offset = 0; offset < bytes.length;) {
+    const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, position + offset);
+    if (!bytesRead) throw changed();
+    offset += bytesRead;
+  }
 }
 
 // Keep at most one bounded, verified snapshot. Access checks and a fresh
@@ -105,11 +120,7 @@ export async function readTransferSnapshot(absolutePath: string, stat: Stats) {
     if (last?.path === absolutePath && last.id === id) return last;
 
     const bytes = Buffer.alloc(stat.size);
-    for (let offset = 0; offset < bytes.length;) {
-      const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
-      if (!bytesRead) throw changed();
-      offset += bytesRead;
-    }
+    await readTransferBytes(file, bytes);
     if (identity(await file.stat({ bigint: true })) !== id) throw changed();
     assertTransferContent(bytes);
     last = { path: absolutePath, id, bytes, sha256: sha256(bytes) };
