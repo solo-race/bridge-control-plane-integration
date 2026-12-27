@@ -1,5 +1,5 @@
 import { canonical_json, now_iso, sha256, staleness_seconds, type Payload } from "./common.js";
-import type { ServerConfig } from "./config.js";
+import { config_path, type ServerConfig } from "./config.js";
 import { visible_turn_last_error } from "./turn_tracker.js";
 
 export { json_loads_dict } from "./common.js";
@@ -71,15 +71,19 @@ export function timeline_entry(when: unknown, source: string, event: string, opt
 }
 
 export function config_fingerprint_summary(config: ServerConfig): Payload {
+  // Normalize only the path values, never the operator's IDs or root order.
+  // The local CLI can construct ServerConfig without calling load().
   return {
-    codexHome: config.codex_home,
-    sessionsDir: config.sessions_dir,
-    codexStateDb: config.codex_state_db,
-    stateDbPath: config.state_db_path,
-    codexBinaryPath: config.codex_binary_path,
-    allowedRoots: [...config.allowed_roots],
+    codexHome: config_path(config.codex_home),
+    sessionsDir: config_path(config.sessions_dir),
+    codexStateDb: config_path(config.codex_state_db),
+    stateDbPath: config_path(config.state_db_path),
+    codexBinaryPath: config_path(config.codex_binary_path),
+    allowedRoots: config.allowed_roots.map(path => config_path(path)),
     ...(config.inherit_permissions && { permissionMode: "inherit" }),
-    ...(config.bound_projects !== null && { boundProjects: { ...config.bound_projects } }),
+    ...(config.bound_projects !== null && {
+      boundProjects: Object.fromEntries(Object.entries(config.bound_projects).map(([id, path]) => [id, config_path(path)])),
+    }),
     ...(config.bridge_project_ids !== null && { bridgeProjectIds: { ...config.bridge_project_ids } }),
   };
 }

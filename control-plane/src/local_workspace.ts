@@ -5,7 +5,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync 
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import {
-  ServerConfig, discover_codex_binary, is_absolute_path, is_path_under, normcase, project_id_for_path,
+  ServerConfig, config_path, discover_codex_binary, is_absolute_path, is_path_under, normcase, project_id_for_path,
 } from "./config.js";
 import { invalid_argument } from "./errors.js";
 
@@ -97,10 +97,10 @@ export function local_config({ execution_mode = "client" } = {}): ServerConfig {
     projects_registry_path: join(state, "projects.json"),
     kb_history_projects_root: join(state, "history"),
     codex_home: home,
-    sessions_dir: join(home, "sessions"),
-    archived_sessions_dir: join(home, "archived_sessions"),
-    codex_state_db: join(home, "state_5.sqlite"),
-    codex_logs_db: join(home, "logs_2.sqlite"),
+    sessions_dir: config_path(home, "sessions"),
+    archived_sessions_dir: config_path(home, "archived_sessions"),
+    codex_state_db: config_path(home, "state_5.sqlite"),
+    codex_logs_db: config_path(home, "logs_2.sqlite"),
     state_db_path: join(state, "operations.sqlite3"),
     codex_binary_path: absolute_env("CODEX_BINARY_PATH") || discover_codex_binary(),
     pi_binary_path: absolute_env("CODEX_MCP_PI_BINARY"),

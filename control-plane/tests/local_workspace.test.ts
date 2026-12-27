@@ -4,7 +4,7 @@ import {
   rmSync, statSync, symlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { project_id_for_path } from "../src/config.js";
 import { CodexMcpError } from "../src/errors.js";
@@ -99,6 +99,14 @@ describe("isolated local workspace", () => {
       sessions_dir: join(home, ".codex", "sessions"), codex_state_db: join(home, ".codex", "state_5.sqlite"),
       state_db_path: join(home, ".local", "state", "codex-workspace", config.local_worktree!.key, "operations.sqlite3"),
     });
+  });
+
+  it("retains parent segments in local Codex paths for existing worker fingerprints", () => {
+    const codex_home = [home, "alias", "..", "config"].join(sep);
+    vi.stubEnv("CODEX_HOME", codex_home + sep);
+    const config = local_config();
+    expect(config.sessions_dir).toBe(codex_home + sep + "sessions");
+    expect(config.codex_state_db).toBe(codex_home + sep + "state_5.sqlite");
   });
 
   it("refuses non-checkouts without creating state", () => {

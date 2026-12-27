@@ -20,7 +20,9 @@ test("existing queue fingerprints preserve spaced UTF-8, optional grants and per
     state_db_path: "/var/db", allowed_roots: ["/a", "/β"],
   });
   const fingerprint = config_fingerprint(config);
-  expect(fingerprint).toBe("dc9ac32a90675a18e34acee7881ba5d0d98b65d4a16ee1144fca2095d28b313e");
+  expect(fingerprint).toBe(process.platform === "win32"
+    ? "e9802fcdd6df4e9a9149b7c204481f6a45b597d20b6ecc25014d5f2439340559"
+    : "dc9ac32a90675a18e34acee7881ba5d0d98b65d4a16ee1144fca2095d28b313e");
   config.codex_binary_path = "elsewhere";
   config.execution_mode = "client";
   expect(config_fingerprint_summary(config).codexBinaryPath).toBe("elsewhere");
@@ -28,7 +30,9 @@ test("existing queue fingerprints preserve spaced UTF-8, optional grants and per
   config.inherit_permissions = true;
   config.bridge_project_ids = { other: "β", repo: "alice" };
   config.bound_projects = { β: "/β", alice: "/a" };
-  expect(config_fingerprint(config)).toBe("86d124cc25568bfbb7bba44873381f544e2fddca5033e196e8be1f1d33dd92a4");
+  expect(config_fingerprint(config)).toBe(process.platform === "win32"
+    ? "c8c25ebab681f5f2ca0b7a8fc2f8ab2a05c24f2ee9d3ffc9928dab72445534ce"
+    : "86d124cc25568bfbb7bba44873381f544e2fddca5033e196e8be1f1d33dd92a4");
   config.bridge_project_ids = {};
   expect(config_fingerprint(config)).not.toBe(fingerprint);
   expect(config_fingerprint_summary(config)).toMatchObject({ bridgeProjectIds: {} });

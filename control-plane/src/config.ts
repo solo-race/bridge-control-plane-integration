@@ -7,6 +7,37 @@ import { delimiter, dirname, isAbsolute, join, normalize, parse, relative, sep, 
 import { isObject, sha256, type Payload } from "./common.js";
 import type { LocalWorktree } from "./local_workspace.js";
 
+// Durable worker identities use the spelling produced by pathlib.Path, not
+// realpath or path.normalize: a symlink followed by ".." must stay distinct.
+// Only append fixed names here; never use this to match incoming grants.
+export function config_path(value: string, ...names: string[]): string {
+  const windows = process.platform === "win32";
+  const separator = windows ? "\\" : "/";
+  let text = windows ? value.replaceAll("/", "\\") : value;
+  if (names.length) {
+    if (text && !text.endsWith(separator) && !(windows && /^[a-z]:$/i.test(text))) text += separator;
+    text += names.join(separator);
+  }
+  let root: string;
+  if (windows && text.startsWith("\\\\")) {
+    // The server and share (including the extended UNC prefix) form a
+    // single anchor. Even a bare share root has a trailing separator.
+    const parts = text.split("\\");
+    const count = text.slice(0, 8).toUpperCase() === "\\\\?\\UNC\\" ? 6 : 4;
+    root = parts.slice(0, count).join("\\");
+    const share = count === 6 || (parts[2] !== "?" && parts[2] !== ".");
+    if (parts.length > count || (parts.length === count && parts.at(-1) && share)) root += "\\";
+  } else if (windows) {
+    root = win32.parse(text).root;
+  } else {
+    root = /^\/\/(?!\/)/.test(text) ? "//" : text.startsWith("/") ? "/" : "";
+  }
+  const parts = text.slice(root.length).split(separator).filter(part => part && part !== ".");
+  // Don't turn a relative ".\C:\..." component into a drive-qualified path.
+  if (windows && !root && parts[0]?.[1] === ":") parts.unshift(".");
+  return root + parts.join(separator) || ".";
+}
+
 export const DEFAULT_CODEX_HOME = process.env.CODEX_HOME || join(homedir(), ".codex");
 export const DEFAULT_PROJECTS_ROOT = process.env.CODEX_PROJECTS_ROOT || process.cwd();
 export const DEFAULT_PROJECTS_REGISTRY = join(DEFAULT_PROJECTS_ROOT, "projects.json");
@@ -25,10 +56,10 @@ type ServerOptions = Partial<Omit<ServerConfig, "bind_projects" | "bound_project
 
 export class ServerConfig {
   codex_home = DEFAULT_CODEX_HOME;
-  sessions_dir = join(DEFAULT_CODEX_HOME, "sessions");
-  archived_sessions_dir = join(DEFAULT_CODEX_HOME, "archived_sessions");
-  codex_state_db = join(DEFAULT_CODEX_HOME, "state_5.sqlite");
-  codex_logs_db = join(DEFAULT_CODEX_HOME, "logs_2.sqlite");
+  sessions_dir = config_path(DEFAULT_CODEX_HOME, "sessions");
+  archived_sessions_dir = config_path(DEFAULT_CODEX_HOME, "archived_sessions");
+  codex_state_db = config_path(DEFAULT_CODEX_HOME, "state_5.sqlite");
+  codex_logs_db = config_path(DEFAULT_CODEX_HOME, "logs_2.sqlite");
   projects_root = DEFAULT_PROJECTS_ROOT;
   projects_registry_path = DEFAULT_PROJECTS_REGISTRY;
   kb_history_projects_root = DEFAULT_KB_HISTORY_PROJECTS_ROOT;
@@ -124,17 +155,17 @@ export class ServerConfig {
     const allowed = env.CODEX_ALLOWED_ROOTS || payload.allowed_roots;
     const config = new ServerConfig({
       codex_home: home,
-      sessions_dir: payload.sessions_dir || join(home, "sessions"),
-      archived_sessions_dir: payload.archived_sessions_dir || join(home, "archived_sessions"),
-      codex_state_db: payload.codex_state_db || join(home, "state_5.sqlite"),
-      codex_logs_db: payload.codex_logs_db || join(home, "logs_2.sqlite"),
+      sessions_dir: payload.sessions_dir || config_path(home, "sessions"),
+      archived_sessions_dir: payload.archived_sessions_dir || config_path(home, "archived_sessions"),
+      codex_state_db: payload.codex_state_db || config_path(home, "state_5.sqlite"),
+      codex_logs_db: payload.codex_logs_db || config_path(home, "logs_2.sqlite"),
       projects_root: root,
       projects_registry_path: env.CODEX_PROJECTS_REGISTRY || payload.projects_registry_path || join(root, "projects.json"),
       kb_history_projects_root: env.CODEX_KB_HISTORY_PROJECTS_ROOT || payload.kb_history_projects_root
         || join(root, "_kb_history", "projects"),
       codex_binary_path: discover_codex_binary(payload),
       pi_binary_path: env.CODEX_MCP_PI_BINARY || payload.pi_binary_path || null,
-      state_db_path: state || join(base_dir, "state", "codex-mcp-state.sqlite3"),
+      state_db_path: state ? config_path(state) : config_path(base_dir, "state", "codex-mcp-state.sqlite3"),
       allowed_roots: typeof allowed === "string" ? allowed.split(";").filter(item => item.trim())
         : Array.isArray(allowed) ? allowed.map(String) : [root],
       inherit_permissions: env.CODEX_MCP_PERMISSION_MODE === "inherit",
