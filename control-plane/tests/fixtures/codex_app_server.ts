@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import type { Payload } from "../../src/common.js";
@@ -49,7 +50,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       turnId = "turn-" + id;
       const prompt = params.input[0].text;
       const turn = { id: turnId };
-      if (prompt === "immediate") {
+      if (prompt === "tool holds stdout") {
+        // The app-server can die while a tool still owns its output pipe.
+        spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { stdio: ["ignore", "inherit", "ignore"] }).unref();
+        reply({ turn, params });
+      } else if (prompt === "immediate") {
         // Adjacent frames can arrive together, before register_turn.
         finish("already done");
         reply({ turn, params });

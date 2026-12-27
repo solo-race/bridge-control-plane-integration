@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { future_iso, now_iso, type Payload } from "../src/common.js";
 import { ServerConfig } from "../src/config.js";
@@ -57,6 +58,33 @@ it("submits on a client and dispatches exactly once under competing workers and 
   expect((await client.call("codex_get_operation_status", { operation_id })).turnId).toBe(row.turn_id);
   expect(client.app_server).toBeNull();
   expect(peer.service.app_server).toBeNull();
+});
+
+it.skipIf(process.platform === "win32")("observes app-server SIGKILL despite healthy worker heartbeats and inherited tool stdout", async () => {
+  const { client, storage, worker, submit, join } = setup();
+  const operation_id = submit("tool holds stdout");
+  const status = () => client.call("codex_get_operation_status", { operation_id });
+  worker.schedule_startable_operations();
+  await join();
+  expect(await status()).toMatchObject({ status: "running" });
+  const child = worker.service.app_server!.process!;
+  const exit = once(child, "exit");
+  child.kill("SIGKILL");
+  expect(await exit).toEqual([null, "SIGKILL"]);
+  expect(child.stdout.readableEnded).toBe(false);
+  await vi.waitFor(async () => {
+    worker.heartbeat({ role: "worker", status: "running", last_error: null });
+    expect(storage.get_worker(worker.worker_id)).toMatchObject({ status: "running", last_error: null });
+    expect((await status()).status).toBe("unknown_after_app_server_exit");
+  }, { timeout: 1500 });
+  expect(await status()).toMatchObject({
+    reconciliationState: { trustedTerminal: false },
+    executionObservation: {
+      state: "unknown", currentStatus: null, process: { state: "exited", exitCode: null, signal: "SIGKILL" },
+    },
+  });
+  expect(worker.active_operations()).toHaveLength(0);
+  expect(storage.list_resource_locks({ operation_id })).toEqual([]);
 });
 
 it("counts scheduled slots before RPC acceptance and permits steering the one active turn at capacity", async () => {
