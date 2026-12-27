@@ -243,6 +243,7 @@ export class OperationStatus {
         const evidence = json_loads_dict(receipt.execution_json).evidence;
         if (evidence) response.executionEvidence = {
           truncated: evidence.truncated,
+          ...(evidence.earlierTests ? { earlierTests: evidence.earlierTests } : {}),
           actions: evidence.actions.map(({ kind, outcome, command, test, exitCode, durationMs, observedAt }: Payload) =>
             ({ kind, outcome, command, test, exitCode, durationMs, observedAt })),
         };

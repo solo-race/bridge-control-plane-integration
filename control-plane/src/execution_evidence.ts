@@ -57,15 +57,35 @@ export function append_actions(previous: Payload | undefined, items: ObservedAct
   if (!items?.length) return previous;
   const actions = [...(previous?.actions ?? [])];
   let truncated = previous?.truncated ?? false;
+  // Retain the outcome of evicted tests without unbounded event storage.
+  // A turn snapshot can repeat events, so this is a verdict, not a count.
+  let earlierTests = previous?.earlierTests ?? (truncated ? "unknown" : "not_observed");
   for (const item of items) {
-    if (item.key && actions.some(action => action.key === item.key)) continue;
+    const prior = item.key && actions.find(action => action.key === item.key);
+    if (prior) {
+      // A command completion and its final item may carry complementary
+      // facts. Never replace a known failure with a successful snapshot.
+      if (prior.kind === item.kind) {
+        prior.test ??= item.test;
+        prior.command ??= item.command;
+        prior.durationMs ??= item.durationMs;
+        if (prior.exitCode == null || (item.exitCode != null && item.exitCode !== 0)) prior.exitCode = item.exitCode;
+        if (prior.outcome === "unknown" || item.outcome === "failed") prior.outcome = item.outcome;
+      }
+      continue;
+    }
     actions.push({ ...item, observedAt: at });
     if (actions.length > 64) {
-      actions.shift();
+      const removed = actions.shift();
+      if (removed.test && earlierTests !== "failed") {
+        if (removed.outcome === "failed" || (removed.exitCode != null && removed.exitCode !== 0)) earlierTests = "failed";
+        else if (removed.outcome !== "succeeded" || removed.exitCode !== 0) earlierTests = "unknown";
+        else if (earlierTests === "not_observed") earlierTests = "passed";
+      }
       truncated = true;
     }
   }
-  return { actions, truncated };
+  return { actions, truncated, ...(truncated ? { earlierTests } : {}) };
 }
 
 export function pi_action(record: Payload, command?: { test: string | null; label: string | null }) {

@@ -188,7 +188,8 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
           reconciliationState: { trustedTerminal: scenario !== "execution-untrusted" },
           sessionResult: { produced: !failed, source: failed ? null : "assistant" },
           executionEvidence: {
-            truncated: scenario === "execution-truncated",
+            truncated: scenario === "execution-truncated" || scenario.startsWith("execution-earlier-"),
+            ...(scenario.startsWith("execution-earlier-") ? { earlierTests: scenario.slice("execution-earlier-".length) } : {}),
             actions: [
               { kind: "write", test: null, outcome: "succeeded", durationMs: 10, exitCode: null, observedAt: new Date().toISOString() },
               {

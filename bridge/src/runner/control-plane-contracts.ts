@@ -167,6 +167,7 @@ const TestLabel = z.string().max(64).regex(
 );
 export const ControlPlaneExecutionEvidenceSchema = z.object({
   truncated: z.boolean(),
+  earlierTests: z.enum(["not_observed", "passed", "failed", "unknown"]).optional(),
   actions: z.array(z.object({
     kind: z.enum(["command", "read", "write", "search", "image", "agent", "tool"]),
     outcome: z.enum(["succeeded", "failed", "unknown"]),

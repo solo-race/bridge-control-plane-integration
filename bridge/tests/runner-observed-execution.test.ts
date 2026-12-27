@@ -125,6 +125,8 @@ test.for(["pi_rpc", "codex_app_server"] as const)("records %s completion from ob
 test.for([
   ["execution-red", "completed", "completed", "failed"],
   ["execution-truncated", "completed", "completed", "unknown"],
+  ["execution-earlier-failed", "completed", "completed", "failed"],
+  ["execution-earlier-not_observed", "completed", "completed", "passed"],
   ["execution-untrusted", "blocked_verification", "unknown", "passed"],
   ["execution-failed", "failed", "failed", "passed"],
   ["execution-foreign", "completed", "completed", "passed"],

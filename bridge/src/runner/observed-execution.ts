@@ -29,9 +29,9 @@ function executionOutcome(operation: ControlPlaneOperation): RunnerExecution["ou
 
 function testOutcome(evidence: RunnerExecution["evidence"]): RunnerExecution["tests"] {
   const tests = evidence?.actions.filter((action) => action.kind === "command" && action.test !== null) ?? [];
-  if (tests.some(({ outcome, exitCode }) => outcome === "failed" || (exitCode !== null && exitCode !== 0))) return "failed";
-  if (evidence?.truncated) return "unknown";
-  if (!tests.length) return "not_observed";
+  const earlier = evidence?.truncated ? evidence.earlierTests ?? "unknown" : "not_observed";
+  if (earlier === "failed" || tests.some(({ outcome, exitCode }) => outcome === "failed" || (exitCode !== null && exitCode !== 0))) return "failed";
+  if (earlier === "unknown" || !tests.length) return earlier;
   return tests.every(({ outcome, exitCode }) => outcome === "succeeded" && exitCode === 0) ? "passed" : "unknown";
 }
 
@@ -108,13 +108,15 @@ export async function recordObservedExecution(
   const commands = evidence?.actions.filter(({ kind }) => kind === "command") ?? [];
   const label = (action: typeof commands[number]) =>
     `${action.test ?? action.command ?? "command"}: ${action.outcome} (exit ${action.exitCode ?? "unknown"})`;
+  const tests = commands.filter(({ test }) => test !== null).map(label);
+  if (evidence?.truncated) tests.unshift(`Earlier test observations: ${evidence.earlierTests ?? "unknown"}`);
   const completed = execution.outcome === "completed";
   const summary = execution.report ?? `Runner execution: ${execution.outcome}. No final report was observed.`;
   const receipt = DelegationResultV3Schema.safeParse({
     schema_version: 3, repo_id: run.repo_id, run_id: run.run_id,
     status: completed ? "completed" : "blocked",
     summary, changed_files: paths ?? [],
-    commands_run: commands.map(label), tests: commands.filter(({ test }) => test !== null).map(label),
+    commands_run: commands.map(label), tests,
     scope_extension_required: [], blockers: completed ? [] : [`Runner execution: ${execution.outcome}.`], followups: []
   });
   // Do not publish a partial path list as if it were complete.

@@ -374,12 +374,31 @@ it("does not count test discovery, help, shell expressions or canceled commands 
   expect(command_label("git diff-custom")).toBeNull();
 });
 
-it("bounds evidence recovered from a terminal-only snapshot and reports truncation", () => {
+it.each([
+  [0, "passed"], [1, "failed"], [null, "unknown"]
+] as const)("retains test exit %s after it falls outside the bounded action window", (exitCode, verdict) => {
   const { tracker, status, thread_id } = recovery();
   tracker.record_thread_snapshot({ id: thread_id, turns: [{ id: "snapshot", status: "completed", items: [
+    { type: "commandExecution", id: "early", command: "npm test", exitCode, status: "completed" },
     ...Array.from({ length: 120 }, (_, i) => ({ type: "fileChange", id: String(i), status: "completed" })),
+    { type: "commandExecution", id: "late", command: "npm test", exitCode: 0, status: "completed" },
     { type: "agentMessage", text: "done" },
   ] }] });
-  expect(status("snapshot").executionEvidence.truncated).toBe(true);
+  expect(status("snapshot").executionEvidence).toMatchObject({ truncated: true, earlierTests: verdict });
   expect(status("snapshot").executionEvidence.actions).toHaveLength(64);
+});
+
+it("joins complementary action receipts and retains a failing exit across duplicate snapshots", () => {
+  const { tracker, status, thread_id } = recovery();
+  const turn_id = "duplicate";
+  tracker.register_turn({ thread_id, turn_id });
+  const ids = { threadId: thread_id, turnId: turn_id };
+  const item = { type: "commandExecution", id: "same", command: "go test ./..." };
+  tracker.record_event({ method: "item/completed", params: { ...ids, item } });
+  tracker.record_event({ method: "turn/completed", params: { ...ids, turn: { id: turn_id, items: [
+    { ...item, command: undefined, exitCode: 2 }, { ...item, exitCode: 0 }
+  ] } } });
+  expect(status(turn_id).executionEvidence.actions).toMatchObject([
+    { kind: "command", test: "go test", exitCode: 2, outcome: "failed" }
+  ]);
 });
