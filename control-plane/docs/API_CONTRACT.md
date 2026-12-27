@@ -761,7 +761,8 @@ Missing evidence means no usable observations, not a successful test run.
 }
 ```
 
-Each entry records a kind, outcome and observation time. Command and test
+Each entry records a kind, outcome and first observation time. Starts and
+exits are joined by item ID; a start alone has an unknown outcome. Command and test
 labels are allowlisted; exit code and duration are nullable. This projection
 does not include arguments, arbitrary command lines, tool payloads or output.
 It retains at most 64 actions; when `truncated` is true, `earlierTests`

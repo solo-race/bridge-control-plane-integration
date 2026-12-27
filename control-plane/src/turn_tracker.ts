@@ -30,6 +30,23 @@ function progress_stage(method: string, params: Payload): string | undefined {
   return undefined;
 }
 
+function streamed_action(method: string, params: Payload, id: string | null) {
+  const command = method.startsWith("item/commandExecution/");
+  const item = command ? params : params.item;
+  if (!isObject(item)) return;
+  const type = command ? "commandExecution" : item.type;
+  switch (method) {
+    case "item/started": case "item/commandExecution/started":
+      // Some runtimes send the command only at start, and only the exit at
+      // completion. Keep a correlated label, never a speculative success.
+      if (id) return observed_action({ id, type, command: item.command });
+      return;
+    case "item/completed": case "item/commandExecution/completed":
+    case "item/failed": case "item/commandExecution/failed":
+      return observed_action({ ...item, id, type }, method.endsWith("/failed"));
+  }
+}
+
 function normalize_status(raw: unknown): string {
   const value = isObject(raw) ? raw.type || raw.status || raw.state : raw;
   const status = String(value || "").trim().toLowerCase();
@@ -534,9 +551,7 @@ export class TurnTracker {
       else if (method === "item/completed" && isObject(params.item)) result_source = execution_output_source(params.item);
       else if (method === "item/commandExecution/completed") result_source = execution_output_source({ ...params, type: "commandExecution" });
     }
-    const action = (method === "item/completed" || method === "item/failed") && isObject(params.item)
-      ? observed_action(params.item, method === "item/failed")
-      : method === "item/commandExecution/completed" ? observed_action({ ...params, id: item_id, type: "commandExecution" }) : undefined;
+    const action = attributed && !current?.completed_at ? streamed_action(method, params, item_id) : undefined;
     const sequence = safe_int(params.sequence);
     this.storage.record_tracked_turn_progress_event({
       event_hash: stable_hash({ payload, received_at }), turn_id, thread_id, event_type: method, item_id,

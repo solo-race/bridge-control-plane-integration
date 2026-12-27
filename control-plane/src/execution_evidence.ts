@@ -52,7 +52,7 @@ export function observed_action(item: Payload, failed = false) {
 export type ObservedAction = NonNullable<ReturnType<typeof observed_action>>;
 
 // No raw ids, arguments, commands, output, or assistant text are persisted
-// here. Item ids correlate a completion event with its later turn snapshot.
+// here. Item ids correlate starts, completions and later turn snapshots.
 export function append_actions(previous: Payload | undefined, items: ObservedAction[] | undefined, at: string) {
   if (!items?.length) return previous;
   const actions = [...(previous?.actions ?? [])];
@@ -96,8 +96,8 @@ export function pi_action(record: Payload, command?: { test: string | null; labe
     exitCode: result.exitCode ?? result.details?.exitCode, durationMs: record.durationMs,
   })!;
   if (isCommand) {
-    action.test = command ? command.test : test_command(record.args?.command);
-    action.command = command ? command.label : command_label(record.args?.command);
+    action.test = command?.test ?? test_command(record.args?.command);
+    action.command = command?.label ?? command_label(record.args?.command);
   }
   if (record.toolName === "read") action.kind = "read";
   if (["write", "edit"].includes(record.toolName)) action.kind = "write";

@@ -402,3 +402,29 @@ it("joins complementary action receipts and retains a failing exit across duplic
     { kind: "command", test: "go test", exitCode: 2, outcome: "failed" }
   ]);
 });
+
+it("joins command labels on attributed starts with exits on separate completion events", () => {
+  const { tracker, status, thread_id } = recovery();
+  const turn_id = "split-exit";
+  tracker.register_turn({ thread_id, turn_id });
+  const ids = { threadId: thread_id, turnId: turn_id };
+  const start = { type: "commandExecution", command: "npm test private-arg", id: "first" };
+  tracker.record_event({ method: "item/started", params: { ...ids, item: start } });
+  tracker.record_event({ method: "item/commandExecution/completed", params: { ...ids, itemId: "first", exitCode: 1 } });
+  tracker.record_event({ method: "item/commandExecution/started", params: {
+    ...ids, itemId: "second", command: "pytest private-path",
+  } });
+  tracker.record_event({ method: "item/completed", params: { ...ids,
+    item: { type: "commandExecution", id: "second", exitCode: 0 },
+  } });
+  tracker.record_event({ method: "item/started", params: { threadId: thread_id, item: { ...start, id: "unbound" } } });
+  tracker.record_event({ method: "item/started", params: { ...ids, item: { ...start, id: "unfinished", exitCode: 0 } } });
+  tracker.record_event({ method: "turn/interrupted", params: ids });
+  const evidence = status(turn_id).executionEvidence;
+  expect(evidence.actions).toMatchObject([
+    { test: "npm test", exitCode: 1, outcome: "failed" },
+    { test: "pytest", exitCode: 0, outcome: "succeeded" },
+    { test: "npm test", exitCode: null, outcome: "unknown" },
+  ]);
+  expect(JSON.stringify(evidence)).not.toMatch(/private-|unbound|unfinished/);
+});

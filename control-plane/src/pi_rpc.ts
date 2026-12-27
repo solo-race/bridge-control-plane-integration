@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { isObject, type Payload } from "./common.js";
 import { WINDOWS_CMD } from "./config.js";
-import { command_label, pi_action, test_command, type ObservedAction } from "./execution_evidence.js";
+import { pi_action, type ObservedAction } from "./execution_evidence.js";
 import { PROBE_AFTER_MS, PROBE_TIMEOUT_MS, type ExecutionEvent } from "./execution_observation.js";
 import { NO_SESSION_RESULT, has_output, nonblank } from "./session_result.js";
 
@@ -397,10 +397,12 @@ class Session {
           activity(record.type, "waiting_for_model");
           break;
         case "tool_execution_start": {
-          if (record.toolName === "bash" && record.toolCallId && commands.size < 64) {
-            commands.set(record.toolCallId, { test: test_command(record.args?.command), label: command_label(record.args?.command) });
+          const { toolName, toolCallId, args } = record;
+          const action = toolName && toolCallId ? pi_action({ toolName, toolCallId, args }) : undefined;
+          if (action?.kind === "command" && commands.size < 64) {
+            commands.set(toolCallId, { test: action.test, label: action.command });
           }
-          activity(record.type, "executing_tool");
+          activity(record.type, "executing_tool", action && [action]);
           break;
         }
         case "tool_execution_update":

@@ -200,6 +200,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         case "receipt tests":
           emit("tool_execution_start", { toolCallId: "tool1", toolName: "bash", args: { command: "node --test private-file" } });
           emit("tool_execution_end", { toolCallId: "tool1", toolName: "bash", result: { details: { exitCode: 1 } }, isError: true });
+          emit("tool_execution_start", { toolCallId: "tool2", toolName: "bash", args: { command: "pytest private-file" } });
           assistant("Reported completion");
           break;
         case "receipt tool": emit("tool_execution_end", { result: { content: [{ text: "ok" }] }, isError: false }); break;
