@@ -3,6 +3,7 @@ import {
   staleness_seconds, type Payload,
 } from "./common.js";
 import { path_key } from "./config.js";
+import { execution_json } from "./execution_observation.js";
 import { interaction_row_to_tool } from "./pending_interactions.js";
 import { plan_quality_payload } from "./plan_quality.js";
 import { assistant_text, execution_output_source, keep_settled_turn, nonblank, tracked_result } from "./session_result.js";
@@ -290,8 +291,10 @@ export class TurnTracker {
     if (current && current.thread_id !== thread_id) throw new Error("Turn is already bound to another thread.");
     const status = current && TERMINAL_STATUSES.has(current.status) ? current.status : options.status ?? "running";
     const started_at = options.started_at || current?.started_at || now_iso();
+    const updated_at = now_iso();
     this.storage.upsert_tracked_turn({
-      ...current, turn_id, thread_id, chat_id, project_id, project_path, status, started_at, updated_at: now_iso(),
+      ...current, turn_id, thread_id, chat_id, project_id, project_path, status, started_at, updated_at,
+      execution_json: current?.execution_json ?? execution_json(current, { kind: "progress", method: "turn/start" }, updated_at),
       source: "app_server", accepted_at: current?.accepted_at || started_at, request_id: options.request_id || current?.request_id,
       process_generation: options.process_generation ?? current?.process_generation ?? this.current_generation?.(),
       last_event_seq: current?.last_event_seq || 0,
@@ -538,7 +541,7 @@ export class TurnTracker {
     const [completed_at, completed_corrected] = safe_codex_timestamp(turn.completed_at);
     const [updated_at, updated_corrected] = safe_codex_timestamp(turn.updated_at);
     const [started_at, started_corrected] = safe_codex_timestamp(turn.started_at);
-    const trusted = TERMINAL_STATUSES.has(status) && !!completed_at;
+    const trusted = completion_observed && !!completed_at;
     const final_message = trusted && status === "completed" ? truncate(assistant_text(turn), message_max_chars) : null;
     const pending = this.storage.pending_for_turn(turn).map(interaction_row_to_tool);
     const raw_plans = this.storage.get_tracked_turn_plans(turn_id);

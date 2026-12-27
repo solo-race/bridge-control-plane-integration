@@ -3,6 +3,7 @@ import { basename, join } from "node:path";
 import { bounded_int, isObject, now_iso, optional_string, required_string, truncate_text, type Payload } from "./common.js";
 import { redact_text } from "./diagnostics.js";
 import { turn_not_found } from "./errors.js";
+import { execution_observation } from "./execution_observation.js";
 import type { Project, TranscriptSummary } from "./models.js";
 import {
   fallback_terminal_should_replace_live, mark_recovered_terminal_evidence, merge_turn_messages,
@@ -36,7 +37,9 @@ function tracked_status(ctx: ToolService, turn: Payload, options: TurnOptions): 
   if (app_server?.tracker) {
     const status = app_server.tracker.get_turn_status(turn_id, options);
     if (!status) return null;
-    status.source = app_server.running && status.processGeneration === app_server.process_generation ? "live" : "storage";
+    const observed = execution_observation(turn, status.status);
+    status.source = app_server.running && status.processGeneration === app_server.process_generation
+      && observed.state !== "unknown" ? "live" : "storage";
     const messages = status.latestMessages?.length ? status.latestMessages : status.last_messages;
     status.latestMessages = status.last_messages = Array.isArray(messages)
       ? messages.filter(isObject).filter(m => optional_string(m.text)).map(m => ({ ...m, text: optional_string(m.text) }))
@@ -225,5 +228,6 @@ export function turn_status_with_history_text(ctx: ToolService, args: Payload): 
     Object.assign(status, turn_progress_status_fields(ctx.storage, turn_id, { ...options, thread_id: status.threadId }));
   }
   const surface = "turn_status";
+  status.executionObservation = execution_observation(record, status.status, status.terminalEvidence?.observedAt);
   return [ctx.attach_agent_guidance(normalize_public_status_payload(status, { surface }), { surface }), raw];
 }

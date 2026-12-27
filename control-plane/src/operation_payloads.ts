@@ -7,7 +7,7 @@ import { interaction_row_to_tool } from "./pending_interactions.js";
 import { plan_quality_payload } from "./plan_quality.js";
 import {
   OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES,
-  TURN_COMPLETION_OBSERVED_STATUSES, TURN_TERMINAL_STATUSES,
+  TURN_COMPLETION_OBSERVED_STATUSES,
 } from "./statuses.js";
 import { is_sqlite_busy } from "./storage_database.js";
 import { PI_SELECTION_FIELDS, runtime_policy_public_fields, safe_digest } from "./tool_inputs.js";
@@ -28,7 +28,7 @@ export function turn_status_with_final_message(status: unknown, final_message?: 
 export function terminal_evidence_from_status(status: unknown, { source, observed_at, method }: {
   source: string; observed_at: unknown; method: string;
 }): Payload {
-  const trusted = TURN_TERMINAL_STATUSES.has(turn_status_with_final_message(status)) && hasValue(observed_at);
+  const trusted = TURN_COMPLETION_OBSERVED_STATUSES.has(turn_status_with_final_message(status)) && hasValue(observed_at);
   return {
     trusted, source: trusted ? source : null, method: trusted ? method : null,
     observedAt: trusted ? observed_at : null,
@@ -36,10 +36,9 @@ export function terminal_evidence_from_status(status: unknown, { source, observe
 }
 
 export function turn_status_has_trusted_terminal_evidence(status: Payload | null | undefined): boolean {
-  if (!isObject(status)) return false;
+  if (!isObject(status) || !TURN_COMPLETION_OBSERVED_STATUSES.has(turn_status_with_final_message(status.status))) return false;
   if (isObject(status.terminalEvidence)) return hasValue(status.terminalEvidence.trusted);
-  return TURN_TERMINAL_STATUSES.has(turn_status_with_final_message(status.status)) &&
-    hasValue(status.completedAt || status.completed_at) && hasValue(status.completionObserved);
+  return hasValue(status.completedAt || status.completed_at) && hasValue(status.completionObserved);
 }
 
 export function fallback_terminal_should_replace_live(

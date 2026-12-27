@@ -112,7 +112,7 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
         "request_json", "result_json", "last_error", "attempt_count", "updated_at", "started_at", "completed_at",
         "app_server_generation", "latest_report_hash", "final_report_json", "lease_owner", "lease_expires_at",
         "next_attempt_at", "max_attempts", "last_heartbeat_at", "submitter_config_fingerprint",
-        "worker_config_fingerprint", "worker_config_summary_json",
+        "worker_config_fingerprint", "worker_config_summary_json", "execution_json",
       ]);
     }
 

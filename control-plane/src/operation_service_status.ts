@@ -6,6 +6,7 @@ import { path_key } from "./config.js";
 import { DiagnosticScope } from "./diagnostic_scope.js";
 import { event_to_tool } from "./diagnostics.js";
 import { CodexMcpError, invalid_argument } from "./errors.js";
+import { execution_observation } from "./execution_observation.js";
 import { operation_consumes_turn_slot } from "./lock_planner.js";
 import {
   operation_next_action, operation_poll_after, operation_reconciliation_state, operation_request_from_row,
@@ -124,7 +125,7 @@ function attach_recommendations(response: Payload): void {
   const reason = response.queueState.queuedReason;
   const mismatch = response.configRecoveryState?.state === "mismatch";
   let action = operation_next_action(response);
-  if (mismatch) action = "inspect_diagnostics";
+  if (mismatch || response.phase === "recovery_pending") action = "inspect_diagnostics";
   else if (["resource_lock_conflict", "write_project_slot_limit"].includes(reason)) action = "wait_for_resource_lock";
   else if (["global_slot_limit", "project_slot_limit", "agent_slot_limit", "thread_slot_limit"].includes(reason)) action = "wait_for_worker_slot";
   else if (["worker_health_degraded", "app_server_backpressure", "config_fingerprint_mismatch"].includes(reason)) action = "inspect_worker_health";
@@ -178,7 +179,8 @@ export class OperationStatus {
     }
     let turn: Payload | null = null, history_text: string | null = null;
     if (pi) {
-      turn = { source: "pi_rpc", threadId: thread_id, turnId: turn_id, status: latest.status, updatedAt: latest.updated_at };
+      turn = { source: "pi_rpc", threadId: thread_id, turnId: turn_id, status: latest.status,
+        updatedAt: pi.settledAt ?? json_loads_dict(latest.execution_json).lastObservedAt ?? pi.promptAcceptedAt ?? null };
       if (pi.settledAt) {
         if ("sessionResult" in pi) turn.sessionResult = pi.sessionResult;
         turn.terminalEvidence = { source: "pi_rpc.agent_settled", observedAt: pi.settledAt, trusted: true };
@@ -244,13 +246,21 @@ export class OperationStatus {
     if (interactions.length && !OPERATION_TERMINAL_STATUSES.has(response.status)) {
       const status = interactions.some(item => item.kind === "user_input") ? "waiting_for_user_input" : "waiting_for_approval";
       response.status = response.phase = status;
-      if (latest.status !== status) storage.update_operation(operation_id, { status, phase: status, updated_at: now_iso() });
+      if (latest.status !== status) storage.run(`UPDATE codex_operations SET status = ?, phase = ?, updated_at = ?
+        WHERE operation_id = ? AND status = ?`, [status, status, now_iso(), operation_id, latest.status]);
     }
+    const observed = turn?.executionObservation;
+    const observation = observed && (turn?.status === response.status || !OPERATION_TERMINAL_STATUSES.has(response.status))
+      ? { ...observed, recordedStatus: response.status, currentStatus: observed.currentStatus && response.status }
+      : execution_observation(latest, response.status, turn?.terminalEvidence?.observedAt);
+    response.executionObservation = observation;
+    if (observation.state === "unknown" && !OPERATION_TERMINAL_STATUSES.has(response.status)) response.phase = "recovery_pending";
     response.source = turn?.source === "live" ? "live" : "storage";
     response.operationRowAgeSeconds = response.stalenessSeconds = staleness_seconds(latest.updated_at);
     response.stalenessMeaning = "operation_row_age";
     response.turnFreshness = {
-      lastProgressAgeSeconds: staleness_seconds(response.latestProgressAt),
+      lastProgressAgeSeconds: staleness_seconds(observation.lastProgressAt ?? response.latestProgressAt),
+      lastObservationAgeSeconds: staleness_seconds(observation.lastObservedAt),
       turnStatusAgeSeconds: staleness_seconds(turn?.updatedAt || turn?.updated_at),
     };
     response.workerFreshness = { heartbeatAgeSeconds: response.workerState.stalenessSeconds ?? null };
@@ -321,8 +331,14 @@ export class OperationStatus {
     const trusted = turn_status_has_trusted_terminal_evidence(turn_status);
     let { completed_at, last_error, latest_report_hash, final_report_json } = operation;
     let status = current, phase = String(operation.phase || current || "unknown");
-    const corrected = OPERATION_TERMINAL_STATUSES.has(current) && !trusted;
-    if (corrected) {
+    const corrected = current === "completed" && !trusted;
+    if (state === "unknown_after_app_server_exit") {
+      status = phase = state;
+      completed_at = turn_status.completedAt || turn_status.completed_at || completed_at || now_iso();
+      last_error = turn_status.lastError || last_error;
+      latest_report_hash = final_report_json = null;
+    } else if (current === "unknown_after_app_server_exit" && !trusted) return operation;
+    else if (corrected) {
       status = phase = "running";
       completed_at = last_error = latest_report_hash = final_report_json = null;
     } else if (trusted && TURN_TERMINAL_STATUSES.has(state)) {
@@ -342,18 +358,20 @@ export class OperationStatus {
     const changes: Payload = { status, phase, completed_at, last_error, latest_report_hash, final_report_json };
     if (Object.keys(changes).every(key => changes[key] === operation[key])) return operation;
     const updated_at = now_iso();
-    storage.update_operation(operation_id, { ...changes, updated_at });
-    storage.update_prompt_submission_by_operation(operation_id, { status, updated_at });
-    if (OPERATION_TERMINAL_STATUSES.has(status)) {
-      try {
+    return storage.transaction(() => {
+      const fresh = storage.get_operation(operation_id);
+      if (!fresh || fresh.status !== current || fresh.turn_id !== operation.turn_id
+        || fresh.updated_at !== operation.updated_at) return fresh ?? operation;
+      storage.update_operation(operation_id, { ...changes, updated_at });
+      storage.update_prompt_submission_by_operation(operation_id, { status, updated_at });
+      if (OPERATION_TERMINAL_STATUSES.has(status)) {
         storage.update_operation_scheduling(operation_id, {
           queue_status: status, queued_reason: null, updated_at, slot_claim: { claimed: false },
         });
-      } catch { /* The next status poll can reconcile a busy scheduler. */ }
-      try { storage.release_resource_locks_for_operation(operation_id); }
-      catch { /* A worker also sweeps terminal locks. */ }
-    }
-    const updated = storage.get_operation(operation_id) || operation;
-    return corrected ? { ...updated, _status_corrected: true } : updated;
+        storage.release_resource_locks_for_operation(operation_id);
+      }
+      const updated = storage.get_operation(operation_id)!;
+      return corrected ? { ...updated, _status_corrected: true } : updated;
+    });
   }
 }

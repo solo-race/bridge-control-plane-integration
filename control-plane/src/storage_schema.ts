@@ -604,6 +604,7 @@ const additions: Record<string, Record<string, string>> = {
     process_generation: "INTEGER",
   },
   tracked_turns: {
+    execution_json: "TEXT",
     accepted_at: "TEXT",
     request_id: "TEXT",
     process_generation: "INTEGER",
@@ -640,6 +641,7 @@ const additions: Record<string, Record<string, string>> = {
     goal_managed_hash: "TEXT",
   },
   codex_operations: {
+    execution_json: "TEXT",
     app_server_generation: "INTEGER",
     latest_report_hash: "TEXT",
     final_report_json: "TEXT",

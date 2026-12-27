@@ -15,6 +15,7 @@ const turnPlans = `FROM tracked_plan_items p LEFT JOIN tracked_turns t ON t.turn
 interface TurnStatus {
   status: string;
   updated_at: string;
+  execution_json?: string;
   completed_at?: string | null;
   final_message?: string | null;
   last_assistant_message?: string | null;
@@ -49,13 +50,13 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
           turn_id, thread_id, chat_id, project_id, project_path, status,
           started_at, updated_at, completed_at, first_message_at,
           final_message, last_assistant_message, result_source, last_error, accepted_at, request_id,
-          process_generation, last_event_seq, source
+          process_generation, last_event_seq, source, execution_json
         )
         VALUES(
           :turn_id, :thread_id, :chat_id, :project_id, :project_path, :status,
           :started_at, :updated_at, :completed_at, :first_message_at,
           :final_message, :last_assistant_message, :result_source, :last_error, :accepted_at, :request_id,
-          :process_generation, :last_event_seq, :source
+          :process_generation, :last_event_seq, :source, :execution_json
         )
         ON CONFLICT(turn_id) DO UPDATE SET
           thread_id=excluded.thread_id,
@@ -73,6 +74,7 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
           accepted_at=COALESCE(tracked_turns.accepted_at, excluded.accepted_at),
           request_id=COALESCE(excluded.request_id, tracked_turns.request_id),
           process_generation=COALESCE(excluded.process_generation, tracked_turns.process_generation),
+          execution_json=COALESCE(excluded.execution_json, tracked_turns.execution_json),
           last_event_seq=MAX(tracked_turns.last_event_seq, excluded.last_event_seq),
           last_error=CASE
             WHEN :clear_last_error THEN NULL
@@ -86,6 +88,7 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
     update_tracked_turn_status(turn_id: string, fields: TurnStatus): void {
       this.run(`
         UPDATE tracked_turns SET status = :status, updated_at = :updated_at,
+          execution_json = COALESCE(:execution_json, execution_json),
           completed_at = COALESCE(:completed_at, completed_at),
           final_message = COALESCE(:final_message, final_message),
           last_assistant_message = COALESCE(:last_assistant_message, last_assistant_message),

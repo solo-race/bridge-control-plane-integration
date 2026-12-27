@@ -56,6 +56,43 @@ function recovery() {
   return { ...fixture, thread_id, tracker, status, seed, kb, hook, complete };
 }
 
+it("never promotes a fresh operation row or a healthy worker into a turn observation", () => {
+  const { storage, status, tracker, thread_id } = recovery();
+  const turn_id = "silent";
+  tracker.register_turn({ thread_id, turn_id, process_generation: 42 });
+  const observation = status(turn_id).executionObservation;
+  expect(observation).toMatchObject({ state: "current", currentStatus: "running", stage: "waiting_for_model" });
+  const old = future_iso(-720);
+  storage.run("UPDATE tracked_turns SET execution_json = ? WHERE turn_id = ?", [
+    JSON.stringify({ lastObservedAt: old, lastProgressAt: old, stage: "executing_tool" }), turn_id,
+  ]);
+  storage.update_operation(turn_id, { updated_at: now_iso(), last_heartbeat_at: now_iso() });
+  expect(status(turn_id)).toMatchObject({
+    status: "running", phase: "recovery_pending", source: "storage", pollRecommended: true,
+    nextRecommendedAction: "inspect_diagnostics", reconciliationState: { trustedTerminal: false },
+    executionObservation: {
+      state: "unknown", currentStatus: null, recordedStatus: "running", stage: "executing_tool",
+      reason: "observation_stale", lastObservedAt: old, lastProgressAt: old, process: { state: "unknown" },
+    },
+  });
+  expect(status(turn_id).recommendedPollAfterSeconds).toBeGreaterThan(0);
+  expect(storage.get_operation(turn_id)?.completed_at).toBeNull();
+});
+
+it("does not mistake a persisted process loss timestamp for business completion", () => {
+  const { tracker, status, thread_id, hook } = recovery();
+  const turn_id = "exited";
+  tracker.register_turn({ thread_id, turn_id, process_generation: 42 });
+  tracker.mark_active_turns_unknown({ process_generation: 42, reason: "exit" });
+  for (let i = 0; i < 2; i++) expect(status(turn_id)).toMatchObject({
+    status: "unknown_after_app_server_exit", executionObservation: { state: "unknown", currentStatus: null },
+    reconciliationState: { trustedTerminal: false }, turnStatus: { completionObserved: false },
+  });
+  hook(turn_id, "exact terminal evidence");
+  expect(status(turn_id)).toMatchObject({ status: "completed", reconciliationState: { trustedTerminal: true },
+    finalReport: { text: "exact terminal evidence" } });
+});
+
 it("corrects a premature completion, invalidates the report and releases locks only on trusted evidence", () => {
   const { storage, tracker, thread_id, project_id, seed, kb, status } = recovery();
   const operation_id = "corrected", now = now_iso();
