@@ -220,6 +220,9 @@ Operation status adds:
 - `resourceLockState`
 - `operationRowAgeSeconds`
 - `executionObservation`
+- `reconciliationState`
+- `interruptState` when interruption evidence exists
+- [`executionEvidence`](#observed-actions) for terminal operations with observed actions
 - `turnFreshness`
 - `workerFreshness`
 - `stalenessMeaning`

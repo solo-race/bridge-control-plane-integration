@@ -92,6 +92,13 @@ For `run` and `wait`, exit 0 means completion, 1 failure or interruption,
 2 invalid input, and 124 timeout. A successful `submit` or `status` means the
 request succeeded, not that the task passed.
 
+For `status` and `wait`, read `executionObservation` before interpreting
+`status: "running"`. A stored status is not a heartbeat. Check
+`reconciliationState.trustedTerminal` for settlement and `interruptState`
+for interruption progress. A cancellation request alone does not confirm a
+stop. Terminal [execution evidence](../control-plane/docs/API_CONTRACT.md#observed-actions)
+describes observed actions and test exits separately from the agent's report.
+
 A completed task has `sessionResult.produced: true`. Its `source` is
 `assistant`, `plan`, `tool` or `artifact`. `result` can be null even on success.
 A settled empty attempt fails with `lastError: "no_session_result"`. Errors
@@ -128,6 +135,11 @@ roots even when run locally. To serve them, launch `gpt-repo mcp stdio` from
 your MCP client or start `gpt-repo mcp http` (default `127.0.0.1:8787/mcp`,
 no tunnel). For [ChatGPT connections](../bridge/docs/CONNECTION_OPTIONS.md)
 expose **Bridge**, not the private control plane.
+
+For [resumable file delivery](../bridge/docs/WRITE_WORKFLOWS.md#resumable-file-delivery)
+use `repo_download_file` and `repo_upload_file` directly through MCP or
+`gpt-repo tools invoke`. They use the repository's existing read and write
+permissions. No runner or worker is needed.
 
 ### Opt in to remote execution
 
