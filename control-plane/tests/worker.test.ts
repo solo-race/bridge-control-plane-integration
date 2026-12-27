@@ -345,6 +345,66 @@ it("atomically claims commands, persists capability snapshots and returns worker
   expect(storage.get_worker_command(denied.commandId)).toMatchObject({ status: "failed", last_error: expect.stringContaining("Unsupported") });
 });
 
+it("routes interrupts and answers by the owned app-server generation, including past a page of foreign commands", async () => {
+  const { worker, client, makeWorker, submit, join, storage } = setup();
+  const peer = makeWorker();
+  const operation_id = submit("approve");
+  worker.schedule_startable_operations();
+  await join();
+  const owner = worker.service.app_server!;
+  const other = await peer.service.app();
+  expect(other.process_generation).not.toBe(owner.process_generation);
+  const [interaction] = storage.list_pending_interactions({ status: "pending" });
+  const answer = await client.call("codex_answer_pending_interaction", {
+    interaction_id: interaction.interaction_id, decision: "decline",
+  });
+  expect(answer).toMatchObject({ status: "queued", commandId: expect.any(String) });
+  await peer.process_worker_commands();
+  expect(storage.get_worker_command(answer.commandId)?.status).toBe("queued");
+  await worker.process_worker_commands();
+  expect(storage.get_worker_command(answer.commandId)).toMatchObject({ status: "completed", worker_id: worker.worker_id });
+  await vi.waitFor(() => expect(client.operations.codex_get_operation_status({ operation_id }).status).toBe("completed"));
+  const second = submit("render");
+  worker.schedule_startable_operations();
+  await join();
+  const commands = await Promise.all(Array.from({ length: 10 }, () =>
+    client.call("codex_interrupt_turn", { operation_id: second })));
+  const next = await client.call("codex_answer_pending_interaction", { interaction_id: "not-present" });
+  await peer.process_worker_commands();
+  expect(storage.get_worker_command(next.commandId)).toMatchObject({ status: "failed", worker_id: peer.worker_id });
+  for (const { commandId } of commands) expect(storage.get_worker_command(commandId)?.status).toBe("queued");
+  await worker.process_worker_commands();
+  for (const { commandId } of commands) expect(storage.get_worker_command(commandId))
+    .toMatchObject({ status: "completed", worker_id: worker.worker_id });
+  expect(client.operations.codex_get_operation_status({ operation_id: second })).toMatchObject({
+    status: "interrupted", reconciliationState: { trustedTerminal: true }, slotState: { claimed: false },
+  });
+  expect(storage.get("SELECT count(*) AS n FROM app_server_events WHERE method = 'turn/interrupt'")?.n).toBe(1);
+});
+
+it("expires a lost owner's queued or claimed interruption without replaying it or freeing a live slot", async () => {
+  const { worker, client, makeWorker, submit, join, storage } = setup();
+  const peer = makeWorker();
+  const operation_id = submit("render");
+  worker.schedule_startable_operations();
+  await join();
+  const call = vi.spyOn(worker.service.app_server!, "turn_interrupt");
+  for (const status of ["queued", "running"]) {
+    const { commandId } = await client.call("codex_interrupt_turn", { operation_id, timeout_seconds: 1 });
+    storage.update_worker_command(commandId, { status, updated_at: future_iso(-5), worker_id: status === "running" ? worker.worker_id : null });
+    await peer.process_worker_commands();
+    await worker.process_worker_commands();
+    expect(client.worker.codex_get_worker_command_status({ command_id: commandId })).toMatchObject({
+      status: "timed_out", commandTimedOut: true, pollRecommended: false,
+    });
+    expect(client.operations.codex_get_operation_status({ operation_id })).toMatchObject({
+      status: "running", slotState: { claimed: true }, reconciliationState: { trustedTerminal: false },
+    });
+  }
+  expect(call).not.toHaveBeenCalled();
+  expect(peer.service.app_server).toBeNull();
+});
+
 it("records an unambiguous terminal timeout and ignores a late result", async () => {
   const { client, worker, storage } = setup();
   expect([undefined, -10, "17", "bad", 8000].map(timeout_seconds => worker_command_timeout_seconds({ timeout_seconds })))

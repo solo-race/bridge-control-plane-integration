@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { worker_active_turns_snapshot } from "./active_work.js";
-import { future_iso, isObject, json_loads_dict, now_iso, optional_string, type Payload } from "./common.js";
+import { future_iso, isObject, json_loads_dict, now_iso, optional_string, parse_iso, type Payload } from "./common.js";
 import { path_key, ServerConfig } from "./config.js";
 import { redact_payload, redact_text } from "./diagnostics.js";
 import { operation_consumes_turn_slot, operation_is_write_turn, operation_thread_id, project_key } from "./lock_planner.js";
@@ -131,26 +131,68 @@ export class CentralWorker {
     }
   }
 
+  private owns_command(type: string, args: Payload): boolean {
+    const { storage, app_server, operation_tasks } = this.service;
+    if (type === "codex_answer_pending_interaction") {
+      const row = args.interaction_id && storage.get_pending_interaction(args.interaction_id);
+      return row?.status !== "pending" || row.process_generation == null || row.process_generation === app_server?.process_generation;
+    }
+    const operation_id = optional_string(args.operation_id);
+    const operation = operation_id ? storage.get_operation(operation_id) : null;
+    if (operation) {
+      // A queued, unclaimed prompt can be cancelled atomically by any worker.
+      if (OPERATION_TERMINAL_STATUSES.has(operation.status) || (operation.status === "queued" && !operation.lease_owner)) return true;
+      if (operation_request_from_row(operation).runner === "pi_rpc") return operation_tasks.has(operation.operation_id);
+      if (!operation.turn_id) return false; // wait for its receipt, never pick the thread's latest turn
+    }
+    const id = optional_string(args.turn_id) || operation?.turn_id;
+    const turn = id && storage.get_tracked_turn(id);
+    return !turn || !TURN_ACTIVE_STATUSES.has(turn.status) || turn.process_generation == null
+      || turn.process_generation === app_server?.process_generation;
+  }
+
   async process_worker_commands(): Promise<void> {
     const { storage } = this.service;
     if (this.observe || !this.service.can_execute_operations()) return;
-    for (const command of storage.list_worker_commands({ status: "queued", limit: 10 })) {
+    // A stopped owner must not strand its command or block the next owner's
+    // commands behind the first page. Expire the command, not the operation.
+    const commands = storage.all(`SELECT * FROM codex_worker_commands WHERE status = 'queued'
+      OR (status = 'running' AND command_type IN ('codex_interrupt_turn','codex_answer_pending_interaction'))
+      ORDER BY updated_at`);
+    let claimed = 0;
+    for (const command of commands) {
       if (this.shutdown.signal.aborted) return;
       this.check_checkout();
       const { command_id, command_type } = command;
-      // Another worker may have claimed this row between listing and dispatch.
-      const claim = storage.execute_write_with_retry(`
-        UPDATE codex_worker_commands SET status = 'running', worker_id = ?, updated_at = ?
-        WHERE command_id = ? AND status = 'queued'`, [this.worker_id, now_iso(), command_id]);
-      if (!claim.changes) continue;
       const request = json_loads_dict(command.request_json);
       const args = isObject(request.arguments) ? request.arguments : {};
+      const duration = worker_command_timeout_seconds(args) * 1000;
+      const directed = command_type === "codex_interrupt_turn" || command_type === "codex_answer_pending_interaction";
+      if (directed) {
+        if (Date.now() - (parse_iso(command.updated_at) ?? Date.now()) >= duration) {
+          const now = now_iso();
+          storage.run(`UPDATE codex_worker_commands SET status = 'timed_out', completed_at = ?, updated_at = ?,
+            last_error = 'Owner did not confirm the command in time; check the original operation.'
+            WHERE command_id = ? AND status = ? AND updated_at = ?`, [now, now, command_id, command.status, command.updated_at]);
+          continue;
+        }
+        if (command.status === "running") continue;
+      }
+      if (claimed === 10) break;
+      // The prompt may have been leased since the request was enqueued.
+      const claim = storage.transaction(() => {
+        if (directed && !this.owns_command(command_type, args)) return false;
+        return storage.run(`UPDATE codex_worker_commands SET status = 'running', worker_id = ?, updated_at = ?
+          WHERE command_id = ? AND status = 'queued'`, [this.worker_id, now_iso(), command_id]).changes;
+      });
+      if (!claim) continue;
+      claimed++;
       const finish = (status: string, result: Payload, last_error: string | null) => {
         const now = now_iso();
-        storage.update_worker_command(command_id, {
-          status, result_json: JSON.stringify(redact_payload(result)), worker_id: this.worker_id,
-          updated_at: now, completed_at: now, last_error,
-        });
+        storage.execute_write_with_retry(`UPDATE codex_worker_commands SET status = ?, result_json = ?,
+          updated_at = ?, completed_at = ?, last_error = ?
+          WHERE command_id = ? AND worker_id = ? AND status = 'running'`,
+        [status, JSON.stringify(redact_payload(result)), now, now, last_error, command_id, this.worker_id]);
       };
       let timer: NodeJS.Timeout | undefined;
       const controller = new AbortController();
@@ -160,8 +202,7 @@ export class CentralWorker {
       signal.addEventListener("abort", cancel, { once: true });
       try {
         if (!WORKER_COMMAND_TOOLS.has(command_type)) throw new Error("Unsupported worker command: " + command_type);
-        timer = setTimeout(() => controller.abort(new DOMException("Worker command timed out.", "TimeoutError")),
-          worker_command_timeout_seconds(args) * 1000);
+        timer = setTimeout(() => controller.abort(new DOMException("Worker command timed out.", "TimeoutError")), duration);
         const call = this.service.call(command_type, { ...args, [command_signal]: signal });
         const result = await Promise.race([call, deadline.promise]);
         this.store_command_status_snapshot(command_type, result);

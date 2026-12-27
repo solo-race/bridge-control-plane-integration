@@ -442,11 +442,15 @@ it("does not invent settlement for handled commands, failed negotiations, or blo
 });
 
 it("holds the interrupt command until Pi confirms actual settlement and never sends a queued cancellation", async () => {
-  const { worker, client, submit, status, commands, wait, touch } = pi();
+  const { worker, client, submit, status, commands, wait, touch, connection } = pi();
   const operation_id = submit("cancel").operationId;
   worker.schedule_startable_operations();
   await vi.waitFor(() => expect(status(operation_id).progressEvents?.length).toBe(1), { timeout: 4000 });
   const command = await client.call("codex_interrupt_turn", { operation_id });
+  const other = new CentralWorker(connection("worker"));
+  await other.process_worker_commands();
+  expect(client.storage.get_worker_command(command.commandId)?.status).toBe("queued");
+  expect(other.service.app_server).toBeNull();
   const interrupt = worker.process_worker_commands();
   try {
     await wait("abort-received");
