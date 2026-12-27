@@ -174,6 +174,19 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
         return toolSuccess(malformed);
       }
       const operation = operations.get(args.operation_id) || operationFromCallLog(args.operation_id);
+      if (scenario === "pi-readonly-review") {
+        const status = operationWithStatus({ ...operation, threadId: operation.threadId ?? "pi-thread" },
+          configuredOperationStatus(args.operation_id));
+        if (status.status !== "completed") return toolSuccess(status);
+        return toolSuccess({
+          ...status, reconciliationState: { trustedTerminal: true },
+          sessionResult: { produced: true, source: "assistant" },
+          finalReport: {
+            text: "Reviewed src/app.ts: no defects found in the exported constant.",
+            truncated: false, threadId: status.threadId, turnId: status.turnId
+          }
+        });
+      }
       if (scenario.startsWith("execution-")) {
         const failed = scenario === "execution-failed";
         const red = scenario === "execution-red";

@@ -15,8 +15,6 @@ import { progressAdmittedRun } from "../src/runner/runner-progress.js";
 import { toolContracts } from "../src/tools/contracts.js";
 import { CANONICAL_TOOL_ORDER, toolRegistry } from "../src/tools/registry.js";
 import { STDIO_TOOL_PROFILE } from "../src/tools/stdio-tool-profile.js";
-import { technicalTaskInput } from "./fixtures/delegation-v3-fixtures.js";
-import { writeV3Result } from "./fixtures/delegation-v3-run-fixture.js";
 import { createFakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
 import { commitFile, createGitRemoteFixture, git } from "./fixtures/git-remote-fixture.js";
 
@@ -229,7 +227,7 @@ describe("stdio MCP adapter", () => {
     git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "initial");
 
     const plane = await createFakeControlPlane({
-      directory: sandbox, piProject: { id: "mock-pi", cwd: root },
+      directory: sandbox, scenario: "pi-readonly-review", piProject: { id: "mock-pi", cwd: root },
       statusSequence: ["running", "completed"], recommendedPollAfterSeconds: 0
     });
     const configPath = join(sandbox, "config.json");
@@ -244,16 +242,12 @@ describe("stdio MCP adapter", () => {
     }));
 
     const client = await connectStdioServer(configPath, "--enable-delegation");
-    const input = technicalTaskInput();
+    await client.listTools();
     const task = {
-      ...input,
-      title: "Read-only Pi review",
-      assignment: "Review src/app.ts and report findings in RESULT.json without editing the source.",
-      starting_points: ["src/app.ts"],
-      authorization_scope: [`.chatgpt/codex-runs/${input.run_id}/RESULT.json`],
+      repo_id: "fixture",
+      prompt: "Review src/app.ts and report findings without editing the source.",
+      authorization_scope: ["docs/**"],
       forbidden_paths: ["src/**"],
-      technical_acceptance_criteria: ["Report findings and leave all source files unchanged."],
-      validation: undefined,
       runner: { mode: "queued", requested_runner: "pi_rpc" }
     };
     const preview = await client.callTool({ name: "repo_prepare_codex_task", arguments: task });
@@ -280,7 +274,7 @@ describe("stdio MCP adapter", () => {
     const outcome = await progressAdmittedRun(consumer, candidate, {
       signal: new AbortController().signal,
       onIdle: async () => {
-        await writeV3Result(root, candidate.runId, { summary, changed_files: [] });
+        await expect(access(join(root, written.result_json_path))).rejects.toMatchObject({ code: "ENOENT" });
       }
     });
     expect(outcome).toEqual({ kind: "terminal", status: "completed" });
@@ -292,7 +286,10 @@ describe("stdio MCP adapter", () => {
     const { run } = toolContracts.repo_agent_runs.output.parse(status.structuredContent);
     expect(run).toMatchObject({
       run_id: written.run_id, effective_status: "completed", result_presence: { result_json: true },
-      status: { runner: "pi_rpc", changed_paths: [] }
+      status: {
+        runner: "pi_rpc", changed_paths: [],
+        execution: { outcome: "completed", report: summary, tests: "not_observed" }
+      }
     });
     const fetched = await client.callTool({
       name: "repo_fetch_file", arguments: { repo_id: written.repo_id, path: run!.result_json_path }
