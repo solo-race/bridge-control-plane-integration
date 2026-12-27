@@ -174,14 +174,14 @@ export class OperationService extends OperationStatus {
     } finally {
       clearInterval(heartbeat);
       try {
-        this.finish_scheduling(operation_id, is_pi);
+        storage.transaction(() => this.finish_scheduling(operation_id));
       } finally {
         storage.release_operation_lease(operation_id, { lease_owner, updated_at: now_iso() });
       }
     }
   }
 
-  private finish_scheduling(operation_id: string, is_pi: boolean): void {
+  private finish_scheduling(operation_id: string): void {
     const { storage, worker_owner: worker_id } = this.ctx;
     const latest = storage.get_operation(operation_id);
     if (!latest || latest.lease_owner !== worker_id) return;
@@ -189,7 +189,7 @@ export class OperationService extends OperationStatus {
     if (!retainLocks.has(status)) storage.release_resource_locks_for_operation(operation_id);
     let queue_status = "running", queued_reason = null;
     if (OPERATION_TERMINAL_STATUSES.has(status)) {
-      queue_status = is_pi || status === "completed" ? status : "failed";
+      queue_status = status;
     } else if (OPERATION_STARTABLE_STATUSES.has(status)) {
       queue_status = "queued";
       queued_reason = latest.last_error ? "retry_after_worker_error" : "waiting_for_worker";
@@ -263,15 +263,16 @@ export class OperationService extends OperationStatus {
     const { operation_id } = operation;
     const thread_id = optional_string(result.threadId) || optional_string(result.thread_id);
     const turn_id = optional_string(result.turnId) || optional_string(result.turn_id);
-    const chat_id = optional_string(result.chatId) || optional_string(result.chat_id) || thread_id;
     const workflow_id = optional_string(result.workflowId) || optional_string(result.workflow_id)
       || optional_string(result.workflow?.workflowId) || optional_string(operation.workflow_id);
     const generation = result.appServerGeneration || result.processGeneration || null;
-    this.transition(operation_id, "running", {
-      chat_id: chat_id || operation.chat_id, thread_id: thread_id || operation.thread_id,
-      turn_id: turn_id || operation.turn_id, workflow_id, result_json: JSON.stringify(result), last_error: null,
-      next_attempt_at: null, app_server_generation: generation || operation.app_server_generation,
-    });
+    // A concurrent reader may have settled an immediate completion between
+    // receipt registration and this continuation. Keep the dispatch metadata
+    // but never move the operation or its prompt back to running.
+    const saved = storage.run(`UPDATE codex_operations SET result_json = ?, workflow_id = ?
+      WHERE operation_id = ? AND lease_owner = ? AND thread_id = ? AND turn_id = ?`,
+    [JSON.stringify(result), workflow_id, operation_id, this.ctx.worker_owner, thread_id, turn_id]);
+    if (!saved.changes) return;
     if (!workflow_id || !turn_id) return;
     const workflow = storage.get_workflow(workflow_id);
     if (!workflow) return;

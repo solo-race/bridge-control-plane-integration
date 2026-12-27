@@ -7,6 +7,7 @@ import { worker_active_turns_snapshot } from "./active_work.js";
 import { future_iso, isObject, json_loads_dict, now_iso, optional_string, parse_iso, type Payload } from "./common.js";
 import { path_key, ServerConfig } from "./config.js";
 import { redact_payload, redact_text } from "./diagnostics.js";
+import { CodexMcpError } from "./errors.js";
 import { operation_consumes_turn_slot, operation_is_write_turn, operation_thread_id, project_key } from "./lock_planner.js";
 import { configure_logging, get_logger } from "./logging_utils.js";
 import { operation_request_from_row } from "./operation_payloads.js";
@@ -415,8 +416,26 @@ export class CentralWorker {
   }
 
   cleanup_terminal_scheduling(): void {
-    const { storage } = this.service;
+    const { storage, operations, config_fingerprint } = this.service;
     const terminal = [...OPERATION_TERMINAL_STATUSES];
+    // The owner can disappear after journaling the final event but before
+    // the next Runner poll. Project only exact persisted receipts through
+    // the same result/history and permission checks as a normal status read.
+    const receipts = storage.all(`
+      SELECT op.operation_id FROM codex_operations op
+      JOIN tracked_turns t ON t.turn_id = op.turn_id AND t.thread_id = op.thread_id
+        AND t.process_generation = op.app_server_generation
+      WHERE op.status IN (${[...TURN_ACTIVE_STATUSES].map(() => "?")}) AND op.submitter_config_fingerprint = ?
+        AND (op.operation_type != 'steer_turn' OR op.result_json IS NOT NULL)
+        AND t.completed_at IS NOT NULL AND t.status IN (${terminal.map(() => "?")})
+      LIMIT 100`, [...TURN_ACTIVE_STATUSES, config_fingerprint, ...terminal]);
+    for (const { operation_id } of receipts) {
+      try { operations.codex_get_operation_status({ operation_id, progress_events: 0, last_messages: 1 }); }
+      catch (error) {
+        // A recorded project may no longer be in this worker's grant.
+        if (!(error instanceof CodexMcpError)) throw error;
+      }
+    }
     const rows = storage.all(`
       SELECT sched.operation_id, ops.status FROM codex_operation_scheduling AS sched
       JOIN codex_operations AS ops ON ops.operation_id = sched.operation_id

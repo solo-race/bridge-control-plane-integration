@@ -60,6 +60,37 @@ it("submits on a client and dispatches exactly once under competing workers and 
   expect(peer.service.app_server).toBeNull();
 });
 
+it("publishes a receipt and its operation atomically even before the dispatch continuation runs", async () => {
+  const { worker, storage, submit, join } = setup();
+  const operation_id = submit("immediate");
+  const app = await worker.service.app();
+  const start = app.turn_start.bind(app);
+  const registered = Promise.withResolvers<string>();
+  const release = Promise.withResolvers<void>();
+  vi.spyOn(app, "turn_start").mockImplementationOnce(async options => {
+    const result = await start(options);
+    registered.resolve(result.turn.id);
+    await release.promise;
+    return result;
+  });
+  worker.schedule_startable_operations();
+  try {
+    const turn_id = await registered.promise;
+    expect(storage.get_tracked_turn(turn_id)?.status).toBe("completed");
+    expect(storage.get_operation(operation_id)).toMatchObject({ turn_id, phase: "running", execution_json: null });
+    expect(storage.get_prompt_submission_by_operation(operation_id)).toMatchObject({ turn_id });
+    worker.cleanup_terminal_scheduling();
+    expect(storage.get_operation(operation_id)?.status).toBe("completed");
+  } finally {
+    release.resolve();
+    await join();
+  }
+  expect(storage.get_operation(operation_id)?.status).toBe("completed");
+  expect(JSON.parse(storage.get_operation(operation_id)!.result_json)).toMatchObject({ accepted: true, threadId: "thread" });
+  expect(storage.get_operation_scheduling(operation_id)?.queue_status).toBe("completed");
+  expect(storage.list_resource_locks({ operation_id })).toEqual([]);
+});
+
 it("holds an unacknowledged turn/start across recovery and binds only its late RPC receipt", async () => {
   const { client, storage, worker, makeWorker, submit, join } = setup({ inherit_permissions: true });
   const id = submit("hold start receipt", { timeout_seconds: 1 });

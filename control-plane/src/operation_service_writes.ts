@@ -220,6 +220,20 @@ export class OperationWrites {
             at, operation_id, this.ctx.worker_owner, thread_id, generation]);
           if (!attempt.changes) throw send_failed("Lost the operation lease before turn/start.");
         } : undefined,
+        on_registered: (turn_id, generation) => {
+          const updated_at = now_iso();
+          if (operation_id) {
+            const bound = storage.run(`UPDATE codex_operations SET turn_id = ?, phase = 'running', updated_at = ?,
+              last_error = NULL, next_attempt_at = NULL, execution_json = NULL
+              WHERE operation_id = ? AND status = 'running' AND phase = 'recovery_pending'
+                AND thread_id = ? AND app_server_generation = ? AND turn_id IS NULL AND lease_owner = ?`,
+            [turn_id, updated_at, operation_id, thread_id, generation, this.ctx.worker_owner]);
+            if (!bound.changes) throw send_failed("The turn/start receipt no longer matches its operation.");
+          }
+          if (prompt_id) storage.update_prompt_submission(prompt_id, {
+            status: "running", chat_id, thread_id, turn_id, project_id, updated_at,
+          });
+        },
       });
       turn_id = extract_turn_id(result);
       if (!turn_id) throw send_failed("turn/start did not return turn id");
@@ -227,12 +241,6 @@ export class OperationWrites {
       if (prompt_id && !operation_id) storage.update_prompt_submission(prompt_id, { status: "failed", updated_at: now_iso() });
       throw error;
     }
-    const running = { status: "running", chat_id, thread_id, turn_id, project_id, updated_at: now_iso() };
-    if (operation_id) storage.update_operation(operation_id, {
-      ...running, phase: "running", cwd, last_error: null, next_attempt_at: null, execution_json: null,
-      app_server_generation: result._processGeneration || client.process_generation,
-    });
-    if (prompt_id) storage.update_prompt_submission(prompt_id, running);
     const status = client.tracker.get_turn_status(turn_id, { last_messages: 10, message_max_chars }) || {};
     return {
       ok: true, chat_id, chatId: chat_id, thread_id, threadId: thread_id, project_id, projectId: project_id,

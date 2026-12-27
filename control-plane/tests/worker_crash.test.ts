@@ -125,6 +125,10 @@ it.skipIf(process.platform === "win32")("delivers a persisted completion after S
   }, { timeout: 5000 });
   await first.crash();
   await start();
+  // No status request should be needed to retire a persisted receipt.
+  await vi.waitFor(() => expect(storage.get_operation(operation_id)?.status).toBe("completed"), { timeout: 5000 });
+  expect(storage.get_operation_scheduling(operation_id)?.queue_status).toBe("completed");
+  expect(storage.list_resource_locks({ operation_id })).toEqual([]);
   const firstRead = await connect().call("codex_get_operation_status", { operation_id });
   expect(firstRead).toMatchObject({ operationId: operation_id, status: "completed", attemptCount: 1,
     finalReport: { text: "already done" }, reconciliationState: { trustedTerminal: true }, pollRecommended: false });

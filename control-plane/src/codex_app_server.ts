@@ -27,6 +27,7 @@ interface TurnOptions extends StartOptions {
   collaboration_mode?: Payload | null; output_schema?: Payload | null;
   chat_id?: string | null; project_id?: string | null; project_path?: string | null;
   before_write?: (id: number, generation: number) => void;
+  on_registered?: (turn_id: string, generation: number) => void;
 }
 interface ForkOptions extends Timed {
   thread_id: string; cwd?: string | null; approval_policy?: string | null; sandbox?: string | null;
@@ -563,13 +564,19 @@ export class CodexAppServerClient {
     if (result.threadId && result.threadId !== thread_id) throw send_failed("turn/start returned another thread.");
     const turn_id = result.turnId || result.turn?.id;
     if (turn_id) {
-      this.storage.transaction(() => this.register_start({
-        turn_id: String(turn_id), thread_id, chat_id, project_id, project_path: project_path || cwd,
-        started_at: now_iso(), model, permission_mode: params.approvalPolicy,
-        user_message: input_items.find(item => typeof item?.text === "string" && item.text)?.text ?? null,
-        request_id: result._requestId != null ? String(result._requestId) : null,
-        process_generation: Number(result._processGeneration || this.process_generation),
-      }, result.turn));
+      const generation = Number(result._processGeneration || this.process_generation);
+      // A replacement worker must see either an unresolved send or the
+      // receipt and its operation binding together, never a detached turn.
+      this.storage.transaction(() => {
+        this.register_start({
+          turn_id: String(turn_id), thread_id, chat_id, project_id, project_path: project_path || cwd,
+          started_at: now_iso(), model, permission_mode: params.approvalPolicy,
+          user_message: input_items.find(item => typeof item?.text === "string" && item.text)?.text ?? null,
+          request_id: result._requestId != null ? String(result._requestId) : null,
+          process_generation: generation,
+        }, result.turn);
+        options.on_registered?.(String(turn_id), generation);
+      });
     }
     return result;
   }
