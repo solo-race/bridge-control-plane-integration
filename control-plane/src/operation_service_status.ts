@@ -206,6 +206,7 @@ export class OperationStatus {
       if (config.bound_projects !== null && latest.cwd) response.acceptedCwdSha256 = sha256(latest.cwd);
       response.runner = "pi_rpc";
       response.runnerState = { promptAcceptedAt: pi.promptAcceptedAt ?? null };
+      if (pi.interrupt) response.runnerState.interrupt = pi.interrupt;
       if (pi.promptDisposition) response.runnerState.promptDisposition = pi.promptDisposition;
       if (pi.prePromptSelection) response.runnerState.prePromptSelection = pi.prePromptSelection;
     }
@@ -254,6 +255,7 @@ export class OperationStatus {
       ? { ...observed, recordedStatus: response.status, currentStatus: observed.currentStatus && response.status }
       : execution_observation(latest, response.status, turn?.terminalEvidence?.observedAt);
     response.executionObservation = observation;
+    if (pi && turn) turn.executionObservation = observation;
     if (observation.state === "unknown" && !OPERATION_TERMINAL_STATUSES.has(response.status)) response.phase = "recovery_pending";
     response.source = turn?.source === "live" ? "live" : "storage";
     response.operationRowAgeSeconds = response.stalenessSeconds = staleness_seconds(latest.updated_at);

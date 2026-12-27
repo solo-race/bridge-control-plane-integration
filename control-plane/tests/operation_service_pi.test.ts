@@ -46,7 +46,7 @@ function quiet_turn(message: string, gate?: string) {
   const fixture = pi();
   const { worker, status, submit, touch, commands } = fixture;
   if (gate) touch(gate);
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "performance"] });
   onTestFinished(() => {
     vi.useRealTimers();
     for (const gate of ["finish-quiet", "release-probe", "release-ack", "release-settlement", "release-setup"]) touch(gate);
@@ -96,7 +96,8 @@ it.each([["idle", "pi_settlement_missing"], ["unsupported", "pi_state_unverified
     await vi.advanceTimersByTimeAsync(20 * PROBE_AFTER_MS);
     worker.schedule_startable_operations();
     expect(read()).toMatchObject({ status: "running", phase: "recovery_pending", slotState: { claimed: true },
-      pollRecommended: true, reconciliationState: { trustedTerminal: false }, executionObservation: { reason } });
+      pollRecommended: true, reconciliationState: { trustedTerminal: false },
+      executionObservation: { reason, process: { state: "unknown" }, connection: "unknown" } });
     expect(read().finalReport).toBeUndefined();
     expect(storage.list_resource_locks({ operation_id: id })).toHaveLength(2);
     expect(probes()).toHaveLength(1);
@@ -201,6 +202,8 @@ it("delivers an interrupted Pi settlement before cleanup even if abort ACK is lo
   expect(JSON.parse(storage.get_operation(id)!.result_json).interrupt).toEqual({
     requestedAt: expect.any(String), confirmedAt: terminal.completedAt,
   });
+  expect(terminal.runnerState.interrupt).toEqual(JSON.parse(storage.get_operation(id)!.result_json).interrupt);
+  expect(terminal.turnStatus.executionObservation).toEqual(terminal.executionObservation);
   expect(worker.service.operation_tasks.has(id)).toBe(true);
   touch("release-settlement");
   await done;

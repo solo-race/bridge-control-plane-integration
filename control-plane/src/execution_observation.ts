@@ -41,10 +41,15 @@ export function execution_observation(row: Payload | null, status: string, termi
   const reason = terminal || starting ? null : record.reason ?? (lost ? "outcome_unknown"
     : observed === null ? "no_runtime_observation" : stale ? "observation_stale" : null);
   const state = terminal ? "terminal" : starting ? "not_started" : reason ? "unknown" : "current";
-  const outdated = stale && !terminal && !record.reason;
+  // A probe failure describes the handle at that instant, not forever.
+  // A confirmed process exit, unlike a running observation, cannot go stale.
+  const processAt = parse_iso(record.reasonAt) ?? observed;
+  const outdated = record.process?.state !== "exited" && (processAt === null || Date.now() - processAt > FRESH_FOR_MS);
+  // A snapshot may report a completion time earlier than its local receipt.
+  const lastObservedAt = (parse_iso(terminalAt) ?? 0) > (observed ?? 0) ? terminalAt : record.lastObservedAt;
   return {
     state, recordedStatus: status, currentStatus: state === "unknown" || starting ? null : status,
-    lastObservedAt: terminalAt ?? record.lastObservedAt ?? null,
+    lastObservedAt: lastObservedAt ?? null,
     lastProgressAt: record.lastProgressAt ?? null, method: record.method ?? null,
     stage: terminal ? "settled" : status.startsWith("waiting_for_") ? status : record.stage ?? null,
     process: outdated ? { state: "unknown" } : record.process ?? { state: "unknown" },

@@ -89,7 +89,7 @@ export class ToolService {
   delegates_control_to_worker(): boolean { return this.config.execution_mode === "client"; }
 
   async app(): Promise<CodexAppServerClient> {
-    this.app_server ??= new CodexAppServerClient(this.config, this.storage);
+    this.app_server ??= new CodexAppServerClient(this.config, this.storage, this.catalog);
     await this.app_server.start();
     return this.app_server;
   }

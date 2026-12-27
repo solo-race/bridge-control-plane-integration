@@ -175,6 +175,9 @@ it.each([
   await vi.waitFor(() => expect(probes()).toHaveLength(1));
   if (mode === "late probe") await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
   await vi.waitFor(() => expect(status().executionObservation.reason).toBe(reason));
+  expect(status().executionObservation).toMatchObject({
+    process: { state: "running" }, connection: mode === "late probe" ? "unresponsive" : "connected",
+  });
   await vi.advanceTimersByTimeAsync(20 * PROBE_AFTER_MS);
   worker.schedule_startable_operations();
   worker.cleanup_terminal_locks();
@@ -185,7 +188,7 @@ it.each([
     status: "running", phase: "recovery_pending", slotState: { claimed: true }, attemptCount: 1,
     pollRecommended: true, reconciliationState: { trustedTerminal: false },
     executionObservation: { state: "unknown", currentStatus: null, lastObservedAt, lastProgressAt, reason,
-      recoveryAction: "poll_operation_status", connection: mode === "late probe" ? "unresponsive" : "connected" },
+      recoveryAction: "poll_operation_status", process: { state: "unknown" }, connection: "unknown" },
   });
   expect(status().finalReport).toBeUndefined();
   await app.request(mode === "late probe" ? "release/probe" : "finish", {}, 2);
