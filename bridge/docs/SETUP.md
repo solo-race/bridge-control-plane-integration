@@ -126,8 +126,9 @@ Permission mode summary:
 
 ### Git remote setup
 
-Register the Git worktree root. Default pulls need Git with
-`merge-tree --write-tree` (Git 2.38+) to preview the merge safely.
+Register the Git worktree root. Use Git 2.41+ for Git sync: named fetches
+and pulls use `fetch --porcelain` to confirm the exact branch and commit.
+Default pulls also preview the merge with `merge-tree --write-tree`.
 Use a configured remote (default `origin`) and make sure Git can authenticate
 non-interactively as the account running Bridge.
 For GitHub over HTTPS, for example, sign in locally with `gh auth login` and

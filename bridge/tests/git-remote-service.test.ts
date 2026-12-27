@@ -210,6 +210,34 @@ describe("GitRemoteService", { timeout: 15_000 }, () => {
     );
   });
 
+  test.each(["refs/heads", "refs/tags"])("named actions never substitute a lookalike under %s", async (namespace) => {
+    const { root, remote, service, base } = await setup();
+    const input = { ...repo, branch: "release" };
+    const alias = `${namespace}/refs/heads/release`;
+    await git(remote, "update-ref", alias, base);
+    // A previously fetched tip must not be mistaken for a successful fresh fetch.
+    await git(root, "update-ref", "refs/remotes/origin/release", base);
+    const head = await commitFile(root, "local");
+    for (const action of ["fetch", "pull", "push"] as const) {
+      await expect(service[action](input)).rejects.toMatchObject({ code: "GIT_ERROR" });
+    }
+    await expect(service.push({ ...input, force: true })).rejects.toMatchObject({ code: "GIT_ERROR" });
+    expect(await git(root, "rev-parse", "HEAD")).toBe(head);
+    expect(await git(remote, "show-ref", "--verify", "--hash", alias)).toBe(base);
+    expect(await git(remote, "for-each-ref", "refs/heads/release")).toBe("");
+  });
+
+  test("reports exact up-to-date and fast-forward refs, including nested Unicode branches", async () => {
+    const { root, service, base } = await setup();
+    const input = { ...repo, branch: "team/révision" };
+    await service.push(input);
+    await expect(service.push(input)).resolves.toMatchObject({ head_sha: base });
+    await expect(service.fetch(input)).resolves.toMatchObject({ fetched_sha: base });
+    const head = await commitFile(root, "local");
+    await expect(service.push(input)).resolves.toMatchObject({ head_sha: head });
+    await expect(service.fetch(input)).resolves.toMatchObject({ fetched_sha: head });
+  });
+
   test("force cannot overwrite a branch without a cached tip; an ordinary push can create one", async () => {
     const { root, remote, service, advanceRemote } = await setup();
     const branch = "unseen";

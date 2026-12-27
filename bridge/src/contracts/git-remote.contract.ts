@@ -11,8 +11,8 @@ export const GitBranchSchema = z.string().min(1).max(255)
     && name.split("/").every(part => part && !part.startsWith(".") && !part.endsWith(".lock")),
   "Expected a short Git branch name, not a ref, revision or refspec.");
 
-const ShaSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
-const ExpectedHeadSchema = ShaSchema.optional().describe("Reject the action if the local HEAD no longer matches this commit.");
+export const GitShaSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+const ExpectedHeadSchema = GitShaSchema.optional().describe("Reject the action if the local HEAD no longer matches this commit.");
 const RemoteInputSchema = RepoInputSchema.extend({
   remote: RemoteSchema.optional().describe("Configured Git remote name, not a URL. Defaults to origin.")
 }).strict();
@@ -37,21 +37,21 @@ const RemoteResultSchema = z.object({ ok: z.literal(true), remote: RemoteSchema 
 
 export const GitFetchResultSchema = RemoteResultSchema.extend({
   branch: GitBranchSchema.optional(),
-  fetched_sha: ShaSchema.optional().describe("Fetched commit when a single branch was requested.")
+  fetched_sha: GitShaSchema.optional().describe("Fetched commit when a single branch was requested.")
 });
 
 export const GitPullResultSchema = RemoteResultSchema.extend({
   branch: GitBranchSchema,
   local_branch: GitBranchSchema,
-  fetched_sha: ShaSchema,
-  head_before: ShaSchema,
-  head_after: ShaSchema,
+  fetched_sha: GitShaSchema,
+  head_before: GitShaSchema,
+  head_after: GitShaSchema,
   strategy: z.enum(["no-ff", "ff-only"])
 });
 
 export const GitPushResultSchema = RemoteResultSchema.extend({
   branch: GitBranchSchema,
-  head_sha: ShaSchema,
+  head_sha: GitShaSchema,
   force_with_lease: z.boolean().describe("Whether a branch-scoped force-with-lease was requested.")
 });
 

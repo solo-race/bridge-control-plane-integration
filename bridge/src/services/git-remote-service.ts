@@ -1,6 +1,6 @@
 import { devNull } from "node:os";
 import {
-  GitBranchSchema, GitFetchInputSchema, GitPullInputSchema, GitPushInputSchema,
+  GitBranchSchema, GitFetchInputSchema, GitPullInputSchema, GitPushInputSchema, GitShaSchema,
   type GitFetchInput, type GitFetchResult, type GitPullInput, type GitPullResult,
   type GitPushInput, type GitPushResult
 } from "../contracts/git-remote.contract.js";
@@ -13,6 +13,9 @@ import { runProcessWithTail } from "./process-exec.js";
 
 const TAIL_BYTES = 16 * 1024;
 const PATH_LIST_BYTES = 4 * 1024 * 1024;
+// Git can expand even refs/heads/name to e.g. refs/heads/refs/heads/name.
+// Exclude every alternate namespace before updating any named ref.
+const EXCLUDE_REF_ALIASES = ["^refs/heads/refs/*", "^refs/tags/*", "^refs/remotes/*", "^refs/refs/*"];
 
 // A file replacing a directory can remove its descendants, and vice versa.
 function pathsOverlap(left: Set<string>, right: Set<string>): boolean {
@@ -37,9 +40,9 @@ export class GitRemoteService {
   async fetch(input: GitFetchInput): Promise<GitFetchResult> {
     const { remote = "origin", branch } = GitFetchInputSchema.parse(input);
     await this.checkRemote(remote);
-    await this.fetchBranches(remote, branch);
-    if (!branch) return { ok: true, remote };
-    return { ok: true, remote, branch, fetched_sha: await this.trackingSha(remote, branch) };
+    if (branch) return { ok: true, remote, branch, fetched_sha: await this.fetchBranch(remote, branch) };
+    await this.fetchRefs(remote);
+    return { ok: true, remote };
   }
 
   async pull(input: GitPullInput): Promise<GitPullResult> {
@@ -50,8 +53,7 @@ export class GitRemoteService {
     const branch = args.branch ?? local_branch;
     const head_before = await this.head(args.expected_head_sha);
     await this.assertClean();
-    await this.fetchBranches(remote, branch);
-    const fetched_sha = await this.trackingSha(remote, branch);
+    const fetched_sha = await this.fetchBranch(remote, branch);
     await this.checkMergePaths(head_before, fetched_sha, args.ff_only);
     // The worktree may have changed while the transport was running.
     if (await this.currentBranch() !== local_branch) {
@@ -86,10 +88,14 @@ export class GitRemoteService {
       ? `--force-with-lease=${destination}:${await this.trackingSha(remote, branch)}`
       : "--no-force";
     // ^{commit} forces object resolution even if a local branch is named exactly like the SHA.
-    await this.git([
-      "-c", `remote.${remote}.mirror=false`, "push", "--no-follow-tags", "--recurse-submodules=no",
-      update, "--", remote, `${head_sha}^{commit}:${destination}`
+    const status = await this.git([
+      "-c", `remote.${remote}.mirror=false`, "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
+      update, "--", remote, `${head_sha}^{commit}:${destination}`, ...EXCLUDE_REF_ALIASES
     ], "Git push failed. Check access and review the remote branch before retrying.", { transport: true });
+    // Skipping an excluded alias also exits zero. Require an actual push status for this branch.
+    if (!status.split("\n").some(line => /^[ *+=]\t/.test(line) && line.split("\t")[1].endsWith(`:${destination}`))) {
+      throw new RepoReaderError("GIT_ERROR", "Git did not confirm the exact push destination. Check the remote before retrying.");
+    }
     return { ok: true, remote, branch, head_sha, force_with_lease: force };
   }
 
@@ -122,13 +128,26 @@ export class GitRemoteService {
     }
   }
 
-  private async fetchBranches(remote: string, branch = "*"): Promise<void> {
-    if (branch !== "*") await this.checkTrackingRef(remote, branch);
+  private fetchRefs(remote: string, branch = "*"): Promise<string> {
+    const named = branch !== "*";
     // Restrict updates to this remote's tracking namespace, irrespective of remote.*.fetch.
-    await this.git([
-      "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules", "--refmap=", "--", remote,
-      `+refs/heads/${branch}:refs/remotes/${remote}/${branch}`
+    return this.git([
+      "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules", "--refmap=",
+      ...(named ? ["--porcelain", "--verbose"] : []), "--", remote,
+      `+refs/heads/${branch}:refs/remotes/${remote}/${branch}`, ...(named ? EXCLUDE_REF_ALIASES : [])
     ], "Git fetch failed. Check the configured remote, branch and Git credentials.", { transport: true });
+  }
+
+  private async fetchBranch(remote: string, branch: string): Promise<string> {
+    await this.checkTrackingRef(remote, branch);
+    const status = await this.fetchRefs(remote, branch);
+    // Use this fetch's receipt, never an old or concurrently changed tracking tip.
+    for (const line of status.split(/\r?\n/)) {
+      if (!/^[ *+=] /.test(line)) continue;
+      const [, sha, ref] = line.slice(2).split(" ");
+      if (ref === `refs/remotes/${remote}/${branch}` && GitShaSchema.safeParse(sha).success) return sha;
+    }
+    throw new RepoReaderError("GIT_ERROR", "Git did not confirm a fetch of the exact remote branch.");
   }
 
   private async checkTrackingRef(remote: string, branch: string): Promise<void> {
@@ -169,7 +188,7 @@ export class GitRemoteService {
     const [tree, ...conflicts] = ffOnly ? [fetched] : await this.pathList([
       "-c", "merge.default=text", "merge-tree", "--write-tree", "--no-messages", "--name-only", "-z", "HEAD", fetched
     ], [0, 1]);
-    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree)) {
+    if (!GitShaSchema.safeParse(tree).success) {
       throw new RepoReaderError("GIT_ERROR", "Cannot determine the prospective merge tree.");
     }
     const changed = new Set(await this.pathList([
