@@ -341,6 +341,7 @@ function runtime_policy_failure(payload: Payload): boolean {
 }
 
 function stale(payload: Payload): boolean {
+  if (payload.executionObservation?.state === "current") return false;
   const value = payload.stalenessSeconds;
   if (typeof value === "string" && !/^[+-]?\d+$/.test(value.trim())) return false;
   return (typeof value === "number" || typeof value === "string") && Math.trunc(Number(value)) > ACTIVE_STALE_SECONDS;
@@ -485,6 +486,11 @@ function preflight_context(payload: Payload): Payload | null {
 }
 
 function problem_context(payload: Payload, surface: string): Payload | null {
+  if (payload.executionObservation?.state === "unknown" && !TERMINAL_PROBLEM_STATUSES.has(payload.status)
+    && payload.configRecoveryState?.state !== "mismatch") {
+    return diagnostic("recoverable", "execution_unconfirmed",
+      "The last recorded status is not a current observation. Keep the original operation and inspect its owner before any retry.", ids_from(payload));
+  }
   if (Array.isArray(payload.pendingInteractions) && payload.pendingInteractions.length) return pending_context(payload);
   switch (surface) {
     case "operation_status": return operation_context(payload);

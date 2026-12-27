@@ -120,7 +120,9 @@ export function actions_for_category(category: string): Payload[] {
         expected_effect: "Recompute durable operation statuses and final reports from trusted tracked turn evidence.",
       })];
     case "stale_turn":
-      return [action("mark_orphaned_after_exit", { expected_effect: "Close stale tracked running turns as unknown after app-server exit." })];
+      return [action("reconcile_operations_with_tracked_turns", {
+        expected_effect: "Check for trusted results. Silence alone does not prove that an execution stopped.",
+      })];
     case "pending_interaction_stale":
     case "pending_interaction_orphaned":
     case "pending_approval":
@@ -260,7 +262,8 @@ export function analyze_context(problem_text: string | null, diagnostics: Payloa
   }
 
   for (const turn of diagnostics.activeWork?.activeTurns ?? []) {
-    const age = staleness_seconds(turn.updated_at || turn.updatedAt);
+    if (turn.executionObservation?.state === "current") continue;
+    const age = staleness_seconds(turn.executionObservation?.lastObservedAt || turn.updated_at || turn.updatedAt);
     if (["running", "started", "first_message_received"].includes(turn.status) && age != null && age > 1800) {
       findings.push(finding("stale_turn", "warning", `Tracked turn ${turn.turn_id || turn.turnId || "None"} has been active without recent updates.`,
         { evidence: [{ turn: redact_payload(turn), stalenessSeconds: age }] }));

@@ -6,6 +6,7 @@ import { DiagnosticReads } from "./diagnostic_service_reads.js";
 import { retry_workflow_with_runtime_policy, source_workflow } from "./diagnostic_service_retry.js";
 import { redact_payload } from "./diagnostics.js";
 import { invalid_argument } from "./errors.js";
+import { execution_observation } from "./execution_observation.js";
 import { operation_request_from_row, turn_status_has_trusted_terminal_evidence } from "./operation_payloads.js";
 import { turn_status_with_history_text } from "./operation_service_turns.js";
 import { SearchIndex } from "./search.js";
@@ -274,8 +275,17 @@ export class DiagnosticService extends DiagnosticReads {
       && this.scope.recorded(row));
     const operationIds = candidates.filter(row => OPERATION_ACTIVE_STATUSES.has(row.status)).map(row => row.operation_id as string);
     const turnIds = turns.map(row => row.turn_id as string);
-    const preview = { dryRun: dry_run, appServerRunning: running, requiresForce: running, operationIds, turnIds, workflowId };
+    // A passive client or replacement worker has no handle for these
+    // generations. Its own stopped process does not prove another one exited.
+    const unverified = turns.some(row => row.execution_json || row.process_generation != null)
+      || candidates.some(row => row.phase === "recovery_pending" || row.lease_owner);
+    const requiresForce = running || unverified;
+    const preview = { dryRun: dry_run, appServerRunning: running, requiresForce, operationIds, turnIds, workflowId };
     if (dry_run) return { ...preview, wouldMarkOrphaned: true, changed: false };
+    if (turns.some(row => execution_observation(row, row.status).state === "current"))
+      throw invalid_argument("The target has current runtime evidence; interrupt that turn instead.");
+    if (requiresForce && !force)
+      throw invalid_argument("The owning process exit is unverified. Verify it independently before using force=true.");
     const now = now_iso();
     const reason = "Marked orphaned after app-server exit by codex_repair_issue.";
     const fields = { updated_at: now, completed_at: now, last_error: reason };

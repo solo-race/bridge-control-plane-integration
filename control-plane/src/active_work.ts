@@ -1,4 +1,5 @@
-import { json_loads_dict, optional_string, type Payload } from "./common.js";
+import { json_loads_dict, optional_string, staleness_seconds, type Payload } from "./common.js";
+import { execution_observation } from "./execution_observation.js";
 import { OPERATION_ACTIVE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
 
@@ -12,10 +13,12 @@ export function worker_active_turns_snapshot(storage: Pick<McpStorage, "all">, {
            ops.updated_at AS operation_updated_at,
            sched.queue_status, sched.agent_id, sched.worker_id,
            turns.status AS turn_status, turns.updated_at AS turn_updated_at,
-           turns.process_generation AS process_generation
+           turns.process_generation AS process_generation,
+           COALESCE(turns.execution_json, ops.execution_json) AS execution_json
       FROM codex_operations AS ops
       LEFT JOIN codex_operation_scheduling AS sched ON sched.operation_id = ops.operation_id
-      LEFT JOIN tracked_turns AS turns ON turns.turn_id = ops.turn_id
+      LEFT JOIN tracked_turns AS turns ON turns.turn_id = ops.turn_id AND turns.thread_id = ops.thread_id
+        AND (ops.app_server_generation IS NULL OR ops.app_server_generation = turns.process_generation)
      WHERE sched.queue_status IN ('scheduled', 'running')
         OR ops.status IN (${[...OPERATION_ACTIVE_STATUSES].map(() => "?").join(",")})
         OR turns.status IN (${[...ACTIVE_TURN_CANDIDATE_STATUSES].map(() => "?").join(",")})
@@ -58,10 +61,14 @@ function active_turn_from_candidate(row: Payload): Payload | string {
   } else if (!ACTIVE_QUEUE_STATUSES.has(queueStatus) && !OPERATION_ACTIVE_STATUSES.has(operationStatus)) {
     return "not_active";
   }
+  const status = turnStatus || operationStatus || queueStatus;
+  const executionObservation = execution_observation(row, status);
+  const updatedAt = row.turn_updated_at || row.operation_updated_at;
   return {
-    operationId: row.operation_id, operationType, status: turnStatus || operationStatus || queueStatus,
+    operationId: row.operation_id, operationType, status, executionObservation,
     operationStatus, queueStatus: queueStatus || null, threadId: row.thread_id, turnId, projectId: row.project_id,
-    agentId: row.agent_id, workerId: row.worker_id, updatedAt: row.turn_updated_at || row.operation_updated_at,
+    agentId: row.agent_id, workerId: row.worker_id, updatedAt,
+    stalenessSeconds: staleness_seconds(executionObservation.lastObservedAt || updatedAt),
     processGeneration: row.process_generation, source: "worker_state",
   };
 }

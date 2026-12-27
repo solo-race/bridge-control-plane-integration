@@ -7,6 +7,7 @@ import {
 } from "./diagnostic_payloads.js";
 import { DiagnosticEvidence } from "./diagnostic_service_evidence.js";
 import { analyze_context, event_to_tool, overall_status, read_log_files, redact_payload, redact_text } from "./diagnostics.js";
+import { execution_observation } from "./execution_observation.js";
 import { runtime_health_subset } from "./runtime_capabilities.js";
 import { contract_version_block } from "./tool_schemas.js";
 
@@ -100,7 +101,12 @@ export class DiagnosticReads extends DiagnosticEvidence {
     }).map(row => event_to_tool(row, { include_payload: false }));
     const stale = filter_operations_for_context(context, storage.list_stale_operations({
       stale_before: since_iso(staleAfterMinutes), limit: 50,
-    })).filter(row => this.scope.recorded(row)).slice(0, 20);
+    })).filter(row => {
+      if (!this.scope.recorded(row)) return false;
+      const turn = row.turn_id && storage.get_tracked_turn(row.turn_id);
+      const evidence = turn && turn.thread_id === row.thread_id && turn.process_generation === row.app_server_generation ? turn : row;
+      return execution_observation(evidence, row.status).state !== "current";
+    }).slice(0, 20);
     const premature = this.premature_terminal_operations({ context, limit: 20 });
     const log_path = diagnostic_log_path();
     const hook = runtime.hook_history_snapshot();
@@ -141,6 +147,7 @@ export class DiagnosticReads extends DiagnosticEvidence {
       filters: { operationId, workflowId, threadId, turnId, sinceMinutes, staleAfterMinutes },
       appServer: {
         running: app.running ?? null, started: app.started ?? null, pid: app.pid ?? null,
+        runningMeaning: app.runningMeaning ?? "owned_process", pidMeaning: app.pidMeaning ?? "app_server",
         processGeneration: app.processGeneration ?? null, pendingRequests: app.pendingRequests ?? 0,
         codexBinaryPath: app.codexBinaryPath || config.codex_binary_path,
         codexBinaryExists: app.codexBinaryExists ?? existsSync(config.codex_binary_path),
@@ -214,7 +221,7 @@ export class DiagnosticReads extends DiagnosticEvidence {
       },
       appServer: redact_payload(app),
       activeWork: redact_payload({
-        pendingRequests: app.pendingRequests ?? 0, activeTurns: app.activeTurns ?? [],
+        pendingRequests: app.pendingRequests ?? 0, activeTurns: this.active_turns_snapshot(app),
         pendingInteractions: pending.length ? pending : app.pendingInteractions ?? [],
       }),
       pendingInteractions: pending,

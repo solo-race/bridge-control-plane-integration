@@ -8,6 +8,7 @@ import {
 import { check, redact_payload } from "./diagnostics.js";
 import { DiagnosticScope } from "./diagnostic_scope.js";
 import { invalid_argument } from "./errors.js";
+import { execution_observation } from "./execution_observation.js";
 import { operation_request_from_row, pending_interaction_summary, turn_status_has_trusted_terminal_evidence } from "./operation_payloads.js";
 import { OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_TERMINAL_STATUSES } from "./statuses.js";
 import type { ToolService } from "./tools.js";
@@ -109,8 +110,10 @@ export class DiagnosticEvidence {
   active_turns_snapshot(app_status: Payload): Payload[] {
     const { storage } = this.ctx;
     const active: Payload[] = (app_status.activeTurns || []).filter(isObject);
-    const rows = redact_payload(active);
-    if (app_status.workerManaged) return rows;
+    if (app_status.workerManaged) return redact_payload(active);
+    const rows: Payload[] = active.map(row => ({
+      ...redact_payload(row), executionObservation: execution_observation(row, row.status || "unknown"),
+    }));
     const seen = new Set(active.map(turnId));
     for (const turn of storage.get_running_tracked_turns()) {
       if (seen.has(turn.turn_id) || !this.scope.recorded(turn)) continue;
@@ -118,6 +121,7 @@ export class DiagnosticEvidence {
       rows.push({
         threadId: turn.thread_id, turnId: turn.turn_id, status: turn.status, updatedAt: turn.updated_at,
         source: "storage", processGeneration: turn.process_generation, stalenessSeconds: staleness_seconds(turn.updated_at),
+        executionObservation: execution_observation(turn, turn.status),
       });
     }
     return rows;
@@ -130,9 +134,10 @@ export class DiagnosticEvidence {
     const pendingThreads = new Set(pending.map(threadId));
     const stalledTurns: Payload[] = [];
     for (const turn of active_turns) {
-      const stalenessSeconds = Math.trunc(Number(turn.stalenessSeconds));
+      if (turn.executionObservation?.state === "current") continue;
+      const stalenessSeconds = staleness_seconds(turn.executionObservation?.lastObservedAt || turn.updatedAt || turn.updated_at);
       const tid = turnId(turn), thread = threadId(turn);
-      if (!Number.isFinite(stalenessSeconds) || stalenessSeconds < timeoutSeconds
+      if (stalenessSeconds === null || stalenessSeconds < timeoutSeconds
         || (tid && pendingTurns.has(tid)) || (thread && pendingThreads.has(thread))) continue;
       stalledTurns.push({
         threadId: thread, turnId: tid, status: turn.status ?? null, updatedAt: turn.updatedAt || turn.updated_at || null,
@@ -141,16 +146,23 @@ export class DiagnosticEvidence {
     }
     return {
       enabled: true, mode, timeoutSeconds, stalledTurnCount: stalledTurns.length, stalledTurns: stalledTurns.slice(0, 20),
-      automaticInterruptEnabled: mode === "interrupt",
-      nextRecommendedAction: stalledTurns.length && mode === "diagnose_only" ? "mark_stale_turns_orphaned" : null,
+      automaticInterruptEnabled: false,
+      nextRecommendedAction: stalledTurns.length ? "inspect_diagnostics" : null,
     };
   }
 
   diagnostic_correlation(context: DiagnosticContext): Payload {
     const { operationId, workflowId, threadId, turnId, operation, workflow, trackedTurn, operations, promptSubmissions } = context;
+    const summary = operation_summary_to_tool(operation);
+    if (operation && summary) {
+      const match = trackedTurn && trackedTurn.turn_id === operation.turn_id && trackedTurn.thread_id === operation.thread_id
+        && trackedTurn.process_generation === operation.app_server_generation && uses_tracked_turns(operation);
+      summary.executionObservation = match && trackedTurn
+        ? execution_observation(trackedTurn, trackedTurn.status) : execution_observation(operation, operation.status);
+    }
     return redact_payload({
       operationId, workflowId, threadId, turnId,
-      operation: operation_summary_to_tool(operation), workflow: workflow && workflow_summary_to_tool(workflow),
+      operation: summary, workflow: workflow && workflow_summary_to_tool(workflow),
       trackedTurn: trackedTurn && tracked_turn_summary_to_tool(trackedTurn),
       relatedOperations: operations.map(operation_summary_to_tool), promptSubmissions: promptSubmissions.map(prompt_submission_summary_to_tool),
     });
@@ -274,7 +286,9 @@ export class DiagnosticEvidence {
         missingRoots.length ? "Some allowed roots are missing." : "All allowed roots exist.", {
           details: { missingRoots, category: "project_path" }, suggested_action: "validate_paths_and_config",
         }),
-      check("app_server_running", app_status.running ? "ok" : "warning",
+      app_status.workerManaged ? check("worker_heartbeat", app_status.running ? "ok" : "warning",
+        app_status.running ? "Worker heartbeat is current; consult each operation for runtime evidence." : "No current worker heartbeat.")
+        : check("app_server_running", app_status.running ? "ok" : "warning",
         app_status.running ? "MCP-owned Codex app-server is running." : "MCP-owned Codex app-server is not running.", {
           details: { category: "app_server_not_running", started: app_status.started ?? null }, suggested_action: "restart_app_server_idle",
         }),

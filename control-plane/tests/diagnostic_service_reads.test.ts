@@ -58,12 +58,44 @@ it("reports stalled turns but neither interrupts nor treats blocked approvals as
   expect(diagnostics.codex_health_summary({})).toMatchObject({
     stallSupervisor: {
       mode: "diagnose_only", timeoutSeconds: 900, automaticInterruptEnabled: false, stalledTurnCount: 1,
-      stalledTurns: [{ turnId: "other" }], nextRecommendedAction: "mark_stale_turns_orphaned",
+      stalledTurns: [{ turnId: "other" }], nextRecommendedAction: "inspect_diagnostics",
     },
     nextRecommendedAction: "answer_pending_interaction", activeWork: { pendingInteractionCount: 1, activeTurnCount: 2 },
   });
   expect(storage.get_running_tracked_turns()).toHaveLength(2);
   expect(service.app_server).toBeNull();
+});
+
+it("uses the owning turn observation, not an old progress clock or a worker heartbeat, for quiet work", async () => {
+  const { service, storage, diagnostics, seed, register } = fixture("client");
+  const at = now_iso();
+  seed({ status: "running", phase: "running", app_server_generation: 12 });
+  register({ process_generation: 12, execution_json: JSON.stringify({
+    lastObservedAt: at, lastProgressAt: old, method: "thread/read", stage: "executing_tool",
+    process: { state: "running" }, connection: "connected",
+  }) });
+  const args = { operation_id: "op" };
+  const health = diagnostics.codex_health_summary(args);
+  expect(health).toMatchObject({
+    appServer: { runningMeaning: "worker_heartbeat", pidMeaning: "worker" },
+    historicalDebt: { staleOperationCount: 0 }, stallSupervisor: { stalledTurnCount: 0 },
+    activeWork: { activeTurns: [{ executionObservation: {
+      state: "current", stage: "executing_tool", lastProgressAt: old, lastObservedAt: at,
+    } }] },
+  });
+  const status = service.operations.codex_get_operation_status(args);
+  expect(status.agentGuidance).toBeUndefined();
+  expect(diagnostics.codex_collect_diagnostics(args).operationSummary.executionObservation).toEqual(status.executionObservation);
+  const repair = { ...args, action: "mark_orphaned_after_exit", dry_run: false };
+  await expect(diagnostics.codex_repair_issue({ ...repair, force: true })).rejects.toThrow("current runtime evidence");
+  storage.run("UPDATE tracked_turns SET execution_json = json_set(execution_json, '$.lastObservedAt', ?)", [old]);
+  expect(service.operations.codex_get_operation_status(args)).toMatchObject({
+    phase: "recovery_pending", agentGuidance: {
+      reason: expect.stringContaining("not a current observation"), loopGuard: { action: "collect_diagnostics" },
+    },
+  });
+  await expect(diagnostics.codex_repair_issue(repair)).rejects.toThrow("exit is unverified");
+  expect(storage.get_operation("op")?.status).toBe("running");
 });
 
 it("separates historical debt from worker activity, but flags and correlates it in scoped diagnostics", () => {

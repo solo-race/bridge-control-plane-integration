@@ -49,7 +49,7 @@ export class RuntimeService {
         ok: true, restarted: false, started: false, before_pid: null, after_pid: null,
         active_work: { pending_requests: 0, active_turns: [] }, activeWork: { pendingRequests: 0, activeTurns: [] },
       };
-      this.ctx.app_server = new CodexAppServerClient(this.ctx.config, this.ctx.storage);
+      this.ctx.app_server = new CodexAppServerClient(this.ctx.config, this.ctx.storage, this.ctx.catalog);
     }
     const result = await this.ctx.app_server.restart({ start_after_restart, timeout_seconds, force });
     const signal = args[command_signal];
@@ -82,6 +82,7 @@ export class RuntimeService {
       const local = app_server?.status_snapshot();
       return {
         ok: true, running: !!live, started: false, scope: "worker_managed", workerManaged: true,
+        runningMeaning: "worker_heartbeat", pidMeaning: "worker",
         pid: latest?.pid ?? null, workerId: latest?.worker_id ?? null, processGeneration: latest?.app_server_generation || 0,
         pendingRequests: 0, activeTurns: snapshot.activeTurns, activeTurnCount: snapshot.activeTurns.length,
         workerDerivedActiveTurns: snapshot.activeTurns, appServerReportedActiveTurns: [],
