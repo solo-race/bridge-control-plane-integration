@@ -36,7 +36,7 @@ const EvidenceTextSchema = z.string()
   .max(MAX_EVIDENCE_TEXT)
   .refine((value) => !value.includes("\0"), "NUL characters are not allowed.");
 
-export const DelegationTaskKindV3Schema = z.enum([
+const DelegationTaskKindV3Schema = z.enum([
   "prompt",
   "product_slice",
   "product_correction",
@@ -44,7 +44,7 @@ export const DelegationTaskKindV3Schema = z.enum([
   "security_or_migration"
 ]);
 
-export const DelegationProductTaskKindV3Schema = z.enum(["product_slice", "product_correction"]);
+const DelegationProductTaskKindV3Schema = z.enum(["product_slice", "product_correction"]);
 
 export const DelegationRepoPatternV3Schema = z.string().min(1).max(MAX_PATH_PATTERN).superRefine((value, context) => {
   if (value !== value.trim()) {
@@ -79,27 +79,27 @@ function criterionInputSchema(idSchema: z.ZodString) {
   ]);
 }
 
-export const ProductAcceptanceCriterionInputV3Schema = criterionInputSchema(ProductCriterionIdSchema);
-export const TechnicalAcceptanceCriterionInputV3Schema = criterionInputSchema(TechnicalCriterionIdSchema);
+const ProductAcceptanceCriterionInputV3Schema = criterionInputSchema(ProductCriterionIdSchema);
+const TechnicalAcceptanceCriterionInputV3Schema = criterionInputSchema(TechnicalCriterionIdSchema);
 
-export const ProductAcceptanceCriterionV3Schema = z.object({
+const ProductAcceptanceCriterionV3Schema = z.object({
   id: ProductCriterionIdSchema,
   criterion: ShortTextSchema
 }).strict();
 
-export const TechnicalAcceptanceCriterionV3Schema = z.object({
+const TechnicalAcceptanceCriterionV3Schema = z.object({
   id: TechnicalCriterionIdSchema,
   criterion: ShortTextSchema
 }).strict();
 
-export const DelegationOutcomeV3Schema = z.object({
+const DelegationOutcomeV3Schema = z.object({
   beneficiary: boundedText(MAX_SHORT_TEXT),
   current_problem: OutcomeTextSchema,
   desired_outcome: OutcomeTextSchema,
   why_now: boundedText(1_000)
 }).strict();
 
-export const DelegationProductAlignmentInputV3Schema = z.object({
+const DelegationProductAlignmentInputV3Schema = z.object({
   primary_user_id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/),
   job_ids: z.array(z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/)).min(1).max(MAX_JOB_IDS),
   user_problem: OutcomeTextSchema,
@@ -108,22 +108,22 @@ export const DelegationProductAlignmentInputV3Schema = z.object({
   product_acceptance_criteria: z.array(ProductAcceptanceCriterionInputV3Schema).max(MAX_PRODUCT_CRITERIA).default([])
 }).strict();
 
-export const DelegationProductAlignmentV3Schema = DelegationProductAlignmentInputV3Schema.omit({
+const DelegationProductAlignmentV3Schema = DelegationProductAlignmentInputV3Schema.omit({
   product_acceptance_criteria: true
 }).extend({
   product_acceptance_criteria: z.array(ProductAcceptanceCriterionV3Schema).max(MAX_PRODUCT_CRITERIA)
 }).strict();
 
-export const DelegationTechnicalContextV3Schema = z.object({
+const DelegationTechnicalContextV3Schema = z.object({
   enabling_value: OutcomeTextSchema
 }).strict();
 
-export const DelegationSecurityContextV3Schema = z.object({
+const DelegationSecurityContextV3Schema = z.object({
   protected_contract: OutcomeTextSchema,
   failure_risk: OutcomeTextSchema
 }).strict();
 
-export const DelegationValidationRequestV3Schema = z.object({
+const DelegationValidationRequestV3Schema = z.object({
   profile: ValidationProfileSchema,
   test_paths: z.array(DelegationRepoPathV3Schema).max(100).default([])
 }).strict().superRefine((value, context) => {
@@ -226,7 +226,7 @@ export const DelegationLineageV3Schema = z.discriminatedUnion("kind", [
   }
 });
 
-export const DelegationLineageSummaryV3Schema = z.object({
+const DelegationLineageSummaryV3Schema = z.object({
   kind: z.enum(["corrective", "scope_amendment"]),
   parent_run_id: AgentRunnerRunIdSchema,
   root_run_id: AgentRunnerRunIdSchema,
@@ -394,7 +394,7 @@ export const DelegationAuditV3Schema = z.object({
   warnings: z.array(z.string().min(1).max(160)).max(50)
 }).strict();
 
-export const DelegationPathStateV3Schema = z.object({
+const DelegationPathStateV3Schema = z.object({
   path: DelegationRepoPathV3Schema,
   exists: z.boolean(),
   kind: z.enum(["file", "symlink", "missing", "other"]),
@@ -404,7 +404,7 @@ export const DelegationPathStateV3Schema = z.object({
   executable: z.boolean().optional()
 }).strict();
 
-export const DelegationBaselineV3Schema = z.object({
+const DelegationBaselineV3Schema = z.object({
   head_sha: z.string().regex(/^[a-f0-9]{40}$/),
   worktree_fingerprint: z.string().min(1).max(128),
   initial_changed_paths: z.array(DelegationRepoPathV3Schema).max(10_000),
@@ -495,21 +495,21 @@ export const DelegationRunManifestV3Schema = z.object({
   }
 });
 
-export const DelegationCriterionResultStatusV3Schema = z.enum(["passed", "failed", "unverified"]);
+const DelegationCriterionResultStatusV3Schema = z.enum(["passed", "failed", "unverified"]);
 
-export const ProductAcceptanceResultV3Schema = z.object({
+const ProductAcceptanceResultV3Schema = z.object({
   id: ProductCriterionIdSchema,
   status: DelegationCriterionResultStatusV3Schema,
   evidence: EvidenceTextSchema
 }).strict();
 
-export const TechnicalAcceptanceResultV3Schema = z.object({
+const TechnicalAcceptanceResultV3Schema = z.object({
   id: TechnicalCriterionIdSchema,
   status: DelegationCriterionResultStatusV3Schema,
   evidence: EvidenceTextSchema
 }).strict();
 
-export const DelegationConnectedChangeCategoryV3Schema = z.enum([
+const DelegationConnectedChangeCategoryV3Schema = z.enum([
   "primary_implementation",
   "generated_contracts",
   "tests",
@@ -518,7 +518,7 @@ export const DelegationConnectedChangeCategoryV3Schema = z.enum([
   "other"
 ]);
 
-export const DelegationConnectedChangeV3Schema = z.union([
+const DelegationConnectedChangeV3Schema = z.union([
   z.object({
     path: DelegationRepoPathV3Schema,
     reason: ShortTextSchema.or(z.literal("")).default("")

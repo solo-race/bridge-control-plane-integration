@@ -62,7 +62,7 @@ export const PiProjectIdSchema = z.string().trim().min(1).max(1_024).refine(
   "pi_project_id must not contain NUL, CR, or LF"
 );
 
-export const RepoConfigSchema = z.object({
+const RepoConfigSchema = z.object({
   repo_id: z.string().min(1),
   display_name: z.string().min(1),
   root: z.string().min(1),
@@ -96,7 +96,7 @@ export const DelegationRunnerRepoIdSchema = z.string().min(1).max(200).refine(
   "delegation_runner.repos entries must not contain NUL, CR, or LF"
 );
 
-export const DelegationRunnerControlPlaneConfigSchema = z.object({
+const DelegationRunnerControlPlaneConfigSchema = z.object({
   executable: DelegationRunnerExecutableSchema,
   call_timeout_ms: z.number().int().min(1).max(300_000).optional()
 }).strict();
@@ -120,8 +120,8 @@ export const RepoReaderConfigSchema = z.object({
   delegation_runner: DelegationRunnerConfigSchema.optional()
 }).strict();
 
-export type WritePolicyConfigDocument = z.input<typeof WritePolicyConfigSchema>;
-export type OperationsPolicyConfigDocument = z.input<typeof OperationsPolicyConfigObjectSchema>;
+type WritePolicyConfigDocument = z.input<typeof WritePolicyConfigSchema>;
+type OperationsPolicyConfigDocument = z.input<typeof OperationsPolicyConfigObjectSchema>;
 export type RepoConfig = {
   repo_id: string;
   display_name: string;

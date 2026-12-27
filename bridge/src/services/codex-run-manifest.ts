@@ -8,7 +8,7 @@ import {
 import { RepoReaderError } from "../runtime/errors.js";
 import { parseDelegationManifestV3 } from "./delegation-v3-normalizer.js";
 
-export const CodexRunManifestV1Schema = z.object({
+const CodexRunManifestV1Schema = z.object({
   schema_version: z.literal(1),
   repo_id: z.string().min(1),
   run_id: z.string().min(1),

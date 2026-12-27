@@ -4,8 +4,8 @@ import { RepoInputSchema } from "./repo.contract.js";
 export const ValidationIdSchema = z.string().regex(/^validation-[A-Za-z0-9-]{1,160}$/);
 export const ValidationProfileSchema = z.enum(["test", "build", "lint", "typecheck", "smoke", "all"]);
 export const ValidationCommandStatusSchema = z.enum(["passed", "failed", "skipped"]);
-export const NodeRuntimeSourceSchema = z.enum(["package.json#volta.node", ".node-version", ".nvmrc", "package.json#engines.node"]);
-export const ValidationRuntimeSchema = z.object({
+const NodeRuntimeSourceSchema = z.enum(["package.json#volta.node", ".node-version", ".nvmrc", "package.json#engines.node"]);
+const ValidationRuntimeSchema = z.object({
   name: z.literal("node").describe("Selected project runtime name."),
   version: z.string().regex(/^\d+\.\d+\.\d+$/).describe("Exact selected Node.js version."),
   source: NodeRuntimeSourceSchema.describe("Repository metadata source that requested the Node.js version.")
@@ -18,7 +18,7 @@ export const ValidateInputSchema = RepoInputSchema.extend({
   timeout_ms: z.number().int().positive().max(300_000).optional().describe("Optional per-command timeout in milliseconds, capped at 300000.")
 });
 
-export const ValidateCommandResultSchema = z.object({
+const ValidateCommandResultSchema = z.object({
   profile: ValidationProfileSchema.describe("Validation profile represented by this command, including a repository-owned all profile."),
   script: z.string().min(1).describe("Selected validation runner name, such as an npm script name or pytest."),
   command: z.string().min(1).describe("Display-only command summary such as npm run test or .venv/bin/python -m pytest."),

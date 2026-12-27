@@ -9,7 +9,7 @@ import { controlPlaneObservation, type ControlPlaneOperation } from "./control-p
 import { finalizeCompleted } from "./git-evidence-finalizer.js";
 import { RepoReaderError } from "../runtime/errors.js";
 
-export type SingleRunOptions = {
+type SingleRunOptions = {
   configPath: string;
   repoId: string;
   runId: string;
@@ -17,7 +17,7 @@ export type SingleRunOptions = {
   callTimeoutMs?: number;
 };
 
-export type SingleRunResult = {
+type SingleRunResult = {
   repoId: string;
   runId: string;
   status: AgentRunnerStatus["status"];

@@ -1,12 +1,12 @@
 import { canonical_json, isObject, now_iso, optional_string, parse_iso, sha256, type Payload } from "./common.js";
 import { redact_payload, redact_text } from "./diagnostics.js";
 
-export const SCHEMA_VERSION = "agent-guidance/v1";
-export const TERMINAL_PROBLEM_STATUSES = new Set([
+const SCHEMA_VERSION = "agent-guidance/v1";
+const TERMINAL_PROBLEM_STATUSES = new Set([
   "failed", "interrupted", "cancelled", "canceled", "orphaned",
   "orphaned_after_app_server_exit", "unknown_after_app_server_exit",
 ]);
-export const ACTIVE_STALE_SECONDS = 30 * 60;
+const ACTIVE_STALE_SECONDS = 30 * 60;
 
 const REPAIR_ACTIONS = new Set([
   "cleanup_prompt_submissions", "recover_stale_operations", "reconcile_operations_with_tracked_turns",
@@ -78,7 +78,7 @@ export function guard_key_for({ category, scope_type, scope_id, action, target }
   }));
 }
 
-export function policy_for_action(action: string): { maxAttempts: number; windowSeconds: number } {
+function policy_for_action(action: string): { maxAttempts: number; windowSeconds: number } {
   if (action === RETRY_POLICY) return { maxAttempts: 2, windowSeconds: 86400 };
   if (action === "restart_app_server_idle" || action === "force_restart_app_server") {
     return { maxAttempts: action.startsWith("force_") ? 1 : 2, windowSeconds: 1800 };
@@ -158,7 +158,7 @@ function instruction(kind: string, toolName: string | null, args: Payload, optio
   };
 }
 
-export function build_guidance(context: Payload, { attempt_lookup, now }: GuidanceOptions = {}): Payload {
+function build_guidance(context: Payload, { attempt_lookup, now }: GuidanceOptions = {}): Payload {
   const category = String(context.category || "unknown");
   const scope_type = String(context.scopeType || "global");
   const scope_id = String(context.scopeId || "global");

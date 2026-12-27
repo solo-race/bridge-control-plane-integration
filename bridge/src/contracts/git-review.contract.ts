@@ -71,7 +71,7 @@ const CommitPayloadSchema = z.object({
   dry_run: z.boolean()
 });
 
-export const GitReviewNextToolPayloadsSchema = z.object({
+const GitReviewNextToolPayloadsSchema = z.object({
   repo_write_stage_commit: StageCommitPayloadSchema.extend({ dry_run: z.literal(false) }).optional(),
   repo_write_commit: CommitPayloadSchema.extend({ dry_run: z.literal(false) }).optional(),
   repo_write_recover: RecoverPayloadSchema.extend({ dry_run: z.literal(false) }).optional(),

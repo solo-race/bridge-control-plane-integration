@@ -8,14 +8,14 @@ import { VERSION, isObject, type Payload } from "./common.js";
 import { call_tool_result } from "./protocol.js";
 import { SERVER_NAME, tools_list_payload } from "./tool_schemas.js";
 
-export const SERVER_INFO = { name: SERVER_NAME, version: VERSION };
+const SERVER_INFO = { name: SERVER_NAME, version: VERSION };
 
-export interface McpService {
+interface McpService {
   call(name: string, args: Payload): Promise<unknown>;
   close(): Promise<void>;
 }
 
-export async function load_client_instructions(): Promise<string> {
+async function load_client_instructions(): Promise<string> {
   const path = process.env.CODEX_MCP_INSTRUCTIONS_FILE || join(homedir(), ".codex-control-plane", "instructions.md");
   try {
     const bytes = await readFile(path);
@@ -26,7 +26,7 @@ export async function load_client_instructions(): Promise<string> {
   }
 }
 
-export class RpcError extends Error {
+class RpcError extends Error {
   constructor(readonly code: number, message: string, readonly data: Payload = {}) {
     super(message);
   }

@@ -8,7 +8,7 @@ import type { ChangePlanInput, PlanningDepth } from "../contracts/change-plan.co
 import type { ContextMapResult } from "../contracts/context-map.contract.js";
 
 type ChangePlanOptions = Omit<ChangePlanInput, "repo_id">;
-export type ChangePlanLimits = {
+type ChangePlanLimits = {
   maxFiles: number;
   maxTreeEntries: number;
   maxTreePages: number;

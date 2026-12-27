@@ -12,7 +12,7 @@ export const TaskInventoryInputSchema = RepoInputSchema
     cursor: z.string().optional()
   });
 
-export const TaskInventoryItemSchema = z.object({
+const TaskInventoryItemSchema = z.object({
   path: z.string(),
   line: z.number().int().positive(),
   kind: TaskKindSchema,

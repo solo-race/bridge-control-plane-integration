@@ -9,7 +9,7 @@ import {
 import type { ValidatedPendingInteraction } from "./pending-interaction-observation.js";
 import { RepoReaderError } from "../runtime/errors.js";
 
-export const PROJECTION_DIAGNOSTIC_REASONS = [
+const PROJECTION_DIAGNOSTIC_REASONS = [
   "unsupported_type",
   "invalid_identity",
   "invalid_local_turn_index",
@@ -21,14 +21,14 @@ export const PROJECTION_DIAGNOSTIC_REASONS = [
   "option_limit_exceeded"
 ] as const;
 
-export type ProjectionDiagnosticReason = typeof PROJECTION_DIAGNOSTIC_REASONS[number];
+type ProjectionDiagnosticReason = typeof PROJECTION_DIAGNOSTIC_REASONS[number];
 
-export type QuestionArtifactProjection = {
+type QuestionArtifactProjection = {
   question: AgentInteractionQuestion;
   projection: AgentRunnerControlPlaneProjection;
 };
 
-export type QuestionArtifactProjectionInput = {
+type QuestionArtifactProjectionInput = {
   repo_id: string;
   run_id: string;
   turn_index: number;

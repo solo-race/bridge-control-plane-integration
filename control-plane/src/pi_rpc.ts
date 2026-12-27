@@ -9,7 +9,7 @@ import { pi_action, type ObservedAction } from "./execution_evidence.js";
 import { PROBE_AFTER_MS, PROBE_TIMEOUT_MS, type ExecutionEvent } from "./execution_observation.js";
 import { NO_SESSION_RESULT, has_output, nonblank } from "./session_result.js";
 
-export class PiRpcError extends Error {}
+class PiRpcError extends Error {}
 export class PiTransportError extends PiRpcError {
   constructor(message: string, readonly reason = "pi_ipc_closed", options?: ErrorOptions) { super(message, options); }
 }

@@ -49,7 +49,7 @@ export type DelegationRunnerSettings = {
   supervisorStaleAfterMs: number;
 };
 
-export type RunnerStartupDisabled = {
+type RunnerStartupDisabled = {
   enabled: false;
   reason: "missing_configuration" | "disabled";
   configPath: string;
@@ -62,7 +62,7 @@ export type RunnerStartupEnabled = {
   settings: DelegationRunnerSettings;
 };
 
-export type RunnerStartup = RunnerStartupDisabled | RunnerStartupEnabled;
+type RunnerStartup = RunnerStartupDisabled | RunnerStartupEnabled;
 
 /**
  * Resolve the startup snapshot for the Delegation runner daemon.

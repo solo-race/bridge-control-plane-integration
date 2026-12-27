@@ -88,12 +88,12 @@ function assertAuthorizedChanges(scope: CodexReviewResult["scope_evidence"]): vo
   }
 }
 
-export type DelegationV3ReviewLoop = {
+type DelegationV3ReviewLoop = {
   metadata: LineageReviewMetadata;
   next_task_payload?: DelegationTaskV3ToolOutput;
 };
 
-export type ResolvedDelegationV3Child = {
+type ResolvedDelegationV3Child = {
   task: DelegationTaskV3;
   productBinding: DelegationProductBindingV3;
   reviewRequirement: "product_required" | "technical_only";

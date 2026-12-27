@@ -33,7 +33,7 @@ export function* iter_transcript_files(
 
 // Read incrementally: metadata discovery must not load multi-MB rollouts, and
 // a UTF-8 character can straddle the read boundary.
-export function* file_lines(path: string): Generator<string> {
+function* file_lines(path: string): Generator<string> {
   const fd = openSync(path, "r");
   try {
     const buffer = Buffer.allocUnsafe(65536);

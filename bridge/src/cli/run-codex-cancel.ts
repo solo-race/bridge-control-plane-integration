@@ -13,7 +13,7 @@ const VALUE_OPTIONS: Record<string, true> = { "--config": true, "--repo": true, 
 /** Bounded, explicit operator actions that carry no value of their own. */
 const FLAG_OPTIONS: Record<string, true> = { "--clear-admission-block": true };
 
-export type RunCodexCancelCliIo = {
+type RunCodexCancelCliIo = {
   cwd?: string;
   stdout?: (line: string) => void;
   stderr?: (line: string) => void;

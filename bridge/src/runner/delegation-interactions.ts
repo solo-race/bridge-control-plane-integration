@@ -38,7 +38,7 @@ function pendingInteractionObservationInvalid(reason: PendingInteractionRejectio
   );
 }
 
-export function pendingInteractionProjectionInvalid(reason: string): RepoReaderError {
+function pendingInteractionProjectionInvalid(reason: string): RepoReaderError {
   return new RepoReaderError(
     "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
     "Codex user-input interaction cannot be projected into the Delegation interaction artifacts.",

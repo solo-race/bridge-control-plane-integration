@@ -49,7 +49,7 @@ export function choose_project(projects: Payload[], cwd: string, project_id?: st
   return [matches[0] ?? projects[0], matches.length];
 }
 
-export async function run_protocol(client: Client) {
+async function run_protocol(client: Client) {
   const initialized = await client.request("initialize", { protocolVersion });
   const listed = await client.request("tools/list");
   const toolError = await client.request("tools/call", { name: "missing_tool", arguments: {} });
@@ -237,7 +237,7 @@ async function execute(options: Options) {
   }
 }
 
-export async function main(args = process.argv.slice(2)) {
+async function main(args = process.argv.slice(2)) {
   if (args.includes("-h") || args.includes("--help")) { console.log(usage); return 0; }
   let options: Options;
   try { options = parse_options(args); }

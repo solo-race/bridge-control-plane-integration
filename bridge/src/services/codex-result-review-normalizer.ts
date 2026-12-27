@@ -6,7 +6,7 @@ const PASSED_ACCEPTANCE_ALIASES = new Set(["complete", "completed", "met", "pass
 const FAILED_ACCEPTANCE_ALIASES = new Set(["fail", "failed", "not_met", "unsatisfied"]);
 const UNVERIFIED_ACCEPTANCE_ALIASES = new Set(["not_run", "pending", "skipped", "unknown", "unverified"]);
 
-export type CodexResultReviewNormalization = {
+type CodexResultReviewNormalization = {
   value: unknown;
   warnings: string[];
 };

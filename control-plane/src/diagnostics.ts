@@ -8,7 +8,7 @@ const ACCOUNT_PRIVATE_FIELDS = new Set([
   "limitname", "organizationid", "orgid", "tenantid", "userid", "workspaceid",
 ]);
 
-export const SEVERITY_SCORE: Record<string, number> = { error: 3, warning: 2, info: 1, ok: 0 };
+const SEVERITY_SCORE: Record<string, number> = { error: 3, warning: 2, info: 1, ok: 0 };
 
 export function redact_text(value: unknown, { max_chars }: { max_chars?: number | null } = {}): string {
   const text = String(value ?? "")
@@ -69,7 +69,7 @@ export function overall_status(checks: Payload[]): string {
   return checks.some(item => item.status === "warning") ? "degraded" : "healthy";
 }
 
-export function finding(category: string, severity: string, title: string, {
+function finding(category: string, severity: string, title: string, {
   evidence, recommended_actions, confidence = "medium",
 }: { evidence?: unknown[] | null; recommended_actions?: Payload[] | null; confidence?: string } = {}): Payload {
   return {
@@ -79,7 +79,7 @@ export function finding(category: string, severity: string, title: string, {
   };
 }
 
-export function action(name: string, options: {
+function action(name: string, options: {
   safe_to_run?: boolean; requires_force?: boolean; expected_effect: string;
   risk?: string; dry_run_default?: boolean; arguments?: Payload | null;
 }): Payload {
@@ -316,11 +316,11 @@ export function analyze_context(problem_text: string | null, diagnostics: Payloa
   };
 }
 
-export function likely_root_cause(findings: Payload[]): Payload {
+function likely_root_cause(findings: Payload[]): Payload {
   return findings.toSorted((a, b) => (SEVERITY_SCORE[b.severity] ?? 0) - (SEVERITY_SCORE[a.severity] ?? 0))[0] ?? {};
 }
 
-export function next_steps_for_findings(findings: Payload[]): string[] {
+function next_steps_for_findings(findings: Payload[]): string[] {
   const categories = new Set(findings.map(item => item.category));
   const has = (...names: string[]) => names.some(name => categories.has(name));
   const steps: string[] = [];
@@ -342,7 +342,7 @@ export function next_steps_for_findings(findings: Payload[]): string[] {
   return steps;
 }
 
-export function parse_log_line(line: string): Payload {
+function parse_log_line(line: string): Payload {
   const text = redact_text(line.replace(/\n+$/, ""), { max_chars: 4000 });
   const severity = ["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"].find(level => (" " + text + " ").includes(" " + level + " "));
   return { severity: severity?.toLowerCase() ?? "info", message: text, raw: text };

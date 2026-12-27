@@ -10,7 +10,7 @@ import { OperationsPolicy } from "./operations-policy.js";
 
 const SHIP_GUIDANCE = "Use --mode ship for trusted repositories to enable validation, stage, commit, recover, cleanup and explicit Git fetch, pull and push.";
 
-export type PolicyExplainOptions = {
+type PolicyExplainOptions = {
   path?: string;
   operation?: "read" | "write" | "cleanup" | "validation";
 };

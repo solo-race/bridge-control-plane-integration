@@ -8,14 +8,14 @@ const RepoRelativePathSchema = z.string().refine(isRepoRelativePathLiteral, {
   message: "Expected a safe repo-relative POSIX path."
 });
 
-export const WorkSessionStatusSchema = z.enum(["active", "blocked", "completed"]);
+const WorkSessionStatusSchema = z.enum(["active", "blocked", "completed"]);
 
-export const PendingPatchsetRefSchema = z.object({
+const PendingPatchsetRefSchema = z.object({
   patchset_id: NonEmptyStringSchema.describe("Patchset id linked to this work session."),
   status: z.enum(["prepared", "applied", "reviewed", "rolled_back"]).optional().describe("Known patchset status when recorded.")
 });
 
-export const WorkSessionValidationResultSchema = z.object({
+const WorkSessionValidationResultSchema = z.object({
   validation_id: z.string().optional().describe("Optional future validation result id."),
   profile: ValidationProfileSchema.optional().describe("Validation profile that was run or planned."),
   status: ValidationCommandStatusSchema.describe("Observed validation status."),
@@ -72,10 +72,10 @@ export const CurrentWorkSessionInputSchema = RepoInputSchema.extend({
   work_session_id: WorkSessionIdSchema.optional().describe("Optional explicit work-session id for historical inspection instead of current-pointer continuity lookup.")
 });
 
-export const WorkSessionLookupSourceSchema = z.enum(["current_pointer", "explicit_id"]);
-export const WorkSessionContinuityStateSchema = z.enum(["active", "blocked", "completed_history"]);
+const WorkSessionLookupSourceSchema = z.enum(["current_pointer", "explicit_id"]);
+const WorkSessionContinuityStateSchema = z.enum(["active", "blocked", "completed_history"]);
 
-export const WorkSessionMutationResultSchema = z.object({
+const WorkSessionMutationResultSchema = z.object({
   ok: z.literal(true).describe("True when work-session state was written or dry-run validation succeeded."),
   dry_run: z.boolean().describe("Whether the request only validated and rendered without writing files."),
   work_session_id: WorkSessionIdSchema.describe("Work-session id created or updated."),

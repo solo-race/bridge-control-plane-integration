@@ -10,12 +10,12 @@ import { WritePolicy } from "../services/write-policy.js";
 import { RepoReaderConfigSchema, type RepoReaderConfig } from "./schema.js";
 import { configExposureIssue } from "./store.js";
 
-export type ConfigIssue = {
+type ConfigIssue = {
   code: string;
   message: string;
 };
 
-export type ConfigWarning = {
+type ConfigWarning = {
   code: string;
   message: string;
 };

@@ -27,7 +27,7 @@ export type AnswerDeliveryRecord = {
   diagnostic?: string;
 };
 
-export type AnswerDeliveryIntentInput = Omit<AnswerDeliveryRecord, "schema_version" | "state" | "created_at" | "updated_at" | "worker_command_id"> & {
+type AnswerDeliveryIntentInput = Omit<AnswerDeliveryRecord, "schema_version" | "state" | "created_at" | "updated_at" | "worker_command_id"> & {
   created_at?: string;
   updated_at?: string;
 };
@@ -165,7 +165,7 @@ export class AnswerDeliveryStore {
   }
 }
 
-export function answerDeliveryPath(runId: string): string {
+function answerDeliveryPath(runId: string): string {
   return `${runDirectory(runId)}/runner.answer-delivery.json`;
 }
 

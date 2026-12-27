@@ -13,10 +13,10 @@ export const PI_SELECTION_FIELDS = ["provider", "model_id", "thinking_level"];
 export const PI_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 export const OPERATION_LEASE_TTL_SECONDS = 120;
 export const OPERATION_HEARTBEAT_SECONDS = 30;
-export const OUTPUT_SCHEMA_MAX_CHARS = 50_000;
-export const IMAGE_INPUT_URL_MAX_CHARS = 8192;
-export const SUPPORTED_IMAGE_INPUT_SUFFIXES = new Set([".gif", ".jpeg", ".jpg", ".png", ".webp"]);
-export const SUPPORTED_IMAGE_INPUT_DETAILS = new Set(["auto", "low", "high", "original"]);
+const OUTPUT_SCHEMA_MAX_CHARS = 50_000;
+const IMAGE_INPUT_URL_MAX_CHARS = 8192;
+const SUPPORTED_IMAGE_INPUT_SUFFIXES = new Set([".gif", ".jpeg", ".jpg", ".png", ".webp"]);
+const SUPPORTED_IMAGE_INPUT_DETAILS = new Set(["auto", "low", "high", "original"]);
 export const GOAL_COMPLETION_ACTIONS = new Set(["clear", "set_complete", "leave"]);
 
 // Image deduplication must retain all nanoseconds, including the low bits lost
@@ -101,17 +101,17 @@ export function turn_start_input_items(message: string, args: Payload): Payload[
   return Array.isArray(args._input_items) ? structuredClone(args._input_items) : [{ type: "text", text: message }];
 }
 
-export function output_schema_digest(schema: Payload): string {
+function output_schema_digest(schema: Payload): string {
   return safe_digest(schema);
 }
 
-export function schema_type_includes(schema_type: unknown, expected: string): boolean {
+function schema_type_includes(schema_type: unknown, expected: string): boolean {
   return schema_type === expected || (Array.isArray(schema_type) && schema_type.includes(expected));
 }
 
 const schemaTypes = new Set(["object", "array", "string", "number", "integer", "boolean", "null"]);
 
-export function validate_output_schema_node(schema: Payload, { path }: { path: string }): void {
+function validate_output_schema_node(schema: Payload, { path }: { path: string }): void {
   const { type, properties, required, items } = schema;
   if (type != null) {
     if (typeof type === "string") {
@@ -187,7 +187,7 @@ export function validate_output_schema(value: unknown): [Payload | null, Payload
 
 // Optional JSON must survive recursive status projection, SQLite and UTF-8
 // serialization. When it cannot, retain the raw final text instead.
-export function report_value_supported(value: unknown, depth = 0): boolean {
+function report_value_supported(value: unknown, depth = 0): boolean {
   if (depth > 64) return false;
   if (isObject(value)) {
     return Object.entries(value).every(([k, v]) => report_value_supported(k, depth + 1) && report_value_supported(v, depth + 1));
@@ -295,16 +295,16 @@ export function sandbox_value_from_policy(policy: Payload): string {
   }
 }
 
-export const PLAN_MODE_SANDBOX_RANK = new Map([
+const PLAN_MODE_SANDBOX_RANK = new Map([
   ["read-only", 0], ["respect_existing", 0], ["workspace-write", 1], ["danger-full-access", 2],
 ]);
 
-export function plan_mode_sandbox_floor(default_sandbox_policy: Payload): string {
+function plan_mode_sandbox_floor(default_sandbox_policy: Payload): string {
   const configured = sandbox_value_from_policy(default_sandbox_policy);
   return configured === "danger-full-access" ? configured : "workspace-write";
 }
 
-export function raise_plan_mode_sandbox_to_floor(requested_sandbox: string, floor: string): [string, boolean, string | null] {
+function raise_plan_mode_sandbox_to_floor(requested_sandbox: string, floor: string): [string, boolean, string | null] {
   if ((PLAN_MODE_SANDBOX_RANK.get(requested_sandbox) ?? 0) >= (PLAN_MODE_SANDBOX_RANK.get(floor) ?? 1)) {
     return [requested_sandbox, false, null];
   }

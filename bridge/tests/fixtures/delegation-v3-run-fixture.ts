@@ -28,8 +28,8 @@ import {
   technicalTaskInput
 } from "./delegation-v3-fixtures.js";
 
-export const DELEGATION_V3_BASELINE_HEAD = "a".repeat(40);
-export const DELEGATION_V3_BASELINE_FINGERPRINT = "clean";
+const DELEGATION_V3_BASELINE_HEAD = "a".repeat(40);
+const DELEGATION_V3_BASELINE_FINGERPRINT = "clean";
 
 type V3RunOptions = {
   repo_id?: string;
@@ -49,7 +49,7 @@ export type QueuedV3RunOptions = V3RunOptions & Pick<V3RunnerInput,
   runner?: V3RunnerInput["requested_runner"];
 };
 
-export type ManualV3RunOptions = V3RunOptions;
+type ManualV3RunOptions = V3RunOptions;
 
 export async function writeQueuedV3Run(
   root: string,

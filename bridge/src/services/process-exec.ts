@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 const TERMINATION_GRACE_MS = 250;
 const FORCE_SETTLE_GRACE_MS = 250;
 
-export type ProcessTailResult = {
+type ProcessTailResult = {
   exit_code?: number;
   signal?: string;
   timed_out: boolean;

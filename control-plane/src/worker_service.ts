@@ -178,7 +178,7 @@ function operation_summary(row: Payload): Payload {
   };
 }
 
-export function operation_scheduling_row_to_tool(row: Payload): Payload {
+function operation_scheduling_row_to_tool(row: Payload): Payload {
   let slotClaim = json_loads_dict(row.slot_claim_json);
   if (!Object.keys(slotClaim).length && ACTIVE_QUEUE_STATUSES.has(row.queue_status) && operation_consumes_turn_slot(row, json_loads_dict(row.request_json))) {
     slotClaim = {
@@ -198,7 +198,7 @@ function queue_entry_consumes_turn_slot(entry: Payload): boolean {
   return entry.operationType !== "steer_turn" && !(entry.operationType === "fork_thread" && !entry.turnId && !entry.slotClaim.claimed);
 }
 
-export function resource_lock_row_to_tool(row: Payload): Payload {
+function resource_lock_row_to_tool(row: Payload): Payload {
   const planned = !row.worker_id || ["planned", "unknown"].includes(row.worker_id);
   return {
     lockKey: row.lock_key, operationId: row.operation_id, threadId: row.thread_id, projectId: row.project_id,
@@ -312,7 +312,7 @@ function compact_worker_payload(payload: Payload): unknown {
   return strip(redact_payload(payload));
 }
 
-export function concurrency_limits_to_tool(config: ServerConfig): Payload {
+function concurrency_limits_to_tool(config: ServerConfig): Payload {
   return {
     maxActiveTurnsGlobal: config.max_active_turns_global, maxActiveTurnsPerProject: config.max_active_turns_per_project,
     maxActiveTurnsPerAgent: config.max_active_turns_per_agent, maxActiveTurnsPerThread: config.max_active_turns_per_thread,

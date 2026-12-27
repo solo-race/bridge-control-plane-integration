@@ -27,7 +27,7 @@ const ConfigSchema = z.object({
 });
 
 export type RepoConfig = z.infer<typeof RepoConfigSchema>;
-export type RepoReaderConfig = z.infer<typeof ConfigSchema>;
+type RepoReaderConfig = z.infer<typeof ConfigSchema>;
 type RepoReaderConfigInput = z.input<typeof ConfigSchema>;
 
 export class RootRegistry {

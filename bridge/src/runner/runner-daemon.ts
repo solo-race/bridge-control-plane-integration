@@ -26,12 +26,12 @@ export { sleepUntil } from "./runner-sleep.js";
 
 export type RunnerDaemonStopReason = "signal" | "requested";
 
-export type RunnerDaemonIo = {
+type RunnerDaemonIo = {
   stdout?: (line: string) => void;
   stderr?: (line: string) => void;
 };
 
-export type RunnerDaemonOptions = {
+type RunnerDaemonOptions = {
   startup: RunnerStartupEnabled;
   io?: RunnerDaemonIo;
   /**
@@ -52,7 +52,7 @@ export type RunnerDaemonResult = {
 /**
  * Lifecycle evidence for one daemon, bounded by the configured repositories.
  */
-export type RunnerDaemonSnapshot = {
+type RunnerDaemonSnapshot = {
   status: "starting" | "ready" | "running" | "degraded" | "stopping" | "stopped";
   admission: "idle" | "active" | "parked";
   /** Oldest admission, retained for single-run callers. */

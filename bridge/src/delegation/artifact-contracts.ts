@@ -286,7 +286,7 @@ const BoundedInteractionTextSchema = z.string().min(1).max(2_000).refine(
   "NUL characters are not allowed."
 );
 
-export const AgentQuestionIdSchema = z.string().regex(/^q-[a-z0-9][a-z0-9-]{0,63}$/);
+const AgentQuestionIdSchema = z.string().regex(/^q-[a-z0-9][a-z0-9-]{0,63}$/);
 
 export const AgentTurnQuestionSchema = z.object({
   question_id: AgentQuestionIdSchema,

@@ -18,6 +18,8 @@ jobs:
         with:
           node-version: "24"
       - run: corepack pnpm install --frozen-lockfile
+      - name: Check production entry points and unused exports in both modules
+        run: corepack pnpm run check:exports
       - run: corepack pnpm --dir bridge run typecheck
       - run: corepack pnpm --dir bridge run lint
       - run: corepack pnpm --dir bridge test --maxWorkers=3 --testTimeout=30000

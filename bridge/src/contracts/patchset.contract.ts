@@ -40,14 +40,14 @@ const PatchsetEditFileInputSchema = z.object({
   expected_old_sha256: Sha256Schema.optional().describe("Optional stale-state guard requiring existing file SHA-256 to match before apply.")
 });
 
-export const PatchsetFileInputSchema = z.discriminatedUnion("operation", [
+const PatchsetFileInputSchema = z.discriminatedUnion("operation", [
   PatchsetWriteFileInputSchema,
   PatchsetDeleteFileInputSchema,
   PatchsetRenameFileInputSchema,
   PatchsetEditFileInputSchema
 ]).describe("One structured patchset file operation.");
 
-export const PatchsetManifestFileSchema = PatchsetFileInputSchema.and(z.object({
+const PatchsetManifestFileSchema = PatchsetFileInputSchema.and(z.object({
   old_sha256: Sha256Schema.optional().describe("SHA-256 of the original file content when captured during prepare."),
   new_sha256: Sha256Schema.describe("SHA-256 of the proposed resulting file content.")
     .optional()

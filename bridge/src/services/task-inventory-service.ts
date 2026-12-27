@@ -10,9 +10,9 @@ import type { TaskInventoryInput, TaskKind } from "../contracts/task.contract.js
 
 const DEFAULT_LABELS: TaskKind[] = ["todo", "fixme", "hack", "checkbox", "roadmap"];
 
-export type TaskInventoryOptions = Omit<TaskInventoryInput, "repo_id">;
+type TaskInventoryOptions = Omit<TaskInventoryInput, "repo_id">;
 
-export type TaskInventoryLimits = {
+type TaskInventoryLimits = {
   maxSearchResults: number;
   maxTreeEntries: number;
   maxFiles: number;

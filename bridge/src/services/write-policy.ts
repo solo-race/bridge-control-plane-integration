@@ -10,7 +10,7 @@ export type WritePolicyConfig = {
   max_bytes_per_write?: number;
 };
 
-export type EffectiveWritePolicy = {
+type EffectiveWritePolicy = {
   enabled: boolean;
   allowed_globs: string[];
   denied_globs: string[];

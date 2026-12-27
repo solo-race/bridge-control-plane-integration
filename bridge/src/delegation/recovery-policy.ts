@@ -98,7 +98,7 @@ export const OBSERVATION_GUIDANCE_ACTION_SET: ReadonlySet<string> = new Set([
 ]);
 
 /** The bounded recovery fields of one runner attempt record. */
-export type RecoveryEpisodeRecord = {
+type RecoveryEpisodeRecord = {
   recovery_attempts: number;
   recovery_deadline_at?: string | undefined;
   recovery_next_attempt_at?: string | undefined;
@@ -106,7 +106,7 @@ export type RecoveryEpisodeRecord = {
 };
 
 /** The durable episode after one more transient failure. */
-export type RecoveryEpisodeStep = {
+type RecoveryEpisodeStep = {
   recovery_attempts: number;
   recovery_deadline_at: string;
   recovery_next_attempt_at: string;
@@ -121,7 +121,7 @@ export type RecoveryFailureEvidence = {
 };
 
 /** One classified guidance action: recognized observation actions only. */
-export type GuidanceDescription = {
+type GuidanceDescription = {
   action: string;
   recognized: boolean;
 };

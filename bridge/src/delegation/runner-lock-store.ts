@@ -32,7 +32,7 @@ export type RunnerLockOwnership = Pick<
   "repo_id" | "run_id" | "owner_id" | "lease_token"
 >;
 
-export type RunnerLockStoreOptions = {
+type RunnerLockStoreOptions = {
   now?: () => Date;
 };
 

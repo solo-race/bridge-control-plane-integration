@@ -2,7 +2,13 @@
   "name": "bridge-control-plane-integration",
   "private": true,
   "packageManager": "pnpm@12.10.1",
+  "scripts": {
+    "check:exports": "knip --production --files && knip --include exports,types --include-entry-exports"
+  },
   "dependencies": {
     "ignore": "catalog:"
+  },
+  "devDependencies": {
+    "knip": "5.88.1"
   }
 }

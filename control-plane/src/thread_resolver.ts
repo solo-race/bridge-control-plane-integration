@@ -6,7 +6,7 @@ import type { McpStorage } from "./storage.js";
 
 export const TRACKED_TURN_HISTORY_PREFIX = "tracked_turn:";
 
-export class ThreadResolution {
+class ThreadResolution {
   constructor(
     readonly chat: Chat,
     readonly source: string,

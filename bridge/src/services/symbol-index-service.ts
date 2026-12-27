@@ -49,7 +49,7 @@ const SymbolIndexCacheSchema = z.object({
   warnings: z.array(z.string().max(300)).max(1_000)
 });
 
-export type SymbolIndex = {
+type SymbolIndex = {
   schema_version: 1;
   cache_key: string;
   max_files: number;
@@ -65,9 +65,9 @@ export type SymbolIndex = {
   warnings: string[];
 };
 
-export type SymbolIndexResult = { index: SymbolIndex; cache_path: string; cache_hit: boolean };
+type SymbolIndexResult = { index: SymbolIndex; cache_path: string; cache_hit: boolean };
 
-export type SymbolIndexServiceOptions = {
+type SymbolIndexServiceOptions = {
   maxCacheBytes?: number;
   maxCacheFiles?: number;
 };

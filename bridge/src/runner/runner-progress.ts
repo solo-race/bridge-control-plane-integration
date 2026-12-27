@@ -68,7 +68,7 @@ export type RunProgressOutcome = (
   | { kind: "stopped" }
 ) & { warnings?: string[] };
 
-export type RunProgressOptions = {
+type RunProgressOptions = {
   signal: AbortSignal;
   /** Lease-liveness seam; runs before every upstream poll wait. */
   onIdle: () => Promise<void>;

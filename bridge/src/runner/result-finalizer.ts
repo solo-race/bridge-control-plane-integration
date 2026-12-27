@@ -17,7 +17,7 @@ export type ResultInspection =
   | { status: "valid"; result: DelegationResultV3; warnings: string[] }
   | { status: "invalid"; reason: ResultInspectionInvalidReason; warnings: string[] };
 
-export type InspectDelegationResultInput = {
+type InspectDelegationResultInput = {
   root: string;
   run: DelegationRunRecord;
 };

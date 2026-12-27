@@ -3,8 +3,8 @@ import { GlobScopeSchema } from "./file.contract.js";
 import { RepoInputSchema } from "./repo.contract.js";
 
 export const PlanningDepthSchema = z.enum(["quick", "standard", "deep"]);
-export const RiskSchema = z.enum(["low", "medium", "high"]);
-export const ChangePlanCostSchema = z.enum(["small", "medium", "large"]);
+const RiskSchema = z.enum(["low", "medium", "high"]);
+const ChangePlanCostSchema = z.enum(["small", "medium", "large"]);
 
 export const ChangePlanInputSchema = RepoInputSchema
   .merge(GlobScopeSchema.pick({ include_globs: true }))

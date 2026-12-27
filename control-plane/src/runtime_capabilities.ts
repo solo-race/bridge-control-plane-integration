@@ -2,11 +2,11 @@ import { isObject, parse_iso, sha256, type Payload } from "./common.js";
 import { redact_payload, redact_text } from "./diagnostics.js";
 
 export const RUNTIME_CAPABILITIES_CACHE_TTL_SECONDS = 300;
-export const SCHEMA_METHODS_SOURCE = "codex-app-server-schema:ClientRequest.json:v2:compact";
-export const SCHEMA_METHODS_VERSION = "2026-06-17";
+const SCHEMA_METHODS_SOURCE = "codex-app-server-schema:ClientRequest.json:v2:compact";
+const SCHEMA_METHODS_VERSION = "2026-06-17";
 
 // An inventory of the app-server protocol; not permissions for public MCP tools.
-export const SUPPORTED_APP_SERVER_METHODS = [
+const SUPPORTED_APP_SERVER_METHODS = [
   "account/login/cancel",
   "account/login/start",
   "account/logout",

@@ -45,7 +45,7 @@ export type DelegationRunRecord = {
   control_plane_path: string;
 };
 
-export type DelegationRunStoreOptions = {
+type DelegationRunStoreOptions = {
   now?: () => Date;
 };
 

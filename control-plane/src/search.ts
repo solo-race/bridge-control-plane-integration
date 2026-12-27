@@ -27,7 +27,7 @@ export class SearchIndexStatus {
   }
 }
 
-export interface ParsedQuery {
+interface ParsedQuery {
   original: string;
   normalized: string;
   match_mode: string;

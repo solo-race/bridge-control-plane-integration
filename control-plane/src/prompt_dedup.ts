@@ -1,7 +1,7 @@
 import { sha256 } from "./common.js";
 
 export const DEFAULT_PROMPT_SIMILARITY_THRESHOLD = 0.90;
-export const MIN_FUZZY_PROMPT_CHARS = 40;
+const MIN_FUZZY_PROMPT_CHARS = 40;
 
 // Full (non-Turkic) Unicode folding is per code point, unlike toLowerCase()
 // on a string, which can produce a context-sensitive final sigma.

@@ -9,7 +9,7 @@ import { encodeEventCursor, parseEventCursor } from "./agent-runs-cursor.js";
 const MAX_EVENT_READ_BYTES = 512 * 1024;
 const ESTIMATED_EVENT_BYTES = 4 * 1024;
 
-export type AgentRunEventPage = {
+type AgentRunEventPage = {
   events: AgentRunnerEvent[];
   returned_count: number;
   skipped_count: number;

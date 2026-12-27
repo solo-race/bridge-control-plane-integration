@@ -36,7 +36,7 @@ const MAX_REVIEW_BYTES = 128 * 1024;
 const MAX_RESULT_BYTES = 256 * 1024;
 const MAX_PROMPT_BYTES = 512 * 1024;
 
-export type DelegationGateOperation = "review" | "ship" | "stage" | "commit" | "stage_commit";
+type DelegationGateOperation = "review" | "ship" | "stage" | "commit" | "stage_commit";
 
 function parseReviewGate(text: string): DelegationReviewGate | undefined {
   try {
@@ -409,7 +409,7 @@ export class DelegationGateService {
   }
 }
 
-export function buildDelegationReviewGate(manifestInput: DelegationRunManifestV3): DelegationReviewGate {
+function buildDelegationReviewGate(manifestInput: DelegationRunManifestV3): DelegationReviewGate {
   const manifest = parseDelegationManifestV3(manifestInput);
   const paths = codexRunPaths(manifest.run_id);
   const unsigned = {
@@ -434,7 +434,7 @@ export function buildDelegationReviewGate(manifestInput: DelegationRunManifestV3
   });
 }
 
-export function delegationReviewGateSha256(gate: DelegationReviewGate): string {
+function delegationReviewGateSha256(gate: DelegationReviewGate): string {
   const unsigned = { ...gate } as Partial<DelegationReviewGate>;
   delete unsigned.gate_sha256;
   return hashCanonical(unsigned);

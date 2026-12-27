@@ -10,7 +10,7 @@ import { toolRegistry } from "../tools/registry.js";
 import { isDirectCliEntry } from "./entrypoint.js";
 
 export const LOCAL_PROTOCOL_VERSION = 1 as const;
-export const LOCAL_STDIN_MAX_BYTES = 2 * 1024 * 1024;
+const LOCAL_STDIN_MAX_BYTES = 2 * 1024 * 1024;
 export const EXIT_SUCCESS = 0;
 export const EXIT_TOOL_ERROR = 1;
 export const EXIT_CLI_ERROR = 2;
@@ -21,7 +21,7 @@ type Output = {
   on?: (event: "error", listener: (error: unknown) => void) => unknown;
 };
 
-export type LocalCatalog = {
+type LocalCatalog = {
   protocol_version: typeof LOCAL_PROTOCOL_VERSION;
   package_version: string;
   tools: Array<{

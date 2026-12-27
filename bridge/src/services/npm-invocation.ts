@@ -2,12 +2,12 @@ import { stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { RepoReaderError } from "../runtime/errors.js";
 
-export type NpmInvocation = {
+type NpmInvocation = {
   executable: string;
   args_prefix: string[];
 };
 
-export type NpmInvocationOptions = {
+type NpmInvocationOptions = {
   platform?: NodeJS.Platform;
   execPath?: string;
   env?: NodeJS.ProcessEnv;

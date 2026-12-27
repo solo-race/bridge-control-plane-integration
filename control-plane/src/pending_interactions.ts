@@ -9,7 +9,7 @@ export const PERMISSIONS_APPROVAL_METHOD = "item/permissions/requestApproval";
 export const TOOL_USER_INPUT_METHOD = "item/tool/requestUserInput";
 export const LEGACY_TOOL_USER_INPUT_METHOD = "tool/requestUserInput";
 export const MCP_ELICITATION_METHOD = "mcpServer/elicitation/request";
-export const SUPPORTED_INTERACTION_METHODS = new Set([
+const SUPPORTED_INTERACTION_METHODS = new Set([
   COMMAND_APPROVAL_METHOD, FILE_APPROVAL_METHOD, PERMISSIONS_APPROVAL_METHOD,
   TOOL_USER_INPUT_METHOD, LEGACY_TOOL_USER_INPUT_METHOD, MCP_ELICITATION_METHOD,
 ]);
@@ -154,7 +154,7 @@ export class PendingInteractionManager {
   }
 }
 
-export function interaction_kind(method: string): string {
+function interaction_kind(method: string): string {
   switch (method) {
     case COMMAND_APPROVAL_METHOD:
     case FILE_APPROVAL_METHOD: return "approval";
@@ -277,7 +277,7 @@ export function default_response_for_method(method: string, params: Payload): Pa
   }
 }
 
-export function prompt_for(method: string, params: Payload): string | null {
+function prompt_for(method: string, params: Payload): string | null {
   const { reason, command } = params;
   switch (method) {
     case COMMAND_APPROVAL_METHOD:
@@ -317,12 +317,12 @@ export function interaction_row_to_tool(row: Payload): Payload {
   };
 }
 
-export function recommended_action_for_status(status: string): string {
+function recommended_action_for_status(status: string): string {
   if (status === "pending") return "answer_pending_interaction";
   return ["expired", "failed", "orphaned_after_app_server_exit"].includes(status) ? "inspect_diagnostics" : "none";
 }
 
-export function risk_summary_for_method(method: string, params: Payload): Payload {
+function risk_summary_for_method(method: string, params: Payload): Payload {
   if (method === COMMAND_APPROVAL_METHOD) {
     const command = String(params.command || "");
     const destructive = /remove-item|del | rmdir| rm |format |git reset --hard/i.test(command);
@@ -353,7 +353,7 @@ export function risk_summary_for_method(method: string, params: Payload): Payloa
   return { level: "medium", category: "unknown", summary: "Codex requests MCP client input." };
 }
 
-export function answer_schema_for_method(method: string, params: Payload): Payload {
+function answer_schema_for_method(method: string, params: Payload): Payload {
   switch (interaction_kind(method)) {
     case "approval": return {
       type: "approval_decision", required: ["decision"], rawResponseAllowed: true,

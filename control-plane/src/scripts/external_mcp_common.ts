@@ -10,7 +10,7 @@ import { McpStdioClient } from "./mcp_stdio_client.js";
 export const REPO_ROOT = join(import.meta.dirname, "../..");
 export const DEFAULT_HOST = "127.0.0.1";
 export const DEFAULT_PORT = 18891;
-export const DEFAULT_PROTOCOL_VERSION = "2025-01-10";
+const DEFAULT_PROTOCOL_VERSION = "2025-01-10";
 export const TERMINAL_COMMAND_STATUSES = new Set(["completed", "failed", "timed_out", "cancelled", "canceled"]);
 
 export function work_paths(root = REPO_ROOT) {

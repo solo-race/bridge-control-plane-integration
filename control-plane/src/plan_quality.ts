@@ -1,7 +1,7 @@
 import { json_loads_dict } from "./common.js";
 import { normalize_prompt, prompt_hash } from "./prompt_dedup.js";
 
-export const PROPOSED_PLAN_RE = /<proposed_plan>\s*(.*?)\s*<\/proposed_plan>/is;
+const PROPOSED_PLAN_RE = /<proposed_plan>\s*(.*?)\s*<\/proposed_plan>/is;
 const BLOCKER_MARKERS = [
   "createprocessasuserw failed", "не могу", "не удалось", "нужен доступ", "без доступа",
   "нет доступа", "не буду реконструировать", "cannot access", "can't access",

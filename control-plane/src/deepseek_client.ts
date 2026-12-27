@@ -5,7 +5,7 @@ import type { ServerConfig } from "./config.js";
 import { redact_text } from "./diagnostics.js";
 import { get_logger } from "./logging_utils.js";
 
-export const DEFAULT_BASE_URL = "https://api.deepseek.com";
+const DEFAULT_BASE_URL = "https://api.deepseek.com";
 export const DEFAULT_MODEL = "deepseek-v4-flash";
 const LOG = get_logger("deepseek_client");
 
@@ -33,7 +33,7 @@ export class DeepSeekSettings {
   }
 }
 
-export interface DeepSeekResponse { content: string; model: string; usage: Payload }
+interface DeepSeekResponse { content: string; model: string; usage: Payload }
 export interface CompletionMessage { role: string; content: string }
 export interface CompletionOptions { max_tokens: number; temperature: number }
 
@@ -128,7 +128,7 @@ export function read_dotenv(path: string): Record<string, string> {
   return values;
 }
 
-export function parse_response(data: unknown, { fallback_model }: { fallback_model: string }): DeepSeekResponse {
+function parse_response(data: unknown, { fallback_model }: { fallback_model: string }): DeepSeekResponse {
   if (!isObject(data) || !Array.isArray(data.choices) || !data.choices.length) throw new Error("missing choices");
   const message = data.choices[0]?.message;
   if (!isObject(message)) throw new Error("missing message");
@@ -140,7 +140,7 @@ export function parse_response(data: unknown, { fallback_model }: { fallback_mod
   };
 }
 
-export async function safe_error_body(response: Response, api_key: string, limit = 1000): Promise<string> {
+async function safe_error_body(response: Response, api_key: string, limit = 1000): Promise<string> {
   if (!response.body) return "";
   const reader = response.body.getReader();
   const bytes = Buffer.alloc(limit);
@@ -159,11 +159,11 @@ export async function safe_error_body(response: Response, api_key: string, limit
   }
 }
 
-export function non_negative_int(value: unknown, fallback: number): number {
+function non_negative_int(value: unknown, fallback: number): number {
   const text = String(value).trim();
   return /^[+]?\d+$/.test(text) && Number.isSafeInteger(Number(text)) ? Number(text) : fallback;
 }
 
-export function positive_int(value: unknown, fallback: number): number {
+function positive_int(value: unknown, fallback: number): number {
   return non_negative_int(value, fallback) || fallback;
 }

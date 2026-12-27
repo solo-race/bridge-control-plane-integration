@@ -6,7 +6,7 @@ import { isExcludedByGlob, matchesGlob } from "./glob-service.js";
 import { parseOffsetCursor } from "./offset-cursor.js";
 import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
 
-export type ReadManyOptions = {
+type ReadManyOptions = {
   paths?: string[];
   include_globs?: string[];
   exclude_globs?: string[];

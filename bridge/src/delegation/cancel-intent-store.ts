@@ -66,7 +66,7 @@ const CancelIntentRecordSchema = z.object({
 export type CancelIntentRecord = z.infer<typeof CancelIntentRecordSchema>;
 type StoredCancelIntent = { path: string; record: CancelIntentRecord };
 
-export type CancelIntentRequestInput = {
+type CancelIntentRequestInput = {
   repoId: string;
   runId: string;
   reason: CancelIntentReason;
@@ -74,7 +74,7 @@ export type CancelIntentRequestInput = {
   singleAttempt?: true;
 };
 
-export type CancelIntentAcknowledgementInput = {
+type CancelIntentAcknowledgementInput = {
   commandId: string;
 };
 

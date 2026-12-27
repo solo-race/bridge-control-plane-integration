@@ -14,7 +14,7 @@ import {
 } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
 
-export const WAITING_FOR_CLIENT_ERROR = "Waiting for MCP client response.";
+const WAITING_FOR_CLIENT_ERROR = "Waiting for MCP client response.";
 const ITEM_STATUS_PROGRESS_METHODS = new Set(["item/started", "item/created", "item/updated", "item/completed", "item/failed", "item/status/updated"]);
 const TOOLS = new Set(["commandExecution", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall",
   "webSearch", "fileChange", "imageGeneration"]);

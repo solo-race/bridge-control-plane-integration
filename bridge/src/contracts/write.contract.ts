@@ -3,8 +3,8 @@ import { OperationReceiptRefSchema } from "./operation-receipt.contract.js";
 import { RepoInputSchema } from "./repo.contract.js";
 
 export const WriteFileActionSchema = z.enum(["write", "replace", "append", "prepend", "insert_before", "insert_after"]);
-export const WriteGroupedEditActionSchema = z.enum(["replace", "insert_before", "insert_after"]);
-export const WriteChangeTypeSchema = z.enum(["write", "replace", "append", "prepend", "insert_before", "insert_after", "edit"]);
+const WriteGroupedEditActionSchema = z.enum(["replace", "insert_before", "insert_after"]);
+const WriteChangeTypeSchema = z.enum(["write", "replace", "append", "prepend", "insert_before", "insert_after", "edit"]);
 
 export const WriteSimpleChangeSchema = z.object({
   type: WriteFileActionSchema.describe("Per-file operation to apply. Use write for full-file create or overwrite when complete content is available."),
@@ -16,7 +16,7 @@ export const WriteSimpleChangeSchema = z.object({
   expected_missing: z.boolean().optional().describe("Optional stale-state guard requiring the target path to be missing before writing.")
 });
 
-export const WriteGroupedEditItemSchema = z.object({
+const WriteGroupedEditItemSchema = z.object({
   type: WriteGroupedEditActionSchema.describe("Exact-match edit to apply within the current in-memory file text. Only replace, insert_before, and insert_after are supported."),
   find: z.string().min(1).optional().describe("Exact text anchor for this grouped edit. The text must appear exactly once at this edit's turn."),
   replace: z.string().optional().describe("Replacement text for replace grouped edits."),
@@ -69,7 +69,7 @@ export const WriteChangesInputSchema = RepoInputSchema.extend({
   reason: z.string().min(1).optional().describe("Short human-readable reason for the edit-pack request, useful for audit context.")
 });
 
-export const WriteChangesFileResultSchema = z.object({
+const WriteChangesFileResultSchema = z.object({
   path: z.string().describe("Normalized repo-relative path that was validated."),
   type: WriteChangeTypeSchema.describe("Per-file operation that was performed or dry-run validated."),
   changed: z.boolean().describe("Whether the resulting file content differs from the previous content."),

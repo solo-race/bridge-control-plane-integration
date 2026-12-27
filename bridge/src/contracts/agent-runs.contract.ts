@@ -162,7 +162,7 @@ export const AgentRunDetailSchema = AgentRunSummarySchema.extend({
   }).strict().optional()
 }).strict();
 
-export const CodexReviewToolPayloadSchema = z.object({
+const CodexReviewToolPayloadSchema = z.object({
   repo_id: z.string().min(1),
   run_id: AgentRunnerRunIdSchema
 }).strict();

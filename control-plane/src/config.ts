@@ -39,15 +39,15 @@ export function config_path(value: string, ...names: string[]): string {
 }
 
 export const DEFAULT_CODEX_HOME = process.env.CODEX_HOME || join(homedir(), ".codex");
-export const DEFAULT_PROJECTS_ROOT = process.env.CODEX_PROJECTS_ROOT || process.cwd();
-export const DEFAULT_PROJECTS_REGISTRY = join(DEFAULT_PROJECTS_ROOT, "projects.json");
-export const DEFAULT_KB_HISTORY_PROJECTS_ROOT = join(DEFAULT_PROJECTS_ROOT, "_kb_history", "projects");
-export const DEFAULT_DEEPSEEK_ENV = process.env.DEEPSEEK_ENV_PATH || join(process.cwd(), ".env");
-export const DEFAULT_LOCAL_CODEX_BIN = join(
+const DEFAULT_PROJECTS_ROOT = process.env.CODEX_PROJECTS_ROOT || process.cwd();
+const DEFAULT_PROJECTS_REGISTRY = join(DEFAULT_PROJECTS_ROOT, "projects.json");
+const DEFAULT_KB_HISTORY_PROJECTS_ROOT = join(DEFAULT_PROJECTS_ROOT, "_kb_history", "projects");
+const DEFAULT_DEEPSEEK_ENV = process.env.DEEPSEEK_ENV_PATH || join(process.cwd(), ".env");
+const DEFAULT_LOCAL_CODEX_BIN = join(
   process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "OpenAI", "Codex", "bin",
 );
-export const DEFAULT_REAL_CODEX = join(DEFAULT_LOCAL_CODEX_BIN, "codex.exe");
-export const DEFAULT_SANDBOX_CODEX = join(DEFAULT_CODEX_HOME, ".sandbox-bin", "codex.exe");
+const DEFAULT_REAL_CODEX = join(DEFAULT_LOCAL_CODEX_BIN, "codex.exe");
+const DEFAULT_SANDBOX_CODEX = join(DEFAULT_CODEX_HOME, ".sandbox-bin", "codex.exe");
 
 // A runtime's cwd may be a task checkout. Never search it for cmd.exe.
 export const WINDOWS_CMD = win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe");

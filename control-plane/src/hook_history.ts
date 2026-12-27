@@ -21,7 +21,7 @@ export interface HookThreadRecord {
   message_count: number;
 }
 
-export interface HookThreadFingerprint {
+interface HookThreadFingerprint {
   path: string;
   message_count: number;
   total_size: number;

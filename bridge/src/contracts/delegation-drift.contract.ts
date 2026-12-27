@@ -1,14 +1,14 @@
 import { z } from "zod";
 import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
 
-export const DelegationDriftTrendSchema = z.enum([
+const DelegationDriftTrendSchema = z.enum([
   "insufficient_data",
   "stable",
   "increasing",
   "decreasing"
 ]);
 
-export const DelegationDriftMetricSchema = z.object({
+const DelegationDriftMetricSchema = z.object({
   sample_count: z.number().int().nonnegative(),
   first: z.number().int().nonnegative().optional(),
   latest: z.number().int().nonnegative().optional(),
@@ -27,7 +27,7 @@ export const DelegationCheckpointSchema = z.object({
   latest_product_checkpoint_at: z.string().datetime().optional()
 }).strict();
 
-export const DelegationDriftRepeatedAreaSchema = z.object({
+const DelegationDriftRepeatedAreaSchema = z.object({
   area: z.string().min(1).max(200),
   run_count: z.number().int().positive()
 }).strict();

@@ -38,7 +38,7 @@ type ComputedWrite = {
   nextContent: Buffer;
 };
 
-export type WriteGroupedEditResult = Omit<WriteFileResult, "action" | "summary"> & {
+type WriteGroupedEditResult = Omit<WriteFileResult, "action" | "summary"> & {
   action: "edit";
   summary: string;
 };

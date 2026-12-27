@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { RepoInputSchema } from "./repo.contract.js";
 
-export const SymbolDirectionSchema = z.enum(["inbound", "outbound", "both"]);
-export const SymbolKindSchema = z.enum(["function", "class", "interface", "type", "enum", "variable", "method"]);
+const SymbolDirectionSchema = z.enum(["inbound", "outbound", "both"]);
+const SymbolKindSchema = z.enum(["function", "class", "interface", "type", "enum", "variable", "method"]);
 export const SymbolConfidenceSchema = z.enum(["high", "medium", "low"]);
 
 export const SymbolContextInputSchema = RepoInputSchema.extend({

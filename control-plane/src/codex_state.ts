@@ -21,7 +21,7 @@ export interface CodexThreadRow {
   approval_mode: string | null;
 }
 
-export function ms_to_iso(value: unknown): string | null {
+function ms_to_iso(value: unknown): string | null {
   const ms = Number(value);
   return ms > 0 && Number.isFinite(new Date(ms).getTime()) ? now_iso(ms).replace(".000000+", "+") : null;
 }

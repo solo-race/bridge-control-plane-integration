@@ -14,7 +14,7 @@ import { atomicWriteJson, isNotFoundError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { isNormalizedRepoPath, validateRepoPath } from "./path-sandbox.js";
 
-export const LAST_WRITE_RECEIPT_PATH = ".chatgpt/operations/last-write.json";
+const LAST_WRITE_RECEIPT_PATH = ".chatgpt/operations/last-write.json";
 export const OPERATION_LEDGER_PATH = ".chatgpt/operations/ledger.jsonl";
 
 type WriteLastWriteInput = Omit<OperationReceipt, "schema_version" | "operation_id" | "timestamp"> & {

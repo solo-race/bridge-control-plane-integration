@@ -350,7 +350,7 @@ const remote_config = new Set([
   "CODEX_KB_HISTORY_PROJECTS_ROOT", "CODEX_MCP_CONFIG", "CODEX_MCP_PERMISSION_MODE",
 ]);
 
-export async function main(argv = process.argv.slice(2)): Promise<number> {
+async function main(argv = process.argv.slice(2)): Promise<number> {
   const shutdown = new AbortController();
   const terminate = () => shutdown.abort(143);
   const interrupt = () => shutdown.abort(130);

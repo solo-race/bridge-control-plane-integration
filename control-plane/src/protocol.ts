@@ -22,7 +22,7 @@ export const GENERIC_OUTPUT_SCHEMA = {
   additionalProperties: true,
 };
 
-export function normalize_tool_payload(result: unknown): Payload {
+function normalize_tool_payload(result: unknown): Payload {
   if (!isObject(result)) return { result, ok: true };
   if (isObject(result.error)) {
     const { error, ...extra } = result;

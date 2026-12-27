@@ -1,4 +1,4 @@
-export type SecretValueMatch = {
+type SecretValueMatch = {
   start: number;
   end: number;
   value: string;

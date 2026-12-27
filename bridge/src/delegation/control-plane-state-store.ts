@@ -12,7 +12,7 @@ import { clockDate, nextTimestamp } from "./clock.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 
-export const MAX_CONTROL_PLANE_STATE_BYTES = 64 * 1024;
+const MAX_CONTROL_PLANE_STATE_BYTES = 64 * 1024;
 
 /** Fixed bound for recovering an abandoned update mutex. */
 export const CONTROL_PLANE_UPDATE_MUTEX_STALE_AFTER_MS = 5 * 60 * 1_000;
@@ -40,7 +40,7 @@ type ControlPlaneMutableFields = Pick<
   "operation_id" | "project_id" | "pi_cwd_submission" | "last_external_status" | "observation" | "projection" | "resume_thread_id" | "thread_name"
 >;
 
-export type ControlPlaneStateCreateInput = Partial<ControlPlaneMutableFields> & {
+type ControlPlaneStateCreateInput = Partial<ControlPlaneMutableFields> & {
   repo_id: string;
   run_id: string;
   schema_version?: 1;
@@ -52,7 +52,7 @@ export type ControlPlaneStateCreateInput = Partial<ControlPlaneMutableFields> & 
   updated_at?: string;
 };
 
-export type ControlPlaneStateUpdateInput = Partial<ControlPlaneMutableFields> & {
+type ControlPlaneStateUpdateInput = Partial<ControlPlaneMutableFields> & {
   repo_id: string;
   run_id: string;
   provider?: AgentRunnerControlPlaneState["provider"];
@@ -64,7 +64,7 @@ export type ControlPlaneStateUpdateInput = Partial<ControlPlaneMutableFields> & 
   updated_at?: string;
 };
 
-export type ControlPlaneStatePatch = Partial<ControlPlaneMutableFields> & {
+type ControlPlaneStatePatch = Partial<ControlPlaneMutableFields> & {
   provider?: AgentRunnerControlPlaneState["provider"];
   client_request_id?: string;
   operation_type?: AgentRunnerControlPlaneState["operation_type"];
@@ -74,17 +74,17 @@ export type ControlPlaneStatePatch = Partial<ControlPlaneMutableFields> & {
   updated_at?: string;
 };
 
-export type ControlPlaneStateSubmissionBindingPatch = ControlPlaneStatePatch & {
+type ControlPlaneStateSubmissionBindingPatch = ControlPlaneStatePatch & {
   operation_id: string;
   project_id: string;
 };
 
-export type ControlPlaneStateSubmissionBindingInput = ControlPlaneStateUpdateInput & {
+type ControlPlaneStateSubmissionBindingInput = ControlPlaneStateUpdateInput & {
   operation_id: string;
   project_id: string;
 };
 
-export type ControlPlaneStateStoreOptions = {
+type ControlPlaneStateStoreOptions = {
   now?: () => Date;
 };
 

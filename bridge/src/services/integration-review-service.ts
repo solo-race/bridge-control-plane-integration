@@ -261,7 +261,7 @@ export class IntegrationReviewService {
   }
 }
 
-export function integrationArtifactSha256(artifact: IntegrationReviewArtifact): string {
+function integrationArtifactSha256(artifact: IntegrationReviewArtifact): string {
   const unsigned = { ...artifact } as Partial<IntegrationReviewArtifact>;
   delete unsigned.artifact_sha256;
   return hashCanonical(unsigned);

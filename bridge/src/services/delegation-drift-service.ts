@@ -27,7 +27,7 @@ const SIGNAL_PRODUCT_REVIEW_FAILURE = "DELEGATION_DRIFT_PRODUCT_REVIEW_FAILURES"
 const SIGNAL_CHECKPOINT_DUE = "DELEGATION_PRODUCT_CHECKPOINT_DUE";
 const SIGNAL_TECHNICAL_DOMINANCE = "DELEGATION_DRIFT_TECHNICAL_ROOT_DOMINANCE";
 
-export type DelegationDriftServiceOptions = {
+type DelegationDriftServiceOptions = {
   records?: readonly DelegationRunRecord[];
 };
 

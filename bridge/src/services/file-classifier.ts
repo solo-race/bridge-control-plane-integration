@@ -19,7 +19,7 @@ const LANGUAGE_BY_EXT: Record<string, string> = {
   ".yaml": "yaml"
 };
 
-export type FileClassification = {
+type FileClassification = {
   path: string;
   language?: string;
   is_binary: boolean;

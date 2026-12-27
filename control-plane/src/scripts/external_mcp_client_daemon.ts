@@ -167,7 +167,7 @@ export class ExternalMcpDaemon {
   }
 }
 
-export async function main(argv = process.argv.slice(2)): Promise<void> {
+async function main(argv = process.argv.slice(2)): Promise<void> {
   const { values } = parseArgs({ args: argv, options: {
     host: { type: "string" }, port: { type: "string" }, "allowed-root": { type: "string", multiple: true },
     "execution-mode": { type: "string" }, "timeout-seconds": { type: "string" }, help: { type: "boolean", short: "h" },

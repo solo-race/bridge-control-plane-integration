@@ -16,7 +16,7 @@ import {
 
 const MAX_RESULT_BYTES = 128_000 as const;
 
-export type ReviewLoopMetadata = {
+type ReviewLoopMetadata = {
   status: "not_applicable" | "eligible" | "limit_reached" | "blocked";
   parent_run_id: string | null;
   root_run_id: string | null;
@@ -31,7 +31,7 @@ export type ReviewLoopMetadata = {
   scope_extension_required?: Array<{ path_or_area: string; reason: string; required_outcome: string }>;
 };
 
-export type ReviewLoopContextResult = {
+type ReviewLoopContextResult = {
   metadata: ReviewLoopMetadata;
   next_task_payload?: DelegationTaskV3ToolOutput;
 };

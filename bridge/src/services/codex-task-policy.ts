@@ -2,7 +2,7 @@ import { sha256 } from "../runtime/sha256.js";
 import type { CodexTask } from "../contracts/codex-task.contract.js";
 import { matchesGlob } from "./glob-service.js";
 
-export const DEFAULT_CODEX_FORBIDDEN_PATTERNS = [
+const DEFAULT_CODEX_FORBIDDEN_PATTERNS = [
   ".env*",
   ".git/**",
   "node_modules/**",
@@ -16,7 +16,7 @@ export const DEFAULT_CODEX_FORBIDDEN_PATTERNS = [
   ".chatgpt/**"
 ] as const;
 
-export type NumberedAcceptanceCriterion = {
+type NumberedAcceptanceCriterion = {
   id: string;
   criterion: string;
 };

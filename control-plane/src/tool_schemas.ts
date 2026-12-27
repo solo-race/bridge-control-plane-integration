@@ -6,7 +6,7 @@ import { invalid_argument } from "./errors.js";
 import { GENERIC_OUTPUT_SCHEMA } from "./protocol.js";
 import { ACTIVE_QUEUE_STATUSES } from "./statuses.js";
 
-export const CONTRACT_VERSION = "1";
+const CONTRACT_VERSION = "1";
 export const SERVER_NAME = "codex-control-plane-mcp";
 
 export const WORKER_COMMAND_TOOLS = new Set<string>([

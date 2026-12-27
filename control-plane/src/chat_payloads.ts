@@ -60,7 +60,7 @@ export function limit_tail(messages: TranscriptMessage[], { max_messages, max_ch
   }];
 }
 
-export function truncate_transcript_message(message: TranscriptMessage, limit: number): TranscriptMessage {
+function truncate_transcript_message(message: TranscriptMessage, limit: number): TranscriptMessage {
   const chars = Array.from(message.text || "");
   if (chars.length <= limit) return message;
   const marker = "\n[message truncated by tail_max_chars]";
@@ -191,7 +191,7 @@ export function split_selected_messages(all_messages: TranscriptMessage[], selec
   return [split, false];
 }
 
-export function message_index(messages: TranscriptMessage[], target: TranscriptMessage): number | null {
+function message_index(messages: TranscriptMessage[], target: TranscriptMessage): number | null {
   let index = messages.indexOf(target);
   if (index < 0 && target.message_id) index = messages.findIndex(message => message.message_id === target.message_id);
   return index < 0 ? null : index;

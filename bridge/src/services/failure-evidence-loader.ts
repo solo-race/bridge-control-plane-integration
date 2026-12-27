@@ -15,7 +15,7 @@ type ValidationEvidence = {
   status?: "passed" | "failed" | "skipped";
 };
 
-export type LoadedFailureEvidence = {
+type LoadedFailureEvidence = {
   validation: ValidationEvidence;
   diagnostics: FailureDiagnostic[];
   touched_paths: string[];

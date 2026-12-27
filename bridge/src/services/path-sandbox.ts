@@ -6,7 +6,7 @@ import { RepoReaderError } from "../runtime/errors.js";
 import { hasFsErrorCode } from "../runtime/fs-helpers.js";
 import { normalizeRepoPath } from "./ignore-engine.js";
 
-export type BoundaryClassification =
+type BoundaryClassification =
   | { kind: "normal"; path: string }
   | { kind: "nested_repo"; path: string }
   | { kind: "submodule"; path: string };

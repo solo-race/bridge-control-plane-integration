@@ -142,7 +142,7 @@ export const CodexReviewInputSchema = RepoInputSchema.extend({
   max_files: z.number().int().positive().optional().describe("Maximum git diff files to summarize.")
 });
 
-export const CodexResultAcceptanceSchema = z.object({
+const CodexResultAcceptanceSchema = z.object({
   id: z.string().regex(/^(?:AC|PAC|TAC)-[1-9][0-9]*$/),
   status: z.enum(["passed", "failed", "unverified"]),
   evidence: z.string().max(2_000).default("")
@@ -184,7 +184,7 @@ export const CodexParsedResultSchema = z.object({
   raw_text: z.string()
 });
 
-export const CodexReviewIntegritySchema = z.object({
+const CodexReviewIntegritySchema = z.object({
   manifest_version: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
   manifest_found: z.boolean(),
   manifest_bound: z.boolean(),
@@ -201,7 +201,7 @@ export const CodexReviewIntegritySchema = z.object({
   authorization_matches: z.boolean().optional()
 });
 
-export const CodexAcceptanceEvidenceSchema = z.object({
+const CodexAcceptanceEvidenceSchema = z.object({
   binding_available: z.boolean(),
   expected_ids: z.array(z.string()),
   reported_ids: z.array(z.string()),
@@ -215,11 +215,11 @@ export const CodexAcceptanceEvidenceSchema = z.object({
   all_passed: z.boolean()
 });
 
-export const CodexProductAcceptanceEvidenceSchema = CodexAcceptanceEvidenceSchema.omit({ all_passed: true }).extend({
+const CodexProductAcceptanceEvidenceSchema = CodexAcceptanceEvidenceSchema.omit({ all_passed: true }).extend({
   agent_all_passed: z.boolean()
 }).strict();
 
-export const CodexReviewCheckStatusSchema = z.enum([
+const CodexReviewCheckStatusSchema = z.enum([
   "passed",
   "failed",
   "incomplete",
@@ -342,7 +342,7 @@ export const CodexReviewStateAvailableSchema = z.object({
   product_acceptance_sha256: z.string().regex(/^[a-f0-9]{64}$/)
 }).strict();
 
-export const CodexReviewStateUnavailableSchema = z.object({
+const CodexReviewStateUnavailableSchema = z.object({
   status: z.literal("unavailable"),
   reason: z.enum(["legacy_run", "missing_result", "missing_git_state", "missing_root"])
 }).strict();
@@ -369,7 +369,7 @@ export const CodexReviewAttestationStatusSchema = z.object({
   reasons: z.array(z.string().min(1).max(160)).max(20)
 }).strict();
 
-export const CodexReviewScopeSchema = z.object({
+const CodexReviewScopeSchema = z.object({
   newly_observed_paths: z.array(z.string()),
   pre_existing_paths: z.array(z.string()),
   attributed_paths: z.array(z.string()).default([]),

@@ -50,7 +50,7 @@ const INHERITED_CONTROL_PLANE_ENV_KEYS = [
   "CODEX_PROJECTS_REGISTRY"
 ] as const;
 
-export type ControlPlaneClientOptions = {
+type ControlPlaneClientOptions = {
   executablePath: string;
   runner: ControlPlaneRunner;
   callTimeoutMs?: number;

@@ -27,7 +27,7 @@ export function attemptRuntimeChargeMs(attempt: AgentRunnerAttempt, nowMs: numbe
   return attempt.runtime_active_ms + Math.max(0, nowMs - anchorMs);
 }
 
-export type AccrueAttemptRuntimeOptions = {
+type AccrueAttemptRuntimeOptions = {
   now: Date;
   remainingMs: number | null;
 };
@@ -68,7 +68,7 @@ export async function accrueAttemptRuntime(
   });
 }
 
-export type AttemptRuntimeAnchorOptions = {
+type AttemptRuntimeAnchorOptions = {
   now: Date;
   /** Drop the accumulated charge: the caller moved it into a durable checkpoint. */
   absorbed?: boolean;

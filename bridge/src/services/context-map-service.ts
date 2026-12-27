@@ -15,7 +15,7 @@ import type {
 
 type ContextMapOptions = Omit<ContextMapInput, "repo_id">;
 
-export type ContextMapLimits = {
+type ContextMapLimits = {
   maxTreeEntries: number;
   maxFiles: number;
 };

@@ -4,7 +4,7 @@ import { MCP_SERVER_INFO, registerMcpTools } from "./tools/register-tools.js";
 import type { RuntimeContext } from "./runtime/context.js";
 import type { ToolDefinition } from "./tools/tool-definition.js";
 
-export type McpServerOptions = {
+type McpServerOptions = {
   instructions?: string;
   tools?: readonly ToolDefinition[];
 };

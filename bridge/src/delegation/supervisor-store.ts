@@ -66,7 +66,7 @@ type SupervisorMutex = z.infer<typeof SupervisorMutexSchema>;
  * optional, so historical callers (tests and other tools) keep working
  * unchanged while an owning daemon publishes the full evidence.
  */
-export type SupervisorWriteInput = Omit<
+type SupervisorWriteInput = Omit<
   AgentRunnerSupervisorState,
   "revision" | "updated_at" | "schema_version" | "publisher_id" | "upstream_status" | "blocked_run_ids"
 > & {
@@ -94,7 +94,7 @@ export type SupervisorPublishInput = Omit<
 };
 
 /** Bounded publisher evidence: who owns the artifact and whether they are still live. */
-export type SupervisorPublisher = {
+type SupervisorPublisher = {
   publisher_id: string | null;
   live: boolean;
 };
@@ -103,7 +103,7 @@ export type SupervisorPublisher = {
  * Publisher evidence plus the durable admission block of the same record, read
  * together so a caller that must honor the block never pays a second read.
  */
-export type SupervisorOwnership = SupervisorPublisher & {
+type SupervisorOwnership = SupervisorPublisher & {
   /**
    * The runs whose recovery window expired without terminal evidence. The
    * record is the only home of this block, so it is empty when no record
@@ -113,7 +113,7 @@ export type SupervisorOwnership = SupervisorPublisher & {
 };
 
 /** Bounded outcome of one operator admission-block clear. */
-export type SupervisorAdmissionBlockClear = {
+type SupervisorAdmissionBlockClear = {
   /** The record after the clear, or `undefined` when the repository has none. */
   state: AgentRunnerSupervisorState | undefined;
   /** True only when this call removed the run id from the record. */

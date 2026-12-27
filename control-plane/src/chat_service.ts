@@ -25,14 +25,14 @@ import { latest_plan_item } from "./turn_tracker.js";
 const LOG = get_logger("tools");
 const ACTIVE = new Set(["running", "waiting_for_approval", "waiting_for_user", "waiting_for_user_input", "failed"]);
 
-export interface ChatContext {
+interface ChatContext {
   config: ServerConfig;
   catalog: ProjectChatCatalog;
   storage: McpStorage;
   thread_resolver: ThreadResolver;
 }
 
-export interface ChatSource {
+interface ChatSource {
   source: "transcript" | "tracked_turn" | "hook_history" | "kb_history";
   path: string;
   size: number;
@@ -44,7 +44,7 @@ function cursor_offset(cursor: unknown): number {
   return cursor == null || cursor === "" ? 0 : bounded_int(cursor, 0, Number.MAX_SAFE_INTEGER);
 }
 
-export function project_to_tool(project: Project, { compact, include_private_details }: {
+function project_to_tool(project: Project, { compact, include_private_details }: {
   compact: boolean; include_private_details: boolean;
 }): Payload {
   const { project_id, name, last_activity_at, source } = project.to_tool();

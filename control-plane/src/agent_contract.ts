@@ -501,7 +501,7 @@ interface GuideOptions {
   include_examples?: boolean;
 }
 
-export function tool_groups() {
+function tool_groups() {
   return structuredClone(TOOL_GROUPS);
 }
 

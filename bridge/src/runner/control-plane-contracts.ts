@@ -155,7 +155,7 @@ export const ControlPlaneObservationSchema = z.object({
   }).nullish()
 });
 
-export type ControlPlaneObservation = z.infer<typeof ControlPlaneObservationSchema>;
+type ControlPlaneObservation = z.infer<typeof ControlPlaneObservationSchema>;
 
 // Plane sends labels, not command lines. Ignore unfamiliar labels rather
 // than treating arbitrary text as a safe display value or a test receipt.

@@ -5,7 +5,7 @@ import { ValidationIdSchema } from "./validation.contract.js";
 
 const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
 const HeadSchema = z.string().regex(/^[a-f0-9]{40}$/);
-export const IntegrationReviewIdSchema = z.string().regex(/^integration-[A-Za-z0-9-]{1,160}$/);
+const IntegrationReviewIdSchema = z.string().regex(/^integration-[A-Za-z0-9-]{1,160}$/);
 
 export const IntegrationReviewWriteInputSchema = RepoInputSchema.extend({
   run_ids: z.array(AgentRunnerRunIdSchema).min(2).max(20),

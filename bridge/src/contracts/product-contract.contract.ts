@@ -16,12 +16,12 @@ const BoundedTextSchema = (maxLength: number) => z.string()
   .refine((value) => !value.includes("\0"), "NUL characters are not allowed.")
   .refine((value) => value.trim().length > 0, "Text must not be empty after trimming.");
 
-export const ProductEntityIdSchema = z.string()
+const ProductEntityIdSchema = z.string()
   .min(1)
   .max(MAX_ID_LENGTH)
   .regex(/^[a-z0-9][a-z0-9-]*$/, "IDs must use lowercase letters, digits, and hyphens.");
 
-export const ProductTaskKindSchema = z.enum(["product_slice", "product_correction"]);
+const ProductTaskKindSchema = z.enum(["product_slice", "product_correction"]);
 
 export const ProductCanonicalDocumentPathSchema = z.string()
   .min(1)
@@ -132,14 +132,14 @@ export const ProductContractConfiguredSchema = z.object({
   warnings: z.array(z.string())
 }).strict();
 
-export const ProductContractMissingSchema = z.object({
+const ProductContractMissingSchema = z.object({
   status: z.literal("missing"),
   source_path: ProductCanonicalDocumentPathSchema,
   diagnostic: ProductContractDiagnosticSchema,
   warnings: z.array(z.string())
 }).strict();
 
-export const ProductContractInvalidSchema = z.object({
+const ProductContractInvalidSchema = z.object({
   status: z.literal("invalid"),
   source_path: ProductCanonicalDocumentPathSchema,
   diagnostic: ProductContractDiagnosticSchema,

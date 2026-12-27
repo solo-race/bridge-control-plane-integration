@@ -20,7 +20,7 @@ export interface KbThreadRecord {
   message_count: number;
 }
 
-export interface KbThreadFingerprint {
+interface KbThreadFingerprint {
   path: string;
   file_count: number;
   total_size: number;

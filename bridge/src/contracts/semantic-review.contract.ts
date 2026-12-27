@@ -3,7 +3,7 @@ import { RepoInputSchema } from "./repo.contract.js";
 import { SymbolConfidenceSchema } from "./symbol-context.contract.js";
 
 export const SemanticRiskCategorySchema = z.enum(["public_contract", "api_schema", "migration", "authorization", "configuration", "async_error", "test_gap"]);
-export const SemanticRiskPrioritySchema = z.enum(["high", "medium", "low"]);
+const SemanticRiskPrioritySchema = z.enum(["high", "medium", "low"]);
 
 export const SemanticReviewInputSchema = RepoInputSchema.extend({
   paths: z.array(z.string().min(1)).max(100).optional().describe("Optional changed repo-relative paths to scope semantic review."),

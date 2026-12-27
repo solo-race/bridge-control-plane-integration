@@ -468,7 +468,7 @@ Run the Codex Control Plane MCP central worker.
   --interval-seconds SECONDS  Scheduling interval (default: 1, minimum: 0.25).
   -h, --help                  Show this help.`;
 
-export async function async_main(argv = process.argv.slice(2)): Promise<number> {
+async function async_main(argv = process.argv.slice(2)): Promise<number> {
   let worker: CentralWorker;
   try {
     const { values } = parseArgs({ args: argv, options: {

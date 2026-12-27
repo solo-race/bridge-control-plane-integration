@@ -16,7 +16,7 @@ interface ServerEntry {
   env: Record<string, string>;
 }
 
-export function standalone_server({ state_db, projects_root, allowed_root }: {
+function standalone_server({ state_db, projects_root, allowed_root }: {
   state_db: string; projects_root: string; allowed_root?: string[];
 }): ServerEntry {
   const roots = allowed_root?.length ? allowed_root : [projects_root];
@@ -30,7 +30,7 @@ export function standalone_server({ state_db, projects_root, allowed_root }: {
   };
 }
 
-export function bridge_server(path: string, config: ServerConfig): ServerEntry {
+function bridge_server(path: string, config: ServerConfig): ServerEntry {
   // Keep the binding live: do not copy Bridge grants into a second allowlist.
   const { delegation_runner } = JSON.parse(readFileSync(path, "utf8"));
   const bin = process.env.CODEX_WORKSPACE_PLANE_BIN;
@@ -58,7 +58,7 @@ export function bridge_server(path: string, config: ServerConfig): ServerEntry {
     ? { command: process.execPath, args: [executable], env } : { command: executable, env };
 }
 
-export function protocol_smoke({ state_db, bridge_server: bridge }: {
+function protocol_smoke({ state_db, bridge_server: bridge }: {
   state_db?: string; bridge_server?: ServerEntry;
 }): Payload {
   const env = { ...process.env, ...bridge?.env };

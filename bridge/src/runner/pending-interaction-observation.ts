@@ -4,7 +4,7 @@ import type {
   ControlPlanePendingInteractions
 } from "./control-plane-contracts.js";
 
-export const PENDING_INTERACTION_DISPOSITIONS = [
+const PENDING_INTERACTION_DISPOSITIONS = [
   "valid",
   "unrelated",
   "stale",
@@ -35,12 +35,12 @@ export type ValidatedPendingInteraction = {
 
 export type PendingInteractionType = "approval" | "user_input" | "elicitation" | "permissions";
 
-export type PendingInteractionRejection = {
+type PendingInteractionRejection = {
   index: number | null;
   disposition: PendingInteractionRejectionReason;
 };
 
-export type PendingInteractionsValidation = {
+type PendingInteractionsValidation = {
   operationId: string | undefined;
   threadId: string | undefined;
   turnId: string | undefined;

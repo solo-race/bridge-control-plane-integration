@@ -5,7 +5,7 @@ import { RepoReaderError, toRepoReaderError } from "./errors.js";
 
 export type ToolContent = { type: "text"; text: string };
 
-export type SuccessEnvelope<T> = {
+type SuccessEnvelope<T> = {
   structuredContent: T;
   content: ToolContent[];
   _meta?: Record<string, unknown>;

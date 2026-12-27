@@ -14,9 +14,9 @@ const SafeReviewTextSchema = z.string().min(1).max(2_000).refine(
 );
 const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
 
-export const CodexProductVerdictSchema = z.enum(["passed", "failed", "not_applicable"]);
+const CodexProductVerdictSchema = z.enum(["passed", "failed", "not_applicable"]);
 
-export const CodexReviewEvidenceSchema = CodexReviewAttestedEvidenceSchema;
+const CodexReviewEvidenceSchema = CodexReviewAttestedEvidenceSchema;
 
 export const CodexReviewWriteInputSchema = RepoInputSchema.extend({
   run_id: CodexRunIdSchema,
@@ -36,7 +36,7 @@ export const CodexReviewWriteInputSchema = RepoInputSchema.extend({
   }
 });
 
-export const CodexReviewAttestationSchema = z.object({
+const CodexReviewAttestationSchema = z.object({
   schema_version: z.literal(1),
   repo_id: z.string().min(1).max(200),
   run_id: CodexRunIdSchema,

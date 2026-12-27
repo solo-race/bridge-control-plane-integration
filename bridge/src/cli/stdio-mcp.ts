@@ -12,21 +12,21 @@ import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { STDIO_TOOL_PROFILE, STDIO_TOOL_PROFILE_WITH_DELEGATION } from "../tools/stdio-tool-profile.js";
 import { isDirectCliEntry } from "./entrypoint.js";
 
-export const EXIT_SUCCESS = 0;
+const EXIT_SUCCESS = 0;
 export const EXIT_SERVER_ERROR = 1;
 
 /**
  * Structural stand-in for `process.stdin` so callers and tests can supply any
  * end/close-capable stream instead of a concrete TTY-backed ReadStream.
  */
-export type StdinSource = {
+type StdinSource = {
   readonly readableEnded: boolean;
   readonly destroyed: boolean;
   on(event: "end" | "close", listener: () => void): unknown;
   off(event: "end" | "close", listener: () => void): unknown;
 };
 
-export type StdioServerHandle = {
+type StdioServerHandle = {
   context: RuntimeContext;
   server: McpServer;
   transport: StdioServerTransport;
@@ -39,7 +39,7 @@ export type StdioServerHandle = {
  * stdio process honors the same environment bindings and package-root fallback
  * as the direct local interface without adding a second configuration concept.
  */
-export async function startStdioServer(
+async function startStdioServer(
   env: NodeJS.ProcessEnv = process.env,
   moduleUrl: string = import.meta.url,
   enableDelegation = false
@@ -64,7 +64,7 @@ export async function startStdioServer(
   return { context, server, transport };
 }
 
-export function waitForStdinEnd(stdin: StdinSource = process.stdin): Promise<void> {
+function waitForStdinEnd(stdin: StdinSource = process.stdin): Promise<void> {
   if (stdin.readableEnded || stdin.destroyed) {
     return Promise.resolve();
   }
@@ -80,7 +80,7 @@ export function waitForStdinEnd(stdin: StdinSource = process.stdin): Promise<voi
   });
 }
 
-export async function main(
+async function main(
   env: NodeJS.ProcessEnv = process.env,
   moduleUrl: string = import.meta.url,
   argv = process.argv.slice(2)

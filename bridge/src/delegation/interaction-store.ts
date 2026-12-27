@@ -150,7 +150,7 @@ export function interactionPaths(runId: string, turnIndex: number) {
   return { question_path: `${dir}/turn-${turn}.question.json`, reply_path: `${dir}/turn-${turn}.reply.json` };
 }
 
-export function sessionPath(runId: string): string {
+function sessionPath(runId: string): string {
   return `${runDirectory(runId)}/runner.session.json`;
 }
 

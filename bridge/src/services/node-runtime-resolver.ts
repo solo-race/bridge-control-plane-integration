@@ -14,7 +14,7 @@ const VERSION_CHECK_TIMEOUT_MS = 5_000;
 
 export type NodeRuntimeSource = "package.json#volta.node" | ".node-version" | ".nvmrc" | "package.json#engines.node";
 
-export type NodeRuntimeSelection = {
+type NodeRuntimeSelection = {
   name: "node";
   version: string;
   source: NodeRuntimeSource;

@@ -10,7 +10,7 @@ import { isNotFoundError } from "../runtime/fs-helpers.js";
 import type { RootRegistry } from "../services/root-registry.js";
 
 /** Hard per-pass bound on the runs inspected for one repository. */
-export const RUNNER_DISCOVERY_MAX_RUNS_PER_REPO = 50;
+const RUNNER_DISCOVERY_MAX_RUNS_PER_REPO = 50;
 
 const MAX_REPO_WARNINGS = 20;
 const MAX_STATUS_WARNINGS = 20;
@@ -31,7 +31,7 @@ export type DiscoveredRun = {
   status?: AgentRunnerStatus;
 };
 
-export type DiscoverySkipReason =
+type DiscoverySkipReason =
   | "terminal"
   | "manual"
   | "legacy_manifest"
@@ -41,9 +41,9 @@ export type DiscoverySkipReason =
   | "malformed"
   | "unreadable";
 
-export type DiscoveredBlock = { runId: string; requestedRunner: AgentRunnerName };
+type DiscoveredBlock = { runId: string; requestedRunner: AgentRunnerName };
 
-export type DiscoverySkip = { runId: string; reason: DiscoverySkipReason };
+type DiscoverySkip = { runId: string; reason: DiscoverySkipReason };
 
 export type RepoDiscoveryOutcome = {
   repoId: string;
@@ -57,7 +57,7 @@ export type RepoDiscoveryOutcome = {
 
 export type DiscoveryPass = { scannedAt: string; repos: RepoDiscoveryOutcome[] };
 
-export type RunnerDiscoveryOptions = {
+type RunnerDiscoveryOptions = {
   registry: RootRegistry;
   repoIds: string[];
   maxRunsPerRepo?: number;

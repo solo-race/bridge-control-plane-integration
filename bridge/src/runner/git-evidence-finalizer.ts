@@ -14,13 +14,13 @@ import { ResultFinalizer } from "./result-finalizer.js";
 import type { ResultFinalizationDecision } from "./status-mapper.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 
-export type PersistFinalizationDecisionInput = {
+type PersistFinalizationDecisionInput = {
   root: string;
   run: DelegationRunRecord;
   decision: ResultFinalizationDecision;
 };
 
-export type GitEvidenceGateReason =
+type GitEvidenceGateReason =
   | "baseline_head_mismatch"
   | "unattributed_paths"
   | "out_of_scope_paths"
