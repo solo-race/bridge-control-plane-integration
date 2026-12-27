@@ -221,10 +221,10 @@ export function progress_event_to_tool(row: Payload, max_chars = 2000): Payload 
 interface ProgressOptions { progress_events?: number; progress_max_chars?: number }
 
 export function turn_progress_status_fields(storage: McpStorage, turn_id: string,
-  { progress_events = 10, progress_max_chars = 2000 }: ProgressOptions = {}): Payload {
+  { progress_events = 10, progress_max_chars = 2000, thread_id }: ProgressOptions & { thread_id?: string } = {}): Payload {
   if (progress_events <= 0) return {};
-  const rows = storage.list_tracked_turn_progress_events({ turn_id, limit: progress_events });
-  const summary = storage.tracked_turn_progress_summary(turn_id);
+  const rows = storage.list_tracked_turn_progress_events({ turn_id, thread_id, limit: progress_events });
+  const summary = storage.tracked_turn_progress_summary(turn_id, { thread_id });
   const token = json_loads_dict(summary.tokenUsageEvent?.metadata_json);
   const convert = (row: Payload) => progress_event_to_tool(row, progress_max_chars);
   return {
@@ -497,9 +497,10 @@ export class TurnTracker {
   }
 
   async wait_first_message(turn_id: string, timeout_seconds: number): Promise<[Payload | null, boolean]> {
-    const message = this.storage.get_last_tracked_turn_messages(turn_id, 1).at(-1);
+    const turn = this.storage.get_tracked_turn(turn_id);
+    const message = this.storage.get_last_tracked_turn_messages(turn_id, 1, turn?.thread_id).at(-1);
     if (message) return [message, false];
-    if (TERMINAL_STATUSES.has(this.storage.get_tracked_turn(turn_id)?.status)) return [null, false];
+    if (TERMINAL_STATUSES.has(turn?.status)) return [null, false];
     return new Promise(resolve => {
       const waiters = this.waiters.get(turn_id) ?? new Set<Waiter>();
       this.waiters.set(turn_id, waiters);
@@ -528,7 +529,7 @@ export class TurnTracker {
     const turn = this.storage.get_tracked_turn(turn_id);
     if (!turn) return null;
     const { last_messages, message_max_chars } = options;
-    const messages = this.storage.get_last_tracked_turn_messages(turn_id, last_messages).map(row => ({
+    const messages = this.storage.get_last_tracked_turn_messages(turn_id, last_messages, turn.thread_id).map(row => ({
       role: row.role, created_at: row.created_at, createdAt: row.created_at, eventType: row.event_type,
       sequence: row.sequence, text: truncate(row.text, message_max_chars),
     }));
@@ -552,13 +553,14 @@ export class TurnTracker {
       },
       started_at, startedAt: started_at, updated_at, updatedAt: updated_at, completed_at, completedAt: completed_at,
       timestampCorrected: completed_corrected || updated_corrected || started_corrected,
-      last_messages: messages, latestMessages: messages, hasMore: this.storage.count_tracked_turn_messages(turn_id) > messages.length,
+      last_messages: messages, latestMessages: messages,
+      hasMore: this.storage.count_tracked_turn_messages(turn_id, turn.thread_id) > messages.length,
       lastEventSeq: turn.last_event_seq || 0, requestId: turn.request_id, processGeneration: turn.process_generation,
       lastError: visible_turn_last_error(turn), final_message, finalMessage: final_message, plans, latestPlan: latest_plan_item(plans),
       pending_interactions: pending, pendingInteractions: pending, source: turn.source || "storage",
       appServerGeneration: turn.process_generation, stalenessSeconds: staleness_seconds(turn.updated_at),
       ...(trusted ? { sessionResult: tracked_result(turn, raw_plans) } : {}),
-      ...turn_progress_status_fields(this.storage, turn_id, options),
+      ...turn_progress_status_fields(this.storage, turn_id, { ...options, thread_id: turn.thread_id }),
     };
   }
 

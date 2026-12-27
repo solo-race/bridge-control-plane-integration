@@ -45,7 +45,7 @@ function tracked_status(ctx: ToolService, turn: Payload, options: TurnOptions): 
     return status;
   }
   const { last_messages, message_max_chars } = options;
-  const messages = storage.get_last_tracked_turn_messages(turn_id, last_messages)
+  const messages = storage.get_last_tracked_turn_messages(turn_id, last_messages, turn.thread_id)
     .filter(m => optional_string(m.text)).map(m => ({
       role: m.role, created_at: m.created_at, text: truncate_text(m.text, message_max_chars)[0],
     }));
@@ -222,7 +222,7 @@ export function turn_status_with_history_text(ctx: ToolService, args: Payload): 
     if (fallback) status = merge_turn_messages(status, fallback, { source: "app_server+" + fallback.source });
   }
   if (options.progress_events > 0 && !("progressEvents" in status)) {
-    Object.assign(status, turn_progress_status_fields(ctx.storage, turn_id, options));
+    Object.assign(status, turn_progress_status_fields(ctx.storage, turn_id, { ...options, thread_id: status.threadId }));
   }
   const surface = "turn_status";
   return [ctx.attach_agent_guidance(normalize_public_status_payload(status, { surface }), { surface }), raw];

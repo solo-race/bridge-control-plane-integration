@@ -7,7 +7,7 @@ import {
 } from "./chat_payloads.js";
 import { summarize_chat_history } from "./chat_summarizer.js";
 import { bounded_int, now_iso, optional_string, type Payload, required_string, truncate_text } from "./common.js";
-import { normcase, path_key, type ServerConfig } from "./config.js";
+import { path_key, type ServerConfig } from "./config.js";
 import { redact_text } from "./diagnostics.js";
 import { invalid_argument, project_not_found, thread_not_found, transcript_not_found } from "./errors.js";
 import { get_logger } from "./logging_utils.js";
@@ -234,8 +234,8 @@ export class ChatService {
     }
     const [status] = catalog.infer_chat_status(chat);
     const [title, title_meta] = output_title(chat.title || summary.title);
-    const plans = storage.get_thread_plans(chat.thread_id, 50)
-      .filter(row => config.bound_projects === null || Object.hasOwn(summary.turns, row.turn_id))
+    const project = config.bound_projects === null ? undefined : catalog.require_recorded_project(chat.project_id, chat.project_path);
+    const plans = storage.get_thread_plans(chat.thread_id, 50, project)
       .map(row => plan_row_to_tool(row, Math.min(response_budget, 50_000)));
     const summary_chars = Array.from(String(history.text || "")).length;
     const lower = filter_output_messages(split.lower, { include_operational: !!args.include_tool_calls });
@@ -341,12 +341,10 @@ export class ChatService {
   }
 
   tracked_turn_transcript_summary(thread_id: string, { chat }: { chat: Chat }): TranscriptSummary {
-    const { storage } = this.ctx;
-    const rows = storage.list_tracked_turns_for_thread(thread_id);
-    if (!rows.length) {
-      const latest = storage.get_latest_tracked_turn_for_thread(thread_id);
-      if (latest) rows.push(latest);
-    }
+    const { storage, config, catalog } = this.ctx;
+    // The latest turn does not reattribute older receipts to a new root.
+    const project = config.bound_projects === null ? undefined : catalog.require_recorded_project(chat.project_id, chat.project_path);
+    const rows = storage.list_tracked_turns_for_thread(thread_id, { project });
     const turns: Record<string, TranscriptTurn> = Object.create(null);
     const messages: TranscriptMessage[] = [];
     let created_at: string | null = null;
@@ -354,18 +352,13 @@ export class ChatService {
     for (const turn of rows) {
       const turn_id = String(turn.turn_id || "");
       if (!turn_id) continue;
-      // A recorded grant for the latest turn does not reattribute older rows
-      // to a new project after a binding change.
-      if (this.ctx.config.bound_projects !== null && (turn.project_id !== chat.project_id
-        || !turn.project_path || !chat.project_path || normcase(turn.project_path) !== normcase(chat.project_path))) continue;
       if (turn.started_at && (!created_at || turn.started_at < created_at)) created_at = turn.started_at;
       if (turn.updated_at && (!updated_at || turn.updated_at > updated_at)) updated_at = turn.updated_at;
       turns[turn_id] = new TranscriptTurn({
         turn_id, thread_id, started_at: optional_string(turn.started_at), completed_at: optional_string(turn.completed_at),
         status: String(turn.status || "unknown"),
       });
-      for (const row of storage.get_last_tracked_turn_messages(turn_id, 10_000)) {
-        if (row.thread_id !== thread_id) continue;
+      for (const row of storage.get_last_tracked_turn_messages(turn_id, 10_000, thread_id)) {
         messages.push(new TranscriptMessage({
           message_id: String(row.id || row.event_hash || ""), thread_id, turn_id, role: String(row.role || "assistant"),
           created_at: optional_string(row.created_at), text: optional_string(row.text), metadata: { source: "tracked_turn" },

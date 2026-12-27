@@ -3,6 +3,7 @@ import {
   staleness_seconds, type Payload,
 } from "./common.js";
 import { path_key } from "./config.js";
+import { DiagnosticScope } from "./diagnostic_scope.js";
 import { event_to_tool } from "./diagnostics.js";
 import { CodexMcpError, invalid_argument } from "./errors.js";
 import { operation_consumes_turn_slot } from "./lock_planner.js";
@@ -255,7 +256,8 @@ export class OperationStatus {
     response.workerFreshness = { heartbeatAgeSeconds: response.workerState.stalenessSeconds ?? null };
     attach_recommendations(response);
     if (include_events && !pi && !unconfirmedSteer && (thread_id || turn_id)) {
-      response.events = storage.list_app_server_events({ thread_id, turn_id, limit: 50 })
+      // A queued send can name a reused thread before it has a turn of its own.
+      response.events = new DiagnosticScope(this.ctx).app_events({ thread_id, turn_id, since: "", limit: 50 })
         .map(row => event_to_tool(row, { include_payload: false }));
     }
     const surface = "operation_status";

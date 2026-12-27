@@ -6,6 +6,11 @@ import { TURN_ACTIVE_STATUSES } from "./statuses.js";
 const running = ["starting", ...TURN_ACTIVE_STATUSES];
 const runningWhere = `status IN (${running.map(() => "?").join(",")})
   AND (? IS NULL OR process_generation = ?)`;
+const projectWhere = `AND t.project_id = ? AND t.project_path = ?${process.platform === "win32" ? " COLLATE NOCASE" : ""}`;
+// Standalone history can have plan items without a tracked receipt. Once a
+// receipt exists, a plan from another thread must never become its latest plan.
+const turnPlans = `FROM tracked_plan_items p LEFT JOIN tracked_turns t ON t.turn_id = p.turn_id
+  WHERE p.turn_id = ? AND (t.turn_id IS NULL OR p.thread_id = t.thread_id)`;
 
 interface TurnStatus {
   status: string;
@@ -23,11 +28,11 @@ interface ProgressFilter extends TurnFilter, Limit {
   since?: string | null;
 }
 
-function progressWhere({ thread_id, turn_id, categories, since }: ProgressFilter) {
+function journalWhere({ thread_id, turn_id, categories, since }: ProgressFilter) {
   const clauses: string[] = [];
   const params: string[] = [];
-  if (thread_id) { clauses.push("thread_id = ?"); params.push(thread_id); }
-  if (turn_id) { clauses.push("turn_id = ?"); params.push(turn_id); }
+  if (thread_id != null) { clauses.push("thread_id = ?"); params.push(thread_id); }
+  if (turn_id != null) { clauses.push("turn_id = ?"); params.push(turn_id); }
   if (categories?.length) {
     clauses.push("category IN (" + categories.map(() => "?").join(",") + ")");
     params.push(...categories);
@@ -122,9 +127,10 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
         ORDER BY updated_at DESC, started_at DESC LIMIT 1`, [thread_id]);
     }
 
-    list_tracked_turns_for_thread(thread_id: string, { limit = 1000 }: Limit = {}): Payload[] {
-      return this.all(`SELECT * FROM tracked_turns WHERE thread_id = ?
-        ORDER BY COALESCE(started_at, updated_at), turn_id LIMIT ?`, [thread_id, limit]);
+    list_tracked_turns_for_thread(thread_id: string, { limit = 1000, project }: Limit & { project?: Project } = {}): Payload[] {
+      return this.all(`SELECT * FROM tracked_turns t WHERE thread_id = ? ${project ? projectWhere : ""}
+        ORDER BY COALESCE(started_at, updated_at), turn_id LIMIT ?`,
+      project ? [thread_id, project.project_id, project.path, limit] : [thread_id, limit]);
     }
 
     get_running_tracked_turns(generation: number | null = null): Payload[] {
@@ -141,13 +147,14 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
       [timestamp, timestamp, reason, ...running, generation, generation]);
     }
 
-    get_last_tracked_turn_messages(turn_id: string, limit: number): Payload[] {
-      return this.all("SELECT * FROM tracked_turn_messages WHERE turn_id = ? ORDER BY id DESC LIMIT ?",
-        [turn_id, limit]).reverse();
+    get_last_tracked_turn_messages(turn_id: string, limit: number, thread_id?: string): Payload[] {
+      const { where, params } = journalWhere({ turn_id, thread_id });
+      return this.all(`SELECT * FROM tracked_turn_messages ${where} ORDER BY id DESC LIMIT ?`, [...params, limit]).reverse();
     }
 
-    count_tracked_turn_messages(turn_id: string): number {
-      return this.get("SELECT COUNT(*) AS count FROM tracked_turn_messages WHERE turn_id = ?", [turn_id])!.count;
+    count_tracked_turn_messages(turn_id: string, thread_id?: string): number {
+      const { where, params } = journalWhere({ turn_id, thread_id });
+      return this.get(`SELECT COUNT(*) AS count FROM tracked_turn_messages ${where}`, params)!.count;
     }
 
     record_tracked_turn_progress_event(row: Payload): boolean {
@@ -173,23 +180,26 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
     }
 
     list_tracked_turn_progress_events({ limit = 100, ...filters }: ProgressFilter = {}): Payload[] {
-      const { where, params } = progressWhere(filters);
+      const { where, params } = journalWhere(filters);
       return this.all(`SELECT * FROM tracked_turn_progress_events ${where} ORDER BY id DESC LIMIT ?`,
         [...params, limit]).reverse();
     }
 
     count_tracked_turn_progress_events(filters: TurnFilter = {}): number {
-      const { where, params } = progressWhere(filters);
+      const { where, params } = journalWhere(filters);
       return this.get(`SELECT COUNT(*) AS count FROM tracked_turn_progress_events ${where}`, params)!.count;
     }
 
-    tracked_turn_progress_summary(turn_id: string, { warning_limit = 10, model_reroute_limit = 10 } = {}): Payload {
+    tracked_turn_progress_summary(turn_id: string, { thread_id, warning_limit = 10, model_reroute_limit = 10 }: {
+      thread_id?: string; warning_limit?: number; model_reroute_limit?: number;
+    } = {}): Payload {
+      const { where, params } = journalWhere({ turn_id, thread_id });
       const latest = this.get(`SELECT created_at FROM tracked_turn_progress_events
-        WHERE turn_id = ? ORDER BY id DESC LIMIT 1`, [turn_id]);
+        ${where} ORDER BY id DESC LIMIT 1`, params);
       const group = (category: string, limit: number) =>
-        this.list_tracked_turn_progress_events({ turn_id, categories: [category], limit });
+        this.list_tracked_turn_progress_events({ turn_id, thread_id, categories: [category], limit });
       return {
-        eventCount: this.count_tracked_turn_progress_events({ turn_id }),
+        eventCount: this.count_tracked_turn_progress_events({ turn_id, thread_id }),
         latestProgressAt: latest?.created_at ?? null,
         tokenUsageEvent: group("token_usage", 1)[0] ?? null,
         warnings: group("warning", warning_limit),
@@ -222,7 +232,7 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
             updated_at=excluded.updated_at,
             sequence=MAX(tracked_plan_items.sequence, excluded.sequence),
             payload_json=excluded.payload_json
-          WHERE tracked_plan_items.status != 'completed'`, { sequence: 0, ...row });
+          WHERE tracked_plan_items.thread_id = excluded.thread_id AND tracked_plan_items.status != 'completed'`, { sequence: 0, ...row });
         return true;
       });
     }
@@ -239,7 +249,6 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
           :updated_at, :completed_at, :sequence, :payload_json
         )
         ON CONFLICT(turn_id, item_id) DO UPDATE SET
-          thread_id=excluded.thread_id,
           status=excluded.status,
           text=excluded.text,
           created_at=COALESCE(tracked_plan_items.created_at, excluded.created_at),
@@ -247,19 +256,20 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
           completed_at=COALESCE(excluded.completed_at, tracked_plan_items.completed_at),
           sequence=MAX(tracked_plan_items.sequence, excluded.sequence),
           payload_json=excluded.payload_json
-        WHERE tracked_plan_items.status != 'completed'
-           OR (excluded.status = 'completed' AND :has_text)`, { sequence: 0, ...row, has_text: Boolean(row.text?.trim()) });
+        WHERE tracked_plan_items.thread_id = excluded.thread_id
+          AND (tracked_plan_items.status != 'completed' OR (excluded.status = 'completed' AND :has_text))`,
+      { sequence: 0, ...row, has_text: Boolean(row.text?.trim()) });
     }
 
     get_tracked_turn_plans(turn_id: string): Payload[] {
-      return this.all("SELECT * FROM tracked_plan_items WHERE turn_id = ? ORDER BY id ASC", [turn_id]);
+      return this.all(`SELECT p.* ${turnPlans} ORDER BY p.id ASC`, [turn_id]);
     }
 
     get_thread_plans(thread_id: string, limit = 50, project?: Project | null): Payload[] {
       if (project) return this.all(`
         SELECT p.* FROM tracked_plan_items p
         JOIN tracked_turns t ON t.turn_id = p.turn_id AND t.thread_id = p.thread_id
-        WHERE p.thread_id = ? AND t.project_id = ? AND t.project_path = ?${process.platform === "win32" ? " COLLATE NOCASE" : ""}
+        WHERE p.thread_id = ? ${projectWhere}
         ORDER BY p.id DESC LIMIT ?`, [thread_id, project.project_id, project.path, limit]).reverse();
       return this.all("SELECT * FROM tracked_plan_items WHERE thread_id = ? ORDER BY id DESC LIMIT ?",
         [thread_id, limit]).reverse();
@@ -267,13 +277,11 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
 
     get_latest_plan_for_turn(turn_id: string): Payload | null {
       return this.get(`
-        SELECT *
-        FROM tracked_plan_items
-        WHERE turn_id = ?
+        SELECT p.* ${turnPlans}
         ORDER BY
-          CASE status WHEN 'completed' THEN 1 ELSE 0 END DESC,
-          COALESCE(completed_at, updated_at, created_at) DESC,
-          id DESC
+          CASE p.status WHEN 'completed' THEN 1 ELSE 0 END DESC,
+          COALESCE(p.completed_at, p.updated_at, p.created_at) DESC,
+          p.id DESC
         LIMIT 1`, [turn_id]);
     }
   };
