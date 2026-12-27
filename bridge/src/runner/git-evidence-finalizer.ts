@@ -103,6 +103,9 @@ export async function persistFinalizationDecision(
   input: PersistFinalizationDecisionInput
 ): Promise<AgentRunnerStatus> {
   assertV3Run(input.run);
+  if (input.run.manifest.result_mode) {
+    throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "Observed runs must finalize from a bound Plane operation.");
+  }
   const store = new DelegationRunStore(input.root);
   const currentStatus = await store.readStatus(input.run.run_id);
   assertRunningStatus(input.run, currentStatus);

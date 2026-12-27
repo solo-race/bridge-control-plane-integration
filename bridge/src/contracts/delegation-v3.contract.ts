@@ -451,6 +451,9 @@ export const DelegationRunManifestV3Schema = z.object({
   if (!sameArray(value.task.forbidden_paths, value.authorization.caller_forbidden_paths)) {
     context.addIssue({ code: "custom", path: ["authorization", "caller_forbidden_paths"], message: "Manifest forbidden paths must match the normalized task." });
   }
+  if (value.task_kind === "prompt" && value.task.runner.mode === "queued" && !value.result_mode) {
+    context.addIssue({ code: "custom", path: ["result_mode"], message: "Queued raw prompts always use runner observations." });
+  }
   if (value.result_mode && value.task.runner.mode !== "queued") {
     context.addIssue({ code: "custom", path: ["result_mode"], message: "Observed results require a queued run." });
   }

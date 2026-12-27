@@ -1,3 +1,4 @@
+import { readObservedTerminal, receiptMatches } from "./runner-receipt.js";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -241,13 +242,14 @@ export class DelegationGateService {
     const baselineStates = new Map(
       manifest.baseline.initial_path_states.map((state) => [state.path, state])
     );
+    const indexed = !!manifest.result_mode || manifest.task.runner.requested_runner === "pi_rpc";
     const currentStates = new Map(
-      (await this.git.pathStates(authorized.filter((path) => baselineChanged.has(path))))
+      (await this.git.pathStates(authorized.filter((path) => baselineChanged.has(path)), indexed))
         .map((state) => [state.path, state])
     );
     const governedPaths = authorized.filter((path) =>
       !baselineChanged.has(path)
-      || pathStateChanged(baselineStates.get(path), currentStates.get(path))
+      || pathStateChanged(baselineStates.get(path), currentStates.get(path), indexed)
     );
     return {
       governed_paths: governedPaths,
@@ -266,6 +268,7 @@ export class DelegationGateService {
       MAX_RESULT_BYTES
     ).catch(() => undefined);
     if (resultText === undefined) return useGovernedFallback ? governedPaths : [];
+    if (manifest.result_mode && !receiptMatches(await readObservedTerminal(this.root, manifest), resultText)) return [];
     try {
       const result = DelegationResultV3Schema.parse(JSON.parse(resultText) as unknown);
       if (result.repo_id !== manifest.repo_id || result.run_id !== manifest.run_id) {
@@ -364,11 +367,13 @@ export class DelegationGateService {
       readSafeRunArtifact(this.root, paths.resultJsonPath, MAX_RESULT_BYTES).catch(() => undefined)
     ]);
     const currentBindingFingerprint = attestation.binding.binding_version === 2
-      ? await this.git.contentFingerprint(attestation.binding.changed_paths, input.manifest.task.runner.requested_runner === "pi_rpc")
+      ? await this.git.contentFingerprint(attestation.binding.changed_paths, !!input.manifest.result_mode || input.manifest.task.runner.requested_runner === "pi_rpc")
       : input.legacy_review_state_fingerprint ?? await this.git.reviewStateFingerprint();
+    const terminal = input.manifest.result_mode ? await readObservedTerminal(this.root, input.manifest) : undefined;
     const stateMatches = Boolean(
       promptText !== undefined
       && resultText !== undefined
+      && (!input.manifest.result_mode || (terminal?.status === "completed" && receiptMatches(terminal, resultText)))
       && attestation.repo_id === input.manifest.repo_id
       && attestation.run_id === input.manifest.run_id
       && attestation.binding.manifest_sha256 === delegationManifestSha256V3(input.manifest)
@@ -446,12 +451,14 @@ function runDecision(
 
 function pathStateChanged(
   baseline: GitPathState | undefined,
-  current: GitPathState | undefined
+  current: GitPathState | undefined,
+  indexed: boolean
 ): boolean {
   if (!baseline || !current) return false;
   return baseline.exists !== current.exists
     || baseline.kind !== current.kind
-    || baseline.content_sha256 !== current.content_sha256;
+    || baseline.content_sha256 !== current.content_sha256
+    || (indexed && (baseline.index_sha256 !== current.index_sha256 || baseline.executable !== current.executable));
 }
 
 function emptyDecision(paths: string[]): DelegationGateDecision {

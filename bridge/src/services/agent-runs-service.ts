@@ -1,3 +1,5 @@
+import { receiptMatches } from "./runner-receipt.js";
+import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
 import {
   AGENT_RUNNER_RUNS_DIR,
   type AgentRunnerStatus
@@ -56,7 +58,7 @@ export class AgentRunsService {
   private readonly sleep: (milliseconds: number) => Promise<void>;
 
   constructor(
-    root: string,
+    private readonly root: string,
     private readonly sandbox: PathSandbox,
     options: AgentRunsRuntimeOptions = {}
   ) {
@@ -296,6 +298,12 @@ export class AgentRunsService {
       this.artifactPresent(record.result_json_path, warnings),
       this.readTrustedStatus(record, warnings)
     ]);
+    let reviewable = record.manifest.schema_version === 3 ? resultJson : resultMd || resultJson;
+    if (resultJson && record.manifest.schema_version === 3 && record.manifest.result_mode) {
+      const text = await readSafeRunArtifact(this.root, record.result_json_path, 128_000).catch(() => undefined);
+      reviewable = text !== undefined && receiptMatches(status, text);
+      if (!reviewable) warnings.push("RUNNER_RECEIPT_MISMATCH");
+    }
     const rawCreatedAt = typeof record.manifest.created_at === "string" ? record.manifest.created_at : null;
     const createdAt = sanitizeAgentRunScalar(rawCreatedAt, 100);
     if (rawCreatedAt && createdAt !== rawCreatedAt) warnings.push("AGENT_RUN_TIMESTAMP_SANITIZED");
@@ -328,7 +336,7 @@ export class AgentRunsService {
         result_presence: {
           ...(manifestVersion === 3 ? {} : { legacy_result_md: resultMd }),
           result_json: resultJson,
-          reviewable: manifestVersion === 3 ? resultJson : resultMd || resultJson
+          reviewable
         },
         created_at: createdAt,
         updated_at: status?.updated_at ?? createdAt,
@@ -394,6 +402,7 @@ export class AgentRunsService {
       if (
         status.manifest_version !== record.manifest.schema_version
         || (record.manifest.schema_version === 3 && record.runner.mode === "queued" && status.runner !== record.runner.requested_runner)
+        || (record.manifest.schema_version === 3 && status.review_requirement !== record.manifest.review_requirement)
         || status.prompt_path !== record.prompt_path
         || status.result_json_path !== record.result_json_path
         || status.legacy_result_path !== record.legacy_result_path

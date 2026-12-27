@@ -1,3 +1,4 @@
+import { readObservedTerminal, receiptMatches } from "./runner-receipt.js";
 import { readdir } from "node:fs/promises";
 import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
 import type { CodexReviewResult } from "../contracts/codex-task.contract.js";
@@ -541,6 +542,9 @@ export class DelegationV3LineageService {
   ): Promise<{ result: DelegationResultV3; text: string } | undefined> {
     const text = await readSafeRunArtifact(this.rootPath, manifest.result_json_path, MAX_RESULT_BYTES).catch(() => undefined);
     if (!text) return undefined;
+    if (manifest.result_mode && !receiptMatches(await readObservedTerminal(this.rootPath, manifest), text)) {
+      throw lineageError("Parent receipt does not match the runner's terminal observation.");
+    }
     return {
       result: parseDelegationResultV3(text, manifest.repo_id, manifest.run_id),
       text

@@ -11,6 +11,7 @@ import type { PathSandbox } from "./path-sandbox.js";
 import { ProductContractService } from "./product-contract-service.js";
 import { codexReviewAttestationAnySha256 } from "./codex-review-state.js";
 import { codexRunPaths } from "./codex-run-paths.js";
+import { readObservedTerminal, receiptMatches } from "./runner-receipt.js";
 import { parseDelegationResultV3 } from "./delegation-v3-normalizer.js";
 
 const MAX_DISCOVERED_RUNS = 250;
@@ -135,7 +136,11 @@ export class DelegationDriftService {
   private async readResult(manifest: DelegationRunManifestV3, warnings: string[]): Promise<DelegationResultV3 | undefined> {
     try {
       const text = await readSafeRunArtifact(this.root, manifest.result_json_path, MAX_RESULT_BYTES);
-      return text === undefined ? undefined : parseDelegationResultV3(text, manifest.repo_id, manifest.run_id);
+      if (text === undefined) return undefined;
+      if (manifest.result_mode && !receiptMatches(await readObservedTerminal(this.root, manifest), text)) {
+        throw new Error("Receipt binding mismatch.");
+      }
+      return parseDelegationResultV3(text, manifest.repo_id, manifest.run_id);
     } catch {
       warnings.push(`DELEGATION_DRIFT_RESULT_INVALID:${manifest.run_id}`);
       return undefined;

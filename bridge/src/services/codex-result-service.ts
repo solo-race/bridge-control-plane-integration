@@ -6,6 +6,8 @@ import {
   type CodexReviewInput,
   type CodexReviewResult
 } from "../contracts/codex-task.contract.js";
+import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
+import { readObservedTerminal, receiptMatches } from "./runner-receipt.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
@@ -81,11 +83,18 @@ export class CodexResultService {
     const integrity = integrityResult.integrity;
     warnings.push(...integrityResult.warnings);
 
-    const structuredText = await this.readOptionalText(paths.resultJsonPath);
+    const observed = manifest?.schema_version === 3 && manifest.result_mode === "runner_observed";
+    const terminal = observed && this.root ? await readObservedTerminal(this.root, manifest) : undefined;
+    const rawResult = observed && this.root
+      ? await readSafeRunArtifact(this.root, paths.resultJsonPath, DEFAULT_LIMITS.max_bytes_per_file)
+      : await this.readOptionalText(paths.resultJsonPath, false);
+    const unbound = observed && rawResult !== undefined && !receiptMatches(terminal, rawResult);
+    if (unbound) warnings.push("RUNNER_RECEIPT_MISMATCH");
+    const structuredText = rawResult === undefined || unbound ? undefined : this.secretScanner.redact(rawResult);
     const legacyText = structuredText === undefined && manifest?.schema_version !== 3
       ? await this.readOptionalText(paths.resultPath)
       : undefined;
-    if (structuredText === undefined && manifest?.schema_version === 3) {
+    if (!observed && structuredText === undefined && manifest?.schema_version === 3) {
       if (await this.readOptionalText(paths.resultPath) !== undefined) warnings.push("DELEGATION_V3_RESULT_JSON_REQUIRED");
     }
     if (structuredText === undefined && legacyText === undefined) {
@@ -148,8 +157,10 @@ export class CodexResultService {
         review_attestation: reviewAttestation,
         review_loop: reviewLoop.metadata,
         next_steps: [
-          manifest?.schema_version === 3
-            ? "Strict RESULT.json is missing, so technical readiness is incomplete. Complete the result contract and call repo_codex_review again."
+          observed
+            ? "No bound runner receipt is available. Check repo_agent_runs for execution evidence; do not ask the agent to write JSON."
+            : manifest?.schema_version === 3
+            ? "This historical task requires a valid RESULT.json before technical review."
             : "Paste Codex output into ChatGPT, or rerun Codex with the prompt completion contract.",
           productReview.requirement === "required"
             ? "Product review remains pending and cannot be completed from agent claims alone."
@@ -231,7 +242,7 @@ export class CodexResultService {
       scope: scopeEvidence,
       acceptance: acceptanceEvidence,
       technicalAcceptance: technicalAcceptanceEvidence,
-      status: codexResult.status,
+      status: observed && terminal?.status !== "completed" ? "blocked" : codexResult.status,
       resultFound: true,
       connectedChangesComplete: connectedChangesAreComplete(manifest, delegationResultV3),
       manifest,
@@ -247,13 +258,13 @@ export class CodexResultService {
     });
     const worktreeFingerprint = git
       ? modernBinding
-        ? await git.contentFingerprint(scopeEvidence.attributed_paths, manifest.task.runner.requested_runner === "pi_rpc")
+        ? await git.contentFingerprint(scopeEvidence.attributed_paths, observed || manifest.task.runner.requested_runner === "pi_rpc")
         : await git.reviewStateFingerprint()
       : undefined;
     const reviewState = buildCodexReviewState({
       manifest: manifest?.schema_version === 3 ? manifest : undefined,
       promptText: prompt,
-      resultText: structuredText,
+      resultText: rawResult,
       resultFound: true,
       gitReview,
       technicalReadiness: readiness.technicalReadiness,

@@ -9,6 +9,7 @@ import { persistFinalizationDecision } from "../src/runner/git-evidence-finalize
 import { CodexResultService } from "../src/services/codex-result-service.js";
 import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
 import { renderDelegationPromptV3 } from "../src/services/delegation-v3-renderer.js";
+import { GitService } from "../src/services/git-service.js";
 import { GitReviewService } from "../src/services/git-review-service.js";
 import { parseCodexRunManifest } from "../src/services/codex-run-manifest.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
@@ -16,7 +17,7 @@ import { bindPromptToBaseline, sha256Text } from "../src/services/codex-task-pol
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { WritePolicy } from "../src/services/write-policy.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
-import { runnerStatusBinding, writeV3Result } from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerStatusBinding, writeQueuedV3Run, writeV3Result } from "./fixtures/delegation-v3-run-fixture.js";
 
 const execFileAsync = promisify(execFile);
 const FIXED_NOW = new Date("2026-07-18T23:30:00.000Z");
@@ -127,10 +128,17 @@ describe("Delegation v3 review compatibility", () => {
     expect(unreported.technical_readiness.checks.change_attribution).toBe("failed");
   });
 
-  test("queued review accepts only the HEAD captured by finalization", async () => {
+  test("historical queued review accepts only the HEAD captured by finalization", async () => {
     const { root } = await reviewFixture(false);
-    const task = await taskService(root).write({
-      ...technicalTask(), runner: { mode: "queued", requested_runner: "codex_app_server" }
+    const git = new GitService(root);
+    const { head_sha, files } = await git.status();
+    const initial_changed_paths = files.map(({ path }) => path);
+    const task = await writeQueuedV3Run(root, "2026-07-18T233000Z-legacy", {
+      runner: "codex_app_server", repo_id: "fixture", validation: null,
+      baseline: {
+        head_sha, worktree_fingerprint: await git.worktreeFingerprint(),
+        initial_changed_paths, initial_path_states: await git.pathStates(initial_changed_paths)
+      }
     });
     const input = { repo_id: "fixture", run_id: task.run_id };
     const store = new DelegationRunStore(root);

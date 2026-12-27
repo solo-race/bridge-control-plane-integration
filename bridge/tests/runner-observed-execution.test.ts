@@ -7,6 +7,11 @@ import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { finalizeCompleted } from "../src/runner/git-evidence-finalizer.js";
 import { runSingleDelegation } from "../src/runner/single-run-entrypoint.js";
+import { CodexResultService } from "../src/services/codex-result-service.js";
+import { CodexReviewAttestationService } from "../src/services/codex-review-attestation-service.js";
+import { DelegationGateService } from "../src/services/delegation-gate-service.js";
+import { FileWriter } from "../src/services/file-writer.js";
+import { GitReviewService } from "../src/services/git-review-service.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
 import { sha256Text } from "../src/services/codex-task-policy.js";
 import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
@@ -71,7 +76,7 @@ async function setup(scenario: string, runner: "pi_rpc" | "codex_app_server" = "
     }, registry);
     return (await new DelegationRunStore(root).readStatus(runId))!;
   };
-  return { root, sandbox, input, git, write, read, run, paths };
+  return { root, sandbox, input, git, write, read, run, paths, policy: new WritePolicy(writes) };
 }
 
 test.for(["pi_rpc", "codex_app_server"] as const)("records %s completion from observation, not model JSON", { timeout: 30_000 }, async (runner) => {
@@ -142,4 +147,54 @@ test("keeps scope failures separate and excludes sensitive and unauthorized cont
   });
   expect(status.warnings).toContain("CODEX_SCOPE_OUT_OF_SCOPE_PATHS");
   expect(await read(paths.run_dir + "/runner.diff.json")).not.toMatch(/secret_value_goes_here|outside.txt|out of scope/);
+}, 30_000);
+
+test("review and Git gate use only the runner's bound result, including the index on a dirty baseline", async () => {
+  const { root, sandbox, paths, input, read, write, run, git, policy } = await setup("execution-ok");
+  const gitReview = new GitReviewService(root);
+  const review = () => new CodexResultService(sandbox, gitReview, root).review(input);
+  const gate = () => new DelegationGateService(root).evaluate({
+    repo_id: input.repo_id, operation: "stage", paths: ["src/app.ts"]
+  });
+  await write(paths.result_json_path, "untrusted model output");
+  expect(await review()).toMatchObject({ result_found: false, warnings: expect.arrayContaining(["RUNNER_RECEIPT_MISMATCH"]) });
+  const status = await run(async () => { git("add", "src/app.ts"); });
+  const receipt = await read(paths.result_json_path);
+  const reviewed = await review();
+  expect(reviewed).toMatchObject({
+    result_found: true, scope_evidence: { attributed_paths: ["src/app.ts"] },
+    review_state: { status: "available", result_sha256: status.execution!.result_sha256 },
+    technical_readiness: { status: "passed", checks: { connected_changes: "not_applicable", technical_acceptance: "not_applicable" } }
+  });
+  if (reviewed.review_state.status !== "available") throw new Error("Expected bound receipt");
+  await new CodexReviewAttestationService(root, sandbox, gitReview, policy).write({
+    ...input, expected_review_state_sha256: reviewed.review_state.state_sha256,
+    product_verdict: "not_applicable", rationale: "Reviewed the indexed change."
+  });
+  expect((await gate()).status).toBe("passed");
+  await expect(new FileWriter(root, sandbox, policy).write({
+    path: paths.status_path, content: "{}", action: "write"
+  })).rejects.toMatchObject({ code: "INTERNAL_ARTIFACT_BLOCKED" });
+
+  await write(paths.result_json_path, receipt.replace("已完成", "forged"));
+  expect(await review()).toMatchObject({
+    result_found: false, technical_readiness: { status: "incomplete" },
+    review_attestation: { status: "stale" }, warnings: expect.arrayContaining(["RUNNER_RECEIPT_MISMATCH"])
+  });
+  const detail = await new AgentRunsService(root, sandbox).read(input);
+  expect(detail.run?.result_presence).toEqual({ result_json: true, reviewable: false });
+  expect(detail.next_tool_payloads).not.toHaveProperty("repo_codex_review");
+  expect((await gate()).status).toBe("advisory");
+
+  await write(paths.result_json_path, receipt);
+  await write(paths.status_path, JSON.stringify({ ...status, status: "running" }));
+  expect((await review()).result_found).toBe(false);
+  expect((await gate()).status).toBe("advisory");
+
+  await write(paths.status_path, JSON.stringify(status));
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "later");
+  expect(await review()).toMatchObject({
+    technical_readiness: { checks: { baseline: "failed" } }, review_loop: { status: "blocked" },
+    warnings: expect.arrayContaining(["CODEX_BASELINE_HEAD_MISMATCH"])
+  });
 }, 30_000);

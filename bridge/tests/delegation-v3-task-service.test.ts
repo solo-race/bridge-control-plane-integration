@@ -156,6 +156,7 @@ describe("DelegationV3TaskService", () => {
         effective_forbidden_paths: expect.arrayContaining([".git/**", ".chatgpt/**", ".env*"])
       }
     });
+    expect(() => parseCodexRunManifest({ ...manifest, result_mode: undefined })).toThrow();
     const prompt = await readFile(join(root, written.prompt_path), "utf8");
     expect(prompt).toContain(input.prompt);
     expect(prompt).toContain("Report the outcome in natural language.");
