@@ -18,7 +18,7 @@ import { STDIO_TOOL_PROFILE } from "../src/tools/stdio-tool-profile.js";
 import { technicalTaskInput } from "./fixtures/delegation-v3-fixtures.js";
 import { writeV3Result } from "./fixtures/delegation-v3-run-fixture.js";
 import { createFakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
-import { createGitRemoteFixture, git } from "./fixtures/git-remote-fixture.js";
+import { commitFile, createGitRemoteFixture, git } from "./fixtures/git-remote-fixture.js";
 
 /**
  * The native stdio adapter is exercised through the tsx loader against the
@@ -143,11 +143,14 @@ describe("stdio MCP adapter", () => {
       { repo_id: "write", display_name: "Write", root: join(sandbox, "peer"), writes: { enabled: true } }
     ]);
     const client = await connectStdioServer(configPath);
+    // Discovery makes the SDK validate structuredContent even on tool errors.
+    await client.listTools();
     const call = (name: string, args: Record<string, unknown> = {}) =>
       client.callTool({ name, arguments: { repo_id: "ship", ...args } });
 
     for (const name of ["repo_git_fetch", "repo_git_pull", "repo_git_push"]) {
       const denied = await call(name, { repo_id: "write", branch: "main" });
+      expect(denied.isError).toBe(true);
       expect(denied.structuredContent).toMatchObject({ ok: false, error: { code: "OPERATIONS_DISABLED" } });
       expect((await call(name, { branch: "main", args: ["--all"] })).isError).toBe(true);
     }
@@ -163,13 +166,32 @@ describe("stdio MCP adapter", () => {
     const merged = toolContracts.repo_git_pull.output.parse(pull.structuredContent);
     expect(merged).toMatchObject({ strategy: "no-ff", head_before: base, fetched_sha: next });
     expect(await git(root, "show", "-s", "--format=%P", merged.head_after)).toBe(`${base} ${next}`);
-    const branch = "review/selected";
+    const branch = "review/選定";
     const push = await call("repo_git_push", { branch, expected_head_sha: merged.head_after });
     expect(toolContracts.repo_git_push.output.parse(push.structuredContent)).toEqual({
       ok: true, remote: "origin", branch, head_sha: merged.head_after, force_with_lease: false
     });
     expect(await git(remote, "rev-parse", branch)).toBe(merged.head_after);
     expect(await git(remote, "rev-parse", "main")).toBe(next);
+
+    const stale = await call("repo_git_push", { branch, expected_head_sha: base });
+    expect(stale).toMatchObject({
+      isError: true,
+      structuredContent: {
+        ok: false,
+        error: { code: "GIT_HEAD_MISMATCH", diagnostics: { expected_head_sha: base, head_sha: merged.head_after } }
+      }
+    });
+    await commitFile(root, "local");
+    const upstream = await advanceRemote("remote");
+    expect(await call("repo_git_push", { branch: "main" })).toMatchObject({
+      isError: true, structuredContent: { ok: false, error: { code: "GIT_ERROR" } }
+    });
+    expect(await git(remote, "rev-parse", "main")).toBe(upstream);
+    expect(await call("repo_git_pull")).toMatchObject({
+      isError: true, structuredContent: { ok: false, error: { code: "GIT_MERGE_CONFLICT" } }
+    });
+    expect(await git(root, "status", "--porcelain")).toBe("UU tracked.txt");
   }, SPAWN_TIMEOUT_MS);
 
   test("adds only the three delegation tools with --enable-delegation", async ({ onTestFinished }) => {

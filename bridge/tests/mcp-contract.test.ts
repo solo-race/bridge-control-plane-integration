@@ -65,6 +65,14 @@ describe("MCP contract", () => {
         expect(tool.outputSchema).toBeDefined();
         if (["repo_git_fetch", "repo_git_pull", "repo_git_push"].includes(tool.name)) {
           expect(tool.annotations).toMatchObject({ ...writeAnnotations, openWorldHint: true });
+          expect(JSON.stringify([tool.inputSchema, tool.outputSchema])).not.toContain("\\p{");
+          expect(tool.outputSchema).toMatchObject({
+            type: "object",
+            anyOf: [
+              { properties: { ok: { const: true } }, required: expect.arrayContaining(["ok", "remote"]) },
+              { properties: { ok: { const: false } }, required: ["ok", "error"] }
+            ]
+          });
         } else if (isMutatingToolName(tool.name)) {
           expect(tool.annotations).toMatchObject(
             tool.name === "repo_code_index"
@@ -93,7 +101,9 @@ describe("MCP contract", () => {
         description: tool.description,
         annotations: tool.annotations,
         inputKeys: Object.keys(tool.inputSchema.properties ?? {}).sort(),
-        outputKeys: Object.keys(tool.outputSchema?.properties ?? {}).sort()
+        outputKeys: Object.keys(Array.isArray(tool.outputSchema?.anyOf)
+          ? tool.outputSchema.anyOf[0].properties
+          : tool.outputSchema?.properties ?? {}).sort()
       }))).toMatchInlineSnapshot(`
         [
           {

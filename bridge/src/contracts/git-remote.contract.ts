@@ -4,9 +4,10 @@ import { RepoInputSchema } from "./repo.contract.js";
 const RemoteSchema = z.string().max(128).regex(/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/)
   .refine(name => !name.includes("..") && !name.endsWith(".") && !name.endsWith(".lock"), "Invalid remote name.");
 
-// Only short names: the service constructs the entire refspec, including both namespaces.
-export const GitBranchSchema = z.string().max(255).regex(/^[\p{L}\p{N}_][\p{L}\p{N}\p{M}_./@+-]*$/u)
-  .refine(name => name !== "HEAD" && !name.startsWith("refs/") && !name.endsWith(".") && !name.includes("..")
+// Keep Unicode property escapes out of JSON Schema: not all MCP clients support them.
+const shortBranch = /^[\p{L}\p{N}_][\p{L}\p{N}\p{M}_./@+-]*$/u;
+export const GitBranchSchema = z.string().min(1).max(255)
+  .refine(name => shortBranch.test(name) && name !== "HEAD" && !name.startsWith("refs/") && !name.endsWith(".") && !name.includes("..")
     && name.split("/").every(part => part && !part.startsWith(".") && !part.endsWith(".lock")),
   "Expected a short Git branch name, not a ref, revision or refspec.");
 
