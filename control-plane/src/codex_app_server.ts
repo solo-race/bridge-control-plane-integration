@@ -47,10 +47,12 @@ export class CodexAppServerClient {
   private readonly recent_events: Payload[] = [];
   private starting: Promise<void> | null = null;
   private stopping: Promise<void> | null = null;
+  private exited: Promise<void> | null = null;
+  private last_exit: Payload | null = null;
   private disconnected_generation = -1;
 
   constructor(readonly config: ServerConfig, readonly storage: McpStorage) {
-    this.tracker = new TurnTracker(storage, config, () => this.running ? this.process_generation : null);
+    this.tracker = new TurnTracker(storage, config, () => this.process ? this.process_generation : null);
     this.interactions = new PendingInteractionManager(storage);
   }
 
@@ -79,6 +81,7 @@ export class CodexAppServerClient {
     this.process_generation = this.storage.allocate_app_server_generation();
     this.started_at = now_iso();
     this.last_error = null;
+    this.last_exit = null;
     this.initialize_result = null;
     const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: codex_home };
     // An installed journal hook must follow the owning workspace's database.
@@ -86,17 +89,50 @@ export class CodexAppServerClient {
     const child = this.process = spawn(batch ? WINDOWS_CMD : binary,
       batch ? ["/d", "/v:off", "/s", "/c", `""${binary}" app-server"`] : ["app-server"],
       { cwd: projects_root, env, windowsVerbatimArguments: batch, windowsHide: true });
+    const exited = Promise.withResolvers<void>();
+    this.exited = exited.promise;
     const fail = (error: Error) => this.disconnected(child, message(error));
     child.on("error", fail);
     child.stdin.on("error", fail);
-    child.stderr.on("error", fail);
+    child.stdin.once("close", () => this.disconnected(child, "Codex app-server stdin closed."));
+    child.stderr.on("error", error => {
+      if (this.process === child) this.last_error = "Codex app-server stderr: " + message(error);
+    });
     child.stderr.resume(); // Drain without exposing runtime stderr through MCP.
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     lines.on("error", fail);
     lines.on("line", line => {
-      if (this.process === child && this.disconnected_generation !== this.process_generation) this.receive(child, line);
+      if (this.process === child) this.receive(child, line);
     });
     lines.once("close", () => this.disconnected(child, "Codex app-server stdout closed."));
+    child.once("exit", (exitCode, signal) => {
+      // 'exit' belongs to the app-server. A tool can inherit its stdout and
+      // delay 'close' indefinitely. Drain final protocol bytes, not the tool.
+      let timer: NodeJS.Timeout | undefined;
+      this.last_exit = { exitCode, signal, exitedAt: now_iso() };
+      const drained = () => {
+        clearTimeout(timer);
+        lines.off("close", drained);
+        lines.close();
+        child.stdout.destroy();
+        child.stderr.destroy();
+        // Let continuations bind a receipt read in the last frame first.
+        setImmediate(() => {
+          const reason = this.last_error && this.disconnected_generation === this.process_generation
+            ? this.last_error : `Codex app-server exited (${signal ?? exitCode}).`;
+          this.disconnect_requests(reason);
+          this.best_effort("active turn cleanup", () => this.tracker.mark_active_turns_unknown({
+            process_generation: this.process_generation, reason, exitCode, signal,
+          }));
+          exited.resolve();
+        });
+      };
+      if (child.stdout.readableEnded || child.stdout.destroyed) drained();
+      else {
+        timer = setTimeout(drained, 50);
+        lines.once("close", drained);
+      }
+    });
     try {
       const result = await this.rpc("initialize", {
         protocolVersion: "2025-01-10", clientInfo: { name: "codex-control-plane-mcp", version: VERSION },
@@ -112,24 +148,16 @@ export class CodexAppServerClient {
   }
 
   private disconnected(child: Child, reason: string): void {
-    // A stale stdout callback must never settle a new generation's work.
-    if (this.process !== child || this.disconnected_generation === this.process_generation) return;
-    this.disconnected_generation = this.process_generation;
-    this.last_error = reason;
-    this.orphan(reason);
-    if (child.pid && child.exitCode == null && child.signalCode == null) {
-      child.stdin.end();
-      child.kill();
-      const deadline = setTimeout(() => child.kill("SIGKILL"), 5000);
-      child.once("exit", () => clearTimeout(deadline));
-    }
+    if (this.process !== child || this.stopping || (child.pid && (child.exitCode != null || child.signalCode != null))) return;
+    void this.stop(reason);
   }
 
-  private orphan(reason: string): void {
+  private disconnect_requests(reason: string): void {
+    this.disconnected_generation = this.process_generation;
+    this.last_error = reason;
     for (const future of this.pending.values()) future.reject(app_server_unavailable(reason));
     this.pending.clear();
     const options = { process_generation: this.process_generation, reason };
-    this.best_effort("active turn cleanup", () => this.tracker.mark_active_turns_unknown(options));
     this.best_effort("pending interaction cleanup", () => this.interactions.orphan_live(options));
   }
 
@@ -137,17 +165,27 @@ export class CodexAppServerClient {
     if (this.stopping) return this.stopping;
     const child = this.process;
     if (!child) return;
-    this.process = null;
-    this.orphan(reason);
-    if (!child.pid || child.exitCode != null || child.signalCode != null) return;
-    this.stopping = new Promise<void>(resolve => {
-      const deadline = setTimeout(() => child.kill("SIGKILL"), 5000);
-      child.once("exit", () => { clearTimeout(deadline); resolve(); });
+    // Serialize restart with both the old handle's exit and the bounded drain.
+    // A spawn failure has no pid and will not emit 'exit'.
+    this.stopping = child.pid ? this.exited : Promise.resolve();
+    let deadline: NodeJS.Timeout | undefined;
+    if (!child.pid || (child.exitCode == null && child.signalCode == null)) {
+      this.disconnect_requests(reason);
+      this.best_effort("disconnected turns", () => this.tracker.mark_active_turns_unknown({
+        process_generation: this.process_generation, reason, disconnected: true,
+      }));
+    }
+    if (child.pid && child.exitCode == null && child.signalCode == null) {
+      deadline = setTimeout(() => child.kill("SIGKILL"), 5000);
       child.stdin.end();
       child.kill();
-    });
+    }
     try { await this.stopping; }
-    finally { this.stopping = null; }
+    finally {
+      clearTimeout(deadline);
+      this.process = null;
+      this.stopping = null;
+    }
   }
 
   async restart({ start_after_restart, timeout_seconds, force = false }: {
@@ -196,7 +234,8 @@ export class CodexAppServerClient {
   status_snapshot({ include_recent_events = false } = {}): Payload {
     return {
       ok: true, running: this.running, started: this.started_at != null, pid: this.running ? this.process?.pid : null,
-      returnCode: this.process?.exitCode ?? null, startedAt: this.started_at, processGeneration: this.process_generation,
+      returnCode: this.process?.exitCode ?? this.last_exit?.exitCode ?? null, lastExit: this.last_exit,
+      startedAt: this.started_at, processGeneration: this.process_generation,
       pendingRequests: this.pending.size, activeTurns: this.tracker.running_turns(this.process_generation),
       pendingInteractions: this.interactions.list_interactions({
         status: "pending", process_generation: this.process_generation, limit: 50,
@@ -271,7 +310,7 @@ export class CodexAppServerClient {
       this.recent_events.push(event);
       if (this.recent_events.length > 1000) this.recent_events.shift();
       this.best_effort("turn tracker event write", () => this.tracker.record_event(event, { received_at }));
-      if (id != null) {
+      if (id != null && this.running) {
         void this.server_request(child, method, id, params).catch(error => {
           if (child !== this.process) return;
           this.last_error = `server request handling failed: ${method}: ${message(error)}`;

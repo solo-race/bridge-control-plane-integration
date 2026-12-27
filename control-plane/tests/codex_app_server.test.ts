@@ -225,8 +225,10 @@ it("releases pending requests after protocol errors, timeout, audit failure, wri
   await expect(client.request("write-fail", cycle, 1)).rejects.toThrow("circular");
   expect(client.active_work_snapshot().pending_requests).toBe(0);
   const { turn } = await start_turn("hold");
-  await expect(client.request("exit", {}, 2)).rejects.toThrow("stdout closed");
-  expect(storage.get_tracked_turn(turn.id)?.status).toBe("unknown_after_app_server_exit");
+  await expect(client.request("exit", {}, 2)).rejects.toMatchObject({ code: "CODEX_APP_SERVER_UNAVAILABLE" });
+  // The pending RPC can be rejected on EOF before Node reports the exit.
+  await vi.waitFor(() => expect(storage.get_tracked_turn(turn.id)?.status).toBe("unknown_after_app_server_exit"));
+  expect(client.status_snapshot()).toMatchObject({ returnCode: 2, lastExit: { exitCode: 2, signal: null } });
   expect(client.active_work_snapshot().pending_requests).toBe(0);
   expect(await client.thread_list(root)).toMatchObject({ _processGeneration: 2 });
 });
@@ -235,6 +237,11 @@ it("cleans up failed launches and initialization timeouts", async () => {
   const original = config.codex_binary_path;
   config.codex_binary_path = join(root, "missing");
   await expect(client.start()).rejects.toMatchObject({ code: "CODEX_APP_SERVER_UNAVAILABLE" });
+  if (process.platform !== "win32") {
+    writeFileSync(config.codex_binary_path, "not executable");
+    await expect(client.start(1)).rejects.toMatchObject({ code: "CODEX_APP_SERVER_UNAVAILABLE" });
+    expect(client.running).toBe(false);
+  }
   config.codex_binary_path = original;
   writeFileSync(join(root, "no-handshake"), "");
   await expect(client.restart({ start_after_restart: true, timeout_seconds: 0.1 })).rejects.toMatchObject({

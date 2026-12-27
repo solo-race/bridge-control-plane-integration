@@ -579,10 +579,45 @@ export class TurnTracker {
     this.finish(turn_id, turn.thread_id);
   }
 
-  mark_active_turns_unknown({ process_generation, reason }: { process_generation: number | null; reason: string }): void {
-    for (const turn of this.storage.mark_running_turns_unknown(process_generation, reason, now_iso())) {
-      this.finish(turn.turn_id, turn.thread_id);
-    }
+  mark_active_turns_unknown({ process_generation, reason, disconnected = false, exitCode = null, signal = null }: {
+    process_generation: number; reason: string; disconnected?: boolean; exitCode?: number | null; signal?: string | null;
+  }): void {
+    const { storage } = this;
+    const at = now_iso(), status = "unknown_after_app_server_exit";
+    const event = disconnected
+      ? { kind: "unknown", reason: "app_server_disconnected", connection: "disconnected" } as const
+      : { kind: "exit", reason: "app_server_exit", exitCode, signal } as const;
+    const turns = storage.transaction(() => {
+      const active = storage.get_running_tracked_turns(process_generation);
+      for (const turn of active) {
+        storage.update_tracked_turn_status(turn.turn_id, {
+          status: disconnected ? turn.status : status, updated_at: at, completed_at: disconnected ? null : at,
+          last_error: reason, execution_json: execution_json(turn, event, at),
+        });
+      }
+      // A disconnect alone does not free any claim. On actual exit this
+      // generation also owns requests lost between turn/start and its receipt.
+      const operations = storage.all(`SELECT * FROM codex_operations WHERE app_server_generation = ?
+        AND status IN (${[...ACTIVE_STATUSES].map(() => "?")})`, [process_generation, ...ACTIVE_STATUSES]);
+      for (const row of operations) {
+        const unbound = !row.turn_id && json_loads_dict(row.execution_json).requestId != null;
+        if (!unbound && (disconnected || !active.some(t => t.turn_id === row.turn_id && t.thread_id === row.thread_id))) continue;
+        const { operation_id } = row;
+        storage.update_operation(operation_id, {
+          updated_at: at, last_error: reason,
+          ...(unbound ? { execution_json: execution_json(row, event, at) } : {}),
+          ...(!disconnected ? { status, phase: status, completed_at: at, lease_owner: null, lease_expires_at: null } : {}),
+        });
+        if (disconnected) continue;
+        storage.update_prompt_submission_by_operation(operation_id, { status, updated_at: at });
+        storage.update_operation_scheduling(operation_id, {
+          queue_status: status, queued_reason: null, updated_at: at, slot_claim: { claimed: false },
+        });
+        storage.release_resource_locks_for_operation(operation_id);
+      }
+      return active;
+    });
+    if (!disconnected) for (const turn of turns) this.finish(turn.turn_id, turn.thread_id);
   }
 
   mark_pending_interaction(method: string, params: Payload): void {

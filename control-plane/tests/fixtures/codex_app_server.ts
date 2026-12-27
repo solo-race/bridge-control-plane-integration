@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { closeSync, existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import type { Payload } from "../../src/common.js";
 
@@ -41,6 +41,22 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "fail": emit({ id, error: { code: 400, message: "bad request" } }); break;
     case "timeout": break;
     case "exit": process.exit(2); break;
+    case "drop stdout":
+      // Signal pipe loss first, but deliberately keep the actual owner alive.
+      process.on("SIGTERM", () => {});
+      setTimeout(() => process.exit(17), 500);
+      closeSync(1);
+      break;
+    case "exit after finish":
+      finish("delivered before exit");
+      process.stdout.write("", () => process.exit(0));
+      break;
+    case "run tool":
+      spawn(process.execPath, ["-e", "process.exit(8)"], { stdio: "ignore" }).once("exit", exitCode => {
+        event("item/completed", { item: { type: "commandExecution", exitCode } });
+        reply({ exitCode });
+      });
+      break;
     case "large": {
       process.stdout.write("not-json\nfalse\nnull\n");
       process.stderr.write("diagnostic".repeat(20_000));

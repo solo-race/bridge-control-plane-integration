@@ -141,15 +141,6 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
         [...running, generation, generation]);
     }
 
-    mark_running_turns_unknown(generation: number | null, reason: string, timestamp: string): Payload[] {
-      // Match status and ownership at the write, never from a stale read.
-      return this.all(`
-        UPDATE tracked_turns SET status = 'unknown_after_app_server_exit',
-          updated_at = ?, completed_at = ?, last_error = ?
-        WHERE ${runningWhere} RETURNING turn_id, thread_id`,
-      [timestamp, timestamp, reason, ...running, generation, generation]);
-    }
-
     get_last_tracked_turn_messages(turn_id: string, limit: number, thread_id?: string): Payload[] {
       const { where, params } = journalWhere({ turn_id, thread_id });
       return this.all(`SELECT * FROM tracked_turn_messages ${where} ORDER BY id DESC LIMIT ?`, [...params, limit]).reverse();
