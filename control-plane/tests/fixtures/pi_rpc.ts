@@ -39,13 +39,26 @@ async function gate(started: string, finish: string) {
 
 if (existsSync(join(root, "startup-approval"))) interaction("select");
 let boundPath = path;
+let quiet = "";
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, type: command, message, provider, modelId, level } = JSON.parse(line);
   appendFileSync(join(root, "commands"), line + "\n");
   const respond = (data: Payload = {}) => emit("response", { id, command, success: true, data });
   const reject = (error: string) => emit("response", { id, command, success: false, error });
   if (command === "get_state") {
-    respond({ sessionFile: boundPath, isStreaming: false, isCompacting: false, pendingMessageCount: 0, model, thinkingLevel });
+    if (quiet === "timeout") continue;
+    if (quiet === "late") await gate("probe-sent", "release-probe");
+    if (quiet === "out-of-order") {
+      emit("tool_execution_start", { toolCallId: "busy" });
+      respond({ sessionFile: boundPath, isStreaming: false, isCompacting: false, pendingMessageCount: 0 });
+      continue;
+    }
+    if (quiet === "unsupported") {
+      reject("get_state not supported during streaming");
+      continue;
+    }
+    respond({ sessionFile: quiet === "foreign" ? "another-session" : boundPath,
+      isStreaming: !!quiet && quiet !== "idle", isCompacting: quiet === "background", pendingMessageCount: 0, model, thinkingLevel });
   } else if (command === "set_model") {
     if (provider !== "fixture" || !["chosen", "limited", "mismatch"].includes(modelId)) {
       reject("Synthetic model not found");
@@ -67,6 +80,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     emit("agent_settled", { aborted: true });
   } else if (command === "prompt") {
     if (message === "exit before ack") process.exit(17);
+    if (message === "late ack") await gate("prompt-sent", "release-ack");
     if (message.startsWith("handled")) {
       interaction("setStatus");
       if (message === "handled error") emit("extension_error", { error: "Synthetic command failure" });
@@ -88,6 +102,21 @@ for await (const line of createInterface({ input: process.stdin })) {
       continue;
     }
     emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "fixture progress" } });
+    if (message.startsWith("quiet ")) {
+      quiet = message.slice(6);
+      if (quiet === "tool") emit("tool_execution_start", { toolCallId: "long-render" });
+      if (quiet === "idle") {
+        assistant("deferred answer");
+        emit("agent_end");
+      }
+      void gate("quiet-started", "finish-quiet").then(() => {
+        if (quiet === "tool") emit("tool_execution_end", { toolCallId: "long-render", isError: false });
+        if (quiet !== "idle") assistant("deferred answer");
+        quiet = "";
+        emit("agent_settled", { aborted: false });
+      });
+      continue;
+    }
     if (message === "kill with inherited pipe" || message === "short tool") {
       emit("tool_execution_start", { toolCallId: "worker-tool" });
       const tool = spawn(process.execPath, ["-e", message === "short tool" ? "process.exit(0)" : "setTimeout(()=>{}, 6000)"],

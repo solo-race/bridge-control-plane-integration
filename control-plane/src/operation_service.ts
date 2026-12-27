@@ -395,7 +395,7 @@ export class OperationService extends OperationStatus {
           state.promptDisposition = disposition;
           update(row => {
             this.transition(operation_id, "running", {
-              turn_id, result_json: JSON.stringify(state), last_error: null,
+              turn_id, result_json: JSON.stringify(state), last_error: null, phase: row.lease_owner ? "running" : "recovery_pending",
               execution_json: execution_json(row, { kind: "progress", method: "prompt" }, state.promptAcceptedAt),
             });
             storage.update_operation_scheduling(operation_id, {
@@ -407,7 +407,8 @@ export class OperationService extends OperationStatus {
           state.progress = { kind: "assistant_text", text, observedAt: now_iso() };
           update(row => storage.update_operation(operation_id, {
             result_json: JSON.stringify(state), updated_at: state.progress.observedAt,
-            execution_json: execution_json(row, { kind: "progress", method: "text_delta" }, state.progress.observedAt),
+            phase: row.lease_owner ? row.status : "recovery_pending",
+            execution_json: execution_json(row, { kind: "progress", method: "text_delta", stage: "waiting_for_model" }, state.progress.observedAt),
           }));
         },
         on_observation: event => {
@@ -420,7 +421,7 @@ export class OperationService extends OperationStatus {
             const updated_at = now_iso();
             storage.update_operation(operation_id, {
               updated_at, execution_json: execution_json(row, event, updated_at),
-              phase: event.kind === "unknown" ? "recovery_pending" : row.status,
+              phase: event.kind === "unknown" || !row.lease_owner ? "recovery_pending" : row.status,
             });
           });
         },

@@ -5,11 +5,13 @@ import { dirname, join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { isObject, type Payload } from "./common.js";
 import { WINDOWS_CMD } from "./config.js";
-import type { ExecutionEvent } from "./execution_observation.js";
+import { PROBE_AFTER_MS, PROBE_TIMEOUT_MS, type ExecutionEvent } from "./execution_observation.js";
 import { NO_SESSION_RESULT, has_output, nonblank } from "./session_result.js";
 
 export class PiRpcError extends Error {}
-export class PiTransportError extends PiRpcError {}
+export class PiTransportError extends PiRpcError {
+  constructor(message: string, readonly reason = "pi_ipc_closed", options?: ErrorOptions) { super(message, options); }
+}
 
 export interface PiTurnResult {
   status: "completed" | "failed" | "interrupted";
@@ -87,6 +89,36 @@ function response_data(record: Payload, command: string, request_id: string): Pa
   return isObject(record.data) ? record.data : {};
 }
 
+// Expiring the observation must not abandon a pending read: the next line
+// might itself be the settlement. The turn loop keeps that same promise.
+async function read_before(read: Promise<Payload>, at: number): Promise<Payload | null> {
+  if (at === Infinity) return read;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([read, new Promise<null>(resolve => {
+      timer = setTimeout(() => resolve(null), Math.max(0, Math.ceil(at - performance.now()))).unref();
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+function probe_observation(record: Payload, path: string): ExecutionEvent {
+  const state = record.data;
+  // Unlike a missing/unsupported observation, a positive change of session
+  // makes subsequent untagged events unsafe to attribute to this operation.
+  if (record.command === "get_state" && record.success === true && typeof state?.sessionFile === "string" && state.sessionFile !== path) {
+    throw new PiTransportError("Pi RPC session binding changed during the turn.", "pi_session_mismatch");
+  }
+  if (record.command !== "get_state" || record.success !== true || state?.sessionFile !== path
+    || typeof state.isStreaming !== "boolean" || typeof state.isCompacting !== "boolean"
+    || !Number.isSafeInteger(state.pendingMessageCount) || state.pendingMessageCount < 0) {
+    return { kind: "unknown", reason: "pi_state_unverified", connection: "connected" };
+  }
+  if (!state.isStreaming && !state.isCompacting && !state.pendingMessageCount) {
+    return { kind: "unknown", reason: "pi_settlement_missing", connection: "connected" };
+  }
+  return { kind: "probe", method: "get_state", stage: state.isCompacting ? "background" : undefined };
+}
+
 // Avoid readline's unbounded buffering for a missing newline. A paused
 // consumer naturally applies backpressure to the child's stdout.
 async function* records(output: Readable): AsyncGenerator<Payload> {
@@ -133,6 +165,7 @@ class Session {
   accepted = false;
   cancel_requested = false;
   abort_pending = false;
+  probe_pending: string | null = null;
   persisted = false;
   signal!: AbortSignal;
 
@@ -187,7 +220,7 @@ class Session {
       catch (error) {
         this.signal.throwIfAborted();
         if (error instanceof PiRpcError) throw error;
-        throw new PiTransportError("Pi RPC stream disconnected.", { cause: error });
+        throw new PiTransportError("Pi RPC stream disconnected.", "pi_ipc_closed", { cause: error });
       }
       this.signal.throwIfAborted();
       if (next.done) throw new PiTransportError("Pi RPC closed its output before the expected response.");
@@ -245,18 +278,52 @@ class Session {
     }
   }
 
-  async turn(path: string, { operation_id, message, on_accepted, on_progress }: PiRunOptions): Promise<PiTurnResult> {
+  async turn(path: string, { operation_id, message, on_accepted, on_progress, on_observation }: PiRunOptions): Promise<PiTurnResult> {
     this.send("prompt", operation_id, { message });
-    let text = "", preview = "", last_update = -Infinity;
+    let text = "", preview = "", last_update = -Infinity, last_event = -Infinity;
     let result_source: PiTurnResult["result_source"] = null;
     let settled = false, aborted = false;
     let error: string | null = null, extensionError: string | null = null;
+    let reading: Promise<Payload> | null = null;
+    let checkAt = performance.now() + PROBE_TIMEOUT_MS;
+    let probe = 0, superseded = false;
+    const activity = (method?: string, stage?: string) => {
+      if (!this.accepted) return;
+      if (this.probe_pending) superseded = true;
+      else checkAt = performance.now() + PROBE_AFTER_MS;
+      if (method) on_observation?.({ kind: "progress", method, stage });
+    };
     // Only events for this prompt count. In particular, agent_end can contain
     // history from a previous turn and isn't proof the process is idle.
     while (!this.accepted || !settled || this.abort_pending) {
-      const record = await this.read();
+      reading ??= this.read();
+      const record = await read_before(reading, checkAt);
+      if (!record) {
+        // No automatic retries after an unanswered probe. Continue consuming
+        // the original stream, including a late reply or terminal event.
+        checkAt = Infinity;
+        if (!this.accepted || this.probe_pending) {
+          if (!superseded) on_observation?.({ kind: "unknown", connection: "unresponsive",
+            reason: this.accepted ? "pi_probe_timeout" : "pi_prompt_unconfirmed" });
+        } else {
+          this.probe_pending = operation_id + ":state:" + ++probe;
+          superseded = false;
+          this.send("get_state", this.probe_pending);
+          checkAt = performance.now() + PROBE_TIMEOUT_MS;
+        }
+        continue;
+      }
+      reading = null;
       switch (record.type) {
         case "response": {
+          if (this.probe_pending && record.id === this.probe_pending) {
+            this.probe_pending = null;
+            const event = probe_observation(record, path);
+            if (!superseded) on_observation?.(event);
+            checkAt = superseded || event.kind === "probe" ? performance.now() + PROBE_AFTER_MS : Infinity;
+            break;
+          }
+          if (record.command === "get_state") break; // Old or duplicate reply.
           if (record.id === operation_id + ":abort" && this.abort_pending) {
             response_data(record, "abort", operation_id + ":abort");
             this.abort_pending = false;
@@ -271,6 +338,7 @@ class Session {
             return { ...EMPTY_RESULT, status: extensionError ? "failed" : "completed", error: extensionError };
           }
           this.accepted = true;
+          activity();
           if (this.cancel_requested && !settled) this.request_abort();
           break;
         }
@@ -284,16 +352,40 @@ class Session {
             const now = performance.now();
             if (now - last_update >= 250) {
               on_progress(preview);
+              activity();
               last_update = now;
             }
+          } else if (["thinking_delta", "toolcall_delta"].includes(event?.type) && performance.now() - last_event >= 250) {
+            // Record activity, never the private reasoning or tool arguments.
+            activity(event.type, "waiting_for_model");
+            last_event = performance.now();
           }
           break;
         }
+        case "agent_start":
+        case "turn_start":
+        case "message_start":
+          activity(record.type, "waiting_for_model");
+          break;
+        case "tool_execution_start":
+          activity(record.type, "executing_tool");
+          break;
+        case "tool_execution_update":
+          if (performance.now() - last_event >= 250) {
+            activity(record.type, "executing_tool");
+            last_event = performance.now();
+          }
+          break;
         case "tool_execution_end":
           if (!record.isError && has_output(record.result)) result_source ??= "tool";
+          activity(record.type, "waiting_for_model");
+          break;
+        case "agent_end":
+          activity(record.type, "settling");
           break;
         case "message_end": {
           const end = record.message;
+          activity(record.type);
           if (end?.role === "toolResult" && has_output(end)) result_source ??= "tool";
           if (end?.role !== "assistant") break;
           if (!Array.isArray(end.content)) throw new PiRpcError("Pi RPC sent invalid assistant content.");
@@ -431,13 +523,14 @@ export class PiRpcRunner {
         result = await session.turn(path, options);
       }
       session.persisted = persisted || !!statSync(path, { throwIfNoEntry: false })?.isFile();
-      keep = true;
+      // Don't let a late probe reply reach a subsequent prompt's reader.
+      keep = !session.probe_pending;
       return result;
     } catch (error) {
       if (dispatched && (session.signal.aborted || error instanceof PiTransportError)) {
         const child = session.child;
         const exited = child?.exitCode != null || child?.signalCode != null;
-        const reason = exited ? "pi_exited" : !session.signal.aborted ? "pi_ipc_closed"
+        const reason = exited ? "pi_exited" : error instanceof PiTransportError ? error.reason
           : session.signal.reason?.name === "TimeoutError" ? "pi_deadline_expired" : "pi_worker_stopped";
         options.on_observation?.({ kind: "unknown", reason, connection: "disconnected" });
       }

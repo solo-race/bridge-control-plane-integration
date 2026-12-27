@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { future_iso, type Payload } from "../src/common.js";
 import { ServerConfig } from "../src/config.js";
+import { PROBE_AFTER_MS, PROBE_TIMEOUT_MS } from "../src/execution_observation.js";
 import { operation_request_from_row } from "../src/operation_payloads.js";
 import { ToolService } from "../src/tools.js";
 import { CentralWorker } from "../src/worker.js";
@@ -38,6 +39,129 @@ function pi() {
   const commands = (): Payload[] => readFileSync(join(root, "commands"), "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
   return { root, project, connection, client, worker, storage: client.storage, submit, status, run, wait, touch, commands };
 }
+
+// Accelerate only the owner's quiet/probe/deadline clocks. The Pi fixture
+// still runs in a real subprocess; all status reads use a passive client.
+function quiet_turn(message: string) {
+  const fixture = pi();
+  const { worker, status, submit, touch, commands } = fixture;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  onTestFinished(() => {
+    vi.useRealTimers();
+    for (const gate of ["finish-quiet", "release-probe", "release-ack"]) touch(gate);
+  });
+  const id = submit(message, { timeout_seconds: 43200 }).operationId;
+  worker.schedule_startable_operations();
+  const done = worker.service.operation_tasks.get(id)!.promise;
+  const read = () => status(id);
+  const probes = () => commands().filter(cmd => cmd.type === "get_state" && cmd.id.startsWith(id + ":state:"));
+  const seen = (expected: Payload) => vi.waitFor(() => expect(read().executionObservation).toMatchObject(expected), { timeout: 4000 });
+  return { ...fixture, id, done, read, probes, seen };
+}
+
+it.each([["tool", "executing_tool"], ["background", "background"]])("observes quiet Pi %s activity without inventing progress", async (mode, stage) => {
+  const { id, done, read, seen, probes, touch, worker } = quiet_turn("quiet " + mode);
+  await seen({ state: "current", stage: mode === "tool" ? stage : "waiting_for_model",
+    method: mode === "tool" ? "tool_execution_start" : "text_delta" });
+  const { lastProgressAt } = read().executionObservation;
+  for (const n of [1, 2]) {
+    const prior = read().executionObservation.lastObservedAt;
+    await vi.advanceTimersByTimeAsync(PROBE_AFTER_MS);
+    await vi.waitFor(() => expect(read().executionObservation.lastObservedAt).not.toBe(prior));
+    expect(probes()).toHaveLength(n);
+    expect(read()).toMatchObject({
+      status: "running", phase: "running", slotState: { claimed: true }, reconciliationState: { trustedTerminal: false },
+      executionObservation: { state: "current", currentStatus: "running", stage, method: "get_state", lastProgressAt,
+        process: { state: "running" }, connection: "connected" },
+    });
+    expect(worker.service.operation_tasks.has(id)).toBe(true);
+  }
+  expect(probes()[0].id).not.toBe(probes()[1].id);
+  touch("finish-quiet");
+  await done;
+  expect(read()).toMatchObject({ status: "completed", finalReport: { text: "deferred answer" }, slotState: { claimed: false } });
+});
+
+it.each([["idle", "pi_settlement_missing"], ["unsupported", "pi_state_unverified"], ["timeout", "pi_probe_timeout"]])(
+  "holds Pi slot for %s probe until actual settlement, without retrying", async (mode, reason) => {
+    const { id, done, read, seen, probes, touch, commands, worker, storage } = quiet_turn("quiet " + mode);
+    await seen({ state: "current", method: mode === "idle" ? "agent_end" : "text_delta" });
+    const { lastProgressAt, stage } = read().executionObservation;
+    await vi.advanceTimersByTimeAsync(PROBE_AFTER_MS);
+    await vi.waitFor(() => expect(probes()).toHaveLength(1));
+    await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+    await seen({ state: "unknown", currentStatus: null, reason, reasonAt: expect.any(String),
+      lastProgressAt, stage: mode === "idle" ? "settling" : stage, connection: mode === "timeout" ? "unresponsive" : "connected" });
+    await vi.advanceTimersByTimeAsync(20 * PROBE_AFTER_MS);
+    worker.schedule_startable_operations();
+    expect(read()).toMatchObject({ status: "running", phase: "recovery_pending", slotState: { claimed: true },
+      pollRecommended: true, reconciliationState: { trustedTerminal: false }, executionObservation: { reason } });
+    expect(read().finalReport).toBeUndefined();
+    expect(storage.list_resource_locks({ operation_id: id })).toHaveLength(2);
+    expect(probes()).toHaveLength(1);
+    expect(commands().filter(cmd => cmd.type === "prompt")).toHaveLength(1);
+    touch("finish-quiet");
+    await done;
+    expect(read()).toMatchObject({ status: "completed", reconciliationState: { trustedTerminal: true },
+      slotState: { claimed: false }, finalReport: { text: "deferred answer" } });
+  },
+);
+
+it("does not consume untagged settlement from a different Pi session", async () => {
+  const { done, read, seen, touch } = quiet_turn("quiet foreign");
+  await seen({ method: "text_delta" });
+  await vi.advanceTimersByTimeAsync(PROBE_AFTER_MS);
+  await seen({ state: "unknown", currentStatus: null, reason: "pi_session_mismatch" });
+  expect(read().slotState.claimed).toBe(true);
+  touch("finish-quiet");
+  await done;
+  expect(read()).toMatchObject({ status: "unknown_after_app_server_exit", slotState: { claimed: false },
+    reconciliationState: { trustedTerminal: false }, executionObservation: { reason: "pi_session_mismatch", process: { state: "exited" } } });
+  expect(read().finalReport).toBeUndefined();
+});
+
+it("recovers a late response on the original Pi reader and never reissues its prompt", async () => {
+  const { done, read, seen, probes, touch, wait } = quiet_turn("quiet late");
+  await seen({ method: "text_delta" });
+  const { lastProgressAt } = read().executionObservation;
+  await vi.advanceTimersByTimeAsync(PROBE_AFTER_MS);
+  await wait("probe-sent");
+  await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+  await seen({ reason: "pi_probe_timeout" });
+  touch("release-probe");
+  await seen({ state: "current", method: "get_state", lastProgressAt });
+  expect(probes()).toHaveLength(1);
+  expect(read().phase).toBe("running");
+  touch("finish-quiet");
+  await done;
+  expect(read().status).toBe("completed");
+});
+
+it("does not let a delayed idle probe overwrite a newer Pi tool event", async () => {
+  const { done, read, seen, probes, touch } = quiet_turn("quiet out-of-order");
+  await seen({ method: "text_delta" });
+  await vi.advanceTimersByTimeAsync(PROBE_AFTER_MS);
+  await seen({ method: "tool_execution_start" });
+  await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+  expect(read().executionObservation).toMatchObject({ stage: "executing_tool", state: "current", reason: null });
+  expect(probes()).toHaveLength(1);
+  touch("finish-quiet");
+  await done;
+  expect(read().status).toBe("completed");
+});
+
+it("does not claim an unacknowledged prompt is live or fail it on RPC delay", async () => {
+  const { done, read, seen, commands, touch, wait } = quiet_turn("late ack");
+  await wait("prompt-sent");
+  await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+  await seen({ state: "unknown", currentStatus: null, reason: "pi_prompt_unconfirmed" });
+  expect(read()).toMatchObject({ phase: "recovery_pending", turnId: null, slotState: { claimed: true },
+    runnerState: { promptAcceptedAt: null } });
+  touch("release-ack");
+  await done;
+  expect(read()).toMatchObject({ status: "completed", reconciliationState: { trustedTerminal: true } });
+  expect(commands().filter(cmd => cmd.type === "prompt")).toHaveLength(1);
+});
 
 it("keeps Pi leases through agent_end, resumes the same session across worker restarts and refuses lost state", async () => {
   const { worker, client, storage, submit, run, status, connection, root, wait, touch, commands } = pi();
