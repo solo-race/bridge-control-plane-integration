@@ -211,6 +211,30 @@ it("delivers an interrupted Pi settlement before cleanup even if abort ACK is lo
   expect(commands().filter(cmd => cmd.type === "abort")).toHaveLength(1);
 });
 
+it.each(["owner", "peer"])("prefers the durable Pi settlement at the %s command deadline during cleanup", async who => {
+  const { id, client, worker, read, seen, wait, touch, done, connection, storage } = quiet_turn("cancel lost ack");
+  await seen({ method: "text_delta" });
+  const { commandId } = await client.call("codex_interrupt_turn", { operation_id: id, timeout_seconds: 1 });
+  const command = worker.process_worker_commands();
+  await wait("settled-without-ack");
+  await seen({ state: "terminal", currentStatus: "interrupted" });
+  if (who === "peer") {
+    storage.update_worker_command(commandId, { updated_at: future_iso(-5) });
+    await new CentralWorker(connection("worker")).process_worker_commands();
+  } else {
+    await vi.advanceTimersByTimeAsync(1000);
+  }
+  expect(await client.call("codex_get_worker_command_status", { command_id: commandId })).toMatchObject({
+    status: "completed", commandTimedOut: false, result: {
+      operationId: id, requestAccepted: false, interrupted: true, terminalConfirmed: true, status: "interrupted",
+      interruptState: { confirmedAt: read().completedAt }, pollRecommended: false,
+    },
+  });
+  touch("release-settlement");
+  await Promise.all([done, command]);
+  expect(storage.get_worker_command(commandId)?.status).toBe("completed");
+});
+
 it.each([["late", "acknowledgedAt"], ["rejected", "rejectedAt"]])(
   "does not let a %s Pi abort overwrite a completion or poison the next turn", async (mode, field) => {
     const { worker, commands, storage, submit, status, run } = pi();

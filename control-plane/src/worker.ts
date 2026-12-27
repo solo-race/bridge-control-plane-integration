@@ -169,22 +169,33 @@ export class CentralWorker {
       const args = isObject(request.arguments) ? request.arguments : {};
       const duration = worker_command_timeout_seconds(args) * 1000;
       const directed = command_type === "codex_interrupt_turn" || command_type === "codex_answer_pending_interaction";
+      const expire = (status: string, updated_at: string) => storage.transaction(() => {
+        const settled = status === "running" && command_type === "codex_interrupt_turn"
+          ? this.service.lifecycle.settled_interrupt(args) : null;
+        const now = now_iso();
+        const result = settled ?? {
+          ok: true, commandId: command_id, commandType: command_type, status: "timed_out", commandTimedOut: true,
+          nextRecommendedAction: "inspect_worker_command", recommendedPollAfterSeconds: 0, pollRecommended: false,
+        };
+        storage.run(`UPDATE codex_worker_commands SET status = ?, result_json = ?, completed_at = ?, updated_at = ?, last_error = ?
+          WHERE command_id = ? AND status = ? AND updated_at = ?`,
+        [settled ? "completed" : "timed_out", JSON.stringify(redact_payload(result)), now, now,
+          settled ? null : "Worker command timed out before completion.", command_id, status, updated_at]);
+      });
       if (directed) {
         if (Date.now() - (parse_iso(command.updated_at) ?? Date.now()) >= duration) {
-          const now = now_iso();
-          storage.run(`UPDATE codex_worker_commands SET status = 'timed_out', completed_at = ?, updated_at = ?,
-            last_error = 'Owner did not confirm the command in time; check the original operation.'
-            WHERE command_id = ? AND status = ? AND updated_at = ?`, [now, now, command_id, command.status, command.updated_at]);
+          expire(command.status, command.updated_at);
           continue;
         }
         if (command.status === "running") continue;
       }
       if (claimed === 10) break;
       // The prompt may have been leased since the request was enqueued.
+      const claimed_at = now_iso();
       const claim = storage.transaction(() => {
         if (directed && !this.owns_command(command_type, args)) return false;
         return storage.run(`UPDATE codex_worker_commands SET status = 'running', worker_id = ?, updated_at = ?
-          WHERE command_id = ? AND status = 'queued'`, [this.worker_id, now_iso(), command_id]).changes;
+          WHERE command_id = ? AND status = 'queued'`, [this.worker_id, claimed_at, command_id]).changes;
       });
       if (!claim) continue;
       claimed++;
@@ -213,11 +224,7 @@ export class CentralWorker {
         if (this.shutdown.signal.aborted) {
           finish("cancelled", { ok: false, status: "cancelled" }, "Worker stopped before command completion.");
         } else if (error instanceof DOMException && error.name === "TimeoutError") {
-          log.warning("worker command timed out command_id=%s type=%s", command_id, command_type);
-          finish("timed_out", {
-            ok: true, commandId: command_id, commandType: command_type, status: "timed_out", commandTimedOut: true,
-            nextRecommendedAction: "inspect_worker_command", recommendedPollAfterSeconds: 0, pollRecommended: false,
-          }, "Worker command timed out before completion.");
+          expire("running", claimed_at);
         } else {
           log.error("worker command failed command_id=%s type=%s", command_id, command_type);
           finish("failed", { ok: false, error: message(error) }, message(error));

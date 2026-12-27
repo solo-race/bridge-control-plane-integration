@@ -241,6 +241,19 @@ it("persists an interrupt ACK without completing the operation, then consumes on
   expect(status()).toMatchObject({ status: "interrupted", completedAt: confirmed.completedAt });
 });
 
+it("reports an interrupted turn to a queued client even when the interrupt ACK misses the command deadline", async () => {
+  const { operation_id, worker, status, client } = await dispatch("interrupt lost ack");
+  const { commandId } = await client.call("codex_interrupt_turn", { operation_id, timeout_seconds: 1 });
+  await worker.process_worker_commands();
+  expect(status()).toMatchObject({ status: "interrupted", reconciliationState: { trustedTerminal: true } });
+  expect(await client.call("codex_get_worker_command_status", { command_id: commandId })).toMatchObject({
+    status: "completed", commandTimedOut: false, result: {
+      operationId: operation_id, requestAccepted: false, interrupted: true, terminalConfirmed: true, status: "interrupted",
+      interruptState: { confirmedAt: status().completedAt }, pollRecommended: false,
+    },
+  });
+});
+
 it.each([["interrupt race", "completed"], ["interrupt exit", "unknown_after_app_server_exit"],
   ["interrupt lost ack", "interrupted"]])("preserves actual evidence after %s", async (message, expected) => {
   const { operation_id, worker, status, app } = await dispatch(message);

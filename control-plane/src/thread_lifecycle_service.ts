@@ -344,20 +344,48 @@ export class ThreadLifecycleService {
         // of the RPC. A timeout must not abort the executor's cleanup.
         let timer: NodeJS.Timeout | undefined;
         try {
-          await Promise.race([task.promise, new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(send_failed("Pi interruption has not been confirmed.", { operation_id })), timeout);
+          const finished = await Promise.race([task.promise.then(() => true), new Promise<boolean>(resolve => {
+            timer = setTimeout(() => resolve(false), timeout);
           })]);
+          if (!finished) {
+            const settled = this.settled_interrupt(args);
+            if (settled) return settled;
+            throw send_failed("Pi interruption has not been confirmed.", { operation_id });
+          }
         } finally { clearTimeout(timer); }
       }
       operation = this.ctx.storage.get_operation(operation_id) ?? operation;
     }
-    const interruptState = json_loads_dict(operation.result_json).interrupt;
-    const pending = !OPERATION_TERMINAL_STATUSES.has(operation.status);
+    return this.interrupt_receipt(operation, operation_id, json_loads_dict(operation.result_json).interrupt, canceled);
+  }
+
+  // An RPC deadline or worker loss can follow the actual terminal event.
+  // Resolve the original target under its grant without sending another RPC
+  // or searching history while the command queue holds a write transaction.
+  settled_interrupt(args: Payload): Payload | null {
+    if (!args.operation_id && !args.turn_id) return null;
+    try {
+      const operation = this.operation_only_target(args);
+      const target = operation ? null : this.resolve_interrupt_target(args);
+      const row = operation ?? this.ctx.storage.get_tracked_turn(target!.turnId);
+      if (!row?.completed_at || !TURN_COMPLETION_OBSERVED_STATUSES.has(row.status)) return null;
+      const interrupt = operation ? json_loads_dict(row.result_json).interrupt : json_loads_dict(row.interrupt_json);
+      if (!interrupt?.requestedAt) return null;
+      if (row.status === "interrupted") interrupt.confirmedAt = row.completed_at;
+      return this.interrupt_receipt(row, args.operation_id ?? target?.operationId, interrupt);
+    } catch (error) {
+      if (error instanceof CodexMcpError) return null;
+      throw error;
+    }
+  }
+
+  private interrupt_receipt(row: Payload, operationId: string | null, interruptState?: Payload, canceled = false): Payload {
+    const pending = !OPERATION_TERMINAL_STATUSES.has(row.status);
     return {
-      ok: true, interrupted: operation.status === "interrupted", operationId: operation_id, threadId: operation.thread_id,
+      ok: true, interrupted: row.status === "interrupted", operationId, threadId: row.thread_id,
       requestAccepted: canceled || !!interruptState?.acknowledgedAt, interruptState,
-      terminalConfirmed: TURN_COMPLETION_OBSERVED_STATUSES.has(operation.status),
-      turnId: operation.turn_id, status: operation.status, pollRecommended: pending,
+      terminalConfirmed: TURN_COMPLETION_OBSERVED_STATUSES.has(row.status),
+      turnId: row.turn_id, status: row.status, pollRecommended: pending,
       nextRecommendedAction: pending ? "poll_operation_status" : "inspect_diagnostics", recommendedPollAfterSeconds: pending ? 2 : 0,
     };
   }
