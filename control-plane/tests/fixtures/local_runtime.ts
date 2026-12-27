@@ -19,7 +19,7 @@ function emit(payload: Payload) {
 
 async function codex(workspace: string) {
   let ids = { threadId: "", turnId: "" };
-  const { WORKER_SMOKE_QUESTION_RUN: ask, WORKER_SMOKE_STEER_RUN: steer } = process.env;
+  const { WORKER_SMOKE_QUESTION_RUN: ask, WORKER_SMOKE_STEER_RUN: steer, WORKER_SMOKE_CANCEL_RUN: cancel } = process.env;
   function item(item: Payload) { emit({ method: "item/completed", params: { ...ids, item } }); }
   function finish(text?: string) {
     if (text != null) item({ type: "agentMessage", text });
@@ -46,7 +46,7 @@ async function codex(workspace: string) {
       if (prompt === "ask" || (ask && prompt.includes("/" + ask + "/PROMPT.md"))) {
         emit({ id: "question", method: "item/tool/requestUserInput",
           params: { ...ids, questions: [{ id: "q", question: "Which file?" }] } });
-      } else if (prompt === "approve") {
+      } else if (prompt === "approve" || (cancel && prompt.includes("/" + cancel + "/PROMPT.md"))) {
         emit({ id: "approval", method: "item/commandExecution/requestApproval", params: ids });
       } else if (prompt === "hold" || (steer && prompt.includes("/" + steer + "/PROMPT.md"))) continue;
       else if (prompt === "empty") finish();
@@ -90,7 +90,8 @@ async function pi(path: string) {
       if (message === "handled") continue;
       const header = { type: "session", id: basename(path, ".jsonl"), cwd: process.cwd() };
       writeFileSync(path, JSON.stringify(header) + "\n");
-      if (message === "hold") continue;
+      const cancel = process.env.WORKER_SMOKE_CANCEL_RUN;
+      if (message === "hold" || (cancel && message.includes("/" + cancel + "-pi/PROMPT.md"))) continue;
       if (message !== "empty") emit({ type: "message_end", message: {
         role: "assistant", content: [{ type: "text", text: "Pi: " + message }],
         stopReason: message === "failed" ? "error" : "stop",

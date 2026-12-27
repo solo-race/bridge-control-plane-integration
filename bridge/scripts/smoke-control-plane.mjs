@@ -25,6 +25,7 @@ const configPath = join(home, "bridge.json");
 const workerCwd = join(home, "worker");
 const questionRun = "2026-12-16T120001Z-contract-question";
 const steerRun = "2026-12-16T120002Z-contract-steer";
+const cancelRun = "2026-12-16T120003Z-contract-cancel";
 const repos = ["approved", "exposed-only"].map(repo_id => ({
   repo_id, display_name: repo_id, root: join(home, repo_id), allow_non_git: true, writes: { enabled: true }
 }));
@@ -122,7 +123,10 @@ async function verifyWorker(queued, environment) {
   // CODEX_WORKSPACE_BRIDGE_CONFIG or a CODEX_MCP_STATE_DB override.
   const worker = spawn(process.execPath, [cli, "plane", "worker", "--config", "../bridge.json", "--interval-seconds", "0.25"], {
     cwd: workerCwd, detached: !windows, stdio: ["ignore", "ignore", "pipe"],
-    env: { ...environment, WORKER_SMOKE_REPO: repos[0].root, WORKER_SMOKE_QUESTION_RUN: questionRun, WORKER_SMOKE_STEER_RUN: steerRun }
+    env: {
+      ...environment, WORKER_SMOKE_REPO: repos[0].root, WORKER_SMOKE_QUESTION_RUN: questionRun,
+      WORKER_SMOKE_STEER_RUN: steerRun, WORKER_SMOKE_CANCEL_RUN: cancelRun
+    }
   });
   await once(worker, "spawn");
   const closed = once(worker, "close");
@@ -233,10 +237,50 @@ async function verifySteering(environment) {
       await adapter.close();
     }
     process.stdout.write("Verified separate Bridge steering reaches the runner's live Codex turn.\n");
+    await verifyCancellation(invoke, consumer, "codex_app_server");
+    await verifyCancellation(invoke, consumer, "pi_rpc");
   } finally {
     await consumer.close();
     delete process.env.CODEX_MCP_STATE_DB;
   }
+}
+
+async function verifyCancellation(invoke, consumer, runner) {
+  const pi = runner === "pi_rpc";
+  const ref = { repo_id: repos[0].repo_id, run_id: cancelRun + (pi ? "-pi" : "") };
+  const selection = { repoId: ref.repo_id, runId: ref.run_id };
+  invoke("repo_write_codex_task", {
+    ...ref, prompt: "Wait for the operator.", authorization_scope: ["README.md"],
+    runner: { mode: "queued", requested_runner: runner, ...(pi ? {} : { approval_policy: "on-request" }) }
+  });
+  await consumer.claim(selection);
+  const submitted = await consumer.submitClaimed(selection);
+  const awaitStatus = async (status) => {
+    const deadline = Date.now() + 30_000;
+    do {
+      const observed = await consumer.reconcileSubmission(selection);
+      assert.equal(observed.operation.operationId, submitted.operation.operationId);
+      if (observed.operation.status === status) return observed;
+      await delay(300);
+    } while (Date.now() < deadline);
+    assert.fail("Timed out waiting for " + status);
+  };
+  await awaitStatus(pi ? "running" : "waiting_for_approval");
+  const waiting = invoke("repo_agent_runs", ref).run;
+  assert.equal(waiting.control_plane.activity, pi ? "waiting_for_model" : "waiting_for_approval");
+  assert.equal(waiting.interaction, undefined);
+  assert.equal(invoke("repo_cancel_codex_task", ref).cancel_state, "requested");
+  await awaitStatus("interrupted");
+  const stopped = await consumer.pollSubmitted(selection);
+  assert.equal(stopped.status.status, "canceled");
+  const { run } = invoke("repo_agent_runs", ref);
+  assert.equal(run.status.execution.outcome, "canceled");
+  assert.equal(run.cancel.state, "acked");
+  assert.equal(run.cancel.interrupt_attempts, 1);
+  assert.equal(run.control_plane.reconciliationState.trustedTerminal, true);
+  assert.ok(run.control_plane.interruptState.confirmedAt);
+  assert.equal(invoke("repo_cancel_codex_task", ref).cancel_state, "already_terminal");
+  process.stdout.write(`Verified ${runner} Bridge cancellation during ${waiting.control_plane.activity} and Plane interrupt confirmation.\n`);
 }
 
 async function verifyQuestionRoundTrip(env) {
