@@ -10,6 +10,9 @@ let initialized = false;
 let questionId = "";
 let turnId = "";
 let lateReceipt: (() => void) | undefined;
+let lateProbe: (() => void) | undefined;
+let prompt = "";
+let cwd = "";
 function emit(data: Payload) {
   process.stdout.write(JSON.stringify(data) + "\n");
 }
@@ -64,9 +67,12 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     case "thread/start": reply({ thread: { id: "thread" }, params }); break;
     case "release/receipt": lateReceipt?.(); reply(); break;
+    case "release/probe": lateProbe?.(); reply(); break;
+    case "finish": finish("late completion"); reply(); break;
     case "turn/start": {
       turnId = "turn-" + id;
-      const prompt = params.input[0].text;
+      prompt = params.input[0].text;
+      cwd = params.cwd;
       const turn = { id: turnId };
       if (prompt === "hold start receipt") {
         lateReceipt = () => {
@@ -79,6 +85,9 @@ for await (const line of createInterface({ input: process.stdin })) {
         // The app-server can die while a tool still owns its output pipe.
         spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { stdio: ["ignore", "inherit", "ignore"] }).unref();
         reply({ turn, params });
+      } else if (prompt === "render" || prompt === "background") {
+        event("item/started", { item: { id: "render", type: "commandExecution", background: prompt === "background" } });
+        reply({ turn });
       } else if (prompt === "immediate") {
         // Adjacent frames can arrive together, before register_turn.
         finish("already done");
@@ -101,9 +110,30 @@ for await (const line of createInterface({ input: process.stdin })) {
         finish(params.input[0].text);
       }
       break;
-    case "thread/read": reply({ thread: { id: "thread", turns: [
-      { id: "snapshot", status: "completed", items: [{ type: "agentMessage", text: "restored" }] },
-    ] } }); break;
+    case "thread/read": {
+      if (!params.includeTurns) {
+        reply({ thread: { id: "thread", turns: [
+          { id: "snapshot", status: "completed", items: [{ type: "agentMessage", text: "restored" }] },
+        ] } });
+        break;
+      }
+      assert.deepEqual(params, { threadId: "thread", includeTurns: true });
+      if (prompt === "unsupported") { emit({ id, error: { message: "not supported" } }); break; }
+      const completed = { id: turnId, status: "completed", items: [{ type: "agentMessage", text: "restored answer" }] };
+      const turns: Payload[] = [{ id: "other", status: "completed", items: [{ type: "agentMessage", text: "private history" }] }];
+      const thread = { id: prompt === "foreign thread" ? "other" : "thread", cwd: prompt === "foreign cwd" ? "/" : cwd, turns };
+      if (prompt === "late probe") {
+        lateProbe = () => { turns.push(completed); reply({ thread }); reply({ thread }); };
+        break;
+      }
+      if (prompt === "out of order") event("item/started", { item: { type: "commandExecution" } });
+      if (["render", "background", "ask", "approve"].includes(prompt)) turns.push({ id: turnId, status: "inProgress" });
+      else if (prompt === "unrecognized") turns.push({ ...completed, status: "unknownFutureState" });
+      else if (prompt === "idle") turns.push({ ...completed, status: { type: "idle" } });
+      else if (prompt !== "missing") turns.push(completed);
+      reply({ thread });
+      break;
+    }
     case "custom": emit({ id: "unknown", method: "other", params: {} }); break;
     case "slow": setTimeout(() => reply({ params }), 60); break;
     case "thread/goal/clear": reply(true); break;

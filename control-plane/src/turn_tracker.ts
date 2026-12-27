@@ -414,16 +414,21 @@ export class TurnTracker {
     else if (ACTIVE_STATUSES.has(status)) this.active.set(thread_id, turn_id);
   }
 
-  record_thread_snapshot(payload: unknown, { received_at = now_iso(), method = "thread_snapshot" } = {}): void {
-    if (!isObject(payload)) return;
+  record_thread_snapshot(payload: unknown, { received_at = now_iso(), method = "thread_snapshot" } = {}): boolean {
+    if (!isObject(payload)) return false;
     const thread = isObject(payload.thread) ? payload.thread : payload;
     const thread_id = String(thread.id || thread.threadId || "");
-    if (!thread_id || !Array.isArray(thread.turns)) return;
+    if (!thread_id || !Array.isArray(thread.turns)) return false;
+    let recorded = false;
     for (const raw of thread.turns) {
       if (!isObject(raw)) continue;
       const turn_id = String(raw.id || raw.turnId || "");
       if (!turn_id || !item_matches(raw, thread_id, turn_id)) continue;
       let status = normalize_status(raw.status);
+      // A generic idle indication alone does not settle an attempt. Older
+      // snapshots can carry that alias alongside an actual completion time.
+      if (method === "thread/read" && status === "completed" && raw.status !== "completed"
+        && raw.status?.type !== "completed" && !ms_to_iso(raw.completedAt)) continue;
       if (status === "completed" && raw.error) status = "failed";
       const terminal = COMPLETION_OBSERVED_STATUSES.has(status);
       if (!terminal && !ACTIVE_STATUSES.has(status)) continue;
@@ -446,7 +451,9 @@ export class TurnTracker {
       this.storage.upsert_tracked_turn(row);
       this.mirror_turn_status(row);
       if (terminal) this.finish(turn_id, thread_id);
+      recorded = true;
     }
+    return recorded;
   }
 
   // Snapshots and terminal notifications can be the only copy of an item.

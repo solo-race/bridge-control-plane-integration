@@ -1,10 +1,13 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { isObject, json_loads_dict, now_iso, VERSION, type Payload } from "./common.js";
-import { WINDOWS_CMD, type ServerConfig } from "./config.js";
+import { ProjectChatCatalog } from "./catalog.js";
+import { isObject, json_loads_dict, now_iso, parse_iso, VERSION, type Payload } from "./common.js";
+import { is_allowed_path, normcase, WINDOWS_CMD, type ServerConfig } from "./config.js";
 import { app_server_busy, app_server_unavailable, CodexMcpError, send_failed, timeout } from "./errors.js";
+import { execution_json, PROBE_AFTER_MS, PROBE_TIMEOUT_MS } from "./execution_observation.js";
 import { is_supported_interaction_method, PendingInteractionManager, redact_response_for_storage } from "./pending_interactions.js";
+import { TURN_ACTIVE_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
 import { TurnTracker, type RegisterTurn } from "./turn_tracker.js";
 
@@ -44,6 +47,8 @@ export class CodexAppServerClient {
   initialize_result: Payload | null = null;
   private request_id = 0;
   private readonly pending = new Map<number, PromiseWithResolvers<unknown>>();
+  private readonly probes = new Map<number, Payload>();
+  private monitor?: NodeJS.Timeout;
   private readonly recent_events: Payload[] = [];
   private starting: Promise<void> | null = null;
   private stopping: Promise<void> | null = null;
@@ -51,7 +56,8 @@ export class CodexAppServerClient {
   private last_exit: Payload | null = null;
   private disconnected_generation = -1;
 
-  constructor(readonly config: ServerConfig, readonly storage: McpStorage) {
+  constructor(readonly config: ServerConfig, readonly storage: McpStorage,
+    private readonly catalog = new ProjectChatCatalog(config, storage)) {
     this.tracker = new TurnTracker(storage, config, () => this.process ? this.process_generation : null);
     this.interactions = new PendingInteractionManager(storage);
   }
@@ -141,6 +147,10 @@ export class CodexAppServerClient {
       if (this.process !== child || !this.running) throw app_server_unavailable("Codex app-server closed during initialization.");
       this.initialize_result = as_object(result);
       await this.notify("initialized", {});
+      if (this.running && ["inline", "worker"].includes(this.config.execution_mode)) {
+        this.monitor = setInterval(() => this.best_effort("turn observation", () => this.observe_quiet_turns()), PROBE_TIMEOUT_MS);
+        this.monitor.unref();
+      }
     } catch (error) {
       if (this.process === child) await this.stop();
       throw error;
@@ -153,6 +163,8 @@ export class CodexAppServerClient {
   }
 
   private disconnect_requests(reason: string): void {
+    clearInterval(this.monitor);
+    this.probes.clear();
     this.disconnected_generation = this.process_generation;
     this.last_error = reason;
     for (const future of this.pending.values()) future.reject(app_server_unavailable(reason));
@@ -298,6 +310,69 @@ export class CodexAppServerClient {
     ));
   }
 
+  private may_observe(turn: Payload): boolean {
+    if (!turn.request_id || !turn.project_path || turn.process_generation !== this.process_generation) return false;
+    if (this.config.bound_projects === null) return is_allowed_path(turn.project_path, this.config.allowed_roots);
+    try {
+      this.catalog.require_recorded_project(turn.project_id, turn.project_path);
+      return true;
+    } catch { return false; }
+  }
+
+  // Probe only accepted turns on this exact live handle. Never call request()
+  // here: it starts a replacement server if the original is no longer running.
+  private observe_quiet_turns(): void {
+    if (!this.running) return;
+    const active = this.tracker.running_turns(this.process_generation);
+    for (const [id, probe] of this.probes) {
+      if (!this.pending.has(id) && !active.some(t => t.turn_id === probe.turn_id && t.execution_json === probe.execution_json)) {
+        this.probes.delete(id);
+      }
+    }
+    for (const turn of active) {
+      if (this.pending.size >= this.config.max_app_server_pending_requests) break;
+      const observed = json_loads_dict(turn.execution_json);
+      if (observed.reason && observed.reason !== "unrecognized_turn_status") continue;
+      if (Date.now() - (parse_iso(observed.lastObservedAt) ?? 0) < PROBE_AFTER_MS
+        || [...this.probes.values()].some(p => p.turn_id === turn.turn_id) || !this.may_observe(turn)) continue;
+      const params = { threadId: turn.thread_id, includeTurns: true };
+      void this.rpc("thread/read", params, PROBE_TIMEOUT_MS / 1000, id => this.probes.set(id, turn)).catch(error => {
+        if (!this.running || turn.process_generation !== this.process_generation) return;
+        const reason = error instanceof CodexMcpError && error.code === "CODEX_TIMEOUT" ? "turn_probe_timeout" : "turn_probe_failed";
+        this.best_effort("turn observation failure", () => this.record_probe(turn, null, reason));
+      });
+    }
+  }
+
+  private record_probe(target: Payload, result: unknown, reason: string): void {
+    this.storage.transaction(() => {
+      const turn = this.storage.get_tracked_turn(target.turn_id);
+      // A matching event since dispatch supersedes this potentially old read.
+      if (!turn || turn.process_generation !== target.process_generation || turn.thread_id !== target.thread_id || turn.request_id !== target.request_id
+        || turn.project_id !== target.project_id || turn.project_path !== target.project_path
+        || turn.execution_json !== target.execution_json || !TURN_ACTIVE_STATUSES.has(turn.status) || !this.may_observe(turn)) return;
+      const at = now_iso();
+      const thread = isObject(result) && result.thread;
+      if (isObject(thread) && thread.id === turn.thread_id && Array.isArray(thread.turns)
+        && (thread.cwd == null || typeof thread.cwd === "string" && normcase(thread.cwd) === normcase(turn.project_path))) {
+        const turns = thread.turns.filter((t: unknown) => isObject(t) && t.id === turn.turn_id);
+        if (turns.length === 1) {
+          if (this.tracker.record_thread_snapshot({ id: turn.thread_id, turns }, { received_at: at, method: "thread/read" })) return;
+          reason = "turn_state_unverified";
+        }
+      }
+      // Stop polling on inconclusive evidence. Keep the request association
+      // after timeout so a late reply or a new event can still recover it.
+      target.execution_json = execution_json(turn, {
+        kind: "unknown", reason, connection: reason === "turn_probe_timeout" ? "unresponsive" :
+          reason === "turn_probe_failed" ? "unknown" : "connected",
+      }, at);
+      this.storage.update_tracked_turn_status(turn.turn_id, {
+        status: turn.status, updated_at: turn.updated_at, execution_json: target.execution_json,
+      });
+    });
+  }
+
   private receive(child: Child, line: string): void {
     let payload: unknown;
     try { payload = JSON.parse(line); } catch { return; }
@@ -320,6 +395,17 @@ export class CodexAppServerClient {
       }
     } else {
       const future = this.pending.get(payload.id);
+      const probe = this.probes.get(payload.id);
+      if (probe) {
+        this.probes.delete(payload.id);
+        this.pending.delete(payload.id);
+        future?.resolve(null);
+        this.best_effort("turn observation reply", () => {
+          if ("error" in payload) this.record_probe(probe, null, "turn_probe_rejected");
+          else this.record_probe(probe, payload.result, "turn_not_in_snapshot");
+        });
+        return; // Never import or journal the rest of a thread's history.
+      }
       if (future) {
         // A matched RPC error is a refusal, unlike a timeout or lost pipe:
         // the caller has a definite answer about this request.
@@ -331,6 +417,7 @@ export class CodexAppServerClient {
         }
       } else if (Number.isSafeInteger(payload.id)) {
         this.best_effort("late turn receipt", () => this.late_turn_receipt(payload, received_at));
+        if (payload.result?.thread?.turns) return; // Duplicate or superseded read.
       }
     }
     this.audit("inbound", payload, received_at);
