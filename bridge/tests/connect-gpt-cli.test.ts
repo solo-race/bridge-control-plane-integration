@@ -464,7 +464,10 @@ describe("connect-gpt config CLI", () => {
     expect(passing.stdout).toContain("PASS 1 repo(s) validated.");
   });
 
-  test("check warns when ship-like local operations omit validation", async () => {
+  test.each([
+    { label: "omit validation", settings: {}, warning: "operations.validation_enabled omitted" },
+    { label: "opt out", settings: { validation_enabled: false }, warning: "explicitly disables validation for ship-like local operations" }
+  ])("check warns when ship-like local operations $label", async ({ settings, warning }) => {
     const sandbox = await mkdtemp(join(tmpdir(), "connect-gpt-cli-"));
     const configPath = join(sandbox, "config.local.json");
     const repoRoot = join(sandbox, "repo");
@@ -479,7 +482,8 @@ describe("connect-gpt config CLI", () => {
             enabled: true,
             git_stage_enabled: true,
             git_commit_enabled: true,
-            cleanup_enabled: true
+            cleanup_enabled: true,
+            ...settings
           }
         }
       ],
@@ -491,7 +495,8 @@ describe("connect-gpt config CLI", () => {
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("PASS 1 repo(s) validated.");
     expect(result.stdout).toContain("WARN [VALIDATION_NOT_ENABLED]");
-    expect(result.stdout).toContain("operations.validation_enabled");
+    expect(result.stdout).toContain(warning);
+    expect(result.stdout).not.toContain("SHIP_VALIDATION_TEST_PATHS_NOT_CONFIGURED");
   });
 
   test("check warns when ship-like focused validation paths are not configured", async () => {

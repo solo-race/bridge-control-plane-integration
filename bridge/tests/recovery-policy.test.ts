@@ -26,6 +26,9 @@ describe("bounded recovery policy", () => {
     // Zero recorded failures is the first step, and a count that is not a
     // number backs off maximally instead of scheduling an eager retry.
     expect(nextAttemptDelayMs(0)).toBe(2_000);
+    expect(nextAttemptDelayMs(-2)).toBe(2_000);
+    expect(nextAttemptDelayMs(2.9)).toBe(4_000);
+    expect(nextAttemptDelayMs(Number.MAX_SAFE_INTEGER)).toBe(60_000);
     expect(nextAttemptDelayMs(Number.NaN)).toBe(60_000);
     expect(nextAttemptDelayMs(Number.POSITIVE_INFINITY)).toBe(60_000);
   });

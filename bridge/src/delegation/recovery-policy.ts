@@ -156,10 +156,7 @@ export function nextAttemptDelayMs(attempts: number): number {
   // A count that is not a number cannot describe an episode: it backs off
   // maximally instead of scheduling an eager retry.
   if (!Number.isFinite(attempts)) return RECOVERY_BACKOFF_CAP_MS;
-  if (attempts < 1) return RECOVERY_BACKOFF_BASE_MS;
-  // The cap dominates well before this exponent, so clamping it keeps the
-  // exponentiation in exact integer range for any recorded count.
-  const exponent = Math.min(Math.trunc(attempts) - 1, 32);
+  const exponent = Math.max(0, Math.trunc(attempts) - 1);
   return Math.min(RECOVERY_BACKOFF_BASE_MS * 2 ** exponent, RECOVERY_BACKOFF_CAP_MS);
 }
 
@@ -172,14 +169,13 @@ export function advanceRecoveryEpisode(
   record: RecoveryEpisodeRecord,
   options: { now: Date; code: string }
 ): RecoveryEpisodeStep {
-  const recorded = Number.isFinite(record.recovery_attempts) ? Math.max(0, Math.trunc(record.recovery_attempts)) : 0;
-  const attempts = recorded + 1;
+  const attempts = record.recovery_attempts + 1;
   const nowMs = options.now.getTime();
   return {
     recovery_attempts: attempts,
     recovery_deadline_at: record.recovery_deadline_at ?? new Date(nowMs + RECOVERY_WINDOW_MS).toISOString(),
     recovery_next_attempt_at: new Date(nowMs + nextAttemptDelayMs(attempts)).toISOString(),
-    recovery_last_code: options.code.length > MAX_CODE_LENGTH ? options.code.slice(0, MAX_CODE_LENGTH) : options.code
+    recovery_last_code: options.code.slice(0, MAX_CODE_LENGTH)
   };
 }
 
