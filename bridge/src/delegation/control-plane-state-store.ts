@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { z, ZodError } from "zod";
 import {
   AgentRunnerControlPlaneStateSchema,
+  formatClientRequestId,
+  type AgentRunnerControlPlaneProjection,
   type AgentRunnerControlPlaneState
 } from "./artifact-contracts.js";
-import type { AgentRunnerControlPlaneProjection } from "./artifact-contracts.js";
 import { removeClaimedMarker } from "./marker.js";
 import { assertSafeRunDirectory, createExclusiveRunJson, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 import { runPaths } from "../services/codex-run-paths.js";
@@ -35,54 +37,23 @@ type ControlPlaneUpdateMutexHandle = {
   marker: ControlPlaneUpdateMutex;
 };
 
-type ControlPlaneMutableFields = Pick<
-  AgentRunnerControlPlaneState,
-  "operation_id" | "project_id" | "pi_cwd_submission" | "last_external_status" | "observation" | "projection" | "resume_thread_id" | "thread_name"
->;
+type RunIdentity = Pick<AgentRunnerControlPlaneState, "repo_id" | "run_id">;
+type ControlPlaneStatePatch = Partial<Omit<AgentRunnerControlPlaneState, keyof RunIdentity | "observation_revision">>;
+type ControlPlaneStateUpdateInput = RunIdentity & ControlPlaneStatePatch;
+type ControlPlaneStateCreateInput = ControlPlaneStateUpdateInput & Pick<AgentRunnerControlPlaneState, "provider">;
+type SubmissionBinding = ControlPlaneStatePatch & { operation_id: string; project_id: string };
+type UpdateArgs<Patch = ControlPlaneStatePatch> =
+  | [input: RunIdentity & Patch]
+  | [repoId: string, runId: string, patch: Patch];
 
-type ControlPlaneStateCreateInput = Partial<ControlPlaneMutableFields> & {
-  repo_id: string;
-  run_id: string;
-  schema_version?: 1;
-  provider: AgentRunnerControlPlaneState["provider"];
-  client_request_id?: string;
-  operation_type?: AgentRunnerControlPlaneState["operation_type"];
-  resume_from_run_id?: string;
-  created_at?: string;
-  updated_at?: string;
-};
-
-type ControlPlaneStateUpdateInput = Partial<ControlPlaneMutableFields> & {
-  repo_id: string;
-  run_id: string;
-  provider?: AgentRunnerControlPlaneState["provider"];
-  client_request_id?: string;
-  operation_type?: AgentRunnerControlPlaneState["operation_type"];
-  resume_from_run_id?: string;
-  schema_version?: 1;
-  created_at?: string;
-  updated_at?: string;
-};
-
-type ControlPlaneStatePatch = Partial<ControlPlaneMutableFields> & {
-  provider?: AgentRunnerControlPlaneState["provider"];
-  client_request_id?: string;
-  operation_type?: AgentRunnerControlPlaneState["operation_type"];
-  resume_from_run_id?: string;
-  schema_version?: 1;
-  created_at?: string;
-  updated_at?: string;
-};
-
-type ControlPlaneStateSubmissionBindingPatch = ControlPlaneStatePatch & {
-  operation_id: string;
-  project_id: string;
-};
-
-type ControlPlaneStateSubmissionBindingInput = ControlPlaneStateUpdateInput & {
-  operation_id: string;
-  project_id: string;
-};
+function updateInput(args: UpdateArgs): ControlPlaneStateUpdateInput {
+  if (args.length === 1) return args[0];
+  const [repo_id, run_id, patch] = args;
+  if ("repo_id" in patch || "run_id" in patch) {
+    throw invalidState("Control-plane patch cannot override the selected run.");
+  }
+  return { ...patch, repo_id, run_id };
+}
 
 type ControlPlaneStateStoreOptions = {
   now?: () => Date;
@@ -126,33 +97,8 @@ export class ControlPlaneStateStore {
    * Update only mutable binding observations. Immutable identity fields are
    * checked when supplied and are always taken from the persisted state.
    */
-  async update(input: ControlPlaneStateUpdateInput): Promise<AgentRunnerControlPlaneState>;
-  async update(repoId: string, runId: string, patch: ControlPlaneStatePatch): Promise<AgentRunnerControlPlaneState>;
-  async update(
-    inputOrRepoId: ControlPlaneStateUpdateInput | string,
-    runId?: string,
-    patch?: ControlPlaneStatePatch
-  ): Promise<AgentRunnerControlPlaneState> {
-    const input: ControlPlaneStateUpdateInput = typeof inputOrRepoId === "string"
-      ? { repo_id: inputOrRepoId, run_id: runId as string, ...(patch ?? {}) }
-      : inputOrRepoId;
-    validateUpdateInput(input);
-    return this.withUpdateMutex(input.run_id, async () => {
-      const current = await this.read(input.repo_id, input.run_id);
-      if (current === undefined) {
-        throw stateNotFound(input.run_id);
-      }
-      assertUpdateIdentity(input, current);
-      const next = AgentRunnerControlPlaneStateSchema.parse({
-        ...current,
-        ...pickMutableFields(input, current),
-        updated_at: nextTimestamp(current.updated_at, clockDate(this.now))
-      });
-      assertMonotonicBinding(current, next);
-      assertSerializedSize(next);
-      await writeSafeRunJson(this.root, runPaths(next.run_id).control_plane_path, next);
-      return next;
-    });
+  async update(...args: UpdateArgs): Promise<AgentRunnerControlPlaneState> {
+    return this.mutate(updateInput(args), assertMonotonicBinding);
   }
 
   /**
@@ -161,41 +107,12 @@ export class ControlPlaneStateStore {
    * a legacy provisional project identity may be replaced only while no
    * operation or external status has been durably bound yet.
    */
-  async bindSubmission(input: ControlPlaneStateSubmissionBindingInput): Promise<AgentRunnerControlPlaneState>;
-  async bindSubmission(
-    repoId: string,
-    runId: string,
-    patch: ControlPlaneStateSubmissionBindingPatch
-  ): Promise<AgentRunnerControlPlaneState>;
-  async bindSubmission(
-    inputOrRepoId: ControlPlaneStateSubmissionBindingInput | string,
-    runId?: string,
-    patch?: ControlPlaneStateSubmissionBindingPatch
-  ): Promise<AgentRunnerControlPlaneState> {
-    const input: ControlPlaneStateUpdateInput = typeof inputOrRepoId === "string"
-      ? { repo_id: inputOrRepoId, run_id: runId as string, ...(patch ?? {}) }
-      : inputOrRepoId;
-    validateUpdateInput(input);
-    if (input.operation_id === undefined || input.operation_id === null
-      || input.project_id === undefined || input.project_id === null) {
+  async bindSubmission(...args: UpdateArgs<SubmissionBinding>): Promise<AgentRunnerControlPlaneState> {
+    const input = updateInput(args);
+    if (input.operation_id == null || input.project_id == null) {
       throw invalidState("Control-plane submission binding requires concrete operation and project identities.");
     }
-    return this.withUpdateMutex(input.run_id, async () => {
-      const current = await this.read(input.repo_id, input.run_id);
-      if (current === undefined) {
-        throw stateNotFound(input.run_id);
-      }
-      assertUpdateIdentity(input, current);
-      const next = AgentRunnerControlPlaneStateSchema.parse({
-        ...current,
-        ...pickMutableFields(input, current),
-        updated_at: nextTimestamp(current.updated_at, clockDate(this.now))
-      });
-      assertSubmissionBindingTransition(current, next);
-      assertSerializedSize(next);
-      await writeSafeRunJson(this.root, runPaths(next.run_id).control_plane_path, next);
-      return next;
-    });
+    return this.mutate(input, assertSubmissionBindingTransition);
   }
 
   /** Create on first write, otherwise apply an identity-bound update. */
@@ -208,29 +125,21 @@ export class ControlPlaneStateStore {
   }
 
   private makeInitialState(input: ControlPlaneStateCreateInput): AgentRunnerControlPlaneState {
-    validateCreateInput(input);
-    const expectedClientRequestId = clientRequestId(input.repo_id, input.run_id);
+    validateStateInput(input);
     const createdAt = input.created_at ?? input.updated_at ?? clockDate(this.now).toISOString();
     const updatedAt = input.updated_at ?? createdAt;
     if (createdAt !== updatedAt) {
       throw invalidState("Control-plane state created_at and updated_at must match.");
     }
     const state = AgentRunnerControlPlaneStateSchema.parse({
+      ...input,
       schema_version: 1,
-      repo_id: input.repo_id,
-      run_id: input.run_id,
-      provider: input.provider,
-      client_request_id: input.client_request_id ?? expectedClientRequestId,
+      client_request_id: input.client_request_id ?? formatClientRequestId(input.repo_id, input.run_id),
       operation_type: input.operation_type ?? (input.resume_from_run_id === undefined ? "start_chat" : "send_message"),
-      ...(input.resume_from_run_id === undefined ? {} : { resume_from_run_id: input.resume_from_run_id }),
-      ...(input.resume_thread_id === undefined ? {} : { resume_thread_id: input.resume_thread_id }),
-      ...(input.thread_name === undefined ? {} : { thread_name: input.thread_name }),
       operation_id: input.operation_id ?? null,
       project_id: input.project_id ?? null,
-      ...(input.pi_cwd_submission ? { pi_cwd_submission: true } : {}),
       last_external_status: input.last_external_status ?? null,
-      ...(input.observation === undefined ? {} : { observation: input.observation, observation_revision: 1 }),
-      ...(input.projection === undefined ? {} : { projection: input.projection }),
+      ...(input.observation === undefined ? {} : { observation_revision: 1 }),
       created_at: createdAt,
       updated_at: updatedAt
     });
@@ -238,12 +147,28 @@ export class ControlPlaneStateStore {
     return state;
   }
 
-  private async withUpdateMutex<T>(runId: string, operation: () => Promise<T>): Promise<T> {
-    const paths = runPaths(runId);
+  private async mutate(
+    input: ControlPlaneStateUpdateInput,
+    assertTransition: (current: AgentRunnerControlPlaneState, next: AgentRunnerControlPlaneState) => void
+  ): Promise<AgentRunnerControlPlaneState> {
+    validateStateInput(input);
+    const paths = runPaths(input.run_id);
     await assertSafeRunDirectory(this.root, paths.run_dir);
-    const handle = await acquireControlPlaneUpdateMutex(this.root, runId, this.now);
+    const handle = await acquireControlPlaneUpdateMutex(this.root, input.run_id, this.now);
     try {
-      return await operation();
+      const current = await this.read(input.repo_id, input.run_id);
+      if (current === undefined) throw stateNotFound(input.run_id);
+      assertUpdateIdentity(input, current);
+      const next = AgentRunnerControlPlaneStateSchema.parse({
+        ...current,
+        ...pickMutableFields(input, current),
+        updated_at: nextTimestamp(current.updated_at, clockDate(this.now))
+      });
+      assertTransition(current, next);
+      assertThreadAndProjectionBindings(current, next);
+      assertSerializedSize(next);
+      await writeSafeRunJson(this.root, paths.control_plane_path, next);
+      return next;
     } finally {
       await removeClaimedMarker(this.root, handle.relative_path, handle.marker,
         (path) => readControlPlaneUpdateMutex(this.root, path));
@@ -279,13 +204,13 @@ async function acquireControlPlaneUpdateMutex(
 
 function newControlPlaneUpdateMutex(now: () => Date): ControlPlaneUpdateMutex {
   const timestamp = clockDate(now).toISOString();
-  return ControlPlaneUpdateMutexSchema.parse({
+  return {
     schema_version: 1,
     owner_id: randomUUID(),
     lease_token: randomUUID(),
     created_at: timestamp,
     updated_at: timestamp
-  });
+  };
 }
 
 async function readControlPlaneUpdateMutex(
@@ -325,13 +250,15 @@ function parseState(raw: string, path: string): AgentRunnerControlPlaneState {
 }
 
 function validateRepoId(repoId: string): void {
-  if (typeof repoId !== "string" || repoId.length < 1 || repoId.length > 200 || /[\0\r\n]/.test(repoId)) {
+  if (!AgentRunnerControlPlaneStateSchema.shape.repo_id.safeParse(repoId).success) {
     throw invalidState("Invalid control-plane repository identity.");
   }
 }
 
-function validateCreateInput(input: ControlPlaneStateCreateInput): void {
-  assertKnownFields(input, CREATE_FIELDS);
+function validateStateInput(input: ControlPlaneStateUpdateInput): void {
+  for (const key of Object.keys(input)) {
+    if (!STATE_FIELDS.has(key)) throw invalidState("Runner control-plane state contains an unsupported field.");
+  }
   validateRepoId(input.repo_id);
   if (input.schema_version !== undefined && input.schema_version !== 1) {
     throw invalidState("Control-plane schema version is immutable.");
@@ -341,26 +268,13 @@ function validateCreateInput(input: ControlPlaneStateCreateInput): void {
   }
 }
 
-function validateUpdateInput(input: ControlPlaneStateUpdateInput): void {
-  assertKnownFields(input, UPDATE_FIELDS);
-  validateRepoId(input.repo_id);
-  if (input.schema_version !== undefined && input.schema_version !== 1) {
-    throw invalidState("Control-plane schema version is immutable.");
-  }
-}
-
 function assertStateIdentity(
   state: AgentRunnerControlPlaneState,
   repoId: string,
   runId: string,
   path: string
 ): void {
-  const expectedClientRequestId = clientRequestId(repoId, runId);
-  if (
-    state.repo_id !== repoId
-    || state.run_id !== runId
-    || state.client_request_id !== expectedClientRequestId
-  ) {
+  if (state.repo_id !== repoId || state.run_id !== runId) {
     throw invalidState("Runner control-plane state identity does not match the selected run.", path);
   }
 }
@@ -369,7 +283,6 @@ function assertUpdateIdentity(
   input: ControlPlaneStateUpdateInput,
   current: AgentRunnerControlPlaneState
 ): void {
-  const expectedClientRequestId = clientRequestId(input.repo_id, input.run_id);
   if (
     input.provider !== undefined && input.provider !== current.provider
     || input.client_request_id !== undefined && input.client_request_id !== current.client_request_id
@@ -379,37 +292,24 @@ function assertUpdateIdentity(
   ) {
     throw invalidState("Runner control-plane immutable identity cannot change.");
   }
-  if (current.client_request_id !== expectedClientRequestId) {
-    throw invalidState("Runner control-plane client request identity is invalid.");
-  }
 }
 
 function assertMonotonicBinding(
   current: AgentRunnerControlPlaneState,
   next: AgentRunnerControlPlaneState
 ): void {
-  if (!isMonotonicNullableBinding(current.operation_id, next.operation_id)) {
+  if (current.operation_id !== null && next.operation_id !== current.operation_id) {
     throw invalidState("Control-plane operation_id cannot be cleared or changed.");
   }
-  if (!isMonotonicNullableBinding(current.project_id, next.project_id)) {
+  if (current.project_id !== null && next.project_id !== current.project_id) {
     throw invalidState("Control-plane project_id cannot be cleared or changed.");
   }
-  assertThreadAndProjectionBindings(current, next);
 }
 
-function assertSubmissionBindingTransition(
-  current: AgentRunnerControlPlaneState,
-  next: AgentRunnerControlPlaneState
-): void {
-  if (
-    current.operation_id !== null
-    || current.last_external_status !== null
-    || next.operation_id === null
-    || next.project_id === null
-  ) {
+function assertSubmissionBindingTransition(current: AgentRunnerControlPlaneState): void {
+  if (current.operation_id !== null || current.last_external_status !== null) {
     throw invalidState("Control-plane submission binding is not an exact unbound-to-bound transition.");
   }
-  assertThreadAndProjectionBindings(current, next);
 }
 
 function assertThreadAndProjectionBindings(
@@ -427,33 +327,15 @@ function assertThreadAndProjectionBindings(
   }
 }
 
-function isMonotonicNullableBinding(previous: string | null, next: string | null): boolean {
-  return previous === null ? true : next === previous;
-}
-
 function isMonotonicProjection(
   previous: AgentRunnerControlPlaneProjection | undefined,
   next: AgentRunnerControlPlaneProjection | undefined
 ): boolean {
   if (previous === undefined) return true;
   if (next === undefined) return false;
-  if (sameProjection(previous, next)) return true;
+  if (isDeepStrictEqual(previous, next)) return true;
   return next.operation_id === previous.operation_id
     && next.turn_index > previous.turn_index;
-}
-
-function sameProjection(
-  previous: AgentRunnerControlPlaneProjection,
-  next: AgentRunnerControlPlaneProjection
-): boolean {
-  return previous.operation_id === next.operation_id
-    && previous.thread_id === next.thread_id
-    && previous.turn_id === next.turn_id
-    && previous.interaction_id === next.interaction_id
-    && previous.interaction_type === next.interaction_type
-    && previous.turn_index === next.turn_index
-    && previous.created_at === next.created_at
-    && JSON.stringify(previous.questions) === JSON.stringify(next.questions);
 }
 
 function pickMutableFields(input: ControlPlaneStateUpdateInput, current: AgentRunnerControlPlaneState) {
@@ -472,11 +354,7 @@ function pickMutableFields(input: ControlPlaneStateUpdateInput, current: AgentRu
   };
 }
 
-function clientRequestId(repoId: string, runId: string): string {
-  return `gpt-repo:${repoId}:${runId}`;
-}
-
-const CREATE_FIELDS = new Set([
+const STATE_FIELDS = new Set([
   "schema_version",
   "repo_id",
   "run_id",
@@ -495,34 +373,6 @@ const CREATE_FIELDS = new Set([
   "created_at",
   "updated_at"
 ]);
-
-const UPDATE_FIELDS = new Set([
-  "schema_version",
-  "repo_id",
-  "run_id",
-  "provider",
-  "client_request_id",
-  "operation_type",
-  "resume_from_run_id",
-  "resume_thread_id",
-  "thread_name",
-  "operation_id",
-  "project_id",
-  "pi_cwd_submission",
-  "last_external_status",
-  "observation",
-  "projection",
-  "created_at",
-  "updated_at"
-]);
-
-function assertKnownFields(input: object, allowed: ReadonlySet<string>): void {
-  for (const key of Object.keys(input)) {
-    if (!allowed.has(key)) {
-      throw invalidState("Runner control-plane state contains an unsupported field.");
-    }
-  }
-}
 
 function assertSerializedSize(value: AgentRunnerControlPlaneState): void {
   if (Buffer.byteLength(`${JSON.stringify(value, null, 2)}\n`, "utf8") > MAX_CONTROL_PLANE_STATE_BYTES) {

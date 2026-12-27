@@ -264,14 +264,30 @@ describe("ControlPlaneStateStore", () => {
     const path = statePath(fixture.root, RUN_ID);
     const valid = await readState(path);
     for (const override of [
-      { repo_id: "other-repo" },
-      { run_id: OTHER_RUN_ID },
+      { repo_id: "other-repo", client_request_id: `gpt-repo:other-repo:${RUN_ID}` },
+      { client_request_id: "wrong-request" },
+      { run_id: OTHER_RUN_ID, client_request_id: `gpt-repo:${REPO_ID}:${OTHER_RUN_ID}` },
       { provider: "codex_sdk" },
       { operation_type: "send_message" }
     ]) {
       await writeFile(path, JSON.stringify({ ...valid, ...override }), "utf8");
       await expect(store.read(REPO_ID, RUN_ID)).rejects.toBeDefined();
     }
+  });
+
+  test("a positional patch cannot redirect the selected run or set a server-managed revision", async () => {
+    const { root } = await createFixture();
+    const store = createStore(root, fakeClock());
+    const initial = await store.create(baseInput());
+    const patch = { run_id: RUN_ID, operation_id: "operation-a", project_id: "project-a" };
+
+    await expect(store.update(REPO_ID, OTHER_RUN_ID, patch)).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
+    await expect(store.bindSubmission(REPO_ID, OTHER_RUN_ID, patch)).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
+    const unsupported = { ...baseInput(), observation_revision: 1 };
+    await expect(store.update(unsupported)).rejects.toMatchObject({
+      code: "AGENT_RUN_ARTIFACT_INVALID"
+    });
+    expect(await store.read(REPO_ID, RUN_ID)).toEqual(initial);
   });
 
   test("fails closed on malformed and oversized artifacts", async () => {

@@ -1,5 +1,10 @@
 import { describe, expect, test } from "vitest";
-import { ControlPlaneOperationResponseSchema, controlPlaneObservation } from "../src/runner/control-plane-contracts.js";
+import {
+  ControlPlaneOperationResponseSchema,
+  ControlPlanePendingInteractionsResponseSchema,
+  controlPlaneObservation
+} from "../src/runner/control-plane-contracts.js";
+import { validatePendingInteractions } from "../src/runner/pending-interaction-observation.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { AgentRunsResultSchema } from "../src/contracts/agent-runs.contract.js";
 import { publicAgentRunObservation } from "../src/services/agent-run-observation.js";
@@ -36,6 +41,37 @@ const current = {
 } as const;
 
 describe("Plane operation status observations", () => {
+  test("binds normalized pending identities without accepting incomplete or uncounted questions", () => {
+    const operation = ControlPlaneOperationResponseSchema.parse(metadata);
+    const input = {
+      ok: true, operationId: operation.operationId, workflowId: null, threadId: operation.threadId,
+      turn_id: operation.turnId, returnedCount: 1,
+      interactions: [{
+        interactionId: "first", operation_id: operation.operationId, method: "user_input", kind: "user_input",
+        threadId: operation.threadId, turn_id: operation.turnId, status: "pending", terminal: false,
+        prompt: "Choose", questions: []
+      }]
+    };
+    const pending = ControlPlanePendingInteractionsResponseSchema.parse(input);
+    for (const fields of [{ turn_id: undefined, turnId: undefined }, { turn_id: "other", turnId: operation.turnId }]) {
+      expect(ControlPlaneOperationResponseSchema.safeParse({ ...metadata, ...fields }).success).toBe(false);
+      expect(ControlPlanePendingInteractionsResponseSchema.safeParse({ ...input, ...fields }).success).toBe(false);
+      expect(ControlPlanePendingInteractionsResponseSchema.safeParse({
+        ...input, interactions: [{ ...input.interactions[0], ...fields }]
+      }).success).toBe(false);
+    }
+    expect(validatePendingInteractions({ operation, pending }).interactions[0]?.identity.turnId).toBe(operation.turnId);
+    for (const [change, reason] of [
+      [{ returnedCount: 0 }, "malformed"],
+      [{ operationId: null }, "malformed"],
+      [{ turnId: null }, "ambiguous"],
+      [{ interactions: [{ ...pending.interactions[0]!, threadId: null }] }, "malformed"]
+    ] satisfies [Partial<typeof pending>, string][]) {
+      expect(() => validatePendingInteractions({ operation, pending: { ...pending, ...change } }))
+        .toThrow(expect.objectContaining({ diagnostics: { category: "pending_interaction", reason } }));
+    }
+  });
+
   test("projects only bound final prose and whitelisted action evidence, not raw commands or another turn", () => {
     const action = { kind: "command", outcome: "succeeded", exitCode: 0, test: "pnpm test", durationMs: 15, observedAt: at };
     const terminal = {

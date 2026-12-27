@@ -288,7 +288,7 @@ const BoundedInteractionTextSchema = z.string().min(1).max(2_000).refine(
 
 const AgentQuestionIdSchema = z.string().regex(/^q-[a-z0-9][a-z0-9-]{0,63}$/);
 
-export const AgentTurnQuestionSchema = z.object({
+const AgentTurnQuestionSchema = z.object({
   question_id: AgentQuestionIdSchema,
   prompt: BoundedInteractionTextSchema,
   options: z.array(z.string().min(1).max(500)).max(8).optional()
@@ -406,13 +406,12 @@ export const AgentRunnerControlPlaneProjectionSchema = z.object({
   created_at: BoundedIsoTimestampSchema,
   questions: z.array(AgentRunnerControlPlaneProjectionQuestionSchema).min(1).max(3)
 }).strict().superRefine((value, context) => {
-  const localIds = value.questions.map(({ question_id }) => question_id);
-  const upstreamIds = value.questions.map(({ upstream_question_id }) => upstream_question_id);
-  if (new Set(localIds).size !== localIds.length) {
-    context.addIssue({ code: "custom", path: ["questions"], message: "Each projected question_id must be unique." });
-  }
-  if (new Set(upstreamIds).size !== upstreamIds.length) {
-    context.addIssue({ code: "custom", path: ["questions"], message: "Each upstream_question_id must be unique." });
+  for (const field of ["question_id", "upstream_question_id"] as const) {
+    const ids = value.questions.map((question) => question[field]);
+    const duplicate = ids.findIndex((id, index) => ids.indexOf(id) !== index);
+    if (duplicate !== -1) {
+      context.addIssue({ code: "custom", path: ["questions", duplicate, field], message: `Each projected ${field} must be unique.` });
+    }
   }
 });
 
@@ -421,6 +420,10 @@ export const AgentRunnerControlPlaneProjectionSchema = z.object({
 export const AgentRunnerObservationSchema = ControlPlaneObservationSchema.extend({
   communicationFailureAt: BoundedIsoTimestampSchema.optional()
 }).strict();
+
+export function formatClientRequestId(repoId: string, runId: string): string {
+  return `gpt-repo:${repoId}:${runId}`;
+}
 
 export const AgentRunnerControlPlaneStateSchema = z.object({
   schema_version: z.literal(1),
@@ -443,7 +446,7 @@ export const AgentRunnerControlPlaneStateSchema = z.object({
   created_at: BoundedIsoTimestampSchema,
   updated_at: BoundedIsoTimestampSchema
 }).strict().superRefine((value, context) => {
-  const expectedClientRequestId = `gpt-repo:${value.repo_id}:${value.run_id}`;
+  const expectedClientRequestId = formatClientRequestId(value.repo_id, value.run_id);
   if (value.client_request_id !== expectedClientRequestId) {
     context.addIssue({
       code: "custom",

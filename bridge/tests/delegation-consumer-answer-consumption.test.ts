@@ -2,7 +2,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   AgentRunnerEventSchema,
   AgentRunnerLockSchema,
@@ -183,6 +183,26 @@ describe("DelegationConsumer answer consumption", () => {
       .toEqual([{ name: "codex_get_worker_command_status", args: { command_id: commandId } }]);
   });
 
+  test("surfaces a failed command checkpoint without submitting the reply twice", async () => {
+    const fixture = await createFixture("answer-worker-pending");
+    const runId = "2026-09-05T150000Z-answer-no-receipt";
+    const input = { repoId: "fixture", runId };
+    const consumer = await prepareWaiting(fixture, runId);
+    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+    const failure = new TypeError("receipt write failed");
+    const checkpoint = vi.spyOn(AnswerDeliveryStore.prototype, "recordCommand").mockRejectedValueOnce(failure);
+    try {
+      await expect(consumer.consumePendingReply(input)).rejects.toBe(failure);
+    } finally {
+      checkpoint.mockRestore();
+    }
+    expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({
+      state: "uncertain", diagnostic: "answer_dispatch_failed"
+    });
+    await expect(consumer.consumePendingReply(input)).rejects.toMatchObject({ retryable: false });
+    expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
+  });
+
   test("reconciles a truncated worker result using the exact answered interaction", async () => {
     const fixture = await createFixture("answer-worker-truncated");
     const runId = "2026-09-05T150000Z-answer-truncated";
@@ -216,6 +236,24 @@ describe("DelegationConsumer answer consumption", () => {
         .toHaveLength(scenario === "wrong-receipt" ? 0 : 1);
     }
   );
+
+  test("does not deliver a prior round's reply to an identical later projection", async () => {
+    const fixture = await createFixture("answer-valid");
+    const runId = "2026-09-05T150001Z-answer-round-mismatch";
+    const consumer = await prepareWaiting(fixture, runId);
+    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+    const state = await readState(fixture.root, runId);
+    if (!state?.projection) throw new Error("Missing projection.");
+    await new ControlPlaneStateStore(fixture.root).update("fixture", runId, {
+      projection: { ...state.projection, turn_index: 2, interaction_id: "different" }
+    });
+
+    await expect(consumer.consumePendingReply({ repoId: "fixture", runId })).rejects.toMatchObject({
+      diagnostics: { category: "answer_delivery", reason: "session_binding_conflict" }
+    });
+    expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toBeUndefined();
+    expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(0);
+  });
 
   test("rejects a stale reply before creating delivery intent or calling upstream", async () => {
     const fixture = await createFixture("answer-valid");

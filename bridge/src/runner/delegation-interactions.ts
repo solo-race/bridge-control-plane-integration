@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { AgentRunnerControlPlaneProjection, AgentRunnerSession } from "../delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationInteractionStore } from "../delegation/interaction-store.js";
@@ -14,12 +15,13 @@ import type {
 import {
   validatePendingInteractions,
   stableInteractionKey,
-  type PendingInteractionRejectionReason,
+  pendingInteractionObservationInvalid,
+  type PendingInteractionsObservation,
   type ValidatedPendingInteraction
 } from "./pending-interaction-observation.js";
 import { normalizePendingInteractionProjection } from "./question-artifact-projection.js";
 import type { ConsumerSession } from "./delegation-session.js";
-import type { SubmittedDelegationRun, PendingInteractionsObservation } from "./delegation-consumer-types.js";
+import type { SubmittedDelegationRun } from "./delegation-consumer-types.js";
 import { buildObservedLifecycleStatus, lifecycleEvidenceInvalid } from "./delegation-observation.js";
 
 export function answerDeliveryInvalid(reason: string): RepoReaderError {
@@ -27,14 +29,6 @@ export function answerDeliveryInvalid(reason: string): RepoReaderError {
     "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
     "Answer delivery metadata is malformed or does not match the selected interaction.",
     { diagnostics: { category: "answer_delivery", reason } }
-  );
-}
-
-function pendingInteractionObservationInvalid(reason: PendingInteractionRejectionReason): RepoReaderError {
-  return new RepoReaderError(
-    "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
-    "Codex control plane returned a pending interaction that cannot be bound to the selected run.",
-    { diagnostics: { category: "pending_interaction", reason } }
   );
 }
 
@@ -71,20 +65,6 @@ function sameInteractionProjectionBinding(
     && projection.interaction_type === interaction.interactionType;
 }
 
-function sameProjection(
-  left: AgentRunnerControlPlaneProjection,
-  right: AgentRunnerControlPlaneProjection
-): boolean {
-  return left.operation_id === right.operation_id
-    && left.thread_id === right.thread_id
-    && left.turn_id === right.turn_id
-    && left.interaction_id === right.interaction_id
-    && left.interaction_type === right.interaction_type
-    && left.turn_index === right.turn_index
-    && left.created_at === right.created_at
-    && JSON.stringify(left.questions) === JSON.stringify(right.questions);
-}
-
 function assertProjectionSessionCompatibility(
   session: AgentRunnerSession | undefined,
   projection: AgentRunnerControlPlaneProjection
@@ -116,7 +96,6 @@ export async function projectWaitingForUserInput(
   const interactionStore = new DelegationInteractionStore(observed.root);
   const state = await new ControlPlaneStateStore(observed.root).read(observed.repoId, observed.runId);
   const previous = state?.projection;
-  const existingSession = await interactionStore.readSession(observed.repoId, observed.runId);
   if (previous !== undefined) {
     const previousCandidate = supported.find((candidate) =>
       sameInteractionProjectionBinding(previous, candidate)
@@ -126,9 +105,10 @@ export async function projectWaitingForUserInput(
     }
     const resumed = observed.status.status === "running"
       && await hasResumeEvidence(observed, previous.turn_index);
-    const consumedPreviousReply = await hasConsumedReplyEvidence(observed, previous.turn_index);
-    const reconciled = resumed || consumedPreviousReply;
-    if (!reconciled) {
+    const session = await interactionStore.readSession(observed.repoId, observed.runId);
+    const consumedPreviousReply = session?.turn_index === previous.turn_index
+      && session.last_consumed_reply_turn_index === previous.turn_index;
+    if (!resumed && !consumedPreviousReply) {
       const resolvedStatus = await readResolvedProjectedInteractionStatus(
         adapter,
         observed.operation,
@@ -146,10 +126,9 @@ export async function projectWaitingForUserInput(
     if (supported.length === 0) return observed;
     return projectInteraction(consumer, observed, supported[0]!, previous.turn_index + 1);
   }
-  if (existingSession !== undefined && existingSession.turn_index > 0) {
-    throw pendingInteractionProjectionInvalid("projection_binding_missing");
-  }
   if (supported.length === 0) {
+    const session = await interactionStore.readSession(observed.repoId, observed.runId);
+    if (session && session.turn_index > 0) throw pendingInteractionProjectionInvalid("projection_binding_missing");
     throw pendingInteractionProjectionInvalid(
       validation.interactions.length === 0 ? "missing_user_input" : "unsupported_type"
     );
@@ -171,21 +150,7 @@ export async function readValidatedPendingInteractions(
     throw error;
   }
 
-  const validation = validatePendingInteractions({ operation, pending });
-  const rejection = validation.rejections.find(({ disposition }) => disposition !== "unrelated");
-  if (rejection !== undefined) {
-    throw pendingInteractionObservationInvalid(rejection.disposition);
-  }
-  if (validation.operationId === undefined) {
-    throw pendingInteractionObservationInvalid("malformed");
-  }
-  return {
-    operationId: validation.operationId,
-    ...(validation.threadId === undefined ? {} : { threadId: validation.threadId }),
-    ...(validation.turnId === undefined ? {} : { turnId: validation.turnId }),
-    interactions: validation.valid,
-    ignoredUnrelatedCount: validation.rejections.filter(({ disposition }) => disposition === "unrelated").length
-  };
+  return validatePendingInteractions({ operation, pending });
 }
 
 async function readResolvedProjectedInteractionStatus(
@@ -229,10 +194,8 @@ async function projectInteraction(
   if (previous !== undefined && !sameBinding && !advancing) {
     throw pendingInteractionProjectionInvalid("projection_binding_missing");
   }
-  if (previous === undefined && existingSession !== undefined) {
-    if (existingSession.turn_index > 0) {
-      throw pendingInteractionProjectionInvalid("projection_binding_missing");
-    }
+  if (!previous && existingSession && existingSession.turn_index > 0) {
+    throw pendingInteractionProjectionInvalid("projection_binding_missing");
   }
 
   const localTurnIndex = sameBinding ? previous!.turn_index : requestedTurnIndex;
@@ -245,7 +208,7 @@ async function projectInteraction(
     created_at: createdAt,
     interaction
   });
-  if (sameBinding && !sameProjection(previous!, normalized.projection)) {
+  if (sameBinding && !isDeepStrictEqual(previous, normalized.projection)) {
     throw pendingInteractionProjectionInvalid("projection_changed");
   }
 
@@ -254,14 +217,16 @@ async function projectInteraction(
     observed.runId,
     localTurnIndex
   );
-  if (persistedQuestion !== undefined && JSON.stringify(persistedQuestion.question) !== JSON.stringify(normalized.question)) {
+  if (persistedQuestion !== undefined && !isDeepStrictEqual(persistedQuestion.question, normalized.question)) {
     throw pendingInteractionProjectionInvalid("question_conflict");
   }
   if (previous === undefined && persistedQuestion !== undefined) {
     throw pendingInteractionProjectionInvalid("projection_binding_missing");
   }
   assertProjectionSessionCompatibility(existingSession, normalized.projection);
-  await assertProjectedInputEventState(observed, normalized.projection);
+  const summary = `awaiting_input turn ${localTurnIndex}`;
+  // Reject duplicate evidence before mutating any artifacts, then check again at append.
+  await hasProjectedInputEvent(observed, summary);
 
   if (!sameBinding) {
     await consumer.refreshOwnedLease(observed);
@@ -274,10 +239,7 @@ async function projectInteraction(
 
   if (persistedQuestion === undefined) {
     await consumer.refreshOwnedLease(observed);
-    await interactionStore.writeQuestion({
-      ...normalized.question,
-      created_at: createdAt
-    });
+    await interactionStore.writeQuestion(normalized.question);
   }
 
   await ensureProjectionSession(
@@ -296,7 +258,16 @@ async function projectInteraction(
     );
     mapped = { ...observed, status };
   }
-  await appendProjectedInputEvent(consumer, mapped, normalized.projection, createdAt);
+  if (!await hasProjectedInputEvent(mapped, summary)) {
+    await consumer.refreshOwnedLease(mapped);
+    await new DelegationRunStore(mapped.root).appendEvent({
+      repo_id: mapped.repoId,
+      run_id: mapped.runId,
+      event_type: "input_requested",
+      timestamp: createdAt,
+      summary
+    });
+  }
   return mapped;
 }
 
@@ -375,12 +346,8 @@ async function ensureProjectionSession(
   interactionStore: DelegationInteractionStore,
   existing: AgentRunnerSession | undefined,
   projection: AgentRunnerControlPlaneProjection
-): Promise<AgentRunnerSession> {
-  if (existing !== undefined) {
-    if (existing.turn_index === projection.turn_index) {
-      return existing;
-    }
-  }
+): Promise<void> {
+  if (existing?.turn_index === projection.turn_index) return;
 
   const warnings: string[] = [];
   const runtime = await consumer.runtimeReaderFor(observed.root).read(
@@ -388,6 +355,7 @@ async function ensureProjectionSession(
     observed.status,
     warnings
   );
+  const maxRuntime = existing?.max_runtime_ms ?? observed.run.runner.max_runtime_ms;
   const input = {
     repo_id: observed.repoId,
     run_id: observed.runId,
@@ -401,14 +369,10 @@ async function ensureProjectionSession(
       : Math.min(runtime.active_runtime_ms, runtime.effective_max_runtime_ms),
     last_consumed_reply_turn_index: existing?.last_consumed_reply_turn_index ?? null,
     created_at: existing?.created_at ?? projection.created_at,
-    ...(existing?.max_runtime_ms === undefined
-      ? observed.run.runner.max_runtime_ms === undefined
-        ? {}
-        : { max_runtime_ms: observed.run.runner.max_runtime_ms }
-      : { max_runtime_ms: existing.max_runtime_ms })
+    ...(maxRuntime === undefined ? {} : { max_runtime_ms: maxRuntime })
   };
   await consumer.refreshOwnedLease(observed);
-  const written = await interactionStore.writeSession(input);
+  await interactionStore.writeSession(input);
   // The checkpoint now carries the attempt's charge. Reset the attempt's
   // accumulator at the same boundary so the interval is never counted in both
   // places, and anchor it here so the parked interval stays uncharged.
@@ -416,31 +380,16 @@ async function ensureProjectionSession(
     now: consumer.now(),
     absorbed: true
   });
-  return written;
 }
 
-async function appendProjectedInputEvent(
-  consumer: ConsumerSession,
-  observed: SubmittedDelegationRun,
-  projection: AgentRunnerControlPlaneProjection,
-  timestamp: string
-): Promise<void> {
-  const summary = `awaiting_input turn ${projection.turn_index}`;
+async function hasProjectedInputEvent(observed: SubmittedDelegationRun, summary: string): Promise<boolean> {
   const store = new DelegationRunStore(observed.root);
   const events = await store.readEvents(observed.runId, observed.repoId);
   const matching = events.filter((event) => event.event_type === "input_requested" && event.summary === summary);
   if (matching.length > 1) {
     throw lifecycleEvidenceInvalid("Duplicate input_requested lifecycle evidence was recorded.");
   }
-  if (matching.length === 1) return;
-  await consumer.refreshOwnedLease(observed);
-  await store.appendEvent({
-    repo_id: observed.repoId,
-    run_id: observed.runId,
-    event_type: "input_requested",
-    timestamp,
-    summary
-  });
+  return matching.length === 1;
 }
 
 async function hasResumeEvidence(
@@ -456,28 +405,4 @@ async function hasResumeEvidence(
   }
   return requestIndex >= 0
     && events.slice(requestIndex + 1).some((event) => event.event_type === "thread_resumed");
-}
-
-async function hasConsumedReplyEvidence(
-  observed: SubmittedDelegationRun,
-  turnIndex: number
-): Promise<boolean> {
-  const session = await new DelegationInteractionStore(observed.root).readSession(
-    observed.repoId,
-    observed.runId
-  );
-  return session?.turn_index === turnIndex
-    && session.last_consumed_reply_turn_index === turnIndex;
-}
-
-async function assertProjectedInputEventState(
-  observed: SubmittedDelegationRun,
-  projection: AgentRunnerControlPlaneProjection
-): Promise<void> {
-  const summary = `awaiting_input turn ${projection.turn_index}`;
-  const events = await new DelegationRunStore(observed.root).readEvents(observed.runId, observed.repoId);
-  const matching = events.filter((event) => event.event_type === "input_requested" && event.summary === summary);
-  if (matching.length > 1) {
-    throw lifecycleEvidenceInvalid("Duplicate input_requested lifecycle evidence was recorded.");
-  }
 }

@@ -117,6 +117,10 @@ export class RepoReaderError extends Error {
   }
 }
 
+export function isControlPlaneError(error: unknown): error is RepoReaderError {
+  return error instanceof RepoReaderError && error.code.startsWith("RUNNER_CONTROL_PLANE_");
+}
+
 export function isArtifactReadError(error: unknown): boolean {
   return (error instanceof RepoReaderError && error.code !== "INTERNAL_ERROR")
     || error instanceof ZodError || error instanceof SyntaxError || isFileReadError(error);

@@ -36,6 +36,14 @@ const CANCEL_CANARY = "private-cancel-canary-must-not-leak";
 const PUBLISHER_CANARY = "private-publisher-canary-must-not-leak";
 
 describe("generic tool privacy for delegation control artifacts", () => {
+  test("keeps temporary reply bytes as private as the published reply", () => {
+    expect(isDelegationControlArtifact(`${REPLY_PATH}.tmp-01234567-abcd`)).toBe(true);
+    expect(isDelegationControlArtifact(REPLY_PATH.replace("reply", "question"))).toBe(false);
+    expect(delegationControlArtifactGitExcludes()).toContain(
+      ":(exclude,glob).chatgpt/codex-runs/*/interactions/turn-*.reply.json.tmp-*"
+    );
+  });
+
   test("hides the manual follow-up to an unresolved automatic stop", () => {
     const path = `.chatgpt/codex-runs/${RUN_ID}/runner.cancel.manual.json`;
     expect(isDelegationControlArtifact(path)).toBe(true);

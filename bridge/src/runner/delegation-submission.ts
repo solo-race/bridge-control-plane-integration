@@ -1,5 +1,6 @@
 import {
   AgentRunnerAttemptSchema,
+  formatClientRequestId,
   MAX_HANDOFF_BYTES,
   type AgentRunnerAttempt,
   type AgentRunnerControlPlaneState,
@@ -108,7 +109,7 @@ function assertSubmittedOperation(
   const projectMismatch = operation.projectId === null
     || (projectId !== undefined && operation.projectId !== projectId);
   if (
-    operation.clientRequestId !== `gpt-repo:${repoId}:${runId}`
+    operation.clientRequestId !== formatClientRequestId(repoId, runId)
     || operation.operationType !== state.operation_type
     || (state.resume_thread_id !== undefined && operation.threadId !== state.resume_thread_id)
     || operation.operationId.length === 0

@@ -59,8 +59,9 @@ async function existingRunFile(root: string, path: string): Promise<string> {
 
 export async function assertSafeRunDirectory(root: string, path: string): Promise<void> {
   const absolute = join(root, path);
-  const [rootReal, targetReal, stat] = await Promise.all([realpath(root), realpath(absolute), lstat(absolute)]);
-  if (!isPathWithinRoot(rootReal, targetReal) || !stat.isDirectory() || stat.isSymbolicLink()) throw artifactError(path);
+  if (!(await lstat(absolute)).isDirectory()) throw artifactError(path);
+  const [rootReal, targetReal] = await Promise.all([realpath(root), realpath(absolute)]);
+  if (!isPathWithinRoot(rootReal, targetReal)) throw artifactError(path);
 }
 
 export async function assertSafeRunWrite(root: string, path: string): Promise<void> {

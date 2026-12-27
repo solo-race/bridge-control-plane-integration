@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ZodError, type ZodType } from "zod";
 import { sha256 } from "../runtime/sha256.js";
 import type { CodexSteerReceipt } from "../contracts/codex-steer.contract.js";
-import { AgentRunnerRunIdSchema, type AgentRunnerMetadata } from "../delegation/artifact-contracts.js";
+import { AgentRunnerRunIdSchema, formatClientRequestId, type AgentRunnerMetadata } from "../delegation/artifact-contracts.js";
 import { runPaths } from "../services/codex-run-paths.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import type { PlaneRouting } from "./steering-runtime.js";
@@ -336,7 +336,7 @@ function parseResponse<T>(tool: ControlPlaneToolName, payload: unknown, schema: 
 export function controlPlaneClientRequestId(repoId: string, runId: string): string {
   const validatedRepoId = validateRepoId(repoId);
   const validatedRunId = parseRunId(runId);
-  return `gpt-repo:${validatedRepoId}:${validatedRunId}`;
+  return formatClientRequestId(validatedRepoId, validatedRunId);
 }
 
 async function validateApprovedRoot(root: string): Promise<string> {

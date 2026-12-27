@@ -22,7 +22,19 @@ const BoundedIdSchema = z.string()
   .max(1_024)
   .refine((value) => !/[\0\r\n]/.test(value), "Control-plane ids must not contain control characters.");
 const NullableIdSchema = BoundedIdSchema.nullable();
-const OptionalTurnIdAliasSchema = NullableIdSchema.optional();
+const TurnIdentity = z.object({
+  turnId: NullableIdSchema.optional(),
+  turn_id: NullableIdSchema.optional()
+});
+
+function checkTurnIdentity({ turnId, turn_id }: z.infer<typeof TurnIdentity>, context: z.RefinementCtx) {
+  if (turnId === undefined && turn_id === undefined) {
+    context.addIssue({ code: "custom", path: ["turnId"], message: "A turn identity is required." });
+  } else if (turnId != null && turn_id != null && turnId !== turn_id) {
+    context.addIssue({ code: "custom", path: ["turnId"], message: "turnId and turn_id must identify the same turn." });
+  }
+}
+
 const BoundedTextSchema = z.string().max(20_000);
 const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/i);
 
@@ -220,8 +232,7 @@ const ControlPlaneOperationFieldsSchema = z.object({
   acceptedCwdSha256: Sha256Schema.optional(),
   chatId: NullableIdSchema,
   threadId: NullableIdSchema,
-  turnId: NullableIdSchema.optional(),
-  turn_id: OptionalTurnIdAliasSchema,
+  ...TurnIdentity.shape,
   workflowId: NullableIdSchema,
   queueState: QueueStateSchema.optional(),
   ...ControlPlaneObservationSchema.shape,
@@ -237,28 +248,7 @@ const ControlPlaneOperationFieldsSchema = z.object({
   nextRecommendedAction: z.string().min(1).max(200),
   recommendedPollAfterSeconds: z.number().int().nonnegative().max(86_400),
   pollRecommended: z.boolean()
-}).passthrough().superRefine((value, context) => {
-  const turnIdAlias = value.turn_id;
-  if (value.turnId === undefined && turnIdAlias === undefined) {
-    context.addIssue({
-      code: "custom",
-      path: ["turnId"],
-      message: "A turn identity is required."
-    });
-  }
-  if (
-    typeof turnIdAlias === "string"
-    && value.turnId !== null
-    && value.turnId !== undefined
-    && value.turnId !== turnIdAlias
-  ) {
-    context.addIssue({
-      code: "custom",
-      path: ["turnId"],
-      message: "turnId and turn_id must identify the same turn."
-    });
-  }
-});
+}).passthrough().superRefine(checkTurnIdentity);
 
 const projectControlPlaneOperation = (value: z.output<typeof ControlPlaneOperationFieldsSchema>) => ({
   operationId: value.operationId,
@@ -275,7 +265,7 @@ const projectControlPlaneOperation = (value: z.output<typeof ControlPlaneOperati
   ...(value.acceptedCwdSha256 === undefined ? {} : { acceptedCwdSha256: value.acceptedCwdSha256 }),
   chatId: value.chatId,
   threadId: value.threadId,
-  turnId: value.turnId ?? (typeof value.turn_id === "string" ? value.turn_id : null),
+  turnId: value.turnId ?? value.turn_id ?? null,
   workflowId: value.workflowId,
   ...(value.queueState === undefined ? {} : { queueState: value.queueState }),
   ...controlPlaneObservation(value),
@@ -344,8 +334,7 @@ const PendingInteractionSchema = z.object({
   method: z.string().min(1).max(200),
   kind: z.string().min(1).max(100),
   threadId: NullableIdSchema,
-  turnId: NullableIdSchema.optional(),
-  turn_id: OptionalTurnIdAliasSchema,
+  ...TurnIdentity.shape,
   status: PendingInteractionStatusSchema,
   terminal: z.boolean(),
   prompt: BoundedTextSchema.optional(),
@@ -373,26 +362,7 @@ const PendingInteractionSchema = z.object({
       message: "operationId and operation_id must identify the same operation."
     });
   }
-  const turnIdAlias = value.turn_id;
-  if (value.turnId === undefined && turnIdAlias === undefined) {
-    context.addIssue({
-      code: "custom",
-      path: ["turnId"],
-      message: "A turn identity is required."
-    });
-  }
-  if (
-    typeof turnIdAlias === "string"
-    && value.turnId !== null
-    && value.turnId !== undefined
-    && value.turnId !== turnIdAlias
-  ) {
-    context.addIssue({
-      code: "custom",
-      path: ["turnId"],
-      message: "turnId and turn_id must identify the same turn."
-    });
-  }
+  checkTurnIdentity(value, context);
 }).transform((value) => ({
   interactionId: value.interactionId,
   ...(value.operationId === undefined && value.operation_id === undefined
@@ -401,7 +371,7 @@ const PendingInteractionSchema = z.object({
   method: value.method,
   kind: value.kind,
   threadId: value.threadId,
-  turnId: value.turnId ?? (typeof value.turn_id === "string" ? value.turn_id : null),
+  turnId: value.turnId ?? value.turn_id ?? null,
   status: value.status,
   terminal: value.terminal,
   // Status v2 omits the raw prompt. Only the validated questions are projected.
@@ -417,32 +387,12 @@ export const ControlPlanePendingInteractionsResponseSchema = z.object({
   operationId: NullableIdSchema,
   workflowId: NullableIdSchema,
   threadId: NullableIdSchema,
-  turnId: NullableIdSchema.optional(),
-  turn_id: OptionalTurnIdAliasSchema,
+  ...TurnIdentity.shape,
   interactions: z.array(PendingInteractionSchema).max(200),
   returned_count: z.number().int().nonnegative().max(200).optional(),
   returnedCount: z.number().int().nonnegative().max(200)
 }).passthrough().superRefine((value, context) => {
-  const turnIdAlias = value.turn_id;
-  if (value.turnId === undefined && turnIdAlias === undefined) {
-    context.addIssue({
-      code: "custom",
-      path: ["turnId"],
-      message: "A turn identity is required."
-    });
-  }
-  if (
-    typeof turnIdAlias === "string"
-    && value.turnId !== null
-    && value.turnId !== undefined
-    && value.turnId !== turnIdAlias
-  ) {
-    context.addIssue({
-      code: "custom",
-      path: ["turnId"],
-      message: "turnId and turn_id must identify the same turn."
-    });
-  }
+  checkTurnIdentity(value, context);
   if (
     value.returned_count !== undefined
     && value.returned_count !== value.returnedCount
@@ -457,7 +407,7 @@ export const ControlPlanePendingInteractionsResponseSchema = z.object({
   operationId: value.operationId,
   workflowId: value.workflowId,
   threadId: value.threadId,
-  turnId: value.turnId ?? (typeof value.turn_id === "string" ? value.turn_id : null),
+  turnId: value.turnId ?? value.turn_id ?? null,
   interactions: value.interactions,
   returnedCount: value.returnedCount
 }));

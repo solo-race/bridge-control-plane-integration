@@ -1,3 +1,4 @@
+import type { PendingInteractionsObservation } from "./pending-interaction-observation.js";
 import { TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { isRunnerLockActive, lockActive } from "../delegation/runner-lock-store.js";
@@ -10,7 +11,6 @@ import type {
   DelegationRunSelectionInput,
   DelegationSubmissionResult,
   EligibleDelegationRun,
-  PendingInteractionsObservation,
   PolledDelegationRun,
   SubmittedDelegationRun
 } from "./delegation-consumer-types.js";

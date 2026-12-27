@@ -25,11 +25,11 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer question projection", () => {
-  test("rejects a local turn index above the contract limit at the normalizer boundary", () => {
-    expect(() => normalizePendingInteractionProjection({
+  test("normalizes only valid turns and uniquely identified questions", () => {
+    const input: Parameters<typeof normalizePendingInteractionProjection>[0] = {
       repo_id: "fixture",
       run_id: "2026-09-05T100000Z-projection-index-boundary",
-      turn_index: 33,
+      turn_index: 1,
       created_at: "2026-09-05T10:00:00.000Z",
       interaction: {
         identity: {
@@ -51,12 +51,19 @@ describe("DelegationConsumer question projection", () => {
           options: ["yes", "no"]
         }]
       }
-    })).toThrowError(expect.objectContaining({
+    };
+    expect(() => normalizePendingInteractionProjection({ ...input, turn_index: 33 })).toThrowError(expect.objectContaining({
       code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
       diagnostics: {
         category: "question_projection",
         reason: "invalid_local_turn_index"
       }
+    }));
+    expect(() => normalizePendingInteractionProjection({ ...input, created_at: "2026-09-05" }))
+      .toThrowError(expect.objectContaining({ diagnostics: { category: "question_projection", reason: "invalid_timestamp" } }));
+    input.interaction.questions.push(input.interaction.questions[0]!);
+    expect(() => normalizePendingInteractionProjection(input)).toThrowError(expect.objectContaining({
+      diagnostics: { category: "question_projection", reason: "invalid_question", question_index: 1 }
     }));
   });
 

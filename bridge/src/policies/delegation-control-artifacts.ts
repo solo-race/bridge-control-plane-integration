@@ -27,7 +27,7 @@ const INTERNAL_RUNS_ROOT_FILES: Record<string, true> = {
   ".runner-supervisor.json": true
 };
 
-const INTERNAL_REPLY_PATTERN = /^interactions\/turn-[0-9]{4}\.reply\.json$/;
+const INTERNAL_REPLY_PATTERN = /^interactions\/turn-[0-9]{4}\.reply\.json(?:\.tmp-[^/]*)?$/;
 
 export function delegationControlArtifactGitExcludes(): string[] {
   return [
@@ -39,7 +39,8 @@ export function delegationControlArtifactGitExcludes(): string[] {
       `:(exclude,glob)${AGENT_RUN_PREFIX}${file}`,
       `:(exclude,glob)${AGENT_RUN_PREFIX}${file}.tmp-*`
     ]),
-    `:(exclude,glob)${AGENT_RUN_PREFIX}*/interactions/turn-*.reply.json`
+    `:(exclude,glob)${AGENT_RUN_PREFIX}*/interactions/turn-*.reply.json`,
+    `:(exclude,glob)${AGENT_RUN_PREFIX}*/interactions/turn-*.reply.json.tmp-*`
   ];
 }
 
