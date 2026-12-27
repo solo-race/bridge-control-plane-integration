@@ -1,4 +1,5 @@
 import { canonical_json, type Payload } from "./common.js";
+import { OPERATION_TERMINAL_STATUSES } from "./statuses.js";
 import { retry, type Limit, type StorageConstructor } from "./storage_database.js";
 
 interface WorkerStatus {
@@ -182,12 +183,16 @@ export function withWorkers<T extends StorageConstructor>(Base: T) {
 
     ensure_thread_active_lock_for_operation(operation_id: string, lock: ThreadLock): void {
       if (!lock.thread_id) return;
+      // A status reader may have started before another connection settled
+      // the operation. Never recreate that released lock from a stale read.
       this.execute_write_with_retry(`
         INSERT OR IGNORE INTO codex_resource_locks(
           lock_key, operation_id, thread_id, project_id, lock_mode, worker_id, expires_at, created_at
-        ) VALUES (?, ?, ?, ?, 'exclusive', ?, ?, ?)`, [
+        ) SELECT ?, ?, ?, ?, 'exclusive', ?, ?, ?
+          WHERE NOT EXISTS (SELECT 1 FROM codex_operations WHERE operation_id = ?
+            AND status IN (${[...OPERATION_TERMINAL_STATUSES].map(() => "?")}))`, [
         `thread:${lock.thread_id}:active-turn`, operation_id, lock.thread_id, lock.project_id,
-        lock.worker_id || "unknown", lock.expires_at, lock.created_at,
+        lock.worker_id || "unknown", lock.expires_at, lock.created_at, operation_id, ...OPERATION_TERMINAL_STATUSES,
       ]);
     }
 

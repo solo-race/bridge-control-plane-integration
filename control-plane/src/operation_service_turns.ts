@@ -1,8 +1,9 @@
 import { existsSync, globSync } from "node:fs";
 import { basename, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { bounded_int, isObject, json_loads_dict, now_iso, optional_string, required_string, truncate_text, type Payload } from "./common.js";
 import { redact_text } from "./diagnostics.js";
-import { turn_not_found } from "./errors.js";
+import { state_busy, turn_not_found } from "./errors.js";
 import { execution_observation } from "./execution_observation.js";
 import type { Project, TranscriptSummary } from "./models.js";
 import {
@@ -146,26 +147,32 @@ function kb_status(ctx: ToolService, turn_id: string, thread_id: string | null, 
   return history_status(ctx, summary, turn_id, thread_id || basename(dir), "kb_history", options);
 }
 
-function persist_recovered_terminal(ctx: ToolService, turn_id: string, status: Payload): void {
+function persist_recovered_terminal(ctx: ToolService, record: Payload, status: Payload): void {
   if (!status.terminalEvidence?.trusted) return;
   const completed_at = optional_string(status.completedAt) || optional_string(status.completed_at)
     || optional_string(status.terminalEvidence.observedAt);
-  try {
-    ctx.storage.update_tracked_turn_status(turn_id, {
+  ctx.storage.transaction(() => {
+    // History I/O runs outside the write lock. An owner may have committed
+    // a newer event (including an interruption) while we were reading it.
+    if (!isDeepStrictEqual(ctx.storage.get_tracked_turn(record.turn_id), record))
+      throw state_busy("Turn changed during history recovery; poll the same attempt again.");
+    ctx.storage.update_tracked_turn_status(record.turn_id, {
       status: status.status || "completed", updated_at: completed_at || now_iso(), completed_at,
       final_message: status._rawFinalMessage, last_assistant_message: status._rawFinalMessage,
       result_source: status.sessionResult.source, last_error: status.lastError, clear_last_error: status.status === "completed",
     });
-  } catch { /* A later poll can persist the same history if the store is temporarily locked. */ }
+  });
 }
 
 /** Read one attempt. Raw output is only for persisting the full report, never the public preview. */
-export function turn_status_with_history_text(ctx: ToolService, args: Payload): [Payload, string | null] {
+export function turn_status_with_history_text(ctx: ToolService, args: Payload, generation?: number | null): [Payload, string | null] {
   const turn_id = required_string(args, "turn_id");
   const thread_id = optional_string(args.thread_id);
   const options: HistoryOptions = turn_options(args);
   const record = ctx.storage.get_tracked_turn(turn_id);
   if (record && thread_id && record.thread_id !== thread_id) throw turn_not_found(turn_id);
+  if (generation != null && record?.process_generation != null && generation !== record.process_generation)
+    throw turn_not_found(turn_id);
   if (ctx.config.bound_projects !== null) {
     // Check this attempt's receipt against the current grant. A newer turn on
     // the same thread or an ambient hook/KB entry cannot prove its origin.
@@ -173,6 +180,9 @@ export function turn_status_with_history_text(ctx: ToolService, args: Payload): 
     options.project = ctx.catalog.require_recorded_project(record.project_id, record.project_path);
   }
   const live = record && tracked_status(ctx, record, options);
+  // A passive client sees the same owner observations as a worker. Reading
+  // through SQLite instead of the handle must not weaken this precedence.
+  const current = live && record?.process_generation != null && execution_observation(record, live.status).state === "current";
   const lookup = thread_id || record?.thread_id;
   const hook = hook_status(ctx, turn_id, lookup, options);
   const kb = kb_status(ctx, turn_id, lookup || hook?.threadId, options);
@@ -181,7 +191,7 @@ export function turn_status_with_history_text(ctx: ToolService, args: Payload): 
   // Live activity outranks historical completion. A trusted failure, even
   // from the secondary history, outranks a generic success.
   for (const fallback of [hook, kb]) {
-    if (fallback && fallback_terminal_should_replace_live(status, fallback)) {
+    if (!current && fallback && fallback_terminal_should_replace_live(status, fallback)) {
       status = fallback;
       if (live) {
         status.source = "storage+" + fallback.source;
@@ -208,7 +218,7 @@ export function turn_status_with_history_text(ctx: ToolService, args: Payload): 
     }
     const recovered = result.produced && !status.sessionResult?.produced;
     status.sessionResult = result;
-    if (live && (status !== live || recovered)) persist_recovered_terminal(ctx, turn_id, status);
+    if (live && record && (status !== live || recovered)) persist_recovered_terminal(ctx, record, status);
     if (status.status === "completed" && !result.produced) {
       status.status = "failed";
       status.lastError = NO_SESSION_RESULT;

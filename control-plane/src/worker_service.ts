@@ -28,12 +28,16 @@ export function active_turn_operations(storage: McpStorage, { limit = -1 } = {})
       FROM codex_operations AS ops
       LEFT JOIN codex_operation_scheduling AS sched ON sched.operation_id = ops.operation_id
       LEFT JOIN tracked_turns AS turns ON turns.turn_id = ops.turn_id
+        AND (ops.app_server_generation IS NULL OR
+          (turns.process_generation = ops.app_server_generation AND turns.thread_id = ops.thread_id))
      WHERE ops.status IN (${SLOT_STARTING_STATUSES.map(() => "?")})
         OR turns.status IN (${[...TURN_ACTIVE_STATUSES].map(() => "?")})
         OR (ops.status = 'running' AND (ops.phase = 'recovery_pending' OR ops.request_json ->> 'runner' = 'pi_rpc'))
+        OR (ops.status IN (${[...TURN_ACTIVE_STATUSES].map(() => "?")}) AND ops.app_server_generation IS NOT NULL
+          AND turns.completed_at IS NULL)
         OR sched.queue_status = 'scheduled'
      ORDER BY ops.updated_at DESC LIMIT ?
-  `, [...SLOT_STARTING_STATUSES, ...TURN_ACTIVE_STATUSES, limit]);
+  `, [...SLOT_STARTING_STATUSES, ...TURN_ACTIVE_STATUSES, ...TURN_ACTIVE_STATUSES, limit]);
   return rows.filter(row => operation_consumes_turn_slot(row, json_loads_dict(row.request_json)));
 }
 

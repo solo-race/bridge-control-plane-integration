@@ -47,10 +47,13 @@ function queue_state(storage: McpStorage, operation: Payload): Payload {
   let schedule = storage.get_operation_scheduling(operation_id);
   const terminal = OPERATION_TERMINAL_STATUSES.has(status);
   if (schedule && terminal && schedule.queue_status !== status) {
-    storage.update_operation_scheduling(operation_id, {
-      queue_status: status, queued_reason: null, updated_at: now_iso(), slot_claim: { claimed: false },
+    storage.transaction(() => {
+      if (storage.get_operation(operation_id)?.status !== status) return;
+      storage.update_operation_scheduling(operation_id, {
+        queue_status: status, queued_reason: null, updated_at: now_iso(), slot_claim: { claimed: false },
+      });
+      storage.release_resource_locks_for_operation(operation_id);
     });
-    storage.release_resource_locks_for_operation(operation_id);
     schedule = storage.get_operation_scheduling(operation_id);
   }
   if (!schedule) return {
@@ -63,7 +66,7 @@ function queue_state(storage: McpStorage, operation: Payload): Payload {
   const worker_id = optional_string(schedule.worker_id);
   const worker = worker_id ? storage.get_worker(worker_id) : null;
   const consumes = operation_consumes_turn_slot(operation, operation_request_from_row(operation));
-  if (thread_id && consumes && !terminal) {
+  if (thread_id && consumes && !terminal && status !== "queued") {
     try {
       storage.ensure_thread_active_lock_for_operation(operation_id, {
         thread_id, project_id, worker_id, expires_at: future_iso(6 * 60 * 60), created_at: now_iso(),
@@ -195,7 +198,7 @@ export class OperationStatus {
       try {
         [turn, history_text] = turn_status_with_history_text(this.ctx, {
           turn_id, thread_id, last_messages, message_max_chars, progress_events, progress_max_chars,
-        });
+        }, latest.app_server_generation);
         latest = this.reconcile_operation_with_turn(latest, turn);
       } catch (error) {
         if (!(error instanceof CodexMcpError)) throw error;
@@ -301,9 +304,15 @@ export class OperationStatus {
         schema_hash: optional_string(request._output_schema_state?.schemaHash) || optional_string(request.output_schema_hash),
       });
       if (hash !== operation.latest_report_hash || !Object.keys(stored).length) {
-        this.ctx.storage.update_operation(operation.operation_id, {
-          latest_report_hash: hash, final_report_json: json, updated_at: now_iso(),
-        });
+        // A concurrent failure or cancellation invalidates the report. Do
+        // not restore it from an older successful status read.
+        const saved = this.ctx.storage.run(`UPDATE codex_operations SET latest_report_hash = ?, final_report_json = ?, updated_at = ?
+          WHERE operation_id = ? AND status = 'completed' AND thread_id IS ? AND turn_id IS ? AND updated_at = ?`,
+        [hash, json, now_iso(), operation.operation_id, operation.thread_id, operation.turn_id, operation.updated_at]);
+        if (!saved.changes) {
+          const fresh = this.ctx.storage.get_operation(operation.operation_id);
+          if (fresh?.status !== "completed" || fresh.latest_report_hash !== hash) return null;
+        }
         operation.latest_report_hash = hash;
       }
       return report_for_status(JSON.parse(json), { message_max_chars });
@@ -365,7 +374,12 @@ export class OperationStatus {
     return storage.transaction(() => {
       const fresh = storage.get_operation(operation_id);
       if (!fresh || fresh.status !== current || fresh.turn_id !== operation.turn_id
+        || fresh.thread_id !== operation.thread_id || fresh.app_server_generation !== operation.app_server_generation
         || fresh.updated_at !== operation.updated_at) return fresh ?? operation;
+      const receipt = storage.get_tracked_turn(operation.turn_id);
+      if (receipt && (receipt.thread_id !== turn_status.threadId ||
+        (receipt.process_generation != null && fresh.app_server_generation != null && receipt.process_generation !== fresh.app_server_generation) ||
+        (receipt.completed_at && receipt.status !== state && !(receipt.status === "completed" && last_error === NO_SESSION_RESULT)))) return fresh;
       storage.update_operation(operation_id, { ...changes, updated_at });
       storage.update_prompt_submission_by_operation(operation_id, { status, updated_at });
       if (OPERATION_TERMINAL_STATUSES.has(status)) {

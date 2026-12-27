@@ -159,7 +159,7 @@ export class DiagnosticService extends DiagnosticReads {
       try {
         [turn_status, history_text] = turn_status_with_history_text(this.ctx, {
           turn_id, thread_id, last_messages: 10, message_max_chars: 8000, progress_events: 0,
-        });
+        }, row.app_server_generation);
       } catch {
         previews.push({ operationId, action: "skip", reason: "tracked turn missing" });
         continue;

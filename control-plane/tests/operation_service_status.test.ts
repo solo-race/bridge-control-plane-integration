@@ -1,9 +1,11 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { future_iso, now_iso, type Payload } from "../src/common.js";
 import { record_payload } from "../src/hook_installer.js";
+import { McpStorage } from "../src/storage.js";
 import { TurnTracker } from "../src/turn_tracker.js";
+import { CentralWorker } from "../src/worker.js";
 import { service_fixture } from "./service_fixture.js";
 
 function recovery() {
@@ -91,6 +93,68 @@ it("does not mistake a persisted process loss timestamp for business completion"
   hook(turn_id, "exact terminal evidence");
   expect(status(turn_id)).toMatchObject({ status: "completed", reconciliationState: { trustedTerminal: true },
     finalReport: { text: "exact terminal evidence" } });
+});
+
+it("gives fresh owner activity the same precedence over history on a passive client", () => {
+  const { tracker, status, seed, thread_id, hook, storage } = recovery();
+  const turn_id = "observed";
+  tracker.register_turn({ thread_id, turn_id, process_generation: 42 });
+  seed(turn_id, { app_server_generation: 42 });
+  hook(turn_id, "history result");
+  expect(status(turn_id)).toMatchObject({ status: "running", source: "storage",
+    executionObservation: { state: "current" }, reconciliationState: { trustedTerminal: false } });
+  expect(storage.get_tracked_turn(turn_id)?.completed_at).toBeNull();
+  storage.run("UPDATE tracked_turns SET execution_json = json_set(execution_json, '$.lastObservedAt', ?)", [future_iso(-720)]);
+  expect(status(turn_id)).toMatchObject({ status: "completed", finalReport: { text: "history result" } });
+});
+
+it("does not overwrite a concurrent interruption while reading a historical completion", () => {
+  const { tracker, status, seed, thread_id, kb, storage, service } = recovery();
+  const turn_id = "race";
+  seed(turn_id);
+  tracker.register_turn({ thread_id, turn_id });
+  kb(turn_id, "outdated result");
+  const files = service.catalog.kb_history;
+  const read = files.parse_thread_dir.bind(files);
+  vi.spyOn(files, "parse_thread_dir").mockImplementationOnce((...args) => {
+    const snapshot = read(...args);
+    const owner = new McpStorage(storage.path);
+    try {
+      new TurnTracker(owner, { hook_history_enabled: false }).record_event({
+        method: "turn/interrupted", params: { threadId: thread_id, turnId: turn_id },
+      });
+    } finally { owner.close(); }
+    return snapshot;
+  });
+  expect(status(turn_id).status).not.toBe("completed");
+  expect(storage.get_tracked_turn(turn_id)?.status).toBe("interrupted");
+  expect(status(turn_id)).toMatchObject({ status: "interrupted", reconciliationState: { trustedTerminal: true } });
+  expect(storage.get_operation(turn_id)?.final_report_json).toBeNull();
+});
+
+it("cannot use a different generation's terminal receipt to free a writer or publish its report", () => {
+  const { tracker, complete, service, status, seed, thread_id, storage, project_id } = recovery();
+  const turn_id = "reused";
+  seed(turn_id, { app_server_generation: 5 });
+  service.operations.ensure_operation_scheduling(storage.get_operation(turn_id)!);
+  storage.update_operation_scheduling(turn_id, { queue_status: "running", queued_reason: null, updated_at: now_iso() });
+  tracker.register_turn({ thread_id, turn_id, process_generation: 6 });
+  complete(turn_id, "foreign result");
+  const result = status(turn_id);
+  expect(result).toMatchObject({ status: "running", phase: "recovery_pending", slotState: { claimed: true },
+    turnStatus: null, reconciliationState: { trustedTerminal: false } });
+  expect(JSON.stringify(result)).not.toContain("foreign result");
+  const worker = new CentralWorker(service);
+  worker.cleanup_terminal_locks();
+  expect(worker.active_operations()).toHaveLength(1);
+  expect(storage.list_resource_locks({ operation_id: turn_id })).toHaveLength(1);
+  // A delayed status poll must not re-acquire a lock after settlement.
+  storage.update_operation(turn_id, { status: "interrupted" });
+  worker.cleanup_terminal_locks();
+  storage.ensure_thread_active_lock_for_operation(turn_id, {
+    thread_id, project_id, worker_id: "owner", created_at: now_iso(), expires_at: future_iso(60),
+  });
+  expect(storage.list_resource_locks({ operation_id: turn_id })).toEqual([]);
 });
 
 it("corrects a premature completion, invalidates the report and releases locks only on trusted evidence", () => {

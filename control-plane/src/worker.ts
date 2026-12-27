@@ -406,10 +406,13 @@ export class CentralWorker {
     for (const id of ids) {
       const operation = storage.get_operation(id);
       const request = operation && operation_request_from_row(operation);
+      const turn = operation?.turn_id && storage.get_tracked_turn(operation.turn_id);
+      const unresolved = operation?.app_server_generation != null && (turn?.thread_id !== operation.thread_id ||
+        turn?.process_generation !== operation.app_server_generation || !turn?.completed_at);
       if (!operation || !request || !operation_consumes_turn_slot(operation, request)
         || OPERATION_TERMINAL_STATUSES.has(operation.status)
         || (operation.phase !== "recovery_pending" && operation.turn_id && request.runner !== "pi_rpc"
-          && !TURN_ACTIVE_STATUSES.has(storage.get_tracked_turn(operation.turn_id)?.status))) {
+          && !unresolved && !TURN_ACTIVE_STATUSES.has(turn?.status))) {
         storage.release_resource_locks_for_operation(id);
       }
     }
