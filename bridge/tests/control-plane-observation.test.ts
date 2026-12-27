@@ -36,6 +36,23 @@ const current = {
 } as const;
 
 describe("Plane operation status observations", () => {
+  test("projects only bound final prose and whitelisted action evidence, not raw commands or another turn", () => {
+    const action = { kind: "command", outcome: "succeeded", exitCode: 0, test: "pnpm test", durationMs: 15, observedAt: at };
+    const terminal = {
+      ...metadata, status: "completed",
+      sessionResult: { produced: true, source: "assistant" },
+      executionEvidence: { truncated: false, actions: [{ ...action, command: "private command", output: "private" }] },
+      finalReport: { threadId: metadata.threadId, turnId: metadata.turnId, text: "Done.", truncated: false, structured: { private: true } }
+    };
+    const projected = ControlPlaneOperationResponseSchema.parse(terminal);
+    expect(projected.finalReport).toEqual({ text: "Done.", truncated: false });
+    expect(projected.sessionResult).toEqual(terminal.sessionResult);
+    expect(projected.executionEvidence).toEqual({ truncated: false, actions: [action] });
+    for (const change of [{ threadId: "other" }, { turnId: "other" }, { status: "running" }]) {
+      expect(ControlPlaneOperationResponseSchema.parse({ ...terminal, ...change })).not.toHaveProperty("finalReport");
+    }
+  });
+
   test.each(["codex_app_server", "pi_rpc"] as const)("round-trips only the bounded %s fields through durable state", async (runner) => {
     const { root } = await createRepoFixture();
     await writeQueuedV3Run(root, runId, {

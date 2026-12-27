@@ -149,7 +149,7 @@ describe("DelegationV3TaskService", () => {
     const { manifest, runner } = await store.readRun(written.run_id);
     expect(runner).toEqual(input.runner);
     expect(manifest).toMatchObject({
-      task_kind: "prompt", task: { ...input, technical_acceptance_criteria: [] },
+      task_kind: "prompt", result_mode: "runner_observed", task: { ...input, technical_acceptance_criteria: [] },
       product_binding: { kind: "not_required" },
       authorization: {
         caller_scope: input.authorization_scope, effective_scope: input.authorization_scope,

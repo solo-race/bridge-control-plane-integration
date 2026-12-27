@@ -157,6 +157,23 @@ export const ControlPlaneObservationSchema = z.object({
 
 export type ControlPlaneObservation = z.infer<typeof ControlPlaneObservationSchema>;
 
+export const ControlPlaneExecutionEvidenceSchema = z.object({
+  truncated: z.boolean(),
+  actions: z.array(z.object({
+    kind: z.enum(["command", "read", "write", "search", "image", "agent", "tool"]),
+    outcome: z.enum(["succeeded", "failed", "unknown"]),
+    test: z.string().max(64).regex(/^[a-z0-9 -]+$/).nullable(),
+    exitCode: z.number().int().nullable(),
+    durationMs: z.number().int().nonnegative().nullable(),
+    observedAt: z.string().max(64).datetime({ offset: true })
+  })).max(64)
+});
+
+export const ControlPlaneSessionResultSchema = z.object({
+  produced: z.boolean(),
+  source: z.enum(["assistant", "plan", "artifact", "tool"]).nullable()
+});
+
 const QueueStateSchema = z.object({
   queueStatus: z.string().min(1).max(100),
   queuedReason: z.string().max(200).nullable().optional(),
@@ -198,6 +215,14 @@ const ControlPlaneOperationFieldsSchema = z.object({
   workflowId: NullableIdSchema,
   queueState: QueueStateSchema.optional(),
   ...ControlPlaneObservationSchema.shape,
+  sessionResult: ControlPlaneSessionResultSchema.nullish(),
+  executionEvidence: ControlPlaneExecutionEvidenceSchema.nullish(),
+  finalReport: z.object({
+    text: z.string().max(100_000),
+    truncated: z.boolean(),
+    threadId: NullableIdSchema,
+    turnId: NullableIdSchema
+  }).nullish(),
   runnerState: z.object({ promptDisposition: z.string().min(1).max(100).optional() }).optional(),
   nextRecommendedAction: z.string().min(1).max(200),
   recommendedPollAfterSeconds: z.number().int().nonnegative().max(86_400),
@@ -244,6 +269,12 @@ const projectControlPlaneOperation = (value: z.output<typeof ControlPlaneOperati
   workflowId: value.workflowId,
   ...(value.queueState === undefined ? {} : { queueState: value.queueState }),
   ...controlPlaneObservation(value),
+  ...(value.sessionResult ? { sessionResult: value.sessionResult } : {}),
+  ...(value.executionEvidence ? { executionEvidence: value.executionEvidence } : {}),
+  // Never use a different turn's report, even when a runtime reuses the thread.
+  ...(value.status === "completed" && value.threadId && value.finalReport?.threadId === value.threadId
+    && value.finalReport.turnId && value.finalReport.turnId === (value.turnId ?? value.turn_id)
+    ? { finalReport: { text: value.finalReport.text, truncated: value.finalReport.truncated } } : {}),
   ...(value.runnerState === undefined ? {} : { runnerState: value.runnerState }),
   nextRecommendedAction: value.nextRecommendedAction,
   recommendedPollAfterSeconds: value.recommendedPollAfterSeconds,

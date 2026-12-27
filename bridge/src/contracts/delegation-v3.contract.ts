@@ -420,6 +420,7 @@ export const DelegationRunManifestV3Schema = z.object({
   task: DelegationTaskV3Schema,
   prompt_path: DelegationRepoPathV3Schema,
   result_json_path: DelegationRepoPathV3Schema,
+  result_mode: z.literal("runner_observed").optional(),
   manifest_path: DelegationRepoPathV3Schema,
   product_binding: DelegationProductBindingV3Schema,
   review_requirement: DelegationReviewRequirementV3Schema,
@@ -450,7 +451,10 @@ export const DelegationRunManifestV3Schema = z.object({
   if (!sameArray(value.task.forbidden_paths, value.authorization.caller_forbidden_paths)) {
     context.addIssue({ code: "custom", path: ["authorization", "caller_forbidden_paths"], message: "Manifest forbidden paths must match the normalized task." });
   }
-  if (value.task.runner.requested_runner === "pi_rpc") {
+  if (value.result_mode && value.task.runner.mode !== "queued") {
+    context.addIssue({ code: "custom", path: ["result_mode"], message: "Observed results require a queued run." });
+  }
+  if (value.result_mode || value.task.runner.requested_runner === "pi_rpc") {
     const { initial_changed_paths: paths, initial_path_states: states } = value.baseline;
     const remaining = new Set(paths);
     if (states?.length !== paths.length
@@ -458,7 +462,7 @@ export const DelegationRunManifestV3Schema = z.object({
       context.addIssue({
         code: "custom",
         path: ["baseline", "initial_path_states"],
-        message: "Pi manifests require an indexed snapshot of every initially changed path."
+        message: "Observed runs and Pi manifests require an indexed snapshot of every initially changed path."
       });
     }
   }
@@ -514,12 +518,12 @@ export const DelegationConnectedChangeCategoryV3Schema = z.enum([
 export const DelegationConnectedChangeV3Schema = z.union([
   z.object({
     path: DelegationRepoPathV3Schema,
-    reason: ShortTextSchema
+    reason: ShortTextSchema.or(z.literal("")).default("")
   }).strict(),
   z.object({
     paths: z.array(DelegationRepoPathV3Schema).min(1).max(MAX_RESULT_ITEMS),
     category: DelegationConnectedChangeCategoryV3Schema,
-    reason: ShortTextSchema
+    reason: ShortTextSchema.or(z.literal("")).default("")
   }).strict()
 ]);
 
@@ -531,11 +535,11 @@ export const DelegationResultV3Schema = z.object({
   // Result size is enforced as bytes when reading the artifact.
   summary: NonBlankTextSchema,
   changed_files: z.array(DelegationRepoPathV3Schema).max(MAX_RESULT_ITEMS),
-  connected_changes: z.array(DelegationConnectedChangeV3Schema).max(MAX_RESULT_ITEMS),
+  connected_changes: z.array(DelegationConnectedChangeV3Schema).max(MAX_RESULT_ITEMS).default([]),
   commands_run: z.array(ShortTextSchema).max(MAX_RESULT_ITEMS),
   tests: z.array(ShortTextSchema).max(MAX_RESULT_ITEMS),
-  product_acceptance_criteria: z.array(ProductAcceptanceResultV3Schema).max(MAX_PRODUCT_CRITERIA),
-  technical_acceptance_criteria: z.array(TechnicalAcceptanceResultV3Schema).max(MAX_TECHNICAL_CRITERIA),
+  product_acceptance_criteria: z.array(ProductAcceptanceResultV3Schema).max(MAX_PRODUCT_CRITERIA).default([]),
+  technical_acceptance_criteria: z.array(TechnicalAcceptanceResultV3Schema).max(MAX_TECHNICAL_CRITERIA).default([]),
   scope_extension_required: z.array(z.object({
     path_or_area: DelegationRepoPatternV3Schema,
     reason: ShortTextSchema,
@@ -553,9 +557,6 @@ export const DelegationResultV3Schema = z.object({
   const changed = new Set(value.changed_files);
   if (connectedPaths.some((path) => !changed.has(path))) {
     context.addIssue({ code: "custom", path: ["connected_changes"], message: "Connected changes must refer to reported changed_files." });
-  }
-  if (connectedPaths.length !== value.changed_files.length || value.changed_files.some((path) => !connectedPaths.includes(path))) {
-    context.addIssue({ code: "custom", path: ["connected_changes"], message: "Connected-change entries must cover every changed file exactly once." });
   }
   if (value.status === "completed" && (value.blockers.length > 0 || value.scope_extension_required.length > 0)) {
     context.addIssue({ code: "custom", path: ["status"], message: "Completed results cannot contain blockers or scope-extension requirements." });

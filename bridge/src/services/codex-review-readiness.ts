@@ -97,10 +97,11 @@ export function evaluateCodexTechnicalReadiness(input: {
       : input.scope.claimed_but_not_observed.length > 0 || input.scope.observed_but_unreported.length > 0
         ? "failed"
         : input.scope.attribution_ambiguous_paths.length > 0 ? "incomplete" : "passed",
-    connected_changes: input.manifest.schema_version === 3
-      ? !input.resultFound ? "incomplete" : input.connectedChangesComplete ? "passed" : "failed"
-      : "not_applicable",
-    technical_acceptance: technicalAcceptanceStatus(input.technicalAcceptance, input.resultFound),
+    // Optional explanatory metadata is not a substitute for observed scope.
+    connected_changes: input.manifest.schema_version === 3 && input.resultFound && input.connectedChangesComplete
+      ? "passed" : "not_applicable",
+    technical_acceptance: input.manifest.schema_version === 3 && !input.manifest.task.technical_acceptance_criteria.length
+      ? "not_applicable" : technicalAcceptanceStatus(input.technicalAcceptance, input.resultFound),
     validation: validationStatus(validationRequested, input.gitReview)
   };
   const blockingReasons = reasonCodes(checks, "failed");

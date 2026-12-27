@@ -470,6 +470,20 @@ describe("Delegation v3 contracts", () => {
     }), "fixture", RUN_ID)).toThrow();
   });
 
+  test("connected-change explanations and acceptance forms are optional, not path authority", () => {
+    const base = {
+      schema_version: 3, repo_id: "fixture", run_id: RUN_ID, status: "completed", summary: "Done",
+      changed_files: ["src/a.ts", "src/b.ts"], commands_run: [], tests: [],
+      scope_extension_required: [], blockers: [], followups: []
+    };
+    expect(DelegationResultV3Schema.parse(base)).toMatchObject({
+      connected_changes: [], product_acceptance_criteria: [], technical_acceptance_criteria: []
+    });
+    expect(DelegationResultV3Schema.parse({ ...base, connected_changes: [{ path: "src/a.ts" }] }))
+      .toMatchObject({ connected_changes: [{ path: "src/a.ts", reason: "" }] });
+    expect(DelegationResultV3Schema.safeParse({ ...base, connected_changes: [{ path: "src/other.ts" }] }).success).toBe(false);
+  });
+
   test("represents blocked work through structured scope extension", () => {
     const result = DelegationResultV3Schema.parse({
       schema_version: 3,

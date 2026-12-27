@@ -414,7 +414,7 @@ function connectedChangesAreComplete(
   result: DelegationResultV3 | undefined
 ): boolean {
   if (manifest?.schema_version !== 3) return true;
-  if (!result) return false;
+  if (!result?.connected_changes.length) return false;
   const changed = [...result.changed_files].sort();
   const connected = delegationConnectedChangePaths(result).sort();
   return changed.length === connected.length

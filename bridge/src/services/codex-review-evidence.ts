@@ -18,8 +18,8 @@ export async function readReviewPathStates(
   claimedPaths: readonly string[]
 ): Promise<GitPathState[] | undefined> {
   if (manifest?.schema_version !== 3) return undefined;
-  // Pi compares every dirty baseline path, even if it is clean now or omitted from RESULT.json.
-  if (manifest.task.runner.requested_runner === "pi_rpc") {
+  // Compare every dirty baseline path, including files that are now clean.
+  if (manifest.result_mode || manifest.task.runner.requested_runner === "pi_rpc") {
     return git.pathStates(manifest.baseline.initial_changed_paths, true);
   }
   if (!manifest.baseline.initial_path_states) return undefined;
@@ -27,7 +27,7 @@ export async function readReviewPathStates(
 }
 
 export function piBaselineDrift(manifest: DelegationRunManifestV3, currentPathStates: readonly GitPathState[]): string[] {
-  // The manifest schema requires a complete indexed baseline for Pi.
+  // These manifests require a complete indexed baseline.
   const baselineStates = new Map(manifest.baseline.initial_path_states!.map((state) => [state.path, state]));
   const currentStates = new Map(currentPathStates.map((state) => [state.path, state]));
   const paths = initialReviewPaths(manifest, manifest.run_id);
@@ -61,8 +61,8 @@ export function correlateCodexReviewPaths(input: {
       ? input.manifest.caller_forbidden_paths
       : (input.manifest?.forbidden_paths ?? []));
 
-  if (input.manifest?.schema_version === 3 && input.manifest.task.runner.requested_runner === "pi_rpc") {
-    if (input.currentPathStates === undefined) throw new Error("Pi review requires current Git path states.");
+  if (input.manifest?.schema_version === 3 && (input.manifest.result_mode || input.manifest.task.runner.requested_runner === "pi_rpc")) {
+    if (input.currentPathStates === undefined) throw new Error("Indexed review requires current Git path states.");
     const dirtyBaselineChanges = piBaselineDrift(input.manifest, input.currentPathStates);
     const attributable = uniqueSorted([...observedAfterBaseline, ...dirtyBaselineChanges]);
     const observed = uniqueSorted([...attributable, ...committed]);

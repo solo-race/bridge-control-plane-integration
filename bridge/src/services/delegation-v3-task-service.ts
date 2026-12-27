@@ -91,7 +91,8 @@ export class DelegationV3TaskService {
     reason?: string
   ): Promise<z.infer<typeof DelegationWriteResultV3Schema>> {
     const resolved = await this.resolveTask(taskInput);
-    const baseline = await this.captureBaseline(resolved.task.run_id!, resolved.task.runner.requested_runner === "pi_rpc");
+    const observed = resolved.task.runner.mode === "queued";
+    const baseline = await this.captureBaseline(resolved.task.run_id!, observed || resolved.task.runner.requested_runner === "pi_rpc");
     const effectiveForbidden = effectiveForbiddenPatterns(resolved.task.forbidden_paths);
     const paths = codexRunPaths(resolved.task.run_id!);
     const promptWithoutBaseline = renderDelegationPromptV3({
@@ -106,6 +107,7 @@ export class DelegationV3TaskService {
     const promptSha256 = sha256Text(prompt);
     const manifest = DelegationRunManifestV3Schema.parse({
       schema_version: 3,
+      ...(observed ? { result_mode: "runner_observed" } : {}),
       repo_id: resolved.task.repo_id,
       run_id: resolved.task.run_id,
       title: resolved.task.title,
