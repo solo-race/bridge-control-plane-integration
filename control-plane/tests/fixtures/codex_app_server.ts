@@ -9,6 +9,7 @@ assert.deepEqual(process.argv.slice(2), ["app-server"]);
 let initialized = false;
 let questionId = "";
 let turnId = "";
+let lateReceipt: (() => void) | undefined;
 function emit(data: Payload) {
   process.stdout.write(JSON.stringify(data) + "\n");
 }
@@ -46,11 +47,19 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply({ text: "Σ".repeat(150_000) }); break;
     }
     case "thread/start": reply({ thread: { id: "thread" }, params }); break;
+    case "release/receipt": lateReceipt?.(); reply(); break;
     case "turn/start": {
       turnId = "turn-" + id;
       const prompt = params.input[0].text;
       const turn = { id: turnId };
-      if (prompt === "tool holds stdout") {
+      if (prompt === "hold start receipt") {
+        lateReceipt = () => {
+          reply({ turn });
+          finish("late receipt, one turn");
+        };
+      } else if (prompt === "reject start") {
+        emit({ id, error: { code: -32602, message: "Rejected prompt." } });
+      } else if (prompt === "tool holds stdout") {
         // The app-server can die while a tool still owns its output pipe.
         spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { stdio: ["ignore", "inherit", "ignore"] }).unref();
         reply({ turn, params });

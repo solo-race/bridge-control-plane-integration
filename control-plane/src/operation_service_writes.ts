@@ -149,6 +149,8 @@ export class OperationWrites {
       }
       const active = operations.active_turn_for_thread(thread_id);
       if (active) throw busy(thread_id, active.status || "running");
+      if (storage.get(`SELECT 1 FROM codex_operations WHERE thread_id = ? AND status = 'running'
+          AND phase = 'recovery_pending' AND turn_id IS NULL`, [thread_id])) throw busy(thread_id, "recovery_pending");
     }
     const timeout_seconds = timeout(args), message_max_chars = preview_limit(args);
     apply_plan_mode_runtime_policy(args, { config });
@@ -186,10 +188,13 @@ export class OperationWrites {
       }
       // Persist the created thread before naming it or sending any input. A
       // retry after this point must resume this thread, not create another.
-      if (operation_id) storage.update_operation(operation_id, {
-        status: "starting_turn", phase: "starting_turn", chat_id, thread_id, project_id, cwd,
-        updated_at: now_iso(), app_server_generation: client.process_generation,
-      });
+      if (operation_id) {
+        const claim = storage.run(`UPDATE codex_operations SET status = 'starting_turn', phase = 'starting_turn',
+          chat_id = ?, thread_id = ?, project_id = ?, cwd = ?, updated_at = ?, app_server_generation = ?
+          WHERE operation_id = ? AND lease_owner = ? AND turn_id IS NULL AND status IN ('starting_thread', 'starting_turn')`,
+        [chat_id, thread_id, project_id, cwd, now_iso(), client.process_generation, operation_id, this.ctx.worker_owner]);
+        if (!claim.changes) throw send_failed("Lost the operation lease before turn/start.");
+      }
       if (!resume) {
         if (prompt_id) storage.update_prompt_submission(prompt_id, { status: "starting_turn", chat_id, thread_id, updated_at: now_iso() });
         if (args.title) await client.thread_name_set(thread_id, String(args.title));
@@ -204,16 +209,27 @@ export class OperationWrites {
         ...start, thread_id, input_items: turn_start_input_items(message, args), effort: reasoning_effort || config.default_effort,
         summary: config.default_summary, collaboration_mode: mode, output_schema: isObject(args._output_schema) ? args._output_schema : null,
         chat_id, project_id, project_path: cwd,
+        before_write: operation_id ? (requestId, generation) => {
+          // From this instruction on, a crash cannot tell us whether the
+          // runtime accepted the prompt. Make the row non-startable first.
+          const at = now_iso();
+          const attempt = storage.run(`UPDATE codex_operations SET status = 'running', phase = 'recovery_pending',
+            execution_json = ?, updated_at = ? WHERE operation_id = ? AND lease_owner = ?
+            AND status = 'starting_turn' AND thread_id = ? AND turn_id IS NULL AND app_server_generation = ?`,
+          [JSON.stringify({ requestId, stage: "starting_turn", reason: "turn_receipt_pending", reasonAt: at }),
+            at, operation_id, this.ctx.worker_owner, thread_id, generation]);
+          if (!attempt.changes) throw send_failed("Lost the operation lease before turn/start.");
+        } : undefined,
       });
       turn_id = extract_turn_id(result);
       if (!turn_id) throw send_failed("turn/start did not return turn id");
     } catch (error) {
-      if (prompt_id) storage.update_prompt_submission(prompt_id, { status: "failed", updated_at: now_iso() });
+      if (prompt_id && !operation_id) storage.update_prompt_submission(prompt_id, { status: "failed", updated_at: now_iso() });
       throw error;
     }
     const running = { status: "running", chat_id, thread_id, turn_id, project_id, updated_at: now_iso() };
     if (operation_id) storage.update_operation(operation_id, {
-      ...running, phase: "running", cwd, last_error: null, next_attempt_at: null,
+      ...running, phase: "running", cwd, last_error: null, next_attempt_at: null, execution_json: null,
       app_server_generation: result._processGeneration || client.process_generation,
     });
     if (prompt_id) storage.update_prompt_submission(prompt_id, running);

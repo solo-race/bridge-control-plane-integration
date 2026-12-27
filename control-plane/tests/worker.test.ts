@@ -60,6 +60,45 @@ it("submits on a client and dispatches exactly once under competing workers and 
   expect(peer.service.app_server).toBeNull();
 });
 
+it("holds an unacknowledged turn/start across recovery and binds only its late RPC receipt", async () => {
+  const { client, storage, worker, makeWorker, submit, join } = setup({ inherit_permissions: true });
+  const id = submit("hold start receipt", { timeout_seconds: 1 });
+  const status = () => client.operations.codex_get_operation_status({ operation_id: id });
+  worker.schedule_startable_operations();
+  await join();
+  expect(status()).toMatchObject({
+    status: "running", phase: "recovery_pending", turnId: null, pollRecommended: true,
+    executionObservation: { state: "unknown", currentStatus: null, reason: "turn_receipt_missing" },
+    slotState: { claimed: true }, reconciliationState: { trustedTerminal: false },
+  });
+  const peer = makeWorker();
+  peer.schedule_startable_operations();
+  expect(peer.active_operations().map(row => row.operation_id)).toEqual([id]);
+  expect(peer.service.app_server).toBeNull();
+  expect(storage.list_resource_locks({ operation_id: id }).length).toBeGreaterThan(0);
+  expect(submit("hold start receipt", { timeout_seconds: 1 })).toBe(id);
+  expect(storage.get_operation(id)?.attempt_count).toBe(1);
+  const app = worker.service.app_server!;
+  await app.request("release/receipt", {}, 2);
+  expect(status()).toMatchObject({
+    status: "completed", turnId: expect.any(String), finalReport: { text: "late receipt, one turn" },
+    reconciliationState: { trustedTerminal: true }, slotState: { claimed: false },
+  });
+  expect(storage.get_prompt_submission_by_operation(id)?.status).toBe("completed");
+  expect(storage.list_resource_locks({ operation_id: id })).toEqual([]);
+});
+
+it("distinguishes a matched turn/start refusal from a lost receipt", async () => {
+  const { client, worker, submit, join } = setup();
+  const operation_id = submit("reject start");
+  worker.schedule_startable_operations();
+  await join();
+  expect(await client.call("codex_get_operation_status", { operation_id })).toMatchObject({
+    status: "failed", phase: "failed", lastError: "Rejected prompt.", attemptCount: 1,
+    pollRecommended: false, slotState: { claimed: false },
+  });
+});
+
 it.skipIf(process.platform === "win32")("observes app-server SIGKILL despite healthy worker heartbeats and inherited tool stdout", async () => {
   const { client, storage, worker, submit, join } = setup();
   const operation_id = submit("tool holds stdout");

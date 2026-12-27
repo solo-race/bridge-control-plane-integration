@@ -230,7 +230,7 @@ export class OperationStatus {
       latestProgressAt: turn.latestProgressAt ?? null, tokenUsage: turn.tokenUsage ?? null,
       modelReroutes: turn.modelReroutes ?? [], warnings: turn.warnings ?? [],
     });
-    const pending = pi || unconfirmedSteer ? [] : this.ctx.lifecycle.pending_interactions_for_context({ thread_id, turn_id, status: "pending", limit: 20 });
+    const pending = pi || unconfirmedSteer || !turn_id ? [] : this.ctx.lifecycle.pending_interactions_for_context({ thread_id, turn_id, status: "pending", limit: 20 });
     const interactions: Payload[] = pending.length ? pending : turn?.pendingInteractions || [];
     response.pendingInteractions = interactions;
     const report = this.operation_final_report(latest, { turn_status: turn, message_max_chars, history_text });

@@ -110,6 +110,9 @@ export class OperationService extends OperationStatus {
     const { storage } = this.ctx;
     const updated_at = now_iso();
     storage.transaction(() => {
+      const current = storage.get_operation(operation_id);
+      if (!current || OPERATION_TERMINAL_STATUSES.has(current.status)
+          || (current.lease_owner && current.lease_owner !== this.ctx.worker_owner)) return;
       storage.update_operation(operation_id, { status, phase: status, updated_at, ...fields });
       storage.update_prompt_submission_by_operation(operation_id, { status, updated_at, ...fields });
     });
@@ -290,6 +293,16 @@ export class OperationService extends OperationStatus {
     const detail = message(error);
     const safe = redact_text(detail, { max_chars: 500 });
     log.warning("operation run failed operation_id=%s error=%s", operation_id, safe);
+    if (current.lease_owner !== this.ctx.worker_owner || OPERATION_TERMINAL_STATUSES.has(current.status)) return;
+    if (!current.turn_id && current.phase === "recovery_pending") {
+      if (error instanceof CodexMcpError && error.details.rpcRejected) {
+        this.transition(operation_id, "failed", { last_error: safe, completed_at: now_iso(), execution_json: null });
+      } else {
+        this.ctx.storage.transaction(() => this.ctx.storage.hold_uncertain_operation(current, now_iso(),
+          "turn_receipt_missing", "No confirmed turn/start response; prompt not retried. " + safe));
+      }
+      return;
+    }
     if (has_turn_receipt(current)) {
       this.transition(operation_id, "running", {
         last_error: cancelled ? "MCP server shut down after turn/start; poll tracked turn status."

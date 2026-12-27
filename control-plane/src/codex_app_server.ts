@@ -1,12 +1,12 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { isObject, now_iso, VERSION, type Payload } from "./common.js";
+import { isObject, json_loads_dict, now_iso, VERSION, type Payload } from "./common.js";
 import { WINDOWS_CMD, type ServerConfig } from "./config.js";
 import { app_server_busy, app_server_unavailable, CodexMcpError, send_failed, timeout } from "./errors.js";
 import { is_supported_interaction_method, PendingInteractionManager, redact_response_for_storage } from "./pending_interactions.js";
 import type { McpStorage } from "./storage.js";
-import { TurnTracker } from "./turn_tracker.js";
+import { TurnTracker, type RegisterTurn } from "./turn_tracker.js";
 
 type Child = ChildProcessWithoutNullStreams;
 type Timeout = number | null;
@@ -23,6 +23,7 @@ interface TurnOptions extends StartOptions {
   thread_id: string; input_items: Payload[]; effort: string; summary: string;
   collaboration_mode?: Payload | null; output_schema?: Payload | null;
   chat_id?: string | null; project_id?: string | null; project_path?: string | null;
+  before_write?: (id: number, generation: number) => void;
 }
 interface ForkOptions extends Timed {
   thread_id: string; cwd?: string | null; approval_policy?: string | null; sandbox?: string | null;
@@ -211,7 +212,8 @@ export class CodexAppServerClient {
     return this.rpc(method, params, timeout_seconds);
   }
 
-  private async rpc(method: string, params: Payload | null, timeout_seconds: Timeout): Promise<unknown> {
+  private async rpc(method: string, params: Payload | null, timeout_seconds: Timeout,
+    before_write?: TurnOptions["before_write"]): Promise<unknown> {
     const id = ++this.request_id;
     const generation = this.process_generation;
     const future = Promise.withResolvers<unknown>();
@@ -221,7 +223,8 @@ export class CodexAppServerClient {
       future.reject(timeout("Codex app-server request timed out: " + method, { method }));
     }, timeout_seconds * 1000);
     try {
-      const [result] = await Promise.all([future.promise, this.send({ jsonrpc: "2.0", id, method, params })]);
+      const frame = { jsonrpc: "2.0", id, method, params };
+      const [result] = await Promise.all([future.promise, this.send(frame, frame, before_write)]);
       return isObject(result) ? { ...result, _requestId: id, _processGeneration: generation } : result;
     } finally {
       if (timer) clearTimeout(timer);
@@ -232,12 +235,13 @@ export class CodexAppServerClient {
   notify(method: string, params: Payload) { return this.send({ jsonrpc: "2.0", method, params }); }
   respond_success(id: unknown, result: Payload) { return this.send({ jsonrpc: "2.0", id, result }); }
 
-  private async send(payload: Payload, evidence = payload): Promise<void> {
+  private async send(payload: Payload, evidence = payload, before_write?: TurnOptions["before_write"]): Promise<void> {
     const child = this.process;
     if (!child || !this.running) throw app_server_unavailable("Codex app-server is not running.");
     // A single stream write per frame keeps concurrent requests ordered. Use
     // the write callback for backpressure and EPIPE, never another readline.
     const line = JSON.stringify(payload) + "\n";
+    before_write?.(payload.id, this.process_generation);
     await new Promise<void>((resolve, reject) => {
       child.stdin.write(line, error => error ? reject(error) : resolve());
     });
@@ -280,15 +284,46 @@ export class CodexAppServerClient {
       if (future) {
         // A matched RPC error is a refusal, unlike a timeout or lost pipe:
         // the caller has a definite answer about this request.
-        if ("error" in payload) future.reject(send_failed(String(payload.error?.message || "Codex app-server error")));
+        if ("error" in payload) future.reject(send_failed(String(payload.error?.message || "Codex app-server error"), { rpcRejected: true }));
         else {
           const result = payload.result ?? null;
           this.best_effort("thread snapshot write", () => this.tracker.record_thread_snapshot(result, { received_at }));
           future.resolve(result);
         }
+      } else if (Number.isSafeInteger(payload.id)) {
+        this.best_effort("late turn receipt", () => this.late_turn_receipt(payload, received_at));
       }
     }
     this.audit("inbound", payload, received_at);
+  }
+
+  // Never infer a missing receipt from the newest turn on a thread. A late
+  // response still has a unique (process generation, request id) binding.
+  private late_turn_receipt(reply: Payload, updated_at: string): void {
+    const { storage, process_generation } = this;
+    storage.transaction(() => {
+      const row = storage.get(`SELECT * FROM codex_operations WHERE app_server_generation = ?
+        AND turn_id IS NULL AND status = 'running' AND phase = 'recovery_pending'
+        AND execution_json ->> 'requestId' = ?`, [process_generation, reply.id]);
+      if (!row) return;
+      const { operation_id, thread_id, chat_id, cwd, project_id } = row;
+      const failed = "error" in reply;
+      const status = failed ? "failed" : "running";
+      const turn_id = reply.result?.turnId || reply.result?.turn?.id;
+      if (!failed) {
+        if (!turn_id || (reply.result.threadId && reply.result.threadId !== thread_id)) return;
+        const request = json_loads_dict(row.request_json);
+        this.register_start({ thread_id, chat_id, project_id, project_path: cwd, user_message: request.message,
+          turn_id, request_id: String(reply.id), process_generation });
+      }
+      storage.update_operation(operation_id, {
+        status, phase: status, turn_id: failed ? null : turn_id, updated_at, execution_json: null,
+        completed_at: failed ? updated_at : null, last_error: failed ? "Codex rejected turn/start." : null,
+      });
+      storage.update_prompt_submission_by_operation(operation_id, { status, turn_id: failed ? null : turn_id, updated_at });
+      storage.update_operation_scheduling(operation_id, { queue_status: status, queued_reason: null, updated_at });
+      if (failed) storage.release_resource_locks_for_operation(operation_id);
+    });
   }
 
   private async server_request(child: Child, method: string, id: unknown, params: Payload): Promise<void> {
@@ -397,23 +432,30 @@ export class CodexAppServerClient {
     if (model) params.model = model;
     if (collaboration_mode != null) params.collaborationMode = collaboration_mode;
     if (output_schema != null) params.outputSchema = output_schema;
-    const result = await this.call("turn/start", params, timeout_seconds);
+    if (!options.before_write) await this.start();
+    const result = as_object(await this.rpc("turn/start", params, timeout_seconds, options.before_write));
+    if (result.threadId && result.threadId !== thread_id) throw send_failed("turn/start returned another thread.");
     const turn_id = result.turnId || result.turn?.id;
     if (turn_id) {
-      // A response and its first approval can arrive in the same read. Do
-      // not downgrade the waiting state when binding the accepted request.
-      const current = this.storage.get_tracked_turn(String(turn_id));
-      const status = current && ["waiting_for_user_input", "waiting_for_approval", "first_message_received"].includes(current.status)
-        ? current.status : "running";
-      this.tracker.register_turn({
+      this.register_start({
         turn_id: String(turn_id), thread_id, chat_id, project_id, project_path: project_path || cwd,
-        status, started_at: now_iso(), model, permission_mode: params.approvalPolicy,
+        started_at: now_iso(), model, permission_mode: params.approvalPolicy,
         user_message: input_items.find(item => typeof item?.text === "string" && item.text)?.text ?? null,
         request_id: result._requestId != null ? String(result._requestId) : null,
         process_generation: Number(result._processGeneration || this.process_generation),
       });
     }
     return result;
+  }
+
+  private register_start(options: RegisterTurn): void {
+    // A response and its first approval can arrive in the same read.
+    const current = this.storage.get_tracked_turn(options.turn_id);
+    if (current?.process_generation != null && current.process_generation !== options.process_generation)
+      throw send_failed("turn/start returned a turn owned by another app-server generation.");
+    const status = current && ["waiting_for_user_input", "waiting_for_approval", "first_message_received"].includes(current.status)
+      ? current.status : "running";
+    this.tracker.register_turn({ ...options, status });
   }
 
   async turn_interrupt({ thread_id, turn_id, timeout_seconds = 30 }: Timed & { thread_id: string; turn_id: string }) {
