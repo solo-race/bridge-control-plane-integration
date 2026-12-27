@@ -10,7 +10,6 @@ const MAX_RESULT_BYTES = 128 * 1024;
 const FINALIZATION_WINDOW_MS = 2_000;
 const FINALIZATION_INTERVAL_MS = 100;
 
-export type ResultInspectionStatus = "missing" | "valid" | "invalid";
 export type ResultInspectionInvalidReason = "artifact_invalid" | "result_invalid" | "acceptance_mismatch";
 
 export type ResultInspection =

@@ -48,9 +48,9 @@ import { ValidateInputSchema, ValidateResultSchema } from "../src/contracts/vali
 import { CurrentWorkSessionInputSchema, CurrentWorkSessionResultSchema, StartWorkSessionInputSchema, StartWorkSessionResultSchema, UpdateWorkSessionInputSchema, UpdateWorkSessionResultSchema } from "../src/contracts/work-session.contract.js";
 import { RepoReaderConfigSchema } from "../src/config/schema.js";
 import { nonDestructiveMutationAnnotations, readOnlyAnnotations, remoteGitAnnotations, safeMutationAnnotations, writeAnnotations } from "../src/tools/annotations.js";
-import { CANONICAL_TOOL_ORDER, toolRegistry, toolsForPackage } from "../src/tools/registry.js";
+import { CANONICAL_TOOL_ORDER, toolRegistry } from "../src/tools/registry.js";
 import { toolContracts } from "../src/tools/contracts.js";
-import { MUTATING_TOOL_NAMES, isMutatingToolName } from "../src/tools/mutating-tools.js";
+import { MUTATING_TOOL_NAMES } from "../src/tools/mutating-tools.js";
 import { createAuditEvent } from "../src/runtime/telemetry.js";
 
 function expectFieldDescriptions(fields: Array<[string, { description?: string }]>): void {
@@ -133,7 +133,7 @@ describe("tool registry contracts", () => {
       if (["repo_git_fetch", "repo_git_pull", "repo_git_push"].includes(tool.name)) {
         expect(tool.annotations).toEqual(remoteGitAnnotations);
         expect(tool.preserveInputSchema).toBe(true);
-      } else if (isMutatingToolName(tool.name)) {
+      } else if (MUTATING_TOOL_NAMES.includes(tool.name)) {
         expect(tool.annotations).toEqual(
           tool.name === "repo_code_index"
             ? safeMutationAnnotations
@@ -343,8 +343,8 @@ describe("tool registry contracts", () => {
     expect(restorePaths?.outputSchema).toBe(GitRestorePathsResultSchema);
     expect(restorePaths?.annotations).toEqual(writeAnnotations);
 
-    expect(isMutatingToolName("repo_git_review")).toBe(false);
-    expect(isMutatingToolName("repo_last_write")).toBe(false);
+    expect(MUTATING_TOOL_NAMES.includes("repo_git_review")).toBe(false);
+    expect(MUTATING_TOOL_NAMES.includes("repo_last_write")).toBe(false);
   });
 
   test("internal registry composes exact packages without changing the canonical surface", () => {
@@ -353,6 +353,7 @@ describe("tool registry contracts", () => {
     expect(new Set(toolRegistry.map((tool) => tool.handler)).size).toBe(toolRegistry.length);
     expect([...CANONICAL_TOOL_ORDER].sort()).toEqual(Object.keys(toolContracts).sort());
 
+    const toolsForPackage = (name: string) => toolRegistry.filter((tool) => tool.package === name);
     expect(toolsForPackage("developer").map((tool) => tool.name)).toEqual([
       "repo_list_roots",
       "repo_policy_explain",

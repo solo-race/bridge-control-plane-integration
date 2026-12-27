@@ -5,8 +5,8 @@ import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, describe, expect, test } from "vitest";
 import {
-  AGENT_RUNNER_SUPERVISOR_MUTEX_PATH,
-  AGENT_RUNNER_SUPERVISOR_RECONCILE_WAIT_BUDGET_MS,
+  SUPERVISOR_MUTEX_RELATIVE_PATH,
+  MUTEX_RECONCILE_WAIT_BUDGET_MS,
   DelegationSupervisorStore,
   type SupervisorPublishInput
 } from "../src/delegation/supervisor-store.js";
@@ -34,7 +34,7 @@ afterEach(async () => {
 describe("supervisor admission-block clear under publication contention", () => {
   test("clears the operator's target after a publication hold that outlasts a quick retry", async () => {
     const root = await createRoot();
-    const mutexPath = join(root, AGENT_RUNNER_SUPERVISOR_MUTEX_PATH);
+    const mutexPath = join(root, SUPERVISOR_MUTEX_RELATIVE_PATH);
     const store = new DelegationSupervisorStore(root);
     await writeBlockedState(store);
     await holdMutex(root);
@@ -106,7 +106,7 @@ describe("supervisor admission-block clear under publication contention", () => 
 
   test("fails closed within the reconciliation budget when a holder never releases", async () => {
     const root = await createRoot();
-    const mutexPath = join(root, AGENT_RUNNER_SUPERVISOR_MUTEX_PATH);
+    const mutexPath = join(root, SUPERVISOR_MUTEX_RELATIVE_PATH);
     const store = new DelegationSupervisorStore(root);
     await writeBlockedState(store);
     await holdMutex(root);
@@ -120,8 +120,8 @@ describe("supervisor admission-block clear under publication contention", () => 
 
     // The wait is real but bounded: it outlasts a burst of publications, then
     // reports contention instead of waiting out the staleness horizon.
-    expect(waited).toBeGreaterThanOrEqual(AGENT_RUNNER_SUPERVISOR_RECONCILE_WAIT_BUDGET_MS / 2);
-    expect(waited).toBeLessThan(AGENT_RUNNER_SUPERVISOR_RECONCILE_WAIT_BUDGET_MS + 3_000);
+    expect(waited).toBeGreaterThanOrEqual(MUTEX_RECONCILE_WAIT_BUDGET_MS / 2);
+    expect(waited).toBeLessThan(MUTEX_RECONCILE_WAIT_BUDGET_MS + 3_000);
 
     // The failed clear changed nothing: the holder kept its claim and the
     // record kept every blocked run.
@@ -181,9 +181,9 @@ function publishInput(overrides: Partial<SupervisorPublishInput> = {}): Supervis
  */
 async function holdMutex(root: string): Promise<void> {
   const at = new Date().toISOString();
-  await mkdir(dirname(join(root, AGENT_RUNNER_SUPERVISOR_MUTEX_PATH)), { recursive: true });
+  await mkdir(dirname(join(root, SUPERVISOR_MUTEX_RELATIVE_PATH)), { recursive: true });
   await writeFile(
-    join(root, AGENT_RUNNER_SUPERVISOR_MUTEX_PATH),
+    join(root, SUPERVISOR_MUTEX_RELATIVE_PATH),
     `${JSON.stringify({
       schema_version: 1,
       token: randomUUID(),

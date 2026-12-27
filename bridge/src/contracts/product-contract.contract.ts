@@ -186,7 +186,6 @@ export type ProductContractLoadResult = z.infer<typeof ProductContractLoadResult
 export type ProductContractDiagnosticCode = z.infer<typeof ProductContractDiagnosticCodeSchema>;
 export type ProductContextSelectionInput = z.infer<typeof ProductContextSelectionInputSchema>;
 export type ProductContextSelectionResult = z.infer<typeof ProductContextSelectionResultSchema>;
-export type ProductTaskKind = z.infer<typeof ProductTaskKindSchema>;
 
 function hasDuplicates(values: readonly string[]): boolean {
   return new Set(values).size !== values.length;

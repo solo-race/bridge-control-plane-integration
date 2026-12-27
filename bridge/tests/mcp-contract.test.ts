@@ -7,11 +7,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
-import { SERVER_INSTRUCTIONS, createMcpServer } from "../src/register.js";
+import { SERVER_INSTRUCTIONS } from "../src/instructions.js";
+import { createMcpServer } from "../src/register.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { nonDestructiveMutationAnnotations, readOnlyAnnotations, safeMutationAnnotations, writeAnnotations } from "../src/tools/annotations.js";
 import { toolRegistry } from "../src/tools/registry.js";
-import { MUTATING_TOOL_NAMES, isMutatingToolName } from "../src/tools/mutating-tools.js";
+import { MUTATING_TOOL_NAMES } from "../src/tools/mutating-tools.js";
 import { JPEG_FIXTURE, PNG_FIXTURE } from "./fixtures/bitmap-previews.js";
 
 const execFileAsync = promisify(execFile);
@@ -58,6 +59,7 @@ describe("MCP contract", () => {
       const listed = await client.listTools();
       expect(listed.tools.map((tool) => tool.name)).toEqual(toolRegistry.map((tool) => tool.name));
 
+      const mutatingTools = new Set<string>(MUTATING_TOOL_NAMES);
       for (const tool of listed.tools) {
         expect(tool.title).toEqual(expect.any(String));
         expect(tool.description).toEqual(expect.stringMatching(/^Use this when/));
@@ -73,7 +75,7 @@ describe("MCP contract", () => {
               { properties: { ok: { const: false } }, required: ["ok", "error"] }
             ]
           });
-        } else if (isMutatingToolName(tool.name)) {
+        } else if (mutatingTools.has(tool.name)) {
           expect(tool.annotations).toMatchObject(
             tool.name === "repo_code_index"
               ? safeMutationAnnotations

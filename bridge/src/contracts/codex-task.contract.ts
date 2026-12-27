@@ -451,5 +451,4 @@ export type CodexTaskResult = z.infer<typeof CodexTaskResultSchema>;
 export type CodexTaskWriteResult = z.infer<typeof CodexTaskWriteResultSchema>;
 export type CodexReviewInput = z.infer<typeof CodexReviewInputSchema>;
 export type CodexParsedResult = z.infer<typeof CodexParsedResultSchema>;
-export type CodexStructuredResult = z.infer<typeof CodexStructuredResultSchema>;
 export type CodexReviewResult = z.infer<typeof CodexReviewResultSchema>;

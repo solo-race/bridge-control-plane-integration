@@ -647,7 +647,6 @@ function assertDelegationOutputAlignment(
   }
 }
 
-export type DelegationTaskKindV3 = z.infer<typeof DelegationTaskKindV3Schema>;
 export type DelegationTaskV3Input = z.input<typeof DelegationTaskV3InputSchema>;
 export type DelegationTaskV3ToolInput = z.input<typeof DelegationTaskV3ToolInputSchema>;
 export type DelegationTaskV3ToolOutput = z.output<typeof DelegationTaskV3ToolInputSchema>;
@@ -658,7 +657,6 @@ export type DelegationTaskV3 = z.infer<typeof DelegationTaskV3Schema>;
 export type DelegationRunManifestV3 = z.infer<typeof DelegationRunManifestV3Schema>;
 export type DelegationResultV3 = z.infer<typeof DelegationResultV3Schema>;
 export type DelegationProductBindingV3 = z.infer<typeof DelegationProductBindingV3Schema>;
-export type DelegationReviewRequirementV3 = z.infer<typeof DelegationReviewRequirementV3Schema>;
 
 type TaskCollections =
   | z.infer<typeof PromptTaskInputV3Schema | typeof PromptTaskV3Schema>

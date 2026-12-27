@@ -15,7 +15,7 @@ import {
   type AgentRunnerSupervisorState
 } from "../src/delegation/artifact-contracts.js";
 import {
-  AGENT_RUNNER_SUPERVISOR_MUTEX_PATH,
+  SUPERVISOR_MUTEX_RELATIVE_PATH,
   AGENT_RUNNER_SUPERVISOR_STATE_PATH,
   DelegationSupervisorStore,
   type SupervisorPublishInput
@@ -594,7 +594,7 @@ describe("supervisor publisher ownership", () => {
   test("fails closed on a live acquisition mutex and recovers a stale or malformed one", async () => {
     const root = await createTempRoot("supervisor-acquisition-mutex-");
     const store = new DelegationSupervisorStore(root);
-    const mutexPath = join(root, AGENT_RUNNER_SUPERVISOR_MUTEX_PATH);
+    const mutexPath = join(root, SUPERVISOR_MUTEX_RELATIVE_PATH);
     await mkdir(dirname(mutexPath), { recursive: true });
     const holder = {
       schema_version: 1,

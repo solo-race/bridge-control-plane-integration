@@ -8,7 +8,7 @@ import {
   isTransientRecoveryCode,
   nextAttemptDelayMs,
   observationEndsRecoveryEpisode,
-  OBSERVATION_GUIDANCE_ACTIONS,
+  OBSERVATION_GUIDANCE_ACTION_SET,
   RECOVERY_BACKOFF_BASE_MS,
   RECOVERY_BACKOFF_CAP_MS,
   RECOVERY_WINDOW_MS,
@@ -156,7 +156,7 @@ describe("bounded recovery policy", () => {
   });
 
   test("accepts observation guidance and flags every repair-shaped action", () => {
-    expect(OBSERVATION_GUIDANCE_ACTIONS).toEqual([
+    expect([...OBSERVATION_GUIDANCE_ACTION_SET]).toEqual([
       "observe_operation",
       "poll_operation_status",
       "poll_turn_status",
@@ -166,7 +166,7 @@ describe("bounded recovery policy", () => {
       "read_final_report",
       "inspect_diagnostics"
     ]);
-    for (const action of OBSERVATION_GUIDANCE_ACTIONS) {
+    for (const action of OBSERVATION_GUIDANCE_ACTION_SET) {
       expect(describeGuidance(action)).toEqual({ action, recognized: true });
       expect(isRejectedGuidanceAction(action)).toBe(false);
     }

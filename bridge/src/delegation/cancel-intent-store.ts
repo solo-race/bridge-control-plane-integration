@@ -25,7 +25,6 @@ const RepoIdSchema = z.string().min(1).max(200).regex(/^[^\0\r\n]+$/);
 export const CancelIntentStateSchema = z.enum(["requested", "acked", "unresolved"]);
 export const CancelIntentReasonSchema = z.enum(["cancel_requested", "runtime_budget_exhausted"]);
 
-export type CancelIntentState = z.infer<typeof CancelIntentStateSchema>;
 export type CancelIntentReason = z.infer<typeof CancelIntentReasonSchema>;
 
 const CancelIntentRecordSchema = z.object({

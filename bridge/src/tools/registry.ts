@@ -5,7 +5,7 @@ import { delegationTools } from "./packages/delegation.js";
 import { developerTools } from "./packages/developer.js";
 import { diagnosticAndDiscoveryTools } from "./packages/diagnostics-and-discovery.js";
 import { patchsetTools } from "./packages/patchsets.js";
-import type { ToolDefinition, ToolPackage } from "./tool-definition.js";
+import type { ToolDefinition } from "./tool-definition.js";
 
 export const CANONICAL_TOOL_ORDER = [
   "repo_list_roots",
@@ -90,7 +90,3 @@ if (missingDefinitions.length > 0 || unknownDefinitions.length > 0) {
 }
 
 export const toolRegistry: readonly ToolDefinition[] = CANONICAL_TOOL_ORDER.map((name) => definitionsByName.get(name)!);
-
-export function toolsForPackage(packageName: ToolPackage): readonly ToolDefinition[] {
-  return toolRegistry.filter((tool) => tool.package === packageName);
-}

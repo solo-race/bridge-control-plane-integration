@@ -5,8 +5,7 @@ import type { ProductContract } from "../src/contracts/product-contract.contract
 import {
   MAX_PRODUCT_CONTRACT_BYTES,
   PRODUCT_CONTRACT_PATH,
-  ProductContractService,
-  productReviewRequired
+  ProductContractService
 } from "../src/services/product-contract-service.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
@@ -140,8 +139,7 @@ describe("ProductContractService", () => {
     const loaded = await service.requireConfigured();
 
     expect(loaded.contract.governance.mode).toBe("enforce");
-    expect(productReviewRequired(loaded.contract, "product_slice")).toBe(true);
-    expect(productReviewRequired(loaded.contract, "product_correction")).toBe(false);
+    expect(loaded.contract.governance.product_review_required_for).toEqual(["product_slice"]);
     await expect(service.select({ primary_user_id: "missing-user", job_ids: ["resolve-exception"] })).rejects.toMatchObject({
       code: "PRODUCT_CONTRACT_SELECTION_INVALID"
     });

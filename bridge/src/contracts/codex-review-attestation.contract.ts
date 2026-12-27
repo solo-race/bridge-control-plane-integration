@@ -107,8 +107,6 @@ export const CodexReviewWriteResultSchema = z.object({
 }).strict();
 
 export type CodexReviewWriteInput = z.input<typeof CodexReviewWriteInputSchema>;
-export type CodexReviewAttestation = z.infer<typeof CodexReviewAttestationSchema>;
-export type CodexReviewAttestationV2 = z.infer<typeof CodexReviewAttestationV2Schema>;
 export type CodexReviewAttestationAny = z.infer<typeof CodexReviewAttestationAnySchema>;
 export type CodexReviewWriteResult = z.infer<typeof CodexReviewWriteResultSchema>;
 

@@ -11,6 +11,7 @@ import {
 } from "./artifact-contracts.js";
 import {
   atomicWriteJson,
+  hasFsErrorCode,
   isAlreadyExistsError,
   isNotFoundError
 } from "../runtime/fs-helpers.js";
@@ -25,9 +26,7 @@ const MAX_STATE_BYTES = 64 * 1024;
  * beside the state as a `.tmp-*` sibling, so it is a hidden control artifact
  * exactly like the atomic-write temporaries of the state itself.
  */
-const SUPERVISOR_MUTEX_RELATIVE_PATH = `${AGENT_RUNNER_SUPERVISOR_STATE_PATH}.tmp-lock`;
-/** Exported so operators and tests can assert the acquisition mutex by path. */
-export const AGENT_RUNNER_SUPERVISOR_MUTEX_PATH = SUPERVISOR_MUTEX_RELATIVE_PATH;
+export const SUPERVISOR_MUTEX_RELATIVE_PATH = `${AGENT_RUNNER_SUPERVISOR_STATE_PATH}.tmp-lock`;
 const MAX_MUTEX_BYTES = 8 * 1024;
 /** A critical section is a couple of small file operations; anything older is a crash. */
 const MUTEX_STALE_AFTER_MS = 30_000;
@@ -52,9 +51,7 @@ const MUTEX_STALE_AFTER_MS = 30_000;
 const MUTEX_RETRY_DELAY_MS = 20;
 const MUTEX_RETRY_DELAY_MAX_MS = 400;
 const MUTEX_WRITE_WAIT_BUDGET_MS = 300;
-const MUTEX_RECONCILE_WAIT_BUDGET_MS = 4_000;
-/** Exported so operators and tests can assert the reconciliation wait bound. */
-export const AGENT_RUNNER_SUPERVISOR_RECONCILE_WAIT_BUDGET_MS = MUTEX_RECONCILE_WAIT_BUDGET_MS;
+export const MUTEX_RECONCILE_WAIT_BUDGET_MS = 4_000;
 
 const SupervisorMutexSchema = z.object({
   schema_version: z.literal(1),
@@ -167,7 +164,7 @@ export class DelegationSupervisorStore {
 
   /** Publish state without claiming repository ownership. */
   write(input: SupervisorWriteInput): Promise<AgentRunnerSupervisorState> {
-    return this.enqueue(input, undefined);
+    return this.enqueue(() => this.writeNow(input, undefined));
   }
 
   /**
@@ -177,12 +174,12 @@ export class DelegationSupervisorStore {
    * record names no process, so its heartbeat is the only evidence it can offer.
    */
   publish(input: SupervisorPublishInput): Promise<AgentRunnerSupervisorState> {
-    return this.enqueue(input, input.publisher_id);
+    return this.enqueue(() => this.writeNow(input, input.publisher_id));
   }
 
   /** Read-only publisher evidence plus the durable admission block it carries. */
   async readOwnership(): Promise<SupervisorOwnership> {
-    const current = await this.readCurrent();
+    const current = await this.read();
     const publisherId = current?.publisher_id ?? null;
     return {
       publisher_id: publisherId,
@@ -216,9 +213,7 @@ export class DelegationSupervisorStore {
    * and it is idempotent: a run that is not blocked leaves the record alone.
    */
   async clearAdmissionBlock(runId: string): Promise<SupervisorAdmissionBlockClear> {
-    const pending = this.writeQueue.then(() => this.clearAdmissionBlockNow(runId));
-    this.writeQueue = pending.then(() => undefined, () => undefined);
-    return pending;
+    return this.enqueue(() => this.clearAdmissionBlockNow(runId));
   }
 
   /**
@@ -233,15 +228,13 @@ export class DelegationSupervisorStore {
    * closed instead of dropping an older one.
    */
   async addAdmissionBlock(runId: string): Promise<AgentRunnerSupervisorState | undefined> {
-    const pending = this.writeQueue.then(() => this.addAdmissionBlockNow(runId));
-    this.writeQueue = pending.then(() => undefined, () => undefined);
-    return pending;
+    return this.enqueue(() => this.addAdmissionBlockNow(runId));
   }
 
   private async addAdmissionBlockNow(runId: string): Promise<AgentRunnerSupervisorState | undefined> {
     const held = await this.acquireMutex(undefined, MUTEX_WRITE_WAIT_BUDGET_MS);
     try {
-      const current = await this.readCurrent();
+      const current = await this.read();
       if (current === undefined || current.blocked_run_ids.includes(runId)) return current;
       if (current.blocked_run_ids.length >= MAX_BLOCKED_ADMISSION_RUNS) throw admissionBlockFullError();
       const state = AgentRunnerSupervisorStateSchema.parse({
@@ -260,7 +253,7 @@ export class DelegationSupervisorStore {
   private async clearAdmissionBlockNow(runId: string): Promise<SupervisorAdmissionBlockClear> {
     const held = await this.acquireMutex(undefined, MUTEX_RECONCILE_WAIT_BUDGET_MS);
     try {
-      const current = await this.readCurrent();
+      const current = await this.read();
       if (current === undefined || !current.blocked_run_ids.includes(runId)) {
         return { state: current, cleared: false };
       }
@@ -277,11 +270,8 @@ export class DelegationSupervisorStore {
     }
   }
 
-  private enqueue(
-    input: SupervisorWriteInput,
-    publisherId: string | undefined
-  ): Promise<AgentRunnerSupervisorState> {
-    const pending = this.writeQueue.then(() => this.writeNow(input, publisherId));
+  private enqueue<T>(write: () => Promise<T>): Promise<T> {
+    const pending = this.writeQueue.then(write);
     this.writeQueue = pending.then(() => undefined, () => undefined);
     return pending;
   }
@@ -297,7 +287,7 @@ export class DelegationSupervisorStore {
   ): Promise<AgentRunnerSupervisorState> {
     const held = await this.acquireMutex(publisherId, MUTEX_WRITE_WAIT_BUDGET_MS);
     try {
-      const current = await this.readCurrent();
+      const current = await this.read();
       // Only an owning write claims ownership; a publisher-less write never does.
       if (publisherId !== undefined && current !== undefined && isForeignPublisherLive(current, publisherId, Date.now())) {
         throw publisherActiveError();
@@ -363,16 +353,9 @@ export class DelegationSupervisorStore {
       // live holder nor a release race can keep this acquisition spinning.
       if (attempt > 0 && Date.now() >= deadline) throw mutexContendedError();
       if (await this.createMutex(record)) return record;
-      
-      
+
       const observed = await this.readMutexFile(SUPERVISOR_MUTEX_RELATIVE_PATH);
-      if (observed === undefined) {
-        await delay(Math.min(retryDelayMs, Math.max(0, deadline - Date.now())));
-        retryDelayMs = Math.min(retryDelayMs * 2, MUTEX_RETRY_DELAY_MAX_MS);
-        continue;
-      }
-      
-      if (Date.now() - Date.parse(observed.updated_at) > MUTEX_STALE_AFTER_MS) {
+      if (observed && Date.now() - Date.parse(observed.updated_at) > MUTEX_STALE_AFTER_MS) {
         await this.clearStaleMutex(observed);
         continue;
       }
@@ -399,12 +382,7 @@ export class DelegationSupervisorStore {
       // A create that races another process releasing the same path is
       // reported as EPERM/EACCES/EBUSY on Windows: that is contention, not a
       // broken deployment, so it retries inside the bounded acquisition loop.
-      if (
-        error !== null && typeof error === "object" && "code" in error
-        && (error.code === "EPERM" || error.code === "EACCES" || error.code === "EBUSY")
-      ) {
-        return false;
-      }
+      if (hasFsErrorCode(error, "EPERM", "EACCES", "EBUSY")) return false;
       throw error;
     }
   }
@@ -449,27 +427,11 @@ export class DelegationSupervisorStore {
       }
       return SupervisorMutexSchema.parse(JSON.parse(await readFile(absolutePath, "utf8")));
     } catch (error) {
-      if (isNotFoundError(error)) return undefined;
-      if (error !== null && typeof error === "object" && "code" in error) {
-        // A path that cannot exist (a parent component is not a directory) and a
-        // path another process holds open are both "no readable holder now": the
-        // bounded acquisition loop retries instead of overwriting a claim.
-        if (error.code === "ENOTDIR" || error.code === "EPERM" || error.code === "EACCES" || error.code === "EBUSY") {
-          return undefined;
-        }
-      }
+      // A missing parent or a temporarily locked file is retried by the acquisition loop.
+      if (hasFsErrorCode(error, "ENOENT", "ENOTDIR", "EPERM", "EACCES", "EBUSY")) return undefined;
       if (error instanceof SyntaxError || error instanceof z.ZodError) throw mutexUnavailableError();
       throw error;
     }
-  }
-
-  /**
-   * The current state, or none only when the artifact is genuinely missing.
-   * Malformed, unsafe, or otherwise unreadable existing state propagates its
-   * error so an owning writer fails closed instead of treating it as absent.
-   */
-  private async readCurrent(): Promise<AgentRunnerSupervisorState | undefined> {
-    return this.read();
   }
 }
 
@@ -516,7 +478,7 @@ function isPublisherProcessAlive(pid: number | undefined): boolean {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return !(error !== null && typeof error === "object" && "code" in error && error.code === "ESRCH");
+    return !hasFsErrorCode(error, "ESRCH");
   }
 }
 

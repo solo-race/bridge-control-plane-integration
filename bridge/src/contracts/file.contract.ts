@@ -31,14 +31,6 @@ export const ReadManyInputSchema = RepoInputSchema.extend({
   path: ["paths"]
 });
 
-export const FileClassificationSchema = z.object({
-  path: z.string(),
-  language: z.string().optional(),
-  is_binary: z.boolean(),
-  is_secret_candidate: z.boolean(),
-  is_generated: z.boolean()
-});
-
 export const FileSummarySchema = z.object({
   path: z.string(),
   type: z.enum(["file", "directory", "nested_repo", "submodule"]),

@@ -9,8 +9,7 @@ import {
   type ProductContractDiagnosticCode,
   type ProductContractLoadResult,
   type ProductContextSelectionInput,
-  type ProductContextSelectionResult,
-  type ProductTaskKind
+  type ProductContextSelectionResult
 } from "../contracts/product-contract.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
@@ -241,10 +240,6 @@ function normalizeProductContract(contract: ProductContract): ProductContract {
       checkpoint_every_root_runs: contract.governance.checkpoint_every_root_runs
     }
   };
-}
-
-export function productReviewRequired(contract: ProductContract, taskKind: ProductTaskKind): boolean {
-  return contract.governance.product_review_required_for.includes(taskKind);
 }
 
 export function hashCanonical(value: unknown): string {

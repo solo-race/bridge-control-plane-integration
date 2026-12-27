@@ -124,7 +124,6 @@ export const GitReviewResultSchema = z.object({
   next_tool_payloads: GitReviewNextToolPayloadsSchema
 });
 
-export type ReviewDetail = z.infer<typeof ReviewDetailSchema>;
 // Ship review binds its gate to a run without exposing run_id on repo_git_review.
 export type GitReviewInput = z.infer<typeof GitReviewInputSchema> & { run_id?: string };
 export type GitReviewResult = z.infer<typeof GitReviewResultSchema>;

@@ -553,6 +553,3 @@ export type ControlPlanePendingInteractionStatus = z.infer<typeof PendingInterac
 export type ControlPlaneInteractionAnswer = z.input<typeof ControlPlaneInteractionAnswerSchema>;
 export type ControlPlaneCommandAck = z.infer<typeof ControlPlaneCommandAckSchema>;
 export type ControlPlaneAnswerAcknowledgement = z.infer<typeof ControlPlaneAnswerAcknowledgementSchema>;
-export type ControlPlaneAnswerResponse = ControlPlaneAnswerAcknowledgement;
-
-

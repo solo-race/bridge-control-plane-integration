@@ -59,7 +59,7 @@ export const RUNNER_RECOVERY_GUIDANCE_REJECTED = "RUNNER_RECOVERY_GUIDANCE_REJEC
  * the work itself. Everything else, and especially a malformed response or a
  * rejected request, stays a failure of this pass only.
  */
-export const TRANSIENT_RECOVERY_CODES: Readonly<Partial<Record<RepoReaderErrorCode, true>>> = {
+const TRANSIENT_RECOVERY_CODES: Readonly<Partial<Record<RepoReaderErrorCode, true>>> = {
   RUNNER_CONTROL_PLANE_CALL_FAILED: true,
   RUNNER_CONTROL_PLANE_PROCESS_EXITED: true,
   RUNNER_CONTROL_PLANE_STARTUP_FAILED: true
@@ -83,28 +83,19 @@ const BUSY_UPSTREAM_CODES: Readonly<Partial<Record<string, true>>> = {
 };
 
 /** Upstream's explicit "nothing to do" vocabulary; never an unknown action. */
-export const NO_RECOMMENDED_ACTION = "none";
+const NO_RECOMMENDED_ACTION = "none";
 
-/**
- * The observation actions the runner recognizes as guidance. This table is the
- * single source of truth for the allowlist, and every entry is passive: the
- * runner paces itself by it and it never repairs, restarts, or cleans up
- * anything. The exported list below is derived from it, so the two cannot drift
- * apart.
- */
-const OBSERVATION_GUIDANCE_ACTION_SET: Readonly<Partial<Record<string, true>>> = {
-  observe_operation: true,
-  poll_operation_status: true,
-  poll_turn_status: true,
-  wait_for_background_worker: true,
-  wait_for_resource_lock: true,
-  wait_for_worker_slot: true,
-  read_final_report: true,
-  inspect_diagnostics: true
-};
-
-/** The allowlist as ordered data, for callers that report or compare with it. */
-export const OBSERVATION_GUIDANCE_ACTIONS: readonly string[] = Object.keys(OBSERVATION_GUIDANCE_ACTION_SET);
+/** Guidance is passive: the runner never repairs, restarts, or cleans up anything. */
+export const OBSERVATION_GUIDANCE_ACTION_SET: ReadonlySet<string> = new Set([
+  "observe_operation",
+  "poll_operation_status",
+  "poll_turn_status",
+  "wait_for_background_worker",
+  "wait_for_resource_lock",
+  "wait_for_worker_slot",
+  "read_final_report",
+  "inspect_diagnostics"
+]);
 
 /** The bounded recovery fields of one runner attempt record. */
 export type RecoveryEpisodeRecord = {
@@ -155,7 +146,7 @@ export function transientRecoveryCode(evidence: RecoveryFailureEvidence): RepoRe
     const busy = typeof upstreamCode === "string" && BUSY_UPSTREAM_CODES[upstreamCode] === true;
     return evidence.retryable === true || busy ? evidence.code : undefined;
   }
-  return TRANSIENT_RECOVERY_CODES[evidence.code] === true ? evidence.code : undefined;
+  return isTransientRecoveryCode(evidence.code) ? evidence.code : undefined;
 }
 
 /**
@@ -230,7 +221,7 @@ export function isRecoveryDeferred(record: RecoveryEpisodeRecord, now: Date | nu
  * unrecognized and is never executed.
  */
 export function describeGuidance(action: string): GuidanceDescription {
-  return { action, recognized: OBSERVATION_GUIDANCE_ACTION_SET[action] === true };
+  return { action, recognized: OBSERVATION_GUIDANCE_ACTION_SET.has(action) };
 }
 
 /**

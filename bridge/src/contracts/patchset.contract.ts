@@ -7,8 +7,6 @@ const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/).describe("Lowercase SHA-
 const GitHeadShaSchema = z.string().regex(/^[a-f0-9]{40}$/).describe("Lowercase 40-character git commit SHA.");
 const PatchsetIdSchema = z.string().regex(/^patchset-[A-Za-z0-9._-]+$/).describe("Stable repo-local patchset id.");
 
-export const PatchsetFileOperationSchema = z.enum(["create", "modify", "delete", "rename", "edit"]).describe("Supported structured patchset file operation.");
-
 const PatchsetWriteFileInputSchema = z.object({
   path: z.string().min(1).describe("Repo-relative POSIX target path for this patchset file."),
   operation: z.enum(["create", "modify"]),
@@ -201,7 +199,6 @@ export const PatchsetReviewResultSchema = z.object({
   warnings: z.array(z.string()).describe("Non-fatal warnings from patchset review.")
 });
 
-export type PatchsetFileInput = z.infer<typeof PatchsetFileInputSchema>;
 export type PatchsetHunkDiagnostic = z.infer<typeof PatchsetHunkDiagnosticSchema>;
 export type PatchsetManifest = z.infer<typeof PatchsetManifestSchema>;
 export type PatchsetPrepareInput = z.infer<typeof PatchsetPrepareInputSchema>;

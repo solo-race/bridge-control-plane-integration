@@ -8,7 +8,6 @@ import {
   DelegationTaskV3ToolInputSchema,
   DelegationTaskV3WriteToolInputSchema,
   DelegationWriteResultV3Schema,
-  type DelegationPreparedResultV3Schema as PreparedSchemaType,
   type DelegationProductBindingV3,
   type DelegationTaskV3,
   type DelegationTaskV3ToolInput,
@@ -47,8 +46,6 @@ import {
   sha256Text,
   type CodexBaseline
 } from "./codex-task-policy.js";
-
-export type DelegationPreparedResultV3 = z.infer<typeof PreparedSchemaType>;
 
 export class DelegationV3TaskService {
   private readonly writer: FileWriter;
