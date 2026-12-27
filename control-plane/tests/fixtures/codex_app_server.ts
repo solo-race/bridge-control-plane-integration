@@ -77,6 +77,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     }
     case "release/receipt": lateReceipt?.(); reply(); break;
+    case "finish detached review":
+      emit({ method: "turn/completed", params: { threadId: "detached", turn: {
+        id: "review", status: "completed", items: [{ type: "agentMessage", text: "Detached report" }],
+      } } });
+      reply(); break;
     case "release/probe": lateProbe?.(); reply(); break;
     case "finish": finish("late completion"); reply(); break;
     case "confirm interrupt":

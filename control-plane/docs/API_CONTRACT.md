@@ -635,8 +635,10 @@ are `wait_review`, `read_review_report`, `answer_pending_interaction`, and
 - `reviewState.delivery`
 - `reviewState.startAttempted`
 
-If the `review/start` receipt is missing, a worker restart does not prove the
-review stopped. The operation stays in `recovery_pending` with its claim held.
+If the `review/start` receipt is missing or a detached review does not identify
+its own thread, a worker restart does not prove the review stopped. Only inline
+reviews can fall back to the source thread. The operation stays in
+`recovery_pending` with its claim held until evidence resolves it.
 The original owner can still bind a matching late receipt. Poll the existing
 `reviewOperationId`; do not start a second review.
 

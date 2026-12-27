@@ -152,6 +152,25 @@ it("holds an unacknowledged review until its matching detached receipt, even acr
   expect(storage.list_workflow_events(workflowId).filter(row => row.event_type === "review_started")).toHaveLength(1);
 });
 
+it("never substitutes the source for an unidentified detached review thread", async () => {
+  const { client, storage, worker, join, project_id } = setup();
+  const { reviewOperationId: id, workflowId } = client.reviews.codex_start_review_workflow({
+    project_id, target_type: "uncommitted_changes", delivery: "detached",
+  });
+  worker.schedule_startable_operations();
+  await join();
+  // The receipt contains only a turn id. The subsequent event is genuine
+  // evidence about another thread, not proof of this operation's binding.
+  await worker.service.app_server!.request("finish detached review", {}, 2);
+  expect(client.operations.codex_get_operation_status({ operation_id: id })).toMatchObject({
+    phase: "recovery_pending", turnId: null, slotState: { claimed: true },
+    executionObservation: { state: "unknown", currentStatus: null, reason: "review_receipt_missing" },
+    reviewState: { accepted: false, sourceThreadId: "thread", reviewThreadId: null, reviewTurnId: null },
+  });
+  expect(storage.get_workflow(workflowId)).toMatchObject({ review_thread_id: null, review_turn_id: null });
+  expect(storage.get_tracked_turn("review")).toMatchObject({ thread_id: "detached", status: "completed" });
+});
+
 it("does not let a resumed dispatcher reopen its successor's unacknowledged turn/start", async () => {
   const { worker, makeWorker, storage, submit, join } = setup({ inherit_permissions: true });
   const successor = makeWorker();

@@ -154,7 +154,10 @@ export class ReviewService {
       }
       const { workflow_id, project_id, cwd, chat_id: source, app_server_generation: generation } = row;
       const { _review_target: target, _review_delivery: delivery, model, approval_policy } = operation_request_from_row(row);
-      const thread_id = extract_review_thread_id(response) || source;
+      const thread_id = optional_string(extract_review_thread_id(response)) || (delivery === "inline" ? source : null);
+      if (!thread_id || (delivery === "detached" && thread_id === source)) {
+        throw send_failed("review/start did not identify the detached review thread.");
+      }
       const turn_id = extract_review_turn_id(response);
       if (!turn_id) throw send_failed("review/start did not return review turn id.");
       const ids = { sourceThreadId: source, reviewThreadId: thread_id, reviewTurnId: turn_id };
