@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import {
-  accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync,
+  accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, normalize, parse, relative, sep, win32 } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, normalize, parse, relative, sep, win32 } from "node:path";
 import { isObject, sha256, type Payload } from "./common.js";
 import type { LocalWorktree } from "./local_workspace.js";
 
@@ -356,18 +356,39 @@ function same_file(a: string, b: string): boolean {
   return left.dev === right.dev && left.ino === right.ino;
 }
 
+// A new queue or project may not exist yet. Only append genuinely missing
+// components: a dangling link is an existing entry, not a missing directory.
+function resolve_path(text: string): string {
+  try {
+    return realpathSync.native(text);
+  } catch (error) {
+    if (!isObject(error) || error.code !== "ENOENT" || !is_absolute_path(text)) throw error;
+  }
+  let ancestor = config_path(text);
+  const missing: string[] = [];
+  while (!lstatSync(ancestor, { throwIfNoEntry: false })) {
+    const parent = dirname(ancestor);
+    const name = basename(ancestor);
+    if (parent === ancestor || name === "..") return "";
+    missing.push(name);
+    ancestor = parent;
+  }
+  // Windows can report a missing path rather than ENOTDIR below a file.
+  return is_directory(ancestor) ? join(realpathSync.native(ancestor), ...missing.reverse()) : "";
+}
+
 export function canonical_existing_path(value: string | null | undefined): string {
   const text = clean_windows_path(value);
-  if (!text) return "";
+  if (!text || text.includes("\0")) return "";
   let path: string;
   try {
-    // libuv uses the final Windows file handle path, including long names.
-    path = realpathSync.native(text);
-  } catch {
-    return text;
+    path = resolve_path(text);
+  } catch (error) {
+    if (isObject(error) && error.syscall) return "";
+    throw error;
   }
   const profile = process.env.USERPROFILE;
-  if (process.platform !== "win32" || !profile) return path;
+  if (!path || process.platform !== "win32" || !profile) return path;
   try {
     const parts = path.split(sep);
     const n = profile.split(sep).length;
@@ -379,14 +400,18 @@ export function canonical_existing_path(value: string | null | undefined): strin
 }
 
 export function path_key(value: string | null | undefined): string {
-  const path = canonical_existing_path(value);
-  if (!path) return "";
+  let path = canonical_existing_path(value);
+  // Relative resource names also have durable keys, but are never grants.
+  if (!path) {
+    path = clean_windows_path(value);
+    if (!path || isAbsolute(path)) return "";
+  }
   const key = normcase(normalize(path));
   return key.endsWith(sep) && key !== parse(key).root ? key.slice(0, -1) : key;
 }
 
 function within(path: string, root: string): boolean {
-  if (!path || !root || isAbsolute(path) !== isAbsolute(root)) return false;
+  if (!is_absolute_path(path) || !is_absolute_path(root)) return false;
   const rel = relative(root, path);
   return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep);
 }
@@ -396,7 +421,8 @@ export function is_path_under(path: string, root: string): boolean {
 }
 
 export function is_allowed_path(path: string, allowed_roots: string[]): boolean {
-  return allowed_roots.some(root => is_path_under(path, root));
+  const key = path_key(path);
+  return allowed_roots.some(root => within(key, path_key(root)));
 }
 
 // UUIDv5 in the original namespace so existing catalogs and local queues keep

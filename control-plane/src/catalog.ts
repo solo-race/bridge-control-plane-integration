@@ -232,7 +232,7 @@ export class ProjectChatCatalog {
              archived, last_message_preview, status, status_confidence, source FROM chats ORDER BY updated_at DESC`)) {
       if (this.projects.size && !this.projects.has(row.project_id)) continue;
       const path = canonical_existing_path(row.project_path);
-      if (path && !is_allowed_path(path, this.config.allowed_roots)) continue;
+      if (row.project_path && !is_allowed_path(path, this.config.allowed_roots)) continue;
       const chat = new Chat({
         ...row, chat_id: String(row.chat_id), thread_id: String(row.thread_id), project_id: row.project_id,
         project_path: path || row.project_path, archived: !!row.archived,

@@ -144,8 +144,7 @@ function resolve_target(ctx: ToolService, args: Payload, operation_id: string, k
     project_id = chat.project_id;
     chat_id = chat.chat_id;
     thread_id = chat.thread_id;
-    cwd = canonical_existing_path(chat.project_path);
-    if (!cwd && project_id) cwd = canonical_existing_path(catalog.get_project(project_id)?.path);
+    cwd = canonical_existing_path(chat.project_path || (project_id && catalog.get_project(project_id)?.path));
     if (!cwd || !is_allowed_path(cwd, config.allowed_roots)) {
       throw invalid_argument("Chat project path is outside the allowlist.", { project_path: chat.project_path });
     }
@@ -172,10 +171,10 @@ function resolve_target(ctx: ToolService, args: Payload, operation_id: string, k
         project_id = chat.project_id;
         chat_id = chat.chat_id;
         thread_id = chat.thread_id;
-        cwd = canonical_existing_path(chat.project_path);
+        if (chat.project_path) cwd = canonical_existing_path(chat.project_path);
       }
     }
-    if (!cwd) {
+    if (cwd == null) {
       const project = project_id && catalog.get_project(project_id);
       if (!project) throw project_not_found(String(project_id));
       args.project_id = project_id = project.project_id;

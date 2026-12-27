@@ -75,6 +75,7 @@ it("lists projects compactly by default, honors scoped refresh, aliases, paging 
   expect(cached.cacheState).toMatchObject({ hit: true, refreshSkippedReason: "scoped_compact_refresh_uses_cache" });
   expect(refresh).not.toHaveBeenCalled();
   expect(service.codex_list_projects({ roots: [join(root, "other")] }).projects).toEqual([]);
+  expect(service.codex_list_projects({ roots: [join(project, "bad\0path")] }).projects).toEqual([]);
   expect(service.codex_list_projects({ include_private_details: true }).projects[0]).toMatchObject({ path: project });
   expect(service.codex_list_project_chats({ project_id: "Project" })).toMatchObject({
     requestedProjectId: "Project", projectId: id, chats: [{ thread_id: "thread", last_message_preview: null }], next_cursor: null,

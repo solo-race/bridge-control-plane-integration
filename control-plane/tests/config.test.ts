@@ -254,6 +254,37 @@ describe("canonical project identity", () => {
     expect(config.bound_projects).toEqual({ repo: actual });
     expect(() => config.bind_projects({ first: alias, second: actual })).toThrow(/duplicate/);
   });
+
+  it("checks the real ancestor of a missing path without granting an unresolved spelling", () => {
+    const allowed = join(home, "allowed");
+    const outside = join(home, "outside");
+    const nested = join(allowed, "nested");
+    mkdirSync(nested, { recursive: true });
+    mkdirSync(outside);
+    symlinkSync(outside, join(allowed, "exit"), "junction");
+    symlinkSync(nested, join(allowed, "alias"), "junction");
+    const future = join(allowed, "alias", "new", "leaf");
+    expect(canonical_existing_path(future)).toBe(join(nested, "new", "leaf"));
+    expect(is_allowed_path(future, [nested])).toBe(true);
+    expect(is_allowed_path(join(allowed, "exit", "new", "leaf"), [allowed])).toBe(false);
+    expect(is_allowed_path("missing/child", ["missing"])).toBe(false);
+    writeFileSync(join(allowed, "file"), "");
+    expect(is_allowed_path(join(allowed, "file", "child"), [allowed])).toBe(false);
+    expect(is_allowed_path(join(allowed, "bad\0path"), [allowed])).toBe(false);
+  });
+
+  it.skipIf(process.platform === "win32")("rejects dangling and looping links even with missing descendants", () => {
+    const dangling = join(home, "dangling");
+    const loop = join(home, "loop");
+    symlinkSync(join(home, "missing"), dangling);
+    symlinkSync(loop, loop);
+    for (const path of [dangling, dangling + sep, join(dangling, "leaf"), loop, join(loop, "leaf"),
+      [home, "missing", "..", "other"].join(sep)]) {
+      expect(canonical_existing_path(path)).toBe("");
+      expect(path_key(path)).toBe("");
+      expect(is_allowed_path(path, [home])).toBe(false);
+    }
+  });
 });
 
 describe("Bridge configuration", () => {

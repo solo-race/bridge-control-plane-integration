@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { now_iso, sha256, type Payload } from "../src/common.js";
@@ -104,6 +104,15 @@ it("rejects unsupported task, selection, schema, image, steering and fork combin
   expect(storage.list_prompt_submissions()).toEqual([]);
   expect(storage.list_operations()).toEqual([]);
   expect(service.app_server).toBeNull();
+});
+
+it("does not enqueue a missing cwd through a link outside the allowed roots", () => {
+  const { project, root, submit, storage } = client();
+  const alias = join(project, "alias");
+  symlinkSync(root, alias, "junction");
+  expect(() => submit({ cwd: join(alias, "future") })).toThrow(/outside the allowlist/);
+  expect(storage.list_operations()).toEqual([]);
+  expect(storage.list_prompt_submissions()).toEqual([]);
 });
 
 it("includes image descriptors in deduplication but never exposes raw images, URLs, or schemas in status", async () => {

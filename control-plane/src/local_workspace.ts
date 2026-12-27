@@ -1,11 +1,12 @@
 // Worktree-scoped local execution, independent of all remote MCP registries.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { join } from "node:path";
 import {
-  ServerConfig, config_path, discover_codex_binary, is_absolute_path, is_path_under, normcase, project_id_for_path,
+  ServerConfig, canonical_existing_path, config_path, discover_codex_binary, is_absolute_path, is_path_under,
+  normcase, project_id_for_path,
 } from "./config.js";
 import { invalid_argument } from "./errors.js";
 
@@ -69,16 +70,8 @@ function absolute_env(name: string): string | null {
 
 function private_state_dir(checkout: LocalWorktree): string {
   const home = absolute_env("XDG_STATE_HOME") || join(homedir(), ".local", "state");
-  let ancestor = join(home, "codex-workspace", checkout.key);
-  // The queue may not exist yet. Resolve the deepest existing ancestor so
-  // a symlink to the checkout cannot place private state under its root.
-  const missing: string[] = [];
-  while (!lstatSync(ancestor, { throwIfNoEntry: false }) && dirname(ancestor) !== ancestor) {
-    missing.unshift(basename(ancestor));
-    ancestor = dirname(ancestor);
-  }
-  const dir = join(realpathSync.native(ancestor), ...missing);
-  if (is_path_under(dir, checkout.root)) {
+  const dir = canonical_existing_path(config_path(home, "codex-workspace", checkout.key));
+  if (!dir || is_path_under(dir, checkout.root)) {
     throw invalid_argument("Set XDG_STATE_HOME to an absolute directory outside the worktree.");
   }
   mkdirSync(dir, { mode: 0o700, recursive: true });

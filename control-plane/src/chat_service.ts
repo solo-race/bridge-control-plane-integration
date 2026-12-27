@@ -83,8 +83,8 @@ export class ChatService {
       cache_hit = projects.length > 0;
       if (!cache_hit) projects = catalog.list_projects();
     }
-    if (filters.length) projects = projects.filter(project => filters.some(filter =>
-      project.normalized_path_key.startsWith(filter) || path_key(project.path).startsWith(filter)));
+    if (filters.length) projects = projects.filter(project => filters.some(filter => filter &&
+      (project.normalized_path_key.startsWith(filter) || path_key(project.path).startsWith(filter))));
     const page = projects.slice(0, limit).map(project => project_to_tool(project, { compact, include_private_details }));
     LOG.info("list_projects count=%d returned=%d compact=%s cache_hit=%s", projects.length, page.length, compact, cache_hit);
     return with_budget({

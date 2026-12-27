@@ -89,6 +89,16 @@ it("filters stale cache rows and resolves old project IDs, names and canonical p
   expect(catalog.get_registered_project(expected)).toBeNull();
 });
 
+it("does not treat an unresolvable cached project path as an absent path", () => {
+  const file = join(project, "file");
+  writeFileSync(file, "");
+  rollout("cached", project);
+  catalog.refresh();
+  expect(catalog.get_chat("cached")).not.toBeNull();
+  storage.run("UPDATE chats SET project_path = ? WHERE chat_id = 'cached'", [join(file, "child")]);
+  expect(new ProjectChatCatalog(config, storage).get_chat("cached")).toBeNull();
+});
+
 it("uses the current registry for native execution and rejects ambiguous names", () => {
   const nested = join(project, "nested");
   const other = join(project, "other");
