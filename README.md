@@ -82,8 +82,11 @@ corepack pnpm --dir control-plane run smoke
 
 ## Releases
 
-Keep this combined history private. Follow the [control-plane release checklist](control-plane/docs/RELEASE_CHECKLIST.md)
-for a public source snapshot. [CI](.github/workflows/ci.yml) builds and verifies
-the private control-plane package as an npm-format `control-plane.tgz` artifact.
+This is the public source repository for Bridge and the control plane. Keep
+local configuration, credentials, runtime state, and logs out of Git.
+
+Package publication is separate. See the [control-plane release checklist](control-plane/docs/RELEASE_CHECKLIST.md).
+[CI](.github/workflows/ci.yml) builds and verifies the control-plane package as
+an npm-format `control-plane.tgz` artifact.
 CI does not publish either module to a registry. MCP Registry publication is
 a separate manual step.
