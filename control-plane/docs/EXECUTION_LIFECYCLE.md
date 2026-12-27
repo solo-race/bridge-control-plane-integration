@@ -136,6 +136,8 @@ request is not an interruption.
 
 Runner preserves `executionObservation`, `reconciliationState` and
 `interruptState` even when the recorded operation status has not changed.
+For direct local delegation, `gpt-repo delegate status <operation_id>` and
+`wait` return those fields and the bounded `executionEvidence` when recorded.
 In Bridge's `repo_agent_runs`, inspect `control_plane.activity` for current
 activity, not the recorded `control_plane_status` or local lifecycle.
 Missing or expired observations do not establish live execution. A failed

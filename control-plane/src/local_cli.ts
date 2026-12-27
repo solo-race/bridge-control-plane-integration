@@ -140,7 +140,8 @@ function summary(state: Payload): Payload {
     result: report?.text ?? null, truncated: !!report?.truncated, pendingInteractions: state.pendingInteractions ?? [],
   };
   for (const key of ["operationId", "operationType", "projectId", "threadId", "turnId", "status",
-    "createdAt", "completedAt", "lastError", "sessionResult", "phase", "executionObservation", "interruptState"]) result[key] = state[key] ?? null;
+    "createdAt", "completedAt", "lastError", "sessionResult", "phase", "executionObservation",
+    "reconciliationState", "interruptState", "executionEvidence"]) result[key] = state[key] ?? null;
   return result;
 }
 

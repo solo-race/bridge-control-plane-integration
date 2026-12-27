@@ -131,6 +131,8 @@ describe("worktree-bound local delegation", { timeout: 30_000 }, () => {
     expect(receipt).toMatchObject({
       ok: true, status: "completed", result: "readOnly: plain response 🦆", projectId: project_id_for_path(repo),
       sessionResult: { source: "assistant", produced: true }, runner: "codex_app_server",
+      executionObservation: { state: "terminal" }, reconciliationState: { trustedTerminal: true },
+      interruptState: null, executionEvidence: null,
     });
     const { operationId } = receipt;
     expect(call(["status", operationId])).toEqual(receipt);
@@ -192,7 +194,12 @@ describe("worktree-bound local delegation", { timeout: 30_000 }, () => {
 
   it("uses settlement evidence instead of report wording, including plans, artifacts and command-only Pi prompts", () => {
     for (const [source, result] of [["plan", "Only a plan"], ["artifact", null]] as const) {
-      expect(call(["run", source, "--timeout", "5"])).toMatchObject({ sessionResult: { source, produced: true }, result });
+      const receipt = call(["run", source, "--timeout", "5"]);
+      expect(receipt).toMatchObject({ sessionResult: { source, produced: true }, result });
+      if (source === "artifact") {
+        expect(receipt.executionEvidence).toMatchObject({ actions: [{ kind: "write", outcome: "succeeded" }] });
+        expect(call(["status", receipt.operationId]).executionEvidence).toEqual(receipt.executionEvidence);
+      }
     }
     for (const runner of ["codex_app_server", "pi_rpc"]) {
       expect(call(["run", "empty", "--runner", runner, "--timeout", "5"], { code: 1 })).toMatchObject({
@@ -267,7 +274,10 @@ describe("worktree-bound local delegation", { timeout: 30_000 }, () => {
     const active = call(["submit", "hold"]);
     await poll(["status", active.operationId], state => !!state.turnId);
     expect(call(["cancel", active.operationId]).interrupted).toBe(true);
-    expect(call(["wait", active.operationId, "--timeout", "5"], { code: 1 }).status).toBe("interrupted");
+    expect(call(["wait", active.operationId, "--timeout", "5"], { code: 1 })).toMatchObject({
+      status: "interrupted", executionObservation: { state: "terminal" },
+      reconciliationState: { trustedTerminal: true }, interruptState: { confirmedAt: expect.any(String) },
+    });
   });
 
   it("forwards cancellation but rejects steering for a live Pi turn", async () => {
