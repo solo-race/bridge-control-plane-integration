@@ -6,7 +6,7 @@ import type {
 } from "../contracts/delegation-v3.contract.js";
 import type { z } from "zod";
 
-type LegacyTemplate = "initial" | "receipt";
+export type LegacyTemplate = "initial" | "receipt" | "git";
 type ResultPaths = { resultJsonPath: string };
 type DelegationAuditV3 = z.infer<typeof DelegationAuditV3Schema>;
 
@@ -19,7 +19,8 @@ export function renderDelegationPromptV3(input: {
   audit: DelegationAuditV3;
   legacyTemplate?: LegacyTemplate;
 }): string {
-  const { task, runId, paths, productBinding, effectiveForbiddenPaths, audit } = input;
+  const { task, runId, paths, productBinding, effectiveForbiddenPaths, audit, legacyTemplate } = input;
+  const restrictedGit = legacyTemplate === "initial" || legacyTemplate === "receipt";
   return [
     "# Delegation Task v3",
     "",
@@ -43,19 +44,21 @@ export function renderDelegationPromptV3(input: {
     renderAuthorization(task.authorization_scope),
     renderList("Forbidden Paths", effectiveForbiddenPaths),
     renderList("Explicit Exclusions", task.explicit_exclusions),
-    renderImplementationResponsibility(),
+    renderImplementationResponsibility(task, legacyTemplate),
     ...( "product_alignment" in task
       ? [renderCriteria("Product Acceptance Criteria", task.product_alignment.product_acceptance_criteria)]
       : []),
     renderCriteria("Technical Acceptance Criteria", task.technical_acceptance_criteria),
-    renderValidation(task, input.legacyTemplate),
+    renderValidation(task, restrictedGit),
     renderRunner(task),
     renderAudit(audit),
-    renderCompletion(task, paths, input.legacyTemplate),
-    input.legacyTemplate
+    legacyTemplate ? renderLegacyCompletion(task, paths, legacyTemplate) : renderFinalReport(),
+    restrictedGit
       ? "Do not stage, commit, push, deploy, or modify Git history."
       : "Follow the task, repository instructions and runtime permissions for local Git operations, including staging and commits. This handoff does not authorize pushing or deploying.",
-    "Do not edit `.chatgpt/**` except this run's authoritative `RESULT.json`.",
+    legacyTemplate
+      ? "Do not edit `.chatgpt/**` except this run's authoritative `RESULT.json`."
+      : "Do not edit `.chatgpt/**`. The runner owns the run artifacts.",
     ""
   ].filter((section) => section !== "").join("\n");
 }
@@ -123,7 +126,9 @@ function renderLineage(task: DelegationTaskV3): string {
         ]
       : []),
     "",
-    "This child inherits the root product/outcome contract. Do not reinterpret, weaken, or replace inherited PACs, hard constraints, preservation rules, exclusions, forbidden paths, or review requirements.",
+    task.task_kind === "prompt"
+      ? "This child inherits the original request and its constraints. Address the reason for this follow-up without weakening those constraints."
+      : "This child inherits the root product/outcome contract. Do not reinterpret, weaken, or replace inherited PACs, hard constraints, preservation rules, exclusions, forbidden paths, or review requirements.",
     lineage.kind === "corrective"
       ? "Stay within the inherited or narrower authorization boundary."
       : "Use only the listed evidence-bound additions beyond the parent authorization boundary.",
@@ -154,20 +159,25 @@ function renderAuthorization(values: readonly string[]): string {
   ].join("\n");
 }
 
-function renderImplementationResponsibility(): string {
+function renderImplementationResponsibility(task: DelegationTaskV3, legacyTemplate?: LegacyTemplate): string {
+  const scopeReminder = "If required work lies outside the authorization boundary, stop and explain what additional access is needed and why.";
+  if (task.task_kind === "prompt") return scopeReminder;
   return [
     "## Implementation Responsibility",
     "",
     "Inspect the repository and determine the coherent set of changes required to achieve the stated outcome.",
     "The named starting points, areas, and criteria are not an exhaustive implementation plan.",
     "Complete logically connected work inside the authorization boundary when it is necessary for a correct and coherent solution.",
-    "Do not expand authorization silently. If required work lies outside the boundary, stop and report a structured scope-extension request identifying the area, reason, and required outcome.",
+    legacyTemplate
+      ? "Do not expand authorization silently. If required work lies outside the boundary, stop and report a structured scope-extension request identifying the area, reason, and required outcome."
+      : scopeReminder,
     "Do not make unrelated changes merely because they are inside the authorization boundary.",
     ""
   ].join("\n");
 }
 
 function renderCriteria(title: string, values: readonly { id: string; criterion: string }[]): string {
+  if (values.length === 0) return "";
   return [
     `## ${title}`,
     "",
@@ -176,7 +186,7 @@ function renderCriteria(title: string, values: readonly { id: string; criterion:
   ].join("\n");
 }
 
-function renderValidation(task: DelegationTaskV3, legacyTemplate?: LegacyTemplate): string {
+function renderValidation(task: DelegationTaskV3, restrictedGit: boolean): string {
   if (!task.validation) return "";
   return [
     "## Structured Validation",
@@ -184,7 +194,7 @@ function renderValidation(task: DelegationTaskV3, legacyTemplate?: LegacyTemplat
     `- profile: ${task.validation.profile}`,
     ...task.validation.test_paths.map((path) => `- test_path: ${path}`),
     "",
-    legacyTemplate
+    restrictedGit
       ? "Use the repository's safe validation workflow. Do not construct or execute an arbitrary shell command."
       : "Run the requested validation using the repository's workflow and the tools available in the agent runtime.",
     ""
@@ -224,7 +234,19 @@ function renderAudit(audit: DelegationAuditV3): string {
   ].join("\n");
 }
 
-function renderCompletion(task: DelegationTaskV3, paths: ResultPaths, legacyTemplate?: LegacyTemplate): string {
+function renderFinalReport(): string {
+  return [
+    "## Final Response",
+    "",
+    "Report the outcome in natural language. Explain what you verified, what remains uncertain or blocked, and any next step for the user.",
+    "Do not write a separate result file. Finishing a run does not itself establish that tests passed, the user accepted the work, or a commit is authorized.",
+    "Follow the active AGENTS.md communication and language rules.",
+    ""
+  ].join("\n");
+}
+
+// Reconstruct existing, byte-bound handoffs only. New tasks never ask the agent for a receipt.
+function renderLegacyCompletion(task: DelegationTaskV3, paths: ResultPaths, legacyTemplate: LegacyTemplate): string {
   const result: DelegationResultV3 = {
     schema_version: 3,
     repo_id: task.repo_id,
@@ -255,7 +277,7 @@ function renderCompletion(task: DelegationTaskV3, paths: ResultPaths, legacyTemp
     ...(legacyTemplate !== "initial" ? [
       "Do not list the result receipt (`RESULT.json`) in `changed_files`; if the task made no project changes (including read-only work), set both `changed_files` and `connected_changes` to `[]`."
     ] : []),
-    ...(legacyTemplate ? [] : [
+    ...(legacyTemplate !== "git" ? [] : [
       "Report both committed and uncommitted project changes in `changed_files`, including both paths of a rename."
     ]),
     "Use this exact completed-result shape:",
@@ -267,7 +289,7 @@ function renderCompletion(task: DelegationTaskV3, paths: ResultPaths, legacyTemp
     "Do not create alternate result artifacts; RESULT.json is the only result artifact for this task.",
     "After RESULT.json is valid, provide a separate user-facing completion response in the agent chat.",
     "Follow the active AGENTS.md communication and language rules.",
-    ...(legacyTemplate ? [
+    ...(legacyTemplate !== "git" ? [
       "Explain what was completed, what became better in practice, whether the user must act, and any meaningful remaining limitation.",
       "Do not copy the technical RESULT.json evidence into the chat response. Do not list changed files, commands, PAC/TAC evidence, schemas, artifacts, or internal implementation terms unless the user explicitly asks or needs them to make a decision."
     ] : []),

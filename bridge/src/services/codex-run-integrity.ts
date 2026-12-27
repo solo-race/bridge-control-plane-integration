@@ -6,7 +6,7 @@ import {
   effectiveForbiddenPatterns,
   sha256Text
 } from "./codex-task-policy.js";
-import { renderDelegationPromptV3 } from "./delegation-v3-renderer.js";
+import { renderDelegationPromptV3, type LegacyTemplate } from "./delegation-v3-renderer.js";
 import {
   delegationBaselineSha256V3,
   delegationTaskSha256V3
@@ -47,7 +47,7 @@ export function evaluateCodexRunIntegrity(
   const productBindingMatches = manifest.product_binding.kind === "not_required"
     ? true
     : hashCanonical(manifest.product_binding.snapshot) === manifest.product_binding.snapshot_sha256;
-  const renderExpectedPrompt = (legacyTemplate?: "initial" | "receipt") => bindPromptToBaseline(renderDelegationPromptV3({
+  const renderExpectedPrompt = (legacyTemplate?: LegacyTemplate) => bindPromptToBaseline(renderDelegationPromptV3({
     task: manifest.task,
     runId: manifest.run_id,
     paths,
@@ -60,7 +60,8 @@ export function evaluateCodexRunIntegrity(
   const promptByteCountMatches = prompt === undefined ? false : Buffer.byteLength(prompt, "utf8") === manifest.prompt_byte_count;
   // Previously prepared runs must still match one complete historical template.
   const promptContentMatches = prompt !== undefined
-    && (prompt === renderExpectedPrompt() || prompt === renderExpectedPrompt("receipt") || prompt === renderExpectedPrompt("initial"));
+    && (prompt === renderExpectedPrompt() || (manifest.task_kind !== "prompt" &&
+      (["git", "receipt", "initial"] as const).some((template) => prompt === renderExpectedPrompt(template))));
   const manifestBound = policyMatches
     && authorizationMatches
     && baselineMatches

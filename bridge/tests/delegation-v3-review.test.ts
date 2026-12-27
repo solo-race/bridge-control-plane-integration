@@ -8,10 +8,11 @@ import { DelegationRunStore } from "../src/delegation/run-store.js";
 import { persistFinalizationDecision } from "../src/runner/git-evidence-finalizer.js";
 import { CodexResultService } from "../src/services/codex-result-service.js";
 import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
+import { renderDelegationPromptV3 } from "../src/services/delegation-v3-renderer.js";
 import { GitReviewService } from "../src/services/git-review-service.js";
 import { parseCodexRunManifest } from "../src/services/codex-run-manifest.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
-import { sha256Text } from "../src/services/codex-task-policy.js";
+import { bindPromptToBaseline, sha256Text } from "../src/services/codex-task-policy.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { WritePolicy } from "../src/services/write-policy.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
@@ -235,14 +236,20 @@ describe("Delegation v3 review compatibility", () => {
     expect(review.next_tool_payloads).not.toHaveProperty("repo_write_codex_task");
   });
 
-  test("accepts both historical v3 prompts but rejects other prompt changes", async () => {
+  test("accepts the three historical v3 prompts but rejects other prompt changes", async () => {
     const fixture = await reviewFixture(false);
     const task = await taskService(fixture.root).write(technicalTask());
     const promptPath = join(fixture.root, task.prompt_path);
     const manifestPath = join(fixture.root, task.manifest_path);
     const manifest = parseCodexRunManifest(JSON.parse(await readFile(manifestPath, "utf8")));
     const currentPrompt = await readFile(promptPath, "utf8");
-    const receiptPrompt = currentPrompt
+    if (manifest.schema_version !== 3) throw new Error("Expected v3 manifest.");
+    const gitPrompt = bindPromptToBaseline(renderDelegationPromptV3({
+      task: manifest.task, runId: task.run_id, paths: codexRunPaths(task.run_id),
+      productBinding: manifest.product_binding, effectiveForbiddenPaths: manifest.authorization.effective_forbidden_paths,
+      audit: manifest.delegation_audit, legacyTemplate: "git"
+    }), manifest.baseline);
+    const receiptPrompt = gitPrompt
       .replace(/^Report both committed and uncommitted .*\n/m, "")
       .replace(/\nFollow the task, repository instructions .*$/m, [
         "Explain what was completed, what became better in practice, whether the user must act, and any meaningful remaining limitation.",
@@ -251,7 +258,7 @@ describe("Delegation v3 review compatibility", () => {
         "Do not stage, commit, push, deploy, or modify Git history."
       ].join("\n"));
     const oldPrompt = receiptPrompt.replace(/^Do not list the result receipt .*\n/m, "");
-    expect(oldPrompt).not.toBe(currentPrompt);
+    expect(new Set([currentPrompt, gitPrompt, receiptPrompt, oldPrompt]).size).toBe(4);
 
     const reviewWithPrompt = async (prompt: string) => {
       await writeFile(promptPath, prompt);
@@ -263,6 +270,8 @@ describe("Delegation v3 review compatibility", () => {
       return reviewService(fixture.root).review({ repo_id: "fixture", run_id: task.run_id });
     };
 
+    const git = await reviewWithPrompt(gitPrompt);
+    expect(git.integrity).toMatchObject({ manifest_bound: true, prompt_content_matches: true });
     const receipt = await reviewWithPrompt(receiptPrompt);
     expect(receipt.integrity).toMatchObject({ manifest_bound: true, prompt_content_matches: true });
     const original = await reviewWithPrompt(oldPrompt);

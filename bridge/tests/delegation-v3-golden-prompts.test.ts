@@ -6,8 +6,8 @@ import {
   normalizeDelegationTaskV3,
   normalizeDelegationTaskV3WithLineage
 } from "../src/services/delegation-v3-normalizer.js";
-import { renderDelegationPromptV3 } from "../src/services/delegation-v3-renderer.js";
-import { effectiveForbiddenPatterns } from "../src/services/codex-task-policy.js";
+import { renderDelegationPromptV3, type LegacyTemplate } from "../src/services/delegation-v3-renderer.js";
+import { effectiveForbiddenPatterns, sha256Text } from "../src/services/codex-task-policy.js";
 import {
   overspecifiedProductTaskInput,
   productSelection,
@@ -71,16 +71,15 @@ describe("Delegation v3 golden prompt matrix", () => {
     expect(prompt).toContain("They are not an exhaustive read or implementation list.");
     expect(prompt).toContain("They do not predict which files must change.");
     expect(prompt).toContain("Complete logically connected work inside the authorization boundary");
-    expect(prompt).toContain(`write strict JSON to \`${RESULT_JSON_PATH}\``);
-    expect(prompt).toContain("RESULT.json is the only result artifact for this task.");
-    expect(prompt).toContain("Do not list the result receipt (`RESULT.json`) in `changed_files`;");
-    expect(prompt).toContain("if the task made no project changes (including read-only work), set both `changed_files` and `connected_changes` to `[]`.");
-    expect(prompt).toContain("use only `passed`, `failed`, or `unverified`. Never write `verified`.");
-    expect(prompt).toContain("use `passed` for every criterion with concrete evidence");
-    expect(prompt).toContain("provide a separate user-facing completion response");
+    expect(prompt).toContain("Report the outcome in natural language.");
+    expect(prompt).toContain("Do not write a separate result file.");
+    expect(prompt).toContain("Finishing a run does not itself establish that tests passed, the user accepted the work, or a commit is authorized.");
+    expect(prompt).not.toContain("RESULT.json");
+    expect(prompt).not.toContain("connected_changes");
+    expect(prompt).not.toContain("strict JSON");
     expect(prompt).toContain("Follow the active AGENTS.md communication and language rules.");
     expect(prompt).toContain("runtime permissions for local Git operations, including staging and commits");
-    expect(prompt).toContain("Report both committed and uncommitted project changes");
+    expect(prompt).toContain("Do not edit `.chatgpt/**`. The runner owns the run artifacts.");
     expect(prompt).not.toContain("Do not stage, commit");
     expect(prompt).not.toContain("Do not construct or execute an arbitrary shell command");
     expect(prompt).not.toContain("Do not list changed files");
@@ -89,6 +88,27 @@ describe("Delegation v3 golden prompt matrix", () => {
     expect(prompt).not.toContain("## Inspect First");
     expect(prompt).not.toContain("## Allowed Paths");
     expect(prompt).not.toContain("## Implementation Scope");
+  });
+
+  test.each([
+    ["git", "42a57e2aa71b51cd370ac2b0a9b1c320e0c8c9e52e2aae2e722b0b61be9ffb14"],
+    ["receipt", "579bb88fb1266bf9fe1377b6860a55727bc3816f1c8796017cd8d62ad57c30c6"],
+    ["initial", "99c3bbc15c012e81ec74c9c40df6496354f65af8e06e1dd0ecb1313d2e16f1b3"]
+  ] as const)("preserves the exact %s template for historical manifest binding", (template, hash) => {
+    const { prompt } = renderCase(productTaskInput(), template);
+    expect(sha256Text(prompt)).toBe(hash);
+    expect(prompt).toContain(`write strict JSON to \`${RESULT_JSON_PATH}\``);
+    expect(prompt).toContain("RESULT.json is the only result artifact for this task.");
+  });
+
+  test("omits empty acceptance sections when a structured caller supplies no criteria", () => {
+    const input = productTaskInput();
+    const { prompt } = renderCase({
+      ...input, technical_acceptance_criteria: [],
+      product_alignment: { ...input.product_alignment, product_acceptance_criteria: [] }
+    });
+    expect(prompt).toContain("## Product or Operational Frame");
+    expect(prompt).not.toContain("Acceptance Criteria");
   });
 
   test("renders the evidence-bound scope-amendment lineage golden contract", () => {
@@ -178,7 +198,10 @@ describe("Delegation v3 golden prompt matrix", () => {
   });
 });
 
-function renderCase(input: ReturnType<typeof productTaskInput> | ReturnType<typeof technicalTaskInput> | ReturnType<typeof securityTaskInput>) {
+function renderCase(
+  input: ReturnType<typeof productTaskInput> | ReturnType<typeof technicalTaskInput> | ReturnType<typeof securityTaskInput>,
+  legacyTemplate?: LegacyTemplate
+) {
   const task = normalizeDelegationTaskV3(input);
   const binding = "product_alignment" in task
     ? buildDelegationProductBindingV3(task, productSelection())
@@ -190,7 +213,8 @@ function renderCase(input: ReturnType<typeof productTaskInput> | ReturnType<type
     paths: { resultJsonPath: RESULT_JSON_PATH },
     productBinding: binding,
     effectiveForbiddenPaths: effectiveForbiddenPatterns(task.forbidden_paths),
-    audit
+    audit,
+    legacyTemplate
   });
   return { audit, prompt };
 }
@@ -216,7 +240,7 @@ function productHeadings(withAudit: boolean): string[] {
     "## Structured Validation",
     "## Runner Handoff",
     ...(withAudit ? ["## Delegation Audit"] : []),
-    "## Completion Contract"
+    "## Final Response"
   ];
 }
 

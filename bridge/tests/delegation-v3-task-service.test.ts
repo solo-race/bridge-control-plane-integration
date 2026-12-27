@@ -158,6 +158,9 @@ describe("DelegationV3TaskService", () => {
     });
     const prompt = await readFile(join(root, written.prompt_path), "utf8");
     expect(prompt).toContain(input.prompt);
+    expect(prompt).toContain("Report the outcome in natural language.");
+    expect(prompt).toContain("Do not edit `.chatgpt/**`.");
+    expect(prompt).not.toMatch(/\bRESULT\.json\b|\bconnected_changes\b|Acceptance Criteria|Product or Operational Frame/);
     expect(evaluateCodexRunIntegrity(manifest, prompt, codexRunPaths(written.run_id)).integrity.manifest_bound).toBe(true);
     await expect(store.readStatus(written.run_id)).resolves.toBeUndefined();
   });
@@ -216,8 +219,9 @@ describe("DelegationV3TaskService", () => {
     expect(prompt).toContain("They are not an exhaustive read or implementation list");
     expect(prompt).toContain("They do not predict which files must change");
     expect(prompt).toContain("Complete logically connected work inside the authorization boundary");
-    expect(prompt).toContain("structured scope-extension request");
-    expect(prompt).toContain("strict JSON");
+    expect(prompt).toContain("stop and explain what additional access is needed and why");
+    expect(prompt).toContain("Report the outcome in natural language.");
+    expect(prompt).not.toContain("strict JSON");
     expect(prompt).not.toContain("RESULT.md");
 
     const agentRun = await new AgentRunsService(fixture.root, new PathSandbox(fixture.root)).read({
