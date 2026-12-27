@@ -303,8 +303,9 @@ Provide `repo_id` and optionally a configured `remote` name (default `origin`).
 Git uses [existing credentials](SETUP.md#git-remote-setup). No separate Bridge
 approval is required. Do not send URLs, tokens, refspecs or command-line flags.
 For pull and push, `expected_head_sha` optionally pins the starting local commit.
-If a request times out or is cancelled, check both local and remote state
-before retrying. Stopping Git cannot undo an update already accepted by the remote.
+Cancellation is best effort. A stateless HTTP client may stop waiting while
+Git continues. After a timeout or cancellation, verify the outcome locally and
+on the remote before retrying. Cancellation cannot undo a published update.
 
 Example request:
 
