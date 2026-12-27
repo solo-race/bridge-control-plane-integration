@@ -118,6 +118,56 @@ it("does not replay after loss of ownership and accepts the original Pi settleme
   expect(commands().filter(command => command.type === "prompt")).toHaveLength(1);
 });
 
+it.skipIf(process.platform === "win32")("observes Pi SIGKILL before an inherited pipe closes, not an ordinary tool exit", async () => {
+  const { worker, run, submit, status, storage, commands } = pi();
+  expect(await run("short tool")).toMatchObject({
+    status: "completed", reconciliationState: { trustedTerminal: true }, executionObservation: { state: "terminal" },
+  });
+  const id = submit("kill with inherited pipe", { timeout_seconds: 43200 }).operationId;
+  worker.schedule_startable_operations();
+  await vi.waitFor(() => {
+    worker.heartbeat({ status: "running", role: "worker", last_error: null });
+    expect(status(id)).toMatchObject({
+      status: "unknown_after_app_server_exit", workerState: { status: "running" },
+      executionObservation: { state: "unknown", currentStatus: null, connection: "disconnected",
+        process: { state: "exited", signal: "SIGKILL", exitCode: null, exitedAt: expect.any(String) } },
+      reconciliationState: { trustedTerminal: false }, slotState: { claimed: false }, pollRecommended: false,
+    });
+  }, { timeout: 2500 });
+  expect(storage.list_resource_locks({ operation_id: id })).toEqual([]);
+  expect(status(id)).not.toHaveProperty("sessionResult");
+  worker.schedule_startable_operations();
+  expect(commands().filter(row => row.message === "kill with inherited pipe")).toHaveLength(1);
+});
+
+it("retains Pi claims after stdout EOF until actual exit, including unacknowledged prompts", async () => {
+  const { worker, status, submit, wait, touch, storage, run } = pi();
+  const id = submit("close pipe").operationId;
+  worker.schedule_startable_operations();
+  const task = worker.service.operation_tasks.get(id)!.promise;
+  await wait("pipe-closed");
+  try {
+    await vi.waitFor(() => expect(status(id)).toMatchObject({
+      status: "running", phase: "recovery_pending", slotState: { claimed: true }, pollRecommended: true,
+      executionObservation: { state: "unknown", currentStatus: null, reason: "pi_ipc_closed",
+        connection: "disconnected", process: { state: "running" } },
+    }));
+    expect(storage.list_resource_locks({ operation_id: id })).toHaveLength(2);
+  } finally {
+    touch("exit-pi");
+    await task;
+  }
+  expect(status(id)).toMatchObject({
+    status: "unknown_after_app_server_exit", slotState: { claimed: false }, reconciliationState: { trustedTerminal: false },
+    executionObservation: { reason: "pi_ipc_closed", process: { state: "exited", exitCode: 19, signal: null } },
+  });
+  expect(await run("exit before ack")).toMatchObject({
+    status: "unknown_after_app_server_exit", attemptCount: 1, runnerState: { promptAcceptedAt: null },
+    executionObservation: { process: { state: "exited", exitCode: 17, signal: null } },
+    reconciliationState: { trustedTerminal: false },
+  });
+});
+
 it("classifies settled output for each Pi turn independently of prior results, progress or caller budget", async () => {
   const { run, status, storage, connection } = pi();
   const first = await run("long result");

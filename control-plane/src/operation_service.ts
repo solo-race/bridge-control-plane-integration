@@ -1,7 +1,7 @@
 import { future_iso, now_iso, optional_string, type Payload } from "./common.js";
 import { redact_text } from "./diagnostics.js";
 import { CodexMcpError, invalid_argument } from "./errors.js";
-import { execution_json } from "./execution_observation.js";
+import { execution_json, type ExecutionEvent } from "./execution_observation.js";
 import { get_logger } from "./logging_utils.js";
 import {
   operation_request_from_row, operation_review_start_attempted, operation_tool_args, review_start_error_is_ambiguous,
@@ -11,6 +11,7 @@ import { OperationStatus } from "./operation_service_status.js";
 import { submit_task, type SchedulingOptions } from "./operation_service_submission.js";
 import { OperationTargets } from "./operation_service_targets.js";
 import { OperationWrites } from "./operation_service_writes.js";
+import { PiTransportError } from "./pi_rpc.js";
 import { session_result } from "./session_result.js";
 import { OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES } from "./statuses.js";
 import { has_turn_receipt, steer_delivery_uncertain, UNKNOWN_STEER } from "./storage_operations.js";
@@ -345,6 +346,8 @@ export class OperationService extends OperationStatus {
     const { operation_id, thread_id, project_id } = operation;
     const turn_id = "pi:" + operation_id;
     const state: Payload = {};
+    let dispatched = false;
+    let exit: Extract<ExecutionEvent, { kind: "exit" }> | undefined;
     // A paused worker can return after a lease sweep. Only the original
     // attempt may settle the hold, and nothing can reopen a terminal row.
     const update = (change: (row: Payload) => void) => storage.transaction(() => {
@@ -361,10 +364,12 @@ export class OperationService extends OperationStatus {
           final_text: text, thread_id, turn_id, source: "pi_rpc", schema_hash: null, read_full_via: "codex_get_operation_status",
         });
       }
-      update(() => {
+      update(row => {
         const completed_at = now_iso();
         this.transition(operation_id, status, {
           last_error: error ? redact_text(error, { max_chars: 500 }) : null, result_json: JSON.stringify(state),
+          execution_json: exit ? execution_json(row, exit, completed_at) : state.settledAt
+            ? execution_json(row, { kind: "progress", method: "agent_settled" }, state.settledAt) : row.execution_json,
           completed_at, ...report,
         });
         storage.update_operation_scheduling(operation_id, { queue_status: status, queued_reason: null, updated_at: completed_at });
@@ -382,6 +387,7 @@ export class OperationService extends OperationStatus {
         before_prompt: () => {
           if (config.bound_projects !== null) catalog.require_recorded_project(project_id, operation.cwd);
           if (storage.get_operation(operation_id)?.lease_owner !== this.ctx.worker_owner) throw new Error("Pi lease lost before prompt.");
+          dispatched = true;
         },
         on_selection: selection => { state.prePromptSelection = selection; },
         on_accepted: disposition => {
@@ -404,13 +410,30 @@ export class OperationService extends OperationStatus {
             execution_json: execution_json(row, { kind: "progress", method: "text_delta" }, state.progress.observedAt),
           }));
         },
+        on_observation: event => {
+          if (event.kind === "exit") {
+            // Publish the exit and release its slot in the same transaction.
+            exit = event;
+            return;
+          }
+          update(row => {
+            const updated_at = now_iso();
+            storage.update_operation(operation_id, {
+              updated_at, execution_json: execution_json(row, event, updated_at),
+              phase: event.kind === "unknown" ? "recovery_pending" : row.status,
+            });
+          });
+        },
       });
     } catch (error) {
-      if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
-        finish("failed", "Worker stopped during the Pi turn; it was not retried.");
-      } else if (error instanceof Error && error.name === "TimeoutError") {
-        finish("failed", "Pi RPC timed out; the prompt was not retried.");
-      } else finish("failed", message(error));
+      const stopped = signal?.aborted || (error instanceof Error && error.name === "AbortError");
+      const timeout = error instanceof Error && error.name === "TimeoutError";
+      const detail = stopped ? "Worker stopped during the Pi turn; it was not retried."
+        : timeout ? "Pi RPC timed out; the prompt was not retried." : message(error);
+      const uncertain = dispatched && (stopped || timeout || error instanceof PiTransportError);
+      if (uncertain && !exit) {
+        update(row => storage.hold_uncertain_operation(row, now_iso(), "pi_exit_unconfirmed", detail));
+      } else finish(uncertain ? "unknown_after_app_server_exit" : "failed", detail);
       return;
     }
     if (result.settled) {

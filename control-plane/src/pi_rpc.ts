@@ -5,9 +5,11 @@ import { dirname, join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { isObject, type Payload } from "./common.js";
 import { WINDOWS_CMD } from "./config.js";
+import type { ExecutionEvent } from "./execution_observation.js";
 import { NO_SESSION_RESULT, has_output, nonblank } from "./session_result.js";
 
 export class PiRpcError extends Error {}
+export class PiTransportError extends PiRpcError {}
 
 export interface PiTurnResult {
   status: "completed" | "failed" | "interrupted";
@@ -26,6 +28,7 @@ export interface PiRunOptions {
   timeout: number;
   on_accepted: (disposition: string) => void;
   on_progress: (text: string) => void;
+  on_observation?: (event: ExecutionEvent) => void;
   on_selection: (selection: Record<string, string>) => void;
   before_prompt: () => void;
   provider?: string | null;
@@ -134,7 +137,9 @@ class Session {
   signal!: AbortSignal;
 
   get live(): boolean {
-    return !!this.child && this.child.exitCode == null && this.child.signalCode == null;
+    const child = this.child;
+    return !!child && !this.closing && child.exitCode == null && child.signalCode == null
+      && child.stdin.writable && !child.stdout.readableEnded && !child.stdout.destroyed;
   }
 
   async start(executable: string, path: string): Promise<void> {
@@ -148,25 +153,44 @@ class Session {
       batch ? ["/d", "/v:off", "/s", "/c", `""${executable}" --mode rpc --session "${path}""`] : args,
       { cwd: this.cwd, stdio: ["pipe", "pipe", "ignore"], windowsVerbatimArguments: batch, windowsHide: true });
     this.output = records(child.stdout);
-    this.closed = new Promise(resolve => child.once("close", () => resolve()));
-    // The read loop owns transport failures (including an EPIPE on stdin).
-    child.stdout.on("error", () => {});
+    this.closed = new Promise(resolve => {
+      child.once("exit", () => {
+        resolve();
+        // A tool may inherit stdout and outlive Pi. Give already-written
+        // settlement records a chance to drain, but don't wait for that tool.
+        if (!child.stdout.destroyed) {
+          const drain = setTimeout(() => child.stdout.destroy(new PiTransportError("Pi RPC process exited.")), 100).unref();
+          child.stdout.once("close", () => clearTimeout(drain));
+        }
+      });
+      child.once("close", () => resolve()); // A spawn error has no exit event.
+    });
+    // The single read loop owns stream failures, including EPIPE on stdin.
+    child.on("error", error => child.stdout.destroy(error));
+    child.stdout.on("error", () => {}); // Observed by the reader, if active.
+    child.stdout.once("close", () => { if (!this.operation_id) void this.close(); });
     child.stdin.on("error", error => child.stdout.destroy(error));
     await once(child, "spawn");
   }
 
   send(command: string, id: string, params: Payload = {}): void {
     this.signal.throwIfAborted();
-    if (!this.child?.stdin.writable) throw new PiRpcError("Pi RPC closed its input before the expected request.");
-    this.child.stdin.write(JSON.stringify({ type: command, id, ...params }) + "\n");
+    if (!this.live) throw new PiTransportError("Pi RPC closed its input before the expected request.");
+    this.child!.stdin.write(JSON.stringify({ type: command, id, ...params }) + "\n");
   }
 
   async read(): Promise<Payload> {
     for (;;) {
       this.signal.throwIfAborted();
-      const next = await this.output.next();
+      let next;
+      try { next = await this.output.next(); }
+      catch (error) {
+        this.signal.throwIfAborted();
+        if (error instanceof PiRpcError) throw error;
+        throw new PiTransportError("Pi RPC stream disconnected.", { cause: error });
+      }
       this.signal.throwIfAborted();
-      if (next.done) throw new PiRpcError("Pi RPC closed its output before the expected response.");
+      if (next.done) throw new PiTransportError("Pi RPC closed its output before the expected response.");
       const record = next.value;
       if (record.type !== "extension_ui_request") return record;
       if (["notify", "setStatus", "setWidget", "setTitle", "set_editor_text"].includes(record.method)) continue;
@@ -318,6 +342,8 @@ class Session {
     } finally {
       clearTimeout(term);
       clearTimeout(kill);
+      child.stdout.destroy();
+      child.stdin.destroy();
     }
   }
 }
@@ -352,7 +378,10 @@ export class PiRpcRunner {
     }
     let evicted: Session | undefined;
     if (!session || !session.live) {
-      if (session) this.sessions.delete(session_id);
+      if (session) {
+        evicted = session;
+        this.sessions.delete(session_id);
+      }
       if (this.sessions.size >= this.capacity) {
         const idle = [...this.sessions].find(([, current]) => current.operation_id == null);
         if (!idle) throw new PiRpcError("All Pi RPC process slots are busy.");
@@ -364,7 +393,7 @@ export class PiRpcRunner {
     }
     session.operation_id = operation_id;
     session.accepted = session.cancel_requested = session.abort_pending = false;
-    let keep = false;
+    let keep = false, dispatched = false;
     let timer: NodeJS.Timeout | undefined;
     const abort = () => session.child?.stdout.destroy(session.signal.reason);
     try {
@@ -398,11 +427,21 @@ export class PiRpcRunner {
       if (session.cancel_requested) result = { ...EMPTY_RESULT, status: "interrupted" };
       else {
         options.before_prompt();
+        dispatched = true;
         result = await session.turn(path, options);
       }
       session.persisted = persisted || !!statSync(path, { throwIfNoEntry: false })?.isFile();
       keep = true;
       return result;
+    } catch (error) {
+      if (dispatched && (session.signal.aborted || error instanceof PiTransportError)) {
+        const child = session.child;
+        const exited = child?.exitCode != null || child?.signalCode != null;
+        const reason = exited ? "pi_exited" : !session.signal.aborted ? "pi_ipc_closed"
+          : session.signal.reason?.name === "TimeoutError" ? "pi_deadline_expired" : "pi_worker_stopped";
+        options.on_observation?.({ kind: "unknown", reason, connection: "disconnected" });
+      }
+      throw error;
     } finally {
       clearTimeout(timer);
       session.signal?.removeEventListener("abort", abort);
@@ -410,6 +449,10 @@ export class PiRpcRunner {
       else {
         if (this.sessions.get(session_id) === session) this.sessions.delete(session_id);
         await session.close();
+        const child = session.child;
+        if (child && (child.exitCode != null || child.signalCode != null)) {
+          options.on_observation?.({ kind: "exit", reason: "pi_exited", exitCode: child.exitCode, signal: child.signalCode });
+        }
       }
     }
   }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -66,6 +66,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     emit("agent_end");
     emit("agent_settled", { aborted: true });
   } else if (command === "prompt") {
+    if (message === "exit before ack") process.exit(17);
     if (message.startsWith("handled")) {
       interaction("setStatus");
       if (message === "handled error") emit("extension_error", { error: "Synthetic command failure" });
@@ -87,6 +88,23 @@ for await (const line of createInterface({ input: process.stdin })) {
       continue;
     }
     emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "fixture progress" } });
+    if (message === "kill with inherited pipe" || message === "short tool") {
+      emit("tool_execution_start", { toolCallId: "worker-tool" });
+      const tool = spawn(process.execPath, ["-e", message === "short tool" ? "process.exit(0)" : "setTimeout(()=>{}, 6000)"],
+        { stdio: ["ignore", "inherit", "ignore"] });
+      if (message === "kill with inherited pipe") {
+        tool.unref();
+        process.kill(process.pid, "SIGKILL");
+        continue;
+      }
+      await new Promise(resolve => tool.once("exit", resolve));
+      emit("tool_execution_end", { toolCallId: "worker-tool", result: { content: [{ text: "ok" }] }, isError: false });
+    }
+    if (message === "close pipe") {
+      process.stdout.end();
+      await gate("pipe-closed", "exit-pi");
+      process.exit(19);
+    }
     if (message === "cancel") continue;
     if (message === "provider error") assistant("", { stopReason: "error", errorMessage: "Synthetic provider failure" });
     else if (message.startsWith("receipt ")) {
@@ -129,5 +147,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     emit("agent_end", { messages: [{ role: "assistant", content: [{ text: "old output" }] }] });
     if (message === "first") await gate("agent-ended", "finish-first");
     emit("agent_settled", { aborted: false });
+    if (message === "exit after settlement") {
+      process.stdout.end();
+      await delay(30);
+      writeFileSync(join(root, "idle-pipe-closed"), "");
+      continue;
+    }
   } else throw new Error("unexpected command");
 }

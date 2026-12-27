@@ -96,6 +96,16 @@ it("does not release the slot on agent_end until settlement", async () => {
   await expect(first).resolves.toMatchObject({ settled: true });
 });
 
+it("keeps a settlement delivered just before EOF but never sends another prompt on the disconnected session", async () => {
+  await expect(run("exit after settlement")).resolves.toMatchObject({ status: "completed", settled: true });
+  await wait("idle-pipe-closed");
+  await expect(run("follow-up", { resume: true })).resolves.toMatchObject({
+    status: "completed", text: expect.stringMatching(/:exit after settlement\|follow-up$/),
+  });
+  expect(contents("launches")).toHaveLength(2);
+  expect(commands()).toEqual(["get_state", "prompt", "get_state", "prompt"]);
+});
+
 it("requires abort receipt and settlement, sends abort once, and cancels before dispatch", async () => {
   const active = run("cancel", { operation_id: "op" });
   await vi.waitFor(() => expect(on_progress).toHaveBeenCalled(), { timeout: 3000 });
