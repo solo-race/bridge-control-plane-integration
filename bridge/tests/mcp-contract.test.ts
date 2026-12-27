@@ -90,6 +90,26 @@ describe("MCP contract", () => {
     }
   });
 
+  test("listed status and review tools preserve structured errors for missing runs or repositories", async () => {
+    const { client, close } = await connectFixtureServer();
+    try {
+      await client.listTools();
+      const run_id = "2026-12-27T120000Z-missing";
+      expect(await client.callTool({
+        name: "repo_agent_runs", arguments: { repo_id: "fixture", run_id }
+      })).toMatchObject({
+        isError: true, structuredContent: { ok: false, error: { code: "AGENT_RUN_ARTIFACT_INVALID" } }
+      });
+      expect(await client.callTool({
+        name: "repo_codex_review", arguments: { repo_id: "missing", run_id }
+      })).toMatchObject({
+        isError: true, structuredContent: { ok: false, error: { code: "UNKNOWN_REPO" } }
+      });
+    } finally {
+      await close();
+    }
+  });
+
   test("tools/list exposed surface stays stable", async () => {
     const { client, close } = await connectFixtureServer();
     try {

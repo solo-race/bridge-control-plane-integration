@@ -18,10 +18,9 @@ const StructuredErrorSchema = z.object({
 
 function registrationOutputSchema(tool: ToolDefinition) {
   const success = z.object(tool.outputSchema.shape);
-  if (![
+  if (tool.package !== "delegation" && ![
     "repo_git_fetch", "repo_git_pull", "repo_git_push",
-    "repo_download_file", "repo_upload_file", "repo_cancel_codex_task",
-    "repo_prepare_codex_task", "repo_write_codex_task", "repo_steer_codex_turn"
+    "repo_download_file", "repo_upload_file"
   ].includes(tool.name)) return success;
 
   // The SDK server requires an object and validates only successes. Clients that
