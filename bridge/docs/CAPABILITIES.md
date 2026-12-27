@@ -3,7 +3,7 @@
 GPT Repo MCP gives ChatGPT a focused set of local repository capabilities.
 Instead of uploading a project into the conversation or giving ChatGPT a
 general-purpose shell, you approve a repository and choose whether it can be
-read, changed, or prepared for a local commit.
+read, changed, or used for local commits and explicit Git sync.
 
 This guide explains the experience in terms of outcomes. You normally describe
 the result you want and let ChatGPT choose the tools. For the available tool
@@ -39,7 +39,7 @@ while tools are used:
 - **Tool descriptions and schemas** explain what each capability does, when it
   should be used, and which inputs are valid.
 - **Safety annotations** tell the host which calls are read-only and which have
-  local side effects that require approval.
+  local or remote side effects.
 - **Structured results** return current evidence, warnings, and exact safe next
   steps when another action is available.
 
@@ -48,10 +48,8 @@ selection is guided, not hard-coded: a code question may stop after reading,
 while a feature request may continue through editing, tests, review, and local
 commit preparation.
 
-The server remains the enforcement boundary. It validates every request against
-the configured repository, policy, paths, sizes, secrets, current HEAD and file
-state, validation profiles, and allowed Git operations. A model instruction
-cannot bypass those checks.
+The server validates each request against the configured repository and the
+checks applicable to that tool. A model instruction cannot bypass those checks.
 
 ## Understand And Navigate A Codebase
 
@@ -137,8 +135,15 @@ Review everything currently changed. Check validation and semantic risk, then
 prepare one local commit if the result is ready.
 ```
 
-The server can create an authorized local commit. It does not push, merge,
-deploy, rewrite history, or broaden repository access.
+The resulting commit stays local. Review and commit never trigger a push.
+
+## Sync With A Git Remote
+
+In `ship` mode, explicitly ask to fetch remote branches, pull into the
+checked-out branch, or publish HEAD to one named branch. Git handles access
+through existing credentials. Pull defaults to a `--no-ff` merge; push does
+not force by default. See [Git sync](TOOL_SURFACE.md#sync-git) for an example,
+conflict handling, and the explicit force-with-lease option.
 
 ## Recover Safely
 
@@ -206,7 +211,7 @@ deciding what it may access remain your responsibility.
 GPT Repo MCP deliberately does not provide:
 
 - an unrestricted terminal or arbitrary command execution;
-- automatic push, merge, deployment, or history rewriting;
+- automatic push, blind force push, or deployment;
 - access outside repositories you explicitly approve;
 - silent write access — writes and local Git operations remain opt-in;
 - implementation-agent execution or provider credentials inside the public MCP
@@ -222,10 +227,10 @@ validated, reviewed, and approved through explicit server policies.
 | --- | --- | --- |
 | `read` | Exploration and review | Understand code, inspect Git state, and plan work |
 | `write` | Direct implementation | Read capabilities plus guarded file changes |
-| `ship` | Reviewed local completion | Write capabilities plus approved validation, recovery, staging, and local commits |
+| `ship` | Reviewed completion and Git sync | Write capabilities plus approved validation, recovery, staging, local commits, and explicit fetch, pull, and push |
 
 No mode enables arbitrary shell execution, automatic push, automatic deploy,
-force operations, branch deletion, or unrestricted filesystem access.
+blind force push, branch deletion, or unrestricted filesystem access.
 
 ## Where To Go Next
 

@@ -36,7 +36,7 @@ path.
 - `src/tools/contracts.ts` is the single tool-name to contract map; `ToolName` is derived from its keys.
 - `src/tools/tool-definition.ts` defines internal package, tier, capability, contract, annotation, and handler metadata.
 - `src/tools/packages/*` owns each tool definition exactly once in one of six internal packages.
-- `src/tools/registry.ts` validates package completeness and duplicates, then composes the canonical 50-tool order.
+- `src/tools/registry.ts` validates package completeness and duplicates, then composes the canonical 53-tool order.
 - `src/tools/define-tool.ts` converts registry contract objects to MCP SDK schemas and registers metadata.
 - `src/tools/handlers/*` contains package-scoped thin adapters from tool input to services.
 - `src/tools/handler-support.ts` centralizes input parsing, error envelopes, legacy delegation migration guidance, and HEAD guards shared by handlers.
@@ -71,8 +71,8 @@ result envelopes.
 
 Contracts define schemas. `toolContracts` assigns exactly one input and output contract to each tool and supplies the derived `ToolName` type. Package modules assign title, annotation, package, tier, optional capability requirements, and handler exactly once. The central registry rejects duplicate or missing definitions and restores the canonical public order before registration. `define-tool` is the only layer that turns Zod objects into MCP SDK `inputSchema` and `outputSchema` shapes. Package handlers resolve approved repos and call services.
 
-The HTTP runtime registers the complete 50-tool surface. The native stdio
-adapter registers the 26-tool default tier of that same registry, plus three
+The HTTP runtime registers the complete 53-tool surface. The native stdio
+adapter registers the 29-tool default tier of that same registry, plus three
 tools only with [`--enable-delegation`](SETUP.md#local-pi-review-from-spinecodex).
 Other specialist tools remain available through HTTP and `gpt-repo-local`. The
 registry keeps each definition unique, preserves a stable public order, and
@@ -104,6 +104,12 @@ write handlers -> OperationReceiptService
 `OperationReceiptService` writes lightweight local receipt metadata after successful actual changed write operations and reads it through `repo_last_write`. Receipts live at `.chatgpt/operations/last-write.json`, are ignored by Git, and contain only safe metadata such as repo-relative paths, counts, timestamps, best-effort HEAD SHAs, and summaries. They do not store contents, snippets, diffs, prompts, command output, secrets, or absolute paths.
 
 Read-only git status and diff operations are owned by `GitService`. Safe local git staging, one-call reviewed stage-and-commit, commit, and explicit worktree restore operations are separate opt-in mutating tools with their own contracts, policy checks, and service logic. Advisory services call existing factual services where practical instead of bypassing repo policy.
+
+`GitRemoteService` handles explicit [fetch, pull, and push](TOOL_SURFACE.md#sync-git)
+for ship-mode worktree roots. It constructs Git arguments from configured remote
+names and short branch names, uses non-interactive Git credentials, and keeps
+transport output out of responses. No review, local commit, or runner workflow
+invokes these actions automatically.
 
 Git recovery is separate from write tools. `repo_write_file` and `repo_write_changes` write files only. `repo_write_recover` is the reviewed composite recovery helper: after `expected_head_sha` verification it can unstage explicit paths, restore explicit tracked worktree paths, and clean explicit generated artifacts through cleanup policy in one approved call. `repo_git_restore_paths` remains the granular worktree-only restore tool with fixed `git restore -- <paths>` arguments; it does not unstage, stage, commit, reset, checkout, clean, stash, restore the whole repo, or run shell commands.
 
@@ -172,7 +178,7 @@ direction, or create next-tool payloads. A passed product review already
 provides checkpoint evidence, so no separate checkpoint file, write tool,
 database, or dashboard is required.
 
-A dedicated workflow-drift regression suite protects the intentional 50-tool
+A dedicated workflow-drift regression suite protects the intentional 53-tool
 surface, canonical documentation, and the authority separation between work
 sessions, explicit-goal planning, run evidence, integration approval, and
 Git/ship review.

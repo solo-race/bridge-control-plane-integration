@@ -11,8 +11,8 @@ policy-controlled toolset. ChatGPT can understand a codebase, edit multiple
 files, run approved checks, diagnose failures, review the real Git diff, and
 prepare a local commit — while you stay in the normal ChatGPT conversation.
 
-Your files remain in the workspace you approved. You choose whether each
-repository is read-only, writable, or ready for reviewed local commit work.
+You choose whether each repository is read-only, writable, or ready for
+reviewed local commits and explicit Git remote actions.
 
 For a local prompt in your current Git worktree, use
 [`gpt-repo delegate run`](../README.md#run-a-local-task). It needs neither MCP
@@ -31,6 +31,7 @@ registration nor a tunnel. The quickstart below is for **remote MCP access**.
 | Fix a failing implementation | Run approved tests, builds, linting, type checks, or smoke checks and use the evidence to correct the code |
 | Review work before it ships | Inspect current file bytes and the real Git diff, identify risks, and verify what remains |
 | Finish a local change safely | Validate, review, stage, recover, or create a local commit when the repository policy allows it |
+| Sync with a Git remote | Fetch, pull into the current branch, or push HEAD to one branch you name |
 | Continue in a later conversation | Preserve bounded local context, decisions, risks, touched files, and next steps |
 
 ChatGPT chooses a workflow that fits your request. GPT Repo MCP independently
@@ -155,10 +156,12 @@ checks govern every call.
 | --- | --- | --- |
 | `read` | Exploration, architecture review, and cautious first use | Search, read, understand, and review repository state |
 | `write` | Daily implementation | Read capabilities plus policy-checked single- and multi-file edits |
-| `ship` | Reviewed local completion | Write capabilities plus approved validation, recovery, staging, and local commits |
+| `ship` | Reviewed completion and Git sync | Write capabilities plus approved validation, recovery, staging, local commits, and explicit fetch, pull, and push |
 
-No mode enables push, pull, reset, checkout, switch, rebase, merge, stash,
-force operations, branch deletion, shell execution, or arbitrary commands.
+[Git sync](docs/TOOL_SURFACE.md#sync-git) uses your configured Git credentials,
+such as the GitHub CLI helper. No additional Bridge grant is needed. Local
+commits never push automatically. Pull defaults to `--no-ff`; push requires a
+destination branch and defaults to no force.
 
 ## Try It In ChatGPT
 
@@ -218,11 +221,12 @@ available tool groups or ask ChatGPT to use a specific capability.
 - Only explicitly approved repository roots are accessible.
 - Every path is repo-relative and sandboxed against traversal and symlink escapes.
 - Writes are disabled until the repository opts in.
-- File changes are checked against allowed paths, denied paths, size limits,
+- File-edit tools check allowed paths, denied paths, size limits,
   stale-state guards, and secret patterns.
 - Validation uses configured profiles instead of arbitrary commands.
-- Git mutations operate on explicit paths and current reviewed state.
-- Push and deployment remain outside the server.
+- Staging and local commit tools operate on explicit paths and reviewed state.
+- Remote actions target configured remotes. Bridge never pushes automatically
+  or uses blind force.
 
 For the full boundary, threat model, and approval behavior, read
 [Security](docs/SECURITY.md).

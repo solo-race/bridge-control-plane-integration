@@ -18,11 +18,11 @@ Security-sensitive areas include:
 
 - approved-root enforcement and path sandboxing
 - default excludes and secret-candidate blocking
-- write, cleanup, and local git operation policy
+- write, cleanup, local Git operations, and ship-mode Git remote actions
 - tunnel setup, public URL handling, and audit logging
 - MCP tool schemas, tool annotations, and structured error output
 
-GPT Repo MCP intentionally does not provide shell execution, arbitrary command execution, push, pull, reset, checkout, switch, rebase, merge, stash, clean, force, branch deletion, or direct Codex execution tools.
+Only explicit [ship-mode Git actions](docs/SECURITY.md#git-remote-actions) fetch, pull, or push. GPT Repo MCP does not provide arbitrary commands, automatic push, blind force push, branch deletion, or direct Codex execution tools.
 
 ## Disclosure
 

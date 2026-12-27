@@ -60,10 +60,9 @@ repository work.
 | Git remote action | `ship` | Contacts a configured remote using Git/gh credentials, without a separate Bridge grant |
 | Optional code indexing | Explicit approval and configured provider | Starts or checks bounded indexing for the approved repository |
 
-The ChatGPT host normally presents an approval prompt for calls with local side
-effects. Host approval does not replace server policy: the server rechecks the
-repository, path, permission, current state, size, secret, validation, and Git
-requirements before acting.
+The ChatGPT host may present an approval prompt for calls with side effects.
+Host approval does not replace server policy: the server rechecks the
+applicable requirements for each tool before acting.
 
 No tool provides arbitrary shell execution, unrestricted filesystem access,
 automatic push, automatic deployment, blind force push, or branch deletion.
@@ -299,11 +298,18 @@ recovery payloads when safe. It does not mutate Git itself.
 
 ## Sync Git
 
-These are explicit **ship-mode** actions, available over HTTP and stdio.
+These are explicit **ship-mode** actions over HTTP, stdio, or the local CLI.
 Provide `repo_id` and optionally a configured `remote` name (default `origin`).
-Git handles authentication through existing credentials such as a configured
-`gh` helper. Do not send URLs, tokens, refspecs or command-line flags. For pull
-and push, `expected_head_sha` optionally pins the starting local commit.
+Git uses [existing credentials](SETUP.md#git-remote-setup). No separate Bridge
+approval is required. Do not send URLs, tokens, refspecs or command-line flags.
+For pull and push, `expected_head_sha` optionally pins the starting local commit.
+
+Example request:
+
+```text
+In app, pull origin/main into my current branch only if it can fast-forward.
+If that succeeds, push HEAD to origin's review/fix branch without forcing it.
+```
 
 ### `repo_git_fetch`
 
@@ -325,7 +331,8 @@ instead of creating a merge commit.
 
 **Publishes local HEAD to one required destination `branch`.** For example,
 `{"repo_id":"app","branch":"review/fix"}` creates or fast-forwards only
-`refs/heads/review/fix`. The tool never pushes tags or other branches.
+`refs/heads/review/fix`. Choose a remote with a single push URL. The tool
+never pushes tags or other branches.
 Only set `force: true` on explicit user request. This uses a branch-specific
 `--force-with-lease` against the cached remote tip. A missing or stale tip
 blocks the rewrite; fetch and review new work before reconsidering it.

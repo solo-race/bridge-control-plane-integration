@@ -1,7 +1,7 @@
 # Quality Checklist
 
 This contributor and maintainer checklist describes the engineering standards
-expected for public changes. GPT Repo MCP is a closed-world MCP server for
+expected for public changes. GPT Repo MCP is a focused MCP server for
 approved local repositories, so changes should preserve its contract-first
 architecture, clear tool surface, and conservative safety model.
 
@@ -26,10 +26,10 @@ architecture, clear tool surface, and conservative safety model.
 
 - Tool descriptions start with `Use this when...`.
 - Read tools use read-only annotations.
-- Mutating tools use mutating annotations:
+- Destructive tools use mutating annotations:
   - `readOnlyHint: false`
   - `destructiveHint: true`
-  - `openWorldHint: false`
+  - `openWorldHint: false` for local operations; `true` for Git fetch, pull, and push
   - `idempotentHint: false`
 - Tool results keep machine-readable data in `structuredContent` and short summaries in `content`.
 - Do not add standard MCP `search` or `fetch` unless connector compatibility becomes an explicit project goal.
@@ -39,7 +39,8 @@ architecture, clear tool surface, and conservative safety model.
 
 - Do not add shell execution or generic command execution.
 - Do not weaken approved-root, path traversal, symlink, secret, denied glob, expected SHA, expected HEAD, or exact staged path checks.
-- Do not expose push, pull, reset, checkout, switch, rebase, merge, stash, clean, force, branch deletion, or arbitrary git command tools.
+- Keep [Git sync](TOOL_SURFACE.md#sync-git) explicit and ship-only. Push only to one named branch, with a lease for requested force updates.
+- Do not expose reset, checkout, switch, rebase, standalone merge, stash, clean, blind force, branch deletion, or arbitrary Git command tools.
 - Prefer repo-relative paths in outputs and logs.
 - Keep generated backups and cleanup artifacts out of commits unless explicitly reviewed.
 
@@ -59,7 +60,7 @@ git diff --check
 Run service tests when touching service behavior:
 
 ```bash
-pnpm test -- tests/file-writer.test.ts tests/git-operations-service.test.ts tests/cleanup-service.test.ts
+pnpm test -- tests/file-writer.test.ts tests/git-operations-service.test.ts tests/git-remote-service.test.ts tests/cleanup-service.test.ts
 ```
 
 ## Release Readiness Checklist

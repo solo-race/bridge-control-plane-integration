@@ -45,8 +45,8 @@ Users should be able to rely on these guarantees:
   assumptions or external-agent claims.
 - Failures return useful, sanitized guidance without exposing credentials,
   absolute local paths, stack traces, or raw environment values.
-- The server may create a reviewed local commit when authorized. It never
-  pushes, merges, deploys, or rewrites Git history.
+- A reviewed local commit never triggers a push. In `ship` mode, explicit
+  [Git sync](TOOL_SURFACE.md#sync-git) uses configured Git credentials.
 - Recovery is explicit and path-scoped rather than based on broad reset or
   cleanup commands.
 
@@ -59,11 +59,10 @@ The user chooses:
 - the development outcome to pursue;
 - whether mutating calls are approved;
 - whether a completed change should be committed; and
-- whether anything is later pushed, merged, or deployed outside GPT Repo MCP.
+- when to fetch or pull, and whether to push HEAD to a specific branch.
 
-ChatGPT chooses a suitable workflow for the request. The MCP server separately
-enforces repository, path, validation, write, secret, and Git policy on every
-call.
+ChatGPT chooses a suitable workflow for the request. The MCP server enforces
+the repository policy applicable to each call.
 
 ## External-Agent Work
 
@@ -85,8 +84,8 @@ artifact formats are versioned compatibility contracts. Breaking changes
 should have a documented reason, migration path, and release note.
 
 Some public names retain terms such as `codex` or `ship` for compatibility.
-Here, “ship” means readiness for a reviewed local result; it does not mean push
-or deployment. See [Terms and compatibility names](GLOSSARY.md).
+Ship review checks local readiness. Ship mode also enables Git remote actions;
+neither automatically publishes or deploys. See [Terms and compatibility names](GLOSSARY.md).
 
 ## Related Guides
 

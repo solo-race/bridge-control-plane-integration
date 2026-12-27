@@ -32,11 +32,11 @@ pnpm run add -- /path/to/repo --mode ship
 
 - `read` keeps writes and operations disabled.
 - `write` enables broad repo-local writes guarded by hard denied paths, secret checks, path sandboxing, resulting-content secret scans, and size limits.
-- `ship` uses write mode and also enables local validation, git stage, commit, recover, and cleanup operations.
+- `ship` adds validation, staging, commits, recovery, cleanup, and explicit [Git fetch, pull, and push](TOOL_SURFACE.md#sync-git).
 
-`write` and `ship` use the same write policy. For clone-based solo-dev setup, that policy allows repo-local paths broadly with `allowed_globs: ["**"]` while the hard deny list still blocks `.env*`, private keys, Git internals, root and nested dependency directories, common generated/cache directories, coverage, test results, and virtual environments. The difference is that `ship` also enables the local operation policy for validation, stage, commit, recover, and cleanup.
+`write` and `ship` use the same file-edit policy. For clone-based solo-dev setup, that policy allows repo-local paths broadly with `allowed_globs: ["**"]` while the hard deny list still blocks `.env*`, private keys, Git internals, root and nested dependency directories, common generated/cache directories, coverage, test results, and virtual environments.
 
-No mode adds shell execution or push, pull, reset, checkout, switch, rebase, merge, stash, clean, force, or branch deletion tools.
+File edits, review, and local commits never push. [Remote Git actions](SECURITY.md#git-remote-actions) operate on commits and branches rather than file-edit globs.
 
 Manual config remains supported. The following is a full policy-shape example for documentation; replace `/absolute/path/to/repo` with a real local repository path before using it:
 
@@ -451,8 +451,8 @@ The smoke test should only touch files under `.chatgpt/tool-tests/` and should n
 GPT Repo MCP does not provide:
 
 - arbitrary shell or command execution;
-- Git push, pull, merge, rebase, reset, checkout, switch, stash, history
-  rewriting, or force operations;
+- automatic push, blind force push, branch deletion, standalone merge, rebase,
+  reset, checkout, switch, or stash;
 - built-in execution of Codex or another implementation agent inside the public
   MCP server; the optional `run-codex-runner` daemon is a separate local process;
 - arbitrary writes outside the configured repository policy; or
