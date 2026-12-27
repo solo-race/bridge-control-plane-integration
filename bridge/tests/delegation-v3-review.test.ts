@@ -107,6 +107,22 @@ function technicalTask() {
 }
 
 describe("Delegation v3 review compatibility", () => {
+  test("reviews large multilingual handoffs within the runner limit without asking for a model receipt", async () => {
+    const { root } = await reviewFixture(false);
+    const task = await taskService(root).write({
+      repo_id: "fixture", prompt: "检查项目".repeat(8_000), authorization_scope: ["src/**"],
+      hard_constraints: Array.from({ length: 24 }, (_, i) => `${i}. ${"保持兼容".repeat(120)}`)
+    });
+    for (const path of [task.prompt_path, task.manifest_path]) {
+      expect((await readFile(join(root, path))).length).toBeGreaterThan(128_000);
+    }
+    const review = await reviewService(root).review({ repo_id: "fixture", run_id: task.run_id });
+    expect(review.integrity.manifest_bound).toBe(true);
+    expect(review.result_found).toBe(false);
+    expect(review.next_steps[0]).toContain("manual handoff");
+    expect(review.next_steps.join(" ")).not.toContain("RESULT.json");
+  });
+
   test("reviews committed manual work and rejects unreported commits", async () => {
     const { root } = await reviewFixture(false);
     const task = await taskService(root).write(technicalTask());

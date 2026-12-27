@@ -7,6 +7,7 @@ import {
   type CodexReviewResult
 } from "../contracts/codex-task.contract.js";
 import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
+import { MAX_HANDOFF_BYTES } from "../delegation/artifact-contracts.js";
 import { readObservedTerminal, receiptMatches } from "./runner-receipt.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
@@ -79,7 +80,7 @@ export class CodexResultService {
     const paths = codexRunPaths(input.run_id);
     const warnings: string[] = [];
     const manifest = await this.readManifest(paths.manifestPath, input.repo_id, input.run_id, paths, warnings);
-    const prompt = await this.readOptionalText(paths.promptPath, false);
+    const prompt = await this.readOptionalText(paths.promptPath, false, MAX_HANDOFF_BYTES);
     const integrityResult = evaluateCodexRunIntegrity(manifest, prompt, paths);
     const integrity = integrityResult.integrity;
     warnings.push(...integrityResult.warnings);
@@ -170,6 +171,8 @@ export class CodexResultService {
         next_steps: [
           observed
             ? "No bound runner receipt is available. Check repo_agent_runs for execution evidence; do not ask the agent to write JSON."
+            : manifest?.schema_version === 3 && manifest.task.runner.mode === "manual"
+            ? "This is a manual handoff. Review the agent's response and Git diff directly, or queue a new run for automatic execution evidence."
             : manifest?.schema_version === 3
             ? "This historical task requires a valid RESULT.json before technical review."
             : "Paste Codex output into ChatGPT, or rerun Codex with the prompt completion contract.",
@@ -389,7 +392,7 @@ export class CodexResultService {
     expectedPaths: ReturnType<typeof codexRunPaths>,
     warnings: string[]
   ): Promise<CodexRunManifest | undefined> {
-    const text = await this.readOptionalText(manifestPath, false);
+    const text = await this.readOptionalText(manifestPath, false, MAX_HANDOFF_BYTES);
     if (text === undefined) {
       warnings.push("CODEX_MANIFEST_MISSING_LEGACY_REVIEW");
       return undefined;
@@ -418,13 +421,13 @@ export class CodexResultService {
     return manifest;
   }
 
-  private async readOptionalText(repoPath: string, redact = true): Promise<string | undefined> {
+  private async readOptionalText(repoPath: string, redact = true, maxBytes: number = DEFAULT_LIMITS.max_bytes_per_file): Promise<string | undefined> {
     try {
       const resolved = await this.sandbox.resolve(repoPath);
       if (!resolved.stat.isFile()) {
         throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Not a regular file: ${resolved.repoPath}`);
       }
-      const { buffer, truncated } = await readFilePrefix(resolved.absolutePath, DEFAULT_LIMITS.max_bytes_per_file);
+      const { buffer, truncated } = await readFilePrefix(resolved.absolutePath, maxBytes);
       if (truncated) throw new RepoReaderError("SIZE_LIMIT_EXCEEDED", `File exceeds max_bytes: ${resolved.repoPath}`);
       const text = decodeSafeText(buffer, resolved.repoPath);
       return redact ? this.secretScanner.redact(text) : text;

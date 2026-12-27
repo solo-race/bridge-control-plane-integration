@@ -16,6 +16,7 @@ import {
 } from "../contracts/delegation-v3.contract.js";
 import type { z } from "zod";
 import { RepoReaderError } from "../runtime/errors.js";
+import { MAX_HANDOFF_BYTES } from "../delegation/artifact-contracts.js";
 import { isAlreadyExistsError } from "../runtime/fs-helpers.js";
 import { readResumeSourceBinding } from "../delegation/resume-source.js";
 import { FileWriter } from "./file-writer.js";
@@ -137,6 +138,9 @@ export class DelegationV3TaskService {
       created_at: this.now().toISOString()
     });
     const manifestText = `${JSON.stringify(manifest, null, 2)}\n`;
+    if (manifest.prompt_byte_count > MAX_HANDOFF_BYTES || Buffer.byteLength(manifestText) > MAX_HANDOFF_BYTES) {
+      throw new RepoReaderError("SIZE_LIMIT_EXCEEDED", "The task or its Git baseline exceeds the runner handoff limit.");
+    }
     const warnings = [...resolved.warnings];
     const writtenPaths: string[] = [];
 

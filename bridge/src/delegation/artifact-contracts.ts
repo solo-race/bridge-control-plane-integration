@@ -8,6 +8,8 @@ import {
 } from "../runner/control-plane-contracts.js";
 
 export const AGENT_RUNNER_RUNS_DIR = ".chatgpt/codex-runs";
+// Per internal handoff (prompt or manifest), not a generic file-read limit.
+export const MAX_HANDOFF_BYTES = 512 * 1024;
 
 /**
  * Maximum runs one repository's supervisor record may list as admission-blocked.

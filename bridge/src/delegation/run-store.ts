@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { ZodError } from "zod";
 import {
   AGENT_RUNNER_RUNS_DIR,
+  MAX_HANDOFF_BYTES,
   AgentRunnerEventSchema,
   AgentRunnerMetadataSchema,
   AgentRunnerRunIdSchema,
@@ -22,7 +23,6 @@ import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { assertSafeRunDirectory, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 
-const MAX_MANIFEST_BYTES = 512 * 1024;
 const MAX_STATUS_BYTES = 256 * 1024;
 const MAX_EVENTS_BYTES = 4 * 1024 * 1024;
 
@@ -99,7 +99,7 @@ export class DelegationRunStore {
   async readRun(runId: string): Promise<DelegationRunRecord> {
     const paths = runPaths(runId);
     await assertSafeRunDirectory(this.root, paths.run_dir);
-    const rawManifest = await readSafeRunArtifact(this.root, paths.manifest_path, MAX_MANIFEST_BYTES);
+    const rawManifest = await readSafeRunArtifact(this.root, paths.manifest_path, MAX_HANDOFF_BYTES);
     if (rawManifest === undefined) throw new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "Runner manifest is missing.");
     let manifest: CodexRunManifest;
     try {

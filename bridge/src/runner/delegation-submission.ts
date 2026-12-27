@@ -1,5 +1,6 @@
 import {
   AgentRunnerAttemptSchema,
+  MAX_HANDOFF_BYTES,
   type AgentRunnerAttempt,
   type AgentRunnerControlPlaneState,
   type AgentRunnerStatus
@@ -292,7 +293,7 @@ export async function reconcileOwnedSubmission(
     if (manifest.result_mode) {
       const paths = codexRunPaths(selected.runId);
       const [prompt, gateBound] = await Promise.all([
-        readSafeRunArtifact(selected.root, paths.promptPath, 512 * 1024),
+        readSafeRunArtifact(selected.root, paths.promptPath, MAX_HANDOFF_BYTES),
         hasBoundReviewGate(selected.root, manifest)
       ]);
       if (!gateBound || !evaluateCodexRunIntegrity(manifest, prompt, paths).integrity.manifest_bound) {
