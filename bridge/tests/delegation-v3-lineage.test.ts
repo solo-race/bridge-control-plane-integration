@@ -55,6 +55,24 @@ function productContract(): ProductContract {
 }
 
 describe("Delegation v3 lineage", () => {
+  test("inherits a private raw prompt locally without allowing a child to replace it or expand scope", async () => {
+    const { root } = await lineageFixture();
+    const service = taskService(root);
+    const prompt = "Repair the operator workflow.\nPreserve the existing CLI.";
+    const parent = await service.write({ repo_id: "fixture", run_id: ROOT_RUN_ID, prompt, authorization_scope: ["src/**"] });
+    await writeV3Result(root, parent.run_id, { status: "blocked" });
+    const review = await reviewService(root).review({ repo_id: "fixture", run_id: parent.run_id });
+    const payload = childPayload(review.next_tool_payloads?.repo_write_codex_task);
+    expect(payload).not.toHaveProperty("prompt");
+    for (const override of [{ prompt: "Replace the request" }, { authorization_scope: ["docs/**"] }]) {
+      await expect(service.write({ ...payload, run_id: CHILD_ONE_ID, ...override })).rejects.toMatchObject({ code: "RUNNER_POLICY_BLOCKED" });
+    }
+    const child = await service.write({ ...payload, run_id: CHILD_ONE_ID, authorization_scope: ["src/app.ts"] });
+    expect((await readV3Manifest(root, child.manifest_path)).task).toMatchObject({
+      task_kind: "prompt", prompt, lineage: { parent_run_id: parent.run_id }, authorization_scope: ["src/app.ts"]
+    });
+  });
+
   test("returns a structured lineage error when the requested parent run is missing", async () => {
     const fixture = await lineageFixture();
     const service = taskService(fixture.root);
@@ -134,7 +152,8 @@ describe("Delegation v3 lineage", () => {
     });
     expect(childManifest.product_binding).toEqual(rootManifest.product_binding);
     expect(childManifest.review_requirement).toBe(rootManifest.review_requirement);
-    expect(childManifest.task.outcome).toEqual(rootManifest.task.outcome);
+    expect(childManifest.task).toHaveProperty("outcome", rootInput.outcome);
+    expect(rootManifest.task).toHaveProperty("outcome", rootInput.outcome);
     expect(childManifest.task.hard_constraints).toEqual(rootManifest.task.hard_constraints);
     expect(childManifest.task.must_preserve).toEqual(rootManifest.task.must_preserve);
     expect(childManifest.task.explicit_exclusions).toEqual(rootManifest.task.explicit_exclusions);
@@ -315,7 +334,7 @@ describe("Delegation v3 lineage", () => {
     });
     const review = await reviewService(fixture.root).review({ repo_id: "fixture", run_id: root.run_id });
     const payload = childPayload(review.next_tool_payloads?.repo_write_codex_task);
-    if (!payload.product_alignment) throw new Error("Expected product child payload.");
+    if (!payload.product_alignment || !payload.outcome) throw new Error("Expected product child payload.");
 
     const attempts = [
       {

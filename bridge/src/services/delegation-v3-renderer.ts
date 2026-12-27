@@ -34,7 +34,7 @@ export function renderDelegationPromptV3(input: {
     renderLineage(task),
     "## Assignment",
     "",
-    task.assignment,
+    task.task_kind === "prompt" ? task.prompt : task.assignment,
     "",
     ...(task.relevant_context ? ["## Relevant Context", "", task.relevant_context, ""] : []),
     renderList("Hard Constraints", task.hard_constraints),
@@ -61,6 +61,7 @@ export function renderDelegationPromptV3(input: {
 }
 
 function renderFrame(task: DelegationTaskV3, binding: DelegationProductBindingV3): string[] {
+  if (task.task_kind === "prompt") return [];
   const common = [
     "## Product or Operational Frame",
     "",

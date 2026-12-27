@@ -183,6 +183,46 @@ function productManifest() {
 }
 
 describe("Delegation v3 contracts", () => {
+  test("a prompt and explicit scope replace the structured intake, without weakening validation", () => {
+    const raw = { repo_id: "fixture", prompt: "  修好构建。\n  保留输出格式。\n", authorization_scope: ["src/**"] };
+    for (const schema of [DelegationTaskV3InputSchema, DelegationTaskV3ToolInputSchema, DelegationTaskV3WriteToolInputSchema]) {
+      expect(schema.parse(raw)).toMatchObject({ prompt: raw.prompt, runner: { mode: "manual" } });
+      expect(schema.safeParse({ ...raw, prompt: "x".repeat(32_000) }).success).toBe(true);
+      for (const invalid of [
+        { prompt: undefined }, { prompt: " \t " }, { prompt: "a\0b" }, { prompt: "x".repeat(32_001) },
+        { authorization_scope: undefined }, { authorization_scope: [] }, { authorization_scope: ["../src/**"] },
+        { authorization_scope: ["src/**", "src/**"] }, { title: "a\nb" }, { run_id: "../../escape" },
+        { assignment: "Conflicting request" }, { task_kind: "product_slice" }, { product_alignment: productAlignment() },
+        { runner: { mode: "queued", requested_runner: "codex_app_server", sandbox: "unrestricted" } },
+        { runner: { mode: "queued", requested_runner: "codex_app_server", max_runtime_ms: 0 } },
+        { runner: { mode: "manual", requested_runner: "codex_app_server" } }, { extra: true }
+      ]) {
+        expect(schema.safeParse({ ...raw, ...invalid }).success, JSON.stringify(invalid).slice(0, 128)).toBe(false);
+      }
+    }
+    const task = normalizeDelegationTaskV3(raw);
+    expect(task).toMatchObject({
+      task_kind: "prompt", prompt: raw.prompt, technical_acceptance_criteria: [], authorization_scope: raw.authorization_scope
+    });
+    expect(task).not.toHaveProperty("outcome");
+    expect(task).not.toHaveProperty("assignment");
+    expect(buildDelegationProductBindingV3(task)).toEqual({ kind: "not_required" });
+    expect(reviewRequirementForDelegationTaskV3(task)).toBe("technical_only");
+  });
+
+  test("structured callers may omit PACs and TACs without losing their declared frame", () => {
+    const input = productInput();
+    if (!("product_alignment" in input)) throw new Error("Expected product task.");
+    delete input.product_alignment.product_acceptance_criteria;
+    delete input.technical_acceptance_criteria;
+    const task = normalizeDelegationTaskV3(input);
+    expect(task).toMatchObject({
+      task_kind: "product_slice", outcome: input.outcome, technical_acceptance_criteria: [],
+      product_alignment: { product_acceptance_criteria: [] }
+    });
+    expect(buildDelegationProductBindingV3(task, productSelection()).kind).toBe("selected");
+  });
+
   test.each([
     ["assignment", 4_000],
     ["relevant_context", 2_000]
@@ -197,10 +237,10 @@ describe("Delegation v3 contracts", () => {
     }
   });
 
-  test("normalizes every task kind with an explicit outcome frame", () => {
+  test("normalizes every structured task kind with an explicit outcome frame", () => {
     for (const input of [productInput("product_slice"), productInput("product_correction"), technicalInput(), securityInput()]) {
       const task = normalizeDelegationTaskV3(input);
-      expect(task.outcome.beneficiary).toBe("Repository operator");
+      expect(task).toHaveProperty("outcome.beneficiary", "Repository operator");
       expect(task.authorization_scope).toEqual(["src/**", "tests/**", "docs/**"]);
       expect(task.technical_acceptance_criteria.map(({ id }) => id)).toEqual(["TAC-1", "TAC-7"]);
       expect(task).not.toHaveProperty("objective");

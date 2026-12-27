@@ -148,7 +148,11 @@ export class DelegationV3LineageService {
       });
     }
 
-    const baseInput = { ...input };
+    // Inherit the bound prompt locally instead of echoing it through review payloads.
+    const inheritedInput = root.task.task_kind === "prompt" && input.prompt === undefined
+      ? { ...input, prompt: root.task.prompt }
+      : input;
+    const baseInput = { ...inheritedInput };
     delete baseInput.lineage;
     const candidate = normalizeDelegationTaskV3({
       ...baseInput,
@@ -166,7 +170,7 @@ export class DelegationV3LineageService {
       receipt
     );
     const task = normalizeDelegationTaskV3WithLineage(
-      { ...input, run_id: runId } as DelegationTaskV3Input,
+      { ...inheritedInput, run_id: runId } as DelegationTaskV3Input,
       lineage
     );
 
@@ -350,7 +354,11 @@ export class DelegationV3LineageService {
     const rootTask = root.task;
     assertEqual(child.repo_id, rootTask.repo_id, "Child repo_id must match the root run.");
     assertEqual(child.task_kind, rootTask.task_kind, "Child task_kind must match the root run.");
-    assertCanonicalEqual(child.outcome, rootTask.outcome, "Child outcome frame must match the root run.");
+    if (rootTask.task_kind === "prompt" && child.task_kind === "prompt") {
+      assertEqual(child.prompt, rootTask.prompt, "Child prompt must match the root run.");
+    } else if ("outcome" in rootTask && "outcome" in child) {
+      assertCanonicalEqual(child.outcome, rootTask.outcome, "Child outcome frame must match the root run.");
+    }
     assertCanonicalEqual(child.relevant_context ?? null, rootTask.relevant_context ?? null, "Child relevant context must match the root run.");
     assertPreservedStrings(rootTask.hard_constraints, child.hard_constraints, "hard constraints");
     assertPreservedStrings(rootTask.must_preserve, child.must_preserve, "must-preserve rules");
@@ -376,8 +384,8 @@ export class DelegationV3LineageService {
     } else if ("technical_context" in rootTask) {
       if (!("technical_context" in child)) throw lineageError("Technical lineage children must retain technical context.");
       assertCanonicalEqual(child.technical_context, rootTask.technical_context, "Child technical context must match the root run.");
-    } else {
-      if (!("security_context" in rootTask) || !("security_context" in child)) {
+    } else if ("security_context" in rootTask) {
+      if (!("security_context" in child)) {
         throw lineageError("Security lineage children must retain security context.");
       }
       assertCanonicalEqual(child.security_context, rootTask.security_context, "Child security context must match the root run.");
@@ -597,12 +605,6 @@ export class DelegationV3LineageService {
       repo_id: root.repo_id,
       title: childTitle(root.title, kind, childIndex),
       task_kind: rootTask.task_kind,
-      assignment: kind === "scope_amendment"
-        ? "Complete the parent implementation using only the approved scope additions while preserving every inherited product, outcome, safety, and acceptance contract."
-        : productReviewCorrection
-          ? productCorrectionAssignment(productReviewCorrection)
-          : "Correct and complete the parent implementation within the inherited authorization while preserving every inherited product, outcome, safety, and acceptance contract.",
-      outcome: rootTask.outcome,
       ...(rootTask.relevant_context ? { relevant_context: rootTask.relevant_context } : {}),
       starting_points: kind === "scope_amendment" ? additions : parentTask.starting_points,
       authorization_scope: authorizationScope,
@@ -616,21 +618,33 @@ export class DelegationV3LineageService {
       lineage
     };
 
+    if (rootTask.task_kind === "prompt") {
+      return DelegationTaskV3ToolInputSchema.parse(common);
+    }
+    const structured = {
+      ...common,
+      assignment: kind === "scope_amendment"
+        ? "Complete the parent implementation using only the approved scope additions while preserving every inherited product, outcome, safety, and acceptance contract."
+        : productReviewCorrection
+          ? productCorrectionAssignment(productReviewCorrection)
+          : "Correct and complete the parent implementation within the inherited authorization while preserving every inherited product, outcome, safety, and acceptance contract.",
+      outcome: rootTask.outcome
+    };
     if ("product_alignment" in parentTask) {
       return DelegationTaskV3ToolInputSchema.parse({
-        ...common,
+        ...structured,
         product_alignment: parentTask.product_alignment
       });
     }
     if ("technical_context" in parentTask) {
       return DelegationTaskV3ToolInputSchema.parse({
-        ...common,
+        ...structured,
         technical_context: parentTask.technical_context
       });
     }
     if ("security_context" in parentTask) {
       return DelegationTaskV3ToolInputSchema.parse({
-        ...common,
+        ...structured,
         security_context: parentTask.security_context
       });
     }

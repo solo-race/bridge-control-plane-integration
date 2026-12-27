@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   DelegationPreparedResultV3Schema,
   DelegationRunManifestV3Schema,
@@ -183,7 +184,8 @@ export class DelegationV3TaskService {
     audit: ReturnType<typeof auditDelegationTaskV3>;
     warnings: string[];
   }> {
-    const runId = input.run_id ?? createCodexRunId(input.title, this.now());
+    // Do not leak the prompt into paths, or collide when multiple untitled tasks arrive in a second.
+    const runId = input.run_id ?? createCodexRunId(input.title ?? `task-${randomUUID()}`, this.now());
     const runner = input.runner;
     if (runner?.resume_from_run_id !== undefined) {
       await readResumeSourceBinding(this.root, input.repo_id, runId, runner.resume_from_run_id, runner.requested_runner);
@@ -223,7 +225,7 @@ export class DelegationV3TaskService {
       const productContext = await this.productContracts.load();
       if (productContext.status === "configured") {
         mode = productContext.contract.governance.mode;
-      } else {
+      } else if (task.task_kind !== "prompt" || productContext.status !== "missing") {
         warnings.push(productContext.diagnostic.code);
       }
       productBinding = buildDelegationProductBindingV3(task);

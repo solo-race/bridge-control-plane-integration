@@ -135,7 +135,7 @@ type TaskTextZones = {
 };
 
 function taskTextZones(task: DelegationTaskV3): TaskTextZones {
-  const outcomeText = [
+  const outcomeText = task.task_kind === "prompt" ? [task.prompt, task.relevant_context ?? ""] : [
     task.assignment,
     task.outcome.beneficiary,
     task.outcome.current_problem,

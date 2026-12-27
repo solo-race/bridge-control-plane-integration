@@ -122,6 +122,57 @@ function technicalTask() {
 }
 
 describe("DelegationV3TaskService", () => {
+  test("queues the original prompt and runner settings without product or acceptance forms", async () => {
+    const { root } = await repoFixture(false);
+    const service = taskService(root);
+    const input = {
+      repo_id: "fixture",
+      prompt: "  修复页面错误。\r\n\n  保留现有快捷键并运行测试。\n",
+      authorization_scope: ["src/**", "tests/**"],
+      runner: {
+        mode: "queued", requested_runner: "codex_app_server", model: "provider/custom-model",
+        reasoning_effort: "high", max_runtime_ms: 3_600_000, sandbox: "workspace-write", approval_policy: "on-request"
+      } as const
+    };
+    const prepared = await service.prepare(input);
+    expect(prepared).toMatchObject({
+      task_kind: "prompt", review_requirement: "technical_only", delegation_audit: { product_grounding: "not_required" }
+    });
+    expect(prepared.warnings).not.toContain("PRODUCT_CONTRACT_MISSING");
+    expect(prepared).not.toHaveProperty("prompt");
+    const written = await service.write(input);
+    const second = await service.write(input);
+    expect(second.run_id).not.toBe(written.run_id);
+    expect(written.run_id).toMatch(/^2026-07-18T230000Z-task-/);
+    expect(written.written_paths).toEqual([written.prompt_path, written.manifest_path, written.review_gate_path]);
+    const store = new AgentRunnerRunStore(root);
+    const { manifest, runner } = await store.readRun(written.run_id);
+    expect(runner).toEqual(input.runner);
+    expect(manifest).toMatchObject({
+      task_kind: "prompt", task: { ...input, technical_acceptance_criteria: [] },
+      product_binding: { kind: "not_required" },
+      authorization: {
+        caller_scope: input.authorization_scope, effective_scope: input.authorization_scope,
+        effective_forbidden_paths: expect.arrayContaining([".git/**", ".chatgpt/**", ".env*"])
+      }
+    });
+    const prompt = await readFile(join(root, written.prompt_path), "utf8");
+    expect(prompt).toContain(input.prompt);
+    expect(evaluateCodexRunIntegrity(manifest, prompt, codexRunPaths(written.run_id)).integrity.manifest_bound).toBe(true);
+    await expect(store.readStatus(written.run_id)).resolves.toBeUndefined();
+  });
+
+  test("raw prompts still use the repository write and secret policies", async () => {
+    const { root } = await repoFixture(false);
+    const input = { repo_id: "fixture", prompt: "Fix the build.", authorization_scope: ["src/**"] };
+    const disabled = new DelegationV3TaskService(root, new PathSandbox(root), new WritePolicy());
+    await expect(disabled.write(input)).rejects.toMatchObject({ code: "WRITE_DISABLED" });
+    const limited = new DelegationV3TaskService(root, new PathSandbox(root), new WritePolicy({ enabled: true, allowed_globs: ["src/**"] }));
+    await expect(limited.write(input)).rejects.toMatchObject({ code: "WRITE_NOT_ALLOWED_GLOB" });
+    await expect(taskService(root).write({ ...input, prompt: "api_key = fixture-blocked-value" }))
+      .rejects.toMatchObject({ code: "SECRET_CANDIDATE_BLOCKED" });
+  });
+
   test("writes a product-grounded prompt and strict v3 manifest", async () => {
     const fixture = await repoFixture(true);
     const service = taskService(fixture.root);

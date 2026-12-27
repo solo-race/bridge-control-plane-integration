@@ -36,17 +36,10 @@ function normalizeDelegationTaskV3Internal(
   if (!input.lineage && resolvedLineage) {
     throw validationError("Resolved Delegation v3 lineage requires caller lineage input.");
   }
-  const common = {
+  const base = {
     repo_id: input.repo_id,
     title: normalizeText(input.title),
     task_kind: input.task_kind,
-    assignment: normalizeText(input.assignment),
-    outcome: {
-      beneficiary: normalizeText(input.outcome.beneficiary),
-      current_problem: normalizeText(input.outcome.current_problem),
-      desired_outcome: normalizeText(input.outcome.desired_outcome),
-      why_now: normalizeText(input.outcome.why_now)
-    },
     ...(input.relevant_context ? { relevant_context: normalizeText(input.relevant_context) } : {}),
     starting_points: [...input.starting_points],
     authorization_scope: [...input.authorization_scope],
@@ -59,6 +52,21 @@ function normalizeDelegationTaskV3Internal(
     runner: input.runner,
     ...(resolvedLineage ? { lineage: resolvedLineage } : {}),
     ...(input.run_id ? { run_id: input.run_id } : {})
+  };
+
+  if (input.task_kind === "prompt") {
+    return DelegationTaskV3Schema.parse({ ...base, prompt: input.prompt });
+  }
+
+  const common = {
+    ...base,
+    assignment: normalizeText(input.assignment),
+    outcome: {
+      beneficiary: normalizeText(input.outcome.beneficiary),
+      current_problem: normalizeText(input.outcome.current_problem),
+      desired_outcome: normalizeText(input.outcome.desired_outcome),
+      why_now: normalizeText(input.outcome.why_now)
+    }
   };
 
   if (input.task_kind === "product_slice" || input.task_kind === "product_correction") {
