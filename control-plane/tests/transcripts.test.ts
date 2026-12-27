@@ -40,6 +40,13 @@ it("reads session metadata and stable messages, omitting duplicate terminal outp
   expect(infer_transcript_tail_status(path)).toEqual(["idle", "medium", ["tail latest turn turn-1 status is completed"]]);
 });
 
+it("does not treat a malformed rollout cwd as an omitted one", () => {
+  write({ type: "session_meta", payload: { id: "thread", cwd: {} } });
+  expect(read_session_meta(path)).toBeNull();
+  write({ type: "session_meta", payload: { id: "thread" } });
+  expect(read_session_meta(path)?.cwd).toBe("");
+});
+
 it("renders structured tool arguments and inputs as JSON before truncating by code point", () => {
   const query = { query: "needle", filters: ["first", "second"] };
   const input = [{ command: "😀".repeat(4100) }];

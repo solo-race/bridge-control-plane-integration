@@ -50,6 +50,22 @@ it.each(["stored", "live"])("scopes %s turn and operation evidence before paging
   if (client) expect((await client.tracker.wait_first_message(turn_id, 1))[0]?.text).toBe("ours");
 });
 
+it.each(["stored", "live"])("uses the checked %s receipt for message paging and terminal evidence", async source => {
+  const { service, storage } = setup();
+  if (source === "live") await service.app();
+  for (const [i, text] of ["earlier", "   preview   ", " ".repeat(600)].entries()) {
+    storage.record_tracked_turn_message({ turn_id, thread_id, text, role: "assistant", created_at: now_iso(), event_hash: String(i) });
+  }
+  storage.update_tracked_turn_status(turn_id, {
+    status: "completed", updated_at: now_iso(), completed_at: "invalid", final_message: "not trusted",
+  });
+  const status = await service.call("codex_get_turn_status", { turn_id, last_messages: 2, message_max_chars: 500 });
+  expect(status).toMatchObject({
+    latestMessages: [{ text: "preview" }], last_messages: [{ text: "preview" }], hasMore: true,
+    status: "running", terminalEvidence: { trusted: false }, finalMessage: null, final_message: null,
+  });
+});
+
 it("selects the latest plan for the original receipt, not a newer plan with only a matching turn ID", () => {
   const { storage } = setup();
   for (const thread of [thread_id, "foreign-thread"]) {
@@ -58,7 +74,10 @@ it("selects the latest plan for the original receipt, not a newer plan with only
     });
   }
   expect(storage.get_latest_plan_for_turn(turn_id)?.text).toBe(thread_id);
-  expect(storage.get_tracked_turn_plans(turn_id)).toMatchObject([{ thread_id }]);
+  expect(storage.get_tracked_turn_plans(turn_id, thread_id)).toMatchObject([{ thread_id }]);
+  expect(storage.get_tracked_turn_plans(turn_id, "foreign-thread")).toEqual([]);
+  storage.run("UPDATE tracked_turns SET thread_id = 'foreign-thread' WHERE turn_id = ?", [turn_id]);
+  expect(storage.get_tracked_turn_plans(turn_id, thread_id)).toEqual([]);
 });
 
 it("does not merge deltas or replace a plan with the same item ID on a different thread", () => {

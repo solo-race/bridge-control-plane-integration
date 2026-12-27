@@ -241,18 +241,18 @@ export class OperationWrites {
       if (prompt_id && !operation_id) storage.update_prompt_submission(prompt_id, { status: "failed", updated_at: now_iso() });
       throw error;
     }
-    const status = client.tracker.get_turn_status(turn_id, { last_messages: 10, message_max_chars }) || {};
+    const status = client.tracker.get_turn_status(turn_id, { last_messages: 10, message_max_chars });
     return {
       ok: true, chat_id, chatId: chat_id, thread_id, threadId: thread_id, project_id, projectId: project_id,
-      accepted: true, turn_id, turnId: turn_id, status: status.status || "running",
+      accepted: true, turn_id, turnId: turn_id, status: status?.status ?? "running",
       first_message: null, firstMessage: { role: null, text: null, createdAt: null, truncated: false, observed: false, timedOut: false },
       first_message_observed: false, first_message_timed_out: false, first_message_truncated: false,
-      latestMessages: status.latestMessages || status.last_messages || [], pollRecommended: true, recommendedPollAfterSeconds: 5,
+      latestMessages: status?.latestMessages ?? [], pollRecommended: true, recommendedPollAfterSeconds: 5,
       effectiveApprovalPolicy: approval_policy, effectiveSandboxPolicy: sandbox, effectiveCollaborationMode: mode,
-      effectiveCwd: cwd, effectiveModel: resume ? null : model, processGeneration: status.processGeneration ?? null,
-      appServerGeneration: status.appServerGeneration || status.processGeneration || null,
-      started_at: status.started_at ?? null, startedAt: status.startedAt || status.started_at || null,
-      updated_at: status.updated_at ?? null, updatedAt: status.updatedAt || status.updated_at || null,
+      effectiveCwd: cwd, effectiveModel: resume ? null : model, processGeneration: status?.processGeneration ?? null,
+      appServerGeneration: status?.processGeneration ?? null,
+      started_at: status?.started_at ?? null, startedAt: status?.started_at ?? null,
+      updated_at: status?.updated_at ?? null, updatedAt: status?.updated_at ?? null,
       ...(resume ? { note: UI_RELOAD_NOTE } : {}),
       ...(isObject(args._input_item_state) ? { inputItemState: { ...args._input_item_state } } : {}),
       ...runtime_policy_public_fields(args._runtime_policy),

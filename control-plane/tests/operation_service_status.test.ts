@@ -158,6 +158,19 @@ it("cannot use a different generation's terminal receipt to free a writer or pub
   expect(storage.list_resource_locks({ operation_id: turn_id })).toEqual([]);
 });
 
+it.each(["backfill_resource_lock_thread", "ensure_thread_active_lock_for_operation"] as const)(
+  "only tolerates SQLite contention when polling %s", method => {
+    const { service, storage, seed, status } = recovery();
+    seed("busy");
+    service.operations.ensure_operation_scheduling(storage.get_operation("busy")!);
+    vi.spyOn(storage, method)
+      .mockImplementationOnce(() => { throw Object.assign(new Error("locked"), { errcode: 5 }); })
+      .mockImplementationOnce(() => { throw new Error("invalid update"); });
+    expect(status("busy").status).toBe("running");
+    expect(() => status("busy")).toThrow("invalid update");
+  },
+);
+
 it("corrects a premature completion, invalidates the report and releases locks only on trusted evidence", () => {
   const { storage, tracker, thread_id, project_id, seed, kb, status } = recovery();
   const operation_id = "corrected", now = now_iso();

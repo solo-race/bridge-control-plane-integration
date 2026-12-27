@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { canonical_json, future_iso, now_iso, sha256, type Payload } from "../src/common.js";
+import { state_busy } from "../src/errors.js";
 import { install_hooks } from "../src/hook_installer.js";
 import { operation_request_from_row } from "../src/operation_payloads.js";
 import { service_fixture } from "./service_fixture.js";
@@ -198,6 +199,36 @@ it("does not resurrect a failed operation or settle an unknown/missing turn on a
   expect(result.result.previews).toContainEqual({ operationId: "missing", action: "skip", reason: "tracked turn missing" });
   expect(storage.get_operation("failed")?.status).toBe("failed");
   expect(storage.get_operation("missing")?.status).toBe("running");
+});
+
+it.each([state_busy("attempt changed"), new TypeError("unexpected turn read")])(
+  "does not report a failed turn read as missing evidence: %s", async error => {
+    const { seed, register, service, repair, storage } = fixture();
+    seed("active");
+    register("active");
+    vi.spyOn(storage, "get_last_tracked_turn_messages").mockImplementation(() => { throw error; });
+    expect(() => service.diagnostics.codex_collect_diagnostics({ operation_id: "active" })).toThrow(error);
+    await expect(repair(reconcile, { dry_run: false })).rejects.toBe(error);
+    expect(storage.get_operation("active")?.status).toBe("running");
+    expect(storage.all("SELECT * FROM repair_runs")).toEqual([]);
+  },
+);
+
+it("does not recommend reconciliation using a different attempt or revoked turn grant", async () => {
+  const { seed, register, service, repair, config, project_id, project } = fixture();
+  seed("active", { app_server_generation: 1 });
+  seed("inaccessible");
+  for (const turn_id of ["active", "inaccessible"]) {
+    register(turn_id, { process_generation: 2, status: "completed", completed_at: old, final_message: "private" });
+  }
+  const stuck = (operation_id: string) => service.diagnostics.codex_collect_diagnostics({ operation_id })
+    .checks.some((row: Payload) => row.name === "terminal_reconcile_stuck");
+  expect(stuck("active")).toBe(false);
+  config.bind_projects({ [project_id]: project });
+  expect(stuck("inaccessible")).toBe(false);
+  expect((await repair(reconcile, { operation_id: "inaccessible" })).result.previews).toEqual([
+    { operationId: "inaccessible", action: "skip", reason: "tracked turn inaccessible" },
+  ]);
 });
 
 it("limits post-exit orphaning to the workflow target and does not touch unrelated or Pi work", async () => {

@@ -3,9 +3,10 @@ import {
   optional_string, required_string, safe_codex_timestamp, truncate_text, type Payload,
 } from "./common.js";
 import { redact_text } from "./diagnostics.js";
-import { CodexMcpError, invalid_argument, project_not_found, send_failed } from "./errors.js";
+import { invalid_argument, project_not_found, send_failed } from "./errors.js";
 import type { Project } from "./models.js";
 import { operation_request_from_row, plan_row_to_tool } from "./operation_payloads.js";
+import { turn_unavailable } from "./operation_service_turns.js";
 import { classify_plan_artifact, classify_plan_text, plan_candidate_payload, plan_hash_for_text } from "./plan_quality.js";
 import { normalize_public_status_payload } from "./status_assembler.js";
 import {
@@ -527,7 +528,7 @@ export class WorkflowService {
     const plan_turn = plan_turn_id ? this.turn_status_or_none(plan_turn_id, thread_id, limits) : null;
     const execution_turn = execution_turn_id ? this.turn_status_or_none(execution_turn_id, thread_id, limits) : null;
 
-    const readPlans = () => plan_turn_id ? storage.get_tracked_turn_plans(plan_turn_id).filter(row => row.thread_id === thread_id) : [];
+    const readPlans = () => plan_turn_id && thread_id ? storage.get_tracked_turn_plans(plan_turn_id, thread_id) : [];
     let planRows = readPlans();
     if (!read_only && plan_turn_id && !planRows.length && !operation_failed(plan_operation) && plan_turn?.status === "completed") {
       this.capture_fallback_plan(plan_turn_id, thread_id, plan_turn);
@@ -764,7 +765,7 @@ export class WorkflowService {
     try {
       return this.ctx.operations.codex_get_turn_status({ turn_id, thread_id, ...limits });
     } catch (error) {
-      if (error instanceof CodexMcpError) return null;
+      if (turn_unavailable(this.ctx, error)) return null;
       throw error;
     }
   }

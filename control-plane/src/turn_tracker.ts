@@ -6,7 +6,7 @@ import { path_key } from "./config.js";
 import { observed_action, type ObservedAction } from "./execution_evidence.js";
 import { execution_json } from "./execution_observation.js";
 import { interaction_row_to_tool } from "./pending_interactions.js";
-import { plan_quality_payload } from "./plan_quality.js";
+import { normalize_turn_status, plan_row_to_tool } from "./operation_payloads.js";
 import { assistant_text, execution_output_source, keep_settled_turn, nonblank, tracked_result } from "./session_result.js";
 import {
   TURN_ACTIVE_STATUSES as ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES as COMPLETION_OBSERVED_STATUSES,
@@ -280,16 +280,45 @@ export function latest_plan_item(plans: Payload[]): Payload | null {
   return plans.findLast(plan => plan.status === "completed") ?? plans.at(-1) ?? null;
 }
 
-function plan_to_tool(row: Payload, max_chars: number): Payload {
-  const raw = String(row.text || "");
-  const text = truncate(raw, max_chars);
-  const quality = plan_quality_payload(raw, row.payload_json);
+type TurnStatusOptions = ProgressOptions & { last_messages: number; message_max_chars: number };
+
+// Both live and passive readers must project the receipt whose scope was checked.
+export function tracked_turn_status(storage: McpStorage, turn: Payload, options: TurnStatusOptions): Payload {
+  const { turn_id } = turn;
+  const { last_messages, message_max_chars } = options;
+  const rows = storage.get_last_tracked_turn_messages(turn_id, last_messages, turn.thread_id);
+  const messages = rows.filter(row => nonblank(row.text)).map(row => ({
+    role: row.role, created_at: row.created_at, createdAt: row.created_at, eventType: row.event_type,
+    sequence: row.sequence, text: truncate(row.text.trim(), message_max_chars),
+  }));
+  const status = normalize_turn_status(turn.status);
+  const completion_observed = COMPLETION_OBSERVED_STATUSES.has(status);
+  const [completed_at, completed_corrected] = safe_codex_timestamp(turn.completed_at);
+  const [updated_at, updated_corrected] = safe_codex_timestamp(turn.updated_at);
+  const [started_at, started_corrected] = safe_codex_timestamp(turn.started_at);
+  const trusted = completion_observed && !!completed_at;
+  const final_message = trusted && status === "completed" ? truncate(assistant_text(turn), message_max_chars) : null;
+  const pending = storage.pending_for_turn(turn).map(interaction_row_to_tool);
+  const raw_plans = storage.get_tracked_turn_plans(turn_id, turn.thread_id);
+  const plans = raw_plans.map(row => plan_row_to_tool(row, message_max_chars));
   return {
-    item_id: row.item_id, itemId: row.item_id, thread_id: row.thread_id, threadId: row.thread_id,
-    turn_id: row.turn_id, turnId: row.turn_id, status: row.status, markdown: text, text,
-    created_at: row.created_at, createdAt: row.created_at, updated_at: row.updated_at, updatedAt: row.updated_at,
-    completed_at: row.completed_at, completedAt: row.completed_at, truncated: Array.from(raw).length > max_chars,
-    planQuality: quality.quality, ...quality,
+    ok: true, thread_id: turn.thread_id, threadId: turn.thread_id, turn_id, turnId: turn_id,
+    chat_id: turn.chat_id, chatId: turn.chat_id, project_id: turn.project_id, projectId: turn.project_id,
+    status, completion_observed, completionObserved: completion_observed,
+    terminalEvidence: {
+      trusted, source: trusted ? "app_server" : null, method: trusted ? "turn_lifecycle_event" : null,
+      observedAt: trusted ? completed_at : null, timestampCorrected: completed_corrected,
+    },
+    started_at, startedAt: started_at, updated_at, updatedAt: updated_at, completed_at, completedAt: completed_at,
+    timestampCorrected: completed_corrected || updated_corrected || started_corrected,
+    last_messages: messages, latestMessages: messages,
+    hasMore: storage.count_tracked_turn_messages(turn_id, turn.thread_id) > rows.length,
+    lastEventSeq: turn.last_event_seq || 0, requestId: turn.request_id, processGeneration: turn.process_generation,
+    lastError: visible_turn_last_error(turn), final_message, finalMessage: final_message, plans, latestPlan: latest_plan_item(plans),
+    pending_interactions: pending, pendingInteractions: pending, source: turn.source || "storage",
+    appServerGeneration: turn.process_generation, stalenessSeconds: staleness_seconds(turn.updated_at),
+    ...(trusted ? { sessionResult: tracked_result(turn, raw_plans) } : {}),
+    ...turn_progress_status_fields(storage, turn_id, { ...options, thread_id: turn.thread_id }),
   };
 }
 
@@ -348,12 +377,12 @@ export class TurnTracker {
     if (!turn.completed_at) return false;
     // An interrupt racing a delivered result cannot retroactively cancel it.
     if (turn.status === "completed" && status === "interrupted" && turn.interrupt_json
-      && tracked_result(turn, this.storage.get_tracked_turn_plans(turn.turn_id)).produced) return true;
+      && tracked_result(turn, this.storage.get_tracked_turn_plans(turn.turn_id, turn.thread_id)).produced) return true;
     if (turn.status === "completed" && (!status || status === "completed")) {
       if (!Array.isArray(items) || !items.some(item => isObject(item) && item_matches(item, turn.thread_id, turn.turn_id)
         && !incomplete(item) && (execution_output_source(item)
           || (["agentMessage", "assistantMessage", "plan"].includes(item.type) && nonblank(item.text))))) return true;
-      return tracked_result(turn, this.storage.get_tracked_turn_plans(turn.turn_id)).produced;
+      return tracked_result(turn, this.storage.get_tracked_turn_plans(turn.turn_id, turn.thread_id)).produced;
     }
     return keep_settled_turn(turn, status ?? "");
   }
@@ -617,43 +646,9 @@ export class TurnTracker {
     this.resolve_first_message(turn_id, null);
   }
 
-  get_turn_status(turn_id: string, options: ProgressOptions & { last_messages: number; message_max_chars: number }): Payload | null {
+  get_turn_status(turn_id: string, options: TurnStatusOptions): Payload | null {
     const turn = this.storage.get_tracked_turn(turn_id);
-    if (!turn) return null;
-    const { last_messages, message_max_chars } = options;
-    const messages = this.storage.get_last_tracked_turn_messages(turn_id, last_messages, turn.thread_id).map(row => ({
-      role: row.role, created_at: row.created_at, createdAt: row.created_at, eventType: row.event_type,
-      sequence: row.sequence, text: truncate(row.text, message_max_chars),
-    }));
-    const status = normalize_status(turn.status);
-    const completion_observed = COMPLETION_OBSERVED_STATUSES.has(status);
-    const [completed_at, completed_corrected] = safe_codex_timestamp(turn.completed_at);
-    const [updated_at, updated_corrected] = safe_codex_timestamp(turn.updated_at);
-    const [started_at, started_corrected] = safe_codex_timestamp(turn.started_at);
-    const trusted = completion_observed && !!completed_at;
-    const final_message = trusted && status === "completed" ? truncate(assistant_text(turn), message_max_chars) : null;
-    const pending = this.storage.pending_for_turn(turn).map(interaction_row_to_tool);
-    const raw_plans = this.storage.get_tracked_turn_plans(turn_id);
-    const plans = raw_plans.map(row => plan_to_tool(row, message_max_chars));
-    return {
-      ok: true, thread_id: turn.thread_id, threadId: turn.thread_id, turn_id, turnId: turn_id,
-      chat_id: turn.chat_id, chatId: turn.chat_id, project_id: turn.project_id, projectId: turn.project_id,
-      status, completion_observed, completionObserved: completion_observed,
-      terminalEvidence: {
-        trusted, source: trusted ? "app_server" : null, method: trusted ? "turn_lifecycle_event" : null,
-        observedAt: trusted ? completed_at : null, timestampCorrected: completed_corrected,
-      },
-      started_at, startedAt: started_at, updated_at, updatedAt: updated_at, completed_at, completedAt: completed_at,
-      timestampCorrected: completed_corrected || updated_corrected || started_corrected,
-      last_messages: messages, latestMessages: messages,
-      hasMore: this.storage.count_tracked_turn_messages(turn_id, turn.thread_id) > messages.length,
-      lastEventSeq: turn.last_event_seq || 0, requestId: turn.request_id, processGeneration: turn.process_generation,
-      lastError: visible_turn_last_error(turn), final_message, finalMessage: final_message, plans, latestPlan: latest_plan_item(plans),
-      pending_interactions: pending, pendingInteractions: pending, source: turn.source || "storage",
-      appServerGeneration: turn.process_generation, stalenessSeconds: staleness_seconds(turn.updated_at),
-      ...(trusted ? { sessionResult: tracked_result(turn, raw_plans) } : {}),
-      ...turn_progress_status_fields(this.storage, turn_id, { ...options, thread_id: turn.thread_id }),
-    };
+    return turn && tracked_turn_status(this.storage, turn, options);
   }
 
   running_turns(generation?: number) { return this.storage.get_running_tracked_turns(generation); }

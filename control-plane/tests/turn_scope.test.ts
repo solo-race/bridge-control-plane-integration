@@ -63,14 +63,17 @@ it("checks the requested turn's receipt, not the latest grant on a reused thread
 });
 
 it("checks grants before consulting a live tracker and distinguishes receipts from another app-server", async () => {
-  const { service, config, other, turn, status } = fixture();
+  const { service, storage, config, other, turn, status } = fixture();
   const app = await service.app();
-  const live = vi.spyOn(app.tracker, "get_turn_status");
+  const projection = vi.spyOn(storage, "get_last_tracked_turn_messages");
+  const receipts = vi.spyOn(storage, "get_tracked_turn");
   turn("live", { process_generation: app.process_generation });
   expect(await status("live")).toMatchObject({ error: { code: "INVALID_ARGUMENT" } });
-  expect(live).not.toHaveBeenCalled();
+  expect(projection).not.toHaveBeenCalled();
   config.bind_projects({ other });
+  receipts.mockClear();
   expect(await status("live")).toMatchObject({ source: "live", finalMessage: privateText });
+  expect(receipts).toHaveBeenCalledExactlyOnceWith("live");
   const previous = app.process_generation + 1;
   turn("foreign-generation", { process_generation: previous });
   expect(await status("foreign-generation")).toMatchObject({ source: "storage", appServerGeneration: previous });
@@ -78,7 +81,7 @@ it("checks grants before consulting a live tracker and distinguishes receipts fr
   expect(await status("legacy")).toMatchObject({ source: "storage", appServerGeneration: null });
   config.bind_projects({});
   expect(await status("live")).toMatchObject({ error: { code: "INVALID_ARGUMENT" } });
-  expect(live).toHaveBeenCalledTimes(3);
+  expect(projection).toHaveBeenCalledTimes(3);
 });
 
 it("never treats a matching thread, hook or legacy history as a grant for an untracked turn", async () => {

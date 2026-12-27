@@ -63,7 +63,7 @@ it("applies each plan delta once and never overwrites completed plans with repla
   expect(db.append_tracked_plan_delta(delta)).toBe(true);
   expect(db.append_tracked_plan_delta(delta)).toBe(false);
   expect(db.append_tracked_plan_delta({ ...delta, delta: " Two", sequence: 4, event_hash: "f" })).toBe(true);
-  expect(db.get_tracked_turn_plans("turn")).toMatchObject([{ text: "One Two", sequence: 4 }]);
+  expect(db.get_tracked_turn_plans("turn", "thread")).toMatchObject([{ text: "One Two", sequence: 4 }]);
   const result = { ...ids, item_id: "i", status: "completed", text: "Done", updated_at: "b", completed_at: "b" };
   db.upsert_tracked_plan_item(result);
   db.append_tracked_plan_delta({ ...delta, event_hash: "g" });

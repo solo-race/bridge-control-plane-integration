@@ -9,16 +9,6 @@ interface JournalFilter { thread_id: string | null; turn_id: string | null; limi
 // A shared database can retain receipts after a grant is removed or rebound.
 // Revalidate the recorded ID *and* root at the read/repair boundary. An
 // inaccessible row is omitted from a list, never treated as a new grant.
-function visible(validate: () => void): boolean {
-  try {
-    validate();
-    return true;
-  } catch (error) {
-    if (error instanceof CodexMcpError) return false;
-    throw error;
-  }
-}
-
 export class DiagnosticScope {
   constructor(private readonly ctx: ToolService) {}
 
@@ -27,11 +17,18 @@ export class DiagnosticScope {
   recorded(row: Payload): boolean {
     if (!this.bound) return true;
     const path = row.project_path ?? row.cwd ?? row.project_path_key?.replace(/^pi_rpc:/, "");
-    return visible(() => this.ctx.catalog.require_recorded_project(row.project_id, path));
+    return !!this.ctx.catalog.recorded_project(row.project_id, path);
   }
 
   workflow(row: Payload): boolean {
-    return visible(() => this.ctx.workflows.require_binding(row));
+    try {
+      this.ctx.workflows.require_binding(row);
+      return true;
+    } catch (error) {
+      if (error instanceof CodexMcpError
+        && ["INVALID_ARGUMENT", "CODEX_PROJECT_NOT_FOUND", "CODEX_THREAD_NOT_FOUND"].includes(error.code)) return false;
+      throw error;
+    }
   }
 
   cleanup_prompts(older_than: string, dry_run: boolean): Payload {

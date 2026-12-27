@@ -8,7 +8,7 @@ import { redact_payload } from "./diagnostics.js";
 import { invalid_argument } from "./errors.js";
 import { execution_observation } from "./execution_observation.js";
 import { operation_request_from_row, turn_status_has_trusted_terminal_evidence } from "./operation_payloads.js";
-import { turn_status_with_history_text } from "./operation_service_turns.js";
+import { turn_status_with_history_text, turn_unavailable } from "./operation_service_turns.js";
 import { SearchIndex } from "./search.js";
 import { OPERATION_ACTIVE_STATUSES } from "./statuses.js";
 
@@ -160,8 +160,10 @@ export class DiagnosticService extends DiagnosticReads {
         [turn_status, history_text] = turn_status_with_history_text(this.ctx, {
           turn_id, thread_id, last_messages: 10, message_max_chars: 8000, progress_events: 0,
         }, row.app_server_generation);
-      } catch {
-        previews.push({ operationId, action: "skip", reason: "tracked turn missing" });
+      } catch (error) {
+        if (!turn_unavailable(this.ctx, error)) throw error;
+        const reason = error.code === "CODEX_TURN_NOT_FOUND" ? "tracked turn missing" : "tracked turn inaccessible";
+        previews.push({ operationId, action: "skip", reason });
         continue;
       }
       if (dry_run) {

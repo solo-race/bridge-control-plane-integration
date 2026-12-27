@@ -256,8 +256,8 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
       { sequence: 0, ...row, has_text: Boolean(row.text?.trim()) });
     }
 
-    get_tracked_turn_plans(turn_id: string): Payload[] {
-      return this.all(`SELECT p.* ${turnPlans} ORDER BY p.id ASC`, [turn_id]);
+    get_tracked_turn_plans(turn_id: string, thread_id: string): Payload[] {
+      return this.all(`SELECT p.* ${turnPlans} AND p.thread_id = ? ORDER BY p.id ASC`, [turn_id, thread_id]);
     }
 
     get_thread_plans(thread_id: string, limit = 50, project?: Project | null): Payload[] {

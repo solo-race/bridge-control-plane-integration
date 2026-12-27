@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { now_iso, type Payload } from "../src/common.js";
+import { state_busy } from "../src/errors.js";
 import { operation_request_from_row } from "../src/operation_payloads.js";
 import { PendingInteractionManager, TOOL_USER_INPUT_METHOD } from "../src/pending_interactions.js";
 import { plan_hash_for_text } from "../src/plan_quality.js";
@@ -37,6 +38,12 @@ function fixture(fields: Payload = {}) {
   });
   return { ...fixture, thread_id, workflow_id, turn, artifact, status, adopt };
 }
+
+it("does not treat contention reading the plan turn as absent evidence", () => {
+  const { status, service } = fixture();
+  vi.spyOn(service.operations, "codex_get_turn_status").mockImplementationOnce(() => { throw state_busy("retry status"); });
+  expect(status).toThrow("retry status");
+});
 
 it("queues idempotent plan starts with the selected runtime policy and does not start a client runtime", async () => {
   const { service, storage, project_id } = service_fixture({ execution_mode: "client" });

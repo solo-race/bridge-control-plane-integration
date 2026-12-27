@@ -10,6 +10,7 @@ import { DiagnosticScope } from "./diagnostic_scope.js";
 import { invalid_argument } from "./errors.js";
 import { execution_observation } from "./execution_observation.js";
 import { operation_request_from_row, turn_status_has_trusted_terminal_evidence } from "./operation_payloads.js";
+import { turn_unavailable } from "./operation_service_turns.js";
 import { interaction_row_to_tool } from "./pending_interactions.js";
 import { OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_TERMINAL_STATUSES } from "./statuses.js";
 import type { ToolService } from "./tools.js";
@@ -380,10 +381,12 @@ export class DiagnosticEvidence {
     const thread_id = optional_string(operation.thread_id);
     let turn: Payload;
     try {
-      turn = this.ctx.operations.codex_get_turn_status({ turn_id, thread_id, last_messages: 3, message_max_chars: 2000, progress_events: 0 });
-    } catch {
-      // A missing/inaccessible turn provides no evidence for a terminal transition.
-      return [];
+      turn = this.ctx.operations.codex_get_turn_status({
+        turn_id, thread_id, last_messages: 3, message_max_chars: 2000, progress_events: 0,
+      }, operation.app_server_generation);
+    } catch (error) {
+      if (turn_unavailable(this.ctx, error)) return [];
+      throw error;
     }
     if (!turn_status_has_trusted_terminal_evidence(turn) || !TURN_TERMINAL_STATUSES.has(turn.status)) return [];
     return [check("terminal_reconcile_stuck", "warning",

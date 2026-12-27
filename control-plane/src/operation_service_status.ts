@@ -13,7 +13,7 @@ import {
   operation_row_to_tool, turn_status_has_trusted_terminal_evidence,
 } from "./operation_payloads.js";
 import { safe_json_list } from "./operation_service_prompts.js";
-import { turn_options, turn_status_with_history_text } from "./operation_service_turns.js";
+import { turn_options, turn_status_with_history_text, turn_unavailable } from "./operation_service_turns.js";
 import { assistant_text, NO_SESSION_RESULT } from "./session_result.js";
 import { normalize_public_status_payload } from "./status_assembler.js";
 import {
@@ -21,6 +21,7 @@ import {
   TURN_FAILURE_STATUSES, TURN_TERMINAL_STATUSES,
 } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
+import { is_sqlite_busy } from "./storage_database.js";
 import { has_turn_receipt, UNKNOWN_STEER } from "./storage_operations.js";
 import { report_for_status, stored_final_report_json } from "./tool_inputs.js";
 import type { ToolService } from "./tools.js";
@@ -43,7 +44,7 @@ function queue_state(storage: McpStorage, operation: Payload): Payload {
   const thread_id = optional_string(operation.thread_id), project_id = optional_string(operation.project_id);
   if (thread_id) {
     try { storage.backfill_resource_lock_thread(operation_id, { thread_id, project_id }); }
-    catch { /* A later poll can fill the thread on a concurrent worker's lock. */ }
+    catch (error) { if (!is_sqlite_busy(error)) throw error; }
   }
   let schedule = storage.get_operation_scheduling(operation_id);
   const terminal = OPERATION_TERMINAL_STATUSES.has(status);
@@ -72,7 +73,7 @@ function queue_state(storage: McpStorage, operation: Payload): Payload {
       storage.ensure_thread_active_lock_for_operation(operation_id, {
         thread_id, project_id, worker_id, expires_at: future_iso(6 * 60 * 60), created_at: now_iso(),
       });
-    } catch { /* A claimed lock may be owned by another operation. */ }
+    } catch (error) { if (!is_sqlite_busy(error)) throw error; }
   }
   let slot = json_loads_dict(schedule.slot_claim_json);
   if (!Object.keys(slot).length && !terminal && consumes && ACTIVE_QUEUE_STATUSES.has(schedule.queue_status)) {
@@ -207,11 +208,10 @@ export class OperationStatus {
         [turn, history_text] = turn_status_with_history_text(this.ctx, {
           turn_id, thread_id, last_messages, message_max_chars, progress_events, progress_max_chars,
         }, latest.app_server_generation);
-        latest = this.reconcile_operation_with_turn(latest, turn);
       } catch (error) {
-        if (!(error instanceof CodexMcpError)) throw error;
-        turn = null;
+        if (!(error instanceof CodexMcpError && error.code === "CODEX_STATE_BUSY") && !turn_unavailable(this.ctx, error)) throw error;
       }
+      if (turn) latest = this.reconcile_operation_with_turn(latest, turn);
     }
     const response = operation_row_to_tool(latest);
     if (pi) {
@@ -251,7 +251,7 @@ export class OperationStatus {
       }
     }
     response.reconciliationState = operation_reconciliation_state(latest, turn);
-    response.latestMessages = turn?.latestMessages?.length ? turn.latestMessages : turn?.last_messages || [];
+    response.latestMessages = turn?.latestMessages ?? [];
     if (turn && "progressEvents" in turn) Object.assign(response, {
       progressEvents: turn.progressEvents ?? [], progressEventCount: turn.progressEventCount ?? 0,
       latestProgressAt: turn.latestProgressAt ?? null, tokenUsage: turn.tokenUsage ?? null,

@@ -1,21 +1,20 @@
 import { existsSync, globSync } from "node:fs";
 import { basename, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { bounded_int, isObject, json_loads_dict, now_iso, optional_string, required_string, truncate_text, type Payload } from "./common.js";
+import { bounded_int, json_loads_dict, now_iso, optional_string, required_string, truncate_text, type Payload } from "./common.js";
 import { redact_text } from "./diagnostics.js";
-import { state_busy, turn_not_found } from "./errors.js";
+import { CodexMcpError, state_busy, turn_not_found } from "./errors.js";
 import { execution_observation } from "./execution_observation.js";
 import type { Project, TranscriptSummary } from "./models.js";
 import {
   fallback_terminal_should_replace_live, mark_recovered_terminal_evidence, merge_turn_messages,
-  normalize_turn_status, plan_row_to_tool, terminal_evidence_from_status,
+  plan_row_to_tool, terminal_evidence_from_status,
   turn_status_has_trusted_terminal_evidence,
 } from "./operation_payloads.js";
-import { interaction_row_to_tool } from "./pending_interactions.js";
 import { assistant_text, NO_SESSION_RESULT, session_result, tracked_result } from "./session_result.js";
 import { normalize_public_status_payload } from "./status_assembler.js";
 import type { ToolService } from "./tools.js";
-import { latest_plan_item, turn_progress_status_fields, visible_turn_last_error } from "./turn_tracker.js";
+import { latest_plan_item, tracked_turn_status, turn_progress_status_fields } from "./turn_tracker.js";
 import { min_staleness } from "./workflow_payloads.js";
 
 interface TurnOptions {
@@ -25,55 +24,18 @@ interface TurnOptions {
   progress_max_chars: number;
 }
 
+// Optional lookups use validated arguments. A revoked project grant and
+// a missing attempt both preclude using the turn as evidence.
+export function turn_unavailable(ctx: ToolService, error: unknown): error is CodexMcpError {
+  return error instanceof CodexMcpError && (error.code === "CODEX_TURN_NOT_FOUND"
+    || (ctx.config.bound_projects !== null && error.code === "INVALID_ARGUMENT"));
+}
+
 export function turn_options(args: Payload): TurnOptions {
   const { last_messages = 10, message_max_chars = 8000, progress_events = 10, progress_max_chars = 2000 } = args;
   return {
     last_messages: bounded_int(last_messages, 1, 50), message_max_chars: bounded_int(message_max_chars, 500, 200000),
     progress_events: bounded_int(progress_events, 0, 100), progress_max_chars: bounded_int(progress_max_chars, 200, 20000),
-  };
-}
-
-function tracked_status(ctx: ToolService, turn: Payload, options: TurnOptions): Payload | null {
-  const { app_server, storage } = ctx;
-  const { turn_id } = turn;
-  if (app_server?.tracker) {
-    const status = app_server.tracker.get_turn_status(turn_id, options);
-    if (!status) return null;
-    const observed = execution_observation(turn, status.status);
-    status.source = app_server.running && status.processGeneration === app_server.process_generation
-      && observed.state !== "unknown" ? "live" : "storage";
-    const messages = status.latestMessages?.length ? status.latestMessages : status.last_messages;
-    status.latestMessages = status.last_messages = Array.isArray(messages)
-      ? messages.filter(isObject).filter(m => optional_string(m.text)).map(m => ({ ...m, text: optional_string(m.text) }))
-      : [];
-    if (status.status !== "completed") status.final_message = status.finalMessage = null;
-    return status;
-  }
-  const { last_messages, message_max_chars } = options;
-  const messages = storage.get_last_tracked_turn_messages(turn_id, last_messages, turn.thread_id)
-    .filter(m => optional_string(m.text)).map(m => ({
-      role: m.role, created_at: m.created_at, text: truncate_text(m.text, message_max_chars)[0],
-    }));
-  const status = normalize_turn_status(turn.status);
-  const terminalEvidence = terminal_evidence_from_status(status, {
-    source: "app_server", observed_at: turn.completed_at, method: "turn_lifecycle_event",
-  });
-  const final_message = terminalEvidence.trusted && status === "completed"
-    ? truncate_text(assistant_text(turn), message_max_chars)[0] : null;
-  const raw_plans = storage.get_tracked_turn_plans(turn_id);
-  const plans = raw_plans.map(row => plan_row_to_tool(row, message_max_chars));
-  const pending = storage.pending_for_turn(turn).map(interaction_row_to_tool);
-  return {
-    ok: true, thread_id: turn.thread_id, threadId: turn.thread_id, turn_id, turnId: turn_id,
-    chat_id: turn.chat_id, chatId: turn.chat_id, project_id: turn.project_id, projectId: turn.project_id,
-    status, completion_observed: terminalEvidence.trusted, completionObserved: terminalEvidence.trusted, terminalEvidence,
-    started_at: turn.started_at, startedAt: turn.started_at, updated_at: turn.updated_at, updatedAt: turn.updated_at,
-    completed_at: turn.completed_at, completedAt: turn.completed_at, last_messages: messages, latestMessages: messages,
-    hasMore: false, lastEventSeq: turn.last_event_seq || 0, requestId: turn.request_id, processGeneration: turn.process_generation,
-    lastError: visible_turn_last_error(turn), final_message, finalMessage: final_message, plans, latestPlan: latest_plan_item(plans),
-    pending_interactions: pending, pendingInteractions: pending, source: "storage", appServerGeneration: turn.process_generation,
-    stalenessSeconds: min_staleness([turn.updated_at]),
-    ...(terminalEvidence.trusted ? { sessionResult: tracked_result(turn, raw_plans) } : {}),
   };
 }
 
@@ -96,7 +58,7 @@ function history_status(ctx: ToolService, summary: TranscriptSummary, turn_id: s
     method: hook ? "hook_stop" : "transcript_terminal_record",
   });
   const final_message = terminalEvidence.trusted && turn.status === "completed" ? messages.at(-1)?.text ?? null : null;
-  const raw_plans = ctx.storage.get_tracked_turn_plans(turn_id).filter(p => p.thread_id === thread_id);
+  const raw_plans = ctx.storage.get_tracked_turn_plans(turn_id, thread_id);
   const plans = raw_plans.map(row => plan_row_to_tool(row, message_max_chars));
   const raw = assistant.at(-1)?.text ?? null;
   const updated_at = turn.completed_at || summary.updated_at;
@@ -180,10 +142,15 @@ export function turn_status_with_history_text(ctx: ToolService, args: Payload, g
     if (!record) throw turn_not_found(turn_id);
     options.project = ctx.catalog.require_recorded_project(record.project_id, record.project_path);
   }
-  const live = record && tracked_status(ctx, record, options);
-  // A passive client sees the same owner observations as a worker. Reading
-  // through SQLite instead of the handle must not weaken this precedence.
-  const current = live && record?.process_generation != null && execution_observation(record, live.status).state === "current";
+  const live = record && tracked_turn_status(ctx.storage, record, options);
+  // A passive client sees the same owner observations as a worker.
+  let current = false;
+  if (live) {
+    const observed = execution_observation(record, live.status);
+    current = live.processGeneration != null && observed.state === "current";
+    live.source = ctx.app_server?.running && live.processGeneration === ctx.app_server.process_generation
+      && observed.state !== "unknown" ? "live" : "storage";
+  }
   const lookup = thread_id || record?.thread_id;
   const hook = hook_status(ctx, turn_id, lookup, options);
   const kb = kb_status(ctx, turn_id, lookup || hook?.threadId, options);
@@ -201,12 +168,9 @@ export function turn_status_with_history_text(ctx: ToolService, args: Payload, g
     }
   }
   if (turn_status_has_trusted_terminal_evidence(status)) {
-    if (live && status !== live) {
-      const row = ctx.storage.get_tracked_turn(turn_id);
-      if (row && row.thread_id === status.threadId) {
-        live.sessionResult = tracked_result(row, ctx.storage.get_tracked_turn_plans(turn_id));
-        live._rawFinalMessage = assistant_text(row);
-      }
+    if (record && live && status !== live) {
+      live.sessionResult ??= tracked_result(record, ctx.storage.get_tracked_turn_plans(turn_id, record.thread_id));
+      live._rawFinalMessage = assistant_text(record);
     }
     let result = [status, live, hook, kb].find(c => c?.sessionResult?.produced)?.sessionResult ?? session_result(null);
     if (status.status === "completed" && !status.finalMessage) {

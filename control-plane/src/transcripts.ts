@@ -66,10 +66,11 @@ export function read_session_meta(path: string): Payload | null {
       const row = record(line);
       if (row?.type !== "session_meta" || !isObject(row.payload)) return null;
       const data = row.payload;
+      if (data.cwd != null && typeof data.cwd !== "string") return null;
       return {
         thread_id: data.id ?? null,
         created_at: data.timestamp || row.timestamp || null,
-        cwd: clean_windows_path(typeof data.cwd === "string" ? data.cwd : null),
+        cwd: clean_windows_path(data.cwd),
         originator: data.originator ?? null,
         source: data.source ?? null,
         thread_source: data.thread_source ?? null,

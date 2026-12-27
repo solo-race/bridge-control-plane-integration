@@ -136,12 +136,12 @@ export class ProjectChatCatalog {
     const kb = this.kb_history.list_thread_records();
     for (const project of this.projects_from_allowed_roots()) add(project);
     for (const project of this.projects_from_registry()) add(project);
-    const allowed = (cwd: string) => existsSync(cwd) && is_allowed_path(cwd, this.config.allowed_roots);
+    const allowed = (cwd: string) => is_directory(cwd) && is_allowed_path(cwd, this.config.allowed_roots);
     const rows = new Map<string, CodexThreadRow>();
     for (const row of state) {
       const cwd = canonical_existing_path(row.cwd);
-      if (!cwd || !allowed(cwd)) continue;
-      rows.set(row.thread_id, row);
+      if (!allowed(cwd)) continue;
+      rows.set(row.thread_id, { ...row, cwd });
       add(project_from_path(cwd, "sqlite"));
     }
     // One metadata pass suffices for both the project and chat indexes.
@@ -150,14 +150,14 @@ export class ProjectChatCatalog {
       const meta = read_session_meta(path);
       if (!meta) continue;
       const cwd = canonical_existing_path(meta.cwd);
-      if (cwd && !allowed(cwd)) continue;
+      if (meta.cwd && !allowed(cwd)) continue;
       if (cwd) add(project_from_path(cwd, "transcript_index"));
       if (meta.thread_id) files.push({ path, archived, cwd, meta });
     }
     for (const record of hooks) add(project_from_path(record.project_path, "hook_history", record));
     for (const record of kb) add(project_from_path(record.project_path, "kb_history", record));
     for (const row of rows.values()) {
-      const cwd = canonical_existing_path(row.cwd);
+      const { cwd } = row;
       const preview = row.preview.trim().split(/[\r\n]/, 1)[0].trim();
       chats.set(row.thread_id, new Chat({
         chat_id: row.thread_id, thread_id: row.thread_id, project_id: by_path.get(path_key(cwd))?.project_id ?? null,
@@ -280,9 +280,7 @@ export class ProjectChatCatalog {
     const path = chat.transcript_path;
     if (this.config.bound_projects !== null) {
       if (path !== TRACKED_TURN_HISTORY_PREFIX + chat.thread_id) return null;
-      try { this.require_recorded_project(chat.project_id, chat.project_path); }
-      catch { return null; }
-      return path;
+      return this.recorded_project(chat.project_id, chat.project_path) ? path : null;
     }
     if (path && (virtual_history(path) || existsSync(path))) return path;
     const hook = this.hook_history.locate_thread(chat.thread_id);
@@ -364,11 +362,14 @@ export class ProjectChatCatalog {
     return project;
   }
 
-  require_recorded_project(project_id?: string | null, cwd?: string | null): Project {
+  recorded_project(project_id?: string | null, cwd?: string | null): Project | null {
     const project = project_id ? this.bound_project(project_id) : null;
-    if (!project || !cwd || normcase(cwd) !== normcase(project.path)) {
-      throw invalid_argument("The recorded project binding is no longer valid.");
-    }
+    return project && cwd && normcase(cwd) === normcase(project.path) ? project : null;
+  }
+
+  require_recorded_project(project_id?: string | null, cwd?: string | null): Project {
+    const project = this.recorded_project(project_id, cwd);
+    if (!project) throw invalid_argument("The recorded project binding is no longer valid.");
     return project;
   }
 

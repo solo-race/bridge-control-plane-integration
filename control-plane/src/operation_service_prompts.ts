@@ -115,7 +115,7 @@ export class OperationPrompts {
       if (turn.status === "completed") {
         if (row.status !== "completed" && OPERATION_TERMINAL_STATUSES.has(row.status)) return row.status;
         if (!turn.completed_at) return "running";
-        if (!tracked_result(turn, storage.get_tracked_turn_plans(turn_id)).produced) return "failed";
+        if (!tracked_result(turn, storage.get_tracked_turn_plans(turn_id, turn.thread_id)).produced) return "failed";
       }
       return String(turn.status || row.status || "unknown");
     }
