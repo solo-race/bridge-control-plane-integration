@@ -470,6 +470,27 @@ it("holds the interrupt command until Pi confirms actual settlement and never se
   expect(commands().map(row => row.type)).toEqual(["get_state", "prompt", "abort"]);
 });
 
+it("cannot increment a successor's Pi attempt after losing the lease before dispatch", async () => {
+  const { submit, worker, storage, status } = pi();
+  const id = submit("one attempt only").operationId;
+  const owner = worker.service.storage;
+  const claim = owner.acquire_operation_lease.bind(owner);
+  vi.spyOn(owner, "acquire_operation_lease").mockImplementationOnce((id, opts) => {
+    const old = claim(id, opts);
+    expect(old?.attempt_count).toBe(0);
+    // A second connection won and accepted the sole attempt while the
+    // original process was paused immediately after its lease acquisition.
+    storage.update_operation(id, { lease_expires_at: future_iso(-1) });
+    expect(storage.acquire_operation_lease(id, { ...opts, lease_owner: "successor" })).toBeTruthy();
+    storage.update_operation(id, { status: "running", phase: "running", attempt_count: 1, turn_id: "pi:" + id });
+    return old;
+  });
+  const run = vi.spyOn(worker.service.pi_runner!, "run");
+  await worker.service.operations.run_operation(id);
+  expect(status(id)).toMatchObject({ status: "running", attemptCount: 1, leaseState: { leaseOwner: "successor" } });
+  expect(run).not.toHaveBeenCalled();
+});
+
 it("never retries a crashed Pi prompt or launches a remapped session", async () => {
   const { worker, client, connection, submit, status, root, storage } = pi();
   const inline = connection("inline");

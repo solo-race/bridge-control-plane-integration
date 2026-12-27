@@ -79,7 +79,12 @@ it("enforces attempt limits, delayed eligibility, cancellation and prompt status
   expect(db.acquire_operation_lease("one", { now, lease_owner: "worker", lease_expires_at: after })).toBeNull();
   expect(db.list_startable_operations({ now: later })).toHaveLength(1);
   expect(db.mark_operation_failed_if_attempts_exhausted("one", { message: "failed", updated_at: now })).toBe(false);
-  db.increment_operation_attempt("one", { started_at: later, updated_at: later });
+  expect(db.acquire_operation_lease("one", { now: later, lease_owner: "worker", lease_expires_at: after })).toBeTruthy();
+  const attempt = { now: later, lease_owner: "worker", attempt_count: 0 };
+  expect(db.increment_operation_attempt("one", { ...attempt, lease_owner: "another" })).toBe(false);
+  expect(db.increment_operation_attempt("one", attempt)).toBe(true);
+  expect(db.increment_operation_attempt("one", attempt)).toBe(false);
+  db.release_operation_lease("one", { lease_owner: "worker", updated_at: later });
   expect(db.list_startable_operations({ now: later })).toEqual([]);
   expect(db.mark_operation_failed_if_attempts_exhausted("one", { message: "failed", updated_at: later })).toBe(true);
   expect(db.get_latest_operation_for_thread("th")).toMatchObject({ status: "failed", next_attempt_at: null, attempt_count: 1 });

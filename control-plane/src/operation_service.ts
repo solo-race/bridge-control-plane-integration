@@ -107,15 +107,15 @@ export class OperationService extends OperationStatus {
     });
   }
 
-  private transition(operation_id: string, status: string, fields: Payload = {}): void {
+  private transition(operation_id: string, status: string, fields: Payload = {}, owner: string | null = this.ctx.worker_owner): boolean {
     const { storage } = this.ctx;
     const updated_at = now_iso();
-    storage.transaction(() => {
+    return storage.transaction(() => {
       const current = storage.get_operation(operation_id);
-      if (!current || OPERATION_TERMINAL_STATUSES.has(current.status)
-          || (current.lease_owner && current.lease_owner !== this.ctx.worker_owner)) return;
+      if (!current || current.lease_owner !== owner || OPERATION_TERMINAL_STATUSES.has(current.status)) return false;
       storage.update_operation(operation_id, { status, phase: status, updated_at, ...fields });
       storage.update_prompt_submission_by_operation(operation_id, { status, updated_at, ...fields });
+      return true;
     });
   }
 
@@ -151,8 +151,9 @@ export class OperationService extends OperationStatus {
         });
         return;
       }
-      const now = now_iso();
-      storage.increment_operation_attempt(operation_id, { started_at: now, updated_at: now });
+      if (!storage.increment_operation_attempt(operation_id, {
+        lease_owner, now: now_iso(), attempt_count: operation.attempt_count,
+      })) return;
       if (this.ctx.config.bound_projects !== null) {
         try {
           this.targets.check_bound_dispatch(operation, payload);
@@ -168,7 +169,7 @@ export class OperationService extends OperationStatus {
         try {
           await this.run_codex_operation(operation, payload, signal);
         } catch (error) {
-          this.handle_codex_error(storage.get_operation(operation_id) || operation, error, signal.aborted);
+          storage.transaction(() => this.handle_codex_error(storage.get_operation(operation_id) || operation, error, signal.aborted));
         }
       }
     } finally {
@@ -234,13 +235,13 @@ export class OperationService extends OperationStatus {
       return;
     }
     signal?.throwIfAborted();
-    this.transition(operation_id, "starting_app_server");
+    if (!this.transition(operation_id, "starting_app_server")) return;
     await this.ctx.app();
     signal?.throwIfAborted();
     const args = operation_tool_args(payload);
     let result: Payload;
     if (kind === "steer_turn") {
-      this.transition(operation_id, "starting_turn");
+      if (!this.transition(operation_id, "starting_turn")) return;
       result = await this.writes.steer_turn_resolved(args);
     } else if (kind === "fork_thread") {
       await this.writes.fork_thread_resolved(args);
@@ -249,7 +250,7 @@ export class OperationService extends OperationStatus {
       await this.ctx.reviews.review_start_resolved({ args });
       return;
     } else {
-      this.transition(operation_id, "starting_thread");
+      if (!this.transition(operation_id, "starting_thread")) return;
       if (kind === "start_chat") result = await this.codex_start_chat(args);
       else if (kind === "send_message") result = await this.codex_send_message(args);
       else if (kind === "execute_plan") result = await this.codex_execute_plan(args);
@@ -300,8 +301,8 @@ export class OperationService extends OperationStatus {
       if (error instanceof CodexMcpError && error.details.rpcRejected) {
         this.transition(operation_id, "failed", { last_error: safe, completed_at: now_iso(), execution_json: null });
       } else {
-        this.ctx.storage.transaction(() => this.ctx.storage.hold_uncertain_operation(current, now_iso(),
-          "turn_receipt_missing", "No confirmed turn/start response; prompt not retried. " + safe));
+        this.ctx.storage.hold_uncertain_operation(current, now_iso(),
+          "turn_receipt_missing", "No confirmed turn/start response; prompt not retried. " + safe);
       }
       return;
     }
@@ -373,14 +374,14 @@ export class OperationService extends OperationStatus {
           execution_json: exit ? execution_json(row, exit, completed_at) : state.settledAt
             ? execution_json(row, { kind: "progress", method: "agent_settled" }, state.settledAt) : row.execution_json,
           completed_at, ...report,
-        });
+        }, row.lease_owner);
         storage.update_operation_scheduling(operation_id, { queue_status: status, queued_reason: null, updated_at: completed_at });
         storage.release_resource_locks_for_operation(operation_id);
       });
     };
     let result;
     try {
-      update(() => storage.update_operation(operation_id, { status: "starting_turn", phase: "starting_turn", updated_at: now_iso() }));
+      if (!this.transition(operation_id, "starting_turn")) return;
       const cwd = this.targets.registered_pi_project_path(project_id, operation.cwd);
       result = await pi_runner!.run({
         session_id: thread_id.replace(/^pi:/, ""), operation_id, cwd, resume: operation.operation_type === "send_message",
@@ -409,7 +410,7 @@ export class OperationService extends OperationStatus {
             this.transition(operation_id, "running", {
               turn_id, result_json: JSON.stringify(state), last_error: null, phase: row.lease_owner ? "running" : "recovery_pending",
               execution_json: execution_json(row, { kind: "progress", method: "prompt" }, state.promptAcceptedAt),
-            });
+            }, row.lease_owner);
             storage.update_operation_scheduling(operation_id, {
               queue_status: "running", queued_reason: null, updated_at: state.promptAcceptedAt,
             });

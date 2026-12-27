@@ -118,11 +118,26 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
       ]);
     }
 
-    increment_operation_attempt(operation_id: string, { started_at, updated_at }: { started_at: string; updated_at: string }): void {
-      this.run(`
+    // For durable dispatches only: no await may carry ownership across
+    // runtime setup or another worker's recovery of a pre-send attempt.
+    update_dispatch(operation_id: string, lease_owner: string, fields: Payload): void {
+      this.transaction(() => {
+        const row = this.get_operation(operation_id);
+        if (row?.lease_owner !== lease_owner || !OPERATION_STARTABLE_STATUSES.has(row.status)) {
+          throw new Error("Lost the operation lease during dispatch.");
+        }
+        this.update_operation(operation_id, fields);
+      });
+    }
+
+    increment_operation_attempt(operation_id: string, { now, lease_owner, attempt_count }: {
+      now: string; lease_owner: string; attempt_count: number;
+    }): boolean {
+      return this.run(`
         UPDATE codex_operations SET attempt_count = attempt_count + 1,
           started_at = COALESCE(started_at, ?), next_attempt_at = NULL, updated_at = ?
-        WHERE operation_id = ?`, [started_at, updated_at, operation_id]);
+        WHERE operation_id = ? AND lease_owner = ? AND attempt_count = ? AND ${canStart}`,
+      [now, now, operation_id, lease_owner, attempt_count, ...startable, now]).changes > 0;
     }
 
     acquire_operation_lease(operation_id: string, {

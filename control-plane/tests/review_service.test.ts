@@ -1,11 +1,17 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { now_iso, type Payload } from "../src/common.js";
+import { future_iso, now_iso, type Payload } from "../src/common.js";
 import { operation_request_from_row, operation_tool_args } from "../src/operation_payloads.js";
 import { service_fixture } from "./service_fixture.js";
 
 const uncommitted = { target_type: "uncommitted_changes" };
+
+function claim({ storage, worker_owner }: ReturnType<typeof service_fixture>["service"], id: string) {
+  expect(storage.acquire_operation_lease(id, {
+    lease_owner: worker_owner, now: now_iso(), lease_expires_at: future_iso(60),
+  })).toBeTruthy();
+}
 
 it("validates target and scope before creating review or queue rows", async () => {
   const { service, storage, project_id, root } = service_fixture({ execution_mode: "client" });
@@ -89,10 +95,28 @@ it("never dispatches a review on a busy source, even when it becomes busy after 
   expect(operation_request_from_row(storage.get_operation(reviewOperationId)!)).not.toHaveProperty("_review_start_attempted");
 });
 
+it("does not publish a stale source or start a review after losing the dispatch lease", async () => {
+  const { service, storage, project_id } = service_fixture({ execution_mode: "client" });
+  const { reviewOperationId: id, workflowId } = service.reviews.codex_start_review_workflow({ project_id, ...uncommitted });
+  claim(service, id);
+  const app = await service.app();
+  vi.spyOn(app, "thread_start").mockImplementation(async () => {
+    storage.update_operation(id, { lease_owner: "successor" });
+    return { thread: { id: "stale" } };
+  });
+  const review = vi.spyOn(app, "review_start");
+  const args = operation_tool_args(operation_request_from_row(storage.get_operation(id)!));
+  await expect(service.reviews.review_start_resolved({ args })).rejects.toThrow(/lease/);
+  expect(review).not.toHaveBeenCalled();
+  expect(operation_request_from_row(storage.get_operation(id)!)._review_source_thread_id).toBeNull();
+  expect(storage.get_workflow(workflowId)?.review_source_thread_id).toBeNull();
+});
+
 it("creates a source once, records uncertainty before review/start, and never requeues an ambiguous review", async () => {
   const { service, storage, project_id } = service_fixture({ execution_mode: "client" });
   const queued = service.reviews.codex_start_review_workflow({ project_id, ...uncommitted, client_request_id: "uncertain" });
   const { reviewOperationId: id, workflowId: workflow_id } = queued;
+  claim(service, id);
   const app = await service.app();
   const source = vi.spyOn(app, "thread_start");
   const review = vi.spyOn(app, "review_start").mockImplementation(async () => {
@@ -138,6 +162,7 @@ it("tracks and reconciles a detached review without creating another source or p
     reviewThreadId: "separate", reviewTurn: { id: "acknowledged" }, _requestId: 45,
   });
   const row = storage.get_operation(started.reviewOperationId)!;
+  claim(service, row.operation_id);
   storage.update_operation_scheduling(row.operation_id, {
     queue_status: "scheduled", queued_reason: null, worker_id: "fixture", scheduled_at: now, updated_at: now,
   });
@@ -211,6 +236,7 @@ it.each(["cancel", "rebind"])("does not send review/start after %s while creatin
     ...uncommitted, project_id: "first", client_request_id: "interrupted-start",
   });
   const id = queued.reviewOperationId;
+  claim(service, id);
   const args = operation_tool_args(operation_request_from_row(storage.get_operation(id)!));
   const app = await service.app();
   const controller = new AbortController();

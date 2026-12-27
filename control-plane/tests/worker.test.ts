@@ -119,6 +119,39 @@ it("holds an unacknowledged turn/start across recovery and binds only its late R
   expect(storage.list_resource_locks({ operation_id: id })).toEqual([]);
 });
 
+it("does not let a resumed dispatcher reopen its successor's unacknowledged turn/start", async () => {
+  const { worker, makeWorker, storage, submit, join } = setup({ inherit_permissions: true });
+  const successor = makeWorker();
+  const operation_id = submit("hold start receipt", { timeout_seconds: 1 });
+  const ready = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const app = await worker.service.app();
+  vi.spyOn(worker.service, "app").mockImplementationOnce(async () => {
+    ready.resolve();
+    await resume.promise;
+    return app;
+  });
+  worker.schedule_startable_operations();
+  let held;
+  try {
+    await ready.promise;
+    storage.update_operation(operation_id, { lease_expires_at: future_iso(-1) });
+    successor.schedule_startable_operations();
+    await successor.service.operation_tasks.get(operation_id)!.promise;
+    held = storage.get_operation(operation_id)!;
+    expect(held).toMatchObject({ status: "running", phase: "recovery_pending", lease_owner: null, attempt_count: 2 });
+  } finally {
+    resume.resolve();
+    await join();
+  }
+  expect(storage.get_operation(operation_id)).toEqual(held);
+  expect(storage.list_startable_operations({ now: now_iso() })).toHaveLength(0);
+  expect(storage.list_app_server_events().filter(e => e.method === "thread/start")).toHaveLength(1);
+  expect(storage.list_resource_locks({ operation_id }).length).toBeGreaterThan(0);
+  await successor.service.app_server!.request("release/receipt", {}, 2);
+  successor.cleanup_terminal_scheduling();
+  expect(storage.get_operation(operation_id)).toMatchObject({ status: "completed", attempt_count: 2 });
+});
+
 it("distinguishes a matched turn/start refusal from a lost receipt", async () => {
   const { client, worker, submit, join } = setup();
   const operation_id = submit("reject start");

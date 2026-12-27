@@ -174,13 +174,16 @@ export class OperationWrites {
     let result: Payload, turn_id: string | null;
     try {
       signal?.throwIfAborted();
+      if (operation_id && storage.get_operation(operation_id)?.lease_owner !== this.ctx.worker_owner) {
+        throw send_failed("Lost the operation lease before thread setup.");
+      }
       if (thread_id) {
-        if (prompt_id) storage.update_prompt_submission(prompt_id, {
+        if (prompt_id && !operation_id) storage.update_prompt_submission(prompt_id, {
           status: "starting_turn", chat_id, thread_id, project_id, updated_at: now_iso(),
         });
         await client.thread_resume(thread_id, cwd, timeout_seconds, { model, reasoning_effort });
       } else {
-        if (prompt_id) storage.update_prompt_submission(prompt_id, { status: "starting_thread", project_id, updated_at: now_iso() });
+        if (prompt_id && !operation_id) storage.update_prompt_submission(prompt_id, { status: "starting_thread", project_id, updated_at: now_iso() });
         const thread = await client.thread_start({ ...start, reasoning_effort });
         thread_id = extract_thread_id(thread);
         if (!thread_id) throw send_failed("thread/start did not return thread id");
@@ -188,17 +191,14 @@ export class OperationWrites {
       }
       // Persist the created thread before naming it or sending any input. A
       // retry after this point must resume this thread, not create another.
-      if (operation_id) {
-        const claim = storage.run(`UPDATE codex_operations SET status = 'starting_turn', phase = 'starting_turn',
-          chat_id = ?, thread_id = ?, project_id = ?, cwd = ?, updated_at = ?, app_server_generation = ?
-          WHERE operation_id = ? AND lease_owner = ? AND turn_id IS NULL AND status IN ('starting_thread', 'starting_turn')`,
-        [chat_id, thread_id, project_id, cwd, now_iso(), client.process_generation, operation_id, this.ctx.worker_owner]);
-        if (!claim.changes) throw send_failed("Lost the operation lease before turn/start.");
-      }
-      if (!resume) {
-        if (prompt_id) storage.update_prompt_submission(prompt_id, { status: "starting_turn", chat_id, thread_id, updated_at: now_iso() });
-        if (args.title) await client.thread_name_set(thread_id, String(args.title));
-      }
+      storage.transaction(() => {
+        const starting = { status: "starting_turn", chat_id, thread_id, project_id, updated_at: now_iso() };
+        if (operation_id) storage.update_dispatch(operation_id, this.ctx.worker_owner, {
+          ...starting, phase: "starting_turn", cwd, app_server_generation: client.process_generation,
+        });
+        if (prompt_id) storage.update_prompt_submission(prompt_id, starting);
+      });
+      if (!resume && args.title) await client.thread_name_set(thread_id, String(args.title));
       signal?.throwIfAborted();
       // A checkout can be replaced while the runtime is setting up the thread.
       if (config.bound_projects !== null) {
@@ -325,7 +325,7 @@ export class OperationWrites {
     const client = await this.ctx.app();
     this.signal(args)?.throwIfAborted();
     operations.targets.validate_steer_target(thread_id, expected_turn_id);
-    if (operation_id) storage.update_operation(operation_id, {
+    if (operation_id) storage.update_dispatch(operation_id, this.ctx.worker_owner, {
       status: "starting_turn", phase: "starting_turn", chat_id: thread_id, thread_id, turn_id: expected_turn_id,
       updated_at: now_iso(), app_server_generation: client.process_generation,
     });
@@ -336,7 +336,7 @@ export class OperationWrites {
     const turn_id = extract_turn_id(result) || expected_turn_id;
     const steerState = { accepted: true, targetThreadId: thread_id, targetTurnId: turn_id, clientUserMessageId: client_user_message_id };
     const appServerGeneration = result._processGeneration || client.process_generation;
-    if (operation_id) storage.update_operation(operation_id, {
+    if (operation_id) storage.update_dispatch(operation_id, this.ctx.worker_owner, {
       status: "running", phase: "running", chat_id: thread_id, thread_id, turn_id,
       result_json: JSON.stringify({ turnId: turn_id, steerState, appServerResult: result }), last_error: null,
       updated_at: now_iso(), next_attempt_at: null, app_server_generation: appServerGeneration,
@@ -358,7 +358,7 @@ export class OperationWrites {
       sourceThreadId: forkState.sourceThreadId, forkState, appServerGeneration: operation.app_server_generation ?? null,
       lastError: reason, pollRecommended: false, nextRecommendedAction: "inspect_diagnostics", recommendedPollAfterSeconds: 0,
     };
-    this.ctx.storage.update_operation(operation.operation_id, {
+    this.ctx.storage.update_dispatch(operation.operation_id, this.ctx.worker_owner, {
       status, phase: status, result_json: JSON.stringify(result), last_error: reason, completed_at: now, updated_at: now,
       next_attempt_at: null, app_server_generation: result.appServerGeneration,
     });
@@ -392,7 +392,7 @@ export class OperationWrites {
         ...args, _fork_start_attempted: true, _fork_start_attempted_at: attempted_at, _fork_source_thread_id: source_thread_id,
         _fork_runtime_policy: { approvalPolicy: approval_policy, sandbox, model, ephemeral },
       };
-      if (operation_id) storage.update_operation(operation_id, {
+      if (operation_id) storage.update_dispatch(operation_id, this.ctx.worker_owner, {
         status: "starting_thread", phase: "starting_thread", request_json: canonical_json(request, true),
         result_json: JSON.stringify({ ok: true, operationType: "fork_thread", forkState: fork_state(args, null, attempted_at) }),
         updated_at: now_iso(), app_server_generation: client.process_generation,
@@ -427,7 +427,7 @@ export class OperationWrites {
       effectiveSandbox: sandbox, effectiveCwd: result_cwd, effectiveModel: model, appServerGeneration: generation, forkResult,
     };
     const status = forkState.hasInitialMessage ? "starting_turn" : "completed";
-    if (operation_id) storage.update_operation(operation_id, {
+    if (operation_id) storage.update_dispatch(operation_id, this.ctx.worker_owner, {
       status, phase: status, chat_id: thread_id, thread_id, project_id, cwd: result_cwd, result_json: JSON.stringify(base),
       last_error: null, completed_at: forkState.hasInitialMessage ? null : now_iso(), updated_at: now_iso(),
       next_attempt_at: null, app_server_generation: generation,

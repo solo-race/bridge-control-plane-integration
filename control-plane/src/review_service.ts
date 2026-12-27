@@ -32,7 +32,7 @@ export class ReviewService {
     const now = now_iso();
     const status = "unknown_after_app_server_exit";
     storage.transaction(() => {
-      storage.update_operation(operation_id, {
+      storage.update_dispatch(operation_id, this.ctx.worker_owner, {
         status, phase: status, last_error: reason, completed_at: now, updated_at: now, next_attempt_at: null,
       });
       if (!workflow_id) return;
@@ -108,8 +108,10 @@ export class ReviewService {
       const starting = {
         status: "starting_thread", phase: "starting_thread", updated_at: now_iso(), app_server_generation: generation,
       };
-      if (operation_id) storage.update_operation(operation_id, { ...starting, project_id, cwd });
-      if (workflow_id) storage.update_workflow(workflow_id, starting);
+      storage.transaction(() => {
+        if (operation_id) storage.update_dispatch(operation_id, this.ctx.worker_owner, { ...starting, project_id, cwd });
+        if (workflow_id) storage.update_workflow(workflow_id, starting);
+      });
       const thread = await client.thread_start({ cwd, approval_policy, sandbox_policy: sandbox, model, timeout_seconds });
       source = extract_thread_id(thread);
       if (!source) throw send_failed("thread/start did not return thread id for review workflow.");
@@ -122,7 +124,7 @@ export class ReviewService {
           this.update_operation_request_fields(operation_id, {
             _review_source_thread_id: source, thread_id: source, _review_source_known: true,
           });
-          storage.update_operation(operation_id, { chat_id: source, ...fields });
+          storage.update_dispatch(operation_id, this.ctx.worker_owner, { chat_id: source, ...fields });
         }
         if (workflow_id) {
           storage.update_workflow(workflow_id, { review_source_thread_id: source, ...fields });
@@ -146,7 +148,7 @@ export class ReviewService {
         phase: "starting_review", status: "starting_review", updated_at: now_iso(), app_server_generation: generation,
       };
       if (operation_id) {
-        storage.update_operation(operation_id, { ...starting, chat_id: source, project_id, cwd });
+        storage.update_dispatch(operation_id, this.ctx.worker_owner, { ...starting, chat_id: source, project_id, cwd });
         this.update_operation_request_fields(operation_id, {
           _review_start_attempted: true, _review_start_attempted_at: starting.updated_at,
           _review_source_thread_id: source, _review_target: target, _review_delivery: delivery,
@@ -174,7 +176,7 @@ export class ReviewService {
     // Publish the acknowledged turn, hook journal and workflow links together.
     storage.transaction(() => {
       const fields = { thread_id, last_error: null, updated_at: now, app_server_generation: generation };
-      if (operation_id) storage.update_operation(operation_id, {
+      if (operation_id) storage.update_dispatch(operation_id, this.ctx.worker_owner, {
         ...fields, status: "running", phase: "running", chat_id: thread_id, turn_id, project_id, cwd, workflow_id,
         result_json: JSON.stringify({ ...result, appServerResult: response }), next_attempt_at: null,
       });
