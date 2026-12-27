@@ -265,6 +265,18 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
         return toolSuccess(malformed);
       }
       const requestedStatus = configuredOperationStatus(args.operation_id) || operationStatusForScenario(scenario);
+      if (requestedStatus === "running" && scenario === "answer-poll-busy") {
+        return toolError("CODEX_STATE_BUSY", "State DB is busy.", true);
+      }
+      if (requestedStatus === "running" && (scenario === "answer-poll-stale" || scenario === "answer-poll-fresh")) {
+        return toolSuccess({
+          ...operationWithStatus(operation, requestedStatus),
+          executionObservation: {
+            state: "current", currentStatus: "running",
+            lastObservedAt: scenario === "answer-poll-stale" ? "2020-01-01T00:00:00Z" : new Date().toISOString()
+          }
+        });
+      }
       if (requestedStatus !== undefined) {
         return toolSuccess(operationWithStatus(operation, requestedStatus));
       }

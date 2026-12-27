@@ -2,6 +2,7 @@ import { TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus } from "../delegation/
 import { DelegationRunStore } from "../delegation/run-store.js";
 import { reanchorAttemptRuntime } from "../delegation/runtime-accounting.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { publicAgentRunObservation } from "../services/agent-run-observation.js";
 import type { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
 import { terminalEvidence } from "./git-evidence-finalizer.js";
 import type { ConsumerSession } from "./delegation-session.js";
@@ -233,6 +234,16 @@ export async function mapAwaitingInputToRunning(
   appendResumeEvent = true
 ): Promise<SubmittedDelegationRun> {
   if (observed.status.status !== "awaiting_input") return observed;
+  const { status: external, phase, executionObservation } = observed.operation;
+  // A delivered answer and a stored "running" row are not proof of a resume.
+  // Keep pre-observation v1 lifecycle compatibility, but never promote a
+  // recovery-pending or stale observation, or start charging for parked time.
+  if (external !== "completed") {
+    const snapshot = publicAgentRunObservation(external, { executionObservation }, consumer.now());
+    if (phase === "recovery_pending" || (executionObservation !== undefined && snapshot.executionObservation?.state !== "current")) {
+      return observed;
+    }
+  }
   const timestamp = new Date().toISOString();
   await consumer.refreshOwnedLease(observed);
   // The interval this run spent parked is never charged: moving the attempt's

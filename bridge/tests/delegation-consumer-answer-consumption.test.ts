@@ -32,6 +32,28 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer answer consumption", () => {
+  test("neither a failed post-answer read nor stale running resumes a parked run", async () => {
+    const fixture = await createFixture("answer-poll-busy");
+    const runId = "2026-09-05T150000Z-answer-stale-progress";
+    const input = { repoId: "fixture", runId };
+    const consumer = await prepareWaiting(fixture, runId);
+    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+    await expect(consumer.reconcileSubmission(input)).rejects.toMatchObject({ retryable: true });
+    expect((await readState(fixture.root, runId))?.observation?.communicationFailureAt).toBeDefined();
+    const delivery = new AnswerDeliveryStore(fixture.root);
+    expect((await delivery.read("fixture", runId))?.state).toBe("acknowledged");
+
+    await setScenario(fixture, "answer-poll-stale");
+    expect((await consumer.reconcileSubmission(input)).status.status).toBe("awaiting_input");
+    expect((await delivery.read("fixture", runId))?.state).toBe("consumed");
+    expect((await consumer.reconcileSubmission(input)).status.status).toBe("awaiting_input");
+    expect((await readEvents(fixture.root, runId)).some((event) => event.event_type === "thread_resumed")).toBe(false);
+
+    await setScenario(fixture, "answer-poll-fresh");
+    expect((await consumer.reconcileSubmission(input)).status.status).toBe("running");
+    expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
+  }, 30_000);
+
   test("excludes time parked for a reply from resumed and terminal runtime", async () => {
     const fixture = await createFixture("answer-valid");
     const runId = "2026-09-05T150000Z-answer-runtime";

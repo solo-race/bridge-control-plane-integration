@@ -24,7 +24,6 @@ import {
   TERMINAL_OPERATION_STATUSES,
   buildSubmittedObservation,
   connectHealthyAdapter,
-  readBoundOperation,
   lifecycleEvidenceInvalid,
   observeSubmitted,
   withSubmittedObservation
@@ -406,17 +405,10 @@ export async function consumePendingReply(
       delivery = await deliveryStore.acknowledge(observed.repoId, observed.runId);
     }
 
-    // The acknowledgement proves delivery, but the operation status may
-    // still be the pre-answer waiting state. Re-read it before deciding
-    // whether local execution has actually resumed.
-    try {
-      operation = await readBoundOperation(adapter, context.binding);
-      observed = buildSubmittedObservation(context.selected, context.status, operation);
-    } catch {
-      // Keep the authoritative answer acknowledgement; the next invocation
-      // will reconcile the operation without issuing a replacement answer.
-    }
-    await consumer.cacheExternalStatus(context.selected, operation);
+    // The durable acknowledgement prevents redelivery even if the next read
+    // fails. Report that failure instead of republishing the pre-answer state.
+    operation = await consumer.readAndCacheOperation(adapter, context);
+    observed = buildSubmittedObservation(context.selected, context.status, operation);
 
     const consumed = await persistConsumedReply(
       consumer,
