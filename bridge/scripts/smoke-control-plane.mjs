@@ -259,7 +259,7 @@ async function verifyQuestionRoundTrip(env) {
   const invoke = (name, payload) => call(["tools", "invoke", name], payload).structuredContent;
   const run = ["runner", "run", "--repo", repo_id, "--run", questionRun];
   invoke("repo_write_codex_task", {
-    ...technicalTaskInput(repo_id), ...ref, starting_points: ["README.md"], authorization_scope: ["README.md"],
+    ...ref, prompt: "Ask which file to inspect, then report the answer.", authorization_scope: ["README.md"],
     runner: { mode: "queued", requested_runner: "codex_app_server" }
   });
   assert.equal(call(run).status, "awaiting_input");
@@ -269,11 +269,16 @@ async function verifyQuestionRoundTrip(env) {
     ...ref, turn_index: interaction.turn_index, expected_question_sha256: interaction.question_sha256,
     answers: [{ question_id: "q-1", answer: "README.md" }]
   });
-  // A delivered response is not repository review evidence. The fixture
-  // finishes the session normally but deliberately writes no RESULT.json.
-  const settled = call(run, undefined, 1);
+  // The agent replies in prose; the runner records the observed test and
+  // writes its own receipt, without asserting acceptance or commit approval.
+  const settled = call(run);
   assert.equal(settled.upstreamStatus, "completed");
-  assert.equal(settled.status, "blocked_verification");
-  assert.equal(invoke("repo_codex_review", ref).result_found, false);
+  assert.equal(settled.status, "completed");
+  const { execution, commit } = invoke("repo_agent_runs", ref).run.status;
+  assert.equal(execution.report, "README.md");
+  assert.equal(execution.tests, "passed");
+  assert.equal(execution.evidence.actions[0].exitCode, 0);
+  assert.equal(commit.allowed, false);
+  assert.equal(invoke("repo_codex_review", ref).result_found, true);
   process.stdout.write("Verified remote Codex question, worker reply and independent result verification.\n");
 }

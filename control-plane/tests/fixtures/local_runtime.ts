@@ -65,7 +65,10 @@ async function codex(workspace: string) {
       emit({ method: "turn/completed", params: { ...ids, turn: { id: ids.turnId, status: "interrupted" } } });
       reply();
     } else if (id === "question") {
-      if (ask) assert.deepEqual(result.answers, { q: { answers: ["README.md"] } });
+      if (ask) {
+        assert.deepEqual(result.answers, { q: { answers: ["README.md"] } });
+        item({ type: "commandExecution", id: "test-1", command: "node --test", status: "completed", exitCode: 0 });
+      }
       finish(result.answers.q.answers[0]);
     } else if (id === "approval") finish(result.decision);
     else assert.fail("Unexpected Codex request: " + method);
