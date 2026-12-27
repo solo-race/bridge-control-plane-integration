@@ -202,11 +202,13 @@ it("blocks Pi writes across all resource hints without matching unrelated colon-
   expect(worker.can_start_operation(add("read", { project_id: "repo:a" })).allowed).toBe(true);
 });
 
-it("skips Pi when disabled, fails expired Pi receipts without replay and bypasses Codex backpressure only for Pi", async () => {
+it("skips disabled Pi, reserves expired Pi slots and bypasses Codex backpressure for independent Pi sessions", async () => {
   const { worker, makeWorker, add, storage } = setup({ max_app_server_pending_requests: 1 });
   const pi = { runner: "pi_rpc" };
   add("codex");
-  add("expired", { attempt_count: 1, lease_owner: "missing", lease_expires_at: future_iso(-10), status: "running" }, pi);
+  const lost = add("expired", { attempt_count: 1, lease_owner: "missing", lease_expires_at: future_iso(-10),
+    project_id: "lost", status: "running", thread_id: "pi:lost" }, pi);
+  storage.replace_resource_locks_for_operation({ operation_id: "expired", locks: worker.locks_for_operation(lost, pi, {}) });
   add("pi", {}, pi);
   vi.spyOn(await worker.service.app(), "status_snapshot").mockReturnValue({ pendingRequests: 1 });
   worker.schedule_startable_operations();
@@ -216,8 +218,14 @@ it("skips Pi when disabled, fails expired Pi receipts without replay and bypasse
   vi.spyOn(await enabled.service.app(), "status_snapshot").mockReturnValue({ pendingRequests: 1 });
   const dispatch = vi.spyOn(enabled.service.operations, "schedule_operation_if_needed").mockImplementation(() => {});
   enabled.schedule_startable_operations();
-  expect(storage.get_operation("expired")).toMatchObject({ status: "failed", attempt_count: 1, lease_owner: null });
+  expect(storage.get_operation("expired")).toMatchObject({ status: "running", phase: "recovery_pending", attempt_count: 1, lease_owner: null });
   expect(dispatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ operation_id: "pi" }));
+  storage.cleanup_resource_locks({ now: future_iso(12 * 3600) });
+  enabled.cleanup_terminal_locks();
+  expect(storage.list_resource_locks({ operation_id: "expired" })).toHaveLength(2);
+  expect(enabled.service.worker.codex_get_concurrency_status({}).activeOperations).toContainEqual(
+    expect.objectContaining({ operationId: "expired" }));
+  expect(enabled.can_start_operation(add("same", { project_id: "lost" }, pi)).allowed).toBe(false);
 });
 
 it("releases locks and scheduling for terminal, non-slot and inactive turns, not active Pi or Codex", () => {

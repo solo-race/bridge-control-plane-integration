@@ -114,7 +114,7 @@ it("restores only startable, unleased work after restart and never replays uncer
   expect(db.get_operation("live")?.lease_owner).toBe("worker");
 });
 
-it("fails every attempted Pi operation with an expired lease regardless of queue page size", () => {
+it("holds every attempted Pi operation with an expired lease regardless of queue page size", () => {
   const pi = { request_json: '{"runner":"pi_rpc"}', max_attempts: 1 };
   for (let i = 0; i < 51; i++) {
     db.create_operation({
@@ -126,9 +126,17 @@ it("fails every attempted Pi operation with an expired lease regardless of queue
   db.create_operation({ ...op("fresh"), ...pi });
   db.create_operation({ ...op("live", "starting_turn"), ...pi, attempt_count: 1, lease_owner: "worker", lease_expires_at: later });
   expect(db.recover_startup_operations({ now })).toMatchObject({ resetOperationIds: ["fresh"], runningOperationIds: [] });
-  expect(db.list_operations({ status: "failed", limit: 100 })).toHaveLength(51);
+  const held = db.list_operations({ status: "running", limit: 100 });
+  expect(held).toHaveLength(51);
+  for (const row of held) {
+    expect(row).toMatchObject({ phase: "recovery_pending", completed_at: null, lease_owner: null });
+    expect(JSON.parse(row.execution_json).reason).toBe("worker_lease_expired");
+  }
   expect(db.get_operation("live")?.status).toBe("starting_turn");
-  expect(db.get_prompt_submission("ps-1")?.status).toBe("failed");
+  db.recover_startup_operations({ now: later });
+  expect(db.get_operation("1")).toMatchObject({ updated_at: now, attempt_count: 1 });
+  expect(db.get_operation("live")?.phase).toBe("recovery_pending");
+  expect(db.get_prompt_submission("ps-1")?.status).toBe("running");
   expect(db.list_startable_operations({ now }).map(row => row.operation_id)).toEqual(["fresh"]);
   expect(db.list_startable_operations({ now, pi_enabled: false })).toEqual([]);
 });

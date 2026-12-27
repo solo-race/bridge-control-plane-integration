@@ -22,7 +22,7 @@ export const command_signal = Symbol("worker_command_signal");
 export type CommandArgs = Payload & { [command_signal]?: AbortSignal };
 
 // The scheduler also counts Pi processes; they don't register a Codex tracked turn.
-export function active_turn_operations(storage: McpStorage, { limit = -1, include_pi = false } = {}): Payload[] {
+export function active_turn_operations(storage: McpStorage, { limit = -1 } = {}): Payload[] {
   const rows = storage.all(`
     SELECT ops.*, sched.agent_id, sched.resource_keys_json
       FROM codex_operations AS ops
@@ -30,10 +30,10 @@ export function active_turn_operations(storage: McpStorage, { limit = -1, includ
       LEFT JOIN tracked_turns AS turns ON turns.turn_id = ops.turn_id
      WHERE ops.status IN (${SLOT_STARTING_STATUSES.map(() => "?")})
         OR turns.status IN (${[...TURN_ACTIVE_STATUSES].map(() => "?")})
-        OR (? AND ops.status = 'running' AND ops.turn_id LIKE 'pi:%')
+        OR (ops.status = 'running' AND (ops.phase = 'recovery_pending' OR ops.request_json ->> 'runner' = 'pi_rpc'))
         OR sched.queue_status = 'scheduled'
      ORDER BY ops.updated_at DESC LIMIT ?
-  `, [...SLOT_STARTING_STATUSES, ...TURN_ACTIVE_STATUSES, Number(include_pi), limit]);
+  `, [...SLOT_STARTING_STATUSES, ...TURN_ACTIVE_STATUSES, limit]);
   return rows.filter(row => operation_consumes_turn_slot(row, json_loads_dict(row.request_json)));
 }
 

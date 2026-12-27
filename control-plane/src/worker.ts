@@ -202,7 +202,7 @@ export class CentralWorker {
     const { storage, operations, config, pi_runner, app_server, operation_tasks } = this.service;
     this.check_checkout();
     const now = now_iso();
-    if (pi_runner) storage.fail_expired_pi_operations({ now });
+    if (pi_runner) storage.recover_expired_pi_operations({ now });
     const pressure = (app_server?.status_snapshot().pendingRequests || 0) >= config.max_app_server_pending_requests;
     const options = {
       now, worker_config_fingerprint: this.service.config_fingerprint,
@@ -269,7 +269,7 @@ export class CentralWorker {
   }
 
   active_operations(): Payload[] {
-    return active_turn_operations(this.service.storage, { include_pi: true });
+    return active_turn_operations(this.service.storage);
   }
 
   can_start_operation(operation: Payload): Decision {
@@ -366,7 +366,7 @@ export class CentralWorker {
       const request = operation && operation_request_from_row(operation);
       if (!operation || !request || !operation_consumes_turn_slot(operation, request)
         || OPERATION_TERMINAL_STATUSES.has(operation.status)
-        || (operation.turn_id && request.runner !== "pi_rpc"
+        || (operation.phase !== "recovery_pending" && operation.turn_id && request.runner !== "pi_rpc"
           && !TURN_ACTIVE_STATUSES.has(storage.get_tracked_turn(operation.turn_id)?.status))) {
         storage.release_resource_locks_for_operation(id);
       }

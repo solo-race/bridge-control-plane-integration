@@ -1,4 +1,5 @@
 import { json_loads_dict, type Payload } from "./common.js";
+import { execution_json } from "./execution_observation.js";
 import { OPERATION_ACTIVE_STATUSES, OPERATION_STARTABLE_STATUSES, PROMPT_SUBMISSION_CLEANUP_STATUSES } from "./statuses.js";
 import type { Limit, StorageConstructor, TurnFilter } from "./storage_database.js";
 
@@ -20,6 +21,7 @@ const exhausted = `status IN (${placeholders(startable)}) AND ${available}
   AND COALESCE(attempt_count, 0) >= COALESCE(max_attempts, 3)`;
 const canStart = `status IN (${placeholders(startable)})
   AND COALESCE(attempt_count, 0) < COALESCE(max_attempts, 3)
+  AND (attempt_count = 0 OR request_json ->> 'runner' IS NOT 'pi_rpc')
   AND (next_attempt_at IS NULL OR next_attempt_at <= ?)`;
 const promptLinks = ["chat_id", "thread_id", "turn_id", "workflow_id", "status", "updated_at"];
 
@@ -183,23 +185,27 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
         slot_claim_json = NULL, updated_at = ? WHERE operation_id = ?`, [status, now, operation_id]);
     }
 
-    fail_expired_pi_operations({ now }: { now: string }): void {
-      // Do not replay attempted Pi prompts, even if the receipt was never persisted.
+    recover_expired_pi_operations({ now }: { now: string }): void {
+      // A lease is not a process handle. Even an unacknowledged prompt may
+      // have run. Keep its slot until that attempt produces actual evidence.
       const eligible = `status IN ('queued', 'starting_turn', 'running')
-        AND attempt_count > 0 AND ${available} AND request_json ->> 'runner' = 'pi_rpc'`;
+        AND phase != 'recovery_pending' AND attempt_count > 0 AND ${available} AND request_json ->> 'runner' = 'pi_rpc'`;
       if (!this.get(`SELECT 1 FROM codex_operations WHERE ${eligible} LIMIT 1`, [now])) return;
       this.transaction(() => {
-        const failed = this.all(`
-          UPDATE codex_operations SET status = 'failed', phase = 'failed',
-            last_error = 'Worker lease expired during Pi execution; the prompt was not retried.',
-            completed_at = ?, updated_at = ?, lease_owner = NULL, lease_expires_at = NULL,
-            last_heartbeat_at = NULL, next_attempt_at = NULL
-          WHERE ${eligible} RETURNING operation_id`, [now, now, now]);
-        for (const { operation_id } of failed) {
-          this.release_terminal_claim(operation_id, "failed", now);
-          this.update_prompt_submission_by_operation(operation_id, { status: "failed", updated_at: now });
-        }
+        for (const row of this.all(`SELECT * FROM codex_operations WHERE ${eligible}`, [now])) this.recover_unleased(row, now);
       });
+    }
+
+    hold_uncertain_operation(row: Payload, now: string, reason: string, last_error: string): void {
+      const { operation_id } = row;
+      this.update_operation(operation_id, {
+        status: "running", phase: "recovery_pending", last_error, updated_at: now,
+        execution_json: execution_json(row, { kind: "unknown", reason }, now),
+        lease_owner: null, lease_expires_at: null, last_heartbeat_at: null, next_attempt_at: null,
+      });
+      this.update_prompt_submission_by_operation(operation_id, { status: "running", updated_at: now });
+      this.run(`UPDATE codex_operation_scheduling SET queue_status = 'running', queued_reason = NULL,
+        updated_at = ? WHERE operation_id = ?`, [now, operation_id]);
     }
 
     cancel_queued_operation(operation_id: string, { now }: { now: string }): boolean {
@@ -234,8 +240,9 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
       };
       let status: string;
       if (request.runner === "pi_rpc" && row.attempt_count > 0) {
-        status = "failed";
-        fields.last_error = "Worker lease expired during Pi execution; the prompt was not retried.";
+        this.hold_uncertain_operation(row, now, "worker_lease_expired",
+          "Worker lease expired during Pi execution; the prompt was not retried.");
+        return "running";
       } else if (has_turn_receipt(row)) {
         status = "running";
       } else if (steer_delivery_uncertain(row) || (operation_type === "steer_turn" && row.status === "completed")) {
@@ -271,7 +278,7 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
 
     recover_startup_operations({ now }: { now: string }): Payload {
       return this.transaction(() => {
-        this.fail_expired_pi_operations({ now });
+        this.recover_expired_pi_operations({ now });
         const rows = this.all(`
           SELECT * FROM codex_operations
           WHERE (status IN (${placeholders(startable)}) OR

@@ -1,6 +1,7 @@
 import { future_iso, now_iso, optional_string, type Payload } from "./common.js";
 import { redact_text } from "./diagnostics.js";
 import { CodexMcpError, invalid_argument } from "./errors.js";
+import { execution_json } from "./execution_observation.js";
 import { get_logger } from "./logging_utils.js";
 import {
   operation_request_from_row, operation_review_start_attempted, operation_tool_args, review_start_error_is_ambiguous,
@@ -86,7 +87,7 @@ export class OperationService extends OperationStatus {
     if (!this.ctx.can_execute_operations()) return;
     const { storage, pi_runner, config_fingerprint, allow_cross_config_recovery } = this.ctx;
     const now = now_iso();
-    if (pi_runner) storage.fail_expired_pi_operations({ now });
+    if (pi_runner) storage.recover_expired_pi_operations({ now });
     for (const row of storage.list_startable_operations({
       now, limit, worker_config_fingerprint: config_fingerprint, allow_cross_config_recovery, pi_enabled: !!pi_runner,
     })) this.schedule_operation_if_needed(row);
@@ -331,6 +332,15 @@ export class OperationService extends OperationStatus {
     const { operation_id, thread_id, project_id } = operation;
     const turn_id = "pi:" + operation_id;
     const state: Payload = {};
+    // A paused worker can return after a lease sweep. Only the original
+    // attempt may settle the hold, and nothing can reopen a terminal row.
+    const update = (change: (row: Payload) => void) => storage.transaction(() => {
+      const row = storage.get_operation(operation_id);
+      if (row && row.attempt_count === operation.attempt_count + 1 && row.thread_id === thread_id
+        && (!row.lease_owner || row.lease_owner === this.ctx.worker_owner) && !OPERATION_TERMINAL_STATUSES.has(row.status)) {
+        change(row);
+      }
+    });
     const finish = (status: string, error: string | null, text = "") => {
       const report: Payload = {};
       if (status === "completed" && text) {
@@ -338,46 +348,62 @@ export class OperationService extends OperationStatus {
           final_text: text, thread_id, turn_id, source: "pi_rpc", schema_hash: null, read_full_via: "codex_get_operation_status",
         });
       }
-      this.transition(operation_id, status, {
-        last_error: error ? redact_text(error, { max_chars: 500 }) : null, result_json: JSON.stringify(state),
-        completed_at: now_iso(), ...report,
+      update(() => {
+        const completed_at = now_iso();
+        this.transition(operation_id, status, {
+          last_error: error ? redact_text(error, { max_chars: 500 }) : null, result_json: JSON.stringify(state),
+          completed_at, ...report,
+        });
+        storage.update_operation_scheduling(operation_id, { queue_status: status, queued_reason: null, updated_at: completed_at });
+        storage.release_resource_locks_for_operation(operation_id);
       });
     };
+    let result;
     try {
-      storage.update_operation(operation_id, { status: "starting_turn", phase: "starting_turn", updated_at: now_iso() });
+      update(() => storage.update_operation(operation_id, { status: "starting_turn", phase: "starting_turn", updated_at: now_iso() }));
       const cwd = this.targets.registered_pi_project_path(project_id, operation.cwd);
-      const result = await pi_runner!.run({
+      result = await pi_runner!.run({
         session_id: thread_id.replace(/^pi:/, ""), operation_id, cwd, resume: operation.operation_type === "send_message",
         message: payload.message, timeout: payload.timeout_seconds ?? DEFAULT_TOOL_START_TIMEOUT_SECONDS,
         provider: payload.provider, model_id: payload.model_id, thinking_level: payload.thinking_level, signal,
         before_prompt: () => {
           if (config.bound_projects !== null) catalog.require_recorded_project(project_id, operation.cwd);
+          if (storage.get_operation(operation_id)?.lease_owner !== this.ctx.worker_owner) throw new Error("Pi lease lost before prompt.");
         },
         on_selection: selection => { state.prePromptSelection = selection; },
         on_accepted: disposition => {
           state.promptAcceptedAt = now_iso();
           state.promptDisposition = disposition;
-          this.transition(operation_id, "running", { turn_id, result_json: JSON.stringify(state) });
-          storage.update_operation_scheduling(operation_id, {
-            queue_status: "running", queued_reason: null, updated_at: state.promptAcceptedAt,
+          update(row => {
+            this.transition(operation_id, "running", {
+              turn_id, result_json: JSON.stringify(state), last_error: null,
+              execution_json: execution_json(row, { kind: "progress", method: "prompt" }, state.promptAcceptedAt),
+            });
+            storage.update_operation_scheduling(operation_id, {
+              queue_status: "running", queued_reason: null, updated_at: state.promptAcceptedAt,
+            });
           });
         },
         on_progress: text => {
           state.progress = { kind: "assistant_text", text, observedAt: now_iso() };
-          storage.update_operation(operation_id, { result_json: JSON.stringify(state), updated_at: state.progress.observedAt });
+          update(row => storage.update_operation(operation_id, {
+            result_json: JSON.stringify(state), updated_at: state.progress.observedAt,
+            execution_json: execution_json(row, { kind: "progress", method: "text_delta" }, state.progress.observedAt),
+          }));
         },
       });
-      if (result.settled) {
-        state.settledAt = now_iso();
-        state.sessionResult = session_result(result.result_source);
-      }
-      finish(result.status, result.error, result.text);
     } catch (error) {
       if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
         finish("failed", "Worker stopped during the Pi turn; it was not retried.");
       } else if (error instanceof Error && error.name === "TimeoutError") {
         finish("failed", "Pi RPC timed out; the prompt was not retried.");
       } else finish("failed", message(error));
+      return;
     }
+    if (result.settled) {
+      state.settledAt = now_iso();
+      state.sessionResult = session_result(result.result_source);
+    }
+    finish(result.status, result.error, result.text);
   }
 }

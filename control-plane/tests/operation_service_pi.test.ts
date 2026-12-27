@@ -90,6 +90,34 @@ it("keeps Pi leases through agent_end, resumes the same session across worker re
   expect(commands().filter(row => row.type === "prompt").map(row => row.message)).toEqual(["first", "second", "third"]);
 });
 
+it("does not replay after loss of ownership and accepts the original Pi settlement exactly once", async () => {
+  const { worker, storage, submit, status, wait, touch, connection, commands } = pi();
+  const id = submit("first", { client_request_id: "lost-owner" }).operationId;
+  worker.schedule_startable_operations();
+  const dispatched = worker.service.operation_tasks.get(id)!.promise;
+  await wait("agent-ended");
+  const seen = status(id).executionObservation;
+  expect(seen).toMatchObject({ state: "current", lastObservedAt: expect.any(String) });
+  storage.update_operation(id, { lease_expires_at: future_iso(-10) });
+  const peer = new CentralWorker(connection("worker"));
+  peer.schedule_startable_operations();
+  peer.cleanup_terminal_locks();
+  expect(submit("first", { client_request_id: "lost-owner" })).toMatchObject({
+    operationId: id, idempotent: true, phase: "recovery_pending", slotState: { claimed: true },
+    executionObservation: { reason: "worker_lease_expired", currentStatus: null, lastObservedAt: seen.lastObservedAt },
+  });
+  expect(storage.list_resource_locks({ operation_id: id })).toHaveLength(2);
+  touch("finish-first");
+  await dispatched;
+  const settled = status(id);
+  expect(settled).toMatchObject({ status: "completed", slotState: { claimed: false },
+    reconciliationState: { trustedTerminal: true }, finalReport: { text: expect.stringMatching(/:first$/) } });
+  expect(storage.list_resource_locks({ operation_id: id })).toEqual([]);
+  peer.schedule_startable_operations();
+  expect(status(id).completedAt).toBe(settled.completedAt);
+  expect(commands().filter(command => command.type === "prompt")).toHaveLength(1);
+});
+
 it("classifies settled output for each Pi turn independently of prior results, progress or caller budget", async () => {
   const { run, status, storage, connection } = pi();
   const first = await run("long result");
@@ -170,13 +198,16 @@ it("never retries a crashed Pi prompt or launches a remapped session", async () 
   const { worker, client, connection, submit, status, root, storage } = pi();
   const inline = connection("inline");
   for (const lease_expires_at of [null, future_iso(-60)]) {
-    const operation_id = submit("expired").operationId;
+    const operation_id = submit("expired " + lease_expires_at).operationId;
     storage.update_operation(operation_id, {
       phase: "running", status: "running", attempt_count: 1, lease_owner: "gone", lease_expires_at, turn_id: "pi:" + operation_id,
     });
     expect((await client.call("codex_get_operation_status", { operation_id })).status).toBe("running");
     expect(await inline.call("codex_get_operation_status", { operation_id })).toMatchObject({
-      status: "failed", attemptCount: 1, lastError: expect.stringContaining("prompt was not retried"),
+      status: "running", phase: "recovery_pending", attemptCount: 1, completedAt: null,
+      lastError: expect.stringContaining("prompt was not retried"), slotState: { claimed: true },
+      executionObservation: { state: "unknown", currentStatus: null, reason: "worker_lease_expired" },
+      reconciliationState: { trustedTerminal: false }, pollRecommended: true,
     });
   }
   const id = submit("wrong target").operationId;

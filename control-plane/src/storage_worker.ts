@@ -136,7 +136,13 @@ export function withWorkers<T extends StorageConstructor>(Base: T) {
     }
 
     cleanup_resource_locks({ now }: { now: string }): number {
-      return Number(this.execute_write_with_retry("DELETE FROM codex_resource_locks WHERE expires_at <= ?", [now]).changes);
+      // A long tool or an unreachable owner can outlive the lock TTL.
+      return Number(this.execute_write_with_retry(`
+        DELETE FROM codex_resource_locks WHERE expires_at <= ? AND NOT EXISTS (
+          SELECT 1 FROM codex_operations AS op WHERE op.operation_id = codex_resource_locks.operation_id
+          AND op.status IN ('starting_app_server','starting_thread','starting_turn','starting_review',
+            'running','first_message_received','waiting_for_user_input','waiting_for_approval')
+        )`, [now]).changes);
     }
 
     list_resource_locks({ operation_id, limit = 200 }: Limit & { operation_id?: string | null } = {}): Payload[] {

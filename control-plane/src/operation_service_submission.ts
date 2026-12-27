@@ -305,6 +305,13 @@ export function submit_task(ctx: ToolService, input: Payload): Payload {
       Object.assign(request, { chat_id, project_id, _resolved_thread_id: thread_id, _resolved_project_path: cwd,
         _dedup_metadata: metadata, original_operation_type: kind });
     }
+    // A follow-up may target an otherwise settled origin while its previous
+    // continuation still owns the session. Inline clients have no scheduler.
+    if (thread_id && operation_type === "send_message" && storage.get(`
+      SELECT 1 FROM codex_operations WHERE thread_id = ? AND (
+        phase = 'recovery_pending' OR (? AND request_json ->> 'runner' = 'pi_rpc'
+          AND status IN ('queued', 'starting_turn', 'running'))
+      ) LIMIT 1`, [thread_id, Number(is_pi && ctx.can_schedule_inline())])) throw busy(thread_id, "recovery_pending");
     Object.assign(request, {
       _skip_prompt_dedup: true, _prompt_submission_id: dedup?.promptSubmissionId ?? null,
       thread_mode, dedup_policy, allow_historical_continuation, _operation_id: operation_id,
