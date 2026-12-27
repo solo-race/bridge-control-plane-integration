@@ -6,7 +6,7 @@ import { writeSafeRunJson } from "../delegation/safe-artifact.js";
 import { findSecretValues, PRIVATE_KEY_MARKER } from "../policies/secret-patterns.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { isFileWriteError } from "../runtime/fs-helpers.js";
+import { hasFsErrorCode } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { matchesAnyPattern } from "../services/codex-task-policy.js";
 import { runGitBounded } from "../services/git-exec.js";
@@ -19,9 +19,10 @@ const MAX_PATCH_BYTES = 256 * 1024;
 const MAX_FILES = 100;
 
 function isArtifactWriteError(error: unknown): boolean {
+  // Unlike optional steering state, a receipt must surface storage faults such as EIO.
   return error instanceof RepoReaderError
     ? error.code === "AGENT_RUN_ARTIFACT_INVALID"
-    : isFileWriteError(error);
+    : hasFsErrorCode(error, "ENOENT", "EACCES", "EPERM", "EROFS", "ENOSPC", "EDQUOT");
 }
 
 function executionOutcome(operation: ControlPlaneOperation): RunnerExecution["outcome"] {
