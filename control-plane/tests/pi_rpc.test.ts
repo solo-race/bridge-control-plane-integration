@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PiRpcRunner, type PiRunOptions } from "../src/pi_rpc.js";
+import { windows_stdout_eof } from "./windows_stdout_fixture.js";
 
 let runner: PiRpcRunner, root: string, cwd: string;
 let count = 0;
@@ -97,8 +98,10 @@ it("does not release the slot on agent_end until settlement", async () => {
 });
 
 it("keeps a settlement delivered just before EOF but never sends another prompt on the disconnected session", async () => {
+  const close_stdout = windows_stdout_eof();
   await expect(run("exit after settlement")).resolves.toMatchObject({ status: "completed", settled: true });
   await wait("idle-pipe-closed");
+  await close_stdout?.();
   await expect(run("follow-up", { resume: true })).resolves.toMatchObject({
     status: "completed", text: expect.stringMatching(/:exit after settlement\|follow-up$/),
   });

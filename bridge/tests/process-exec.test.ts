@@ -49,13 +49,13 @@ describe("runProcessWithTail", () => {
     expect(getEventListeners(signal, "abort")).toHaveLength(0);
   });
 
-  test("stops a running process tree before rejecting with the cancellation reason", async ({ onTestFinished }) => {
+  test.for(windowsSignalSemantics ? ["abort", "timeout"] : ["abort"])("stops a running process tree on %s", async (cause, { onTestFinished }) => {
     const cwd = await mkdtemp(join(tmpdir(), "bridge-abort-"));
     const controller = new AbortController();
     const grandchild = [
       "const fs = require('node:fs');",
       "process.on('SIGTERM', () => { fs.writeFileSync('stopped', 'yes'); process.exit(0); });",
-      "fs.writeFileSync('ready', String(process.ppid));",
+      "fs.writeFileSync('ready', process.ppid + ':' + process.pid);",
       "setTimeout(() => process.exit(0), 5000);"
     ].join(" ");
     const parent = [
@@ -76,17 +76,25 @@ describe("runProcessWithTail", () => {
       await running.catch(() => {});
       await rm(cwd, { recursive: true, force: true });
     });
-    const pid = await vi.waitFor(async () => {
+    const [parentPid, grandchildPid] = await vi.waitFor(async () => {
       const value = await readFile(join(cwd, "ready"), "utf8");
-      expect(value).toMatch(/^\d+$/);
-      return Number(value);
+      expect(value).toMatch(/^\d+:\d+$/);
+      return value.split(":").map(Number);
     }, { timeout: 2_000 });
-    const reason = new Error("Request cancelled");
-    controller.abort(reason);
-    await expect(running).rejects.toBe(reason);
+    if (cause === "abort") {
+      const reason = new Error("Request cancelled");
+      controller.abort(reason);
+      await expect(running).rejects.toBe(reason);
+    } else {
+      await expect(running).resolves.toMatchObject({ timed_out: true, signal: "SIGKILL" });
+    }
     expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
-    expect(() => process.kill(pid, 0)).toThrow();
-    if (!windowsSignalSemantics) expect(await readFile(join(cwd, "stopped"), "utf8")).toBe("yes");
+    expect(() => process.kill(parentPid, 0)).toThrow();
+    if (windowsSignalSemantics) {
+      expect(() => process.kill(grandchildPid, 0)).toThrow();
+    } else {
+      expect(await readFile(join(cwd, "stopped"), "utf8")).toBe("yes");
+    }
   });
 
   test("returns spawn failures without waiting for the timeout", async () => {

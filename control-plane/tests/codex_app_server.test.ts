@@ -1,4 +1,5 @@
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,7 +28,8 @@ beforeEach(() => {
 afterEach(async () => {
   await client.stop();
   storage.close();
-  rmSync(root, { recursive: true, force: true });
+  // On Windows, the launcher can exit before its Node child releases the fixture cwd.
+  await rm(root, { recursive: true, force: true, maxRetries: process.platform === "win32" ? 5 : 0 });
 });
 
 function start_turn(prompt: string) {

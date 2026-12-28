@@ -35,6 +35,9 @@ export async function createGitRemoteFixture(sandbox: string) {
   const base = await commitFile(peer, "base");
   await git(sandbox, "clone", "--bare", "--no-hardlinks", peer, remote);
   await git(sandbox, "clone", "--no-hardlinks", remote, root);
+  // Both the fixture's Git commands and the service must see the same checkout
+  // bytes, even when Git for Windows enables core.autocrlf in its system config.
+  await writeFile(join(root, ".git", "info", "attributes"), "* text eol=lf\n");
   await setIdentity(root);
 
   async function advanceRemote(text = "upstream", branch = "main", path?: string) {

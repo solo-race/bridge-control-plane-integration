@@ -167,13 +167,15 @@ test("records actual paths on completed turns even when Pi produces no RESULT.js
   });
 });
 
-test.each(["stage", "chmod"] as const)("detects an unreported %s change to an already dirty path", async (change) => {
+test.each(["stage", "mode"] as const)("detects an unreported %s change to an already dirty path", async (change) => {
   const f = await fixture({ statusSequence: ["running", "completed"] });
   const path = "src/preexisting.ts";
   await expect(progressAdmittedRun(f.consumer(), target, {
     ...progressOptions(),
     onIdle: async () => {
       if (change === "stage") execFileSync("git", ["add", "--", path], { cwd: f.root });
+      // NTFS worktrees cannot represent the Unix executable bit, but Git's index can.
+      else if (process.platform === "win32") execFileSync("git", ["update-index", "--chmod=+x", "--", path], { cwd: f.root });
       else await chmod(join(f.root, path), 0o755);
       await writeV3Result(f.root, runId, { changed_files: [] });
     }

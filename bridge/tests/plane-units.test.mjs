@@ -23,7 +23,7 @@ describe("plane user units", () => {
       expect(unit).toContain("EnvironmentFile=/home/user/.config/plane/runtime.env");
       expect(unit).toContain("WorkingDirectory=/home/user/repo with spaces");
       expect(unit).toContain("Restart=on-failure");
-      expect(unit).toContain("ExecStartPre=");
+      expect(unit).toContain('ExecStartPre="/usr/bin/node" "/home/user/repo with spaces/scripts/plane.mjs" "check-runtime"');
       expect(unit).not.toContain("Requires=");
       expect(unit).not.toContain("PartOf=");
     }

@@ -3,7 +3,7 @@
 import { spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, lstatSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, posix, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath, URL } from "node:url";
 
@@ -45,7 +45,7 @@ function execCommand(command, ...args) {
 // vector. Surrounding quotes would be treated as part of the path.
 function unitPath(value) {
   if (/[\r\n\0]/.test(value)) throw new Error("Invalid newline in service configuration.");
-  if (!isAbsolute(value) || value !== value.trimEnd() || value.endsWith("\\")) {
+  if (!posix.isAbsolute(value) || value !== value.trimEnd() || value.endsWith("\\")) {
     throw new Error("Invalid absolute service path.");
   }
   return value.replaceAll("%", "%%");
@@ -65,7 +65,7 @@ export function renderPlaneUnits({ root, node, worker, config, envFile, path, un
     "WorkingDirectory=" + unitPath(root),
     "Environment=" + quote("PATH=" + path),
     "EnvironmentFile=" + unitPath(envFile),
-    "ExecStartPre=" + execCommand(node, join(root, "scripts/plane.mjs"), "check-runtime"),
+    "ExecStartPre=" + execCommand(node, posix.join(root, "scripts/plane.mjs"), "check-runtime"),
     "Restart=on-failure",
     "RestartSec=5",
     "TimeoutStopSec=30",
@@ -78,7 +78,7 @@ export function renderPlaneUnits({ root, node, worker, config, envFile, path, un
     [workerUnit]: header + "Description=Codex control-plane worker" + limits + "\n" + common + "\nKillSignal=SIGINT\nExecStart="
       + execCommand("/usr/bin/env", ...workspace, "CODEX_MCP_EXECUTION_MODE=worker", ...workerCommand) + install,
     [runnerUnit]: header + "Description=GPT Repo delegation runner\nAfter=" + workerUnit + limits + "\n" + common
-      + "\nExecStart=" + execCommand(...(unified ? ["/usr/bin/env", ...workspace] : []), node, join(root, "dist/runner/main.js"), "--config", config) + install
+      + "\nExecStart=" + execCommand(...(unified ? ["/usr/bin/env", ...workspace] : []), node, posix.join(root, "dist/runner/main.js"), "--config", config) + install
   };
 }
 

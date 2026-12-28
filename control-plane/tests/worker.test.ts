@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { future_iso, now_iso, type Payload } from "../src/common.js";
 import { ServerConfig } from "../src/config.js";
@@ -340,17 +341,17 @@ it("keeps a live writer's scope exclusive after its lock TTL or a worker upgrade
 });
 
 it("compares write-lock owners by exact project identity, including a missing project ID", () => {
-  const { worker, add, storage } = setup();
+  const { worker, add, storage, project, root } = setup();
   const write = { sandbox: "workspace-write" };
   const broad = add("broad", { project_id: "repo:a" }, write);
   storage.replace_resource_locks_for_operation({ operation_id: "broad", locks: worker.can_start_operation(broad).locks });
   expect(worker.can_start_operation(add("other", { project_id: "repo" }, write)).allowed).toBe(true);
   expect(worker.can_start_operation(add("other-file", { project_id: "repo" }, write, ["file"])).allowed).toBe(true);
-  const fields = { project_id: null, cwd: "/work/repo" };
+  const fields = { project_id: null, cwd: project };
   const scoped = add("file", fields, write, ["one"]);
   storage.replace_resource_locks_for_operation({ operation_id: "file", locks: worker.can_start_operation(scoped).locks });
   expect(worker.can_start_operation(add("same", fields, write)).reason).toBe("resource_lock_conflict");
-  expect(worker.can_start_operation(add("different", { ...fields, cwd: "/work/other" }, write)).allowed).toBe(true);
+  expect(worker.can_start_operation(add("different", { ...fields, cwd: join(root, "other") }, write)).allowed).toBe(true);
 });
 
 it("blocks Pi writes across all resource hints without matching unrelated colon-prefixed project IDs", () => {

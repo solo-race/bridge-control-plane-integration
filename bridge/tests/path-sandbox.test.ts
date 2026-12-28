@@ -1,9 +1,10 @@
-import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { mkdtemp } from "node:fs/promises";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { PathSandbox } from "../src/services/path-sandbox.js";
+
+vi.mock("node:fs/promises", { spy: true });
 
 describe("PathSandbox", () => {
   test("rejects absolute model-supplied paths", async () => {
@@ -54,13 +55,23 @@ describe("PathSandbox", () => {
     expect(result).toEqual({ kind: "nested_repo", path: "vendor/lib" });
   });
 
-  test("does not mistake filesystem errors for an absent .git marker", async () => {
+  test("does not mistake filesystem errors for an absent .git marker", async ({ onTestFinished }) => {
     const root = await mkdtemp(join(tmpdir(), "repo-reader-"));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
     await writeFile(join(root, "file.txt"), "");
-    await symlink("loop", join(root, "loop"), "dir");
     const sandbox = new PathSandbox(root);
 
     await expect(sandbox.classifyBoundary("file.txt")).resolves.toEqual({ kind: "normal", path: "file.txt" });
-    await expect(sandbox.classifyBoundary("loop")).rejects.toMatchObject({ code: "ELOOP" });
+    if (process.platform !== "win32") {
+      await symlink("loop", join(root, "loop"), "dir");
+      await expect(sandbox.classifyBoundary("loop")).rejects.toMatchObject({ code: "ELOOP" });
+    } else {
+      // Windows does not reliably expose a symlink loop as ELOOP. Inject the
+      // filesystem error so the same error-propagation contract is tested.
+      const error = Object.assign(new Error("symlink loop"), { code: "ELOOP" });
+      vi.mocked(lstat).mockRejectedValueOnce(error);
+      await expect(sandbox.classifyBoundary("loop")).rejects.toBe(error);
+      expect(lstat).toHaveBeenCalledWith(join(root, "loop", ".git"));
+    }
   });
 });

@@ -8,6 +8,7 @@ import { operation_request_from_row } from "../src/operation_payloads.js";
 import { ToolService } from "../src/tools.js";
 import { CentralWorker } from "../src/worker.js";
 import { fixture_executable, service_fixture } from "./service_fixture.js";
+import { windows_stdout_eof } from "./windows_stdout_fixture.js";
 
 function pi() {
   const { root, config } = service_fixture({ execution_mode: "client" });
@@ -384,11 +385,16 @@ it.skipIf(process.platform === "win32")("observes Pi SIGKILL before an inherited
 
 it("retains Pi claims after stdout EOF until actual exit, including unacknowledged prompts", async () => {
   const { worker, status, submit, wait, touch, storage, run } = pi();
+  const close_stdout = windows_stdout_eof();
   const id = submit("close pipe").operationId;
   worker.schedule_startable_operations();
   const task = worker.service.operation_tasks.get(id)!.promise;
-  await wait("pipe-closed");
   try {
+    await wait("pipe-closed");
+    if (close_stdout) {
+      await vi.waitFor(() => expect(status(id).executionObservation).toMatchObject({ method: "text_delta" }));
+      await close_stdout();
+    }
     await vi.waitFor(() => expect(status(id)).toMatchObject({
       status: "running", phase: "recovery_pending", slotState: { claimed: true }, pollRecommended: true,
       executionObservation: { state: "unknown", currentStatus: null, reason: "pi_ipc_closed",

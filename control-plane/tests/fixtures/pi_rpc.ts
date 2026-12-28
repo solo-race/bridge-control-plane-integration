@@ -132,8 +132,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     respond({ disposition: "started" });
     if (message === "truncated settlement") {
-      process.stdout.end('{"type":"agent_settled","aborted":');
-      break;
+      await new Promise<void>(resolve => process.stdout.end('{"type":"agent_settled","aborted":', resolve));
+      process.exit(0);
     }
     if (message === "invalid") {
       process.stdout.write("not JSON\n");

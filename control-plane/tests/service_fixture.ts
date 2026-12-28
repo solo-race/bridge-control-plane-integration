@@ -1,4 +1,5 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { onTestFinished } from "vitest";
@@ -32,7 +33,8 @@ export function service_fixture(options: ConstructorParameters<typeof ServerConf
   const service = new ToolService(config);
   onTestFinished(async () => {
     await service.close();
-    rmSync(root, { recursive: true, force: true });
+    // A Windows fixture child can hold its cwd briefly after the .cmd launcher exits.
+    await rm(root, { recursive: true, force: true, maxRetries: process.platform === "win32" ? 5 : 0 });
   });
   return { service, config, storage: service.storage, root, project, project_id: project_id_for_path(project) };
 }
