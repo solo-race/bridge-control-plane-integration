@@ -12,7 +12,7 @@ import { operation_consumes_turn_slot, operation_is_write_turn, operation_thread
 import { configure_logging, get_logger } from "./logging_utils.js";
 import { operation_request_from_row } from "./operation_payloads.js";
 import { ACTIVE_QUEUE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES } from "./statuses.js";
-import { apply_plan_mode_runtime_policy, OPERATION_LEASE_TTL_SECONDS, sandbox_value_from_policy } from "./tool_inputs.js";
+import { apply_operation_policy, OPERATION_LEASE_TTL_SECONDS } from "./tool_inputs.js";
 import { WORKER_COMMAND_TOOLS } from "./tool_schemas.js";
 import { ToolService } from "./tools.js";
 import { active_turn_operations, command_signal } from "./worker_service.js";
@@ -350,12 +350,7 @@ export class CentralWorker {
     if (threadId && active.filter(row => operation_thread_id(row, json_loads_dict(row.request_json)) === threadId).length
         >= config.max_active_turns_per_thread) return deny("thread_slot_limit");
 
-    // Inherited submissions have no stored sandbox. During recovery, plan
-    // locks for the policy this worker will actually apply at turn start.
-    if (!config.inherit_permissions && request.runner !== "pi_rpc") {
-      request.sandbox ||= sandbox_value_from_policy(config.default_sandbox_policy);
-      apply_plan_mode_runtime_policy(request, { config });
-    }
+    apply_operation_policy(request, config);
     const locks = this.locks_for_operation(operation, request, scheduling);
     const existing = storage.list_resource_locks({ limit: -1 }).filter(row => row.operation_id !== operation.operation_id);
     const writing = locks.some(lock => lock.lock_key.endsWith(":write"));

@@ -331,6 +331,17 @@ export function plan_mode_runtime_policy(args: Payload, { config }: { config: Se
   };
 }
 
+// Both submission and lock admission resolve missing permissions against
+// their own configuration; an inherited submission may have neither field.
+export function apply_operation_policy(args: Payload, config: ServerConfig): void {
+  if (args.runner === "pi_rpc") return;
+  if (!config.inherit_permissions) {
+    if (args.approval_policy == null || args.approval_policy === "") args.approval_policy = config.default_approval_policy;
+    if (args.sandbox == null || args.sandbox === "") args.sandbox = sandbox_value_from_policy(config.default_sandbox_policy);
+  }
+  apply_plan_mode_runtime_policy(args, { config });
+}
+
 export function apply_plan_mode_runtime_policy(args: Payload, { config }: { config: ServerConfig }): Payload | null {
   if (optional_string(args.collaboration_mode) !== "plan") return null;
   const state = plan_mode_runtime_policy(args, { config });

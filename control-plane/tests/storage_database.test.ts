@@ -39,6 +39,26 @@ it("does not provision retired tables or remove data from older databases", () =
   expect(storage.get("SELECT * FROM messages")).toEqual({ text: "legacy" });
 });
 
+it("indexes the latest snapshot by type and time on fresh and legacy databases", () => {
+  const latest = () => storage.all(
+    "EXPLAIN QUERY PLAN SELECT * FROM codex_status_snapshots WHERE snapshot_type = ? ORDER BY created_at DESC LIMIT 1",
+    ["worker"],
+  ).map(row => row.detail).join(" ");
+  expect(latest()).toContain("idx_codex_status_snapshots_latest");
+  expect(latest()).not.toContain("TEMP B-TREE");
+  storage.connection.exec(`
+    DROP INDEX idx_codex_status_snapshots_latest;
+    CREATE INDEX idx_codex_status_snapshots_type ON codex_status_snapshots(snapshot_type, scope_id, created_at);
+    INSERT INTO codex_status_snapshots(snapshot_key, snapshot_type, scope_id, payload_json, created_at)
+    VALUES ('older', 'worker', 'z', '{}', '1'), ('newer', 'worker', 'a', '{}', '2');
+  `);
+  storage.close();
+  expect(storage.get_latest_status_snapshot("worker")).toMatchObject({ snapshot_key: "newer", scope_id: "a" });
+  expect(latest()).toContain("idx_codex_status_snapshots_latest");
+  expect(latest()).not.toContain("TEMP B-TREE");
+  expect(storage.get("SELECT 1 FROM sqlite_schema WHERE name = 'idx_codex_status_snapshots_type'")).toBeNull();
+});
+
 it("migrates legacy columns, indices and transcript output exactly once", () => {
   storage.connection.exec(`
     ALTER TABLE tracked_turns DROP COLUMN result_source;

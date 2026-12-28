@@ -153,7 +153,7 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
     }: WorkerConfig & Limit & { now: string; pi_enabled?: boolean }): Payload[] {
       const check = !allow_cross_config_recovery && worker_config_fingerprint;
       const scope = [
-        check ? "AND (submitter_config_fingerprint IS NULL OR submitter_config_fingerprint = ?)" : "",
+        check ? compatible : "",
         pi_enabled ? "" : "AND (request_json ->> 'runner') IS NOT 'pi_rpc'",
       ].join(" ");
       const params = check ? [worker_config_fingerprint] : [];

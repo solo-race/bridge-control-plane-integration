@@ -691,14 +691,16 @@ ON codex_worker_commands(status, updated_at);
 CREATE TABLE IF NOT EXISTS codex_status_snapshots(
   snapshot_key TEXT PRIMARY KEY,
   snapshot_type TEXT NOT NULL,
-  scope_id TEXT,
+  scope_id TEXT, -- Legacy workers still reference this nullable column.
   payload_json TEXT NOT NULL,
   created_at TEXT NOT NULL,
   expires_at TEXT
 );
 
-CREATE INDEX IF NOT EXISTS idx_codex_status_snapshots_type
-ON codex_status_snapshots(snapshot_type, scope_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_codex_status_snapshots_latest
+ON codex_status_snapshots(snapshot_type, created_at);
+
+DROP INDEX IF EXISTS idx_codex_status_snapshots_type;
 `;
 
 export function initialize_schema(db: DatabaseSync): void {

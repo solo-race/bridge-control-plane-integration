@@ -422,14 +422,19 @@ it.each([
   ["readOnly", "default", false],
 ] as const)("uses the recovering worker's %s policy for %s requests without a sandbox", (type, mode, writes) => {
   const { submit, storage, makeWorker } = setup({ inherit_permissions: true });
-  const peer = makeWorker({ inherit_permissions: false, default_sandbox_policy: { type } });
+  const peer = makeWorker({ inherit_permissions: false, default_sandbox_policy: { type }, default_approval_policy: "untrusted" });
+  const planned = vi.spyOn(peer, "locks_for_operation");
   const first = submit("active writer", { resource_keys: ["one"] });
   storage.update_operation_scheduling(first, { queue_status: "scheduled", queued_reason: null, updated_at: now_iso() });
   for (const [key, reason] of [["one", "resource_lock_conflict"], ["two", "write_project_slot_limit"]]) {
     const id = submit("queued " + key, { resource_keys: [key], collaboration_mode: mode });
     const operation = storage.get_operation(id)!;
     expect(JSON.parse(operation.request_json)).not.toHaveProperty("sandbox");
+    planned.mockClear();
     expect(peer.can_start_operation(operation).reason).toBe(writes ? reason : null);
+    expect(planned.mock.calls[0][1]).toMatchObject({
+      sandbox: writes ? "workspace-write" : "read-only", approval_policy: "untrusted",
+    });
   }
 });
 

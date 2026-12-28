@@ -8,8 +8,7 @@ import { operation_client_request_id, operation_request_payload } from "./operat
 import { dedup_metadata_for_result } from "./operation_service_prompts.js";
 import { is_sqlite_busy, retry } from "./storage_database.js";
 import {
-  apply_plan_mode_runtime_policy, DEFAULT_TOOL_START_TIMEOUT_SECONDS, PI_SELECTION_FIELDS, PI_THINKING_LEVELS,
-  sandbox_value_from_policy, validate_output_schema,
+  apply_operation_policy, DEFAULT_TOOL_START_TIMEOUT_SECONDS, PI_SELECTION_FIELDS, PI_THINKING_LEVELS, validate_output_schema,
 } from "./tool_inputs.js";
 import type { ToolService } from "./tools.js";
 
@@ -249,13 +248,7 @@ export function submit_task(ctx: ToolService, input: Payload): Payload {
   const [schema, schema_state] = validate_output_schema(args.output_schema);
   const operation_id = randomUUID(), now = now_iso();
   const actual: Payload = { ...args, model, reasoning_effort };
-  if (!is_pi) {
-    if (!config.inherit_permissions) {
-      if (actual.approval_policy == null || actual.approval_policy === "") actual.approval_policy = config.default_approval_policy;
-      if (actual.sandbox == null || actual.sandbox === "") actual.sandbox = sandbox_value_from_policy(config.default_sandbox_policy);
-    }
-    apply_plan_mode_runtime_policy(actual, { config });
-  }
+  apply_operation_policy(actual, config);
   const { project_id, cwd, workflow, ...initial } = resolve_target(ctx, actual, operation_id, kind);
   const [items, item_state] = prompts.normalize_turn_input_items(message || "", args.input_items, cwd || "");
   let basis = String(args._prompt_dedup_basis || prompts.prompt_dedup_basis(kind, message || "", workflow));

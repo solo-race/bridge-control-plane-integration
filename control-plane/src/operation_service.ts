@@ -122,7 +122,6 @@ export class OperationService extends OperationStatus {
       }
     }, OPERATION_HEARTBEAT_SECONDS * 1000);
     try {
-      if (is_pi && !this.ctx.pi_runner) return;
       if (!is_pi && has_turn_receipt(operation)) {
         this.transition(operation_id, "running", { next_attempt_at: null });
         return;

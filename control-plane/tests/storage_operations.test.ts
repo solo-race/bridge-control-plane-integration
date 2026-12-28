@@ -71,6 +71,20 @@ it("guards lease claims, heartbeats and releases across processes sharing a data
   }
 });
 
+it("uses one fingerprint rule for listing, claiming and expiring legacy operations", () => {
+  const options = { worker_config_fingerprint: "A", now, lease_owner: "worker", lease_expires_at: later };
+  for (const [id, fingerprint] of [["legacy", ""], ["other", "B"]]) {
+    db.create_operation({ ...op(id), submitter_config_fingerprint: fingerprint });
+    db.create_operation({ ...op(id + "-spent"), submitter_config_fingerprint: fingerprint, attempt_count: 3 });
+  }
+  expect(db.list_startable_operations(options).map(row => row.operation_id)).toEqual(["legacy"]);
+  expect(db.acquire_operation_lease("legacy", options)).toMatchObject({ worker_config_fingerprint: "A" });
+  expect(db.acquire_operation_lease("other", options)).toBeNull();
+  expect(db.get_operation("legacy-spent")?.status).toBe("failed");
+  expect(db.get_operation("other-spent")?.status).toBe("queued");
+  expect(db.mark_operation_failed_if_attempts_exhausted("other-spent", { ...options, updated_at: now, message: "failed" })).toBe(false);
+});
+
 it("enforces attempt limits, delayed eligibility, cancellation and prompt status atomically", () => {
   db.create_operation({ ...op("one"), max_attempts: 1, next_attempt_at: later, thread_id: "th", workflow_id: "wf" });
   db.create_prompt_submission(prompt("one"));
