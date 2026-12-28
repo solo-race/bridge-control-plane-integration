@@ -24,6 +24,7 @@ import {
   assertDisjointDeletionPaths,
   assertExistingParentWithinRoot,
   assertUntrackedForDeletion,
+  caseInsensitiveDeletion,
   gitOperationEnv,
   samePathSet
 } from "./git-operation-safety.js";
@@ -382,7 +383,7 @@ export class GitOperationsService {
     const normalized = await this.validateExplicitPaths(paths, { scanEnvTemplateContent: false });
     const discarded: Array<{ path: string; type: "file" | "directory" }> = [];
     for (const path of normalized) {
-      const name = process.platform === "win32" ? path.toLowerCase() : path;
+      const name = caseInsensitiveDeletion ? path.toLowerCase() : path;
       if (isGeneratedPath(name) || isDependencyPath(name)) {
         throw new RepoReaderError("DISCARD_PATH_NOT_ALLOWED", `Discard path is generated, cached, or dependency-owned: ${path}`);
       }

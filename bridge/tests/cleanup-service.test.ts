@@ -3,7 +3,7 @@ import { access, mkdir, mkdtemp, readFile, rename, symlink, writeFile } from "no
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { CleanupService } from "../src/services/cleanup-service.js";
 import { OperationsPolicy, type OperationsPolicyConfig } from "../src/services/operations-policy.js";
 
@@ -34,7 +34,7 @@ describe("CleanupService", () => {
     const service = createService(root);
     const dir = ".chatgpt/tool-tests";
     const file = dir + "/result.txt";
-    const alias = process.platform === "win32" ? dir + "/RESULT.TXT" : dir + "/./result.txt";
+    const alias = process.platform === "win32" || process.platform === "darwin" ? dir + "/RESULT.TXT" : dir + "/./result.txt";
     for (const paths of [[file, alias], [dir, file], [file, dir + "/"]]) {
       await expect(service.cleanup({ paths, dry_run })).rejects.toMatchObject({ code: "CLEANUP_UNSAFE_PATH" });
       await expect(readFile(join(root, file), "utf8")).resolves.toBe("temporary\n");
@@ -129,6 +129,21 @@ describe("CleanupService", () => {
       paths: [".chatgpt/audits/tracked.md"]
     })).rejects.toMatchObject({ code: "CLEANUP_TRACKED_PATH" });
     await expect(readFile(join(fixture.root, ".chatgpt", "audits", "tracked.md"), "utf8")).resolves.toBe("tracked\n");
+  });
+
+  test("deletion checks honor Git's user configuration without inheriting Git overrides", async ({ onTestFinished }) => {
+    const { root } = await createGitCleanupFixture();
+    const home = await mkdtemp(join(tmpdir(), "cleanup-git-home-"));
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("XDG_CONFIG_HOME", home);
+    vi.stubEnv("GIT_INDEX_FILE", join(home, "empty-index"));
+    const service = createService(root);
+    const path = ".chatgpt/audits/tracked.md";
+    await expect(service.cleanup({ paths: [path], dry_run: true })).rejects.toMatchObject({ code: "CLEANUP_TRACKED_PATH" });
+    await writeFile(join(home, ".gitconfig"), "[invalid section\n");
+    await expect(service.cleanup({ paths: [path] })).rejects.toMatchObject({ code: "GIT_ERROR" });
+    await expect(readFile(join(root, path), "utf8")).resolves.toBe("tracked\n");
   });
 
   test.runIf(process.platform === "win32")("cannot delete a tracked path using different casing", async () => {

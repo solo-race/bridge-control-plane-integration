@@ -455,7 +455,7 @@ Generated artifacts can be removed through review-provided `cleanup_paths`; clea
 
 Safe untracked source, test, or documentation files can be discarded through review-provided `discard_paths` when an experiment should be abandoned instead of committed. Discard is explicit path-only and refuses tracked files, secret candidates, generated/cache/dependency paths, symlinks, and non-regular files.
 
-List each deletion target only once, never alongside its parent directory. Cleanup and discard targets must also be disjoint from `unstage_paths`: unstaging can make an untracked target tracked again. Overlapping targets are rejected before any mutation, including case aliases on Windows.
+List each deletion target only once, never alongside its parent directory. Cleanup and discard targets must also be disjoint from `unstage_paths`: unstaging can make an untracked target tracked again. Overlapping targets are rejected before any mutation. On Windows and macOS this includes case aliases, even on case-sensitive volumes.
 
 Cleanup and discard stop if Git cannot verify the owning worktree or index. Neither follows symlinked parents or directory junctions. On Windows, use canonical repository paths: alternate data streams, device names, and trailing spaces or dots are rejected. Changing the spelling or case of a tracked file does not make it safe to delete.
 

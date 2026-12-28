@@ -6,6 +6,10 @@ import { runGitBounded } from "./git-exec.js";
 import { normalizeRepoPath } from "./ignore-engine.js";
 import { assertRealPathWithinRoot, checkParents } from "./path-sandbox.js";
 
+// Default macOS and Windows volumes can resolve different spellings to one
+// target. Err on the side of refusing ambiguous deletions on either host.
+export const caseInsensitiveDeletion = process.platform === "win32" || process.platform === "darwin";
+
 export function gitOperationEnv(): NodeJS.ProcessEnv {
   return {
     PATH: process.env.PATH ?? "",
@@ -41,7 +45,7 @@ export function assertDisjointDeletionPaths(
   // A trailing separator makes directory prefixes match whole components only.
   const pathKey = (path: string) => {
     const key = posix.normalize(normalizeRepoPath(path) + "/");
-    return process.platform === "win32" ? key.toLowerCase() : key;
+    return caseInsensitiveDeletion ? key.toLowerCase().normalize() : key;
   };
   // Unstaging can re-track a path that passed the deletion preview.
   const occupied = unstagePaths.map(pathKey);
@@ -92,7 +96,7 @@ async function nearestGitRoot(root: string): Promise<string | undefined> {
 export async function assertUntrackedForDeletion(directory: string, repoPath: string, action: "cleanup" | "discard"): Promise<void> {
   // Git checks lexical paths; rm follows parent directory aliases.
   await checkParents(directory, repoPath, "existing");
-  let pathspec = repoPath;
+  let target = repoPath;
   if (process.platform === "win32") {
     // ls-files remains case-sensitive even with core.ignorecase=true. Use
     // the long name on disk, rejecting short names and other aliases.
@@ -101,13 +105,15 @@ export async function assertUntrackedForDeletion(directory: string, repoPath: st
     if (relative(absolute, actual) !== "") {
       throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "Use the canonical path for deletion.");
     }
-    pathspec = ":(icase,literal)" + normalizeRepoPath(relative(directory, actual));
+    target = normalizeRepoPath(relative(directory, actual));
   }
   const expectedRoot = await nearestGitRoot(directory);
+  const env = gitOperationEnv();
   let discovery;
   try {
     discovery = await runGitBounded({
       root: directory,
+      env,
       args: ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "index", "--revs-only", "HEAD"],
       max_stdout_bytes: 64 * 1024
     });
@@ -129,7 +135,8 @@ export async function assertUntrackedForDeletion(directory: string, repoPath: st
   }
   const result = await runGitBounded({
     root: directory,
-    args: ["ls-files", "-z", "--", pathspec],
+    env,
+    args: ["ls-files", "-z", "--", caseInsensitiveDeletion ? ":(icase,literal)" + target : target],
     max_stdout_bytes: 128 * 1024
   });
   if (result.stderr) {
