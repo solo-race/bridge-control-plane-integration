@@ -5,6 +5,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+. (Join-Path $PSScriptRoot 'mcp-process.ps1')
 $config = & (Join-Path $PSScriptRoot 'mcp.config.ps1')
 
 $runtimeDir = $config.RuntimeDirectory
@@ -33,17 +34,17 @@ $env:PORT = [string]$config.Port
 
 New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
 
-# Remove obsolete PID files; prevent starting multiple sessions
-if (Test-Path $pidFile) {
-    $oldPid = [int](Get-Content $pidFile | Select-Object -First 1)
-    $oldProcess = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
-
+# Only a verified MCP process should block startup.
+$oldRecord = Read-McpPidRecord $pidFile
+if ($null -ne $oldRecord) {
+    $oldProcess = Get-McpProcess $pidFile $oldRecord $config
     if ($oldProcess) {
-        Write-Host "MCP is already running. PID=$oldPid"
+        Write-Host "MCP is already running. PID=$($oldProcess.Id)"
         exit 0
     }
 
-    Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
+    Write-Host 'Removing stale MCP PID record.'
+    Remove-McpPidRecord $pidFile $oldRecord
 }
 
 Write-Host "Starting MCP..."
@@ -61,7 +62,9 @@ $process = Start-Process `
     -WindowStyle Hidden `
     -PassThru
 
-Set-Content -Path $pidFile -Value $process.Id -Encoding ASCII
+# Keep the PID on the first line and bind it to this process instance.
+$record = "$($process.Id)`r`n$($process.StartTime.ToUniversalTime().Ticks)`r`n"
+[IO.File]::WriteAllText($pidFile, $record)
 
 Write-Host "MCP started. PID=$($process.Id)"
 
@@ -74,7 +77,7 @@ $process.WaitForExit()
 
 $exitCode = $process.ExitCode
 
-Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
+Remove-McpPidRecord $pidFile $record
 
 Write-Host "MCP exited. ExitCode=$exitCode"
 

@@ -1,16 +1,26 @@
 [CmdletBinding()]
 param()
 
+. (Join-Path $PSScriptRoot 'mcp-process.ps1')
 $config = & (Join-Path $PSScriptRoot 'mcp.config.ps1')
 
 $pidFile = Join-Path $config.RuntimeDirectory 'mcp.pid'
 
-$mcpPid = $null
 $mcpProcess = $null
+$processStatus = 'Stopped'
 
-if (Test-Path $pidFile) {
-    $mcpPid = [int](Get-Content $pidFile | Select-Object -First 1)
-    $mcpProcess = Get-Process -Id $mcpPid -ErrorAction SilentlyContinue
+try {
+    $record = Read-McpPidRecord $pidFile
+    if ($null -ne $record) {
+        $mcpProcess = Get-McpProcess $pidFile $record $config
+        if ($mcpProcess) {
+            $processStatus = 'Running'
+        }
+    }
+}
+catch {
+    $processStatus = 'Unknown'
+    Write-Warning $_.Exception.Message
 }
 
 $portConnection = Get-NetTCPConnection `
@@ -27,8 +37,8 @@ $task = Get-ScheduledTask `
     -ErrorAction SilentlyContinue
 
 [PSCustomObject]@{
-    MCP_Process       = if ($mcpProcess) { 'Running' } else { 'Stopped' }
-    MCP_PID           = if ($mcpProcess) { $mcpPid } else { '-' }
+    MCP_Process       = $processStatus
+    MCP_PID           = if ($mcpProcess) { $mcpProcess.Id } else { '-' }
     MCP_Port          = $config.Port
     Port_Listening    = [bool]$portConnection
     MCP_Endpoint      = $config.Endpoint
