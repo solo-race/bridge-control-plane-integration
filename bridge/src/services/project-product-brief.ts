@@ -2,6 +2,7 @@ import {
   ProjectProductBriefSchema,
   type ProjectProductBrief
 } from "../contracts/project-product-brief.contract.js";
+import type { DelegationCheckpoint } from "../contracts/delegation-drift.contract.js";
 import type { ProductContractLoadResult } from "../contracts/product-contract.contract.js";
 
 const REQUIRED_PRODUCT_CONTRACT_SECTIONS = [
@@ -15,7 +16,7 @@ const REQUIRED_PRODUCT_CONTRACT_SECTIONS = [
   "governance"
 ] as const;
 
-export function projectProductBrief(result: ProductContractLoadResult): ProjectProductBrief {
+export function projectProductBrief(result: ProductContractLoadResult, checkpoint: DelegationCheckpoint): ProjectProductBrief {
   if (result.status === "configured") {
     return ProjectProductBriefSchema.parse({
       status: "configured",
@@ -24,12 +25,7 @@ export function projectProductBrief(result: ProductContractLoadResult): ProjectP
       contract_sha256: result.contract_sha256,
       product: result.contract.product,
       governance: result.contract.governance,
-      delegation_checkpoint: {
-        status: "no_history",
-        governance_mode: result.contract.governance.mode,
-        threshold_root_runs: result.contract.governance.checkpoint_every_root_runs,
-        root_runs_since_last_product_checkpoint: 0
-      },
+      delegation_checkpoint: checkpoint,
       primary_users: result.contract.primary_users,
       jobs_to_be_done: result.contract.jobs_to_be_done,
       product_boundaries: {

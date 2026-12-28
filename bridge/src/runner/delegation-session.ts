@@ -1,4 +1,5 @@
 import { hostname } from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import {
   TERMINAL_RUNNER_STATUSES,
   type AgentRunnerControlPlaneState,
@@ -7,8 +8,8 @@ import {
 import { DelegationAttemptStore } from "../delegation/attempt-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
-import { RunnerLockStore, type RunnerLockOwnership } from "../delegation/runner-lock-store.js";
-import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
+import { accrueAttemptRuntime, attemptRuntimeChargeMs, CHARGEABLE_RUNTIME_STATUSES } from "../delegation/runtime-accounting.js";
+import { isRunnerLockLost, lockActive, RunnerLockStore, type RunnerLockOwnership } from "../delegation/runner-lock-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import type { RootRegistry } from "../services/root-registry.js";
 import { AgentRunRuntimeReader } from "../services/agent-run-runtime-reader.js";
@@ -19,18 +20,15 @@ import {
   statusBindingMismatch,
   type OperationBinding
 } from "./delegation-binding.js";
-import type { ControlPlaneOperation } from "./control-plane-contracts.js";
+import { controlPlaneObservation, type ControlPlaneOperation } from "./control-plane-contracts.js";
 import type {
   DelegationRunSelectionInput,
+  DelegationV3RunRecord,
   EligibleDelegationRun,
   DelegationConsumerControlPlaneOptions,
   DelegationConsumerOptions
 } from "./delegation-consumer-types.js";
 import { readBoundOperation, controlPlaneOperationIdentityInvalid } from "./delegation-observation.js";
-
-type DelegationV3RunRecord = DelegationRunRecord & {
-  manifest: DelegationRunManifestV3;
-};
 
 export type SubmittedOperationBinding = OperationBinding & {
   completionRecorded: boolean;
@@ -63,13 +61,11 @@ export class ConsumerSession {
    */
   async selectOwnedForSingleRun(input: DelegationRunSelectionInput): Promise<EligibleDelegationRun> {
     const selected = await this.selectStatic(input);
-    const hadLease = this.hasOwnedLease(selected);
-    let acquiredLease = false;
+    const acquiredLease = await this.ensureRecoveryLease(selected);
     try {
-      acquiredLease = await this.ensureRecoveryLease(selected);
       return await this.readSelectedStatus(selected, true);
     } catch (error) {
-      if (acquiredLease && !hadLease) await this.releaseLeaseQuietly(selected);
+      if (acquiredLease) await this.releaseLeaseQuietly(selected);
       throw error;
     }
   }
@@ -105,16 +101,13 @@ export class ConsumerSession {
   }
 
   async ensureRecoveryLease(selected: EligibleDelegationRun): Promise<boolean> {
-    const key = ownershipKey(selected.repoId, selected.runId);
-    const existing = this.ownedRunLeases.get(key);
-    const store = new RunnerLockStore(selected.root);
-    if (existing !== undefined) {
+    if (this.hasOwnedLease(selected)) {
       await this.refreshOwnedLease(selected);
       return false;
     }
 
     const lockHostname = hostname();
-    const lease = await store.acquire({
+    const lease = await new RunnerLockStore(selected.root).acquire({
       repo_id: selected.repoId,
       run_id: selected.runId,
       owner_id: `gpt-repo-runner:${process.pid}:${lockHostname}`.slice(0, 128),
@@ -206,8 +199,8 @@ export class ConsumerSession {
   }
 
   /** The budget reader the public status path uses; the daemon reuses it verbatim. */
-  runtimeReaderFor(root: string): AgentRunRuntimeReader {
-    return new AgentRunRuntimeReader(root, { now: this.now });
+  runtimeReaderFor(root: string, now = this.now): AgentRunRuntimeReader {
+    return new AgentRunRuntimeReader(root, { now });
   }
 
   /**
@@ -222,6 +215,26 @@ export class ConsumerSession {
     return budget.remaining_runtime_ms;
   }
 
+  /** Charge through observation, not a delayed poll of a trusted terminal event. */
+  async accrueRuntimeCharge(selected: EligibleDelegationRun, status: AgentRunnerStatus, terminalAt?: string | null): Promise<void> {
+    if (CHARGEABLE_RUNTIME_STATUSES[status.status] !== true) return;
+    const store = this.attemptsFor(selected.root);
+    const attempt = await store.read(selected.repoId, selected.runId);
+    if (attempt === undefined) return;
+
+    const now = this.now();
+    const end = terminalAt ? Date.parse(terminalAt) : NaN;
+    const until = end >= Date.parse(attempt.started_at) && end < now.getTime() ? new Date(end) : now;
+    // Cap accrual at what remained *before* this unpersisted interval. Use
+    // the same instant for both reads so an offline gap never eats the cap.
+    const budget = await this.runtimeReaderFor(selected.root, () => until).read(selected.run, status, []);
+    const unchargedMs = attemptRuntimeChargeMs(attempt, until.getTime()) - attempt.runtime_active_ms;
+    const remainingMs = budget.effective_max_runtime_ms === null
+      ? null
+      : Math.max(0, budget.effective_max_runtime_ms - (budget.active_runtime_ms - unchargedMs));
+    await accrueAttemptRuntime(store, selected.repoId, selected.runId, { now: until, remainingMs });
+  }
+
   async readAndCacheOperation(
     adapter: CodexControlPlaneAdapter,
     context: SubmittedObservationContext
@@ -234,16 +247,22 @@ export class ConsumerSession {
   /** Record the identity-checked observation before local lifecycle or artifact processing. */
   async cacheExternalStatus(
     selected: EligibleDelegationRun,
-    operation: ControlPlaneOperation
-  ): Promise<void> {
+    operation: ControlPlaneOperation,
+    persisted?: AgentRunnerControlPlaneState
+  ): Promise<AgentRunnerControlPlaneState | undefined> {
     const store = new ControlPlaneStateStore(selected.root);
-    const current = await store.read(selected.repoId, selected.runId);
-    if (current === undefined || current.operation_id !== operation.operationId
-      || current.last_external_status === operation.status) return;
+    const current = persisted ?? await store.read(selected.repoId, selected.runId);
+    if (current === undefined || current.operation_id !== operation.operationId) return;
+    const observation = controlPlaneObservation(operation);
+    // A tool call, new probe or interrupt can leave the lifecycle "running".
+    if (current.project_id !== null && current.last_external_status === operation.status
+      && isDeepStrictEqual(current.observation ?? {}, observation)) return current;
     await this.refreshOwnedLease(selected);
-    await store.update(selected.repoId, selected.runId, {
+    return store.update(selected.repoId, selected.runId, {
       operation_id: operation.operationId,
-      last_external_status: operation.status
+      project_id: operation.projectId,
+      last_external_status: operation.status,
+      observation
     });
   }
 
@@ -393,10 +412,6 @@ export function policyBlocked(reason: string, message: string): RepoReaderError 
   return new RepoReaderError("RUNNER_POLICY_BLOCKED", message, { diagnostics: { reason } });
 }
 
-export function lockActive(reason: string, message: string): RepoReaderError {
-  return new RepoReaderError("RUNNER_LOCK_ACTIVE", message, { diagnostics: { reason } });
-}
-
 export function controlPlaneBindingMissing(): RepoReaderError {
   return new RepoReaderError(
     "RUNNER_CONTROL_PLANE_NOT_FOUND",
@@ -407,12 +422,4 @@ export function controlPlaneBindingMissing(): RepoReaderError {
 
 function ownershipKey(repoId: string, runId: string): string {
   return JSON.stringify([repoId, runId]);
-}
-
-function isRunnerLockLost(error: unknown): boolean {
-  return error instanceof RepoReaderError && error.code === "RUNNER_LOCK_LOST";
-}
-
-export function isRunnerLockActive(error: unknown): boolean {
-  return error instanceof RepoReaderError && error.code === "RUNNER_LOCK_ACTIVE";
 }

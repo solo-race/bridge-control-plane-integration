@@ -10,7 +10,7 @@ import { isDirectCliEntry } from "./entrypoint.js";
 const MAX_CALL_TIMEOUT_MS = 300_000;
 const USAGE = "Usage: run-codex-task --repo <repo_id> --run <run_id> --control-plane <absolute-path> --config <path> [--call-timeout-ms <1..300000>]";
 
-export type RunCodexTaskCliIo = {
+type RunCodexTaskCliIo = {
   cwd?: string;
   stdout?: (line: string) => void;
   stderr?: (line: string) => void;

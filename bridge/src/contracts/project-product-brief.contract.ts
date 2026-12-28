@@ -44,7 +44,7 @@ const ProductContractSetupGuidanceSchema = z.discriminatedUnion("action", [
   }).strict()
 ]);
 
-export const ProjectProductBriefConfiguredSchema = z.object({
+const ProjectProductBriefConfiguredSchema = z.object({
   status: z.literal("configured"),
   authority: z.literal("repository_product_contract"),
   source_path: ProductCanonicalDocumentPathSchema,
@@ -69,12 +69,12 @@ const ProjectProductBriefUnavailableShape = {
   setup_guidance: z.array(ProductContractSetupGuidanceSchema).length(1)
 };
 
-export const ProjectProductBriefMissingSchema = z.object({
+const ProjectProductBriefMissingSchema = z.object({
   status: z.literal("missing"),
   ...ProjectProductBriefUnavailableShape
 }).strict();
 
-export const ProjectProductBriefInvalidSchema = z.object({
+const ProjectProductBriefInvalidSchema = z.object({
   status: z.literal("invalid"),
   ...ProjectProductBriefUnavailableShape
 }).strict();

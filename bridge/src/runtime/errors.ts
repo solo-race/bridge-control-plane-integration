@@ -1,4 +1,5 @@
 import { ZodError } from "zod";
+import { isFileReadError } from "./fs-helpers.js";
 
 export type RepoReaderErrorCode =
   | "UNKNOWN_REPO"
@@ -27,6 +28,7 @@ export type RepoReaderErrorCode =
   | "GIT_STAGE_DISABLED"
   | "GIT_COMMIT_DISABLED"
   | "GIT_HEAD_MISMATCH"
+  | "GIT_MERGE_CONFLICT"
   | "GIT_OPERATION_PATHS_REQUIRED"
   | "GIT_OPERATION_TOO_MANY_PATHS"
   | "GIT_OPERATION_UNSAFE_PATHSPEC"
@@ -53,7 +55,6 @@ export type RepoReaderErrorCode =
   | "VALIDATION_TEST_PATHS_REQUIRED"
   | "VALIDATION_TOO_MANY_TEST_PATHS"
   | "VALIDATION_TEST_PATH_NOT_ALLOWED"
-  | "VALIDATION_ARTIFACT_WRITE_FAILED"
   | "PRODUCT_CONTRACT_MISSING"
   | "PRODUCT_CONTRACT_MALFORMED"
   | "PRODUCT_CONTRACT_TRUNCATED"
@@ -114,6 +115,19 @@ export class RepoReaderError extends Error {
     this.retryable = options.retryable ?? false;
     this.diagnostics = options.diagnostics ?? {};
   }
+}
+
+export function isControlPlaneError(error: unknown): error is RepoReaderError {
+  return error instanceof RepoReaderError && error.code.startsWith("RUNNER_CONTROL_PLANE_");
+}
+
+export function isArtifactReadError(error: unknown): boolean {
+  return (error instanceof RepoReaderError && error.code !== "INTERNAL_ERROR")
+    || error instanceof ZodError || error instanceof SyntaxError || isFileReadError(error);
+}
+
+export function ignoreArtifactReadError(error: unknown): undefined {
+  if (!isArtifactReadError(error)) throw error;
 }
 
 export function toRepoReaderError(error: unknown): RepoReaderError {

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { findSecretValues } from "../policies/secret-patterns.js";
 
 export const ControlPlaneRunnerSchema = z.enum(["codex_app_server", "pi_rpc"]);
 export type ControlPlaneRunner = z.infer<typeof ControlPlaneRunnerSchema>;
@@ -21,7 +22,19 @@ const BoundedIdSchema = z.string()
   .max(1_024)
   .refine((value) => !/[\0\r\n]/.test(value), "Control-plane ids must not contain control characters.");
 const NullableIdSchema = BoundedIdSchema.nullable();
-const OptionalTurnIdAliasSchema = NullableIdSchema.optional();
+const TurnIdentity = z.object({
+  turnId: NullableIdSchema.optional(),
+  turn_id: NullableIdSchema.optional()
+});
+
+function checkTurnIdentity({ turnId, turn_id }: z.infer<typeof TurnIdentity>, context: z.RefinementCtx) {
+  if (turnId === undefined && turn_id === undefined) {
+    context.addIssue({ code: "custom", path: ["turnId"], message: "A turn identity is required." });
+  } else if (turnId != null && turn_id != null && turnId !== turn_id) {
+    context.addIssue({ code: "custom", path: ["turnId"], message: "turnId and turn_id must identify the same turn." });
+  }
+}
+
 const BoundedTextSchema = z.string().max(20_000);
 const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/i);
 
@@ -106,6 +119,83 @@ export const ControlPlaneOperationStatusValueSchema = z.enum([
   "unknown_after_app_server_exit"
 ]);
 
+// Plane status-v2 reports UTC timestamps with microsecond precision and an
+// explicit offset. Project the named observations only, never an arbitrary
+// turn payload (which can include prompts, commands and private identities).
+const ObservationTime = z.string().max(64).datetime({ offset: true }).nullish();
+const ObservationCode = z.string().max(200).regex(/^[a-zA-Z][a-zA-Z0-9_./-]*$/)
+  .refine((value) => findSecretValues(value).length === 0).nullish();
+const TimestampCorrection = { timestampCorrected: z.boolean().optional() };
+
+export const ControlPlaneObservationSchema = z.object({
+  executionObservation: z.object({
+    state: z.enum(["not_started", "current", "unknown", "terminal"]),
+    recordedStatus: ControlPlaneOperationStatusValueSchema.optional(),
+    currentStatus: ControlPlaneOperationStatusValueSchema.nullish(),
+    lastObservedAt: ObservationTime,
+    lastProgressAt: ObservationTime,
+    method: ObservationCode,
+    stage: ObservationCode,
+    process: z.object({
+      state: z.enum(["running", "unknown", "exited"]),
+      exitCode: z.number().int().nullish(),
+      signal: ObservationCode,
+      exitedAt: ObservationTime,
+      ...TimestampCorrection
+    }).optional(),
+    connection: z.enum(["connected", "disconnected", "unresponsive", "unknown"]).optional(),
+    reason: ObservationCode,
+    reasonAt: ObservationTime,
+    recoveryAction: ObservationCode,
+    ...TimestampCorrection
+  }).nullish(),
+  reconciliationState: z.object({
+    trustedTerminal: z.boolean(),
+    terminalEvidenceSource: ObservationCode,
+    terminalEvidenceRecovered: z.boolean().optional(),
+    terminalEventAt: ObservationTime,
+    statusCorrected: z.boolean().optional(),
+    ...TimestampCorrection
+  }).nullish(),
+  interruptState: z.object({
+    requestedAt: ObservationTime,
+    acknowledgedAt: ObservationTime,
+    confirmedAt: ObservationTime,
+    rejectedAt: ObservationTime,
+    unconfirmedAt: ObservationTime,
+    ...TimestampCorrection
+  }).nullish()
+});
+
+type ControlPlaneObservation = z.infer<typeof ControlPlaneObservationSchema>;
+
+// Plane sends labels, not command lines. Ignore unfamiliar labels rather
+// than treating arbitrary text as a safe display value or a test receipt.
+const CommandLabel = z.string().max(64).regex(
+  /^(?:git (?:status|diff|log|show|add|commit|restore|switch|branch|fetch|pull|push)|(?:corepack )?(?:pnpm|npm|yarn|bun)(?: run)? (?:build|lint|typecheck|install)|(?:cargo|go|dotnet) build|tsc|eslint|rg|grep|cat|ls|find|sed|apply_patch)$/
+);
+const TestLabel = z.string().max(64).regex(
+  /^(?:(?:corepack )?(?:pnpm|npm|yarn|bun)(?: run)? test|(?:uv run |python3? -m )?pytest|(?:npx |pnpm exec )?(?:vitest(?: run)?|jest)|(?:cargo|go|dotnet) test|node --test)$/
+);
+export const ControlPlaneExecutionEvidenceSchema = z.object({
+  truncated: z.boolean(),
+  earlierTests: z.enum(["not_observed", "passed", "failed", "unknown"]).optional(),
+  actions: z.array(z.object({
+    kind: z.enum(["command", "read", "write", "search", "image", "agent", "tool"]),
+    outcome: z.enum(["succeeded", "failed", "unknown"]),
+    command: CommandLabel.nullish().catch(undefined),
+    test: TestLabel.nullable().catch(null),
+    exitCode: z.number().int().nullable(),
+    durationMs: z.number().int().nonnegative().nullable(),
+    observedAt: z.string().max(64).datetime({ offset: true })
+  })).max(64)
+});
+
+export const ControlPlaneSessionResultSchema = z.object({
+  produced: z.boolean(),
+  source: z.enum(["assistant", "plan", "artifact", "tool"]).nullable()
+});
+
 const QueueStateSchema = z.object({
   queueStatus: z.string().min(1).max(100),
   queuedReason: z.string().max(200).nullable().optional(),
@@ -142,36 +232,23 @@ const ControlPlaneOperationFieldsSchema = z.object({
   acceptedCwdSha256: Sha256Schema.optional(),
   chatId: NullableIdSchema,
   threadId: NullableIdSchema,
-  turnId: NullableIdSchema.optional(),
-  turn_id: OptionalTurnIdAliasSchema,
+  ...TurnIdentity.shape,
   workflowId: NullableIdSchema,
   queueState: QueueStateSchema.optional(),
+  ...ControlPlaneObservationSchema.shape,
+  sessionResult: ControlPlaneSessionResultSchema.nullish(),
+  executionEvidence: ControlPlaneExecutionEvidenceSchema.nullish(),
+  finalReport: z.object({
+    text: z.string().max(100_000),
+    truncated: z.boolean(),
+    threadId: NullableIdSchema,
+    turnId: NullableIdSchema
+  }).nullish(),
   runnerState: z.object({ promptDisposition: z.string().min(1).max(100).optional() }).optional(),
   nextRecommendedAction: z.string().min(1).max(200),
   recommendedPollAfterSeconds: z.number().int().nonnegative().max(86_400),
   pollRecommended: z.boolean()
-}).passthrough().superRefine((value, context) => {
-  const turnIdAlias = value.turn_id;
-  if (value.turnId === undefined && turnIdAlias === undefined) {
-    context.addIssue({
-      code: "custom",
-      path: ["turnId"],
-      message: "A turn identity is required."
-    });
-  }
-  if (
-    typeof turnIdAlias === "string"
-    && value.turnId !== null
-    && value.turnId !== undefined
-    && value.turnId !== turnIdAlias
-  ) {
-    context.addIssue({
-      code: "custom",
-      path: ["turnId"],
-      message: "turnId and turn_id must identify the same turn."
-    });
-  }
-});
+}).passthrough().superRefine(checkTurnIdentity);
 
 const projectControlPlaneOperation = (value: z.output<typeof ControlPlaneOperationFieldsSchema>) => ({
   operationId: value.operationId,
@@ -188,14 +265,29 @@ const projectControlPlaneOperation = (value: z.output<typeof ControlPlaneOperati
   ...(value.acceptedCwdSha256 === undefined ? {} : { acceptedCwdSha256: value.acceptedCwdSha256 }),
   chatId: value.chatId,
   threadId: value.threadId,
-  turnId: value.turnId ?? (typeof value.turn_id === "string" ? value.turn_id : null),
+  turnId: value.turnId ?? value.turn_id ?? null,
   workflowId: value.workflowId,
   ...(value.queueState === undefined ? {} : { queueState: value.queueState }),
+  ...controlPlaneObservation(value),
+  ...(value.sessionResult ? { sessionResult: value.sessionResult } : {}),
+  ...(value.executionEvidence ? { executionEvidence: value.executionEvidence } : {}),
+  // Never use a different turn's report, even when a runtime reuses the thread.
+  ...(value.status === "completed" && value.threadId && value.finalReport?.threadId === value.threadId
+    && value.finalReport.turnId && value.finalReport.turnId === (value.turnId ?? value.turn_id)
+    ? { finalReport: { text: value.finalReport.text, truncated: value.finalReport.truncated } } : {}),
   ...(value.runnerState === undefined ? {} : { runnerState: value.runnerState }),
   nextRecommendedAction: value.nextRecommendedAction,
   recommendedPollAfterSeconds: value.recommendedPollAfterSeconds,
   pollRecommended: value.pollRecommended
 });
+
+export function controlPlaneObservation(value: ControlPlaneObservation): ControlPlaneObservation {
+  return {
+    ...(value.executionObservation === undefined ? {} : { executionObservation: value.executionObservation }),
+    ...(value.reconciliationState === undefined ? {} : { reconciliationState: value.reconciliationState }),
+    ...(value.interruptState === undefined ? {} : { interruptState: value.interruptState })
+  };
+}
 
 export const ControlPlaneOperationResponseSchema = ControlPlaneOperationFieldsSchema.safeExtend({
   steerState: SteerTargetStateSchema.optional()
@@ -242,8 +334,7 @@ const PendingInteractionSchema = z.object({
   method: z.string().min(1).max(200),
   kind: z.string().min(1).max(100),
   threadId: NullableIdSchema,
-  turnId: NullableIdSchema.optional(),
-  turn_id: OptionalTurnIdAliasSchema,
+  ...TurnIdentity.shape,
   status: PendingInteractionStatusSchema,
   terminal: z.boolean(),
   prompt: BoundedTextSchema.optional(),
@@ -271,26 +362,7 @@ const PendingInteractionSchema = z.object({
       message: "operationId and operation_id must identify the same operation."
     });
   }
-  const turnIdAlias = value.turn_id;
-  if (value.turnId === undefined && turnIdAlias === undefined) {
-    context.addIssue({
-      code: "custom",
-      path: ["turnId"],
-      message: "A turn identity is required."
-    });
-  }
-  if (
-    typeof turnIdAlias === "string"
-    && value.turnId !== null
-    && value.turnId !== undefined
-    && value.turnId !== turnIdAlias
-  ) {
-    context.addIssue({
-      code: "custom",
-      path: ["turnId"],
-      message: "turnId and turn_id must identify the same turn."
-    });
-  }
+  checkTurnIdentity(value, context);
 }).transform((value) => ({
   interactionId: value.interactionId,
   ...(value.operationId === undefined && value.operation_id === undefined
@@ -299,7 +371,7 @@ const PendingInteractionSchema = z.object({
   method: value.method,
   kind: value.kind,
   threadId: value.threadId,
-  turnId: value.turnId ?? (typeof value.turn_id === "string" ? value.turn_id : null),
+  turnId: value.turnId ?? value.turn_id ?? null,
   status: value.status,
   terminal: value.terminal,
   // Status v2 omits the raw prompt. Only the validated questions are projected.
@@ -315,32 +387,12 @@ export const ControlPlanePendingInteractionsResponseSchema = z.object({
   operationId: NullableIdSchema,
   workflowId: NullableIdSchema,
   threadId: NullableIdSchema,
-  turnId: NullableIdSchema.optional(),
-  turn_id: OptionalTurnIdAliasSchema,
+  ...TurnIdentity.shape,
   interactions: z.array(PendingInteractionSchema).max(200),
   returned_count: z.number().int().nonnegative().max(200).optional(),
   returnedCount: z.number().int().nonnegative().max(200)
 }).passthrough().superRefine((value, context) => {
-  const turnIdAlias = value.turn_id;
-  if (value.turnId === undefined && turnIdAlias === undefined) {
-    context.addIssue({
-      code: "custom",
-      path: ["turnId"],
-      message: "A turn identity is required."
-    });
-  }
-  if (
-    typeof turnIdAlias === "string"
-    && value.turnId !== null
-    && value.turnId !== undefined
-    && value.turnId !== turnIdAlias
-  ) {
-    context.addIssue({
-      code: "custom",
-      path: ["turnId"],
-      message: "turnId and turn_id must identify the same turn."
-    });
-  }
+  checkTurnIdentity(value, context);
   if (
     value.returned_count !== undefined
     && value.returned_count !== value.returnedCount
@@ -355,7 +407,7 @@ export const ControlPlanePendingInteractionsResponseSchema = z.object({
   operationId: value.operationId,
   workflowId: value.workflowId,
   threadId: value.threadId,
-  turnId: value.turnId ?? (typeof value.turn_id === "string" ? value.turn_id : null),
+  turnId: value.turnId ?? value.turn_id ?? null,
   interactions: value.interactions,
   returnedCount: value.returnedCount
 }));
@@ -451,6 +503,3 @@ export type ControlPlanePendingInteractionStatus = z.infer<typeof PendingInterac
 export type ControlPlaneInteractionAnswer = z.input<typeof ControlPlaneInteractionAnswerSchema>;
 export type ControlPlaneCommandAck = z.infer<typeof ControlPlaneCommandAckSchema>;
 export type ControlPlaneAnswerAcknowledgement = z.infer<typeof ControlPlaneAnswerAcknowledgementSchema>;
-export type ControlPlaneAnswerResponse = ControlPlaneAnswerAcknowledgement;
-
-

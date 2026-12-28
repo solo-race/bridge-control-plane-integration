@@ -3,7 +3,7 @@ import { RepoReaderError } from "../runtime/errors.js";
 
 const DEFAULT_STDERR_LIMIT = 128 * 1024;
 
-export type BoundedProcessResult = {
+type BoundedProcessResult = {
   stdout: string;
   stderr: string;
   exit_code: number;

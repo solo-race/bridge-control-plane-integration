@@ -9,15 +9,16 @@ export function runnerFor(run: DelegationRunRecord): ControlPlaneRunner {
 
 export function statusBindingMismatch(
   { repoId, runId }: { repoId: string; runId: string },
-  run: DelegationRunRecord,
+  { manifest }: Pick<DelegationRunRecord, "manifest">,
   status: AgentRunnerStatus
 ): "status_identity_mismatch" | "status_binding_mismatch" | undefined {
-  if (status.repo_id !== repoId || status.run_id !== runId || status.runner !== runnerFor(run)) {
+  if (status.repo_id !== repoId || status.run_id !== runId
+    || (manifest.schema_version === 3 && status.runner !== manifest.task.runner.requested_runner)) {
     return "status_identity_mismatch";
   }
-  if (run.manifest.schema_version !== 3 || status.manifest_version !== 3
-    || status.review_requirement !== run.manifest.review_requirement
-    || status.prompt_path !== run.prompt_path || status.result_json_path !== run.result_json_path
+  if (manifest.schema_version !== 3 || status.manifest_version !== 3
+    || status.review_requirement !== manifest.review_requirement
+    || status.prompt_path !== manifest.prompt_path || status.result_json_path !== manifest.result_json_path
     || status.legacy_result_path !== undefined) {
     return "status_binding_mismatch";
   }

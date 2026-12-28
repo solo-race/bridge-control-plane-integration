@@ -2,13 +2,13 @@ import { z } from "zod";
 import { RepoInputSchema } from "./repo.contract.js";
 
 export const DecisionSourceSchema = z.enum(["docs", "readme", "agents", "comments", "package"]);
-export const ConfidenceSchema = z.enum(["low", "medium", "high"]);
+const ConfidenceSchema = z.enum(["low", "medium", "high"]);
 
 export const DecisionLogInputSchema = RepoInputSchema.extend({
   include_sources: z.array(DecisionSourceSchema).optional()
 });
 
-export const DecisionEvidenceSchema = z.object({
+const DecisionEvidenceSchema = z.object({
   path: z.string(),
   line: z.number().int().positive().optional(),
   quote: z.string().optional(),

@@ -15,7 +15,7 @@ labels: bug
 
 - OS:
 - Module and version:
-- Node.js or Python version:
+- Node.js version:
 - Codex Desktop / Codex CLI version:
 - MCP client:
 

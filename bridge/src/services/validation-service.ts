@@ -1,23 +1,24 @@
 import { randomUUID } from "node:crypto";
 import { access, lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
-import { delimiter, isAbsolute, join, relative, sep } from "node:path";
+import { delimiter, join } from "node:path";
 import ignore from "ignore";
-import { ValidateInputSchema, type ValidateInput, type ValidateResult, type ValidationProfile } from "../contracts/validation.contract.js";
+import type { ValidateInput, ValidateResult, ValidationProfile } from "../contracts/validation.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { atomicWriteJson } from "../runtime/fs-helpers.js";
+import { atomicWriteJson, isFileReadError, isNotFoundError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
+import { isRecord } from "../runtime/is-record.js";
 import { OperationsPolicy } from "./operations-policy.js";
-import { validateRepoPath } from "./path-sandbox.js";
+import { isPathWithinRoot, validateRepoPath } from "./path-sandbox.js";
 import { IgnoreEngine } from "./ignore-engine.js";
-import { GitService } from "./git-service.js";
+import { GitService, isGitEvidenceError } from "./git-service.js";
 import { NodeRuntimeResolver, type NodeRuntimeResolverOptions, type NodeRuntimeSource } from "./node-runtime-resolver.js";
 import { runProcessWithTail } from "./process-exec.js";
 import { resolveNpmInvocation } from "./npm-invocation.js";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const OUTPUT_TAIL_CHARS = 4_000;
-const ALL_PROFILE_ORDER = ["typecheck", "lint", "test", "build", "smoke"] as const;
+const ALL_PROFILE_ORDER: readonly ValidationProfile[] = ["typecheck", "lint", "test", "build", "smoke"];
 const VALIDATION_ROOT = ".chatgpt/validation";
 type CommandPlan = {
   profile: ValidationProfile;
@@ -42,12 +43,10 @@ export class ValidationService {
     private readonly nodeRuntimeOptions: NodeRuntimeResolverOptions = {}
   ) {}
 
-  async validate(input: ValidateInput): Promise<ValidateResult> {
-    const args = ValidateInputSchema.parse(input);
+  async validate(args: ValidateInput): Promise<ValidateResult> {
     this.policy.assertValidationAllowed();
-    const scripts = await this.readScripts();
     const testPaths = args.test_paths ? this.validateFocusedTestPaths(args.profile, args.test_paths) : undefined;
-    const commands = await this.resolveCommands(args.profile, scripts, testPaths);
+    const commands = await this.resolveCommands(args.profile, testPaths);
 
     if (args.dry_run === true) {
       return {
@@ -75,11 +74,10 @@ export class ValidationService {
     }
     const failed = results.filter((result) => result.status === "failed").length;
     const passed = results.filter((result) => result.status === "passed").length;
-    const validationId = createValidationId();
-    const result: ValidateResult = {
+    const result: ValidateResult & { validation_id: string } = {
       ok: true,
       repo_id: args.repo_id,
-      validation_id: validationId,
+      validation_id: createValidationId(),
       profile: args.profile,
       ...(testPaths ? { focused: true, test_paths: testPaths } : {}),
       dry_run: false,
@@ -96,32 +94,27 @@ export class ValidationService {
     };
   }
 
-  private async readScripts(): Promise<Record<string, string>> {
+  private async readPackageJson(): Promise<Record<string, unknown>> {
     let parsed: unknown;
     try {
       parsed = JSON.parse(await readFile(join(this.root, "package.json"), "utf8"));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      if (isNotFoundError(error)) {
         return {};
       }
+      if (!(error instanceof SyntaxError) && !isFileReadError(error)) throw error;
       throw new RepoReaderError("VALIDATION_PROFILE_UNAVAILABLE", "Validation requires a readable package.json or a detected Python test suite.", {
         diagnostics: { recovery_hint: error instanceof Error ? error.message : "package.json could not be read" }
       });
     }
 
-    const scripts = (parsed as { scripts?: unknown }).scripts;
-    if (!scripts || typeof scripts !== "object" || Array.isArray(scripts)) {
-      return {};
+    if (!isRecord(parsed)) {
+      throw new RepoReaderError("VALIDATION_PROFILE_UNAVAILABLE", "Expected a package.json object.");
     }
-    return Object.fromEntries(
-      Object.entries(scripts).filter((entry): entry is [string, string] => typeof entry[1] === "string")
-    );
+    return parsed;
   }
 
-  private async resolveCommands(profile: ValidationProfile, scripts: Record<string, string>, testPaths: string[] | undefined): Promise<CommandPlan[]> {
-    if (testPaths && profile !== "test") {
-      throw new RepoReaderError("VALIDATION_TEST_PATHS_REQUIRE_TEST_PROFILE", "Focused test paths are only supported with profile test.");
-    }
+  private async resolveCommands(profile: ValidationProfile, testPaths: string[] | undefined): Promise<CommandPlan[]> {
     const owned = this.policy.config.validation_profiles[profile];
     if (owned) {
       if (testPaths) {
@@ -135,30 +128,31 @@ export class ValidationService {
         args: [owned.target]
       }];
     }
+    const packageJson = await this.readPackageJson();
+    const scripts = isRecord(packageJson.scripts) ? packageJson.scripts : {};
     const npmProfiles = profile === "all"
-      ? ALL_PROFILE_ORDER.filter((candidate) => candidate in scripts)
-      : (testPaths ? "test:focused" : profile) in scripts ? [profile] : [];
-    const selectedNode = npmProfiles.length > 0
-      ? await new NodeRuntimeResolver(this.root, this.nodeRuntimeOptions).resolve()
-      : undefined;
-    const runtime = selectedNode
-      ? { name: selectedNode.name, version: selectedNode.version, source: selectedNode.source }
-      : undefined;
-    const npmInvocation = npmProfiles.length > 0
-      ? await resolveNpmInvocation({ pathPrefix: selectedNode?.bin_directory })
-      : undefined;
-    const plans: CommandPlan[] = npmProfiles.map((candidate) => {
-      const script = testPaths ? "test:focused" : candidate;
-      return {
-        profile: candidate,
-        script,
-        executable: npmInvocation!.executable,
-        command: `npm run ${script}${testPaths ? ` -- ${testPaths.join(" ")}` : ""}`,
-        args: [...npmInvocation!.args_prefix, "run", script, ...(testPaths ? ["--", ...testPaths] : [])],
-        ...(selectedNode ? { pathPrefix: selectedNode.bin_directory, runtime } : {})
-      };
-    });
-    const needsPytest = !("test" in scripts) && !(testPaths && plans.length > 0)
+      ? ALL_PROFILE_ORDER.filter((candidate) => typeof scripts[candidate] === "string")
+      : typeof scripts[testPaths ? "test:focused" : profile] === "string" ? [profile] : [];
+    const plans: CommandPlan[] = [];
+    if (npmProfiles.length > 0) {
+      const node = await new NodeRuntimeResolver(this.root, this.nodeRuntimeOptions).resolve(packageJson);
+      const npm = await resolveNpmInvocation({ pathPrefix: node?.bin_directory });
+      for (const candidate of npmProfiles) {
+        const script = testPaths ? "test:focused" : candidate;
+        plans.push({
+          profile: candidate,
+          script,
+          executable: npm.executable,
+          command: `npm run ${script}${testPaths ? ` -- ${testPaths.join(" ")}` : ""}`,
+          args: [...npm.args_prefix, "run", script, ...(testPaths ? ["--", ...testPaths] : [])],
+          ...(node ? {
+            pathPrefix: node.bin_directory,
+            runtime: { name: node.name, version: node.version, source: node.source }
+          } : {})
+        });
+      }
+    }
+    const needsPytest = typeof scripts.test !== "string" && !(testPaths && plans.length > 0)
       && (profile === "test" || profile === "all") && await this.hasPythonTestSuite();
     if (needsPytest) {
       const python = await this.selectPython();
@@ -172,7 +166,7 @@ export class ValidationService {
       };
       if (profile === "all") {
         const testIndex = ALL_PROFILE_ORDER.indexOf("test");
-        const insertionIndex = plans.findIndex((plan) => plan.profile !== "all" && ALL_PROFILE_ORDER.indexOf(plan.profile) > testIndex);
+        const insertionIndex = plans.findIndex((plan) => ALL_PROFILE_ORDER.indexOf(plan.profile) > testIndex);
         plans.splice(insertionIndex === -1 ? plans.length : insertionIndex, 0, pytestPlan);
       } else {
         plans.push(pytestPlan);
@@ -181,7 +175,7 @@ export class ValidationService {
     if (testPaths && plans.length === 0) {
       throw new RepoReaderError("VALIDATION_TEST_PATHS_DISABLED", "Focused Node tests are not supported without a test:focused script in package.json.");
     }
-    if (plans.length === 0 || (profile !== "all" && plans[0]?.profile !== profile)) {
+    if (plans.length === 0) {
       throw new RepoReaderError("VALIDATION_PROFILE_UNAVAILABLE", `Validation profile ${profile} is not available from an npm script or safe project runner.`, {
         diagnostics: { recovery_hint: "Add a matching package.json script or, for test, a pytest suite; otherwise choose an available allowlisted profile." }
       });
@@ -221,13 +215,20 @@ export class ValidationService {
     for (const marker of ["pyproject.toml", "pytest.ini", "tox.ini"]) {
       try {
         if ((await stat(join(this.root, marker))).isFile()) return true;
-      } catch { /* marker absent or inaccessible */ }
+      } catch (error) {
+        if (!isFileReadError(error)) throw error;
+      }
     }
     let visited = 0;
     const scan = async (directory: string, depth: number): Promise<boolean> => {
       if (depth > MAX_PYTHON_SCAN_DEPTH || visited >= MAX_PYTHON_SCAN_ENTRIES) return false;
       let entries;
-      try { entries = await readdir(directory, { withFileTypes: true }); } catch { return false; }
+      try {
+        entries = await readdir(directory, { withFileTypes: true });
+      } catch (error) {
+        if (!isFileReadError(error)) throw error;
+        return false;
+      }
       for (const entry of entries) {
         if (++visited > MAX_PYTHON_SCAN_ENTRIES) return false;
         if (entry.isFile() && (entry.name.startsWith("test_") || entry.name.endsWith("_test.py")) && entry.name.endsWith(".py")) return true;
@@ -257,15 +258,16 @@ export class ValidationService {
   }
 
   private async isSafeLocalExecutable(candidate: string): Promise<boolean> {
-    if (!isWithinRoot(this.root, candidate)) return false;
+    if (!isPathWithinRoot(this.root, candidate)) return false;
     try {
       const linkInfo = await lstat(candidate);
       if (!linkInfo.isFile() && !linkInfo.isSymbolicLink()) return false;
       const [resolvedRoot, resolved] = await Promise.all([realpath(this.root), realpath(candidate)]);
-      if (!isWithinRoot(resolvedRoot, resolved) || !(await stat(resolved)).isFile()) return false;
+      if (!isPathWithinRoot(resolvedRoot, resolved) || !(await stat(resolved)).isFile()) return false;
       await access(resolved, fsConstants.X_OK);
       return true;
-    } catch {
+    } catch (error) {
+      if (!isFileReadError(error)) throw error;
       return false;
     }
   }
@@ -295,60 +297,38 @@ export class ValidationService {
     });
   }
 
-  private async writeValidationArtifact(result: ValidateResult): Promise<string> {
+  private async writeValidationArtifact(result: ValidateResult & { validation_id: string }): Promise<string> {
     const validationId = result.validation_id;
-    if (!validationId) {
-      throw new RepoReaderError("VALIDATION_ARTIFACT_WRITE_FAILED", "Validation id missing before artifact write.");
+    const git = new GitService(this.root);
+    let headSha: string | undefined;
+    let worktreeFingerprint = "unavailable";
+    try {
+      const status = await git.status();
+      headSha = status.head_sha;
+      worktreeFingerprint = await git.worktreeFingerprint(status.files);
+    } catch (error) {
+      if (!isGitEvidenceError(error)) throw error;
     }
-    const [headSha, worktreeFingerprint] = await Promise.all([
-      this.currentHeadSha(),
-      this.currentWorktreeFingerprint()
-    ]);
     const artifactPath = `${VALIDATION_ROOT}/${validationId}/result.json`;
-    const artifact = {
+    const summary = {
       schema_version: 1,
       validation_id: validationId,
       repo_id: result.repo_id,
       profile: result.profile,
-      ...(result.focused ? { focused: result.focused, test_paths: result.test_paths ?? [] } : {}),
+      ...(result.focused ? { focused: result.focused, test_paths: result.test_paths } : {}),
       status: result.status,
       head_sha: headSha,
       worktree_fingerprint: worktreeFingerprint,
-      timestamp: new Date().toISOString(),
+      timestamp: new Date().toISOString()
+    };
+    await atomicWriteJson(join(this.root, artifactPath), {
+      ...summary,
       commands: result.commands,
       counts: result.counts,
       warnings: result.warnings
-    };
-    await atomicWriteJson(join(this.root, artifactPath), artifact);
-    await atomicWriteJson(join(this.root, VALIDATION_ROOT, "latest.json"), {
-      schema_version: 1,
-      validation_id: validationId,
-      repo_id: result.repo_id,
-      profile: result.profile,
-      ...(result.focused ? { focused: result.focused, test_paths: result.test_paths ?? [] } : {}),
-      status: result.status,
-      head_sha: headSha,
-      worktree_fingerprint: worktreeFingerprint,
-      artifact_path: artifactPath,
-      timestamp: artifact.timestamp
     });
+    await atomicWriteJson(join(this.root, VALIDATION_ROOT, "latest.json"), { ...summary, artifact_path: artifactPath });
     return artifactPath;
-  }
-
-  private async currentHeadSha(): Promise<string | undefined> {
-    try {
-      return (await new GitService(this.root).status()).head_sha;
-    } catch {
-      return undefined;
-    }
-  }
-
-  private async currentWorktreeFingerprint(): Promise<string | undefined> {
-    try {
-      return await new GitService(this.root).worktreeFingerprint();
-    } catch {
-      return "unavailable";
-    }
   }
 }
 
@@ -367,18 +347,15 @@ function createValidationId(): string {
   return `validation-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
 }
 
-function isWithinRoot(root: string, candidate: string): boolean {
-  const pathFromRoot = relative(root, candidate);
-  return pathFromRoot === "" || (!pathFromRoot.startsWith(`..${sep}`) && pathFromRoot !== ".." && !isAbsolute(pathFromRoot));
-}
-
 async function isExecutableOnPath(name: "python3" | "py"): Promise<boolean> {
   for (const directory of (process.env.PATH ?? "").split(process.platform === "win32" ? ";" : ":").filter(Boolean)) {
     const candidate = join(directory, process.platform === "win32" && name === "py" ? "py.exe" : name);
     try {
       await access(candidate, fsConstants.X_OK);
       if ((await stat(candidate)).isFile()) return true;
-    } catch { /* try the next fixed PATH entry */ }
+    } catch (error) {
+      if (!isFileReadError(error)) throw error;
+    }
   }
   return false;
 }

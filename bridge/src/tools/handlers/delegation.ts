@@ -1,3 +1,4 @@
+import { cancelCodexRun } from "../../runner/cancel-codex-run.js";
 import { steerCodexRun } from "../../runner/steer-codex-run.js";
 import { AgentReplyService } from "../../services/agent-reply-service.js";
 import { AgentRunsService } from "../../services/agent-runs-service.js";
@@ -15,6 +16,7 @@ import type { AgentReplyInput } from "../../contracts/agent-reply.contract.js";
 import type { AgentRunsInput } from "../../contracts/agent-runs.contract.js";
 import type { CodexReviewWriteInput } from "../../contracts/codex-review-attestation.contract.js";
 import type { CodexReviewInput } from "../../contracts/codex-task.contract.js";
+import type { CodexCancelInput } from "../../contracts/codex-cancel.contract.js";
 import type { CodexSteerInput } from "../../contracts/codex-steer.contract.js";
 import type { DelegationTaskV3ToolInput, DelegationTaskV3WriteToolInput } from "../../contracts/delegation-v3.contract.js";
 import type { IntegrationReviewWriteInput } from "../../contracts/integration-review.contract.js";
@@ -52,6 +54,12 @@ export const steerCodexTurnHandler: ToolHandler = async (input, context) => safe
   const receipt = await steerCodexRun(context.registry, args);
   audit({ tool: "repo_steer_codex_turn", repo_id: args.repo_id });
   return createSuccessEnvelope({ ok: true, ...receipt }, `${receipt.steerState ? "Pi" : "Codex"} steer: ${receipt.delivery} (Control Plane status: ${receipt.status}).`);
+});
+
+export const cancelCodexTaskHandler: ToolHandler = async (input, context) => safeTool<CodexCancelInput>("repo_cancel_codex_task", input, async (args) => {
+  const receipt = await cancelCodexRun(context.registry, args);
+  audit({ tool: "repo_cancel_codex_task", repo_id: args.repo_id });
+  return createSuccessEnvelope({ ok: true, ...receipt }, `Cancellation: ${receipt.cancel_state}. Check repo_agent_runs for the observed outcome.`);
 });
 
 export const codexReviewHandler: ToolHandler = async (input, context) => safeTool<CodexReviewInput>("repo_codex_review", input, async (args) => {

@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { publicQuestions } from "./question-artifact-projection.js";
 import type {
   AgentRunnerControlPlaneProjection,
   AgentInteractionQuestion,
@@ -7,7 +9,7 @@ import { AnswerDeliveryStore, type AnswerDeliveryRecord } from "../delegation/an
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationInteractionStore } from "../delegation/interaction-store.js";
 import { DelegationRunStore } from "../delegation/run-store.js";
-import { RepoReaderError } from "../runtime/errors.js";
+import { isControlPlaneError, RepoReaderError } from "../runtime/errors.js";
 import type { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
 import type {
   ControlPlaneAnswerAcknowledgement,
@@ -24,9 +26,6 @@ import {
   TERMINAL_OPERATION_STATUSES,
   buildSubmittedObservation,
   connectHealthyAdapter,
-  readBoundOperation,
-  buildRunningStatus,
-  controlPlaneStateSummary,
   lifecycleEvidenceInvalid,
   observeSubmitted,
   withSubmittedObservation
@@ -36,7 +35,7 @@ import {
   readAnswerDeliveryInteraction,
   projectNextPendingInteraction
 } from "./delegation-interactions.js";
-import { observeAndMapSubmitted, mapObservedOperation } from "./delegation-lifecycle.js";
+import { observeAndMapSubmitted, mapAwaitingInputToRunning, mapObservedOperation } from "./delegation-lifecycle.js";
 import { loadStopIntent } from "./delegation-recovery.js";
 
 type AnswerDeliveryEvidence =
@@ -54,59 +53,30 @@ function validateReplyTarget(
   question: AgentInteractionQuestion,
   questionSha256: string,
   reply: AgentInteractionReply,
-  projection: AgentRunnerControlPlaneProjection,
-  turnIndex: number
-): { answers: Record<string, string> } {
-  if (
-    reply.repo_id !== question.repo_id
-    || reply.run_id !== question.run_id
-    || reply.turn_index !== turnIndex
-    || reply.question_sha256 !== questionSha256
-  ) {
+  projection: AgentRunnerControlPlaneProjection
+): Record<string, string> {
+  if (reply.question_sha256 !== questionSha256) {
     throw new RepoReaderError(
       "RUNNER_REPLY_STALE",
       "The expected question binding is stale or does not match the current question."
     );
   }
 
-  const questionShape = JSON.stringify(question.questions);
-  const projectionShape = JSON.stringify(projection.questions.map(({ question_id, prompt, options }) => ({
-    question_id,
-    prompt,
-    ...(options === undefined ? {} : { options })
-  })));
-  if (questionShape !== projectionShape) {
+  if (!isDeepStrictEqual(question.questions, publicQuestions(projection.questions))) {
     throw answerDeliveryInvalid("question_projection_conflict");
   }
 
-  const expectedIds = question.questions.map(({ question_id }) => question_id).sort();
-  const suppliedIds = reply.answers.map(({ question_id }) => question_id).sort();
-  if (
-    expectedIds.length !== suppliedIds.length
-    || new Set(suppliedIds).size !== suppliedIds.length
-    || JSON.stringify(expectedIds) !== JSON.stringify(suppliedIds)
-  ) {
+  const byId = new Map(reply.answers.map(({ question_id, answer }) => [question_id, answer]));
+  if (byId.size !== reply.answers.length || byId.size !== projection.questions.length
+    || projection.questions.some(({ question_id }) => !byId.has(question_id))) {
     throw new RepoReaderError(
       "RUNNER_REPLY_STALE",
       "Answers must match every current question_id exactly once."
     );
   }
-
-  const upstreamByLocalId = new Map(
-    projection.questions.map(({ question_id, upstream_question_id }) => [question_id, upstream_question_id])
-  );
-  const answers: Record<string, string> = {};
-  for (const answer of reply.answers) {
-    const upstreamQuestionId = upstreamByLocalId.get(answer.question_id);
-    if (upstreamQuestionId === undefined) {
-      throw new RepoReaderError(
-        "RUNNER_REPLY_STALE",
-        "Answers must match every current question_id exactly once."
-      );
-    }
-    answers[upstreamQuestionId] = answer.answer;
-  }
-  return { answers };
+  return Object.fromEntries(projection.questions.map(({ question_id, upstream_question_id }) =>
+    [upstream_question_id, byId.get(question_id)!]
+  ));
 }
 
 function sameAnswerDeliveryTarget(
@@ -165,37 +135,10 @@ function exactUserInputResponseMatches(
   response: unknown,
   expectedAnswers: Record<string, string>
 ): boolean {
-  if (!isPlainRecord(response) || JSON.stringify(Object.keys(response).sort()) !== JSON.stringify(["answers"])) {
-    return false;
-  }
-  const answerMap = response.answers;
-  if (!isPlainRecord(answerMap)) return false;
-  const expectedIds = Object.keys(expectedAnswers).sort();
-  const actualIds = Object.keys(answerMap).sort();
-  if (JSON.stringify(actualIds) !== JSON.stringify(expectedIds)) return false;
-  for (const questionId of expectedIds) {
-    const entry = answerMap[questionId];
-    if (!isPlainRecord(entry) || JSON.stringify(Object.keys(entry).sort()) !== JSON.stringify(["answers"])) {
-      return false;
-    }
-    if (!Array.isArray(entry.answers) || entry.answers.length !== 1 || entry.answers[0] !== expectedAnswers[questionId]) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isResolvedAnswerDeliveryEvidence(evidence: AnswerDeliveryEvidence): boolean {
-  return evidence === "answered_conflict"
-    || evidence === "answered_unverifiable"
-    || evidence === "auto_declined"
-    || evidence === "expired"
-    || evidence === "failed"
-    || evidence === "orphaned_after_app_server_exit";
+  const answers = Object.fromEntries(Object.entries(expectedAnswers).map(([id, answer]) =>
+    [id, { answers: [answer] }]
+  ));
+  return isDeepStrictEqual(response, { answers });
 }
 
 function answerEvidenceDiagnostic(evidence: AnswerDeliveryEvidence): string {
@@ -329,13 +272,10 @@ export async function consumePendingReply(
     throw answerDeliveryInvalid("question_missing");
   }
   const projection = await readBoundProjection(context.selected);
-  const target = validateReplyTarget(
-    question.question,
-    question.sha256,
-    reply,
-    projection,
-    turnIndex
-  );
+  if (projection.turn_index !== turnIndex || projection.thread_id !== session.thread_id) {
+    throw answerDeliveryInvalid("session_binding_conflict");
+  }
+  const answers = validateReplyTarget(question.question, question.sha256, reply, projection);
 
   if (delivery === undefined || !sameAnswerDeliveryTarget(delivery, projection, question.sha256, turnIndex)) {
     if (delivery !== undefined && (delivery.state !== "consumed" || turnIndex !== delivery.turn_index + 1)) {
@@ -362,63 +302,39 @@ export async function consumePendingReply(
     await connectHealthyAdapter(adapter);
     let operation = await consumer.readAndCacheOperation(adapter, context);
     let observed = buildSubmittedObservation(context.selected, context.status, operation);
-    let acknowledged = delivery.state === "acknowledged" || delivery.state === "consumed";
 
     if (delivery.state === "intent") {
       const evidence = await observeAnswerDeliveryEvidence(
         adapter,
         operation,
         projection,
-        target.answers
+        answers
       );
-      if (evidence === "answered_exact") {
-        acknowledged = true;
-      } else if (isResolvedAnswerDeliveryEvidence(evidence)) {
-        await markAnswerDeliveryUncertain(consumer, deliveryStore, answerEvidenceDiagnostic(evidence), observed);
-      } else if (operation.status === "waiting_for_approval") {
-        await markAnswerDeliveryUncertain(consumer, deliveryStore, "unsupported_type", observed);
-      } else if (delivery.worker_command_id !== undefined || operation.status === "waiting_for_user_input" && evidence === "pending") {
-        acknowledged = await deliverAnswer(
-          consumer,
-          adapter,
-          operation,
-          projection,
-          target.answers,
-          deliveryStore,
-          delivery,
-          observed
-        );
-      } else {
-        await markAnswerDeliveryUncertain(
-          consumer,
-          deliveryStore,
-          operation.status === "waiting_for_user_input"
-            ? "interaction_not_found"
-            : "interaction_not_pending",
-          observed
-        );
+      if (evidence !== "answered_exact") {
+        if (evidence !== "pending" && evidence !== "missing") {
+          return await markAnswerDeliveryUncertain(consumer, deliveryStore, answerEvidenceDiagnostic(evidence), observed);
+        }
+        if (operation.status === "waiting_for_approval") {
+          return await markAnswerDeliveryUncertain(consumer, deliveryStore, "unsupported_type", observed);
+        }
+        if (delivery.worker_command_id === undefined && (operation.status !== "waiting_for_user_input" || evidence !== "pending")) {
+          return await markAnswerDeliveryUncertain(
+            consumer,
+            deliveryStore,
+            operation.status === "waiting_for_user_input" ? "interaction_not_found" : "interaction_not_pending",
+            observed
+          );
+        }
+        await deliverAnswer(consumer, adapter, operation, projection, answers, deliveryStore, delivery, observed);
       }
-    }
-
-    if (!acknowledged) {
-      throw answerDeliveryUncertain(delivery.diagnostic);
-    }
-    if (delivery.state === "intent") {
       await consumer.refreshOwnedLease(observed);
-      delivery = await deliveryStore.acknowledge(observed.repoId, observed.runId);
+      await deliveryStore.acknowledge(observed.repoId, observed.runId);
     }
 
-    // The acknowledgement proves delivery, but the operation status may
-    // still be the pre-answer waiting state. Re-read it before deciding
-    // whether local execution has actually resumed.
-    try {
-      operation = await readBoundOperation(adapter, context.binding);
-      observed = buildSubmittedObservation(context.selected, context.status, operation);
-    } catch {
-      // Keep the authoritative answer acknowledgement; the next invocation
-      // will reconcile the operation without issuing a replacement answer.
-    }
-    await consumer.cacheExternalStatus(context.selected, operation);
+    // The durable acknowledgement prevents redelivery even if the next read
+    // fails. Report that failure instead of republishing the pre-answer state.
+    operation = await consumer.readAndCacheOperation(adapter, context);
+    observed = buildSubmittedObservation(context.selected, context.status, operation);
 
     const consumed = await persistConsumedReply(
       consumer,
@@ -453,13 +369,7 @@ async function readBoundProjection(
   selected: EligibleDelegationRun
 ): Promise<AgentRunnerControlPlaneProjection> {
   const state = await new ControlPlaneStateStore(selected.root).read(selected.repoId, selected.runId);
-  if (
-    state === undefined
-    || state.operation_id === null
-    || state.projection === undefined
-    || state.projection.operation_id !== state.operation_id
-    || state.projection.interaction_type !== "user_input"
-  ) {
+  if (!state?.projection) {
     throw answerDeliveryInvalid("projection_binding_missing");
   }
   return state.projection;
@@ -493,7 +403,7 @@ async function deliverAnswer(
   deliveryStore: AnswerDeliveryStore,
   delivery: AnswerDeliveryRecord,
   observed: SubmittedDelegationRun
-): Promise<boolean> {
+): Promise<void> {
   const answer = {
     kind: "user_input" as const,
     interactionId: projection.interaction_id,
@@ -510,55 +420,48 @@ async function deliverAnswer(
         commandId = id;
       });
     assertAnswerAcknowledgement(response, projection, answers);
-    return true;
+    return;
   } catch (error) {
+    // A local failure after dispatch must not cause a second submission.
+    // Preserve the uncertain checkpoint and surface the actual fault.
+    if (!isControlPlaneError(error)) {
+      return markAnswerDeliveryUncertain(consumer, deliveryStore, "answer_dispatch_failed", observed, error);
+    }
     // A checkpointed command can be polled again, even after a transport
     // outage. Keep the intent instead of poisoning a still-pending delivery.
-    if (commandId !== undefined && error instanceof RepoReaderError && error.retryable) throw error;
-    // The acknowledgement may have been lost after the upstream answer
-    // was committed. Reconnect and inspect the exact interaction, but do
-    // not retry: the upstream answer API has no duplicate-delivery key.
+    if (commandId !== undefined && error.retryable) throw error;
   }
 
-  const evidence = await reconcileAnswerDeliveryEvidence(
-    adapter,
-    operation,
-    projection,
-    answers
-  );
-  if (evidence === "answered_exact") return true;
+  // The acknowledgement may have been lost after the upstream answer was
+  // committed. Inspect the exact interaction, never submit the answer again.
+  let evidence: AnswerDeliveryEvidence;
+  try {
+    await connectHealthyAdapter(adapter);
+    evidence = await observeAnswerDeliveryEvidence(adapter, operation, projection, answers);
+  } catch (error) {
+    return markAnswerDeliveryUncertain(
+      consumer, deliveryStore, "answer_delivery_unresolved", observed, isControlPlaneError(error) ? undefined : error
+    );
+  }
+  if (evidence === "answered_exact") return;
   await markAnswerDeliveryUncertain(
     consumer,
     deliveryStore,
     evidence === "pending" ? "answer_acknowledgement_invalid" : answerEvidenceDiagnostic(evidence),
     observed
   );
-  return false;
-}
-
-async function reconcileAnswerDeliveryEvidence(
-  adapter: CodexControlPlaneAdapter,
-  operation: ControlPlaneOperation,
-  projection: AgentRunnerControlPlaneProjection,
-  expectedAnswers: Record<string, string>
-): Promise<AnswerDeliveryEvidence> {
-  try {
-    await connectHealthyAdapter(adapter);
-    return await observeAnswerDeliveryEvidence(adapter, operation, projection, expectedAnswers);
-  } catch {
-    return "missing";
-  }
 }
 
 async function markAnswerDeliveryUncertain(
   consumer: ConsumerSession,
   deliveryStore: AnswerDeliveryStore,
   reason: string,
-  observed: SubmittedDelegationRun
+  observed: SubmittedDelegationRun,
+  cause?: unknown
 ): Promise<never> {
   await consumer.refreshOwnedLease(observed);
   await deliveryStore.markUncertain(observed.repoId, observed.runId, reason);
-  throw answerDeliveryUncertain(reason);
+  throw cause ?? answerDeliveryUncertain(reason);
 }
 
 async function persistConsumedReply(
@@ -604,17 +507,12 @@ async function persistConsumedReply(
     currentStatus
   );
 
-  let status = currentStatus;
-  if (status.status === "awaiting_input" && isResumedExecutionStatus(observed.operation.status)) {
-    await consumer.refreshOwnedLease(observed);
-    status = await runStore.writeStatus(buildRunningStatus(status, new Date().toISOString()));
-    await runStore.appendEventIfAbsent({
-      repo_id: observed.repoId,
-      run_id: observed.runId,
-      event_type: "thread_resumed",
-      summary: controlPlaneStateSummary(observed.operation)
-    });
-  }
+  // Use the same resume boundary as restart reconciliation. Writing running
+  // directly would charge the entire interval spent waiting for the user.
+  const current = { ...observed, status: currentStatus };
+  const resumed = isResumedExecutionStatus(observed.operation.status)
+    ? await mapAwaitingInputToRunning(consumer, current)
+    : current;
 
   const inputReceivedSummary = `input_received turn ${turnIndex}`;
   const events = await runStore.readEvents(observed.runId, observed.repoId);
@@ -636,5 +534,5 @@ async function persistConsumedReply(
 
   await consumer.refreshOwnedLease(observed);
   await deliveryStore.consume(observed.repoId, observed.runId);
-  return buildSubmittedObservation(observed, status, observed.operation);
+  return resumed;
 }

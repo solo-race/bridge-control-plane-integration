@@ -33,15 +33,23 @@ export function isNotFoundError(error: unknown): boolean {
   return hasFsErrorCode(error, "ENOENT");
 }
 
+export function isFileReadError(error: unknown): boolean {
+  return hasFsErrorCode(error, "ENOENT", "ENOTDIR", "EISDIR", "ELOOP", "EACCES", "EPERM", "EIO", "ENAMETOOLONG");
+}
+
+export function isFileWriteError(error: unknown): boolean {
+  return isFileReadError(error) || hasFsErrorCode(error, "EROFS", "ENOSPC", "EDQUOT");
+}
+
 export function isAlreadyExistsError(error: unknown): boolean {
   return hasFsErrorCode(error, "EEXIST");
 }
 
-function hasFsErrorCode(error: unknown, code: string): boolean {
-  return Boolean(
-    error
-      && typeof error === "object"
-      && "code" in error
-      && (error as { code?: unknown }).code === code
-  );
+export function isAlreadyExistsOrLoop(error: unknown): boolean {
+  return hasFsErrorCode(error, "EEXIST", "ELOOP");
+}
+
+export function hasFsErrorCode(error: unknown, ...codes: string[]): boolean {
+  return typeof error === "object" && error !== null && "code" in error
+    && typeof error.code === "string" && codes.includes(error.code);
 }

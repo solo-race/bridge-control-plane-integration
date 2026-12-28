@@ -165,6 +165,51 @@ describe("runtime accounting", () => {
     expect(checkpointed.active_runtime_ms).toBe(240_000);
   });
 
+  test.each(["completed", "failed", "timed_out", "canceled", "blocked_verification"] as const)(
+    "freezes the full active charge on %s instead of the 516 ms submission span", async (status) => {
+      const fixture = await createFixture("2026-09-16T100009Z-runtime-long", 12 * HOUR_MS);
+      const duration = 11 * HOUR_MS + 48 * 60_000;
+      await writeAttempt(fixture, {
+        state: "settled", startedAt: iso(T0), updatedAt: iso(T0 + 516),
+        runtimeActiveAt: iso(T0 + duration), runtimeActiveMs: duration
+      });
+      await writeStatus(fixture, status, iso(T0));
+      for (const hoursLater of [12, 24]) {
+        expect(await readBudget(fixture, T0 + hoursLater * HOUR_MS)).toMatchObject({
+          active_runtime_ms: duration, remaining_runtime_ms: 12 * 60_000
+        });
+      }
+    }
+  );
+
+  test("adds only the unabsorbed attempt charge to the terminal session checkpoint", async () => {
+    const fixture = await createFixture("2026-09-16T100010Z-runtime-settled-resume");
+    await new DelegationInteractionStore(fixture.root).writeSession({
+      repo_id: REPO_ID, run_id: fixture.runId, provider: "codex_app_server",
+      thread_id: "thread-1", turn_index: 1, last_consumed_reply_turn_index: 1,
+      active_runtime_ms: 240_000, created_at: iso(T0 + 240_000)
+    });
+    await writeAttempt(fixture, {
+      state: "settled", startedAt: iso(T0), updatedAt: iso(T0 + 516),
+      runtimeActiveAt: iso(T0 + HOUR_MS), runtimeActiveMs: 0
+    });
+    await writeStatus(fixture, "canceled", iso(T0));
+    expect((await readBudget(fixture, T0 + 5 * HOUR_MS)).active_runtime_ms).toBe(240_000);
+    await accrue(fixture, T0 + HOUR_MS + 20_000, 660_000);
+    await writeStatus(fixture, "completed", iso(T0));
+    expect(await readBudget(fixture, T0 + 6 * HOUR_MS)).toMatchObject({
+      active_runtime_ms: 260_000, remaining_runtime_ms: 640_000
+    });
+  });
+
+  test("uses the run's completion for historical settled starts without a runtime anchor", async () => {
+    const fixture = await createFixture("2026-09-16T100011Z-runtime-legacy");
+    await writeAttempt(fixture, { state: "settled", startedAt: iso(T0), updatedAt: iso(T0 + 516) });
+    const status = await writeStatus(fixture, "completed", iso(T0));
+    await new DelegationRunStore(fixture.root).writeStatus({ ...status, completed_at: iso(T0 + 600_000) });
+    expect((await readBudget(fixture, T0 + 24 * HOUR_MS)).active_runtime_ms).toBe(600_000);
+  });
+
   test("does not charge a parked interval and restarts the charge at the resume boundary", async () => {
     const fixture = await createFixture("2026-09-16T100006Z-runtime-park");
     await writeAttempt(fixture, {

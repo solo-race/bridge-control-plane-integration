@@ -1,10 +1,11 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { isRepoRelativeFilePath } from "../policies/repo-relative-file-path.js";
 import { redactSecretValues } from "../policies/secret-patterns.js";
 import { RepoReaderError, toRepoReaderError } from "./errors.js";
 
 export type ToolContent = { type: "text"; text: string };
 
-export type SuccessEnvelope<T> = {
+type SuccessEnvelope<T> = {
   structuredContent: T;
   content: ToolContent[];
   _meta?: Record<string, unknown>;
@@ -96,6 +97,13 @@ function sanitizeDiagnostics(diagnostics: Record<string, unknown>): Record<strin
   copyShaDiagnostic(diagnostics, safe, "current_sha256");
   copyShaDiagnostic(diagnostics, safe, "expected_old_sha256");
   copySafeTextDiagnostic(diagnostics, safe, "recovery_hint");
+  const { reason, next_offset } = diagnostics;
+  if (typeof reason === "string" && ["FILE_CHANGED", "CHUNK_CHECKSUM_MISMATCH", "CHECKSUM_MISMATCH", "UPLOAD_OFFSET_MISMATCH"].includes(reason)) {
+    safe.reason = reason;
+    if (typeof next_offset === "number" && Number.isSafeInteger(next_offset) && next_offset >= 0) {
+      safe.next_offset = next_offset;
+    }
+  }
 
   return Object.keys(safe).length > 0 ? safe : undefined;
 }
@@ -105,7 +113,7 @@ function copyPathArrayDiagnostic(source: Record<string, unknown>, target: Record
   if (!Array.isArray(value)) {
     return;
   }
-  const paths = value.filter(isSafeRepoPath);
+  const paths = value.filter(isRepoRelativeFilePath);
   if (paths.length > 0) {
     target[key] = paths;
   }
@@ -113,7 +121,7 @@ function copyPathArrayDiagnostic(source: Record<string, unknown>, target: Record
 
 function copyPathDiagnostic(source: Record<string, unknown>, target: Record<string, unknown>, key: string): void {
   const value = source[key];
-  if (isSafeRepoPath(value)) {
+  if (isRepoRelativeFilePath(value)) {
     target[key] = value;
   }
 }
@@ -134,14 +142,4 @@ function copySafeTextDiagnostic(source: Record<string, unknown>, target: Record<
   if (redacted === value) {
     target[key] = value;
   }
-}
-
-function isSafeRepoPath(value: unknown): value is string {
-  if (typeof value !== "string" || value.length === 0) {
-    return false;
-  }
-  if (value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value) || value.includes("\\")) {
-    return false;
-  }
-  return value.split("/").every((part) => part.length > 0 && part !== "." && part !== "..");
 }

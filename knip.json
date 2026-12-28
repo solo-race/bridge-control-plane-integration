@@ -1,0 +1,21 @@
+{
+  "workspaces": {
+    "bridge": {
+      "entry": [
+        "src/cli/{connect-gpt,local-tool,stdio-mcp,run-codex-task,run-codex-cancel}.ts!",
+        "src/{server,runner/main}.ts!",
+        "scripts/smoke-*.mjs",
+        "tests/**/*.test.{ts,mjs}"
+      ],
+      "project": ["src/**/*.{ts,mjs}!", "tests/**/*.{ts,mjs}"]
+    },
+    "control-plane": {
+      "entry": [
+        "src/{server,hook_installer,admin,worker,local_cli}.ts!",
+        "src/scripts/{external_mcp_client,external_mcp_client_daemon,mcp_live_smoke,public_hygiene_check}.ts!",
+        "tests/**/*.test.{ts,mjs}"
+      ],
+      "project": ["src/**/*.ts!", "tests/**/*.ts"]
+    }
+  }
+}

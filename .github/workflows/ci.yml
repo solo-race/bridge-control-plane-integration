@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   bridge:
     name: Bridge / Node.js 24
@@ -15,16 +18,13 @@ jobs:
         with:
           node-version: "24"
       - run: corepack pnpm install --frozen-lockfile
+      - name: Check production entry points and unused exports in both modules
+        run: corepack pnpm run check:exports
       - run: corepack pnpm --dir bridge run typecheck
       - run: corepack pnpm --dir bridge run lint
       - run: corepack pnpm --dir bridge test --maxWorkers=3 --testTimeout=30000
       - run: corepack pnpm --dir bridge run build
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          version: latest-known
-          require-checksums: true
-          python-version: "3.13"
-      - run: uv sync --locked --package codex-control-plane-mcp
+      - run: corepack pnpm --dir control-plane run build
       - name: Check Bridge against the local control plane
         working-directory: bridge
         run: node --import tsx scripts/smoke-control-plane.mjs
@@ -32,48 +32,64 @@ jobs:
         working-directory: bridge
         run: node scripts/smoke-workspace-cli.mjs
 
-  test:
-    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+  control-plane:
+    name: Control plane / Node.js 24 / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
-
     steps:
-      - name: Check out
-        uses: actions/checkout@v4
-
-      - name: Set up uv and Python
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          version: latest-known
-          require-checksums: true
-          python-version: ${{ matrix.python-version }}
-
-      - name: Unit and contract tests
-        run: uv run --locked --package codex-control-plane-mcp --extra dev python -m pytest -q control-plane/tests
-
-      - name: Compile
-        run: uv run --locked --package codex-control-plane-mcp --extra dev python -m compileall -q control-plane/codex_control_plane_mcp control-plane/tests control-plane/scripts
-
-      - name: MCP protocol smoke
-        run: uv run --locked --package codex-control-plane-mcp --extra dev python control-plane/scripts/mcp_live_smoke.py --scenario protocol
-
-  build:
-    name: Build package
-    runs-on: windows-latest
-    steps:
-      - name: Check out
-        uses: actions/checkout@v4
-
-      - name: Set up uv and Python
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+          node-version: "24"
+      - run: corepack pnpm install --frozen-lockfile
+      - run: corepack pnpm --dir control-plane run typecheck
+      - run: corepack pnpm --dir control-plane run lint
+      - run: corepack pnpm --dir control-plane test --maxWorkers=3 --testTimeout=30000
+      - run: corepack pnpm --dir control-plane run build
+      - run: corepack pnpm --dir control-plane run smoke
+      - name: Check both Windows stdio launchers
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process';
+          import assert from 'node:assert/strict';
+          for (const [exe, ...args] of [
+            ['cmd.exe', '/d', '/c', 'control-plane\\run.cmd'],
+            ['pwsh', '-NoProfile', '-File', 'control-plane/run.ps1'],
+          ]) {
+            const input = '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n';
+            const reply = execFileSync(exe, args, { input, encoding: 'utf8', timeout: 30000 });
+            assert.equal(JSON.parse(reply).result.serverInfo.name, 'codex-control-plane-mcp');
+          }
+          NODE
+      - name: Verify the private package outside the workspace
+        if: runner.os == 'Linux'
+        run: |
+          corepack pnpm --dir control-plane pack --out "$RUNNER_TEMP/control-plane.tgz"
+          cd "$RUNNER_TEMP"
+          tar -xzf control-plane.tgz
+          cd package
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { execFileSync } from 'node:child_process';
+          import { accessSync, constants, existsSync, readFileSync } from 'node:fs';
+          const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+          assert.equal(existsSync('dist/scripts'), false, 'development scripts must not ship');
+          for (const entry of Object.values(pkg.bin)) {
+            accessSync(entry, constants.X_OK);
+            assert.match(readFileSync(entry, 'utf8'), /^#!\/usr\/bin\/env node/);
+          }
+          const input = '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n';
+          const reply = execFileSync(pkg.bin[pkg.name], { input, encoding: 'utf8', timeout: 30000 });
+          assert.deepEqual(JSON.parse(reply).result.serverInfo, { name: pkg.name, version: pkg.version });
+          NODE
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
         with:
-          version: latest-known
-          require-checksums: true
-          python-version: "3.13"
-
-      - name: Build wheel and sdist
-        run: uv build --package codex-control-plane-mcp --out-dir control-plane/dist
+          name: codex-control-plane-mcp
+          path: ${{ runner.temp }}/control-plane.tgz
+          if-no-files-found: error

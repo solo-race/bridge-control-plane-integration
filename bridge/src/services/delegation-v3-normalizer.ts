@@ -1,52 +1,29 @@
+import { sameStringSet } from "../runtime/string-set.js";
+import { isRecord } from "../runtime/is-record.js";
 import {
   DelegationResultV3Schema,
   DelegationRunManifestV3Schema,
   DelegationTaskV3InputSchema,
   DelegationTaskV3Schema,
-  type DelegationLineageV3,
   type DelegationProductBindingV3,
   type DelegationResultV3,
   type DelegationRunManifestV3,
   type DelegationTaskV3,
-  type DelegationTaskV3Input
+  type DelegationTaskV3ToolInput
 } from "../contracts/delegation-v3.contract.js";
 import type { ProductContextSelectionResult } from "../contracts/product-contract.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { hashCanonical } from "./product-contract-service.js";
 
-export function normalizeDelegationTaskV3(rawInput: DelegationTaskV3Input): DelegationTaskV3 {
-  return normalizeDelegationTaskV3Internal(rawInput);
-}
-
-export function normalizeDelegationTaskV3WithLineage(
-  rawInput: DelegationTaskV3Input,
-  resolvedLineage: DelegationLineageV3
-): DelegationTaskV3 {
-  return normalizeDelegationTaskV3Internal(rawInput, resolvedLineage);
-}
-
-function normalizeDelegationTaskV3Internal(
-  rawInput: DelegationTaskV3Input,
-  resolvedLineage?: DelegationLineageV3
-): DelegationTaskV3 {
+export function normalizeDelegationTaskV3(rawInput: DelegationTaskV3ToolInput): DelegationTaskV3 {
   const input = DelegationTaskV3InputSchema.parse(rawInput);
-  if (input.lineage && !resolvedLineage) {
+  if (input.lineage) {
     throw validationError("Delegation v3 lineage must be resolved and integrity-bound by the server.");
   }
-  if (!input.lineage && resolvedLineage) {
-    throw validationError("Resolved Delegation v3 lineage requires caller lineage input.");
-  }
-  const common = {
+  const base = {
     repo_id: input.repo_id,
     title: normalizeText(input.title),
     task_kind: input.task_kind,
-    assignment: normalizeText(input.assignment),
-    outcome: {
-      beneficiary: normalizeText(input.outcome.beneficiary),
-      current_problem: normalizeText(input.outcome.current_problem),
-      desired_outcome: normalizeText(input.outcome.desired_outcome),
-      why_now: normalizeText(input.outcome.why_now)
-    },
     ...(input.relevant_context ? { relevant_context: normalizeText(input.relevant_context) } : {}),
     starting_points: [...input.starting_points],
     authorization_scope: [...input.authorization_scope],
@@ -57,11 +34,25 @@ function normalizeDelegationTaskV3Internal(
     technical_acceptance_criteria: normalizeCriteria(input.technical_acceptance_criteria, "TAC"),
     ...(input.validation ? { validation: input.validation } : {}),
     runner: input.runner,
-    ...(resolvedLineage ? { lineage: resolvedLineage } : {}),
     ...(input.run_id ? { run_id: input.run_id } : {})
   };
 
-  if (input.task_kind === "product_slice" || input.task_kind === "product_correction") {
+  if (input.task_kind === "prompt") {
+    return DelegationTaskV3Schema.parse({ ...base, prompt: input.prompt });
+  }
+
+  const common = {
+    ...base,
+    assignment: normalizeText(input.assignment),
+    outcome: {
+      beneficiary: normalizeText(input.outcome.beneficiary),
+      current_problem: normalizeText(input.outcome.current_problem),
+      desired_outcome: normalizeText(input.outcome.desired_outcome),
+      why_now: normalizeText(input.outcome.why_now)
+    }
+  };
+
+  if ("product_alignment" in input) {
     return DelegationTaskV3Schema.parse({
       ...common,
       product_alignment: {
@@ -84,17 +75,13 @@ function normalizeDelegationTaskV3Internal(
     });
   }
 
-  if ("security_context" in input) {
-    return DelegationTaskV3Schema.parse({
-      ...common,
-      security_context: {
-        protected_contract: normalizeText(input.security_context.protected_contract),
-        failure_risk: normalizeText(input.security_context.failure_risk)
-      }
-    });
-  }
-
-  throw validationError("Delegation task kind could not be normalized.");
+  return DelegationTaskV3Schema.parse({
+    ...common,
+    security_context: {
+      protected_contract: normalizeText(input.security_context.protected_contract),
+      failure_risk: normalizeText(input.security_context.failure_risk)
+    }
+  });
 }
 
 export function reviewRequirementForDelegationTaskV3(task: DelegationTaskV3): "product_required" | "technical_only" {
@@ -107,14 +94,13 @@ export function buildDelegationProductBindingV3(
   task: DelegationTaskV3,
   selection?: ProductContextSelectionResult
 ): DelegationProductBindingV3 {
-  const productTask = task.task_kind === "product_slice" || task.task_kind === "product_correction";
-  if (!productTask) {
+  if (!("product_alignment" in task)) {
     if (selection) {
       throw validationError("Technical delegation tasks cannot carry selected product binding in v3.");
     }
     return { kind: "not_required" };
   }
-  if (!selection || !("product_alignment" in task)) {
+  if (!selection) {
     throw validationError("Product delegation tasks require a selected repository product context.");
   }
   if (selection.snapshot_sha256 !== hashCanonical(selection.snapshot)) {
@@ -124,7 +110,7 @@ export function buildDelegationProductBindingV3(
     throw validationError("Selected product user does not match the task product alignment.");
   }
   const selectedJobs = selection.snapshot.jobs_to_be_done.map(({ id }) => id);
-  if (!sameSet(selectedJobs, task.product_alignment.job_ids)) {
+  if (!sameStringSet(selectedJobs, task.product_alignment.job_ids)) {
     throw validationError("Selected product jobs do not match the task product alignment.");
   }
   return {
@@ -152,7 +138,7 @@ export function delegationBaselineSha256V3(baseline: DelegationRunManifestV3["ba
 }
 
 export function delegationManifestSha256V3(manifest: DelegationRunManifestV3): string {
-  return hashCanonical(parseDelegationManifestV3(manifest));
+  return hashCanonical(manifest);
 }
 
 export function parseDelegationManifestV3(value: unknown): DelegationRunManifestV3 {
@@ -215,19 +201,11 @@ function normalizeDelegationResultV3Compatibility(value: unknown): { value: unkn
   };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function normalizeCriteria(
   input: readonly (string | { id?: string; criterion: string })[],
   prefix: "PAC" | "TAC"
 ): Array<{ id: string; criterion: string }> {
-  const explicitIds = input.flatMap((entry) => typeof entry === "string" || !entry.id ? [] : [entry.id]);
-  if (new Set(explicitIds).size !== explicitIds.length) {
-    throw validationError(`Duplicate explicit ${prefix} criterion ids are not allowed.`);
-  }
-  const used = new Set(explicitIds);
+  const used = new Set(input.flatMap((entry) => typeof entry === "string" || !entry.id ? [] : [entry.id]));
   let next = 1;
   return input.map((entry) => {
     const criterion = normalizeText(typeof entry === "string" ? entry : entry.criterion);
@@ -248,10 +226,6 @@ function normalizeText(value: string): string {
 
 function normalizeTextList(values: readonly string[]): string[] {
   return values.map(normalizeText);
-}
-
-function sameSet(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((value) => right.includes(value));
 }
 
 function validationError(message: string): RepoReaderError {

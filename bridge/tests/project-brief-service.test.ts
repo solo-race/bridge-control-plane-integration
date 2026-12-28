@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
+import { ProductContractService } from "../src/services/product-contract-service.js";
 import { ProjectBriefResultSchema } from "../src/contracts/project.contract.js";
 import type { ProductContract } from "../src/contracts/product-contract.contract.js";
 import { ProjectBriefService } from "../src/services/project-brief-service.js";
@@ -164,12 +165,15 @@ describe("ProjectBriefService", () => {
     expect(result.key_docs).toEqual([expect.objectContaining({ path: "README.md" })]);
   });
 
-  test("keeps product briefing active when technical includes are empty", async () => {
+  test("loads product truth once even when technical includes are empty", async ({ onTestFinished }) => {
     const fixture = await createRepoFixture();
     await writeFile(join(fixture.root, "README.md"), "# Demo App\nA useful project.\n");
     await writeFile(join(fixture.root, "docs", "product-contract.json"), `${JSON.stringify(productContract(), null, 2)}\n`);
 
+    const load = vi.spyOn(ProductContractService.prototype, "load");
+    onTestFinished(() => { load.mockRestore(); });
     const result = await projectBrief(fixture.root, { include: [] });
+    expect(load).toHaveBeenCalledOnce();
 
     expect(result.product_brief).toMatchObject({ status: "configured", planning_readiness: "product_grounded" });
     expect(result).not.toHaveProperty("product_context");

@@ -24,6 +24,16 @@ describe("ValidationService", () => {
     expect(source).toContain("runProcessWithTail({");
     expect(source).not.toContain("shell: true");
   });
+  test("rejects a malformed package rather than planning scripts from it", async () => {
+    const root = await fixtureRepo({ pythonMarker: true });
+    await writeFile(join(root, "package.json"), "null");
+    await expect(service(root).validate({ repo_id: "fixture", profile: "test", dry_run: true }))
+      .rejects.toMatchObject({ code: "VALIDATION_PROFILE_UNAVAILABLE" });
+    await expect(service(root, { validation_profiles: { test: { runner: "make", target: "verify" } } })
+      .validate({ repo_id: "fixture", profile: "test", dry_run: true }))
+      .resolves.toMatchObject({ commands: [{ command: "make verify" }] });
+  });
+
   test("selects pytest for a Python repository without package.json", async () => {
     const root = await fixtureRepo({ pythonMarker: true, localPython: true });
     const result = await service(root).validate({ repo_id: "fixture", profile: "test", dry_run: true });

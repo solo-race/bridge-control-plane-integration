@@ -134,7 +134,7 @@ test.each([
 
 test.each([
   [1_200_000, 1_200],
-  [7_200_001, 7_200],
+  [7_200_001, 7_201],
   [450_001, 451],
   [1, 1]
 ])("transmits the effective Pi budget for %i ms as %i seconds", async (max_runtime_ms, seconds) => {
@@ -150,17 +150,21 @@ test.each([
   ]);
 });
 
-test("keeps upstream execution separate from missing RESULT.json and records actual paths", async () => {
+test("records actual paths on completed turns even when Pi produces no RESULT.json", async () => {
   const f = await fixture({ statusSequence: ["running", "completed"] });
   await expect(progressAdmittedRun(f.consumer(), target, {
     ...progressOptions(),
     onIdle: () => writeFile(join(f.root, "src/restore.ts"), "export const value = 1;\n")
-  })).resolves.toEqual({ kind: "terminal", status: "blocked_verification" });
+  })).resolves.toEqual({ kind: "terminal", status: "completed" });
   const status = await agentRunsHandler(toolTarget, { registry: f.registry });
   expect(status.structuredContent).toMatchObject({ run: {
-    control_plane_status: "completed", status: { result_found: false, changed_paths: ["src/restore.ts"] }
+    control_plane_status: "completed", status: {
+      result_found: true, changed_paths: ["src/restore.ts"], execution: { outcome: "completed", tests: "not_observed" }
+    }
   } });
-  await expect(readFile(join(f.root, f.manifest.result_json_path))).rejects.toMatchObject({ code: "ENOENT" });
+  expect(JSON.parse(await readFile(join(f.root, f.manifest.result_json_path), "utf8"))).toMatchObject({
+    status: "completed", changed_files: ["src/restore.ts"], tests: []
+  });
 });
 
 test.each(["stage", "chmod"] as const)("detects an unreported %s change to an already dirty path", async (change) => {
@@ -173,8 +177,11 @@ test.each(["stage", "chmod"] as const)("detects an unreported %s change to an al
       else await chmod(join(f.root, path), 0o755);
       await writeV3Result(f.root, runId, { changed_files: [] });
     }
-  })).resolves.toEqual({ kind: "terminal", status: "blocked_verification" });
+  })).resolves.toEqual({ kind: "terminal", status: "completed" });
   expect(await f.runs.readStatus(runId)).toMatchObject({ result_found: true, changed_paths: [path] });
+  expect(JSON.parse(await readFile(join(f.root, f.manifest.result_json_path), "utf8"))).toMatchObject({
+    status: "completed", changed_files: [path]
+  });
 });
 
 test("does not submit after a queued Pi baseline changes only in the index", async () => {
@@ -310,23 +317,34 @@ test("does not mark Pi canceled until its bound operation ends", async () => {
   await expect(instance.pollSubmitted(target, {
     onIdle: async () => expect(await f.runs.readStatus(runId)).toMatchObject({ status: "running" })
   })).resolves.toMatchObject({
-    stopReason: "canceled", status: { status: "canceled", changed_paths: ["src/app.ts"], result_found: false }
+    stopReason: "canceled", status: {
+      status: "canceled", changed_paths: ["src/app.ts"], result_found: true, execution: { outcome: "canceled" }
+    }
   });
   expect((await f.controlPlane.readCalls()).filter(({ name }) => name === "codex_interrupt_turn")).toEqual([
     { name: "codex_interrupt_turn", args: { operation_id: "operation-1" } }
   ]);
 });
 
-test("records partial Pi edits on Worker failure without inventing a result", async () => {
+test("records committed and partial Pi edits on Worker failure without claiming completion", async () => {
   const f = await fixture({ statusSequence: ["running", "failed"] });
   await expect(progressAdmittedRun(f.consumer(), target, {
     ...progressOptions(),
-    onIdle: () => writeFile(join(f.root, "src/restore.ts"), "export const value = 1;\n")
+    onIdle: async () => {
+      await writeFile(join(f.root, "src/app.ts"), "export const value = 3;\n");
+      execFileSync("git", [
+        "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "app", "--", "src/app.ts"
+      ], { cwd: f.root });
+      await writeFile(join(f.root, "src/restore.ts"), "export const value = 1;\n");
+    }
   })).resolves.toEqual({ kind: "terminal", status: "failed" });
   expect(await f.runs.readStatus(runId)).toMatchObject({
-    status: "failed", changed_paths: ["src/restore.ts"], result_found: false
+    status: "failed", changed_paths: ["src/app.ts", "src/restore.ts"], result_found: true,
+    execution: { outcome: "failed", report: null, tests: "not_observed" }
   });
-  await expect(readFile(join(f.root, f.manifest.result_json_path))).rejects.toMatchObject({ code: "ENOENT" });
+  expect(JSON.parse(await readFile(join(f.root, f.manifest.result_json_path), "utf8"))).toMatchObject({
+    status: "blocked", changed_files: ["src/app.ts", "src/restore.ts"], tests: []
+  });
 });
 
 const followUpId = "2026-07-19T000001Z-pi-follow-up";

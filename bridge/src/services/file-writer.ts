@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
 import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { posix } from "node:path";
+import { sha256 } from "../runtime/sha256.js";
 import type { WriteFileActionSchema, WriteFileInput, WriteFileResult, WriteGroupedEditChange } from "../contracts/write.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { atomicWriteFile, isNotFoundError } from "../runtime/fs-helpers.js";
@@ -38,7 +38,7 @@ type ComputedWrite = {
   nextContent: Buffer;
 };
 
-export type WriteGroupedEditResult = Omit<WriteFileResult, "action" | "summary"> & {
+type WriteGroupedEditResult = Omit<WriteFileResult, "action" | "summary"> & {
   action: "edit";
   summary: string;
 };
@@ -211,6 +211,7 @@ export class FileWriter {
   private async resolveTarget(repoPath: string, createDirs: boolean, dryRun = false): Promise<WriteTarget> {
     try {
       const resolved = await this.sandbox.resolve(repoPath);
+      assertNotRunnerStatus(resolved.realRepoPath);
       if (!resolved.stat.isFile()) {
         throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Not a regular file: ${resolved.repoPath}`);
       }
@@ -231,7 +232,12 @@ export class FileWriter {
       }
     }
 
+    assertNotRunnerStatus(repoPath);
     await this.ensureParentDirectory(repoPath, createDirs, dryRun);
+    if (!dryRun && posix.basename(repoPath).toLowerCase() === "runner.status.json") {
+      const parent = await this.sandbox.resolve(posix.dirname(repoPath));
+      assertNotRunnerStatus(posix.join(parent.realRepoPath, "runner.status.json"));
+    }
     return {
       exists: false,
       repoPath,
@@ -273,6 +279,13 @@ export class FileWriter {
         }
       }
     }
+  }
+}
+
+// Runner status is readable, but is the authority for the execution receipt.
+function assertNotRunnerStatus(path: string): void {
+  if (/^\.chatgpt\/codex-runs\/[^/]+\/runner\.status\.json$/i.test(path)) {
+    throw new RepoReaderError("INTERNAL_ARTIFACT_BLOCKED", "Only the runner can publish run status.");
   }
 }
 
@@ -406,10 +419,6 @@ function summarizeGroupedEdit(repoPath: string, editCount: number, changed: bool
     return `Dry run would apply ${editCount} ${editCount === 1 ? "edit" : "edits"} to ${repoPath}.`;
   }
   return `Applied ${editCount} ${editCount === 1 ? "edit" : "edits"} to ${repoPath}.`;
-}
-
-function sha256(content: Buffer): string {
-  return createHash("sha256").update(content).digest("hex");
 }
 
 async function assertWithinRoot(root: string, target: string): Promise<void> {

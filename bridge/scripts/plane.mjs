@@ -51,8 +51,13 @@ function unitPath(value) {
   return value.replaceAll("%", "%%");
 }
 
+function isNodeEntry(path) {
+  return /\.[cm]?js$/i.test(path);
+}
+
 export function renderPlaneUnits({ root, node, worker, config, envFile, path, unified = false }) {
   const workspace = unified ? ["CODEX_WORKSPACE_BRIDGE_CONFIG=" + config] : [];
+  const workerCommand = isNodeEntry(worker) ? [node, worker] : [worker];
   const header = "[Unit]\n";
   const common = [
     "[Service]",
@@ -69,9 +74,9 @@ export function renderPlaneUnits({ root, node, worker, config, envFile, path, un
   const limits = "\nStartLimitIntervalSec=60\nStartLimitBurst=3\n";
   const install = "\n\n[Install]\nWantedBy=default.target\n";
   return {
-    // The worker drains and closes its app-server on SIGINT; SIGTERM bypasses that cleanup.
+    // Keep SIGINT for compatibility with independently installed workers.
     [workerUnit]: header + "Description=Codex control-plane worker" + limits + "\n" + common + "\nKillSignal=SIGINT\nExecStart="
-      + execCommand("/usr/bin/env", ...workspace, "CODEX_MCP_EXECUTION_MODE=worker", worker) + install,
+      + execCommand("/usr/bin/env", ...workspace, "CODEX_MCP_EXECUTION_MODE=worker", ...workerCommand) + install,
     [runnerUnit]: header + "Description=GPT Repo delegation runner\nAfter=" + workerUnit + limits + "\n" + common
       + "\nExecStart=" + execCommand(...(unified ? ["/usr/bin/env", ...workspace] : []), node, join(root, "dist/runner/main.js"), "--config", config) + install
   };
@@ -79,7 +84,7 @@ export function renderPlaneUnits({ root, node, worker, config, envFile, path, un
 
 function checkExecutable(path) {
   if (!statSync(path).isFile()) throw new Error("Not an executable file: " + path);
-  accessSync(path, constants.X_OK);
+  accessSync(path, isNodeEntry(path) ? constants.R_OK : constants.X_OK);
 }
 
 function locateWorker() {
@@ -109,7 +114,7 @@ function install(envPath) {
   const configPath = resolve(config);
   const parsed = JSON.parse(readFileSync(configPath, "utf8"));
   const runner = parsed.delegation_runner;
-  if (runner?.enabled !== true || (runner.provider ?? "codex_app_server") !== "codex_app_server" || !runner.repos?.length) {
+  if (runner?.enabled !== true || !["codex_app_server", "pi_rpc"].includes(runner.provider ?? "codex_app_server") || !runner.repos?.length) {
     throw new Error("Enable delegation_runner with approved repositories before installing services.");
   }
   const executable = runner.control_plane?.executable;

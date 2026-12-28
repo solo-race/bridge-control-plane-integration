@@ -1,6 +1,6 @@
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { DelegationAttemptStore as AgentRunnerAttemptStore } from "../src/delegation/attempt-store.js";
 import { DelegationInteractionStore as AgentRunnerInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationRunStore as AgentRunnerRunStore } from "../src/delegation/run-store.js";
@@ -8,6 +8,7 @@ import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-st
 import { DelegationSupervisorStore as AgentRunnerSupervisorStore } from "../src/delegation/supervisor-store.js";
 import { AgentRunsInputSchema, AgentRunsResultSchema } from "../src/contracts/agent-runs.contract.js";
 import { RepoReaderError } from "../src/runtime/errors.js";
+import { AgentReplyService } from "../src/services/agent-reply-service.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
@@ -18,6 +19,20 @@ const RUN_B = "2026-07-13T100000Z-queued-task";
 const RUN_C = "2026-07-13T110000Z-latest-task";
 
 describe("AgentRunsService", () => {
+  test("does not present an old running artifact as live without a Plane binding", async () => {
+    const { root } = await createRepoFixture();
+    await writeQueuedV3Run(root, RUN_B, { runner: "codex_app_server" });
+    await new AgentRunnerRunStore(root).writeStatus({
+      repo_id: "fixture", run_id: RUN_B, runner: "codex_app_server", status: "running",
+      ...runnerStatusBinding(RUN_B, 3), result_found: false,
+      validation: { status: "missing" },
+      commit: { attempted: false, allowed: false, status: "skipped" }
+    });
+    expect((await service(root).read({ repo_id: "fixture", run_id: RUN_B })).run).toMatchObject({
+      effective_status: "running", control_plane: { activity: "outcome_unknown" }
+    });
+  });
+
   test("reports the assigned Codex thread name without exposing private thread ids", async () => {
     const fixture = await createRepoFixture();
     const threadName = "SQLite migration [2026-07-13 10:00:00Z]";
@@ -153,6 +168,20 @@ describe("AgentRunsService", () => {
 
     expect(result.revision).not.toBe(0);
     expect(result.supervisor?.revision).toBe(1);
+  });
+
+  test.each(["link", "dangling link", "file"])("rejects a runs-root %s before listing, waiting, or reading detail", async (kind) => {
+    const { root } = await createRepoFixture();
+    await mkdir(join(root, ".chatgpt"));
+    const path = join(root, ".chatgpt", "codex-runs");
+    if (kind === "file") await writeFile(path, "not a directory");
+    else await symlink(join(root, kind === "link" ? "src" : "absent"), path, "dir");
+    const runs = new AgentRunsService(root, new PathSandbox(root), {
+      sleep: async () => { throw new Error("unsafe roots must not be polled"); }
+    });
+    for (const input of [{}, { run_id: RUN_A }, { wait_after_revision: 0 }, { run_id: RUN_A, wait_after_revision: 0 }]) {
+      await expect(runs.read({ repo_id: "fixture", ...input })).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
+    }
   });
 
   test("projects the durable admission block as bounded run ids", async () => {
@@ -388,6 +417,39 @@ describe("AgentRunsService", () => {
     expect(detail.warnings).toContain("AGENT_RUN_EVENT_INVALID");
   });
 
+  test("does not mask unexpected status-reader failures as invalid artifacts in list or detail", async () => {
+    const { root } = await createRepoFixture();
+    await writeRun(root, RUN_A, { mode: "manual" });
+    const bug = new TypeError("unexpected reader failure");
+    const status = vi.spyOn(AgentRunnerRunStore.prototype, "readStatus").mockRejectedValue(bug);
+    onTestFinished(() => status.mockRestore());
+
+    await expect(service(root).read({ repo_id: "fixture", run_id: RUN_A })).rejects.toBe(bug);
+    await expect(service(root).read({ repo_id: "fixture" })).rejects.toBe(bug);
+  });
+
+  test("does not substitute a runtime budget when the attempt reader throws unexpectedly", async () => {
+    const { root } = await createRepoFixture();
+    await writeQueuedV3Run(root, RUN_B);
+    const bug = new TypeError("unexpected attempt failure");
+    const attempt = vi.spyOn(AgentRunnerAttemptStore.prototype, "read").mockRejectedValueOnce(bug);
+    onTestFinished(() => attempt.mockRestore());
+
+    await expect(service(root).read({ repo_id: "fixture", run_id: RUN_B })).rejects.toBe(bug);
+  });
+
+  test("retains legacy runner metadata and warns about a missing pending interaction", async () => {
+    const { root } = await createRepoFixture();
+    const runner = { mode: "queued", requested_runner: "codex_sdk", auto_start: false, commit_after_green: true } as const;
+    await writeRun(root, RUN_B, runner);
+    await writeStatus(root, RUN_B, "fixture", "awaiting_input");
+
+    const detail = await service(root).read({ repo_id: "fixture", run_id: RUN_B });
+    expect(detail.run?.runner).toEqual(runner);
+    expect(detail.run?.interaction).toBeUndefined();
+    expect(detail.warnings).toContain("AGENT_RUN_INTERACTION_INVALID");
+  });
+
   test("never trusts mismatched status or event identities", async () => {
     const fixture = await createRepoFixture();
     await writeRun(fixture.root, RUN_B, { mode: "queued", requested_runner: "codex_sdk" });
@@ -462,6 +524,17 @@ describe("AgentRunsService", () => {
     expect(result.next_tool_payloads.repo_codex_review).toEqual({ repo_id: "fixture", run_id: RUN_B });
   });
 
+  test("reports invalid status instead of waiting on a fabricated revision", async () => {
+    const { root } = await createRepoFixture();
+    await writeRun(root, RUN_B, { mode: "queued", requested_runner: "codex_sdk" });
+    await writeFile(join(root, runArtifactPaths(RUN_B).status), "{ malformed");
+    const runs = new AgentRunsService(root, new PathSandbox(root), {
+      sleep: async () => { throw new Error("invalid status should not enter the wait loop"); }
+    });
+    await expect(runs.read({ repo_id: "fixture", run_id: RUN_B, wait_after_revision: 0 }))
+      .rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
+  });
+
   test("uses the selected run revision for detail waits and responses", async () => {
     const fixture = await createRepoFixture();
     await writeRun(fixture.root, RUN_B, { mode: "queued", requested_runner: "codex_sdk" });
@@ -503,6 +576,9 @@ describe("AgentRunsService", () => {
 
   test("wakes list waits when a run changes below an independent supervisor revision", async () => {
     const fixture = await createRepoFixture();
+    // The changed run is outside both the first page and the first revision batch.
+    await Promise.all(Array.from({ length: 33 }, (_, index) =>
+      writeRun(fixture.root, `${RUN_C}-${index}`, { mode: "manual" })));
     await writeRun(fixture.root, RUN_B, { mode: "queued", requested_runner: "codex_sdk" });
     await writeStatus(fixture.root, RUN_B, "fixture", "completed", 1);
     const supervisor = new AgentRunnerSupervisorStore(fixture.root);
@@ -530,6 +606,7 @@ describe("AgentRunsService", () => {
       }
     }).read({ repo_id: "fixture", wait_after_revision: initialRevision, wait_timeout_ms: 1_000 });
 
+    expect(updated).toBe(true);
     expect(result.revision).not.toBe(initialRevision);
     expect(result.supervisor?.revision).toBe(5);
   });
@@ -557,6 +634,44 @@ describe("AgentRunsService", () => {
     await expect(service(fixture.root).read({ repo_id: "fixture", run_id: RUN_A })).rejects.toMatchObject({
       code: "AGENT_RUN_ARTIFACT_INVALID"
     } satisfies Partial<RepoReaderError>);
+  });
+
+  test.each([".chatgpt", ".chatgpt/codex-runs"])("rejects a redirected %s before writing a private reply", async (path) => {
+    const { root } = await createRepoFixture();
+    const target = join(root, "src");
+    await writeRun(target, RUN_A, { mode: "queued", requested_runner: "codex_sdk" });
+    await writeStatus(target, RUN_A, "fixture", "awaiting_input");
+    const store = new AgentRunnerInteractionStore(target);
+    const turn = { repo_id: "fixture", run_id: RUN_A, turn_index: 1 };
+    await store.writeSession({
+      ...turn, provider: "codex_sdk", thread_id: "thread", last_consumed_reply_turn_index: null,
+      created_at: "2026-07-13T10:00:00.000Z"
+    });
+    const question = await store.writeQuestion({ ...turn, questions: [{ question_id: "q-1", prompt: "Ready?" }] });
+    if (path !== ".chatgpt") await mkdir(join(root, ".chatgpt"));
+    await symlink(join(target, path), join(root, path), "dir");
+
+    await expect(new AgentReplyService(root, new PathSandbox(root)).write({
+      ...turn, expected_question_sha256: question.sha256, answers: [{ question_id: "q-1", answer: "Yes" }]
+    })).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
+    expect(await store.readReply("fixture", RUN_A, 1)).toBeUndefined();
+  });
+
+  test("reply distinguishes a missing status from an unsafe status", async () => {
+    const { root } = await createRepoFixture();
+    await writeRun(root, RUN_A, { mode: "queued", requested_runner: "codex_sdk" });
+    const replies = new AgentReplyService(root, new PathSandbox(root));
+    const input = {
+      repo_id: "fixture", run_id: RUN_A, turn_index: 1,
+      expected_question_sha256: "a".repeat(64), answers: [{ question_id: "q-choice", answer: "Yes" }]
+    };
+
+    await expect(replies.write(input)).rejects.toMatchObject({ code: "RUNNER_REPLY_STALE" });
+
+    const paths = runArtifactPaths(RUN_A);
+    await symlink(join(root, paths.manifest), join(root, paths.status));
+
+    await expect(replies.write(input)).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
   });
 
   test("ignores symlink run entries", async () => {
@@ -616,7 +731,7 @@ async function writeRun(
   }, null, 2)}\n`);
 }
 
-async function writeStatus(root: string, runId: string, repoId: string, status: "completed", revision = 0): Promise<void> {
+async function writeStatus(root: string, runId: string, repoId: string, status: "completed" | "awaiting_input", revision = 0): Promise<void> {
   const paths = runArtifactPaths(runId);
   await writeFile(join(root, paths.status), `${JSON.stringify({
     schema_version: 1,

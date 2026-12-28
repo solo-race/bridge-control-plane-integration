@@ -1,8 +1,8 @@
-import { createHash } from "node:crypto";
+import { sha256 } from "../runtime/sha256.js";
 import type { CodexTask } from "../contracts/codex-task.contract.js";
 import { matchesGlob } from "./glob-service.js";
 
-export const DEFAULT_CODEX_FORBIDDEN_PATTERNS = [
+const DEFAULT_CODEX_FORBIDDEN_PATTERNS = [
   ".env*",
   ".git/**",
   "node_modules/**",
@@ -16,7 +16,7 @@ export const DEFAULT_CODEX_FORBIDDEN_PATTERNS = [
   ".chatgpt/**"
 ] as const;
 
-export type NumberedAcceptanceCriterion = {
+type NumberedAcceptanceCriterion = {
   id: string;
   criterion: string;
 };
@@ -58,12 +58,8 @@ export function numberedAcceptanceCriteria(input: CodexTask["acceptance_criteria
   });
 }
 
-export function sha256Text(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex");
-}
-
 export function baselineSha256(baseline: CodexBaseline): string {
-  return sha256Text(JSON.stringify({
+  return sha256(JSON.stringify({
     head_sha: baseline.head_sha,
     worktree_fingerprint: baseline.worktree_fingerprint,
     initial_changed_paths: [...baseline.initial_changed_paths].sort((left, right) => left.localeCompare(right))
@@ -76,11 +72,4 @@ export function bindPromptToBaseline(prompt: string, baseline: CodexBaseline): s
 
 export function matchesAnyPattern(path: string, patterns: readonly string[]): boolean {
   return patterns.some((pattern) => matchesGlob(path, pattern));
-}
-
-export function isCodexRunArtifact(path: string, runId: string): boolean {
-  return path === `.chatgpt/codex-runs/${runId}/PROMPT.md`
-    || path === `.chatgpt/codex-runs/${runId}/run.json`
-    || path === `.chatgpt/codex-runs/${runId}/RESULT.json`
-    || path === `.chatgpt/codex-runs/${runId}/RESULT.md`;
 }

@@ -5,6 +5,7 @@ import { ChangePlanInputSchema, ChangePlanResultSchema } from "../contracts/chan
 import { CodeIndexInputSchema, CodeIndexResultSchema } from "../contracts/code-index.contract.js";
 import { CleanupPathsInputSchema, CleanupPathsResultSchema } from "../contracts/cleanup.contract.js";
 import { CodexReviewInputSchema, CodexReviewResultSchema } from "../contracts/codex-task.contract.js";
+import { CodexCancelInputSchema, CodexCancelResultSchema } from "../contracts/codex-cancel.contract.js";
 import { CodexSteerInputSchema, CodexSteerResultSchema } from "../contracts/codex-steer.contract.js";
 import { CodexReviewWriteInputSchema, CodexReviewWriteResultSchema } from "../contracts/codex-review-attestation.contract.js";
 import {
@@ -16,10 +17,12 @@ import {
 import { ContextMapInputSchema, ContextMapResultSchema } from "../contracts/context-map.contract.js";
 import { DecisionLogInputSchema, DecisionLogResultSchema } from "../contracts/decision.contract.js";
 import { DocumentReviewInputSchema, DocumentReviewResultSchema } from "../contracts/document-review.contract.js";
+import { DownloadFileInputSchema, DownloadFileResultSchema, UploadFileInputSchema, UploadFileResultSchema } from "../contracts/file-transfer.contract.js";
 import { FetchFileInputSchema, FileContentSchema, ReadManyInputSchema, ReadManyResultSchema } from "../contracts/file.contract.js";
 import { FailureDiagnoseInputSchema, FailureDiagnoseResultSchema } from "../contracts/failure-diagnose.contract.js";
 import { GitCommitInputSchema, GitCommitResultSchema, GitRecoverInputSchema, GitRecoverResultSchema, GitRestorePathsInputSchema, GitRestorePathsResultSchema, GitStageCommitInputSchema, GitStageCommitResultSchema, GitStageInputSchema, GitStageResultSchema, GitUnstageInputSchema, GitUnstageResultSchema } from "../contracts/git-operations.contract.js";
 import { GitAheadBehindInputSchema, GitAheadBehindResultSchema, GitDiffInputSchema, GitDiffResultSchema, GitStatusInputSchema, GitStatusResultSchema } from "../contracts/git.contract.js";
+import { GitFetchInputSchema, GitFetchResultSchema, GitPullInputSchema, GitPullResultSchema, GitPushInputSchema, GitPushResultSchema } from "../contracts/git-remote.contract.js";
 import { GitReviewInputSchema, GitReviewResultSchema } from "../contracts/git-review.contract.js";
 import { HandoffInputSchema, HandoffResultSchema } from "../contracts/handoff.contract.js";
 import { IntegrationReviewWriteInputSchema, IntegrationReviewWriteResultSchema } from "../contracts/integration-review.contract.js";
@@ -74,6 +77,14 @@ export const toolContracts = {
     input: FetchFileInputSchema,
     output: FileContentSchema
   },
+  repo_download_file: {
+    input: DownloadFileInputSchema,
+    output: DownloadFileResultSchema
+  },
+  repo_upload_file: {
+    input: UploadFileInputSchema,
+    output: UploadFileResultSchema
+  },
   repo_preview_image: {
     input: ImagePreviewInputSchema,
     output: ImagePreviewResultSchema
@@ -117,6 +128,18 @@ export const toolContracts = {
   repo_git_ahead_behind: {
     input: GitAheadBehindInputSchema,
     output: GitAheadBehindResultSchema
+  },
+  repo_git_fetch: {
+    input: GitFetchInputSchema,
+    output: GitFetchResultSchema
+  },
+  repo_git_pull: {
+    input: GitPullInputSchema,
+    output: GitPullResultSchema
+  },
+  repo_git_push: {
+    input: GitPushInputSchema,
+    output: GitPushResultSchema
   },
   repo_git_diff: {
     input: GitDiffInputSchema,
@@ -189,6 +212,10 @@ export const toolContracts = {
   repo_steer_codex_turn: {
     input: CodexSteerInputSchema,
     output: CodexSteerResultSchema
+  },
+  repo_cancel_codex_task: {
+    input: CodexCancelInputSchema,
+    output: CodexCancelResultSchema
   },
   repo_codex_review: {
     input: CodexReviewInputSchema,

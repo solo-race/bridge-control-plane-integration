@@ -41,6 +41,34 @@ afterEach(async () => {
 });
 
 describe("single-run entrypoint", () => {
+  test("returns an expired observation as history in both the CLI result and MCP detail", async () => {
+    const fixture = await createFixture("observation-progress");
+    const runId = "2026-12-20T120000Z-observed";
+    await prepareRun(fixture, runId);
+    const result = await runSingle(fixture, runId);
+    expect(result).toMatchObject({
+      upstreamStatus: "running",
+      controlPlane: {
+        activity: "outcome_unknown", executionObservation: {
+          state: "unknown", recordedStatus: "running", currentStatus: null, stage: "executing_tool"
+        },
+        reconciliationState: { trustedTerminal: false }
+      }
+    });
+    const server = createMcpServer({ registry: fixture.registry });
+    const client = new Client({ name: "observation-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      await client.listTools();
+      const detail = await client.callTool({ name: "repo_agent_runs", arguments: { repo_id: "fixture", run_id: runId } });
+      expect(detail.structuredContent).toMatchObject({ run: { control_plane: result.controlPlane } });
+      expect(JSON.stringify(detail.structuredContent)).not.toContain("rawCommand");
+    } finally {
+      await Promise.all([server.close(), client.close()]);
+    }
+  }, 30_000);
+
   test("runs one eligible queued run through claim, submit, and completed observation", async () => {
     const fixture = await createFixture("valid", {
       statusSequence: ["queued", "running", "completed"],
@@ -61,7 +89,8 @@ describe("single-run entrypoint", () => {
       status: "completed",
       stopReason: "completed_observed",
       observations: 3,
-      upstreamStatus: "completed"
+      upstreamStatus: "completed",
+      controlPlane: { activity: "settled" }
     });
     const status = await readStatus(fixture.root, runId);
     expect(status).toMatchObject({
@@ -203,12 +232,14 @@ describe("single-run entrypoint", () => {
     expect(first).toMatchObject({
       status: "running",
       stopReason: "poll_not_recommended",
-      upstreamStatus: "running"
+      upstreamStatus: "running",
+      controlPlane: { activity: "outcome_unknown" }
     });
     expect(second).toMatchObject({
       status: "running",
       stopReason: "poll_not_recommended",
-      upstreamStatus: "running"
+      upstreamStatus: "running",
+      controlPlane: { activity: "outcome_unknown" }
     });
     const calls = await readCalls(fixture.callLogPath);
     expect(calls.filter(({ name }) => name === "codex_submit_task")).toHaveLength(1);
@@ -244,7 +275,8 @@ describe("single-run entrypoint", () => {
     expect(recovered).toMatchObject({
       status: "completed",
       stopReason: "completed_observed",
-      upstreamStatus: "completed"
+      upstreamStatus: "completed",
+      controlPlane: { activity: "settled" }
     });
     expect(submitCalls).toHaveLength(2);
     expect(submitCalls.map(({ args }) => args.client_request_id)).toEqual([
@@ -277,7 +309,8 @@ describe("single-run entrypoint", () => {
       status: "completed",
       stopReason: "terminal",
       observations: 0,
-      upstreamStatus: "completed"
+      upstreamStatus: "completed",
+      controlPlane: { activity: "settled" }
     });
     expect(await readStatus(fixture.root, runId)).toEqual(beforeStatus);
     expect(await readEvents(fixture.root, runId)).toEqual(beforeEvents);
@@ -304,7 +337,8 @@ describe("single-run entrypoint", () => {
       status: "blocked_verification",
       stopReason: "terminal",
       observations: 0,
-      upstreamStatus: "completed"
+      upstreamStatus: "completed",
+      controlPlane: { activity: "settled" }
     });
     expect(await readStatus(fixture.root, runId)).toEqual(beforeStatus);
     expect(await readEvents(fixture.root, runId)).toEqual(beforeEvents);
@@ -498,7 +532,8 @@ describe("single-run entrypoint", () => {
     expect(recovered).toMatchObject({
       status: "completed",
       stopReason: "completed_observed",
-      upstreamStatus: "completed"
+      upstreamStatus: "completed",
+      controlPlane: { activity: "settled" }
     });
     expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
       "claimed",
@@ -833,7 +868,8 @@ describe("single-run entrypoint", () => {
       status: "completed",
       stopReason: "completed_observed",
       observations: 3,
-      upstreamStatus: "completed"
+      upstreamStatus: "completed",
+      controlPlane: { activity: "settled" }
     });
     const status = await readStatus(fixture.root, runId);
     expect(status).toMatchObject({ status: "completed", revision: 3, result_found: true });
@@ -937,7 +973,8 @@ describe("single-run entrypoint", () => {
       status: "failed",
       stopReason: "failed",
       observations: 2,
-      upstreamStatus: "failed"
+      upstreamStatus: "failed",
+      controlPlane: { activity: "settled" }
     });
     const status = await readStatus(fixture.root, runId);
     expect(status).toMatchObject({
@@ -984,7 +1021,8 @@ describe("single-run entrypoint", () => {
       status: "blocked_verification",
       stopReason: "completed_observed",
       observations: 3,
-      upstreamStatus: "completed"
+      upstreamStatus: "completed",
+      controlPlane: { activity: "settled" }
     });
     const status = await readStatus(fixture.root, runId);
     expect(status).toMatchObject({
@@ -1024,7 +1062,8 @@ describe("single-run entrypoint", () => {
       status: "blocked_verification",
       stopReason: "completed_observed",
       observations: 3,
-      upstreamStatus: "completed"
+      upstreamStatus: "completed",
+      controlPlane: { activity: "settled" }
     });
     const status = await readStatus(fixture.root, runId);
     expect(status).toMatchObject({
@@ -1073,7 +1112,8 @@ describe("single-run entrypoint", () => {
       status: "failed",
       stopReason: "completed_observed",
       observations: 3,
-      upstreamStatus: "completed"
+      upstreamStatus: "completed",
+      controlPlane: { activity: "settled" }
     });
     const status = await readStatus(fixture.root, runId);
     expect(status).toMatchObject({

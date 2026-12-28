@@ -1,5 +1,6 @@
 import ignore from "ignore";
 import { DEFAULT_EXCLUDES } from "../policies/default-excludes.js";
+import { hasShipOperations } from "../policies/operations-defaults.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import type { RepoConfig } from "./root-registry.js";
 import { IgnoreEngine } from "./ignore-engine.js";
@@ -7,7 +8,9 @@ import { validateRepoPath } from "./path-sandbox.js";
 import { WritePolicy } from "./write-policy.js";
 import { OperationsPolicy } from "./operations-policy.js";
 
-export type PolicyExplainOptions = {
+const SHIP_GUIDANCE = "Use --mode ship for trusted repositories to enable validation, stage, commit, recover, cleanup and explicit Git fetch, pull and push.";
+
+type PolicyExplainOptions = {
   path?: string;
   operation?: "read" | "write" | "cleanup" | "validation";
 };
@@ -39,6 +42,7 @@ export class PolicyExplainService {
       enabled: operationsPolicy.config.enabled,
       git_stage_enabled: operationsPolicy.config.git_stage_enabled,
       git_commit_enabled: operationsPolicy.config.git_commit_enabled,
+      git_remote_available: hasShipOperations(operationsPolicy.config),
       validation_enabled: operationsPolicy.config.validation_enabled,
       cleanup_enabled: operationsPolicy.config.cleanup_enabled,
       max_paths_per_operation: operationsPolicy.config.max_paths_per_operation
@@ -89,11 +93,11 @@ export class PolicyExplainService {
     const matchedDefaultExcludes = matchingGlobs(path, [...DEFAULT_EXCLUDES]);
     if (matchedDefaultExcludes.length > 0) {
       return blocked("DEFAULT_EXCLUDE_BLOCKED", `${path} is blocked by default read excludes unless the relevant tool uses override_default_excludes.`, matchedDefaultExcludes, [
-        "Use override_default_excludes: true with repo_fetch_file, repo_preview_image, or repo_review_document.",
+        "Use override_default_excludes: true with repo_fetch_file, repo_download_file, repo_preview_image, or repo_review_document.",
         "Search, tree, and read_many respect default excludes by default."
       ]);
     }
-    return allowed("ALLOWED", `${path} can be read if it is a regular file that passes the selected tool's checks: UTF-8 text, PNG/JPEG, or PDF/DOCX/XLSX.`, [], []);
+    return allowed("ALLOWED", `${path} can be read if it is a regular file that passes the selected tool's checks: UTF-8 text, PNG/JPEG, PDF/DOCX/XLSX, or verified byte ranges via repo_download_file.`, [], []);
   }
 
   private explainWrite(path: string | undefined, pathError: RepoReaderError | undefined, policy: WritePolicy): Decision {
@@ -107,7 +111,7 @@ export class PolicyExplainService {
     }
     try {
       policy.assertAllowed({ path, bytes: 0, action: "write" });
-      return allowed("ALLOWED", `${path} is writable by repo_write_file/repo_write_changes when content also passes size and secret scans.`, matchingGlobs(path, policy.config.allowed_globs), []);
+      return allowed("ALLOWED", `${path} is writable by repo_write_file/repo_write_changes or repo_upload_file (outside delegation state) when content also passes size and secret scans.`, matchingGlobs(path, policy.config.allowed_globs), []);
     } catch (error) {
       const repoError = error instanceof RepoReaderError ? error : new RepoReaderError("INTERNAL_ERROR", "Unexpected policy error.");
       return blocked(repoError.code, repoError.message, matchingGlobs(path, policy.config.denied_globs), writeNotes(repoError.code));
@@ -117,7 +121,7 @@ export class PolicyExplainService {
   private explainCleanup(path: string | undefined, pathError: RepoReaderError | undefined, policy: OperationsPolicy): Decision {
     if (!path) {
       if (!policy.config.enabled) {
-        return blocked("OPERATIONS_DISABLED", "Local operations are disabled for this repository.", [], ["Use --mode ship for trusted repositories when local validation, stage, commit, recover, and cleanup should be available."]);
+        return blocked("OPERATIONS_DISABLED", "Operations are disabled for this repository.", [], [SHIP_GUIDANCE]);
       }
       if (!policy.config.cleanup_enabled) {
         return blocked("CLEANUP_DISABLED", "Cleanup operations are disabled for this repository.", [], []);
@@ -130,7 +134,7 @@ export class PolicyExplainService {
       return blocked(pathError.code, pathError.message, [], ["Use repo-relative POSIX paths only."]);
     }
     if (!policy.config.enabled) {
-      return blocked("OPERATIONS_DISABLED", "Local operations are disabled for this repository.", [], []);
+      return blocked("OPERATIONS_DISABLED", "Operations are disabled for this repository.", [], []);
     }
     if (!policy.config.cleanup_enabled) {
       return blocked("CLEANUP_DISABLED", "Cleanup operations are disabled for this repository.", [], []);
@@ -150,9 +154,7 @@ export class PolicyExplainService {
 
   private explainValidation(policy: OperationsPolicy): Decision {
     if (!policy.config.enabled) {
-      return blocked("OPERATIONS_DISABLED", "Local operations are disabled for this repository.", [], [
-        "Use --mode ship for trusted repositories when local validation, stage, commit, recover, and cleanup should be available."
-      ]);
+      return blocked("OPERATIONS_DISABLED", "Operations are disabled for this repository.", [], [SHIP_GUIDANCE]);
     }
     if (!policy.config.validation_enabled) {
       return blocked("VALIDATION_DISABLED", "Validation operations are disabled for this repository.", [], [
@@ -201,8 +203,8 @@ function writeNotes(code: string): string[] {
 function summarize(path: string | undefined, read: Decision, write: Decision, cleanup: Decision, operationsEnabled: boolean): string {
   if (!path) {
     return operationsEnabled
-      ? "Repository policy loaded; writes and local operations depend on the effective toggles and globs below."
-      : "Repository policy loaded; local operations are disabled and writes depend on writes.enabled.";
+      ? "Repository policy loaded; see operations.git_remote_available for Git sync and the effective policy below for local actions."
+      : "Repository policy loaded; operations are disabled and writes depend on writes.enabled.";
   }
   if (!write.allowed) {
     return `Write to ${path} is blocked: ${write.reason}`;
@@ -234,7 +236,7 @@ function guidance(path: string | undefined, read: Decision, write: Decision, cle
     items.push("Enable operations.validation_enabled for trusted repositories that should run allowlisted validation profiles.");
   }
   if (!operationsEnabled) {
-    items.push("Use --mode ship for trusted repositories when local validation, stage, commit, recover, and cleanup operations should be enabled.");
+    items.push(SHIP_GUIDANCE);
   }
   return items;
 }

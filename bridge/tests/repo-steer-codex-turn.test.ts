@@ -4,7 +4,8 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
+import * as steering from "../src/runner/steering-runtime.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { createMcpServer } from "../src/register.js";
 import { matchesPlaneCwd } from "../src/runner/control-plane-cwd.js";
@@ -33,8 +34,36 @@ const piSteerTarget = {
 };
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
+
+test("a failed private binding write preserves the accepted operation but stops a steering fallback", async () => {
+  vi.spyOn(steering, "recordSteeringRuntime").mockRejectedValueOnce(
+    Object.assign(new Error("private-data"), { code: "EACCES", syscall: "open" })
+  );
+  const fixture = await prepare("steer-accepted");
+  const status = await new DelegationRunStore(fixture.root).readStatus(runId);
+  expect(status).toMatchObject({ status: "running", warnings: ["RUNNER_STEERING_RUNTIME_WRITE_FAILED"] });
+  const result = await steerCodexTurnHandler(request, fixture);
+  expect(result).toMatchObject({ isError: true, structuredContent: { error: { code: "RUNNER_STEER_REJECTED" } } });
+  expect(JSON.stringify(result)).not.toContain("private-data");
+  expect((await fixture.controlPlane.readCalls()).slice(fixture.priorCalls)).toEqual([]);
+}, planeTestTimeoutMs);
+
+test("an unexpected steering binding failure is not treated as a private write failure", async () => {
+  const error = Object.assign(new Error("unexpected binding failure"), { syscall: "open" });
+  vi.spyOn(steering, "recordSteeringRuntime").mockRejectedValueOnce(error);
+
+  await expect(prepare("steer-accepted")).rejects.toBe(error);
+}, planeTestTimeoutMs);
+
+test("a routing read error stops steering before contacting Plane", async () => {
+  const fixture = await prepare("steer-accepted");
+  vi.spyOn(steering, "readSteeringRuntime").mockRejectedValueOnce(new Error("unreadable steering binding"));
+  await expect(steerCodexTurnHandler(request, fixture)).resolves.toMatchObject({ isError: true });
+  expect((await fixture.controlPlane.readCalls()).slice(fixture.priorCalls)).toEqual([]);
+}, planeTestTimeoutMs);
 
 test("steers only the bound turn; queued is not delivered and duplicate submissions create one Plane operation", async () => {
   const fixture = await prepare("steer-accepted");
@@ -170,6 +199,20 @@ test.each([
       { operationType: "steer_turn", turnId: null }
     ]);
   }
+}, planeTestTimeoutMs);
+
+test("a missing bound operation identifies the lookup and never submits a steer", async () => {
+  const fixture = await prepare("steer-operation-missing");
+  const result = await steerCodexTurnHandler(request, fixture);
+  expect(result.structuredContent).toMatchObject({
+    error: {
+      code: "RUNNER_CONTROL_PLANE_NOT_FOUND",
+      message: expect.stringContaining("codex_get_operation_status could not find the bound operation. No steer was sent.")
+    }
+  });
+  expect((await fixture.controlPlane.readCalls()).slice(fixture.priorCalls)).toEqual([
+    { name: "codex_get_operation_status", args: { operation_id: "operation-1" } }
+  ]);
 }, planeTestTimeoutMs);
 
 test.each([

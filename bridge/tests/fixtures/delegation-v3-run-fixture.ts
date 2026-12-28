@@ -1,5 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { sha256 } from "../../src/runtime/sha256.js";
 import {
   DelegationResultV3Schema,
   DelegationRunManifestV3Schema,
@@ -19,7 +20,6 @@ import { codexRunPaths } from "../../src/services/codex-run-paths.js";
 import {
   bindPromptToBaseline,
   effectiveForbiddenPatterns,
-  sha256Text,
   type CodexBaseline
 } from "../../src/services/codex-task-policy.js";
 import {
@@ -28,8 +28,8 @@ import {
   technicalTaskInput
 } from "./delegation-v3-fixtures.js";
 
-export const DELEGATION_V3_BASELINE_HEAD = "a".repeat(40);
-export const DELEGATION_V3_BASELINE_FINGERPRINT = "clean";
+const DELEGATION_V3_BASELINE_HEAD = "a".repeat(40);
+const DELEGATION_V3_BASELINE_FINGERPRINT = "clean";
 
 type V3RunOptions = {
   repo_id?: string;
@@ -41,15 +41,15 @@ type V3RunOptions = {
   created_at?: string;
 };
 
-export type QueuedV3RunOptions = V3RunOptions & {
-  runner?: "opencode_sdk" | "opencode_server" | "codex_sdk" | "codex_app_server" | "pi_rpc";
-  max_runtime_ms?: number;
-  resume_from_run_id?: string;
-  model?: string;
-  reasoning_effort?: string;
+type V3RunnerInput = DelegationRunManifestV3["task"]["runner"];
+
+export type QueuedV3RunOptions = V3RunOptions & Pick<V3RunnerInput,
+  "max_runtime_ms" | "resume_from_run_id" | "model" | "reasoning_effort" | "sandbox" | "approval_policy"
+> & {
+  runner?: V3RunnerInput["requested_runner"];
 };
 
-export type ManualV3RunOptions = V3RunOptions;
+type ManualV3RunOptions = V3RunOptions;
 
 export async function writeQueuedV3Run(
   root: string,
@@ -62,7 +62,9 @@ export async function writeQueuedV3Run(
     ...(options.max_runtime_ms === undefined ? {} : { max_runtime_ms: options.max_runtime_ms }),
     ...(options.resume_from_run_id === undefined ? {} : { resume_from_run_id: options.resume_from_run_id }),
     ...(options.model === undefined ? {} : { model: options.model }),
-    ...(options.reasoning_effort === undefined ? {} : { reasoning_effort: options.reasoning_effort })
+    ...(options.reasoning_effort === undefined ? {} : { reasoning_effort: options.reasoning_effort }),
+    ...(options.sandbox === undefined ? {} : { sandbox: options.sandbox }),
+    ...(options.approval_policy === undefined ? {} : { approval_policy: options.approval_policy })
   });
 }
 
@@ -73,17 +75,6 @@ export async function writeManualV3Run(
 ): Promise<DelegationRunManifestV3> {
   return writeV3Run(root, runId, options, { mode: "manual" });
 }
-
-type V3RunnerInput =
-  | { mode: "manual" }
-  | {
-    mode: "queued";
-    requested_runner: NonNullable<QueuedV3RunOptions["runner"]>;
-    max_runtime_ms?: number;
-    resume_from_run_id?: string;
-    model?: string;
-    reasoning_effort?: string;
-  };
 
 async function writeV3Run(
   root: string,
@@ -150,7 +141,7 @@ async function writeV3Run(
     baseline,
     baseline_sha256: delegationBaselineSha256V3(baseline),
     task_sha256: delegationTaskSha256V3(task),
-    prompt_sha256: sha256Text(prompt),
+    prompt_sha256: sha256(prompt),
     prompt_byte_count: Buffer.byteLength(prompt, "utf8"),
     created_at: options.created_at ?? "2026-07-19T00:00:00.000Z"
   });

@@ -1,4 +1,5 @@
-import { createHash } from "node:crypto";
+import { sha256 } from "../runtime/sha256.js";
+import { isRecord } from "../runtime/is-record.js";
 import {
   ProductContextSelectionInputSchema,
   ProductContextSnapshotSchema,
@@ -9,11 +10,10 @@ import {
   type ProductContractDiagnosticCode,
   type ProductContractLoadResult,
   type ProductContextSelectionInput,
-  type ProductContextSelectionResult,
-  type ProductTaskKind
+  type ProductContextSelectionResult
 } from "../contracts/product-contract.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { isNotFoundError } from "../runtime/fs-helpers.js";
+import { isFileReadError, isNotFoundError } from "../runtime/fs-helpers.js";
 import { readFilePrefix } from "./bounded-read.js";
 import { FileClassifier } from "./file-classifier.js";
 import { IgnoreEngine } from "./ignore-engine.js";
@@ -23,38 +23,22 @@ import { SecretScanner } from "./secret-scanner.js";
 export const PRODUCT_CONTRACT_PATH = "docs/product-contract.json";
 export const MAX_PRODUCT_CONTRACT_BYTES = 64 * 1024;
 
-export type ProductContractServiceOptions = {
-  max_bytes?: number;
-};
-
 type Diagnostic = {
   code: ProductContractDiagnosticCode;
   message: string;
   fields?: string[];
 };
 
-class ProductContractLoadFailure extends Error {
-  constructor(readonly diagnostic: Diagnostic) {
-    super(diagnostic.message);
-  }
-}
-
 export class ProductContractService {
   private readonly ignoreEngine = new IgnoreEngine();
   private readonly classifier = new FileClassifier(this.ignoreEngine);
-  private readonly maxBytes: number;
 
-  constructor(
-    private readonly sandbox: PathSandbox,
-    options: ProductContractServiceOptions = {}
-  ) {
-    this.maxBytes = Math.min(options.max_bytes ?? MAX_PRODUCT_CONTRACT_BYTES, MAX_PRODUCT_CONTRACT_BYTES);
-  }
+  constructor(private readonly sandbox: PathSandbox) {}
 
   async load(): Promise<ProductContractLoadResult> {
     try {
       const resolved = await this.sandbox.resolve(PRODUCT_CONTRACT_PATH);
-      if (!resolved.stat.isFile() || resolved.stat.isSymbolicLink()) {
+      if (!resolved.stat.isFile()) {
         return this.invalid(diagnostic("PRODUCT_CONTRACT_UNSUPPORTED"));
       }
       if (this.ignoreEngine.isInternalArtifact(resolved.repoPath) || this.ignoreEngine.isIgnored(resolved.repoPath)) {
@@ -64,7 +48,7 @@ export class ProductContractService {
         return this.invalid(diagnostic("PRODUCT_CONTRACT_SECRET_BLOCKED"));
       }
 
-      const { buffer, truncated } = await readFilePrefix(resolved.absolutePath, this.maxBytes);
+      const { buffer, truncated } = await readFilePrefix(resolved.absolutePath, MAX_PRODUCT_CONTRACT_BYTES);
       if (truncated) {
         return this.invalid(diagnostic("PRODUCT_CONTRACT_TRUNCATED"));
       }
@@ -103,15 +87,9 @@ export class ProductContractService {
         });
       }
       const contract = normalizeProductContract(parsed.data);
-
-      let canonicalDocuments: Array<{ path: string; size_bytes: number }>;
-      try {
-        canonicalDocuments = await this.validateCanonicalDocuments(contract);
-      } catch (error) {
-        if (error instanceof ProductContractLoadFailure) {
-          return this.invalid(error.diagnostic);
-        }
-        throw error;
+      const canonicalDocuments = await this.validateCanonicalDocuments(contract);
+      if (!canonicalDocuments) {
+        return this.invalid({ ...diagnostic("PRODUCT_CONTRACT_CANONICAL_DOC_INVALID"), fields: ["canonical_docs"] });
       }
 
       return ProductContractLoadResultSchema.parse({
@@ -135,52 +113,12 @@ export class ProductContractService {
       if (error instanceof RepoReaderError) {
         return this.invalid(diagnostic(mapRepoError(error)));
       }
-      return this.invalid(diagnostic("PRODUCT_CONTRACT_UNSAFE"));
+      if (isFileReadError(error)) return this.invalid(diagnostic("PRODUCT_CONTRACT_UNSAFE"));
+      throw error;
     }
   }
 
-  async requireConfigured(): Promise<ProductContractConfigured> {
-    const result = await this.load();
-    if (result.status === "configured") return result;
-    throw new RepoReaderError(result.diagnostic.code, result.diagnostic.message, {
-      diagnostics: { failed_path: result.source_path }
-    });
-  }
-
-  async select(rawInput: ProductContextSelectionInput): Promise<ProductContextSelectionResult> {
-    const input = ProductContextSelectionInputSchema.parse(rawInput);
-    const configured = await this.requireConfigured();
-    const primaryUser = configured.contract.primary_users.find(({ id }) => id === input.primary_user_id);
-    const requestedJobs = new Set(input.job_ids);
-    const jobs = configured.contract.jobs_to_be_done.filter(({ id }) => requestedJobs.has(id));
-    if (!primaryUser || jobs.length !== requestedJobs.size) {
-      throw new RepoReaderError(
-        "PRODUCT_CONTRACT_SELECTION_INVALID",
-        diagnosticMessage("PRODUCT_CONTRACT_SELECTION_INVALID"),
-        { diagnostics: { failed_path: configured.source_path } }
-      );
-    }
-
-    const snapshot = ProductContextSnapshotSchema.parse({
-      schema_version: 1,
-      product: configured.contract.product,
-      primary_user: primaryUser,
-      jobs_to_be_done: jobs,
-      must_reduce: configured.contract.must_reduce,
-      must_not_become: configured.contract.must_not_become,
-      experience_principles: configured.contract.experience_principles,
-      canonical_docs: configured.contract.canonical_docs,
-      governance: configured.contract.governance
-    });
-    return {
-      source_path: configured.source_path,
-      contract_sha256: configured.contract_sha256,
-      snapshot_sha256: hashCanonical(snapshot),
-      snapshot
-    };
-  }
-
-  private async validateCanonicalDocuments(contract: ProductContract): Promise<Array<{ path: string; size_bytes: number }>> {
+  private async validateCanonicalDocuments(contract: ProductContract): Promise<ProductContractConfigured["canonical_documents"] | undefined> {
     const documents: Array<{ path: string; size_bytes: number }> = [];
     for (const path of contract.canonical_docs) {
       if (
@@ -188,17 +126,17 @@ export class ProductContractService {
         || this.ignoreEngine.isIgnored(path)
         || this.ignoreEngine.isSensitiveCandidate(path)
       ) {
-        throw canonicalDocumentFailure();
+        return undefined;
       }
       try {
         const resolved = await this.sandbox.resolve(path);
-        if (!resolved.stat.isFile() || resolved.stat.isSymbolicLink()) {
-          throw canonicalDocumentFailure();
+        if (!resolved.stat.isFile()) {
+          return undefined;
         }
         documents.push({ path: resolved.repoPath, size_bytes: Number(resolved.stat.size) });
       } catch (error) {
-        if (error instanceof ProductContractLoadFailure) throw error;
-        throw canonicalDocumentFailure();
+        if (error instanceof RepoReaderError || isFileReadError(error)) return undefined;
+        throw error;
       }
     }
     return documents;
@@ -212,6 +150,46 @@ export class ProductContractService {
       warnings: []
     });
   }
+}
+
+export function selectProductContext(
+  configured: ProductContractLoadResult,
+  rawInput: ProductContextSelectionInput
+): ProductContextSelectionResult {
+  if (configured.status !== "configured") {
+    throw new RepoReaderError(configured.diagnostic.code, configured.diagnostic.message, {
+      diagnostics: { failed_path: configured.source_path }
+    });
+  }
+  const input = ProductContextSelectionInputSchema.parse(rawInput);
+  const primaryUser = configured.contract.primary_users.find(({ id }) => id === input.primary_user_id);
+  const requestedJobs = new Set(input.job_ids);
+  const jobs = configured.contract.jobs_to_be_done.filter(({ id }) => requestedJobs.has(id));
+  if (!primaryUser || jobs.length !== requestedJobs.size) {
+    throw new RepoReaderError(
+      "PRODUCT_CONTRACT_SELECTION_INVALID",
+      diagnosticMessage("PRODUCT_CONTRACT_SELECTION_INVALID"),
+      { diagnostics: { failed_path: configured.source_path } }
+    );
+  }
+
+  const snapshot = ProductContextSnapshotSchema.parse({
+    schema_version: 1,
+    product: configured.contract.product,
+    primary_user: primaryUser,
+    jobs_to_be_done: jobs,
+    must_reduce: configured.contract.must_reduce,
+    must_not_become: configured.contract.must_not_become,
+    experience_principles: configured.contract.experience_principles,
+    canonical_docs: configured.contract.canonical_docs,
+    governance: configured.contract.governance
+  });
+  return {
+    source_path: configured.source_path,
+    contract_sha256: configured.contract_sha256,
+    snapshot_sha256: hashCanonical(snapshot),
+    snapshot
+  };
 }
 
 function normalizeProductContract(contract: ProductContract): ProductContract {
@@ -243,12 +221,8 @@ function normalizeProductContract(contract: ProductContract): ProductContract {
   };
 }
 
-export function productReviewRequired(contract: ProductContract, taskKind: ProductTaskKind): boolean {
-  return contract.governance.product_review_required_for.includes(taskKind);
-}
-
 export function hashCanonical(value: unknown): string {
-  return createHash("sha256").update(JSON.stringify(sortCanonical(value)), "utf8").digest("hex");
+  return sha256(JSON.stringify(sortCanonical(value)));
 }
 
 function sortCanonical(value: unknown): unknown {
@@ -271,13 +245,6 @@ function mapRepoError(error: RepoReaderError): ProductContractDiagnosticCode {
   if (error.code === "SIZE_LIMIT_EXCEEDED") return "PRODUCT_CONTRACT_TRUNCATED";
   if (error.code === "UNSUPPORTED_FILE_TYPE" || error.code === "BINARY_FILE_REJECTED") return "PRODUCT_CONTRACT_UNSUPPORTED";
   return "PRODUCT_CONTRACT_UNSAFE";
-}
-
-function canonicalDocumentFailure(): ProductContractLoadFailure {
-  return new ProductContractLoadFailure({
-    ...diagnostic("PRODUCT_CONTRACT_CANONICAL_DOC_INVALID"),
-    fields: ["canonical_docs"]
-  });
 }
 
 function diagnostic(code: ProductContractDiagnosticCode): Diagnostic {
@@ -303,8 +270,4 @@ function diagnosticMessage(code: ProductContractDiagnosticCode): string {
     case "PRODUCT_CONTRACT_SELECTION_INVALID":
       return "Requested product user or job identifiers are not present in the configured product contract.";
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

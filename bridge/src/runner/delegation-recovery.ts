@@ -4,6 +4,7 @@ import {
   type CancelIntentReason,
   type CancelIntentRecord
 } from "../delegation/cancel-intent-store.js";
+import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import {
   advanceRecoveryEpisode,
   isRejectedGuidanceAction,
@@ -11,7 +12,8 @@ import {
   RUNNER_RECOVERY_GUIDANCE_REJECTED,
   transientRecoveryCode
 } from "../delegation/recovery-policy.js";
-import { RepoReaderError } from "../runtime/errors.js";
+import { isArtifactReadError, isControlPlaneError, RepoReaderError } from "../runtime/errors.js";
+import { isFileWriteError } from "../runtime/fs-helpers.js";
 import type { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
 import { runnerFor } from "./delegation-binding.js";
 import type { ControlPlaneOperation } from "./control-plane-contracts.js";
@@ -64,8 +66,7 @@ export function guidanceWarning(action: string): string | undefined {
  * too, and the later `beginStart` keeps that start instead of re-anchoring
  * the runtime budget.
  *
- * Recording can never mask the failure it describes: the caller always
- * rethrows the original bounded error.
+ * A bounded artifact error should not mask the upstream failure.
  */
 export async function recordRecoveryFailure(
   consumer: ConsumerSession,
@@ -83,13 +84,26 @@ export async function recordRecoveryFailure(
   try {
     const attempt = await store.read(target.repoId, target.runId)
       ?? await store.beginStart(target.repoId, target.runId, target.startedAt, runnerFor(target.run));
+    const now = consumer.now();
     await store.write({
       ...attempt,
-      ...advanceRecoveryEpisode(attempt, { now: consumer.now(), code })
+      ...advanceRecoveryEpisode(attempt, { now, code })
     });
-  } catch {
+    // Distinguish an unavailable Plane from a worker that Plane observed
+    // exiting. Only a subsequent successful observation clears this marker.
+    const plane = new ControlPlaneStateStore(target.root);
+    const state = await plane.read(target.repoId, target.runId);
+    if (state) {
+      await consumer.refreshOwnedLease(target);
+      await plane.update(target.repoId, target.runId, {
+        operation_id: state.operation_id,
+        observation: { ...state.observation, communicationFailureAt: now.toISOString() }
+      });
+    }
+  } catch (writeError) {
     // A bounded write failure is not evidence about the upstream, so it never
     // replaces the transient failure this pass reports.
+    if (!isArtifactReadError(writeError) && !isFileWriteError(writeError)) throw writeError;
   }
 }
 
@@ -103,9 +117,9 @@ export async function recordRecoveryFailure(
 export async function settleRecoveryEpisode(
   consumer: ConsumerSession,
   target: RecoveryEpisodeTarget,
-  status: ControlPlaneOperation["status"] | undefined
+  status: ControlPlaneOperation["status"]
 ): Promise<void> {
-  if (status !== undefined && !observationEndsRecoveryEpisode(status)) return;
+  if (!observationEndsRecoveryEpisode(status)) return;
   const store = consumer.attemptsFor(target.root);
   try {
     const attempt = await store.read(target.repoId, target.runId);
@@ -125,9 +139,10 @@ export async function settleRecoveryEpisode(
       recovery_next_attempt_at: undefined,
       recovery_last_code: undefined
     });
-  } catch {
+  } catch (error) {
     // The successful observation already happened; a bounded write failure
     // never turns it into a failure of this pass.
+    if (!isArtifactReadError(error) && !isFileWriteError(error)) throw error;
   }
 }
 
@@ -176,6 +191,11 @@ export async function attemptStopIntent(
   const intent = await store.read(selected.repoId, selected.runId);
   if (intent === undefined || intent.state !== "requested") return intent;
   await consumer.refreshOwnedLease(selected);
+  // Pre-submit requests can have no operation yet. A bound intent cannot
+  // follow a different operation after a recovery or artifact replacement.
+  if (intent.operation_id !== null && intent.operation_id !== operation.operationId) {
+    return store.markUnresolved(selected.repoId, selected.runId);
+  }
   const maxAttempts = intent.single_attempt ? 1 : MAX_INTERRUPT_ATTEMPTS;
   if (intent.interrupt_attempts >= maxAttempts) {
     return await store.markUnresolved(selected.repoId, selected.runId);
@@ -188,16 +208,18 @@ export async function attemptStopIntent(
     target = { threadId: operation.threadId, turnId: operation.turnId };
   }
   const attempted = await store.recordInterruptAttempt(selected.repoId, selected.runId);
+  let acknowledgement;
   try {
-    const acknowledgement = await adapter.interrupt(operation.operationId, target);
-    if (acknowledgement.status !== "failed") {
-      return await store.markAcknowledged(selected.repoId, selected.runId, {
-        commandId: acknowledgement.commandId
-      });
-    }
-  } catch {
+    acknowledgement = await adapter.interrupt(operation.operationId, target);
+  } catch (error) {
     // A rejected, unsupported, or unanswered interrupt says nothing about the
     // upstream turn: the run stays observed either way.
+    if (!isControlPlaneError(error)) throw error;
+  }
+  if (acknowledgement && acknowledgement.status !== "failed") {
+    return store.markAcknowledged(selected.repoId, selected.runId, {
+      commandId: acknowledgement.commandId
+    });
   }
   return attempted.interrupt_attempts >= maxAttempts
     ? await store.markUnresolved(selected.repoId, selected.runId)

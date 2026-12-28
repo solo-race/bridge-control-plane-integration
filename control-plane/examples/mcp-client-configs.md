@@ -1,25 +1,31 @@
 # MCP client config examples
 
-Replace paths with your local checkout or installed command. The snippets below
-avoid secrets and use placeholder paths; copy the shape, then replace the paths
-with your own project root and optional config file.
+These standalone examples use Node.js 24.2.0 or newer. First [build the
+workspace or install the private archive](../README.md#install). Replace the
+Windows paths with absolute paths on your machine. Keep the state database and
+log outside the installation, in a private directory. If the client can't find
+`node`, use the absolute path to the Node executable as `command`.
+
+For a Bridge-bound worker, generate the client config with
+`gpt-repo plane admin print-config` instead. Do not recreate Bridge grants as
+standalone allowlists.
 
 ## Claude Desktop / Claude app
 
-Use this shape in the app MCP server configuration file. This is the safest
-starting point after installing the package from PyPI.
+Add this entry to the app's MCP server configuration. This example uses a
+built checkout at `C:\tools\codex-workspace`.
 
 ```json
 {
   "mcpServers": {
     "codex-control-plane-mcp": {
-      "command": "codex-control-plane-mcp",
-      "args": [],
+      "command": "node",
+      "args": ["C:\\tools\\codex-workspace\\control-plane\\dist\\server.js"],
       "env": {
         "CODEX_PROJECTS_ROOT": "C:\\Users\\you\\Projects",
         "CODEX_ALLOWED_ROOTS": "C:\\Users\\you\\Projects",
-        "PYTHONUTF8": "1",
-        "PYTHONIOENCODING": "utf-8"
+        "CODEX_MCP_STATE_DB": "C:\\Users\\you\\.codex-control-plane\\state.sqlite3",
+        "CODEX_CONTROL_PLANE_MCP_LOG": "C:\\Users\\you\\.codex-control-plane\\server.log"
       }
     }
   }
@@ -28,65 +34,33 @@ starting point after installing the package from PyPI.
 
 ## Cursor
 
-Cursor also accepts the standard `mcpServers` map. Add this to your Cursor MCP
-configuration, then restart Cursor or reload MCP servers from settings.
-
-```json
-{
-  "mcpServers": {
-    "codex-control-plane-mcp": {
-      "command": "codex-control-plane-mcp",
-      "args": [],
-      "env": {
-        "CODEX_PROJECTS_ROOT": "C:\\Users\\you\\Projects",
-        "CODEX_ALLOWED_ROOTS": "C:\\Users\\you\\Projects",
-        "PYTHONUTF8": "1",
-        "PYTHONIOENCODING": "utf-8"
-      }
-    }
-  }
-}
-```
+Use the same `mcpServers` map as above. Restart Cursor or reload MCP servers
+from settings after changing it.
 
 ## VS Code MCP clients
 
-For VS Code extensions that read an MCP server map, use the same stdio command.
-Keep the command as an executable and put runtime options in `env` instead of
-embedding shell-specific syntax.
-
-```json
-{
-  "mcpServers": {
-    "codex-control-plane-mcp": {
-      "command": "codex-control-plane-mcp",
-      "args": [],
-      "env": {
-        "CODEX_PROJECTS_ROOT": "C:\\Users\\you\\Projects",
-        "CODEX_ALLOWED_ROOTS": "C:\\Users\\you\\Projects",
-        "PYTHONUTF8": "1",
-        "PYTHONIOENCODING": "utf-8"
-      }
-    }
-  }
-}
-```
+For extensions that read an `mcpServers` map, use the same entry. If your
+client expects a different outer map, copy the server's `command`, `args` and
+`env` into its stdio entry. Do not combine the command and arguments in a
+shell string.
 
 ## Local checkout
 
-Use a local checkout when developing this repository or testing unreleased
-changes.
+To use a JSON settings file, copy [the example](codex-control-plane-mcp.config.json)
+to a private directory and update its paths. Use literal absolute paths, not
+shell variables such as `%USERPROFILE%`. Environment variables take precedence
+over file settings.
 
 ```json
 {
   "mcpServers": {
     "codex-control-plane-mcp": {
-      "command": "py",
-      "args": ["-m", "codex_control_plane_mcp.server"],
-      "cwd": "C:\\Users\\you\\Projects\\codex-workspace\\control-plane",
+      "command": "node",
+      "args": ["C:\\tools\\codex-workspace\\control-plane\\dist\\server.js"],
       "env": {
-        "CODEX_CONTROL_PLANE_MCP_CONFIG": "C:\\Users\\you\\Projects\\codex-workspace\\control-plane\\examples\\codex-control-plane-mcp.config.json",
-        "PYTHONUTF8": "1",
-        "PYTHONIOENCODING": "utf-8"
+        "CODEX_CONTROL_PLANE_MCP_CONFIG": "C:\\Users\\you\\.codex-control-plane\\config.json",
+        "CODEX_MCP_STATE_DB": "C:\\Users\\you\\.codex-control-plane\\state.sqlite3",
+        "CODEX_CONTROL_PLANE_MCP_LOG": "C:\\Users\\you\\.codex-control-plane\\server.log"
       }
     }
   }
@@ -95,60 +69,66 @@ changes.
 
 ## Installed package
 
-This is the smallest installed-package config. Add `CODEX_PROJECTS_ROOT` and
-`CODEX_ALLOWED_ROOTS` so the server has an explicit project boundary.
+For a private archive installed with npm's `--prefix C:\Users\you\tools\control-plane`,
+point Node at the installed server:
 
 ```json
 {
   "mcpServers": {
     "codex-control-plane-mcp": {
-      "command": "codex-control-plane-mcp",
+      "command": "node",
+      "args": ["C:\\Users\\you\\tools\\control-plane\\node_modules\\codex-control-plane-mcp\\dist\\server.js"],
       "env": {
         "CODEX_PROJECTS_ROOT": "C:\\Users\\you\\Projects",
         "CODEX_ALLOWED_ROOTS": "C:\\Users\\you\\Projects",
-        "PYTHONUTF8": "1",
-        "PYTHONIOENCODING": "utf-8"
+        "CODEX_MCP_STATE_DB": "C:\\Users\\you\\.codex-control-plane\\state.sqlite3",
+        "CODEX_CONTROL_PLANE_MCP_LOG": "C:\\Users\\you\\.codex-control-plane\\server.log"
       }
     }
   }
 }
 ```
+
+If the installed command is on the client's `PATH` and it supports npm
+launchers, you may instead use `"command": "codex-control-plane-mcp"` and
+`"args": []`. Keep the same `env` entries.
 
 ## Central worker mode
 
-Use this split when several MCP clients share one Codex Desktop/app-server
-session. Client entries submit work and poll status; one separate worker process
-executes queued operations.
-
-Client config:
+Use this split when several MCP clients share a queue. Clients submit work
+and poll status; one worker executes queued operations. Use the same Codex
+home, absolute state database path, project roots and permission settings
+on both sides.
 
 ```json
 {
   "mcpServers": {
     "codex-control-plane-mcp": {
-      "command": "codex-control-plane-mcp",
-      "args": [],
+      "command": "node",
+      "args": ["C:\\tools\\codex-workspace\\control-plane\\dist\\server.js"],
       "env": {
         "CODEX_MCP_EXECUTION_MODE": "client",
-        "CODEX_MCP_STATE_DB": "C:\\Users\\you\\Projects\\codex-workspace\\control-plane\\state\\codex-mcp-state.sqlite3",
+        "CODEX_HOME": "C:\\Users\\you\\.codex",
+        "CODEX_MCP_STATE_DB": "C:\\Users\\you\\.codex-control-plane\\state.sqlite3",
+        "CODEX_CONTROL_PLANE_MCP_LOG": "C:\\Users\\you\\.codex-control-plane\\server.log",
         "CODEX_PROJECTS_ROOT": "C:\\Users\\you\\Projects",
-        "CODEX_ALLOWED_ROOTS": "C:\\Users\\you\\Projects",
-        "PYTHONUTF8": "1",
-        "PYTHONIOENCODING": "utf-8"
+        "CODEX_ALLOWED_ROOTS": "C:\\Users\\you\\Projects"
       }
     }
   }
 }
 ```
 
-Worker command:
+Start the worker in a separate PowerShell session:
 
 ```powershell
 $env:CODEX_MCP_EXECUTION_MODE = "worker"
-$env:CODEX_MCP_STATE_DB = "C:\Users\you\Projects\codex-workspace\control-plane\state\codex-mcp-state.sqlite3"
+$env:CODEX_HOME = "C:\Users\you\.codex"
+$env:CODEX_MCP_STATE_DB = "C:\Users\you\.codex-control-plane\state.sqlite3"
+$env:CODEX_CONTROL_PLANE_MCP_LOG = "C:\Users\you\.codex-control-plane\worker.log"
 $env:CODEX_PROJECTS_ROOT = "C:\Users\you\Projects"
-$env:CODEX_ALLOWED_ROOTS = "C:\Users\you\Projects"
-codex-control-plane-mcp-worker
+$env:CODEX_ALLOWED_ROOTS = $env:CODEX_PROJECTS_ROOT
+node "C:\tools\codex-workspace\control-plane\dist\worker.js"
 ```
 
 ## Native permission inheritance
@@ -169,14 +149,23 @@ in Codex, not in the MCP client.
 
 ## Admin helper
 
+From the built `control-plane/` directory:
+
 ```powershell
-codex-control-plane-mcp-admin init --state-db .\state\codex-mcp-state.sqlite3 --projects-root C:\Users\you\Projects
+node dist/admin.js print-config --state-db "$HOME\.codex-control-plane\state.sqlite3" --projects-root "$HOME\Projects"
 ```
 
-The helper prints a ready MCP config JSON block and can install the bundled
-Codex hooks.
+Copy the `mcpClientConfig` object from the output. The generated standalone
+entry expects `codex-control-plane-mcp` on `PATH`; adjust `command` and
+`args` as above for a checkout. Replace `print-config` with `init` to install
+the bundled journal hooks and run a protocol check. Restart Codex after
+changing hooks.
 
 ## Smoke prompt
+
+Only use a project authorized for live testing. For a local protocol check
+without a model, run `corepack pnpm run smoke` from the built checkout's
+`control-plane/` directory instead.
 
 ```text
 MCP LIVE TEST / DO NOT MODIFY FILES

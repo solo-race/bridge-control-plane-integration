@@ -13,7 +13,7 @@ export type OperationsPolicyConfig = {
   cleanup_allowed_globs?: string[];
 };
 
-export type EffectiveOperationsPolicy = {
+type EffectiveOperationsPolicy = {
   enabled: boolean;
   git_stage_enabled: boolean;
   git_commit_enabled: boolean;

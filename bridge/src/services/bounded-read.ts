@@ -1,6 +1,6 @@
 import { open } from "node:fs/promises";
 
-export type BoundedReadResult = {
+type BoundedReadResult = {
   buffer: Buffer;
   truncated: boolean;
 };

@@ -1,7 +1,9 @@
 import { z } from "zod";
+import { runDirectory } from "../services/codex-run-paths.js";
 import { writeExclusiveJson, isAlreadyExistsError } from "../runtime/fs-helpers.js";
+import { clockDate } from "./clock.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { AGENT_RUNNER_RUNS_DIR, AgentRunnerRunIdSchema } from "./artifact-contracts.js";
+import { AgentRunnerRunIdSchema } from "./artifact-contracts.js";
 import { assertSafeRunDirectory, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 
 const MAX_CANCEL_INTENT_BYTES = 16 * 1024;
@@ -22,10 +24,9 @@ export const CANCEL_UNRESOLVED_WARNING = "RUNNER_CANCEL_UNRESOLVED";
 
 const ControlPlaneIdSchema = z.string().min(1).max(MAX_CONTROL_PLANE_ID_LENGTH).regex(/^[^\0\r\n]+$/);
 const RepoIdSchema = z.string().min(1).max(200).regex(/^[^\0\r\n]+$/);
-const CancelIntentStateSchema = z.enum(["requested", "acked", "unresolved"]);
-const CancelIntentReasonSchema = z.enum(["cancel_requested", "runtime_budget_exhausted"]);
+export const CancelIntentStateSchema = z.enum(["requested", "acked", "unresolved"]);
+export const CancelIntentReasonSchema = z.enum(["cancel_requested", "runtime_budget_exhausted"]);
 
-export type CancelIntentState = z.infer<typeof CancelIntentStateSchema>;
 export type CancelIntentReason = z.infer<typeof CancelIntentReasonSchema>;
 
 const CancelIntentRecordSchema = z.object({
@@ -65,7 +66,7 @@ const CancelIntentRecordSchema = z.object({
 export type CancelIntentRecord = z.infer<typeof CancelIntentRecordSchema>;
 type StoredCancelIntent = { path: string; record: CancelIntentRecord };
 
-export type CancelIntentRequestInput = {
+type CancelIntentRequestInput = {
   repoId: string;
   runId: string;
   reason: CancelIntentReason;
@@ -73,7 +74,7 @@ export type CancelIntentRequestInput = {
   singleAttempt?: true;
 };
 
-export type CancelIntentAcknowledgementInput = {
+type CancelIntentAcknowledgementInput = {
   commandId: string;
 };
 
@@ -86,7 +87,7 @@ export class CancelIntentStore {
   }
 
   private async readActive(repoId: string, runId: string): Promise<StoredCancelIntent | undefined> {
-    validateIdentity(repoId, runId);
+    validateRepoId(repoId);
     const path = cancelIntentPath(runId);
     const record = await this.readAt(repoId, runId, path);
     if (record === undefined) return undefined;
@@ -119,8 +120,11 @@ export class CancelIntentStore {
    * already exists is returned unchanged. An operator can record one new
    * manual intent after an unresolved automatic intent, without rewriting it.
    */
-  async requestCancel(input: CancelIntentRequestInput): Promise<CancelIntentRecord> {
-    validateIdentity(input.repoId, input.runId);
+  async requestCancel(
+    input: CancelIntentRequestInput,
+    authorizeWrite?: (path: string, bytes: number) => void
+  ): Promise<CancelIntentRecord> {
+    validateRepoId(input.repoId);
     if (!CancelIntentReasonSchema.safeParse(input.reason).success) {
       throw invalidCancelIntent("Cancel intent reason is not part of the recorded vocabulary.");
     }
@@ -128,7 +132,7 @@ export class CancelIntentStore {
     if (operationId !== null && !ControlPlaneIdSchema.safeParse(operationId).success) {
       throw invalidCancelIntent("Cancel intent operation identity is invalid.");
     }
-    const timestamp = this.timestamp();
+    const timestamp = clockDate(this.now, invalidCancelIntent).toISOString();
     const record = parseRecord({
       schema_version: 1,
       repo_id: input.repoId,
@@ -144,9 +148,15 @@ export class CancelIntentStore {
       acknowledged_at: null
     });
     await assertSafeRunDirectory(this.root, runDirectory(record.run_id));
-    const existing = await this.createOrRead(record, cancelIntentPath(record.run_id));
+    // A manual retry may create a different private file. Apply the caller's
+    // grant to the actual path and serialized bytes before either write.
+    const create = (path: string) => {
+      authorizeWrite?.(path, Buffer.byteLength(JSON.stringify(record, null, 2)) + 1);
+      return this.createOrRead(record, path);
+    };
+    const existing = await create(cancelIntentPath(record.run_id));
     if (input.reason === "cancel_requested" && existing.single_attempt && existing.state === "unresolved") {
-      return await this.createOrRead(record, manualCancelIntentPath(record.run_id));
+      return await create(manualCancelIntentPath(record.run_id));
     }
     return existing;
   }
@@ -235,16 +245,8 @@ export class CancelIntentStore {
 
   /** Never move `updated_at` backwards, whatever the injected clock reports. */
   private monotonicTimestamp(record: CancelIntentRecord): string {
-    const timestamp = this.timestamp();
-    return Date.parse(timestamp) < Date.parse(record.updated_at) ? record.updated_at : timestamp;
-  }
-
-  private timestamp(): string {
-    const value = this.now();
-    if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
-      throw invalidCancelIntent("Cancel intent clock returned an invalid timestamp.");
-    }
-    return value.toISOString();
+    const current = clockDate(this.now, invalidCancelIntent);
+    return current.getTime() < Date.parse(record.updated_at) ? record.updated_at : current.toISOString();
   }
 }
 
@@ -256,12 +258,6 @@ function manualCancelIntentPath(runId: string): string {
   return `${runDirectory(runId)}/runner.cancel.manual.json`;
 }
 
-function runDirectory(runId: string): string {
-  const parsed = AgentRunnerRunIdSchema.safeParse(runId);
-  if (!parsed.success) throw invalidCancelIntent("Invalid agent runner run id.");
-  return `${AGENT_RUNNER_RUNS_DIR}/${parsed.data}`;
-}
-
 function parseRecord(value: unknown): CancelIntentRecord {
   const parsed = CancelIntentRecordSchema.safeParse(value);
   if (!parsed.success) {
@@ -270,12 +266,9 @@ function parseRecord(value: unknown): CancelIntentRecord {
   return parsed.data;
 }
 
-function validateIdentity(repoId: string, runId: string): void {
+function validateRepoId(repoId: string): void {
   if (!RepoIdSchema.safeParse(repoId).success) {
     throw invalidCancelIntent("Invalid cancel intent repository identity.");
-  }
-  if (!AgentRunnerRunIdSchema.safeParse(runId).success) {
-    throw invalidCancelIntent("Invalid cancel intent run identity.");
   }
 }
 

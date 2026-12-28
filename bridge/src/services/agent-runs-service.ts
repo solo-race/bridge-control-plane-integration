@@ -1,26 +1,26 @@
-import {
-  AGENT_RUNNER_RUNS_DIR,
-  type AgentRunnerStatus
-} from "../delegation/artifact-contracts.js";
+import { receiptMatches } from "./runner-receipt.js";
+import { readSafeRunArtifact, resolveRunsDirectory } from "../delegation/safe-artifact.js";
+import type { AgentRunnerStatus, AgentRunnerSupervisorState } from "../delegation/artifact-contracts.js";
 import { createHash } from "node:crypto";
-import { DelegationRunStore, runPaths, type DelegationRunRecord } from "../delegation/run-store.js";
+import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
+import { CancelIntentStore, MAX_INTERRUPT_ATTEMPTS, type CancelIntentRecord } from "../delegation/cancel-intent-store.js";
 import { DelegationInteractionStore } from "../delegation/interaction-store.js";
-import {
-  AgentRunsInputSchema,
-  type AgentRunDetail,
-  type AgentRunEffectiveStatus,
-  type AgentRunSummary,
-  type AgentRunsInput,
-  type AgentRunsResult
+import type {
+  AgentRunDetail,
+  AgentRunEffectiveStatus,
+  AgentRunSummary,
+  AgentRunsInput,
+  AgentRunsResult
 } from "../contracts/agent-runs.contract.js";
-import { RepoReaderError } from "../runtime/errors.js";
+import { DEFAULT_LIMITS } from "../policies/limits.js";
+import { isArtifactReadError, RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { AgentRunEventsReader } from "./agent-run-events-reader.js";
 import { AgentRunRuntimeReader, type AgentRunRuntimeReaderOptions } from "./agent-run-runtime-reader.js";
+import { observationRevision, publicAgentRunObservation } from "./agent-run-observation.js";
 import { DelegationSupervisorStore } from "../delegation/supervisor-store.js";
-import type { AgentRunnerSupervisorState } from "../delegation/artifact-contracts.js";
 import { encodeListCursor, parseListCursor } from "./agent-runs-cursor.js";
 import {
   boundedAgentRunWarnings,
@@ -34,9 +34,9 @@ import { DelegationDriftService } from "./delegation-drift-service.js";
 const DEFAULT_PAGE_SIZE = 20;
 const DEFAULT_MAX_EVENTS = 25;
 const MAX_DISCOVERED_RUNS = 1_000;
-const MAX_MANIFEST_BYTES = 512 * 1024;
-const MAX_STATUS_BYTES = 256 * 1024;
+const REVISION_BATCH_SIZE = 32;
 
+type RunRevision = Pick<AgentRunSummary, "run_id" | "revision">;
 type LoadedSummary = { summary: AgentRunSummary; status?: AgentRunnerStatus; record: DelegationRunRecord };
 
 type AgentRunsRuntimeOptions = AgentRunRuntimeReaderOptions & {
@@ -46,6 +46,7 @@ type AgentRunsRuntimeOptions = AgentRunRuntimeReaderOptions & {
 export class AgentRunsService {
   private readonly store: DelegationRunStore;
   private readonly controlPlane: ControlPlaneStateStore;
+  private readonly cancels: CancelIntentStore;
   private readonly eventReader: AgentRunEventsReader;
   private readonly interactions: DelegationInteractionStore;
   private readonly runtimeReader: AgentRunRuntimeReader;
@@ -55,12 +56,13 @@ export class AgentRunsService {
   private readonly sleep: (milliseconds: number) => Promise<void>;
 
   constructor(
-    root: string,
+    private readonly root: string,
     private readonly sandbox: PathSandbox,
     options: AgentRunsRuntimeOptions = {}
   ) {
     this.store = new DelegationRunStore(root);
     this.controlPlane = new ControlPlaneStateStore(root);
+    this.cancels = new CancelIntentStore(root);
     this.eventReader = new AgentRunEventsReader(sandbox);
     this.interactions = new DelegationInteractionStore(root);
     this.runtimeReader = new AgentRunRuntimeReader(root, options);
@@ -70,41 +72,36 @@ export class AgentRunsService {
     this.sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
   }
 
-  async read(rawInput: AgentRunsInput): Promise<AgentRunsResult> {
-    const input = AgentRunsInputSchema.parse(rawInput);
+  async read(input: AgentRunsInput): Promise<AgentRunsResult> {
     await this.waitForRevision(input);
-    const supervisor = await this.readSupervisor();
-    return input.run_id ? this.detail(input, supervisor) : this.list(input, supervisor);
+    if (!input.run_id) return this.list(input);
+    await resolveRunsDirectory(this.root);
+    return this.detail(input, await this.readSupervisor());
   }
 
-  private async list(input: AgentRunsInput, supervisor: AgentRunsResult["supervisor"]): Promise<AgentRunsResult> {
-    const rootState = await this.runsRootState();
-    if (rootState !== "ready") {
-      const driftSummary = await this.drift.analyze(input.repo_id, { records: [] });
-      return emptyList(
-        input.repo_id,
-        rootState === "missing" ? [] : ["AGENT_RUNS_DIRECTORY_UNSAFE"],
-        await this.listRevision(supervisor?.revision, []),
-        supervisor,
-        driftSummary
-      );
-    }
-
+  private async list(input: AgentRunsInput): Promise<AgentRunsResult> {
     const warnings: string[] = [];
-    const discovered = (await this.store.discoverRunIds()).sort((left, right) => right.localeCompare(left));
-    const runIds = discovered.slice(0, MAX_DISCOVERED_RUNS);
+    const discovered = await this.store.discoverRunIds();
+    const supervisor = await this.readSupervisor();
+    const runIds = discovered.slice(-MAX_DISCOVERED_RUNS).reverse();
     if (discovered.length > runIds.length) warnings.push("AGENT_RUN_DISCOVERY_TRUNCATED");
 
     const loaded: LoadedSummary[] = [];
+    const revisions: RunRevision[] = [];
     for (const runId of runIds) {
       try {
-        loaded.push(await this.loadSummary(input.repo_id, runId));
-      } catch {
+        const run = await this.loadSummary(input.repo_id, runId);
+        loaded.push(run);
+        revisions.push(run.summary);
+      } catch (error) {
+        if (!isArtifactReadError(error)) throw error;
         warnings.push(`AGENT_RUN_INVALID:${runId}`);
+        // Match the wait cursor's set of discovered ids even when a manifest cannot be displayed.
+        revisions.push({ run_id: runId, revision: await this.runRevision(input.repo_id, runId) });
       }
     }
 
-    const statuses = normalizedStatuses(input.statuses ?? []);
+    const statuses = input.statuses ?? [];
     const afterRunId = parseListCursor(input.cursor, input.repo_id, statuses);
     const matching = loaded.filter(({ summary }) => statuses.length === 0 || statuses.includes(summary.effective_status));
     const afterCursor = afterRunId ? matching.filter(({ summary }) => summary.run_id < afterRunId) : matching;
@@ -132,7 +129,7 @@ export class AgentRunsService {
           ? { repo_ship_review: reviewable.status.review.legacy_repo_ship_review }
           : {})
       },
-      revision: await this.listRevision(supervisor?.revision, runIds),
+      revision: this.listRevision(supervisor?.revision, revisions),
       ...(supervisor ? { supervisor } : {}),
       warnings: boundedAgentRunWarnings(warnings)
     };
@@ -140,14 +137,11 @@ export class AgentRunsService {
 
   private async detail(input: AgentRunsInput, supervisor: AgentRunsResult["supervisor"]): Promise<AgentRunsResult> {
     const runId = input.run_id!;
-    if (await this.runsRootState() !== "ready") {
-      throw invalidArtifact(runId);
-    }
     let loaded: LoadedSummary;
     try {
-      await this.assertRunDirectory(runId);
       loaded = await this.loadSummary(input.repo_id, runId);
-    } catch {
+    } catch (error) {
+      if (!isArtifactReadError(error)) throw error;
       throw invalidArtifact(runId);
     }
     const eventPage = await this.eventReader.read(
@@ -158,7 +152,9 @@ export class AgentRunsService {
       input.max_events ?? DEFAULT_MAX_EVENTS
     );
     const interactionWarnings: string[] = [];
-    const interaction = await this.readPendingInteraction(input.repo_id, runId, loaded.status, interactionWarnings);
+    const interaction = loaded.summary.cancel || loaded.summary.control_plane_status === "waiting_for_approval"
+      ? undefined
+      : await this.readPendingInteraction(input.repo_id, runId, loaded.status, interactionWarnings);
     const warnings = boundedAgentRunWarnings([...loaded.summary.warnings, ...eventPage.warnings, ...interactionWarnings]);
     const run: AgentRunDetail = {
       ...loaded.summary,
@@ -196,7 +192,7 @@ export class AgentRunsService {
           }
         } : {})
       },
-      revision: run.status?.revision ?? 0,
+      revision: run.revision ?? 0,
       ...(supervisor ? { supervisor } : {}),
       warnings
     };
@@ -204,8 +200,7 @@ export class AgentRunsService {
 
   private async waitForRevision(input: AgentRunsInput): Promise<void> {
     if (input.wait_after_revision === undefined) return;
-    const timeoutMs = input.wait_timeout_ms ?? 30_000;
-    const deadline = Date.now() + Math.min(timeoutMs, 30_000);
+    const deadline = Date.now() + (input.wait_timeout_ms ?? 30_000);
     while (Date.now() < deadline) {
       const revision = await this.currentRevision(input);
       if (input.run_id ? revision > input.wait_after_revision : revision !== input.wait_after_revision) return;
@@ -215,21 +210,36 @@ export class AgentRunsService {
 
   private async currentRevision(input: AgentRunsInput): Promise<number> {
     if (input.run_id) {
-      return (await this.store.readStatus(input.run_id))?.revision ?? 0;
+      await resolveRunsDirectory(this.root);
+      return this.runRevision(input.repo_id, input.run_id);
     }
-    const supervisor = await this.supervisor.read().catch(() => undefined);
-    const runIds = (await this.store.discoverRunIds())
-      .sort((left, right) => right.localeCompare(left))
-      .slice(0, MAX_DISCOVERED_RUNS);
-    return this.listRevision(supervisor?.revision, runIds);
+    const discovered = await this.store.discoverRunIds();
+    const supervisor = await this.supervisor.read();
+    const runIds = discovered.slice(-MAX_DISCOVERED_RUNS).reverse();
+    // Each run reads three artifacts. Keep open files bounded and retain list order.
+    const revisions: RunRevision[] = [];
+    for (let index = 0; index < runIds.length; index += REVISION_BATCH_SIZE) {
+      const batch = runIds.slice(index, index + REVISION_BATCH_SIZE);
+      revisions.push(...await Promise.all(batch.map(async (run_id) => ({
+        run_id, revision: await this.runRevision(input.repo_id, run_id)
+      }))));
+    }
+    return this.listRevision(supervisor?.revision, revisions);
   }
 
-  private async listRevision(supervisorRevision: number | undefined, runIds: string[]): Promise<number> {
-    if (supervisorRevision === undefined && runIds.length === 0) return 0;
-    const runs = await Promise.all([...runIds].sort().map(async (runId) => ({
-      run_id: runId,
-      revision: (await this.store.readStatus(runId).catch(() => undefined))?.revision ?? 0
-    })));
+  private async runRevision(repoId: string, runId: string): Promise<number> {
+    const [status, plane, cancel] = await Promise.all([
+      this.store.readStatus(runId),
+      this.controlPlane.read(repoId, runId),
+      this.cancels.read(repoId, runId)
+    ]);
+    if (status && (status.run_id !== runId || status.repo_id !== repoId)) throw invalidArtifact(runId);
+    return (status?.revision ?? 0) + observationRevision(plane, this.now()) + cancelRevision(cancel);
+  }
+
+  private listRevision(supervisorRevision: number | undefined, summaries: RunRevision[]): number {
+    if (supervisorRevision === undefined && summaries.length === 0) return 0;
+    const runs = summaries.map(({ run_id, revision }) => ({ run_id, revision: revision ?? 0 }));
     const digest = createHash("sha256")
       .update(JSON.stringify({ supervisor_revision: supervisorRevision ?? 0, runs }))
       .digest();
@@ -237,7 +247,7 @@ export class AgentRunsService {
   }
 
   private async readSupervisor(): Promise<AgentRunsResult["supervisor"]> {
-    const state = await this.supervisor.read().catch(() => undefined);
+    const state = await this.supervisor.read();
     return state ? publicSupervisorState(state, this.now()) : undefined;
   }
 
@@ -250,9 +260,9 @@ export class AgentRunsService {
     if (status?.status !== "awaiting_input") return undefined;
     try {
       const session = await this.interactions.readSession(repoId, runId);
-      if (!session || session.turn_index < 1) throw new Error("Missing current runner session.");
+      if (!session || session.turn_index < 1) throw invalidArtifact(runId);
       const pending = await this.interactions.readQuestion(repoId, runId, session.turn_index);
-      if (!pending) throw new Error("Missing current runner question.");
+      if (!pending) throw invalidArtifact(runId);
       if (await this.interactions.readReply(repoId, runId, session.turn_index)) return undefined;
       return {
         status: "awaiting_input",
@@ -264,24 +274,40 @@ export class AgentRunsService {
         })),
         question_sha256: pending.sha256
       };
-    } catch {
+    } catch (error) {
+      if (!isArtifactReadError(error)) throw error;
       warnings.push("AGENT_RUN_INTERACTION_INVALID");
       return undefined;
     }
   }
 
   private async loadSummary(repoId: string, runId: string): Promise<LoadedSummary> {
-    const paths = runPaths(runId);
-    await this.assertRegularArtifact(paths.manifest_path, MAX_MANIFEST_BYTES);
     const record = await this.store.readRun(runId);
     if (record.repo_id !== repoId) throw invalidArtifact(runId);
 
     const warnings: string[] = [];
-    const [resultMd, resultJson, status] = await Promise.all([
+    const [resultMd, resultJson, status, intent] = await Promise.all([
       record.legacy_result_path ? this.artifactPresent(record.legacy_result_path, warnings) : Promise.resolve(false),
       this.artifactPresent(record.result_json_path, warnings),
-      this.readTrustedStatus(record, warnings)
+      this.readTrustedStatus(record, warnings),
+      this.cancels.read(repoId, runId).catch((error) => {
+        if (!isArtifactReadError(error)) throw error;
+        warnings.push("AGENT_RUN_CANCEL_INVALID");
+        return undefined;
+      })
     ]);
+    let reviewable = resultMd || resultJson;
+    if (resultJson && record.manifest.schema_version === 3 && record.manifest.result_mode) {
+      try {
+        const text = await readSafeRunArtifact(this.root, record.result_json_path, DEFAULT_LIMITS.max_bytes_per_file);
+        reviewable = text !== undefined && receiptMatches(status, text);
+        if (!reviewable) warnings.push("RUNNER_RECEIPT_MISMATCH");
+      } catch (error) {
+        if (!(error instanceof RepoReaderError && error.code === "AGENT_RUN_ARTIFACT_INVALID")) throw error;
+        warnings.push("AGENT_RUN_RESULT_UNSAFE");
+        reviewable = false;
+      }
+    }
     const rawCreatedAt = typeof record.manifest.created_at === "string" ? record.manifest.created_at : null;
     const createdAt = sanitizeAgentRunScalar(rawCreatedAt, 100);
     if (rawCreatedAt && createdAt !== rawCreatedAt) warnings.push("AGENT_RUN_TIMESTAMP_SANITIZED");
@@ -289,18 +315,26 @@ export class AgentRunsService {
     const title = sanitizeAgentRunScalar(rawTitle, 160) ?? undefined;
     if (rawTitle && title !== rawTitle) warnings.push("AGENT_RUN_TITLE_TRUNCATED");
     const manifestVersion = record.manifest.schema_version;
-    if (manifestVersion === 3 && resultMd) warnings.push("DELEGATION_V3_LEGACY_RESULT_IGNORED");
     const effectiveStatus: AgentRunEffectiveStatus = status?.status ?? record.runner.mode;
     const runner = publicAgentRunnerMetadata(record.runner, warnings);
-    const controlPlane = await this.readPublicControlPlane(record, warnings);
+    const { revision: planeRevision, ...controlPlane } = await this.readPublicControlPlane(record, warnings);
     const runtime = record.runner.mode === "queued"
       ? await this.runtimeReader.read(record, status, warnings)
       : undefined;
     return {
       summary: {
         run_id: record.run_id,
-        ...(status ? { revision: status.revision } : {}),
+        ...(status || planeRevision || intent ? {
+          revision: (status?.revision ?? 0) + (planeRevision ?? 0) + cancelRevision(intent)
+        } : {}),
+        ...(intent ? { cancel: {
+          state: intent.state, reason: intent.reason, requested_at: intent.requested_at,
+          acknowledged_at: intent.acknowledged_at, interrupt_attempts: intent.interrupt_attempts
+        } } : {}),
         ...(title ? { title } : {}),
+        ...(manifestVersion === 3 && record.runner.mode === "queued"
+          && (effectiveStatus === "running" || effectiveStatus === "awaiting_input")
+          ? { control_plane: { activity: "outcome_unknown" as const } } : {}),
         ...controlPlane,
         manifest_version: manifestVersion,
         runner,
@@ -314,7 +348,7 @@ export class AgentRunsService {
         result_presence: {
           ...(manifestVersion === 3 ? {} : { legacy_result_md: resultMd }),
           result_json: resultJson,
-          reviewable: manifestVersion === 3 ? resultJson : resultMd || resultJson
+          reviewable
         },
         created_at: createdAt,
         updated_at: status?.updated_at ?? createdAt,
@@ -329,18 +363,23 @@ export class AgentRunsService {
   private async readPublicControlPlane(
     record: DelegationRunRecord,
     warnings: string[]
-  ): Promise<Pick<AgentRunSummary, "thread_name" | "control_plane_status">> {
+  ): Promise<Pick<AgentRunSummary, "thread_name" | "control_plane_status" | "control_plane" | "revision">> {
     if (record.manifest.schema_version !== 3 || record.runner.mode !== "queued"
       || (record.runner.requested_runner !== "codex_app_server" && record.runner.requested_runner !== "pi_rpc")) return {};
     try {
       const state = await this.controlPlane.read(record.repo_id, record.run_id);
-      if (state === undefined || state.operation_id === null) return {};
+      if (state === undefined || (state.operation_id === null && !state.observation?.communicationFailureAt)) return {};
       if (state.provider !== record.runner.requested_runner || state.resume_from_run_id !== record.runner.resume_from_run_id) {
         warnings.push("AGENT_RUN_CONTROL_PLANE_STATE_INVALID");
         return {};
       }
-      const projection = state.last_external_status === null ? {} : { control_plane_status: state.last_external_status };
-      if (state.provider === "pi_rpc" || state.thread_name === undefined) return projection;
+      const now = this.now();
+      const projection = {
+        ...(state.last_external_status === null ? {} : { control_plane_status: state.last_external_status }),
+        control_plane: publicAgentRunObservation(state.last_external_status, state.observation ?? {}, now),
+        revision: observationRevision(state, now)
+      };
+      if (state.operation_id === null || state.provider === "pi_rpc" || state.thread_name === undefined) return projection;
       // The worker names a new thread before starting its first turn. A queued
       // start request alone is not evidence that the named session exists.
       if (state.resume_thread_id === undefined && ![
@@ -352,7 +391,8 @@ export class AgentRunsService {
         return projection;
       }
       return { ...projection, thread_name: state.thread_name };
-    } catch {
+    } catch (error) {
+      if (!isArtifactReadError(error)) throw error;
       warnings.push("AGENT_RUN_CONTROL_PLANE_STATE_INVALID");
       return {};
     }
@@ -360,21 +400,16 @@ export class AgentRunsService {
 
   private async readTrustedStatus(record: DelegationRunRecord, warnings: string[]): Promise<AgentRunnerStatus | undefined> {
     try {
-      await this.assertRegularArtifact(record.status_path, MAX_STATUS_BYTES);
-    } catch (error) {
-      if (isNotFoundError(error)) return undefined;
-      warnings.push("AGENT_RUN_STATUS_INVALID");
-      return undefined;
-    }
-    try {
       const status = await this.store.readStatus(record.run_id);
-      if (!status || status.repo_id !== record.repo_id || status.run_id !== record.run_id) {
+      if (!status) return undefined;
+      if (status.repo_id !== record.repo_id || status.run_id !== record.run_id) {
         warnings.push("AGENT_RUN_STATUS_ID_MISMATCH");
         return undefined;
       }
       if (
         status.manifest_version !== record.manifest.schema_version
         || (record.manifest.schema_version === 3 && record.runner.mode === "queued" && status.runner !== record.runner.requested_runner)
+        || (record.manifest.schema_version === 3 && status.review_requirement !== record.manifest.review_requirement)
         || status.prompt_path !== record.prompt_path
         || status.result_json_path !== record.result_json_path
         || status.legacy_result_path !== record.legacy_result_path
@@ -383,47 +418,32 @@ export class AgentRunsService {
         return undefined;
       }
       return sanitizeAgentRunStatus(status, warnings);
-    } catch {
+    } catch (error) {
+      if (!isArtifactReadError(error)) throw error;
       warnings.push("AGENT_RUN_STATUS_INVALID");
       return undefined;
-    }
-  }
-
-  private async assertRegularArtifact(path: string, maxBytes: number): Promise<void> {
-    const resolved = await this.sandbox.resolve(path);
-    if (!resolved.stat.isFile() || resolved.stat.isSymbolicLink() || Number(resolved.stat.size) > maxBytes) {
-      throw invalidArtifact(path);
-    }
-  }
-
-  private async assertRunDirectory(runId: string): Promise<void> {
-    const resolved = await this.sandbox.resolve(runPaths(runId).run_dir);
-    if (!resolved.stat.isDirectory() || resolved.stat.isSymbolicLink()) {
-      throw invalidArtifact(runId);
     }
   }
 
   private async artifactPresent(path: string, warnings: string[]): Promise<boolean> {
     try {
       const resolved = await this.sandbox.resolve(path);
-      if (resolved.stat.isFile() && !resolved.stat.isSymbolicLink()) return true;
-      warnings.push("AGENT_RUN_RESULT_UNSAFE");
-      return false;
+      if (resolved.stat.isFile()) return true;
     } catch (error) {
       if (isNotFoundError(error)) return false;
-      warnings.push("AGENT_RUN_RESULT_UNSAFE");
-      return false;
+      if (!isArtifactReadError(error)) throw error;
     }
+    warnings.push("AGENT_RUN_RESULT_UNSAFE");
+    return false;
   }
+}
 
-  private async runsRootState(): Promise<"ready" | "missing" | "unsafe"> {
-    try {
-      const resolved = await this.sandbox.resolve(AGENT_RUNNER_RUNS_DIR);
-      return resolved.stat.isDirectory() && !resolved.stat.isSymbolicLink() ? "ready" : "unsafe";
-    } catch (error) {
-      return isNotFoundError(error) ? "missing" : "unsafe";
-    }
-  }
+// A manual request can supersede an unresolved one-shot budget interrupt.
+// Keep the wait cursor increasing across that transition as well as retries.
+function cancelRevision(intent?: CancelIntentRecord): number {
+  if (!intent) return 0;
+  const base = intent.single_attempt ? 1 : MAX_INTERRUPT_ATTEMPTS + 3;
+  return base + intent.interrupt_attempts + Number(intent.state !== "requested");
 }
 
 function latestReviewable(runs: readonly LoadedSummary[]): LoadedSummary | undefined {
@@ -431,39 +451,11 @@ function latestReviewable(runs: readonly LoadedSummary[]): LoadedSummary | undef
     ?? runs.find(({ summary }) => summary.result_presence.reviewable);
 }
 
-function normalizedStatuses(statuses: readonly AgentRunEffectiveStatus[]): AgentRunEffectiveStatus[] {
-  return [...new Set(statuses)].sort((left, right) => left.localeCompare(right));
-}
-
-function emptyList(
-  repoId: string,
-  warnings: string[],
-  revision = 0,
-  supervisor?: AgentRunsResult["supervisor"],
-  driftSummary?: AgentRunsResult["drift_summary"]
-): AgentRunsResult {
-  return {
-    ok: true,
-    repo_id: repoId,
-    mode: "list",
-    runs: [],
-    ...(driftSummary ? { drift_summary: driftSummary } : {}),
-    matched_count: 0,
-    returned_count: 0,
-    truncated: false,
-    revision,
-    ...(supervisor ? { supervisor } : {}),
-    next_tool_payloads: {},
-    warnings
-  };
-}
-
 function publicSupervisorState(
   state: AgentRunnerSupervisorState,
   now: Date
 ): NonNullable<AgentRunsResult["supervisor"]> {
-  const heartbeatMs = Date.parse(state.heartbeat_at);
-  const stale = !Number.isFinite(heartbeatMs) || now.getTime() - heartbeatMs > state.stale_after_ms;
+  const stale = now.getTime() - Date.parse(state.heartbeat_at) > state.stale_after_ms;
   const readiness = state.status === "ready" || state.status === "running" ? "ready" : state.status;
   return {
     readiness,

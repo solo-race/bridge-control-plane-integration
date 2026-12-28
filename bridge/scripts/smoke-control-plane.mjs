@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import process from "node:process";
@@ -11,18 +11,21 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, URL } from "node:url";
 import { planeBinary } from "../src/cli/plane-path.ts";
 import { CodexControlPlaneAdapter } from "../src/runner/codex-control-plane-adapter.ts";
+import { DelegationConsumer } from "../src/runner/delegation-consumer.ts";
 import { resolveRunnerStartup } from "../src/runner/runner-config.ts";
 import { technicalTaskInput } from "../tests/fixtures/delegation-v3-fixtures.ts";
 
 const executablePath = planeBinary("codex-control-plane-mcp", {});
 const cli = fileURLToPath(new URL("../dist/cli/connect-gpt.js", import.meta.url));
-const fixture = fileURLToPath(new URL("../../control-plane/tests/fixtures/local_runtime.py", import.meta.url));
+const fixture = fileURLToPath(new URL("../../control-plane/tests/fixtures/local_runtime.ts", import.meta.url));
 const home = await realpath(await mkdtemp(join(tmpdir(), "codex-contract-")));
 const windows = process.platform === "win32";
-const runtime = join(home, windows ? "runtime.cmd" : "runtime");
+const runtime = windows ? join(home, "runtime.cmd") : fixture;
 const configPath = join(home, "bridge.json");
 const workerCwd = join(home, "worker");
 const questionRun = "2026-12-16T120001Z-contract-question";
+const steerRun = "2026-12-16T120002Z-contract-steer";
+const cancelRun = "2026-12-16T120003Z-contract-cancel";
 const repos = ["approved", "exposed-only"].map(repo_id => ({
   repo_id, display_name: repo_id, root: join(home, repo_id), allow_non_git: true, writes: { enabled: true }
 }));
@@ -34,7 +37,7 @@ try {
     if (key.startsWith("CODEX_") || key.startsWith("PI_")) delete process.env[key];
   }
   const environment = {
-    PATH: dirname(executablePath) + delimiter + process.env.PATH,
+    PATH: dirname(process.execPath) + delimiter + process.env.PATH,
     ...(windows ? { SYSTEMROOT: process.env.SYSTEMROOT, COMSPEC: process.env.COMSPEC } : {}),
     HOME: home, USERPROFILE: home, TMPDIR: home, TEMP: home, TMP: home,
     CODEX_CONTROL_PLANE_MCP_LOG: join(home, "server.log"),
@@ -45,9 +48,7 @@ try {
   Object.assign(process.env, environment, { CODEX_WORKSPACE_BRIDGE_CONFIG: configPath });
   await mkdir(workerCwd);
   await mkdir(join(home, ".codex"));
-  await writeFile(runtime, windows
-    ? `@echo off\r\n"${join(dirname(executablePath), "python.exe")}" "${fixture}" %*\r\n`
-    : `#!/usr/bin/env python3\n${await readFile(fixture, "utf8")}`, { mode: 0o700 });
+  if (windows) await writeFile(runtime, `@echo off\r\n"${process.execPath}" "${fixture}" %*\r\n`);
   // Passive preflight only checks for this file's existence.
   await writeFile(join(home, ".codex", "auth.json"), "{}");
   for (const repo of repos) await mkdir(repo.root);
@@ -108,6 +109,7 @@ try {
   assert.ok((await stat(db)).isFile());
   assert.equal(queued.length, 2);
   await verifyWorker(queued, environment);
+  await verifyWorker([], { ...environment, CODEX_MCP_STATE_DB: join(dirname(db), "service.sqlite3") });
 } finally {
   await rm(home, { recursive: true, force: true });
 }
@@ -121,13 +123,20 @@ async function verifyWorker(queued, environment) {
   // CODEX_WORKSPACE_BRIDGE_CONFIG or a CODEX_MCP_STATE_DB override.
   const worker = spawn(process.execPath, [cli, "plane", "worker", "--config", "../bridge.json", "--interval-seconds", "0.25"], {
     cwd: workerCwd, detached: !windows, stdio: ["ignore", "ignore", "pipe"],
-    env: { ...environment, WORKER_SMOKE_REPO: repos[0].root, WORKER_SMOKE_QUESTION_RUN: questionRun }
+    env: {
+      ...environment, WORKER_SMOKE_REPO: repos[0].root, WORKER_SMOKE_QUESTION_RUN: questionRun,
+      WORKER_SMOKE_STEER_RUN: steerRun, WORKER_SMOKE_CANCEL_RUN: cancelRun
+    }
   });
   await once(worker, "spawn");
   const closed = once(worker, "close");
   let stderr = "";
   worker.stderr.on("data", chunk => { stderr = (stderr + chunk).slice(-4000); });
   try {
+    if (!queued.length) {
+      await verifySteering(environment);
+      return;
+    }
     const workers = new Set();
     for (const { adapter, operation } of queued) {
       try {
@@ -158,24 +167,120 @@ async function verifyWorker(queued, environment) {
     throw error;
   } finally {
     if (windows) {
-      // Windows signals stop the CLI alone, not its Python child.
+      // Windows signals stop the CLI alone, not its worker child.
       if (worker.exitCode === null && worker.signalCode === null) {
         execFileSync("taskkill", ["/pid", String(worker.pid), "/t", "/f"], { stdio: "ignore" });
       }
       await closed;
     } else {
-      // Let asyncio shut down the runtimes. Bound the wait even on a failed test.
+      // Let the worker shut down the runtimes. Bound the wait even on a failed test.
       worker.kill("SIGINT");
       const kill = setTimeout(() => process.kill(-worker.pid, "SIGKILL"), 10_000);
       try {
         const [code] = await closed;
         assert.ok(code === 0 || code === 130, `worker exit ${code}: ${stderr}`);
-        assert.doesNotMatch(stderr, /Traceback/);
+        assert.doesNotMatch(stderr, /Uncaught|UnhandledPromiseRejection|^Error:/m);
       } finally {
         clearTimeout(kill);
       }
     }
   }
+}
+
+async function verifySteering(environment) {
+  const { repo_id, root } = repos[0];
+  const ref = { repo_id, run_id: steerRun };
+  const selection = { repoId: repo_id, runId: steerRun };
+  // A separately launched Bridge has the same config, not the systemd
+  // worker/runner EnvironmentFile. Only the runner has the DB override.
+  const clientEnv = { ...environment };
+  delete clientEnv.CODEX_MCP_STATE_DB;
+  const invoke = (name, payload) => {
+    const result = spawnSync(process.execPath, [cli, "tools", "invoke", name, "--config", configPath], {
+      cwd: home, env: clientEnv, input: JSON.stringify(payload), encoding: "utf8", timeout: 45_000
+    });
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    return JSON.parse(result.stdout).structuredContent;
+  };
+  invoke("repo_write_codex_task", {
+    ...technicalTaskInput(repo_id), ...ref, starting_points: ["README.md"], authorization_scope: ["README.md"],
+    runner: { mode: "queued", requested_runner: "codex_app_server" }
+  });
+  process.env.CODEX_MCP_STATE_DB = environment.CODEX_MCP_STATE_DB;
+  const { registry, settings } = await resolveRunnerStartup({ configPath });
+  const consumer = new DelegationConsumer({ registry, controlPlane: settings.controlPlane });
+  try {
+    await consumer.claim(selection);
+    const submitted = await consumer.submitClaimed(selection);
+    const deadline = Date.now() + 30_000;
+    let observed = submitted;
+    while (observed.operation.status !== "running" && Date.now() < deadline) {
+      await delay(300);
+      observed = await consumer.reconcileSubmission(selection);
+    }
+    assert.equal(invoke("repo_agent_runs", ref).run.control_plane_status, "running");
+    const receipt = invoke("repo_steer_codex_turn", { ...ref, message: "Finish now." });
+    assert.notEqual(receipt.operationId, submitted.operation.operationId);
+    const adapter = new CodexControlPlaneAdapter({ executablePath, runner: "codex_app_server", repository: { repoId: repo_id, root } });
+    try {
+      await adapter.connect();
+      let steer;
+      do {
+        steer = await adapter.getStatus(receipt.operationId);
+        if (steer.steerState?.accepted) break;
+        await delay(200);
+      } while (Date.now() < deadline);
+      assert.equal(steer.steerState?.accepted, true, JSON.stringify(steer));
+      assert.equal(steer.steerState.targetTurnId, observed.operation.turnId);
+    } finally {
+      await adapter.close();
+    }
+    process.stdout.write("Verified separate Bridge steering reaches the runner's live Codex turn.\n");
+    await verifyCancellation(invoke, consumer, "codex_app_server");
+    await verifyCancellation(invoke, consumer, "pi_rpc");
+  } finally {
+    await consumer.close();
+    delete process.env.CODEX_MCP_STATE_DB;
+  }
+}
+
+async function verifyCancellation(invoke, consumer, runner) {
+  const pi = runner === "pi_rpc";
+  const ref = { repo_id: repos[0].repo_id, run_id: cancelRun + (pi ? "-pi" : "") };
+  const selection = { repoId: ref.repo_id, runId: ref.run_id };
+  invoke("repo_write_codex_task", {
+    ...ref, prompt: "Wait for the operator.", authorization_scope: ["README.md"],
+    runner: { mode: "queued", requested_runner: runner, ...(pi ? {} : { approval_policy: "on-request" }) }
+  });
+  await consumer.claim(selection);
+  const submitted = await consumer.submitClaimed(selection);
+  const awaitStatus = async (status) => {
+    const deadline = Date.now() + 30_000;
+    do {
+      const observed = await consumer.reconcileSubmission(selection);
+      assert.equal(observed.operation.operationId, submitted.operation.operationId);
+      if (observed.operation.status === status) return observed;
+      await delay(300);
+    } while (Date.now() < deadline);
+    assert.fail("Timed out waiting for " + status);
+  };
+  await awaitStatus(pi ? "running" : "waiting_for_approval");
+  const waiting = invoke("repo_agent_runs", ref).run;
+  assert.equal(waiting.control_plane.activity, pi ? "waiting_for_model" : "waiting_for_approval");
+  assert.equal(waiting.interaction, undefined);
+  assert.equal(invoke("repo_cancel_codex_task", ref).cancel_state, "requested");
+  await awaitStatus("interrupted");
+  const stopped = await consumer.pollSubmitted(selection);
+  assert.equal(stopped.status.status, "canceled");
+  const { run } = invoke("repo_agent_runs", ref);
+  assert.equal(run.status.execution.outcome, "canceled");
+  assert.equal(run.cancel.state, "acked");
+  assert.equal(run.cancel.interrupt_attempts, 1);
+  assert.equal(run.control_plane.reconciliationState.trustedTerminal, true);
+  assert.ok(run.control_plane.interruptState.confirmedAt);
+  assert.equal(invoke("repo_cancel_codex_task", ref).cancel_state, "already_terminal");
+  process.stdout.write(`Verified ${runner} Bridge cancellation during ${waiting.control_plane.activity} and Plane interrupt confirmation.\n`);
 }
 
 async function verifyQuestionRoundTrip(env) {
@@ -198,7 +303,7 @@ async function verifyQuestionRoundTrip(env) {
   const invoke = (name, payload) => call(["tools", "invoke", name], payload).structuredContent;
   const run = ["runner", "run", "--repo", repo_id, "--run", questionRun];
   invoke("repo_write_codex_task", {
-    ...technicalTaskInput(repo_id), ...ref, starting_points: ["README.md"], authorization_scope: ["README.md"],
+    ...ref, prompt: "Ask which file to inspect, then report the answer.", authorization_scope: ["README.md"],
     runner: { mode: "queued", requested_runner: "codex_app_server" }
   });
   assert.equal(call(run).status, "awaiting_input");
@@ -208,11 +313,16 @@ async function verifyQuestionRoundTrip(env) {
     ...ref, turn_index: interaction.turn_index, expected_question_sha256: interaction.question_sha256,
     answers: [{ question_id: "q-1", answer: "README.md" }]
   });
-  // A delivered response is not repository review evidence. The fixture
-  // finishes the session normally but deliberately writes no RESULT.json.
-  const settled = call(run, undefined, 1);
+  // The agent replies in prose; the runner records the observed test and
+  // writes its own receipt, without asserting acceptance or commit approval.
+  const settled = call(run);
   assert.equal(settled.upstreamStatus, "completed");
-  assert.equal(settled.status, "blocked_verification");
-  assert.equal(invoke("repo_codex_review", ref).result_found, false);
+  assert.equal(settled.status, "completed");
+  const { execution, commit } = invoke("repo_agent_runs", ref).run.status;
+  assert.equal(execution.report, "README.md");
+  assert.equal(execution.tests, "passed");
+  assert.equal(execution.evidence.actions[0].exitCode, 0);
+  assert.equal(commit.allowed, false);
+  assert.equal(invoke("repo_codex_review", ref).result_found, true);
   process.stdout.write("Verified remote Codex question, worker reply and independent result verification.\n");
 }

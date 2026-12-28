@@ -35,6 +35,7 @@ export class ShipReviewService {
     const [gitReview, semanticReview] = await Promise.all([
       this.dependencies.gitReview.review({
         repo_id: input.repo_id,
+        run_id: input.run_id,
         mode: "commit_plan",
         detail,
         paths: input.paths,

@@ -1,10 +1,12 @@
+import { isRecord } from "../runtime/is-record.js";
+
 const COMPLETED_STATUS_ALIASES = new Set(["complete", "completed", "done", "passed", "success", "succeeded"]);
 const BLOCKED_STATUS_ALIASES = new Set(["blocked", "error", "failed", "failure", "incomplete", "partial"]);
 const PASSED_ACCEPTANCE_ALIASES = new Set(["complete", "completed", "met", "pass", "passed", "satisfied", "success", "verified"]);
 const FAILED_ACCEPTANCE_ALIASES = new Set(["fail", "failed", "not_met", "unsatisfied"]);
 const UNVERIFIED_ACCEPTANCE_ALIASES = new Set(["not_run", "pending", "skipped", "unknown", "unverified"]);
 
-export type CodexResultReviewNormalization = {
+type CodexResultReviewNormalization = {
   value: unknown;
   warnings: string[];
 };
@@ -54,8 +56,4 @@ function normalizeAcceptanceStatus(value: unknown): "passed" | "failed" | "unver
   if (FAILED_ACCEPTANCE_ALIASES.has(status)) return "failed";
   if (UNVERIFIED_ACCEPTANCE_ALIASES.has(status)) return "unverified";
   return undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

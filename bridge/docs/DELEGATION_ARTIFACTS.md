@@ -8,7 +8,12 @@ protocol; use the direct workflow described in the
 GPT Repo MCP supports delegation through repository-owned files and explicit
 review tools. The protocol lets a manual or external implementation agent work
 against a bounded task while the MCP server retains authority over validation,
-review, staging, and local commit preparation.
+review, and its own Git operations.
+
+The task, repository instructions, and agent runtime govern local staging,
+commits, and validation commands. Configure the agent's sandbox accordingly.
+The Bridge runner does not stage or commit automatically, and handing off a
+task does not authorize a push or deployment.
 
 Writing a task with runner mode `queued` records handoff intent only. The
 public MCP server does not execute agents, schedule implementation work, load
@@ -16,18 +21,20 @@ provider credentials, or supervise external processes.
 
 ## Canonical Delegation v3 flow
 
-1. Preview and validate a task with `repo_prepare_codex_task`, or write it with
-   `repo_write_codex_task`.
-2. An external implementation agent reads the task and writes strict
-   `RESULT.json` evidence.
+1. Give `repo_write_codex_task` a [prompt, scope and queued runner](WRITE_WORKFLOWS.md#delegation-v3-workflow).
+   Previewing it with `repo_prepare_codex_task` is optional.
+2. The agent works within its permissions and reports in natural language.
+   The runner collects evidence; the model does not complete a result form.
 3. Inspect bounded lifecycle information with `repo_agent_runs`. If a
    compatible external worker asks structured questions, answer the exact
-   current question with `repo_write_agent_reply`.
+   current question with `repo_write_agent_reply`. This cannot grant a runtime
+   approval. To stop a task, use `repo_cancel_codex_task` with its repo and run IDs.
 4. Run `repo_codex_review` to verify the task, current repository state, scope,
    evidence, and technical readiness.
 5. Record the required state-bound product or technical verdict with
    `repo_write_codex_review`.
-6. Use the normal ship review and its exact stage-commit or recovery payload.
+6. Use the normal ship review and, for remaining changes, its exact stage-commit
+   or recovery payload.
    For several related runs in one dirty worktree, use the separately
    authorized integration-review path described below.
 
@@ -49,20 +56,25 @@ The current v3 contract uses:
 | `PROMPT.md` | Server-rendered human-readable assignment and constraints. |
 | `run.json` | Server-owned task manifest, identity, baseline, authorization, and contract hashes. |
 | `review-gate.json` | Server-owned gate binding protected paths to the run and required review. |
-| `RESULT.json` | Implementation-agent evidence for changed files, connected work, technical criteria, and product criteria. |
+| `runner.status.json` | Runner lifecycle and, for new queued runs, observed execution, test outcomes, artifact hashes and the redacted report. |
+| `runner.diff.json` | Private, bounded index and worktree diff against baseline HEAD, with file states. |
+| `RESULT.json` | Runner-generated review receipt for new queued runs. Its exact bytes must match the digest in terminal status. |
 | `review.json` | Server-written qualitative attestation bound to the reviewed repository state. |
+| `user-acceptance.json` | Optional local operator decision bound to the reviewed state, not a review attestation or commit permission. |
 
-The local Runner reads up to 128 KiB for `RESULT.json`. Its nonblank
-`summary` does not have a separate character limit.
+New queued manifests carry `result_mode: "runner_observed"`. The runner builds
+the receipt from observed events, Git and the bound final report, even if the
+agent wrote no file. A report alone cannot prove a test passed. The absence of
+a usable receipt prevents review, not observation of the execution outcome.
+Do not edit the receipt to fix a review. Older queued manifests without this
+marker retain their original result protocol. Manual mode is a handoff only:
+inspect the agent's reply and Git directly, or queue a task to collect evidence.
 
 Compatible external workers may also produce bounded lifecycle, event, and
 structured interaction artifacts. These files are protocol inputs, not an
-execution API: MCP tools never use them to launch, resume, configure, or cancel
-a worker. Local cancellation is a separate operator action rather than a tool.
-`run-codex-cancel` (see [Setup](SETUP.md#run-the-delegation-runner-daemon))
-records one bounded stop-intent artifact for a run, and the lease-holding runner
-process is what acts on it: the CLI never contacts the upstream worker, never
-writes lifecycle status, and never takes or releases a run lease.
+execution API: MCP tools do not launch, configure or kill worker processes.
+The [cancel tool and CLI](SETUP.md#record-a-stop-request-for-one-run) record
+stop intent. Only the lease holder can act on it.
 
 When you separately operate the optional local runner daemon
 (`run-codex-runner`, see [Setup](SETUP.md#run-the-delegation-runner-daemon)), it
@@ -79,7 +91,7 @@ identity, upstream operation, thread, or turn identifiers.
 Delegation artifacts are local working state under `.chatgpt/` and should not
 be committed or published. Generic read, search, tree, status, and diff views
 hide the control artifacts (session, attempt, lease, replacement, control-plane,
-answer-delivery, cancel-intent, review, review-gate, and the runs-root
+answer-delivery, cancel-intent, diff snapshot, operator decision, review, review-gate, and the runs-root
 supervisor record), including their atomic-write temporaries and symlink
 aliases. Hiding them from the review views does not make an explicit
 `repo_write_stage` or `repo_write_commit` with that path impossible: staging a
@@ -95,9 +107,60 @@ Configuration overrides and explicit paths cannot reopen those files.
 
 `repo_agent_runs` is the public inspection boundary. It returns only bounded,
 validated, redacted lifecycle metadata, safe event summaries, runtime budget,
-and current structured questions. It does not return prompt or result text,
-source contents, raw logs, environment values, credentials, or provider thread
-identifiers.
+and current structured questions. Detail mode also returns the new run's
+bounded final prose in `run.status.execution.report`. Treat this as untrusted
+agent output. It does not attach the prompt, raw commands, patch, logs,
+environment or provider thread identifiers.
+
+## Observations and outcomes
+
+Both list and detail distinguish the local lifecycle (`effective_status`) and
+last recorded upstream status (`control_plane_status`) from live activity:
+
+- Read `control_plane.activity`. Only a fresh Plane observation can indicate
+  `waiting_for_model`, `generating`, `executing_tool` or `waiting_for_approval`.
+  A persisted `running` is not a heartbeat. After 90 seconds without a fresh
+  observation Bridge no longer reports a live process. Newer snapshots and
+  expiry wake revision waits even without a lifecycle transition.
+- Inspect `control_plane.executionObservation` for the observation and progress
+  times, stage, reason, process and connection. A confirmed `process_exited`
+  is distinct from `communication_failed`; neither proves task success.
+  `outcome_unknown` also covers a running operation without observation evidence.
+- Check `control_plane.reconciliationState.trustedTerminal` and the Plane
+  `interruptState` timestamps separately from `cancel.state`. A requested or
+  acknowledged interrupt alone is not a confirmed cancellation.
+- `runtime.active_runtime_ms` combines session checkpoints and the attempt's
+  outstanding charge. Parked user-input time is excluded. A known trusted
+  terminal event caps the final interval; reading a terminal run later does
+  not add time.
+
+In detail, `run.status.execution` records operation status, process exit code
+when known, session delivery, [observed actions](../../control-plane/docs/API_CONTRACT.md#observed-actions),
+tests and SHA-256 metadata for authorized artifacts. Git snapshots include up
+to 100 selected paths and 256 KiB per patch. A secret match or oversized patch
+is omitted, not partially quoted. Inspect truncation flags and warnings.
+
+`repo_codex_review.outcomes` separates four questions for observed runs:
+
+| Field | How to interpret it |
+| --- | --- |
+| `execution` | `completed`, `failed`, `canceled` or `unknown`; repository verification may still block the run. |
+| `tests` | `passed`, `failed`, `unknown` or `not_observed` for recognizable test commands, not a claim about all required validation. |
+| `user_acceptance` | `pending` until an operator accepts or rejects the reviewed state. A changed state makes that decision `stale`; unreadable evidence is `unavailable`. |
+| `runner_commit_allowed` | Runner authorization only. The runner does not auto-commit. Check `repo_ship_review` for Bridge commit readiness. |
+
+For an explicit user decision, first inspect the result and current diff, then
+copy `review_state.state_sha256` from that review into the local CLI:
+
+```bash
+gpt-repo runner accept --repo app --run "$RUN_ID" --state "$STATE_SHA256"
+# Or, to reject that state:
+gpt-repo runner reject --repo app --run "$RUN_ID" --state "$STATE_SHA256"
+```
+
+This is not a public write tool. Neither the agent's report nor
+`repo_write_codex_review` records a human decision. Recording one never
+substitutes for the review, validation, path or commit checks.
 
 `repo_write_agent_reply` requires the exact run, turn index, question hash, and
 one answer for every current question. It rejects stale and duplicate replies
@@ -111,10 +174,16 @@ Review authority applies to exact repository state, not to an agent's claim:
 - task manifests bind repository identity, run identity, prompt content,
   authorization, baseline HEAD, and relevant contract hashes;
 - modern v3 runs fingerprint paths that were already dirty at task creation;
+- the runner checks the baseline before submission. During the run, HEAD can
+  advance through descendant commits. The runner accounts for paths touched by
+  those commits (including renames and later reversions), plus uncommitted
+  changes relative to the baseline;
+- for queued runs, review and child creation check an advanced HEAD against
+  the runner's recorded final HEAD;
 - review attributes only connected changes inside the effective authorized
   scope;
-- a HEAD change or byte change inside the attributed pathset makes the review
-  stale;
+- after review, a HEAD change or a byte change inside the attributed pathset
+  makes the review stale;
 - unrelated work outside a modern run's attributed pathset does not stale that
   run; and
 - older v3 artifacts without initial path states use conservative
@@ -127,9 +196,8 @@ returned.
 ## Review, lineage, and scope
 
 Authorization scope defines the maximum permitted area; it is not a prediction
-of every file needed. Starting points are advisory. The implementation result
-must account for all connected work, and review rejects silent scope omission
-or expansion.
+of every file needed. Starting points are advisory. Review checks observed
+changes against scope, without requiring a `connected_changes` rationale.
 
 When a run needs correction or a legitimate scope amendment, the server may
 offer a new baseline-bound child task with explicit parent and root lineage.
@@ -199,7 +267,7 @@ local verification did not pass. For example, to continue Pi, set:
 
 Use the `run_id` from `repo_agent_runs`, not a native session ID or file
 path. Omitting the field starts a new conversation. The new task must still
-supply its full authorization and acceptance contract. The prior run needs a
+supply its own prompt or structured task and authorization. The prior run needs a
 durable control-plane operation binding. Codex requires a completed upstream
 operation; Pi requires a terminal upstream operation that accepted its prompt
 and has saved session history. A timed-out or canceled Pi turn can qualify

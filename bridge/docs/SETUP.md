@@ -8,7 +8,7 @@ The repository grants below apply to Bridge tools, not `gpt-repo delegate`.
 
 ## Requirements
 
-- Node.js 24 with Corepack for the merged workspace checkout
+- Node.js 24.2+ with Corepack for the workspace checkout (current Node 24 LTS recommended)
 - git
 - ngrok for the built-in `pnpm run connect` convenience tunnel, or another HTTPS tunnel for manual setup
 - ChatGPT account with Developer Mode access
@@ -62,11 +62,14 @@ After ngrok is installed and connected to your account, use the normal quickstar
 
 ## Install
 
-Install from the workspace root, then stay in `bridge/` for the remaining commands.
-Use `corepack pnpm` in place of `pnpm` if the pnpm shim is not on your PATH.
+Install both modules once from the workspace root with the pinned pnpm version.
+Build the sibling control plane for local delegation and the runner, then stay
+in `bridge/` for the remaining commands. Use `corepack pnpm` in place of
+`pnpm` if the pnpm shim is not on your PATH.
 
 ```bash
 corepack pnpm install --frozen-lockfile
+corepack pnpm --dir control-plane run build
 cd bridge
 ```
 
@@ -88,8 +91,10 @@ npm exec -- gpt-repo list --config /absolute/path/to/config.local.json
 ```
 
 Keep your actual config outside the archive and pass its path explicitly.
-Use a checkout for `pnpm run connect` and the optional systemd service recipe
-below.
+The Bridge archive does not include the control plane. Use the
+[workspace checkout](../../README.md#start-from-a-checkout) for the bundled
+delegation commands, `pnpm run connect` and the optional systemd service
+recipe below.
 
 ## Create Local Config
 
@@ -111,19 +116,31 @@ pnpm run add -- /path/to/your/repo --mode write
 pnpm run add -- /path/to/your/repo --mode ship
 ```
 
-- `read`: read-only tools.
-- `write`: read tools plus broad repo-local writes guarded by hard denied paths, secret checks, path sandboxing, and size limits.
-- `ship`: write mode plus local validation, git stage, commit, recover, and cleanup operations.
-
-No mode enables push, pull, reset, checkout, switch, rebase, merge, stash, clean, force, branch deletion, shell execution, or arbitrary command execution.
-
 Permission mode summary:
 
 | Mode | Effect |
 | --- | --- |
 | `read` | Read-only repository tools; writes and local operations stay disabled. |
 | `write` | Read tools plus broad repo-local writes guarded by hard denied paths, secret checks, path sandboxing, and size limits. |
-| `ship` | Same write policy as `write`, plus local validation, stage, commit, recover, and cleanup operations. |
+| `ship` | Same write policy as `write`, plus validation, stage, commit, recover, cleanup, and explicit Git fetch, pull, and push. |
+
+### Git remote setup
+
+Register the Git worktree root. Use Git 2.41+ for Git sync: named fetches
+and pulls use `fetch --porcelain` to confirm the exact branch and commit.
+Default pulls also preview the merge with `merge-tree --write-tree`.
+Use a configured remote (default `origin`) and make sure Git can authenticate
+non-interactively as the account running Bridge.
+For GitHub over HTTPS, for example, sign in locally with `gh auth login` and
+configure the helper with `gh auth setup-git`. Do not send credentials in
+tool calls. Git and the remote host handle access; no extra Bridge grant is
+required.
+
+Existing `ship` configurations already enable [Git sync](TOOL_SURFACE.md#sync-git).
+For manual configurations, this means `enabled`, `git_stage_enabled`,
+`git_commit_enabled`, and `cleanup_enabled` are all true under `operations`. Check
+`repo_policy_explain` → `operations.git_remote_available`; this is a reported
+capability, not a configuration key.
 
 ## List Repositories
 
@@ -261,23 +278,24 @@ for the same repo ID and checkout and [configure Pi](#queue-a-new-pi-task).
 Even a read-only review needs writes for task artifacts under
 `.chatgpt/codex-runs/`. Stdio uses that existing queue; only the separate
 runner and Control Plane execute work. The flag adds just
-`repo_prepare_codex_task`, `repo_write_codex_task`, and `repo_agent_runs`
+`repo_prepare_codex_task`, `repo_write_codex_task`, `repo_agent_runs` and
+`repo_cancel_codex_task`
 to the default tools. It grants no permissions.
 
 Ubuntu acceptance, in one SpineCodex session:
 
 1. Stop the HTTP bridge and tunnel. Leave the local runner and Control Plane
-   worker running. Connect over stdio and check the three additional tools.
+   worker running. Connect over stdio and check the four additional tools.
 2. Preview a new review with `repo_prepare_codex_task` and
    `"runner":{"mode":"queued","requested_runner":"pi_rpc"}`. Name the files to
-   inspect, forbid source edits, and authorize only the run's `RESULT.json`
-   for the review findings. After host approval, submit the same task and
+   inspect in the prompt, give a narrow `authorization_scope` and forbid edits.
+   Request a natural-language report. After host approval, submit the task and
    previewed `run_id` with `repo_write_codex_task`.
 3. Poll `repo_agent_runs` using the returned payload. Check
    `run.status.runner` is `pi_rpc`, `run.effective_status` is `completed`, and
-   `run.result_presence.result_json` is true. Call the default `repo_fetch_file`
-   with the same `repo_id` and `path: run.result_json_path`. Return the actual
-   findings in that session and verify the run ID and no source changes.
+   `run.result_presence.reviewable` is true. Read `run.status.execution.report`
+   and the recorded actions. Return the actual findings in that session and
+   verify the run ID and no source changes.
    A task ID or completion status alone is not a pass.
 
 ## Run The Delegation Runner Daemon
@@ -308,7 +326,7 @@ can also be edited directly:
     "repos": ["my-repo"],
     "max_concurrent_tasks": 1,
     "control_plane": {
-      "executable": "/absolute/path/to/codex-control-plane-mcp",
+      "executable": "/absolute/path/to/codex-workspace/control-plane/dist/server.js",
       "call_timeout_ms": 30000
     },
     "scan_interval_ms": 15000,
@@ -327,7 +345,7 @@ gpt-repo runner start --config ./config.local.json
 
 For a standalone deployment, `run-codex-runner` (or `node dist/runner/main.js`)
 still accepts `--config`. Unlike the unified CLI, standalone commands do not
-automatically bind the Python worker to the Bridge config.
+automatically bind the worker to the Bridge config.
 
 Behavior worth knowing before you start it:
 
@@ -337,7 +355,10 @@ Behavior worth knowing before you start it:
   setting. `--control-plane` may supply the executable only when the
   configuration omits it, and a conflicting value is rejected instead of
   silently preferred.
-- The control-plane executable path must be absolute. MCP client mode and the
+- The control-plane executable path must be absolute. Bridge runs a readable
+  `.js`, `.mjs` or `.cjs` entrypoint with its own Node executable; it launches
+  a native executable directly. Configure the server, not the worker or a
+  command line. MCP client mode and the
   inherited environment allowlist are fixed in code: no shell, command array,
   arbitrary root, or environment dictionary is configurable. The runner always
   forces `CODEX_MCP_EXECUTION_MODE=client`, and `CODEX_MCP_PERMISSION_MODE` is
@@ -381,6 +402,21 @@ Behavior worth knowing before you start it:
   questions, the supervisor view, and `repo_write_agent_reply` keep working while
   all execution stays in the separate local process.
 
+### Set permissions for a queued Codex task
+
+In the `repo_write_codex_task` payload, request permissions for this run:
+
+```json
+{"runner":{"mode":"queued","requested_runner":"codex_app_server","sandbox":"workspace-write","approval_policy":"on-request"}}
+```
+
+Both options are optional. `sandbox` accepts `read-only`, `workspace-write`,
+or `danger-full-access` (no Codex sandbox). `approval_policy` accepts `on-request`,
+`on-failure`, `untrusted`, or `never`. Omit either to use the runtime's defaults.
+With `CODEX_MCP_PERMISSION_MODE=inherit`, Codex resolves permissions from its own
+configuration and session instead of applying these overrides. Runtime permissions
+do not change the task's authorized paths or review requirements.
+
 ### Queue a new Pi task
 
 Use a Pi-capable Control Plane with Pi project lookup by working directory for both the
@@ -395,8 +431,9 @@ project registry is needed. The project ID defaults to `repo_id`;
 needs a unique project ID, even if it only runs Codex. For example, if one
 member uses its default ID `app`, another cannot set `pi_project_id` to `app`.
 Run `gpt-repo mcp check` after editing the list or overrides.
-For a standalone Python deployment, use the registered project ID and matching root. Keep
-`delegation_runner.provider` unchanged; the task chooses its backend.
+For a standalone control plane, use the registered project ID and matching root.
+`delegation_runner.provider` accepts `codex_app_server` or `pi_rpc` and identifies
+the idle supervisor. Each task chooses its backend through `requested_runner`.
 
 In the normal `repo_write_codex_task` payload for `repo_id: "my-repo"`, set:
 
@@ -408,7 +445,7 @@ Omit model options to keep Pi defaults. To override, add `provider` and
 `model_id` together, and/or `thinking_level` by itself. Bridge queues new Pi
 tasks without falling back to Codex. Use `repo_agent_runs` with
 the returned `run_id` to check execution. Use `repo_codex_review` over HTTP
-to inspect the validated `RESULT.json`, or [read the report over stdio](#local-pi-review-from-spinecodex);
+to inspect the runner-generated receipt, or [read the report over stdio](#local-pi-review-from-spinecodex);
 upstream completion alone is not acceptance.
 
 ### Manage Runner repositories
@@ -434,8 +471,10 @@ never changes repository write permissions.
 
 `runner list` shows the IDs in `delegation_runner.repos`. By default, adding or
 removing an ID changes only that list. `gpt-repo runner add my-repo --enable`
-also enables **all** listed IDs and sets the sibling control-plane executable
-if missing. Check any existing executable path when migrating.
+also enables **all** listed IDs and sets the sibling control-plane server
+path if missing. It does not replace an old virtual-environment path.
+Follow the [Node migration steps](../../docs/cli.md#switch-an-existing-control-plane-to-node)
+before restarting an existing installation.
 `runner remove` does not unregister the repository from GPT Repo MCP, cancel
 runs, or delete task history. These commands never start or restart services.
 After a change, restart the runner, worker and MCP server. An enabled runner
@@ -453,8 +492,9 @@ that will own the services, from a session with a working `systemctl --user`
 connection; do not run it with `sudo`. A user-bus connection error means
 systemd could not manage the units, not that the runner configuration failed.
 
-1. Build the checkout with `pnpm run build`. Enable `delegation_runner` in
-   the existing repo config, including the absolute control-plane client executable.
+1. [Build both modules](../../README.md#start-from-a-checkout). Enable
+   `delegation_runner` in the existing repo config, including the absolute
+   path to the control-plane MCP server.
 2. Create a private systemd environment file (outside Git), using the exact
    values from your working worker/client setup. At minimum set absolute
    `CODEX_HOME` and `CODEX_MCP_STATE_DB`; include the existing
@@ -471,7 +511,8 @@ systemd could not manage the units, not that the runner configuration failed.
 3. Stop any previously started foreground worker/runner after their current
    work is finished. Run `gpt-repo plane service install /absolute/path/to/runtime.env`
    to install both units with the same Bridge binding. The unified CLI locates
-   the worker in the sibling environment or `CODEX_WORKSPACE_PLANE_BIN`.
+   the worker at `control-plane/dist/worker.js` or in `CODEX_WORKSPACE_PLANE_BIN`,
+   unless `GPT_REPO_PLANE_WORKER` specifies an absolute worker path.
    For the standalone `node scripts/plane.mjs install` command instead, supply
    the separate project registry/roots and put the worker on PATH or set
    `GPT_REPO_PLANE_WORKER` to its installed absolute executable path.
@@ -482,8 +523,12 @@ systemd could not manage the units, not that the runner configuration failed.
    it does not source interactive shell startup files.
 
 The installer does not overwrite an existing unit with different content.
-For upgrades, review and update the unit files explicitly, run
-`systemctl --user daemon-reload`, and restart only when work is finished.
+After draining work and stopping both services, inspect the worker and runner
+units for stale executable paths. The bundled worker now runs via the absolute
+Node executable followed by the absolute `control-plane/dist/worker.js` path.
+Update the units explicitly or back them up and move them aside before
+reinstalling with the same environment file. Run `systemctl --user daemon-reload`
+after manual changes, then start the worker before the runner.
 
 Daily commands:
 
@@ -510,8 +555,16 @@ restarting the runner does not recover an interrupted worker turn by itself.
 
 ### Record A Stop Request For One Run
 
-`pnpm run build` also produces `dist/cli/run-codex-cancel.js`. It records durable
-stop intent for one approved run of one configured repository:
+Call `repo_cancel_codex_task` with `{"repo_id":"my-repo","run_id":"2026-09-16T090000Z-my-run"}`
+or use the unified CLI:
+
+```bash
+gpt-repo runner cancel --repo my-repo --run 2026-09-16T090000Z-my-run
+```
+
+Both require a queued v3 Codex or Pi run, enabled runner membership and
+permission to write stop intent. They also cover unclaimed queue entries.
+The separate legacy entrypoint remains available:
 
 ```bash
 node dist/cli/run-codex-cancel.js --config ./config.local.json --repo my-repo --run 2026-09-16T090000Z-my-run
@@ -521,12 +574,12 @@ run-codex-cancel --config ./config.local.json --repo my-repo --run 2026-09-16T09
 
 The command prints exactly one JSON line describing what it did:
 
-- `"cancel_state":"requested"` for a `claimed`, `running`, or `awaiting_input`
-  run. The bounded stop intent is written to that run's `runner.cancel.json`.
+- `"cancel_state":"requested"` for an eligible outstanding run. The bounded
+  stop intent is written to that run's `runner.cancel.json`.
 - `"cancel_state":"already_terminal"` for a run that already finished. Nothing
   is written.
-- `"cancel_state":"not_submitted"` for a queued run that no local runner has
-  submitted yet. Nothing is written.
+- Only the standalone legacy CLI returns `"cancel_state":"not_submitted"`
+  without writing anything for an unclaimed or pending run.
 
 Once the lease-holding runner has acted on a reported intent, the same command
 reports the durable state it left behind: `"cancel_state":"acked"` once its
@@ -545,8 +598,9 @@ Recording the request is the whole local effect:
   not one is present. The `lease` field only reports `live`, `stale`, or `none`.
 - Repeating the command is idempotent: the first request wins, so later requests
   return the same `requested_at` without a second artifact write.
-- No MCP tool can cancel a run, and the stop-intent record stays hidden from the
-  read, search, tree, status, and diff views.
+- `repo_agent_runs` shows delivery in `run.cancel` and Plane interruption
+  timestamps in `run.control_plane.interruptState`. The private stop record is
+  hidden from generic read, search, tree, status and diff views.
 
 What the lease-holding runner does with a recorded intent:
 
@@ -586,10 +640,25 @@ blocking progress. The bundled control plane does not support steering
 an active Pi turn, either via MCP or `gpt-repo delegate steer`.
 Silence alone does not stop a run; the Bridge does not send scheduled steers.
 
-On Control Plane `f60036c`, omitting `timeout_seconds` still gives Pi a
-300-second whole-operation deadline. With an explicit budget the Bridge
-sends the Pi budget in seconds, rounded up and capped at the Plane's
-7,200-second maximum. For Codex, the Plane's 300-second default bounds
+In `repo_agent_runs`, use `control_plane.activity` for current activity, not
+a recorded `running` lifecycle. A worker heartbeat does not refresh the
+[execution observation](DELEGATION_ARTIFACTS.md#observations-and-outcomes).
+An approval wait is not a question that `repo_write_agent_reply` can answer.
+Steering instead
+looks up the bound operation in Plane before sending anything. Run Bridge and
+the runner under the same account with the same Bridge config. On submission
+or recovery the runner records the Plane database and configuration selectors
+for the current operation in `~/.local/state/codex-workspace/steering/`, outside
+exposed repositories. This lets a separately started Bridge reach the same
+worker even when only the runner inherits the service environment.
+For older runs or when this private directory is unavailable, start Bridge
+with the same Plane settings as the runner, especially `CODEX_MCP_STATE_DB`
+and `CODEX_WORKSPACE_BRIDGE_CONFIG`. If `codex_get_operation_status` cannot
+find the operation, no steer was sent.
+
+Omitting `timeout_seconds` gives remote Pi tasks a 300-second whole-operation
+deadline. With an explicit budget the Bridge sends the Pi budget in seconds,
+rounded up. For Codex, the Plane's 300-second default bounds
 individual start/resume RPCs, not an already-running turn.
 
 ### Clear A Repository's Admission Block

@@ -15,7 +15,7 @@ import {
   type AgentRunnerSupervisorState
 } from "../src/delegation/artifact-contracts.js";
 import {
-  AGENT_RUNNER_SUPERVISOR_MUTEX_PATH,
+  SUPERVISOR_MUTEX_RELATIVE_PATH,
   AGENT_RUNNER_SUPERVISOR_STATE_PATH,
   DelegationSupervisorStore,
   type SupervisorPublishInput
@@ -66,7 +66,7 @@ describe("runner supervisor publication", () => {
     });
     const runId = "2026-09-15T120000Z-supervisor-primary-only";
     await prepareRun(fixture, "fixture", runId);
-    const { daemon, result } = startDaemon(fixture);
+    const { daemon, result } = startDaemon(fixture, { provider: "pi_rpc" });
 
     await waitFor(
       "the owner publication of the admitted run",
@@ -88,6 +88,7 @@ describe("runner supervisor publication", () => {
     // about the admitted run may appear in another repository's evidence.
     expect(idle).toMatchObject({
       repo_id: "fixture-idle",
+      runner: "pi_rpc",
       status: "ready",
       active_run_id: null,
       last_claimed_run_id: null
@@ -205,10 +206,14 @@ describe("runner supervisor publication", () => {
       const state = await readSupervisor(fixture, "fixture");
       return state !== undefined && state.status === "running" && state.active_run_id === runId ? state : undefined;
     });
-    const advanced = await waitForValue("an advanced durable heartbeat", async () => {
+    const queued = "2026-09-15T123010Z-supervisor-queued";
+    await prepareRun(fixture, "fixture", queued);
+    const queuedAt = Date.now();
+    const advanced = await waitForValue("a fresh scan and heartbeat during the poll", async () => {
       const state = await readSupervisor(fixture, "fixture");
-      return state !== undefined && Date.parse(state.heartbeat_at) > Date.parse(owned.heartbeat_at) ? state : undefined;
-    });
+      return state !== undefined && Date.parse(state.heartbeat_at) > Date.parse(owned.heartbeat_at)
+        && Date.parse(state.last_scan_at ?? "") > queuedAt ? state : undefined;
+    }, 5_000);
     expect(advanced).toMatchObject({
       repo_id: "fixture",
       status: "running",
@@ -224,6 +229,9 @@ describe("runner supervisor publication", () => {
     const finished = await result;
 
     expect(finished.stopReason).toBe("requested");
+    // A real scan saw the second run, but the first still held the only slot.
+    expect(finished.lastPass?.repos[0]?.candidates.map((run) => run.runId)).toContain(queued);
+    expect(await fixture.controlPlane.readLaunches()).toHaveLength(2);
     const statuses = publicationsFor(published, "fixture").map((record) => record.input.status);
     expect(statuses.slice(-2)).toEqual(["stopping", "stopped"]);
     expect(await readSupervisor(fixture, "fixture")).toMatchObject({ status: "stopped", active_run_id: null });
@@ -268,8 +276,8 @@ describe("runner supervisor publication", () => {
       scenario: "operation-status-running",
       pollRecommended: false
     });
-    // An unusable runs directory for idle only: `mkdir` on the publication path
-    // fails, which must stay a bounded warning for that repository.
+    // Only the idle repository has an unusable runs directory. Report both
+    // the failed publication and its cause without affecting the owner.
     await mkdir(join(repoOf(fixture, "fixture-idle").root, ".chatgpt"), { recursive: true });
     await writeFile(join(repoOf(fixture, "fixture-idle").root, AGENT_RUNNER_RUNS_DIR), "not a directory\n", "utf8");
     const { daemon, result } = startDaemon(fixture);
@@ -285,6 +293,8 @@ describe("runner supervisor publication", () => {
     // for the repository that hit it, and the owner's record keeps no ownership
     // conflict either way.
     expect(daemon.snapshot().warnings).toContain("RUNNER_SUPERVISOR_PUBLISH_FAILED");
+    expect(daemon.snapshot().warnings).toContain("AGENT_RUN_ARTIFACT_INVALID");
+    expect(later.warnings).not.toContain("AGENT_RUN_ARTIFACT_INVALID");
     expect(later.warnings).not.toContain("RUNNER_DAEMON_ACTIVE");
     // The failing repository has no state at all, and the daemon keeps passing.
     expect(await readSupervisor(fixture, "fixture-idle")).toBeUndefined();
@@ -586,7 +596,7 @@ describe("supervisor publisher ownership", () => {
   test("fails closed on a live acquisition mutex and recovers a stale or malformed one", async () => {
     const root = await createTempRoot("supervisor-acquisition-mutex-");
     const store = new DelegationSupervisorStore(root);
-    const mutexPath = join(root, AGENT_RUNNER_SUPERVISOR_MUTEX_PATH);
+    const mutexPath = join(root, SUPERVISOR_MUTEX_RELATIVE_PATH);
     await mkdir(dirname(mutexPath), { recursive: true });
     const holder = {
       schema_version: 1,

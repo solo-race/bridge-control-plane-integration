@@ -1,14 +1,14 @@
 import { DEFAULT_LIMITS } from "../policies/limits.js";
-import { isExcludedByGlob, matchesGlob } from "./glob-service.js";
+import { isIncludedByGlob } from "./glob-service.js";
 import { IgnoreEngine } from "./ignore-engine.js";
 import { PathSandbox } from "./path-sandbox.js";
 import { RepoTreeService } from "./repo-tree-service.js";
-import { ContextMapService } from "./context-map-service.js";
+import { ContextMapService, goalTerms } from "./context-map-service.js";
 import type { ChangePlanInput, PlanningDepth } from "../contracts/change-plan.contract.js";
 import type { ContextMapResult } from "../contracts/context-map.contract.js";
 
 type ChangePlanOptions = Omit<ChangePlanInput, "repo_id">;
-export type ChangePlanLimits = {
+type ChangePlanLimits = {
   maxFiles: number;
   maxTreeEntries: number;
   maxTreePages: number;
@@ -48,13 +48,17 @@ export class ChangePlanService {
       max_files: this.limits.maxTreeEntries
     });
     warnings.push(...contextMap.warnings);
-    const rankedFiles = rankRelevantFiles(options.goal, candidates, contextMap);
+    const terms = goalTerms(options.goal);
+    const dependentPaths = new Set(contextMap.reverse_dependents.flatMap((entry) => entry.dependents));
+    const rankedFiles = candidates
+      .map((path) => ({ path, score: scoreFile(path, terms, contextMap, dependentPaths) }))
+      .sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
     if (rankedFiles.length > maxFiles) {
       warnings.push("RELEVANT_FILE_LIMIT_REACHED");
     }
     const relevantFiles = rankedFiles
       .slice(0, maxFiles)
-      .map((path) => ({ path, reason: reasonFor(path, options.goal, contextMap) }));
+      .map(({ path }) => ({ path, reason: reasonFor(path, terms, contextMap, dependentPaths) }));
     const scanComplete = !warnings.includes("TREE_SCAN_INCOMPLETE") && !warnings.includes("TREE_CURSOR_MISSING");
 
     return {
@@ -98,7 +102,7 @@ export class ChangePlanService {
         if (entry.path.startsWith(".chatgpt/") || this.ignoreEngine.isInternalArtifact(entry.path)) {
           continue;
         }
-        if (!isIncluded(entry.path, options.include_globs)) {
+        if (!isIncludedByGlob(entry.path, options.include_globs)) {
           continue;
         }
         candidates.push(entry.path);
@@ -129,12 +133,7 @@ function maxFilesForDepth(depth: PlanningDepth = "standard"): number {
   return 15;
 }
 
-function rankRelevantFiles(goal: string, candidates: string[], contextMap?: ContextMapResult): string[] {
-  const terms = goalTerms(goal);
-  return [...candidates].sort((a, b) => scoreFile(b, terms, contextMap) - scoreFile(a, terms, contextMap) || a.localeCompare(b));
-}
-
-function scoreFile(path: string, terms: string[], contextMap?: ContextMapResult): number {
+function scoreFile(path: string, terms: string[], contextMap: ContextMapResult, dependentPaths: ReadonlySet<string>): number {
   const lower = path.toLowerCase();
   let score = 0;
   for (const term of terms) {
@@ -151,38 +150,29 @@ function scoreFile(path: string, terms: string[], contextMap?: ContextMapResult)
   if (/readme|architecture|agents|package\.json/.test(lower)) {
     score += 1;
   }
-  if (contextMap) {
-    if (dependentPaths(contextMap).has(path)) {
-      score += 8;
-    }
-    if (contextMap.affected_tests.includes(path)) {
-      score += 8;
-    }
-    if (contextMap.entrypoints.some((entrypoint) => entrypoint.path === path)) {
-      score += 3;
-    }
+  if (dependentPaths.has(path)) {
+    score += 8;
+  }
+  if (contextMap.affected_tests.includes(path)) {
+    score += 8;
+  }
+  if (contextMap.entrypoints.some((entrypoint) => entrypoint.path === path)) {
+    score += 3;
   }
   return score;
 }
 
-function goalTerms(goal: string): string[] {
-  return goal
-    .toLowerCase()
-    .split(/[^a-z0-9åäö]+/i)
-    .filter((term) => term.length >= 3)
-    .slice(0, 12);
-}
-
-function reasonFor(path: string, goal: string, contextMap?: ContextMapResult): string {
-  if (contextMap?.affected_tests.includes(path)) {
+function reasonFor(path: string, terms: string[], contextMap: ContextMapResult, dependentPaths: ReadonlySet<string>): string {
+  if (contextMap.affected_tests.includes(path)) {
     return "Affected test inferred from context map import or basename affinity.";
   }
-  if (contextMap && dependentPaths(contextMap).has(path)) {
+  if (dependentPaths.has(path)) {
     return "Depends on focused context inferred from local import graph.";
   }
-  const terms = goalTerms(goal).filter((term) => path.toLowerCase().includes(term));
-  if (terms.length > 0) {
-    return `Path matches goal terms: ${terms.join(", ")}.`;
+  const lower = path.toLowerCase();
+  const matchedTerms = terms.filter((term) => lower.includes(term));
+  if (matchedTerms.length > 0) {
+    return `Path matches goal terms: ${matchedTerms.join(", ")}.`;
   }
   if (/test|spec/.test(path)) {
     return "Likely validation coverage for the requested change.";
@@ -231,7 +221,7 @@ function proposedSteps(goal: string, relevantFiles: RelevantFile[], depth: Plann
   return depth === "quick" ? steps.slice(0, 3) : steps;
 }
 
-function testStrategy(candidates: string[], relevantFiles: RelevantFile[], contextMap?: ContextMapResult): string[] {
+function testStrategy(candidates: string[], relevantFiles: RelevantFile[], contextMap: ContextMapResult): string[] {
   const strategy = [];
   if (candidates.includes("package.json")) {
     strategy.push("Inspect package scripts and run the narrowest relevant validation command.");
@@ -239,16 +229,12 @@ function testStrategy(candidates: string[], relevantFiles: RelevantFile[], conte
   if (relevantFiles.some((file) => /test|spec/.test(file.path))) {
     strategy.push("Run targeted tests covering files likely touched by the change.");
   }
-  if (contextMap && contextMap.affected_tests.length > 0) {
+  if (contextMap.affected_tests.length > 0) {
     strategy.push("Prioritize affected tests inferred from import graph and basename affinity.");
   }
   strategy.push("Run MCP/tool contract tests if the change affects tool schemas, descriptions, handlers, or structured outputs.");
   strategy.push("Run typecheck and lint before committing.");
   return strategy;
-}
-
-function dependentPaths(contextMap: ContextMapResult): Set<string> {
-  return new Set(contextMap.reverse_dependents.flatMap((entry) => entry.dependents));
 }
 
 function openQuestions(goal: string, relevantFiles: RelevantFile[]): string[] {
@@ -270,11 +256,4 @@ function estimatedCost(depth: PlanningDepth = "standard", fileCount: number, sca
     return "medium";
   }
   return "small";
-}
-
-function isIncluded(path: string, includeGlobs: string[] = []): boolean {
-  if (includeGlobs.length === 0) {
-    return true;
-  }
-  return includeGlobs.some((glob) => matchesGlob(path, glob)) && !isExcludedByGlob(path);
 }

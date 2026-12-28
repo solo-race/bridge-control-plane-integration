@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { access, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
 import type { ProductContract } from "../src/contracts/product-contract.contract.js";
+import { evaluateCodexRunIntegrity } from "../src/services/codex-run-integrity.js";
 import { delegationTaskSha256V3 } from "../src/services/delegation-v3-normalizer.js";
 import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
@@ -22,6 +23,7 @@ import * as legacyRenderer from "../src/legacy/codex-v2/renderer.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { prepareCodexTaskHandler, writeCodexTaskHandler } from "../src/tools/handlers/delegation.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
+import { RootRegistry } from "../src/services/root-registry.js";
 import { WritePolicy } from "../src/services/write-policy.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
 import { overspecifiedProductTaskInput, securityTaskInput } from "./fixtures/delegation-v3-fixtures.js";
@@ -121,6 +123,116 @@ function technicalTask() {
 }
 
 describe("DelegationV3TaskService", () => {
+  test("task tools reject invalid write controls and incompatible task fields before repo lookup", async () => {
+    const context = { registry: await RootRegistry.fromConfig({ repos: [] }) };
+    const input = { repo_id: "fixture", prompt: "Fix the build.", authorization_scope: ["src/**"] };
+    const invalid = { isError: true, structuredContent: { error: { code: "VALIDATION_ERROR" } } };
+    await expect(prepareCodexTaskHandler({ ...input, dry_run: true }, context)).resolves.toMatchObject(invalid);
+    for (const extra of [
+      { dry_run: "false" }, { reason: "bad\0reason" }, { assignment: "Conflicting request" },
+      { lineage: { kind: "corrective", parent_run_id: "2026-07-18T230000Z-parent", reason: "Fix", child_index: 2 } }
+    ]) {
+      await expect(writeCodexTaskHandler({ ...input, ...extra }, context)).resolves.toMatchObject(invalid);
+    }
+  });
+
+  test("queues the original prompt and runner settings without product or acceptance forms", async () => {
+    const { root } = await repoFixture(false);
+    const service = taskService(root);
+    const input = {
+      repo_id: "fixture",
+      prompt: "  修复页面错误。\r\n\n  保留现有快捷键并运行测试。\n",
+      authorization_scope: ["src/**", "tests/**"],
+      runner: {
+        mode: "queued", requested_runner: "codex_app_server", model: "provider/custom-model",
+        reasoning_effort: "high", max_runtime_ms: 3_600_000, sandbox: "workspace-write", approval_policy: "on-request"
+      } as const
+    };
+    const prepared = await service.prepare(input);
+    expect(prepared).toMatchObject({
+      task_kind: "prompt", review_requirement: "technical_only", delegation_audit: { product_grounding: "not_required" }
+    });
+    expect(prepared.warnings).not.toContain("PRODUCT_CONTRACT_MISSING");
+    expect(prepared).not.toHaveProperty("prompt");
+    const written = await service.write(input);
+    const second = await service.write(input);
+    expect(second.run_id).not.toBe(written.run_id);
+    expect(written.run_id).toMatch(/^2026-07-18T230000Z-task-/);
+    expect(written.written_paths).toEqual([written.prompt_path, written.manifest_path, written.review_gate_path]);
+    const store = new AgentRunnerRunStore(root);
+    const { manifest, runner } = await store.readRun(written.run_id);
+    expect(runner).toEqual(input.runner);
+    expect(manifest).toMatchObject({
+      task_kind: "prompt", result_mode: "runner_observed", task: { ...input, technical_acceptance_criteria: [] },
+      product_binding: { kind: "not_required" },
+      authorization: {
+        caller_scope: input.authorization_scope, effective_scope: input.authorization_scope,
+        effective_forbidden_paths: expect.arrayContaining([".git/**", ".chatgpt/**", ".env*"])
+      }
+    });
+    expect(() => parseCodexRunManifest({ ...manifest, result_mode: undefined })).toThrow();
+    const prompt = await readFile(join(root, written.prompt_path), "utf8");
+    expect(prompt).toContain(input.prompt);
+    expect(prompt).toContain("Report the outcome in natural language.");
+    expect(prompt).toContain("Do not edit `.chatgpt/**`.");
+    expect(prompt).not.toMatch(/\bRESULT\.json\b|\bconnected_changes\b|Acceptance Criteria|Product or Operational Frame/);
+    expect(evaluateCodexRunIntegrity(manifest, prompt, codexRunPaths(written.run_id)).integrity.manifest_bound).toBe(true);
+    await expect(store.readStatus(written.run_id)).resolves.toBeUndefined();
+  });
+
+  test("only one submission can publish a run id, without overwriting a previous prompt or manifest", async () => {
+    const { root } = await repoFixture(false);
+    const input = {
+      run_id: "2026-07-18T230000Z-same-task", repo_id: "fixture", authorization_scope: ["src/**"],
+      runner: { mode: "queued", requested_runner: "codex_app_server" } as const
+    };
+    const write = (prompt: string) => taskService(root).write({ ...input, prompt });
+    const attempts = await Promise.allSettled([write("First task."), write("Other task.")]);
+    expect(attempts.filter(({ status }) => status === "fulfilled")).toHaveLength(1);
+    expect(attempts.find(({ status }) => status === "rejected")).toMatchObject({ reason: { code: "WRITE_TARGET_EXISTS" } });
+    const read = async () => {
+      const paths = codexRunPaths(input.run_id);
+      return Promise.all([paths.promptPath, paths.manifestPath, paths.reviewGatePath].map((path) => readFile(join(root, path), "utf8")));
+    };
+    const before = await read();
+    expect(before[0]).toContain(JSON.parse(before[1]!).task.prompt);
+    await expect(write("Replacement.")).rejects.toMatchObject({ code: "WRITE_TARGET_EXISTS" });
+    expect(await read()).toEqual(before);
+  });
+
+  test("a linked runs directory cannot receive a task that discovery would reject", async () => {
+    const { root } = await repoFixture(false);
+    await mkdir(join(root, ".chatgpt"), { recursive: true });
+    await symlink(join(root, "src"), join(root, ".chatgpt", "codex-runs"), "dir");
+    const run_id = "2026-07-18T230000Z-unsafe";
+    const task = { repo_id: "fixture", run_id, prompt: "Inspect.", authorization_scope: ["src/**"] };
+    await expect(taskService(root).write(task)).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
+    await expect(access(join(root, "src", run_id))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  test("a denied review gate never leaves a discoverable queued task", async () => {
+    const { root } = await repoFixture(false);
+    const policy = new WritePolicy({ enabled: true, denied_globs: ["**/review-gate.json"] });
+    const service = new DelegationV3TaskService(root, new PathSandbox(root), policy);
+    const input = {
+      run_id: "2026-07-18T230000Z-denied-gate", repo_id: "fixture", prompt: "Inspect.", authorization_scope: ["src/**"],
+      runner: { mode: "queued", requested_runner: "codex_app_server" } as const
+    };
+    await expect(service.write(input)).rejects.toMatchObject({ code: "WRITE_DENIED_GLOB" });
+    await expect(access(join(root, codexRunPaths(input.run_id).runDir))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  test("raw prompts still use the repository write and secret policies", async () => {
+    const { root } = await repoFixture(false);
+    const input = { repo_id: "fixture", prompt: "Fix the build.", authorization_scope: ["src/**"] };
+    const disabled = new DelegationV3TaskService(root, new PathSandbox(root), new WritePolicy());
+    await expect(disabled.write(input)).rejects.toMatchObject({ code: "WRITE_DISABLED" });
+    const limited = new DelegationV3TaskService(root, new PathSandbox(root), new WritePolicy({ enabled: true, allowed_globs: ["src/**"] }));
+    await expect(limited.write(input)).rejects.toMatchObject({ code: "WRITE_NOT_ALLOWED_GLOB" });
+    await expect(taskService(root).write({ ...input, prompt: "api_key = fixture-blocked-value" }))
+      .rejects.toMatchObject({ code: "SECRET_CANDIDATE_BLOCKED" });
+  });
+
   test("writes a product-grounded prompt and strict v3 manifest", async () => {
     const fixture = await repoFixture(true);
     const service = taskService(fixture.root);
@@ -164,8 +276,9 @@ describe("DelegationV3TaskService", () => {
     expect(prompt).toContain("They are not an exhaustive read or implementation list");
     expect(prompt).toContain("They do not predict which files must change");
     expect(prompt).toContain("Complete logically connected work inside the authorization boundary");
-    expect(prompt).toContain("structured scope-extension request");
-    expect(prompt).toContain("strict JSON");
+    expect(prompt).toContain("stop and explain what additional access is needed and why");
+    expect(prompt).toContain("Report the outcome in natural language.");
+    expect(prompt).not.toContain("strict JSON");
     expect(prompt).not.toContain("RESULT.md");
 
     const agentRun = await new AgentRunsService(fixture.root, new PathSandbox(fixture.root)).read({
@@ -184,19 +297,31 @@ describe("DelegationV3TaskService", () => {
     expect(agentRun.run?.result_presence).not.toHaveProperty("legacy_result_md");
   });
 
-  test("persists queued Codex model settings in the task manifest", async () => {
+  test("persists queued Codex settings and binds requested permissions to the prompt", async () => {
     const fixture = await repoFixture(true);
     const runner = {
       mode: "queued",
       requested_runner: "codex_app_server",
       model: "provider/custom-model",
-      reasoning_effort: "high"
+      reasoning_effort: "high",
+      sandbox: "workspace-write",
+      approval_policy: "on-request"
     } as const;
     const result = await taskService(fixture.root).write({ ...technicalTask(), runner });
 
     const manifest = JSON.parse(await readFile(join(fixture.root, result.manifest_path), "utf8"));
     expect(manifest.task.runner).toEqual(runner);
     expect((await new AgentRunnerRunStore(fixture.root).readRun(result.run_id)).runner).toEqual(runner);
+    const paths = codexRunPaths(result.run_id);
+    const prompt = await readFile(join(fixture.root, paths.promptPath), "utf8");
+    expect(prompt).toContain("- sandbox: workspace-write");
+    expect(prompt).toContain("- approval_policy: on-request");
+    expect(evaluateCodexRunIntegrity(manifest, prompt, paths).integrity.manifest_bound).toBe(true);
+    for (const override of [{ sandbox: "danger-full-access" }, { approval_policy: "never" }]) {
+      const task = { ...manifest.task, runner: { ...runner, ...override } };
+      const rewritten = { ...manifest, task, task_sha256: delegationTaskSha256V3(task) };
+      expect(evaluateCodexRunIntegrity(rewritten, prompt, paths).integrity.prompt_content_matches).toBe(false);
+    }
   });
 
   test("persists and reloads bounded assignment and context without truncation", async () => {
@@ -266,7 +391,7 @@ describe("DelegationV3TaskService", () => {
     const fixture = await repoFixture(true);
     const service = taskService(fixture.root);
 
-    const result = await service.write({ ...productTask(), dry_run: true });
+    const result = await service.write({ ...productTask(), dry_run: true, reason: "Check the handoff." });
 
     expect(result.dry_run).toBe(true);
     expect(result.written_paths).toEqual([]);

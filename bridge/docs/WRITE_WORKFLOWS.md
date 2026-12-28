@@ -32,11 +32,11 @@ pnpm run add -- /path/to/repo --mode ship
 
 - `read` keeps writes and operations disabled.
 - `write` enables broad repo-local writes guarded by hard denied paths, secret checks, path sandboxing, resulting-content secret scans, and size limits.
-- `ship` uses write mode and also enables local validation, git stage, commit, recover, and cleanup operations.
+- `ship` adds validation, staging, commits, recovery, cleanup, and explicit [Git fetch, pull, and push](TOOL_SURFACE.md#sync-git).
 
-`write` and `ship` use the same write policy. For clone-based solo-dev setup, that policy allows repo-local paths broadly with `allowed_globs: ["**"]` while the hard deny list still blocks `.env*`, private keys, Git internals, root and nested dependency directories, common generated/cache directories, coverage, test results, and virtual environments. The difference is that `ship` also enables the local operation policy for validation, stage, commit, recover, and cleanup.
+`write` and `ship` use the same file-edit policy. For clone-based solo-dev setup, that policy allows repo-local paths broadly with `allowed_globs: ["**"]` while the hard deny list still blocks `.env*`, private keys, Git internals, root and nested dependency directories, common generated/cache directories, coverage, test results, and virtual environments.
 
-No mode adds shell execution or push, pull, reset, checkout, switch, rebase, merge, stash, clean, force, or branch deletion tools.
+File edits, review, and local commits never push. [Remote Git actions](SECURITY.md#git-remote-actions) operate on commits and branches rather than file-edit globs.
 
 Manual config remains supported. The following is a full policy-shape example for documentation; replace `/absolute/path/to/repo` with a real local repository path before using it:
 
@@ -123,6 +123,50 @@ The `pnpm run add -- <path> --mode write` and `--mode ship` shortcuts intentiona
 
 Use `repo_policy_explain` when a read, write, or cleanup policy question is blocked unexpectedly. It reports the effective read/write/cleanup policy, matched globs, stable block code, local git operation toggles, and next safe step without reading or mutating files. For stage, commit, or recovery path blockers, use `repo_git_review` plus the specific local operation tool result.
 
+## Resumable file delivery
+
+Use `repo_download_file` for exact byte ranges, including binary files, and
+`repo_upload_file` for writes. Neither requires a task, Git action, Runner or
+Plane. Offsets and sizes refer to **decoded bytes**, not Base64 characters.
+See [transfer limits](TOOL_SURFACE.md#repo_upload_file). Pass JSON to MCP
+directly, or to `gpt-repo tools invoke` on stdin as in this Bash example.
+
+This writes four bytes (`00 ff 01 02`) to a **new** `docs/sample.bin` in an
+approved writable repository named `app`. Use an existing directory.
+
+```bash
+sha=2f87beacb6a71f75e3243ce005faf5d99405e02b5e729c7c9c216ef2e2a0544a
+upload() {
+  printf '{"repo_id":"app","path":"docs/sample.bin","size_bytes":4,"sha256":"%s"%s}\n' "$sha" "$1" |
+    gpt-repo tools invoke repo_upload_file
+}
+upload ',"offset":0,"data_base64":"AP8="'
+upload ''   # Progress after a restart: next_offset=2, complete=false
+upload ',"offset":2,"data_base64":"AQI="'
+printf '{"repo_id":"app","path":"docs/sample.bin","offset":2,"expected_sha256":"%s"}\n' "$sha" |
+  gpt-repo tools invoke repo_download_file
+```
+
+Read `structuredContent` on success. The last call returns `AQI=`, the final
+two bytes, `next_offset: 4` and `complete: true`. The destination does not
+appear until the upload is verified. For an empty file send `offset: 0`
+and `data_base64: ""` with the empty file's hash.
+
+- **Download:** use `max_bytes: 0` for metadata only. Keep the original
+  `sha256` with the local partial file, pass it as `expected_sha256` when
+  resuming and request the next local offset. Verify `chunk_sha256` before
+  appending, and verify the final size and hash before using the file.
+  Start over if the source changed.
+- **Upload:** repeat the same path, size, hash and replacement precondition.
+  Supply `expected_old_sha256` to replace a different file and
+  `create_dirs: true` when needed. For early corruption detection include `chunk_sha256`.
+  On a lost response, query progress as above and resume at `next_offset`.
+  Identical retries are safe. A final checksum mismatch discards the partial;
+  restart at zero. To discard one voluntarily use `upload ',"abort":true'`.
+- **Progress:** display `next_offset / size_bytes` for nonempty files. Only
+  `complete: true` confirms the full transfer; `changed: false` can also
+  mean the verified file is already present.
+
 ## Actions
 
 `repo_write_file` uses `action`; `repo_write_changes` uses per-change `type`. The available operations are the same. `write` is the recommended main path when ChatGPT can provide complete final file content.
@@ -170,35 +214,32 @@ This path cannot rescue a failed run, ignore an extra path, expand authorization
 
 Direct implementation is the default when the user asks ChatGPT to fix, implement, update, or edit code. Use delegation tools only when the user explicitly asks for a Codex prompt, repo-local task, or implementation-agent run.
 
-Use `repo_prepare_codex_task` for preview-only validation. Use `repo_write_codex_task` for durable repo-local delegation. Every new task uses the strict Delegation v3 contract:
+Call `repo_write_codex_task` directly. A preview with
+`repo_prepare_codex_task` is optional. For example, in an enabled checkout:
 
 ```json
 {
-  "repo_id": "example-repo",
-  "title": "Restore login expiry handling",
-  "task_kind": "technical_infrastructure",
-  "assignment": "Restore complete and testable expired-session handling.",
-  "outcome": {
-    "beneficiary": "Application operator",
-    "current_problem": "Expired sessions fail without a reliable recovery path.",
-    "desired_outcome": "Expired sessions are handled consistently and can be verified without manual intervention.",
-    "why_now": "The current failure interrupts normal application use."
-  },
-  "technical_context": {
-    "enabling_value": "Provide one reliable session-expiry contract for the application."
-  },
-  "starting_points": ["src/auth.ts", "tests/auth.test.ts"],
-  "authorization_scope": ["src/**", "tests/**"],
-  "hard_constraints": ["Preserve existing authentication boundaries."],
-  "must_preserve": ["Non-expired login behavior remains unchanged."],
-  "explicit_exclusions": ["Do not add external network calls."],
-  "technical_acceptance_criteria": ["Expired-session behavior is covered by focused tests."],
-  "validation": { "profile": "test", "test_paths": ["tests/auth.test.ts"] },
-  "runner": { "mode": "manual" }
+  "repo_id": "app",
+  "prompt": "Fix expired login recovery without changing normal login. Run the focused tests and report any gaps.",
+  "authorization_scope": ["src/auth/**", "tests/auth/**"],
+  "runner": {
+    "mode": "queued",
+    "requested_runner": "codex_app_server",
+    "reasoning_effort": "high",
+    "max_runtime_ms": 3600000,
+    "sandbox": "workspace-write",
+    "approval_policy": "on-request"
+  }
 }
 ```
 
-Product tasks additionally select repository-owned user/job IDs and define separate product acceptance criteria. Starting points are advisory; `authorization_scope` is permission, not an exhaustive implementation prediction.
+Set `runner.model` when overriding the configured model. For
+[Pi](SETUP.md#queue-a-new-pi-task), use `requested_runner: "pi_rpc"` with
+the Pi options instead. The explicit scope is the maximum authorized pathset,
+not an exhaustive prediction of the edits. It is not a substitute for the
+runtime sandbox. Existing structured tasks, product alignment, acceptance
+criteria and validation requests remain available; a raw prompt needs none of
+those forms. Omit the runner only for a manual handoff.
 
 An actual `repo_write_codex_task` writes:
 
@@ -206,12 +247,13 @@ An actual `repo_write_codex_task` writes:
 - `.chatgpt/codex-runs/<run_id>/run.json`
 - `.chatgpt/codex-runs/<run_id>/review-gate.json`
 
-The implementation agent must write strict
-`.chatgpt/codex-runs/<run_id>/RESULT.json` with connected-change evidence and
-separate product and technical acceptance-criteria evidence. V3 does not use
-`RESULT.md` as result evidence.
+For queued work the agent reports in natural language. The runner records
+actions, exit evidence, Git changes, artifact hashes and observed tests; it
+writes the review receipt itself. Use `repo_agent_runs` for current activity,
+the report and structured questions. See [observations and outcomes](DELEGATION_ARTIFACTS.md#observations-and-outcomes)
+for the separate execution, tests, human acceptance and commit fields.
 
-Use `repo_agent_runs` for bounded lifecycle state and structured questions. After completion, follow the exact chain:
+After completion, follow the exact chain:
 
 ```text
 repo_codex_review
@@ -451,8 +493,8 @@ The smoke test should only touch files under `.chatgpt/tool-tests/` and should n
 GPT Repo MCP does not provide:
 
 - arbitrary shell or command execution;
-- Git push, pull, merge, rebase, reset, checkout, switch, stash, history
-  rewriting, or force operations;
+- automatic push, blind force push, branch deletion, standalone merge, rebase,
+  reset, checkout, switch, or stash;
 - built-in execution of Codex or another implementation agent inside the public
   MCP server; the optional `run-codex-runner` daemon is a separate local process;
 - arbitrary writes outside the configured repository policy; or

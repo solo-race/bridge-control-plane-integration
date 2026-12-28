@@ -20,10 +20,20 @@ MCP `tools[]` array. If a client library drops those top-level fields, call
 
 ## MCP protocol
 
-- Server entrypoint: `codex-control-plane-mcp` (or `python -m codex_control_plane_mcp.server`)
-- Hook installer entrypoint: `codex-control-plane-mcp-hooks`
-- Admin helper entrypoint: `codex-control-plane-mcp-admin`
-- Worker entrypoint: `codex-control-plane-mcp-worker`
+The server and its helpers run on Node.js 24.2 or newer. In a built checkout,
+run these commands from `control-plane/`. The installed commands use the same
+entrypoints.
+
+| Installed command | Built checkout |
+| --- | --- |
+| `codex-control-plane-mcp` | `node dist/server.js` |
+| `codex-control-plane-mcp-hooks` | `node dist/hook_installer.js` |
+| `codex-control-plane-mcp-admin` | `node dist/admin.js` |
+| `codex-control-plane-mcp-worker` | `node dist/worker.js` |
+| `codex-control-plane-mcp-local` | `node dist/local_cli.js` |
+
+Only the server entrypoint speaks MCP:
+
 - Transport: MCP JSON-RPC over stdio
 - `stdout`: JSON-RPC frames only
 - Diagnostics/logs: file-only, default `logs/server.log`
@@ -113,6 +123,11 @@ count and hash. Runtime and turn token usage is coarse. Raw audit data is only
 available through `codex_get_diagnostic_logs(include_payload=true)`, and that
 payload is still secret-redacted.
 
+In a project-bound deployment, a turn's recorded project ID and root must
+still match the current grant. A newer turn on the same thread does not change
+the older turn's ownership. This applies to recovered history, pending
+interactions, workflow plans and diagnostic evidence, including raw audits.
+
 ## Write policy
 
 Unless permission inheritance is enabled, server-level default write policy is
@@ -157,14 +172,21 @@ operations:
 - `inline`: default. The stdio server can submit, poll, and execute operations.
 - `client`: submit/status/read surface only. It never picks up queued durable
   operations and delegates control actions to the worker command queue.
-- `worker`: long-running scheduler. It owns app-server, leases, queue slots, and
-  resource locks.
+- `worker`: long-running scheduler. It owns app-server and enabled Pi RPC
+  processes, leases, queue slots, and resource locks.
 - `observe`: read-only heartbeat process for rollout checks. It never acquires
   leases.
 
 In `client` mode, `codex_submit_task` creates a durable operation and returns a
-fast ACK. `codex_get_operation_status` remains passive and does not call
-`_schedule_recoverable_operations`.
+fast ACK. `codex_get_operation_status` remains passive and does not schedule
+recoverable work.
+
+Worker commands persist in SQLite. In `client` mode,
+`codex_answer_pending_interaction` rejects sensitive payloads and requests
+with secret questions before queueing, including `raw_response`. Only the
+process holding the live interaction can take a secret answer directly.
+The local `reply` command also uses the queue. Do not put credentials into
+ordinary answers or command-line arguments.
 
 The worker uses these limits:
 
@@ -182,9 +204,13 @@ The worker uses these limits:
 - `priority`: `low`, `normal`, or `high`.
 - `estimated_cost_class`: `light`, `normal`, or `heavy`.
 
-If a write turn uses `workspace-write` or `danger-full-access` without
-`resource_keys`, the worker takes a broad `project:<cwd>:write` lock. With
-disjoint `resource_keys`, write turns in one project may run in parallel.
+The worker treats `respect_existing` and inherited permission profiles as
+potentially writable because the runtime resolves them after scheduling.
+If a write turn uses either of those, `workspace-write`, or `danger-full-access` without
+`resource_keys`, the worker takes a broad project write lock that conflicts
+with all scoped writes in that project. With disjoint `resource_keys`,
+Codex write turns in one project may run in parallel. Pi writes take a broad
+lock even when resource keys are supplied.
 
 Operation status adds:
 
@@ -193,6 +219,10 @@ Operation status adds:
 - `slotState`
 - `resourceLockState`
 - `operationRowAgeSeconds`
+- `executionObservation`
+- `reconciliationState`
+- `interruptState` when interruption evidence exists
+- [`executionEvidence`](#observed-actions) for terminal operations with observed actions
 - `turnFreshness`
 - `workerFreshness`
 - `stalenessMeaning`
@@ -213,27 +243,37 @@ If there are active running turns but no queued or blocked work,
 interpret active slots alone as a reason to create a retry or wait for a queue
 slot.
 
-`stalenessSeconds` remains as a compatibility alias for operation row age. New
-clients should read `stalenessMeaning`; a stale operation row is not enough to
-declare a stalled turn without `turnFreshness` and `workerFreshness` evidence.
+`stalenessSeconds` remains a compatibility alias for operation row age.
+Read `executionObservation.state` and `executionObservation.currentStatus`
+before treating a recorded `status` as current.
+`turnFreshness.lastObservationAgeSeconds` is independent of
+`turnFreshness.lastProgressAgeSeconds` and `workerFreshness.heartbeatAgeSeconds`.
+See [execution lifecycle](EXECUTION_LIFECYCLE.md) for the status fields,
+recovery decisions, interrupt examples and Runner/Bridge migration.
 
 Worker control commands run on a separate command lane from turn scheduling.
-`codex_get_worker_command_status` is a bounded SQLite read. By default it
-returns a compact command envelope; request the full result only with
-`include_result=true` and a bounded `max_result_chars`.
+`codex_get_worker_command_status` is a bounded SQLite read. Pass
+`include_result=false` for the command envelope alone. Otherwise the result
+is included subject to `max_result_chars`. A completed `codex_interrupt_turn`
+command is not proof of interruption. Check `result.requestAccepted`,
+`result.terminalConfirmed` and `result.interrupted`, then read the operation.
 
 ## External live-test client
 
-The repository includes `scripts/external_mcp_client.py` for local development
-and release checks. It is not a public MCP tool. It is a standalone client that
-talks to this server over the standard MCP protocol.
+The [external client](EXTERNAL_MCP_CLIENT.md) is a checkout-only development
+helper, not a public MCP tool or part of the runtime package. It talks to the
+built server over the standard MCP protocol.
 
-The daemon mode keeps one MCP stdio subprocess alive:
+The daemon keeps one MCP stdio subprocess alive. For an authorized live
+check with a configured worker and disposable sandbox projects, run from
+`control-plane/`:
 
 ```powershell
-python .\scripts\external_mcp_client.py daemon-start
-python .\scripts\external_mcp_client.py daemon-restart-mcp --reason after_code_change
-python .\scripts\external_mcp_client.py run-live-test --scenario baseline --archive-report
+node dist/scripts/external_mcp_client.js daemon-start
+corepack pnpm run build
+node dist/scripts/external_mcp_client.js daemon-restart-mcp --reason after_code_change
+node dist/scripts/external_mcp_client.js run-live-test --scenario baseline --archive-report
+node dist/scripts/external_mcp_client.js daemon-stop
 ```
 
 `daemon-restart-mcp` restarts only the MCP subprocess owned by the external
@@ -241,7 +281,8 @@ client. It does not restart Codex Desktop and does not restart the central
 worker. If a code change affects worker execution, restart the worker separately
 before running live scenarios.
 
-Live scenarios are regular MCP client flows:
+Live scenarios are regular MCP client flows. Some submit real model requests
+or change files; `full` runs every scenario:
 
 - `baseline`
 - `read`
@@ -581,9 +622,10 @@ Poll with `codex_get_workflow_status`. Review workflow status includes:
 - `reviewThreadId`
 - `reviewTurnId`
 
-Phases are `queued`, `starting_thread`, `starting_review`, `reviewing`,
-`completed`, `failed`, and `orphaned`. Recommended actions are `wait_review`,
-`read_review_report`, `answer_pending_interaction`, and `inspect_diagnostics`.
+Phases include `queued`, `starting_thread`, `starting_review`, `reviewing`,
+`recovery_pending`, `completed`, `failed`, and `orphaned`. Recommended actions
+are `wait_review`, `read_review_report`, `answer_pending_interaction`, and
+`inspect_diagnostics`.
 
 `codex_get_operation_status` for the internal `review_start` operation includes
 `reviewState`:
@@ -596,10 +638,12 @@ Phases are `queued`, `starting_thread`, `starting_review`, `reviewing`,
 - `reviewState.delivery`
 - `reviewState.startAttempted`
 
-If MCP restarts after `review/start` was attempted but before the review turn id
-is persisted, MCP does not start a second review blindly. It marks the operation
-`unknown_after_app_server_exit` and the workflow moves to `orphaned` with
-`nextRecommendedAction="inspect_diagnostics"`.
+If the `review/start` receipt is missing or a detached review does not identify
+its own thread, a worker restart does not prove the review stopped. Only inline
+reviews can fall back to the source thread. The operation stays in
+`recovery_pending` with its claim held until evidence resolves it.
+The original owner can still bind a matching late receipt. Poll the existing
+`reviewOperationId`; do not start a second review.
 
 When the review turn completes, MCP extracts the final assistant message into
 `finalReport`. Valid JSON is exposed as structured report data. Plain text is
@@ -674,9 +718,10 @@ Public defaults are conservative:
 - `CODEX_MCP_TURN_STALL_TIMEOUT_SECONDS=900`
 - `CODEX_MCP_STALLED_TURN_ACTION=diagnose_only`
 
-`diagnose_only` never interrupts a turn by itself. Agents should collect
-diagnostics and run repair actions with `dry_run=true` before retrying or
-interrupting work.
+The snapshot excludes currently observed turns and pending interactions. It
+reports `automaticInterruptEnabled=false` even if the configured mode is
+`interrupt`. The diagnostic threshold is not a runtime deadline. Collect
+diagnostics and preview repairs with `dry_run=true` before intervening.
 
 ## Session results
 
@@ -699,6 +744,34 @@ Delivery is evaluated before truncation and is not a review decision.
 Do not require this field while waiting for settlement, or for control
 acknowledgements such as a message-free fork or a Pi command handled without
 starting a task.
+
+## Observed actions
+
+For a terminal operation with action receipts from the matching Codex turn
+or Pi attempt, `codex_get_operation_status` also returns `executionEvidence`.
+Missing evidence means no usable observations, not a successful test run.
+
+```json
+{
+  "executionEvidence": {
+    "truncated": false,
+    "actions": [{
+      "kind": "command", "command": null, "test": "pnpm test",
+      "outcome": "succeeded", "exitCode": 0, "durationMs": 560,
+      "observedAt": "2026-12-20T12:01:03.123000+00:00"
+    }]
+  }
+}
+```
+
+Each entry records a kind, outcome and first observation time. Starts and
+exits are joined by item ID; a start alone has an unknown outcome. Command and test
+labels are allowlisted; exit code and duration are nullable. This projection
+does not include arguments, arbitrary command lines, tool payloads or output.
+It retains at most 64 actions; when `truncated` is true, `earlierTests`
+summarizes test evidence outside the retained window. Only recognized direct
+test commands with observed successful exits count as passed. A session can
+produce a report even if tests failed or no tests were observed.
 
 ## Structured final reports
 

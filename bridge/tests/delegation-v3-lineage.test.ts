@@ -1,22 +1,24 @@
 import { execFile } from "node:child_process";
-import { readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import type { ProductContract } from "../src/contracts/product-contract.contract.js";
 import {
   DelegationTaskV3ToolInputSchema,
   type DelegationTaskV3ToolOutput
 } from "../src/contracts/delegation-v3.contract.js";
+import { DelegationRunStore } from "../src/delegation/run-store.js";
 import { CodexResultService } from "../src/services/codex-result-service.js";
 import { parseCodexRunManifest } from "../src/services/codex-run-manifest.js";
+import { DelegationV3LineageService } from "../src/services/delegation-v3-lineage-service.js";
 import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
 import { GitReviewService } from "../src/services/git-review-service.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { WritePolicy } from "../src/services/write-policy.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
 import { productTaskInput } from "./fixtures/delegation-v3-fixtures.js";
-import { writeV3Result } from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerStatusBinding, writeV3Result } from "./fixtures/delegation-v3-run-fixture.js";
 
 const execFileAsync = promisify(execFile);
 const ROOT_RUN_ID = "2026-07-19T103000Z-lineage-root";
@@ -54,6 +56,38 @@ function productContract(): ProductContract {
 }
 
 describe("Delegation v3 lineage", () => {
+  test("inherits a private raw prompt locally without allowing a child to replace it or expand scope", async () => {
+    const { root } = await lineageFixture();
+    const service = taskService(root);
+    const prompt = "Repair the operator workflow.\nPreserve the existing CLI.";
+    const parent = await service.write({ repo_id: "fixture", run_id: ROOT_RUN_ID, prompt, authorization_scope: ["src/**"] });
+    await writeV3Result(root, parent.run_id, { status: "blocked" });
+    const review = await reviewService(root).review({ repo_id: "fixture", run_id: parent.run_id });
+    const payload = childPayload(review.next_tool_payloads?.repo_write_codex_task);
+    expect(payload).not.toHaveProperty("prompt");
+    for (const override of [{ prompt: "Replace the request" }, { authorization_scope: ["docs/**"] }]) {
+      await expect(service.write({ ...payload, run_id: CHILD_ONE_ID, ...override })).rejects.toMatchObject({ code: "RUNNER_POLICY_BLOCKED" });
+    }
+    const child = await service.write({ ...payload, run_id: CHILD_ONE_ID, authorization_scope: ["src/app.ts"] });
+    expect((await readV3Manifest(root, child.manifest_path)).task).toMatchObject({
+      task_kind: "prompt", prompt, lineage: { parent_run_id: parent.run_id }, authorization_scope: ["src/app.ts"]
+    });
+  });
+
+  test("does not turn an unexpected failure reading an ancestor into a blocked review", async () => {
+    const { root } = await lineageFixture();
+    const service = taskService(root);
+    const parent = await service.write(rootTask());
+    await writeV3Result(root, parent.run_id, { status: "blocked" });
+    const review = await reviewService(root).review({ repo_id: "fixture", run_id: parent.run_id });
+    const child = await service.write({ ...childPayload(review.next_tool_payloads?.repo_write_codex_task), run_id: CHILD_ONE_ID });
+    const manifest = await readV3Manifest(root, child.manifest_path);
+    const sandbox = new PathSandbox(root);
+    const bug = new TypeError("unexpected resolver failure");
+    vi.spyOn(sandbox, "resolve").mockRejectedValueOnce(bug);
+    await expect(new DelegationV3LineageService(root, sandbox).reviewLoop("fixture", manifest)).rejects.toBe(bug);
+  });
+
   test("returns a structured lineage error when the requested parent run is missing", async () => {
     const fixture = await lineageFixture();
     const service = taskService(fixture.root);
@@ -72,6 +106,57 @@ describe("Delegation v3 lineage", () => {
       message: "Delegation v3 parent manifest is unavailable.",
       diagnostics: { parent_run_id: missingParentRunId }
     });
+  });
+
+  test("rejects a parent manifest copied into another run directory", async () => {
+    const { root } = await lineageFixture();
+    const service = taskService(root);
+    const parent = await service.write(rootTask());
+    const alias = join(root, ".chatgpt", "codex-runs", CHILD_ONE_ID);
+    await mkdir(alias);
+    await copyFile(join(root, parent.manifest_path), join(alias, "run.json"));
+    await expect(service.prepare({
+      ...rootTask(), run_id: CHILD_TWO_ID,
+      lineage: { kind: "corrective", parent_run_id: CHILD_ONE_ID, reason: "Verify parent binding." }
+    })).rejects.toMatchObject({
+      code: "RUNNER_POLICY_BLOCKED", message: expect.stringContaining("matching schema-version 3 parent")
+    });
+  });
+
+  test("narrows each corrective glob against a single parent pattern and identifies uncovered paths", async () => {
+    const { root } = await lineageFixture();
+    const service = taskService(root);
+    const parent = await service.write(rootTask({ authorization_scope: ["src/**/*.ts", "**/*.md", "tests/*"] }));
+    await writeV3Result(root, parent.run_id, { status: "blocked" });
+    const review = await reviewService(root).review({ repo_id: "fixture", run_id: parent.run_id });
+    const payload = childPayload(review.next_tool_payloads?.repo_write_codex_task);
+    const narrowed = ["src/app.ts", "src/ui/*.test.ts", "docs/*.md", "tests/*.js"];
+    const uncovered = ["src/app.js", "docs/*", "tests/**/*.js"];
+    await expect(service.write({
+      ...payload, run_id: CHILD_ONE_ID, authorization_scope: [...narrowed, ...uncovered]
+    })).rejects.toMatchObject({
+      code: "RUNNER_POLICY_BLOCKED",
+      message: expect.stringContaining("matching file"),
+      diagnostics: { paths: uncovered }
+    });
+    const child = await service.write({ ...payload, run_id: CHILD_ONE_ID, authorization_scope: narrowed });
+    expect((await readV3Manifest(root, child.manifest_path)).authorization.effective_scope).toEqual(narrowed);
+  });
+
+  test.each(["PROMPT.md", "RESULT.json"])("rejects an unsafe parent %s without treating it as missing", async (name) => {
+    const { root } = await lineageFixture();
+    const service = taskService(root);
+    const parent = await service.write(rootTask());
+    await writeV3Result(root, parent.run_id, { status: "blocked" });
+    const path = `.chatgpt/codex-runs/${parent.run_id}/${name}`;
+    await unlink(join(root, path));
+    await symlink(join(root, "docs", "guide.md"), join(root, path));
+
+    await expect(service.prepare({
+      ...rootTask(),
+      run_id: CHILD_ONE_ID,
+      lineage: { kind: "corrective", parent_run_id: parent.run_id, reason: "Validate unsafe parent evidence." }
+    })).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID", diagnostics: { path } });
   });
 
   test("writes a corrective child with inherited root contracts, bounded authorization, fresh baseline, and lineage prompt", async () => {
@@ -133,7 +218,8 @@ describe("Delegation v3 lineage", () => {
     });
     expect(childManifest.product_binding).toEqual(rootManifest.product_binding);
     expect(childManifest.review_requirement).toBe(rootManifest.review_requirement);
-    expect(childManifest.task.outcome).toEqual(rootManifest.task.outcome);
+    expect(childManifest.task).toHaveProperty("outcome", rootInput.outcome);
+    expect(rootManifest.task).toHaveProperty("outcome", rootInput.outcome);
     expect(childManifest.task.hard_constraints).toEqual(rootManifest.task.hard_constraints);
     expect(childManifest.task.must_preserve).toEqual(rootManifest.task.must_preserve);
     expect(childManifest.task.explicit_exclusions).toEqual(rootManifest.task.explicit_exclusions);
@@ -145,6 +231,97 @@ describe("Delegation v3 lineage", () => {
     expect(childPrompt).toContain("Stay within the inherited or narrower authorization boundary.");
     expect(childPrompt.indexOf("## Product or Operational Frame")).toBeLessThan(childPrompt.indexOf("## Lineage"));
     expect(childPrompt.indexOf("## Lineage")).toBeLessThan(childPrompt.indexOf("## Assignment"));
+  });
+
+  test("baselines a corrective child on reported commits but refuses unreported or unauthorized parent commits", async () => {
+    const { root } = await lineageFixture();
+    const service = taskService(root);
+    const parent = await service.write(rootTask({ authorization_scope: ["src/**"] }));
+    const input = { repo_id: "fixture", run_id: parent.run_id };
+    await writeFile(join(root, "src/app.ts"), "export const partial = true;\n");
+    await execFileAsync("git", ["commit", "-m", "partial work", "--", "src/app.ts"], { cwd: root });
+    await writeV3Result(root, parent.run_id, { status: "blocked" });
+    expect((await reviewService(root).review(input)).review_loop?.status).toBe("blocked");
+
+    await writeV3Result(root, parent.run_id, { status: "blocked", changed_files: ["src/app.ts"] });
+    const review = await reviewService(root).review(input);
+    const payload = childPayload(review.next_tool_payloads?.repo_write_codex_task);
+    const child = await service.write({ ...payload, run_id: CHILD_ONE_ID });
+    const manifest = await readV3Manifest(root, child.manifest_path);
+    expect(manifest.baseline.head_sha).toBe(review.git_review?.head_sha);
+    expect(manifest.baseline.initial_changed_paths).not.toContain("src/app.ts");
+
+    await writeFile(join(root, "docs/guide.md"), "# Unauthorized\n");
+    await execFileAsync("git", ["commit", "-m", "unauthorized", "--", "docs/guide.md"], { cwd: root });
+    await writeV3Result(root, parent.run_id, { status: "blocked", changed_files: ["src/app.ts", "docs/guide.md"] });
+    expect((await reviewService(root).review(input)).review_loop?.status).toBe("blocked");
+    await expect(service.write({ ...payload, run_id: CHILD_TWO_ID })).rejects.toMatchObject({
+      code: "RUNNER_POLICY_BLOCKED", message: expect.stringContaining("authorized commits")
+    });
+  });
+
+  test("distinguishes pre-existing .chatgpt files from new work and generated receipts", async () => {
+    const { root } = await lineageFixture();
+    await mkdir(join(root, ".chatgpt"), { recursive: true });
+    await writeFile(join(root, ".chatgpt/unrelated.json"), "{}");
+    const service = taskService(root);
+    const parent = await service.write(rootTask());
+    await writeV3Result(root, parent.run_id, { status: "blocked" });
+    const review = await reviewService(root).review({ repo_id: "fixture", run_id: parent.run_id });
+    const payload = childPayload(review.next_tool_payloads?.repo_write_codex_task);
+    const child = await service.write({ ...payload, run_id: CHILD_ONE_ID });
+    const manifest = await readV3Manifest(root, child.manifest_path);
+    expect(manifest.baseline.initial_changed_paths.filter(path => path.startsWith(".chatgpt/")))
+      .toEqual([".chatgpt/unrelated.json"]);
+  });
+
+  test.each([
+    ["missing claim", "src/app.ts", []],
+    ["missing work", undefined, ["src/app.ts"]],
+    ["ambiguous baseline", undefined, ["src/controllers.ts"]],
+    ["non-operational artifact", ".chatgpt/unrelated.json", []]
+  ] as const)("refuses a dirty child baseline with %s", async (_, path, claims) => {
+    const { root } = await lineageFixture();
+    const service = taskService(root);
+    const parent = await service.write(rootTask({ authorization_scope: ["src/**"] }));
+    const input = { repo_id: "fixture", run_id: parent.run_id };
+    await writeV3Result(root, parent.run_id, { status: "blocked" });
+    const payload = childPayload((await reviewService(root).review(input)).next_tool_payloads?.repo_write_codex_task);
+
+    if (path) await writeFile(join(root, path), "unreported work");
+    await writeV3Result(root, parent.run_id, { status: "blocked", changed_files: [...claims] });
+    expect((await reviewService(root).review(input)).review_loop?.status).toBe("blocked");
+    await expect(service.write({ ...payload, run_id: CHILD_ONE_ID })).rejects.toMatchObject({
+      code: "RUNNER_POLICY_BLOCKED",
+      diagnostics: { paths: path ? [path] : claims }
+    });
+  });
+
+  test("requires a matching terminal runner binding when creating a child without a receipt", async () => {
+    const { root } = await lineageFixture();
+    const service = taskService(root);
+    const parent = await service.write({
+      ...rootTask(), runner: { mode: "queued", requested_runner: "codex_app_server" }
+    });
+    const child = {
+      ...rootTask(),
+      run_id: CHILD_ONE_ID,
+      lineage: { kind: "corrective" as const, parent_run_id: parent.run_id, reason: "Retry after timeout." }
+    };
+    const store = new DelegationRunStore(root);
+    const status = await store.writeStatus({
+      ...runnerStatusBinding(parent.run_id, 3, "product_required"),
+      repo_id: "fixture",
+      run_id: parent.run_id,
+      runner: "pi_rpc",
+      status: "timed_out",
+      result_found: false,
+      validation: { status: "missing", profile: null, artifact_path: null },
+      commit: { attempted: false, allowed: false, status: "skipped", commit_sha: null }
+    });
+    await expect(service.write(child)).rejects.toMatchObject({ code: "RUNNER_POLICY_BLOCKED" });
+    await store.writeStatus({ ...status, runner: "codex_app_server" });
+    expect((await service.write(child)).lineage?.parent_run_id).toBe(parent.run_id);
   });
 
   test("creates a scope-amendment child only from exact structured parent RESULT.json evidence", async () => {
@@ -223,7 +400,7 @@ describe("Delegation v3 lineage", () => {
     });
     const review = await reviewService(fixture.root).review({ repo_id: "fixture", run_id: root.run_id });
     const payload = childPayload(review.next_tool_payloads?.repo_write_codex_task);
-    if (!payload.product_alignment) throw new Error("Expected product child payload.");
+    if (!payload.product_alignment || !payload.outcome) throw new Error("Expected product child payload.");
 
     const attempts = [
       {

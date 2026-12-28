@@ -22,4 +22,3 @@ export const CleanupPathsResultSchema = z.object({
 });
 
 export type CleanupPathsInput = z.infer<typeof CleanupPathsInputSchema>;
-export type CleanupPathsResult = z.infer<typeof CleanupPathsResultSchema>;

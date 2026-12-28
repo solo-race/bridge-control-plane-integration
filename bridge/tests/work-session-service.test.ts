@@ -1,4 +1,4 @@
-import { access, readFile } from "node:fs/promises";
+import { access, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { RepoReaderError } from "../src/runtime/errors.js";
@@ -290,6 +290,23 @@ describe("WorkSessionService", () => {
       found: false,
       warnings: ["CURRENT_WORK_SESSION_REPO_MISMATCH"]
     });
+  });
+
+  test("binds session reads and updates to the requested id and the pointer path", async () => {
+    const { root } = await createRepoFixture();
+    const service = createService(root);
+    const input = { repo_id: "fixture", title: "Session", objective: "Bind identity.", next_action: "Stop" };
+    await expect(service.start({ ...input, work_session_id: "current" })).rejects.toThrow(/reserved/);
+    const started = await service.start(input);
+    const pointer = { repo_id: "fixture", work_session_id: started.work_session_id, session_path: started.session_path };
+    await writeFile(join(root, started.current_path), JSON.stringify({ ...pointer, work_session_id: "../other" }));
+    await expect(service.current({ repo_id: "fixture" })).rejects.toThrow();
+    await writeFile(join(root, started.current_path), JSON.stringify({ ...pointer, session_path: "other.json" }));
+    await expect(service.current({ repo_id: "fixture" })).rejects.toThrow(/Mismatched/);
+    await writeFile(join(root, started.session_path), JSON.stringify({ ...started.session, work_session_id: "other" }));
+    await expect(service.update({ repo_id: "fixture", work_session_id: started.work_session_id, next_action: "No" }))
+      .rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await expect(access(join(root, ".chatgpt/work-sessions/other.json"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   test("rejects mutation when no write dependencies were supplied", async () => {

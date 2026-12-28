@@ -1,6 +1,8 @@
+import { runDirectory } from "../services/codex-run-paths.js";
+import { isRecord } from "../runtime/is-record.js";
 import { writeExclusiveJson, isAlreadyExistsError } from "../runtime/fs-helpers.js";
+import { clockDate, nextTimestamp } from "./clock.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { AgentRunnerRunIdSchema } from "./artifact-contracts.js";
 import { assertSafeRunDirectory, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 
 const MAX_ANSWER_DELIVERY_BYTES = 16 * 1024;
@@ -25,7 +27,7 @@ export type AnswerDeliveryRecord = {
   diagnostic?: string;
 };
 
-export type AnswerDeliveryIntentInput = Omit<AnswerDeliveryRecord, "schema_version" | "state" | "created_at" | "updated_at" | "worker_command_id"> & {
+type AnswerDeliveryIntentInput = Omit<AnswerDeliveryRecord, "schema_version" | "state" | "created_at" | "updated_at" | "worker_command_id"> & {
   created_at?: string;
   updated_at?: string;
 };
@@ -35,7 +37,7 @@ export class AnswerDeliveryStore {
   constructor(private readonly root: string, private readonly now: () => Date = () => new Date()) {}
 
   async read(repoId: string, runId: string): Promise<AnswerDeliveryRecord | undefined> {
-    validateIdentity(repoId, runId);
+    validateRepoId(repoId);
     const raw = await readSafeRunArtifact(this.root, answerDeliveryPath(runId), MAX_ANSWER_DELIVERY_BYTES);
     if (raw === undefined) return undefined;
     let value: unknown;
@@ -51,8 +53,8 @@ export class AnswerDeliveryStore {
 
   /** Create the immutable target intent before any upstream answer call. */
   async createIntent(input: AnswerDeliveryIntentInput): Promise<AnswerDeliveryRecord> {
-    validateIdentity(input.repo_id, input.run_id);
-    const timestamp = input.created_at ?? input.updated_at ?? this.timestamp();
+    validateRepoId(input.repo_id);
+    const timestamp = input.created_at ?? input.updated_at ?? clockDate(this.now, invalidDelivery).toISOString();
     const updatedAt = input.updated_at ?? timestamp;
     if (timestamp !== updatedAt) {
       throw invalidDelivery("Answer delivery intent timestamps must match when first created.");
@@ -152,7 +154,7 @@ export class AnswerDeliveryStore {
   private async write(record: AnswerDeliveryRecord): Promise<AnswerDeliveryRecord> {
     const next = parseRecord({
       ...record,
-      updated_at: this.nextTimestamp(record.updated_at)
+      updated_at: nextTimestamp(record.updated_at, clockDate(this.now, invalidDelivery))
     });
     const serialized = `${JSON.stringify(next, null, 2)}\n`;
     if (Buffer.byteLength(serialized, "utf8") > MAX_ANSWER_DELIVERY_BYTES) {
@@ -161,36 +163,10 @@ export class AnswerDeliveryStore {
     await writeSafeRunJson(this.root, answerDeliveryPath(next.run_id), next);
     return next;
   }
-
-  private timestamp(): string {
-    const value = this.now();
-    if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
-      throw invalidDelivery("Answer delivery clock returned an invalid timestamp.");
-    }
-    return value.toISOString();
-  }
-
-  private nextTimestamp(previous: string): string {
-    const previousAt = Date.parse(previous);
-    const currentAt = Date.parse(this.timestamp());
-    if (!Number.isFinite(previousAt) || !Number.isFinite(currentAt)) {
-      throw invalidDelivery("Answer delivery timestamps are invalid.");
-    }
-    return new Date(Math.max(previousAt + 1, currentAt)).toISOString();
-  }
 }
 
-export function answerDeliveryPath(runId: string): string {
-  if (!AgentRunnerRunIdSchema.safeParse(runId).success) {
-    throw invalidDelivery("Invalid agent runner run id.");
-  }
+function answerDeliveryPath(runId: string): string {
   return `${runDirectory(runId)}/runner.answer-delivery.json`;
-}
-
-function runDirectory(runId: string): string {
-  const parsed = AgentRunnerRunIdSchema.safeParse(runId);
-  if (!parsed.success) throw invalidDelivery("Invalid agent runner run id.");
-  return `.chatgpt/codex-runs/${parsed.data}`;
 }
 
 function parseRecord(value: unknown): AnswerDeliveryRecord {
@@ -240,17 +216,10 @@ function sameTarget(left: AnswerDeliveryRecord, right: AnswerDeliveryRecord): bo
     && left.interaction_id === right.interaction_id;
 }
 
-function validateIdentity(repoId: string, runId: string): void {
+function validateRepoId(repoId: string): void {
   if (typeof repoId !== "string" || repoId.length < 1 || repoId.length > 200 || /[\0\r\n]/.test(repoId)) {
     throw invalidDelivery("Invalid answer delivery repository identity.");
   }
-  if (!AgentRunnerRunIdSchema.safeParse(runId).success) {
-    throw invalidDelivery("Invalid answer delivery run identity.");
-  }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isControlPlaneId(value: unknown): value is string {

@@ -58,6 +58,16 @@ describe("SemanticReviewService", () => {
     expect(result.ship_readiness.status).toBe("ready");
   });
 
+  test("marks malformed validation evidence invalid rather than giving a clean review", async () => {
+    const root = await baseFixture();
+    const dir = join(root, ".chatgpt", "validation");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "latest.json"), "{");
+    const result = await review(root);
+    expect(result.ship_readiness).toMatchObject({ status: "review_required", validation_status: "invalid" });
+    expect(result.warnings).toContain("FAILURE_VALIDATION_LATEST_INVALID");
+  });
+
   test("links failed validation to failure diagnosis without treating low-confidence findings as blockers", async () => {
     const root = await baseFixture();
     await writeFile(join(root, "src", "api.ts"), "export interface ApiResponse { ok: boolean }\nexport function handle(): string { return 'changed'; }\n");

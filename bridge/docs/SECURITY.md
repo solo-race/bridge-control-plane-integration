@@ -15,16 +15,18 @@ control. For reporting a vulnerability, see the repository's
 | --- | --- |
 | Repository access | Only repositories explicitly registered in local configuration are available |
 | File access | Paths are resolved inside the approved root and checked against exclusions and secret-path rules |
-| Writes | Disabled by default and limited by repository policy, path rules, size limits, stale-state checks, and secret scanning |
+| File edits | Disabled by default and limited by repository policy, path rules, size limits, stale-state checks, and secret scanning |
 | Validation | Limited to repository-approved test, build, lint, type-check, and smoke profiles |
-| Git | Review, staging, recovery, and local commits use explicit paths and current-state checks |
+| Local Git | Review, staging, recovery, and local commits use explicit paths and current-state checks |
+| Git remotes | Explicit ship-mode actions use configured remotes and Git credentials; push targets one named branch |
 | Network | The server binds locally by default; tunnel URLs must be treated as sensitive temporary access links |
 | Direct local runtime | The direct CLI and the native stdio MCP adapter use the same registry and policy services without HTTP, arbitrary shell, or caller-supplied repository roots |
 | Automation | No arbitrary shell, automatic push, automatic deployment, or implementation-agent process inside the public MCP server; optional `run-codex-runner` is a separate local process |
 
 The model guides the workflow, but the server enforces these boundaries. A
-prompt cannot expand an approved root, enable a disabled capability, bypass a
-denied path, or turn a validation profile into an arbitrary command.
+prompt cannot expand an approved root, enable a disabled capability, make a
+file-edit tool write a denied path, or turn a validation profile into an
+arbitrary command.
 
 ## What Stays Local And What Is Sent To ChatGPT
 
@@ -45,15 +47,14 @@ you can verify which local directory was approved.
 
 The CLI provides three practical presets:
 
-| Mode | Intended use | Local authority |
+| Mode | Intended use | Authority |
 | --- | --- | --- |
 | `read` | Exploration and review | Search, read, inspect structure, and review Git state |
 | `write` | Implementation | Read capabilities plus policy-checked file changes |
-| `ship` | Reviewed local completion | Write capabilities plus approved validation, recovery, staging, and local commits |
+| `ship` | Reviewed completion and Git sync | Write capabilities plus approved validation, recovery, staging, local commits, and explicit fetch, pull, and push |
 
-Changing modes changes local configuration. It never enables push, pull,
-merge, deployment, history rewriting, arbitrary shell commands, or access to
-other repositories.
+Choose `write` instead of `ship` if you want file edits without Git mutations.
+Changing modes never enables arbitrary shell commands or deployment tools.
 
 Use `repo_policy_explain` when you want ChatGPT to show the effective read,
 write, validation, Git, or cleanup policy for a repository or path.
@@ -90,9 +91,23 @@ secret scanning.
 Generated or normally excluded files require an explicit supported override.
 Secret-looking paths remain blocked even with that override.
 
+## Byte Transfers
+
+Downloads return original bytes to the client, not redacted text. Both
+directions reject detected secret content across the complete file, including
+matches split between chunks. This pattern check does not inspect compressed
+or encrypted payloads. Only transfer files you are authorized to share.
+The tools reject links, Git internals and nested repositories. Uploads also
+reject Delegation run paths and apply the write quota to the **whole file**.
+Incomplete uploads are stored in private OS temporary storage outside the
+exposed roots, not in the target tree. A later upload request for that root
+reclaims partials inactive for over 24 hours. Use `abort: true` to discard a
+partial sooner. See [file delivery](WRITE_WORKFLOWS.md#resumable-file-delivery).
+
 ## Write Protection
 
-Writes are opt-in per repository. Before changing a file, the server checks:
+File writes are opt-in per repository. Before a file-edit tool changes a file,
+the server checks:
 
 - that the path remains inside the approved root;
 - the repository's allowed and denied write patterns;
@@ -122,27 +137,43 @@ redacted before it is returned.
 
 ## Git Review And Local Commits
 
-Git reading is available for status, diffs, and review. Mutating Git operations
-require `ship`-level configuration and use explicit repo-relative paths.
+Git reading is available for status, diffs, and review. Staging, recovery,
+and local commit tools use explicit repo-relative paths.
 
 Before staging or committing, GPT Repo MCP verifies the expected HEAD, the
 reviewed path set, current staged state, and applicable validation or review
 evidence. The normal completion path stages only the reviewed files and creates
-one local commit.
-
-GPT Repo MCP does not push, pull, merge, rebase, reset, switch branches, stash,
-clean the repository, force operations, or delete branches.
+one local commit. Neither review nor commit triggers a push.
 
 Commands run manually in a terminal are outside MCP enforcement. GPT Repo MCP
 can review the resulting repository state, but it cannot prevent another local
 process or user from changing files or Git state.
+
+## Git Remote Actions
+
+[Git sync](TOOL_SURFACE.md#sync-git) is included in `ship` without a separate
+Bridge approval, review, or validation gate. Git uses the server account's
+[configured credentials](SETUP.md#git-remote-setup); remote permissions and
+branch protections still apply. Use trusted checkouts, Git configuration,
+hooks, and remotes.
+
+These actions operate on Git history, not individual file edits. A pull can
+write tracked paths and create a merge commit. A push sends commits and their
+reachable history to the designated branch, not just the last reviewed diff.
+File-edit globs and secret scans do not filter this history. Before pushing,
+check both the history and any workflows the push could trigger on the host.
+
+Push defaults to no force. Only an explicit `force: true` requests a
+branch-specific lease against the cached remote tip. It can replace remote
+history if the lease matches. There is no blind force or branch deletion tool.
 
 ## Approvals And Visible Side Effects
 
 Read-only tools are marked as read-only for the host. Calls that write files,
 create local metadata, start optional indexing, validate, recover, stage, or
 commit are marked as having local side effects so the host can present an
-approval prompt.
+approval prompt. Fetch, pull, and push are marked as mutations that can
+contact an external system (`openWorldHint: true`).
 
 Approval presentation is controlled by the ChatGPT client. Server policy is
 still checked even after the host approves a call. Many mutating tools also
@@ -191,8 +222,8 @@ through an outbound connection when that option is available. Connection
 choices and setup details are documented in
 [Connection options](CONNECTION_OPTIONS.md).
 
-Network access never expands repository permissions. Every request still passes
-the same repository, path, secret, write, validation, and Git checks.
+Network access never expands repository permissions. The same checks apply
+to a given tool whether the request comes through a tunnel or a local client.
 
 ## Direct Local Invocation
 

@@ -20,7 +20,7 @@ const RepoRelativePathSchema = z.string().refine(isRepoRelativePathLiteral, {
   message: "Expected a safe repo-relative POSIX path."
 });
 
-export const OperationReceiptFileSchema = z.object({
+const OperationReceiptFileSchema = z.object({
   path: RepoRelativePathSchema.describe("Repo-relative path touched by the operation."),
   new_path: RepoRelativePathSchema.optional().describe("Repo-relative destination path for rename operations."),
   action: z.enum(["write", "replace", "append", "prepend", "insert_before", "insert_after", "edit", "delete", "rename"]).optional().describe("Write action used for this file when known."),
@@ -30,7 +30,7 @@ export const OperationReceiptFileSchema = z.object({
   new_sha256: Sha256Schema.optional().describe("SHA-256 after the operation when available.")
 });
 
-export const OperationReceiptRollbackPathHintSchema = z.object({
+const OperationReceiptRollbackPathHintSchema = z.object({
   path: RepoRelativePathSchema.describe("Repo-relative path the hint applies to."),
   strategy: z.enum(["restore_tracked", "cleanup_created", "manual_review"]).describe("Content-free recovery strategy hint for this path."),
   reason: z.string().describe("Short safe explanation for the path-level hint.")

@@ -13,11 +13,12 @@ import {
   type SymbolImport,
   type SymbolLocation
 } from "../contracts/symbol-context.contract.js";
+import { isRepoRelativeFilePath } from "../policies/repo-relative-file-path.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { atomicWriteJson, isNotFoundError } from "../runtime/fs-helpers.js";
 import { readFilePrefix } from "./bounded-read.js";
-import { GitService } from "./git-service.js";
+import { GitService, isGitEvidenceError } from "./git-service.js";
 import { PathSandbox } from "./path-sandbox.js";
 import { RepoTreeService } from "./repo-tree-service.js";
 import { extractSymbolSyntax, parseSymbolSource, type ParsedSymbolFile } from "./symbol-syntax-extractor.js";
@@ -30,7 +31,7 @@ const CACHE_ROOT = ".chatgpt/index/symbols";
 const MAX_INDEX_DEFINITIONS = 10_000;
 const MAX_INDEX_RELATIONS = 25_000;
 const MAX_INDEX_IMPORTS = 10_000;
-const SafeRepoPathSchema = z.string().max(500).refine(isSafeRepoPath, { message: "Expected a safe repo-relative path." });
+const SafeRepoPathSchema = z.string().max(500).refine(isRepoRelativeFilePath, { message: "Expected a safe repo-relative path." });
 const SafeIdSchema = z.string().min(1).max(800).refine((value) => !value.includes("\n") && !value.includes("\r"));
 const SymbolIndexCacheSchema = z.object({
   schema_version: z.literal(1),
@@ -48,7 +49,7 @@ const SymbolIndexCacheSchema = z.object({
   warnings: z.array(z.string().max(300)).max(1_000)
 });
 
-export type SymbolIndex = {
+type SymbolIndex = {
   schema_version: 1;
   cache_key: string;
   max_files: number;
@@ -64,9 +65,9 @@ export type SymbolIndex = {
   warnings: string[];
 };
 
-export type SymbolIndexResult = { index: SymbolIndex; cache_path: string; cache_hit: boolean };
+type SymbolIndexResult = { index: SymbolIndex; cache_path: string; cache_hit: boolean };
 
-export type SymbolIndexServiceOptions = {
+type SymbolIndexServiceOptions = {
   maxCacheBytes?: number;
   maxCacheFiles?: number;
 };
@@ -173,9 +174,11 @@ export class SymbolIndexService {
   private async cacheKey(): Promise<{ key: string; warnings: string[] }> {
     try {
       const git = new GitService(this.root);
-      const [status, fingerprint] = await Promise.all([git.status(), git.worktreeFingerprint()]);
+      const status = await git.status();
+      const fingerprint = await git.worktreeFingerprint(status.files);
       return { key: `${status.head_sha}-${fingerprint}`, warnings: [] };
-    } catch {
+    } catch (error) {
+      if (!isGitEvidenceError(error)) throw error;
       return { key: "unversioned", warnings: ["SYMBOL_CACHE_UNVERSIONED"] };
     }
   }
@@ -185,6 +188,8 @@ export class SymbolIndexService {
     key: string,
     maxFiles: number
   ): Promise<{ index?: SymbolIndex; missWarning?: string }> {
+    // The fallback key identifies no particular tree and cannot prove freshness.
+    if (key === "unversioned") return {};
     try {
       if ((await stat(join(this.root, cachePath))).size > this.maxCacheBytes) {
         return { missWarning: "SYMBOL_CACHE_TOO_LARGE_REBUILT" };
@@ -297,12 +302,4 @@ function withWarnings(index: SymbolIndex, warnings: string[]): SymbolIndex {
 
 function dedupeBy<T>(items: T[], key: (item: T) => string): T[] {
   return [...new Map(items.map((item) => [key(item), item])).values()];
-}
-
-function isSafeRepoPath(value: string): boolean {
-  return value.length > 0
-    && !value.startsWith("/")
-    && !/^[A-Za-z]:[\\/]/.test(value)
-    && !value.includes("\\")
-    && value.split("/").every((part) => part.length > 0 && part !== "." && part !== "..");
 }

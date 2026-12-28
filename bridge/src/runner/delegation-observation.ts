@@ -1,4 +1,4 @@
-import type { AgentRunnerStatus } from "../delegation/artifact-contracts.js";
+import { TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import type { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
 import { matchesBoundOperation } from "./delegation-binding.js";
@@ -10,7 +10,7 @@ import type {
   SubmittedDelegationRun
 } from "./delegation-consumer-types.js";
 
-export type LifecycleStatusValue = "awaiting_input" | "failed" | "canceled" | "timed_out";
+export type TerminalTransition = "failed" | "canceled" | "timed_out";
 
 export const TERMINAL_OPERATION_STATUSES = new Set<ControlPlaneOperation["status"]>([
   "completed",
@@ -58,19 +58,9 @@ export async function readBoundOperation(
   return operation;
 }
 
-export function buildRunningStatus(status: AgentRunnerStatus, timestamp: string) {
-  return {
-    ...status,
-    status: "running" as const,
-    revision: status.revision + 1,
-    updated_at: timestamp,
-    completed_at: null
-  };
-}
-
 export function buildObservedLifecycleStatus(
   status: AgentRunnerStatus,
-  statusValue: LifecycleStatusValue,
+  statusValue: TerminalTransition | "awaiting_input" | "running",
   timestamp: string
 ) {
   return {
@@ -78,7 +68,7 @@ export function buildObservedLifecycleStatus(
     status: statusValue,
     revision: status.revision + 1,
     updated_at: timestamp,
-    completed_at: statusValue === "awaiting_input" ? null : timestamp
+    completed_at: TERMINAL_RUNNER_STATUSES.has(statusValue) ? timestamp : null
   };
 }
 

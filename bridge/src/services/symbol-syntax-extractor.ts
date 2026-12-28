@@ -3,7 +3,7 @@ import type { SymbolCall, SymbolDefinition, SymbolImplementation, SymbolImport, 
 
 export type ParsedSymbolFile = { path: string; source: ts.SourceFile };
 
-export type ExtractedSymbolSyntax = {
+type ExtractedSymbolSyntax = {
   definitions: SymbolDefinition[];
   references: SymbolLocation[];
   calls: SymbolCall[];

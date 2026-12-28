@@ -1,9 +1,9 @@
-import { mkdir, open, readdir } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { ZodError } from "zod";
 import {
-  AGENT_RUNNER_RUNS_DIR,
+  MAX_HANDOFF_BYTES,
   AgentRunnerEventSchema,
   AgentRunnerMetadataSchema,
   AgentRunnerRunIdSchema,
@@ -16,13 +16,16 @@ import {
   type AgentRunnerStatusInput,
   type LegacyAgentRunnerStatusV1
 } from "./artifact-contracts.js";
+import { runPaths } from "../services/codex-run-paths.js";
+import { isRecord } from "../runtime/is-record.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { parseCodexRunManifest, type CodexRunManifest } from "../services/codex-run-manifest.js";
-import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
-import { assertSafeRunDirectory, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
+import { clockDate } from "./clock.js";
+import { assertSafeRunDirectory, assertSafeRunWrite, readRunEntries, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 
-const MAX_MANIFEST_BYTES = 512 * 1024;
+export { runPaths };
+
 const MAX_STATUS_BYTES = 256 * 1024;
 const MAX_EVENTS_BYTES = 4 * 1024 * 1024;
 
@@ -42,7 +45,7 @@ export type DelegationRunRecord = {
   control_plane_path: string;
 };
 
-export type DelegationRunStoreOptions = {
+type DelegationRunStoreOptions = {
   now?: () => Date;
 };
 
@@ -53,53 +56,19 @@ export class DelegationRunStore {
     this.now = options.now ?? (() => new Date());
   }
 
-  async discoverRuns(): Promise<DelegationRunRecord[]> {
-    const runIds = await this.discoverRunIds();
-    const records: DelegationRunRecord[] = [];
-    for (const runId of runIds) {
-      try {
-        records.push(await this.readRun(runId));
-      } catch (error) {
-        if (error instanceof RepoReaderError && error.code === "RUNNER_RUN_ID_INVALID") {
-          continue;
-        }
-        if (isNotFoundError(error)) {
-          continue;
-        }
-        throw error;
-      }
-    }
-    return records.sort((a, b) => a.run_id.localeCompare(b.run_id));
-  }
-
+  /** Valid run directories in ascending run-id order. */
   async discoverRunIds(): Promise<string[]> {
-    const runsDir = join(this.root, AGENT_RUNNER_RUNS_DIR);
-    let entries;
-    try {
-      entries = await readdir(runsDir, { withFileTypes: true });
-    } catch (error) {
-      if (isNotFoundError(error)) {
-        return [];
-      }
-      throw error;
-    }
-
-    const runIds: string[] = [];
-    for (const entry of entries) {
-      if (!entry.isDirectory()) {
-        continue;
-      }
-      if (AgentRunnerRunIdSchema.safeParse(entry.name).success) {
-        runIds.push(entry.name);
-      }
-    }
-    return runIds.sort((a, b) => a.localeCompare(b));
+    const entries = await readRunEntries(this.root);
+    return entries
+      .filter((entry) => entry.isDirectory() && AgentRunnerRunIdSchema.safeParse(entry.name).success)
+      .map(({ name }) => name)
+      .sort((a, b) => a.localeCompare(b));
   }
 
   async readRun(runId: string): Promise<DelegationRunRecord> {
     const paths = runPaths(runId);
     await assertSafeRunDirectory(this.root, paths.run_dir);
-    const rawManifest = await readSafeRunArtifact(this.root, paths.manifest_path, MAX_MANIFEST_BYTES);
+    const rawManifest = await readSafeRunArtifact(this.root, paths.manifest_path, MAX_HANDOFF_BYTES);
     if (rawManifest === undefined) throw new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "Runner manifest is missing.");
     let manifest: CodexRunManifest;
     try {
@@ -113,30 +82,20 @@ export class DelegationRunStore {
     if (manifest.run_id !== runId) {
       throw new RepoReaderError("RUNNER_RUN_ID_INVALID", "Runner manifest run_id does not match its directory.");
     }
-    const defaultPaths = runPaths(manifest.run_id);
-    const legacyResultPath = manifest.schema_version === 3
-      ? undefined
-      : validateManifestArtifactPath(manifest.result_path, defaultPaths.legacy_result_path, "legacy_result_path");
-    const resultJsonPathValue = manifest.schema_version === 3
-      ? manifest.result_json_path
-      : typeof manifest.result_json_path === "string" ? manifest.result_json_path : undefined;
-    if (manifest.schema_version === 3 && manifest.manifest_path !== defaultPaths.manifest_path) {
-      throw new RepoReaderError("RUNNER_RUN_ID_INVALID", "Delegation v3 manifest path must stay within its run artifact directory.");
+    const { legacy_result_path, ...commonPaths } = paths;
+    assertManifestPath(manifest.prompt_path, paths.prompt_path, "prompt_path");
+    assertManifestPath(manifest.result_json_path, paths.result_json_path, "result_json_path");
+    assertManifestPath(manifest.manifest_path, paths.manifest_path, "manifest_path");
+    if (manifest.schema_version !== 3) {
+      assertManifestPath(manifest.result_path, legacy_result_path, "legacy_result_path");
     }
     return {
       repo_id: manifest.repo_id,
       run_id: manifest.run_id,
       manifest,
       runner: AgentRunnerMetadataSchema.parse(manifest.schema_version === 3 ? manifest.task.runner : manifest.runner ?? { mode: "manual" }),
-      run_dir: defaultPaths.run_dir,
-      manifest_path: defaultPaths.manifest_path,
-      prompt_path: validateManifestArtifactPath(manifest.prompt_path, defaultPaths.prompt_path, "prompt_path"),
-      ...(legacyResultPath ? { legacy_result_path: legacyResultPath } : {}),
-      result_json_path: validateManifestArtifactPath(resultJsonPathValue, defaultPaths.result_json_path, "result_json_path"),
-      status_path: defaultPaths.status_path,
-      events_path: defaultPaths.events_path,
-      lock_path: defaultPaths.lock_path,
-      control_plane_path: defaultPaths.control_plane_path
+      ...commonPaths,
+      ...(manifest.schema_version === 3 ? {} : { legacy_result_path })
     };
   }
 
@@ -144,7 +103,7 @@ export class DelegationRunStore {
     const status = AgentRunnerStatusSchema.parse({
       schema_version: 2,
       ...input,
-      updated_at: input.updated_at ?? this.now().toISOString()
+      updated_at: input.updated_at ?? clockDate(this.now).toISOString()
     });
     const path = runPaths(status.run_id).status_path;
     await writeSafeRunJson(this.root, path, status);
@@ -152,26 +111,19 @@ export class DelegationRunStore {
   }
 
   async readStatus(runId: string): Promise<AgentRunnerStatus | undefined> {
+    const { status_path } = runPaths(runId);
+    const raw = await readSafeRunArtifact(this.root, status_path, MAX_STATUS_BYTES);
+    if (raw === undefined) return undefined;
     try {
-      const raw = await readSafeRunArtifact(this.root, runPaths(runId).status_path, MAX_STATUS_BYTES);
-      if (raw === undefined) return undefined;
-      try {
-        const value = JSON.parse(raw) as unknown;
-        if (typeof value === "object" && value !== null && "schema_version" in value && value.schema_version === 1) {
-          const legacy = LegacyAgentRunnerStatusV1Schema.parse(value);
-          const run = await this.readRun(runId);
-          return normalizeLegacyStatus(legacy, run);
-        }
-        return AgentRunnerStatusSchema.parse(value);
-      } catch (error) {
-        if (error instanceof SyntaxError || error instanceof ZodError || error instanceof RepoReaderError) {
-          throw invalidArtifact(runPaths(runId).status_path);
-        }
-        throw error;
+      const value = JSON.parse(raw) as unknown;
+      if (isRecord(value) && value.schema_version === 1) {
+        const legacy = LegacyAgentRunnerStatusV1Schema.parse(value);
+        return normalizeLegacyStatus(legacy, await this.readRun(runId));
       }
+      return AgentRunnerStatusSchema.parse(value);
     } catch (error) {
-      if (isNotFoundError(error)) {
-        return undefined;
+      if (error instanceof SyntaxError || error instanceof ZodError || error instanceof RepoReaderError) {
+        throw invalidArtifact(status_path);
       }
       throw error;
     }
@@ -192,7 +144,6 @@ export class DelegationRunStore {
         }
         events.push(event);
       } catch (error) {
-        if (error instanceof RepoReaderError) throw error;
         if (error instanceof SyntaxError || error instanceof ZodError) {
           throw invalidArtifact(relativePath);
         }
@@ -206,22 +157,25 @@ export class DelegationRunStore {
     const event = AgentRunnerEventSchema.parse({
       schema_version: 1,
       ...input,
-      timestamp: input.timestamp ?? this.now().toISOString(),
+      timestamp: input.timestamp ?? clockDate(this.now).toISOString(),
       ...(input.summary === undefined ? {} : { summary: redactSensitiveText(input.summary) })
     });
-    const path = join(this.root, runPaths(event.run_id).events_path);
-    const relativePath = runPaths(event.run_id).events_path;
-    const existing = await readSafeRunArtifact(this.root, relativePath, MAX_EVENTS_BYTES);
+    const { events_path } = runPaths(event.run_id);
+    await assertSafeRunWrite(this.root, events_path);
     const line = `${JSON.stringify(event)}\n`;
-    if (Buffer.byteLength(existing ?? "", "utf8") + Buffer.byteLength(line, "utf8") > MAX_EVENTS_BYTES) {
-      throw new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "Runner event artifact exceeds its size limit.");
-    }
-    await assertSafeRunDirectory(this.root, runPaths(event.run_id).run_dir);
-    await mkdir(dirname(path), { recursive: true });
-    const handle = await open(path, fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW, 0o600);
+    // Unlike an exclusive create, append may open an existing entry. Do not
+    // block on a swapped FIFO, and charge the size of the actual open file.
+    const handle = await open(
+      join(this.root, events_path),
+      fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+      0o600
+    );
     try {
       const stat = await handle.stat();
-      if (!stat.isFile()) throw new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "Runner event artifact is unsafe.");
+      if (!stat.isFile()) throw invalidArtifact(events_path);
+      if (stat.size + Buffer.byteLength(line, "utf8") > MAX_EVENTS_BYTES) {
+        throw new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "Runner event artifact exceeds its size limit.");
+      }
       await handle.write(line, undefined, "utf8");
     } finally {
       await handle.close();
@@ -233,9 +187,7 @@ export class DelegationRunStore {
     input: Omit<AgentRunnerEventInput, "schema_version" | "timestamp"> & { timestamp?: string; schema_version?: 1 }
   ): Promise<AgentRunnerEvent> {
     const existing = await this.readEvents(input.run_id, input.repo_id);
-    const matching = existing.filter((event) =>
-      event.repo_id === input.repo_id && event.run_id === input.run_id && event.event_type === input.event_type
-    );
+    const matching = existing.filter((event) => event.event_type === input.event_type);
     if (matching.length > 1) {
       throw invalidArtifact(runPaths(input.run_id).events_path);
     }
@@ -294,42 +246,12 @@ function invalidArtifact(path: string): RepoReaderError {
   });
 }
 
-export function runPaths(runId: string) {
-  const parsedRunId = AgentRunnerRunIdSchema.safeParse(runId);
-  if (!parsedRunId.success) {
-    throw new RepoReaderError("RUNNER_RUN_ID_INVALID", "Invalid agent runner run id.");
-  }
-  const runDir = `${AGENT_RUNNER_RUNS_DIR}/${parsedRunId.data}`;
-  return {
-    run_dir: runDir,
-    prompt_path: `${runDir}/PROMPT.md`,
-    legacy_result_path: `${runDir}/RESULT.md`,
-    result_json_path: `${runDir}/RESULT.json`,
-    manifest_path: `${runDir}/run.json`,
-    status_path: `${runDir}/runner.status.json`,
-    events_path: `${runDir}/runner.events.jsonl`,
-    lock_path: `${runDir}/runner.lock.json`,
-    control_plane_path: `${runDir}/runner.control-plane.json`
-  };
-}
-
-function validateManifestArtifactPath(
-  value: string | undefined,
+function assertManifestPath(
+  value: unknown,
   expectedPath: string,
-  fieldName: "prompt_path" | "legacy_result_path" | "result_json_path"
-): string {
-  if (value === undefined) {
-    return expectedPath;
-  }
-  if (!isSafeRepoRelativePath(value) || value !== expectedPath) {
+  fieldName: "prompt_path" | "legacy_result_path" | "result_json_path" | "manifest_path"
+): void {
+  if (value !== undefined && value !== expectedPath) {
     throw new RepoReaderError("RUNNER_RUN_ID_INVALID", `Runner manifest ${fieldName} must stay within its run artifact directory.`);
   }
-  return value;
-}
-
-function isSafeRepoRelativePath(value: string): boolean {
-  if (value.length === 0 || value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value) || value.includes("\\")) {
-    return false;
-  }
-  return value.split("/").every((part) => part.length > 0 && part !== "." && part !== "..");
 }

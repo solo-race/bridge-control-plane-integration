@@ -56,7 +56,15 @@ Use the canonical `repo_write_stage`, `repo_write_unstage`, and `repo_write_comm
 git commit -m "<message>"
 ```
 
-This indicates client-side pre-approval blocking, not necessarily a server policy failure. The server still requires repo-local operations opt-in, exact `expected_head_sha`, and exact `expected_staged_paths`, and it creates a local commit only. It does not push, pull, reset, checkout, switch, rebase, merge, stash, clean, force, delete branches, or run shell commands.
+This indicates client-side pre-approval blocking, not necessarily a server policy failure. The commit tool still requires repo-local operations opt-in, exact `expected_head_sha`, and exact `expected_staged_paths`, and it creates a local commit only.
+
+## If A Git Remote Action Fails
+
+`repo_git_fetch`, `repo_git_pull`, and `repo_git_push` have no dry run or
+separate Bridge approval. Check `repo_policy_explain` for
+`operations.git_remote_available`, then check the [Git credentials and remote](SETUP.md#git-remote-setup)
+for the account running Bridge. Inspect local and remote state before retrying
+a failed call. Never escalate a rejected push to force automatically.
 
 ## Canonical Git Tool Names
 

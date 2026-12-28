@@ -1,5 +1,6 @@
 import { dirname, join, normalize, parse } from "node:path";
-import { readFile } from "node:fs/promises";
+import { z } from "zod";
+import { isArtifactReadError } from "../runtime/errors.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoTreeService } from "./repo-tree-service.js";
 import { readFilePrefix } from "./bounded-read.js";
@@ -15,7 +16,7 @@ import type {
 
 type ContextMapOptions = Omit<ContextMapInput, "repo_id">;
 
-export type ContextMapLimits = {
+type ContextMapLimits = {
   maxTreeEntries: number;
   maxFiles: number;
 };
@@ -24,15 +25,31 @@ const SOURCE_EXTENSIONS = /\.(ts|tsx|js|jsx|mjs|cjs)$/;
 const TEST_PATH_PATTERN = /(^|\/)(__tests__|tests)(\/|$)|\.(test|spec)\.(ts|tsx|js|jsx)$/;
 const MAX_IMPORT_FILE_BYTES = 96_000;
 
-type PackageJson = {
-  bin?: unknown;
-  main?: unknown;
-  module?: unknown;
-  exports?: unknown;
-  scripts?: Record<string, unknown>;
-  dependencies?: Record<string, unknown>;
-  devDependencies?: Record<string, unknown>;
-};
+const PackageJsonSchema = z.object({
+  scripts: z.record(z.string(), z.unknown()).optional(),
+  dependencies: z.record(z.string(), z.unknown()).optional(),
+  devDependencies: z.record(z.string(), z.unknown()).optional(),
+  packageManager: z.string().optional(),
+  type: z.string().optional()
+});
+
+export type PackageJson = z.infer<typeof PackageJsonSchema>;
+
+export async function readPackageJson(sandbox: PathSandbox, warnings: string[]): Promise<PackageJson | undefined> {
+  try {
+    const resolved = await sandbox.resolve("package.json");
+    const result = await readFilePrefix(resolved.absolutePath, DEFAULT_LIMITS.max_project_brief_doc_bytes);
+    if (result.truncated) {
+      warnings.push("FILE_TRUNCATED:package.json");
+      return undefined;
+    }
+    return PackageJsonSchema.parse(JSON.parse(result.buffer.toString("utf8")));
+  } catch (error) {
+    if (!isArtifactReadError(error)) throw error;
+    warnings.push(error instanceof SyntaxError || error instanceof z.ZodError ? "PACKAGE_JSON_PARSE_ERROR" : "READ_SKIPPED:package.json");
+    return undefined;
+  }
+}
 
 export class ContextMapService {
   private readonly limits: ContextMapLimits;
@@ -47,7 +64,7 @@ export class ContextMapService {
     };
   }
 
-  async map(options: ContextMapOptions = {}): Promise<ContextMapResult> {
+  async map(options: ContextMapOptions = {}, knownPackage?: PackageJson | null): Promise<ContextMapResult> {
     const warnings: string[] = [];
     const tree = await new RepoTreeService(this.sandbox).tree({
       include_files: true,
@@ -65,7 +82,9 @@ export class ContextMapService {
     const fileSet = new Set(filePaths);
     const generatedPaths = filePaths.filter(isGeneratedPath).sort();
     const dependencyPaths = filePaths.filter(isDependencyPath).sort();
-    const packageJson = await this.readPackageJson(fileSet, warnings);
+    const packageJson = knownPackage === undefined && fileSet.has("package.json")
+      ? await readPackageJson(this.sandbox, warnings)
+      : knownPackage ?? undefined;
     const sourceCandidates = filePaths
       .filter((path) => SOURCE_EXTENSIONS.test(path))
       .filter((path) => !isGeneratedPath(path) && !isDependencyPath(path))
@@ -107,7 +126,8 @@ export class ContextMapService {
         if (result.truncated) {
           warnings.push(`IMPORT_FILE_TRUNCATED:${path}`);
         }
-      } catch {
+      } catch (error) {
+        if (!isArtifactReadError(error)) throw error;
         warnings.push(`IMPORT_READ_SKIPPED:${path}`);
         continue;
       }
@@ -126,19 +146,6 @@ export class ContextMapService {
       }
     }
     return dedupeEdges(edges).sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to) || a.import.localeCompare(b.import));
-  }
-
-  private async readPackageJson(fileSet: Set<string>, warnings: string[]): Promise<PackageJson | undefined> {
-    if (!fileSet.has("package.json")) {
-      return undefined;
-    }
-    try {
-      const resolved = await this.sandbox.resolve("package.json");
-      return JSON.parse(await readFile(resolved.absolutePath, "utf8")) as PackageJson;
-    } catch {
-      warnings.push("PACKAGE_JSON_PARSE_ERROR");
-      return undefined;
-    }
   }
 }
 
@@ -241,27 +248,15 @@ function affectedTests(focusPaths: string[], filePaths: string[], importEdges: C
 }
 
 function hasTestAffinity(testPath: string, focusPath: string): boolean {
-  const test = parsePath(testPath);
-  const focus = parsePath(focusPath);
-  const normalizedTestName = test.name.replace(/\.(test|spec)$/i, "");
-  if (normalizedTestName === focus.name) {
-    return true;
-  }
-  if (test.dir === focus.dir && normalizedTestName === focus.name) {
-    return true;
-  }
-  return /(^|\/)(__tests__|tests)(\/|$)/.test(testPath) && testPath.toLowerCase().includes(focus.name.toLowerCase());
-}
-
-function parsePath(path: string): { dir: string; name: string } {
-  const parsed = parse(path);
-  return { dir: parsed.dir, name: parsed.name };
+  const testName = parse(testPath).name.replace(/\.(test|spec)$/i, "");
+  const focusName = parse(focusPath).name;
+  return testName === focusName
+    || (/(^|\/)(__tests__|tests)(\/|$)/.test(testPath) && testPath.toLowerCase().includes(focusName.toLowerCase()));
 }
 
 function detectEntrypoints(filePaths: string[], packageJson: PackageJson | undefined): ContextMapEntryPoint[] {
-  const fileSet = new Set(filePaths);
   const entrypoints: ContextMapEntryPoint[] = [];
-  if (packageJson && fileSet.has("package.json")) {
+  if (packageJson) {
     entrypoints.push({ path: "package.json", kind: "package", reason: "Package metadata defines scripts, exports, or dependencies." });
   }
   for (const path of filePaths) {
@@ -328,7 +323,7 @@ function dedupeByPath<T extends { path: string }>(items: T[]): T[] {
   return result;
 }
 
-function goalTerms(goal: string): string[] {
+export function goalTerms(goal: string): string[] {
   return goal
     .toLowerCase()
     .split(/[^a-z0-9åäö]+/i)

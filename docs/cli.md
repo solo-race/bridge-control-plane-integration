@@ -12,7 +12,7 @@ From the workspace root:
 
 ```powershell
 corepack pnpm install --frozen-lockfile
-uv sync --locked --package codex-control-plane-mcp --extra dev
+corepack pnpm --dir control-plane run build
 corepack pnpm --dir bridge run build
 node .\gpt-repo --help
 ```
@@ -32,9 +32,10 @@ printf '%s\n' 'Summarize the current diff.' | gpt-repo delegate run -
 gpt-repo delegate run --sandbox workspace-write 'Correct the typo in the README.'
 ```
 
-- **Codex** (`--runner codex_app_server`) defaults to `read-only`. Use
-  `--model` and `--reasoning-effort` for per-task overrides. The local CLI does
-  not inherit the remote permission mode.
+- **Codex** (`--runner codex_app_server`) defaults to `--sandbox read-only`.
+  Select `workspace-write` for workspace edits or `danger-full-access` to run
+  without the Codex sandbox. Use `--model` and `--reasoning-effort` for per-task
+  overrides. The local CLI does not inherit the remote permission mode.
 - **Pi** uses native tools, **not the Codex sandbox**. Set `CODEX_MCP_PI_BINARY`
   to a trusted absolute executable path and run `gpt-repo delegate run --runner pi_rpc 'Review this change.'`.
   Use `--provider` and `--model-id` together, or `--thinking-level` independently.
@@ -64,8 +65,9 @@ gpt-repo delegate wait "$op" --timeout 300
 
 `submit` queues even without a worker. `wait` never starts work. Only one
 foreground `run` or `delegate worker` can own the worktree at once. A foreground
-run does not drain the queue. A timeout (1–7200 seconds, default 7200) stops
-a foreground `run`; timing out `wait` only stops waiting.
+run does not drain the queue. `--timeout` takes a positive number of seconds
+(default 7200). A timeout stops a foreground `run`; timing out `wait` only
+stops waiting. For Pi, `submit --timeout` sets the queued execution deadline.
 
 While a task is active, use another terminal for the applicable action:
 
@@ -80,6 +82,9 @@ gpt-repo delegate cancel "$op"                              # queued or live tas
 `pending` without an ID lists all pending interactions in this worktree.
 Match the reply to the actual question or approval request. Prompt, reply JSON
 and steering message can each be read from stdin with `-` (up to 200,000 characters).
+Do not send credentials. Even when reading stdin, `reply` uses a durable worker
+queue and rejects sensitive replies, including requests with a secret question.
+Only a live, in-process interaction handler can accept a secret answer.
 
 ### Read the outcome
 
@@ -87,13 +92,20 @@ For `run` and `wait`, exit 0 means completion, 1 failure or interruption,
 2 invalid input, and 124 timeout. A successful `submit` or `status` means the
 request succeeded, not that the task passed.
 
+For `status` and `wait`, read `executionObservation` before interpreting
+`status: "running"`. A stored status is not a heartbeat. Check
+`reconciliationState.trustedTerminal` for settlement and `interruptState`
+for interruption progress. A cancellation request alone does not confirm a
+stop. Terminal [execution evidence](../control-plane/docs/API_CONTRACT.md#observed-actions)
+describes observed actions and test exits separately from the agent's report.
+
 A completed task has `sessionResult.produced: true`. Its `source` is
 `assistant`, `plan`, `tool` or `artifact`. `result` can be null even on success.
 A settled empty attempt fails with `lastError: "no_session_result"`. Errors
 and interruptions still win over partial output. A Pi command with
 `promptDisposition: "handled"` is an acknowledgement, not a task result.
 [Session delivery](../control-plane/docs/API_CONTRACT.md#session-results)
-does not certify correctness or bypass Bridge's `RESULT.json` and Git review.
+does not certify correctness or bypass Bridge's repository review.
 
 ## Remote access
 
@@ -122,7 +134,12 @@ printf '{}\n' | gpt-repo tools invoke repo_list_roots
 roots even when run locally. To serve them, launch `gpt-repo mcp stdio` from
 your MCP client or start `gpt-repo mcp http` (default `127.0.0.1:8787/mcp`,
 no tunnel). For [ChatGPT connections](../bridge/docs/CONNECTION_OPTIONS.md)
-expose **Bridge**, not the private Python control plane.
+expose **Bridge**, not the private control plane.
+
+For [resumable file delivery](../bridge/docs/WRITE_WORKFLOWS.md#resumable-file-delivery)
+use `repo_download_file` and `repo_upload_file` directly through MCP or
+`gpt-repo tools invoke`. They use the repository's existing read and write
+permissions. No runner or worker is needed.
 
 ### Opt in to remote execution
 
@@ -136,19 +153,25 @@ gpt-repo runner add app --enable
 gpt-repo mcp check
 ```
 
-`--enable` activates **all** runner members and supplies the sibling MCP
-executable if not configured. It does not start processes. Review the list
+`--enable` activates **all** runner members and records the absolute path to
+`control-plane/dist/server.js` by default if no control plane is configured.
+It does not start processes. Review the list
 first. Bridge needs permission to write delegation artifacts. Codex's own
-sandbox defaults to read-only; for trusted tasks that must write artifacts,
-set `CODEX_MCP_DEFAULT_SANDBOX=workspace-write` consistently for the remote
-runner and worker. This affects all tasks using that default.
+sandbox defaults to read-only. For a queued Codex task that needs to edit
+project files, set `runner.sandbox` to `workspace-write` in its task payload.
+To change the default for all such tasks, set
+`CODEX_MCP_DEFAULT_SANDBOX=workspace-write` for the remote runner and worker.
 
 Start `gpt-repo plane worker` and `gpt-repo runner start` in separate terminals
 as the same user with matching runtime settings. Start or restart Bridge with
 the same config. HTTP supports the existing delegation tools. For stdio use
-`gpt-repo mcp stdio --enable-delegation` to add task prepare, write and status.
+`gpt-repo mcp stdio --enable-delegation` to add task prepare, write, status and cancel.
 See [runner and Pi setup](../bridge/docs/SETUP.md#run-the-delegation-runner-daemon)
-for the v3 task flow.
+for the v3 task flow. A [prompt and explicit scope](../bridge/docs/WRITE_WORKFLOWS.md#delegation-v3-workflow)
+suffice with a queued runner. Read `repo_agent_runs` for observed activity and
+the final report; `runner cancel --repo app --run RUN_ID` records stop intent.
+The [local accept/reject commands](../bridge/docs/DELEGATION_ARTIFACTS.md#observations-and-outcomes)
+record a user decision independently of agent output, tests or commit permission.
 
 To let one runner handle two independent repositories at once, set
 `delegation_runner.max_concurrent_tasks` to `2` in the Bridge config and restart
@@ -200,13 +223,33 @@ the Bridge config. Standalone administrators can still use
   to reuse an existing compatible database set the same absolute
   `CODEX_MCP_STATE_DB` and `CODEX_HOME` on both sides. Do not assume queued
   work from different grants will replay.
-- For an existing checkout, stop any running local workers and move the old
-  `bridge/node_modules/` and `control-plane/.venv/` out of the module
-  directories before following the [root setup](../README.md#start-from-a-checkout).
-  Recreate the Python environment rather than moving it into place.
-- If the Python executables are not in the root `.venv/`,
-  set `CODEX_WORKSPACE_PLANE_BIN` to the absolute directory containing the
-  matching executables. Check any existing `delegation_runner.control_plane.executable`
-  separately; it must point to the matching MCP server, not the worker.
-  Standalone [Python MCP](../control-plane/README.md#central-worker-mode)
-  deployments keep their own configuration.
+
+### Switch an existing control plane to Node
+
+1. Let active turns finish, then stop the runner, workers, and old MCP clients.
+   Keep the existing SQLite database, Codex home, Bridge config path and project
+   bindings. Do not run old and new executors against the same queue at once.
+   Local queues still use the original Git worktree identity.
+2. Follow the [root setup](../README.md#start-from-a-checkout) to install the
+   workspace and build **both** modules. No virtual environment is needed.
+   Unset old `CODEX_WORKSPACE_PLANE_BIN` and `GPT_REPO_PLANE_WORKER` overrides
+   pointing into `.venv`. The default CLI uses its own Node executable and the
+   sibling `control-plane/dist/` scripts, not scripts from the task checkout.
+3. Replace any saved `delegation_runner.control_plane.executable` with the
+   **absolute path to `control-plane/dist/server.js`**. Use a single path, not
+   `node ...` or `worker.js`. Enabling the runner again does not overwrite
+   a saved path. Run `gpt-repo mcp check` and regenerate any private Bridge MCP
+   client config with `gpt-repo plane admin print-config`. Standalone
+   [control-plane clients](../control-plane/README.md) keep their own settings.
+4. If you use the Bridge journal hooks, rerun `gpt-repo plane admin init`
+   with the original configuration to replace legacy journal commands.
+   For a custom installation, rerun `gpt-repo plane hooks install` with
+   the original `--codex-home`, `--state-db` and any custom hook paths.
+   Review and update or reinstall [systemd units](../bridge/docs/SETUP.md#ubuntu-short-local-service-commands)
+   that reference the old executables. Restart the worker before the runner,
+   then reconnect clients and check existing operations before submitting more.
+
+For a separate installation, `CODEX_WORKSPACE_PLANE_BIN` must name an
+absolute directory of the matching `codex-control-plane-mcp*` executables
+(`.exe` on Windows), **not** the compiled `dist/` directory. The runner’s
+configured server path is independent of this override.

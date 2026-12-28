@@ -1,16 +1,29 @@
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-type PlaneBinary = "codex-control-plane-mcp" | "codex-control-plane-mcp-local"
-  | "codex-control-plane-mcp-worker" | "codex-control-plane-mcp-admin" | "codex-control-plane-mcp-hooks";
+const planeScripts = {
+  "codex-control-plane-mcp": "server.js",
+  "codex-control-plane-mcp-local": "local_cli.js",
+  "codex-control-plane-mcp-worker": "worker.js",
+  "codex-control-plane-mcp-admin": "admin.js",
+  "codex-control-plane-mcp-hooks": "hook_installer.js"
+};
 
 /** Resolve from the CLI installation, never the task checkout or its configuration. */
-export function planeBinary(name: PlaneBinary, env: NodeJS.ProcessEnv): string {
-  const windows = process.platform === "win32";
-  const directory = env.CODEX_WORKSPACE_PLANE_BIN
-    ?? fileURLToPath(new URL(`../../../.venv/${windows ? "Scripts" : "bin"}/`, import.meta.url));
+export function planeBinary(name: keyof typeof planeScripts, env: NodeJS.ProcessEnv): string {
+  const directory = env.CODEX_WORKSPACE_PLANE_BIN;
+  if (directory === undefined) {
+    return fileURLToPath(new URL(`../../../control-plane/dist/${planeScripts[name]}`, import.meta.url));
+  }
   if (!isAbsolute(directory)) {
     throw new Error("CODEX_WORKSPACE_PLANE_BIN must be an absolute directory.");
   }
-  return join(directory, windows ? `${name}.exe` : name);
+  return join(directory, process.platform === "win32" ? `${name}.exe` : name);
+}
+
+/** The config names one entrypoint, never a command line or caller-supplied Node flags. */
+export function planeCommand(path: string, args: string[] = []): { executable: string; args: string[] } {
+  return /\.[cm]?js$/i.test(path)
+    ? { executable: process.execPath, args: [path, ...args] }
+    : { executable: path, args };
 }

@@ -21,26 +21,43 @@ afterEach(async () => {
 describe("unified CLI", () => {
   test("routes every local action to one fixed executable outside the checkout", () => {
     const env = { GPT_REPO_CONFIG: "untrusted.json", CODEX_WORKSPACE_BRIDGE_CONFIG: "remote.json", CODEX_MCP_STATE_DB: "remote.db" };
-    const expected = resolve("../.venv", process.platform === "win32" ? "Scripts/codex-control-plane-mcp-local.exe" : "bin/codex-control-plane-mcp-local");
+    const expected = resolve("../control-plane/dist/local_cli.js");
     for (const action of delegateActions) {
       const plan = directPlaneAction(["delegate", action, "--", "--config", "literal"], env);
-      expect(plan).toEqual({ executable: expected, args: [action, "--", "--config", "literal"], env: {} });
+      expect(plan).toEqual({ executable: process.execPath, args: [expected, action, "--", "--config", "literal"], env: {} });
     }
     expect(env.GPT_REPO_CONFIG).toBe("untrusted.json");
     expect(() => directPlaneAction(["delegate", "../../bin/command"], env)).toThrow("Usage:");
     expect(() => planeBinary("codex-control-plane-mcp-local", { CODEX_WORKSPACE_PLANE_BIN: "." })).toThrow("absolute");
   });
 
+  test("keeps an explicit native bin directory independent of the bundled scripts", () => {
+    const bin = resolve("custom bin");
+    const env = { CODEX_WORKSPACE_PLANE_BIN: bin };
+    const native = (entry: string) => join(bin, entry + (process.platform === "win32" ? ".exe" : ""));
+    expect(directPlaneAction(["delegate", "run", "literal prompt"], env)).toMatchObject({
+      executable: native("codex-control-plane-mcp-local"), args: ["run", "literal prompt"]
+    });
+    expect(configuredAction(["plane", "worker", "--observe"], resolve("remote.json"), env)).toMatchObject({
+      executable: native("codex-control-plane-mcp-worker"), args: ["--observe"]
+    });
+    expect(planeBinary("codex-control-plane-mcp", env)).toBe(native("codex-control-plane-mcp"));
+  });
+
   test("preserves hooks options and only selects named Bridge and control-plane actions", () => {
     expect(directPlaneAction(["plane", "hooks", "install", "--config", "hooks.toml"], {})).toMatchObject({
-      executable: planeBinary("codex-control-plane-mcp-hooks", {}),
-      args: ["install", "--config", "hooks.toml"]
+      executable: process.execPath,
+      args: [resolve("../control-plane/dist/hook_installer.js"), "install", "--config", "hooks.toml"]
     });
     expect(directPlaneAction(["plane", "admin", "doctor"], {})).toBeUndefined();
     const config = resolve("remote.json");
     const env = { CODEX_WORKSPACE_BRIDGE_CONFIG: "stale" };
     expect(configuredAction(["plane", "admin", "doctor"], config, env)).toMatchObject({
-      executable: planeBinary("codex-control-plane-mcp-admin", {}), args: ["doctor"],
+      executable: process.execPath, args: [resolve("../control-plane/dist/admin.js"), "doctor"],
+      env: { GPT_REPO_CONFIG: config, CODEX_WORKSPACE_BRIDGE_CONFIG: config }
+    });
+    expect(configuredAction(["plane", "worker", "--observe"], config, env)).toMatchObject({
+      executable: process.execPath, args: [resolve("../control-plane/dist/worker.js"), "--observe"],
       env: { GPT_REPO_CONFIG: config, CODEX_WORKSPACE_BRIDGE_CONFIG: config }
     });
     for (const [group, action, path] of [
@@ -55,7 +72,7 @@ describe("unified CLI", () => {
     }
     expect(configuredAction(["plane", "service", "install", "/env"], config, env)).toMatchObject({
       executable: process.execPath, args: [resolve("scripts/plane.mjs"), "install", "/env"],
-      env: { GPT_REPO_PLANE_WORKER: planeBinary("codex-control-plane-mcp-worker", {}) }
+      env: { GPT_REPO_PLANE_WORKER: resolve("../control-plane/dist/worker.js") }
     });
     expect(configuredAction(["mcp", "worker"], config, env)).toBeUndefined();
     expect(configuredAction(["plane", "../worker"], config, env)).toBeUndefined();

@@ -1,9 +1,11 @@
+import { sameStringSet } from "../runtime/string-set.js";
 import { z } from "zod";
-import { AgentRunnerNameSchema, AgentRunnerRunIdSchema, CodexRunnerModelOptionsShape, PiRunnerModelOptionsShape } from "../delegation/artifact-contracts.js";
+import { AgentRunnerNameSchema, AgentRunnerRunIdSchema, CodexRunnerOptionsShape, PiRunnerModelOptionsShape } from "../delegation/artifact-contracts.js";
 import { ProductContextSnapshotSchema } from "./product-contract.contract.js";
 import { ValidationProfileSchema } from "./validation.contract.js";
 
 const MAX_TITLE = 160;
+const MAX_PROMPT = 32_000;
 const MAX_ASSIGNMENT = 4_000;
 const MAX_CONTEXT = 2_000;
 const MAX_OUTCOME_TEXT = 1_500;
@@ -35,14 +37,15 @@ const EvidenceTextSchema = z.string()
   .max(MAX_EVIDENCE_TEXT)
   .refine((value) => !value.includes("\0"), "NUL characters are not allowed.");
 
-export const DelegationTaskKindV3Schema = z.enum([
+const DelegationTaskKindV3Schema = z.enum([
+  "prompt",
   "product_slice",
   "product_correction",
   "technical_infrastructure",
   "security_or_migration"
 ]);
 
-export const DelegationProductTaskKindV3Schema = z.enum(["product_slice", "product_correction"]);
+const DelegationProductTaskKindV3Schema = z.enum(["product_slice", "product_correction"]);
 
 export const DelegationRepoPatternV3Schema = z.string().min(1).max(MAX_PATH_PATTERN).superRefine((value, context) => {
   if (value !== value.trim()) {
@@ -77,51 +80,51 @@ function criterionInputSchema(idSchema: z.ZodString) {
   ]);
 }
 
-export const ProductAcceptanceCriterionInputV3Schema = criterionInputSchema(ProductCriterionIdSchema);
-export const TechnicalAcceptanceCriterionInputV3Schema = criterionInputSchema(TechnicalCriterionIdSchema);
+const ProductAcceptanceCriterionInputV3Schema = criterionInputSchema(ProductCriterionIdSchema);
+const TechnicalAcceptanceCriterionInputV3Schema = criterionInputSchema(TechnicalCriterionIdSchema);
 
-export const ProductAcceptanceCriterionV3Schema = z.object({
+const ProductAcceptanceCriterionV3Schema = z.object({
   id: ProductCriterionIdSchema,
   criterion: ShortTextSchema
 }).strict();
 
-export const TechnicalAcceptanceCriterionV3Schema = z.object({
+const TechnicalAcceptanceCriterionV3Schema = z.object({
   id: TechnicalCriterionIdSchema,
   criterion: ShortTextSchema
 }).strict();
 
-export const DelegationOutcomeV3Schema = z.object({
+const DelegationOutcomeV3Schema = z.object({
   beneficiary: boundedText(MAX_SHORT_TEXT),
   current_problem: OutcomeTextSchema,
   desired_outcome: OutcomeTextSchema,
   why_now: boundedText(1_000)
 }).strict();
 
-export const DelegationProductAlignmentInputV3Schema = z.object({
+const DelegationProductAlignmentInputV3Schema = z.object({
   primary_user_id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/),
   job_ids: z.array(z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/)).min(1).max(MAX_JOB_IDS),
   user_problem: OutcomeTextSchema,
   product_goal: OutcomeTextSchema,
   additional_must_not_become: z.array(ShortTextSchema).max(MAX_BOUNDARY_ITEMS).default([]),
-  product_acceptance_criteria: z.array(ProductAcceptanceCriterionInputV3Schema).min(1).max(MAX_PRODUCT_CRITERIA)
+  product_acceptance_criteria: z.array(ProductAcceptanceCriterionInputV3Schema).max(MAX_PRODUCT_CRITERIA).default([])
 }).strict();
 
-export const DelegationProductAlignmentV3Schema = DelegationProductAlignmentInputV3Schema.omit({
+const DelegationProductAlignmentV3Schema = DelegationProductAlignmentInputV3Schema.omit({
   product_acceptance_criteria: true
 }).extend({
-  product_acceptance_criteria: z.array(ProductAcceptanceCriterionV3Schema).min(1).max(MAX_PRODUCT_CRITERIA)
+  product_acceptance_criteria: z.array(ProductAcceptanceCriterionV3Schema).max(MAX_PRODUCT_CRITERIA)
 }).strict();
 
-export const DelegationTechnicalContextV3Schema = z.object({
+const DelegationTechnicalContextV3Schema = z.object({
   enabling_value: OutcomeTextSchema
 }).strict();
 
-export const DelegationSecurityContextV3Schema = z.object({
+const DelegationSecurityContextV3Schema = z.object({
   protected_contract: OutcomeTextSchema,
   failure_risk: OutcomeTextSchema
 }).strict();
 
-export const DelegationValidationRequestV3Schema = z.object({
+const DelegationValidationRequestV3Schema = z.object({
   profile: ValidationProfileSchema,
   test_paths: z.array(DelegationRepoPathV3Schema).max(100).default([])
 }).strict().superRefine((value, context) => {
@@ -134,14 +137,14 @@ export const DelegationRunnerV3Schema = z.object({
   mode: z.enum(["manual", "queued"]),
   requested_runner: AgentRunnerNameSchema.optional(),
   max_runtime_ms: z.number().int().positive().optional().describe("Optional Bridge runtime budget in milliseconds. Omit to run without a Bridge runtime cutoff; the runner may have its own timeout."),
-  ...CodexRunnerModelOptionsShape,
+  ...CodexRunnerOptionsShape,
   ...PiRunnerModelOptionsShape,
   resume_from_run_id: AgentRunnerRunIdSchema.optional().describe("Prior terminal Delegation run ID in the same repository and with the same runner (codex_app_server or pi_rpc).")
 }).strict().superRefine((value, context) => {
   if (value.mode !== "queued" || value.requested_runner !== "codex_app_server") {
-    for (const field of ["model", "reasoning_effort"] as const) {
+    for (const field of ["model", "reasoning_effort", "sandbox", "approval_policy"] as const) {
       if (value[field] !== undefined) {
-        context.addIssue({ code: "custom", path: [field], message: "Model options require queued codex_app_server execution." });
+        context.addIssue({ code: "custom", path: [field], message: "Codex options require queued codex_app_server execution." });
       }
     }
   }
@@ -224,7 +227,7 @@ export const DelegationLineageV3Schema = z.discriminatedUnion("kind", [
   }
 });
 
-export const DelegationLineageSummaryV3Schema = z.object({
+const DelegationLineageSummaryV3Schema = z.object({
   kind: z.enum(["corrective", "scope_amendment"]),
   parent_run_id: AgentRunnerRunIdSchema,
   root_run_id: AgentRunnerRunIdSchema,
@@ -232,11 +235,14 @@ export const DelegationLineageSummaryV3Schema = z.object({
   max_children: z.literal(2)
 }).strict();
 
+const StructuredTaskFrame = {
+  assignment: boundedText(MAX_ASSIGNMENT),
+  outcome: DelegationOutcomeV3Schema
+};
+
 const CommonTaskInputShape = {
   repo_id: z.string().min(1).max(200),
   title: SingleLineTextSchema,
-  assignment: boundedText(MAX_ASSIGNMENT),
-  outcome: DelegationOutcomeV3Schema,
   relevant_context: boundedText(MAX_CONTEXT).optional(),
   starting_points: z.array(DelegationRepoPatternV3Schema).max(MAX_STARTING_POINTS).default([]),
   authorization_scope: z.array(DelegationRepoPatternV3Schema).min(1).max(MAX_AUTHORIZATION_PATTERNS),
@@ -244,7 +250,7 @@ const CommonTaskInputShape = {
   hard_constraints: z.array(ShortTextSchema).max(MAX_BOUNDARY_ITEMS).default([]),
   must_preserve: z.array(ShortTextSchema).max(MAX_BOUNDARY_ITEMS).default([]),
   explicit_exclusions: z.array(ShortTextSchema).max(MAX_BOUNDARY_ITEMS).default([]),
-  technical_acceptance_criteria: z.array(TechnicalAcceptanceCriterionInputV3Schema).min(1).max(MAX_TECHNICAL_CRITERIA),
+  technical_acceptance_criteria: z.array(TechnicalAcceptanceCriterionInputV3Schema).max(MAX_TECHNICAL_CRITERIA).default([]),
   validation: DelegationValidationRequestV3Schema.optional(),
   runner: DelegationRunnerV3Schema.default({ mode: "manual" }),
   lineage: DelegationLineageInputV3Schema.optional(),
@@ -253,29 +259,45 @@ const CommonTaskInputShape = {
 
 const CommonTaskShape = {
   ...CommonTaskInputShape,
-  technical_acceptance_criteria: z.array(TechnicalAcceptanceCriterionV3Schema).min(1).max(MAX_TECHNICAL_CRITERIA),
+  technical_acceptance_criteria: z.array(TechnicalAcceptanceCriterionV3Schema).max(MAX_TECHNICAL_CRITERIA),
   lineage: DelegationLineageV3Schema.optional()
 };
 
+const PromptTextV3Schema = boundedText(MAX_PROMPT);
+const PromptTaskInputV3Schema = z.object({
+  ...CommonTaskInputShape,
+  task_kind: z.literal("prompt").optional().default("prompt"),
+  title: SingleLineTextSchema.default("Delegated task"),
+  prompt: PromptTextV3Schema.optional()
+}).strict().superRefine((value, context) => {
+  if (value.prompt === undefined && !value.lineage) {
+    context.addIssue({ code: "custom", path: ["prompt"], message: "A raw prompt is required for a new task." });
+  }
+});
+
 const ProductTaskInputV3Schema = z.object({
   ...CommonTaskInputShape,
+  ...StructuredTaskFrame,
   task_kind: DelegationProductTaskKindV3Schema,
   product_alignment: DelegationProductAlignmentInputV3Schema
 }).strict();
 
 const TechnicalTaskInputV3Schema = z.object({
   ...CommonTaskInputShape,
+  ...StructuredTaskFrame,
   task_kind: z.literal("technical_infrastructure"),
   technical_context: DelegationTechnicalContextV3Schema
 }).strict();
 
 const SecurityTaskInputV3Schema = z.object({
   ...CommonTaskInputShape,
+  ...StructuredTaskFrame,
   task_kind: z.literal("security_or_migration"),
   security_context: DelegationSecurityContextV3Schema
 }).strict();
 
 export const DelegationTaskV3InputSchema = z.discriminatedUnion("task_kind", [
+  PromptTaskInputV3Schema,
   ProductTaskInputV3Schema,
   TechnicalTaskInputV3Schema,
   SecurityTaskInputV3Schema
@@ -283,11 +305,12 @@ export const DelegationTaskV3InputSchema = z.discriminatedUnion("task_kind", [
 
 const DelegationTaskV3ToolShape = {
   repo_id: CommonTaskInputShape.repo_id.describe("Stable approved repository id."),
-  title: CommonTaskInputShape.title.describe("Short task title used for the run id and durable artifacts."),
-  task_kind: DelegationTaskKindV3Schema.describe("Delegation kind; determines required product, technical, or security context."),
-  assignment: CommonTaskInputShape.assignment.describe("Bounded assignment describing what outcome to create, not a file-by-file implementation plan."),
-  outcome: DelegationOutcomeV3Schema.describe("Required beneficiary, current problem, desired outcome, and why-now frame."),
-  product_alignment: DelegationProductAlignmentInputV3Schema.optional().describe("Required only for product_slice and product_correction; references repository product user/jobs and defines PACs."),
+  prompt: PromptTextV3Schema.optional().describe("Original request, preserved verbatim. Supply this with authorization_scope instead of a structured task frame."),
+  title: CommonTaskInputShape.title.optional().describe("Short task title; optional for a raw prompt."),
+  task_kind: DelegationTaskKindV3Schema.optional().describe("Defaults to prompt. Other kinds opt into a structured task with title, assignment, outcome and kind-specific context."),
+  assignment: StructuredTaskFrame.assignment.optional().describe("Assignment for structured tasks only."),
+  outcome: DelegationOutcomeV3Schema.optional().describe("Outcome frame for structured tasks only."),
+  product_alignment: DelegationProductAlignmentInputV3Schema.optional().describe("For structured product tasks only: select repository product user/jobs and optional PACs."),
   technical_context: DelegationTechnicalContextV3Schema.optional().describe("Required only for technical_infrastructure; states the operational enabling value."),
   security_context: DelegationSecurityContextV3Schema.optional().describe("Required only for security_or_migration; states the protected contract and failure risk."),
   relevant_context: CommonTaskInputShape.relevant_context.describe("Optional bounded context that affects the outcome without prescribing the complete implementation."),
@@ -297,7 +320,7 @@ const DelegationTaskV3ToolShape = {
   hard_constraints: CommonTaskInputShape.hard_constraints.describe("Non-negotiable security, integrity, compatibility, migration, or domain constraints."),
   must_preserve: CommonTaskInputShape.must_preserve.describe("Existing behavior, evidence, compatibility, or user value that the implementation must preserve."),
   explicit_exclusions: CommonTaskInputShape.explicit_exclusions.describe("Outcomes or changes explicitly outside this task."),
-  technical_acceptance_criteria: CommonTaskInputShape.technical_acceptance_criteria.describe("Technical acceptance criteria; strings receive deterministic TAC ids."),
+  technical_acceptance_criteria: CommonTaskInputShape.technical_acceptance_criteria.describe("Optional technical criteria; strings receive deterministic TAC ids."),
   validation: CommonTaskInputShape.validation.describe("Optional structured allowlisted repository validation request."),
   runner: CommonTaskInputShape.runner.describe("Durable handoff mode. Manual writes artifacts for external execution; queued writes validated handoff metadata for a separately configured allowlisted runner. Writing the task never starts the runner itself."),
   lineage: CommonTaskInputShape.lineage.describe("Optional corrective or evidence-bound scope-amendment relationship to a terminal Delegation v3 parent. Root product/outcome contracts are inherited and cannot be weakened."),
@@ -315,25 +338,35 @@ export const DelegationTaskV3WriteToolInputSchema = z.object({
     .describe("Short audit reason for writing the task locally.")
 }).strict().superRefine(assertDelegationToolTask);
 
+const PromptTaskV3Schema = z.object({
+  ...CommonTaskShape,
+  task_kind: z.literal("prompt"),
+  prompt: PromptTextV3Schema
+}).strict();
+
 const ProductTaskV3Schema = z.object({
   ...CommonTaskShape,
+  ...StructuredTaskFrame,
   task_kind: DelegationProductTaskKindV3Schema,
   product_alignment: DelegationProductAlignmentV3Schema
 }).strict();
 
 const TechnicalTaskV3Schema = z.object({
   ...CommonTaskShape,
+  ...StructuredTaskFrame,
   task_kind: z.literal("technical_infrastructure"),
   technical_context: DelegationTechnicalContextV3Schema
 }).strict();
 
 const SecurityTaskV3Schema = z.object({
   ...CommonTaskShape,
+  ...StructuredTaskFrame,
   task_kind: z.literal("security_or_migration"),
   security_context: DelegationSecurityContextV3Schema
 }).strict();
 
 export const DelegationTaskV3Schema = z.discriminatedUnion("task_kind", [
+  PromptTaskV3Schema,
   ProductTaskV3Schema,
   TechnicalTaskV3Schema,
   SecurityTaskV3Schema
@@ -362,7 +395,7 @@ export const DelegationAuditV3Schema = z.object({
   warnings: z.array(z.string().min(1).max(160)).max(50)
 }).strict();
 
-export const DelegationPathStateV3Schema = z.object({
+const DelegationPathStateV3Schema = z.object({
   path: DelegationRepoPathV3Schema,
   exists: z.boolean(),
   kind: z.enum(["file", "symlink", "missing", "other"]),
@@ -372,7 +405,7 @@ export const DelegationPathStateV3Schema = z.object({
   executable: z.boolean().optional()
 }).strict();
 
-export const DelegationBaselineV3Schema = z.object({
+const DelegationBaselineV3Schema = z.object({
   head_sha: z.string().regex(/^[a-f0-9]{40}$/),
   worktree_fingerprint: z.string().min(1).max(128),
   initial_changed_paths: z.array(DelegationRepoPathV3Schema).max(10_000),
@@ -388,6 +421,7 @@ export const DelegationRunManifestV3Schema = z.object({
   task: DelegationTaskV3Schema,
   prompt_path: DelegationRepoPathV3Schema,
   result_json_path: DelegationRepoPathV3Schema,
+  result_mode: z.literal("runner_observed").optional(),
   manifest_path: DelegationRepoPathV3Schema,
   product_binding: DelegationProductBindingV3Schema,
   review_requirement: DelegationReviewRequirementV3Schema,
@@ -418,7 +452,13 @@ export const DelegationRunManifestV3Schema = z.object({
   if (!sameArray(value.task.forbidden_paths, value.authorization.caller_forbidden_paths)) {
     context.addIssue({ code: "custom", path: ["authorization", "caller_forbidden_paths"], message: "Manifest forbidden paths must match the normalized task." });
   }
-  if (value.task.runner.requested_runner === "pi_rpc") {
+  if (value.task_kind === "prompt" && value.task.runner.mode === "queued" && !value.result_mode) {
+    context.addIssue({ code: "custom", path: ["result_mode"], message: "Queued raw prompts always use runner observations." });
+  }
+  if (value.result_mode && value.task.runner.mode !== "queued") {
+    context.addIssue({ code: "custom", path: ["result_mode"], message: "Observed results require a queued run." });
+  }
+  if (value.result_mode || value.task.runner.requested_runner === "pi_rpc") {
     const { initial_changed_paths: paths, initial_path_states: states } = value.baseline;
     const remaining = new Set(paths);
     if (states?.length !== paths.length
@@ -426,7 +466,7 @@ export const DelegationRunManifestV3Schema = z.object({
       context.addIssue({
         code: "custom",
         path: ["baseline", "initial_path_states"],
-        message: "Pi manifests require an indexed snapshot of every initially changed path."
+        message: "Observed runs and Pi manifests require an indexed snapshot of every initially changed path."
       });
     }
   }
@@ -450,27 +490,27 @@ export const DelegationRunManifestV3Schema = z.object({
     if (value.product_binding.snapshot.primary_user.id !== value.task.product_alignment.primary_user_id) {
       context.addIssue({ code: "custom", path: ["product_binding", "snapshot", "primary_user"], message: "Product snapshot user does not match task alignment." });
     }
-    if (!sameSet(value.product_binding.snapshot.jobs_to_be_done.map(({ id }) => id), value.task.product_alignment.job_ids)) {
+    if (!sameStringSet(value.product_binding.snapshot.jobs_to_be_done.map(({ id }) => id), value.task.product_alignment.job_ids)) {
       context.addIssue({ code: "custom", path: ["product_binding", "snapshot", "jobs_to_be_done"], message: "Product snapshot jobs do not match task alignment." });
     }
   }
 });
 
-export const DelegationCriterionResultStatusV3Schema = z.enum(["passed", "failed", "unverified"]);
+const DelegationCriterionResultStatusV3Schema = z.enum(["passed", "failed", "unverified"]);
 
-export const ProductAcceptanceResultV3Schema = z.object({
+const ProductAcceptanceResultV3Schema = z.object({
   id: ProductCriterionIdSchema,
   status: DelegationCriterionResultStatusV3Schema,
   evidence: EvidenceTextSchema
 }).strict();
 
-export const TechnicalAcceptanceResultV3Schema = z.object({
+const TechnicalAcceptanceResultV3Schema = z.object({
   id: TechnicalCriterionIdSchema,
   status: DelegationCriterionResultStatusV3Schema,
   evidence: EvidenceTextSchema
 }).strict();
 
-export const DelegationConnectedChangeCategoryV3Schema = z.enum([
+const DelegationConnectedChangeCategoryV3Schema = z.enum([
   "primary_implementation",
   "generated_contracts",
   "tests",
@@ -479,15 +519,15 @@ export const DelegationConnectedChangeCategoryV3Schema = z.enum([
   "other"
 ]);
 
-export const DelegationConnectedChangeV3Schema = z.union([
+const DelegationConnectedChangeV3Schema = z.union([
   z.object({
     path: DelegationRepoPathV3Schema,
-    reason: ShortTextSchema
+    reason: ShortTextSchema.or(z.literal("")).default("")
   }).strict(),
   z.object({
     paths: z.array(DelegationRepoPathV3Schema).min(1).max(MAX_RESULT_ITEMS),
     category: DelegationConnectedChangeCategoryV3Schema,
-    reason: ShortTextSchema
+    reason: ShortTextSchema.or(z.literal("")).default("")
   }).strict()
 ]);
 
@@ -499,11 +539,11 @@ export const DelegationResultV3Schema = z.object({
   // Result size is enforced as bytes when reading the artifact.
   summary: NonBlankTextSchema,
   changed_files: z.array(DelegationRepoPathV3Schema).max(MAX_RESULT_ITEMS),
-  connected_changes: z.array(DelegationConnectedChangeV3Schema).max(MAX_RESULT_ITEMS),
+  connected_changes: z.array(DelegationConnectedChangeV3Schema).max(MAX_RESULT_ITEMS).default([]),
   commands_run: z.array(ShortTextSchema).max(MAX_RESULT_ITEMS),
   tests: z.array(ShortTextSchema).max(MAX_RESULT_ITEMS),
-  product_acceptance_criteria: z.array(ProductAcceptanceResultV3Schema).max(MAX_PRODUCT_CRITERIA),
-  technical_acceptance_criteria: z.array(TechnicalAcceptanceResultV3Schema).max(MAX_TECHNICAL_CRITERIA),
+  product_acceptance_criteria: z.array(ProductAcceptanceResultV3Schema).max(MAX_PRODUCT_CRITERIA).default([]),
+  technical_acceptance_criteria: z.array(TechnicalAcceptanceResultV3Schema).max(MAX_TECHNICAL_CRITERIA).default([]),
   scope_extension_required: z.array(z.object({
     path_or_area: DelegationRepoPatternV3Schema,
     reason: ShortTextSchema,
@@ -521,9 +561,6 @@ export const DelegationResultV3Schema = z.object({
   const changed = new Set(value.changed_files);
   if (connectedPaths.some((path) => !changed.has(path))) {
     context.addIssue({ code: "custom", path: ["connected_changes"], message: "Connected changes must refer to reported changed_files." });
-  }
-  if (connectedPaths.length !== value.changed_files.length || value.changed_files.some((path) => !connectedPaths.includes(path))) {
-    context.addIssue({ code: "custom", path: ["connected_changes"], message: "Connected-change entries must cover every changed file exactly once." });
   }
   if (value.status === "completed" && (value.blockers.length > 0 || value.scope_extension_required.length > 0)) {
     context.addIssue({ code: "custom", path: ["status"], message: "Completed results cannot contain blockers or scope-extension requirements." });
@@ -566,11 +603,11 @@ export const DelegationWriteResultV3Schema = z.object({
   }).strict().optional()
 }).strict().superRefine(assertDelegationOutputAlignment);
 
-function assertDelegationToolTask(value: unknown, context: z.RefinementCtx): void {
-  const taskValue = typeof value === "object" && value !== null && !Array.isArray(value)
-    ? Object.fromEntries(Object.entries(value).filter(([key]) => key !== "dry_run" && key !== "reason"))
-    : value;
-  const parsed = DelegationTaskV3InputSchema.safeParse(taskValue);
+function assertDelegationToolTask(value: Record<string, unknown>, context: z.RefinementCtx): void {
+  const task = { ...value };
+  delete task.dry_run;
+  delete task.reason;
+  const parsed = DelegationTaskV3InputSchema.safeParse(task);
   if (parsed.success) return;
   for (const issue of parsed.error.issues) {
     context.addIssue({
@@ -611,7 +648,6 @@ function assertDelegationOutputAlignment(
   }
 }
 
-export type DelegationTaskKindV3 = z.infer<typeof DelegationTaskKindV3Schema>;
 export type DelegationTaskV3Input = z.input<typeof DelegationTaskV3InputSchema>;
 export type DelegationTaskV3ToolInput = z.input<typeof DelegationTaskV3ToolInputSchema>;
 export type DelegationTaskV3ToolOutput = z.output<typeof DelegationTaskV3ToolInputSchema>;
@@ -622,9 +658,14 @@ export type DelegationTaskV3 = z.infer<typeof DelegationTaskV3Schema>;
 export type DelegationRunManifestV3 = z.infer<typeof DelegationRunManifestV3Schema>;
 export type DelegationResultV3 = z.infer<typeof DelegationResultV3Schema>;
 export type DelegationProductBindingV3 = z.infer<typeof DelegationProductBindingV3Schema>;
-export type DelegationReviewRequirementV3 = z.infer<typeof DelegationReviewRequirementV3Schema>;
 
-function assertTaskCollectionsUnique(value: z.infer<typeof ProductTaskInputV3Schema> | z.infer<typeof TechnicalTaskInputV3Schema> | z.infer<typeof SecurityTaskInputV3Schema> | z.infer<typeof ProductTaskV3Schema> | z.infer<typeof TechnicalTaskV3Schema> | z.infer<typeof SecurityTaskV3Schema>, context: z.RefinementCtx): void {
+type TaskCollections =
+  | z.infer<typeof PromptTaskInputV3Schema | typeof PromptTaskV3Schema>
+  | z.infer<typeof ProductTaskInputV3Schema | typeof ProductTaskV3Schema>
+  | z.infer<typeof TechnicalTaskInputV3Schema | typeof TechnicalTaskV3Schema>
+  | z.infer<typeof SecurityTaskInputV3Schema | typeof SecurityTaskV3Schema>;
+
+function assertTaskCollectionsUnique(value: TaskCollections, context: z.RefinementCtx): void {
   if (value.run_id !== undefined && value.runner.resume_from_run_id === value.run_id) {
     context.addIssue({ code: "custom", path: ["runner", "resume_from_run_id"], message: "A run cannot continue itself." });
   }
@@ -634,9 +675,6 @@ function assertTaskCollectionsUnique(value: z.infer<typeof ProductTaskInputV3Sch
   assertUniqueStrings(value.hard_constraints, context, ["hard_constraints"]);
   assertUniqueStrings(value.must_preserve, context, ["must_preserve"]);
   assertUniqueStrings(value.explicit_exclusions, context, ["explicit_exclusions"]);
-  if ("lineage" in value && value.lineage?.kind === "scope_amendment") {
-    assertUniqueStrings(value.lineage.authorization_additions, context, ["lineage", "authorization_additions"]);
-  }
   const technicalIds = value.technical_acceptance_criteria.flatMap((entry) => typeof entry === "string" || !entry.id ? [] : [entry.id]);
   assertUniqueStrings(technicalIds, context, ["technical_acceptance_criteria"]);
   if ("product_alignment" in value) {
@@ -655,8 +693,4 @@ function assertUniqueStrings(values: readonly string[], context: z.RefinementCtx
 
 function sameArray(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
-}
-
-function sameSet(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((value) => right.includes(value));
 }

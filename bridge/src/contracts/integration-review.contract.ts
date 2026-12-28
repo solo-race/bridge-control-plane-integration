@@ -1,14 +1,15 @@
 import { z } from "zod";
 import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
 import { RepoInputSchema } from "./repo.contract.js";
+import { ValidationIdSchema } from "./validation.contract.js";
 
 const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
 const HeadSchema = z.string().regex(/^[a-f0-9]{40}$/);
-export const IntegrationReviewIdSchema = z.string().regex(/^integration-[A-Za-z0-9-]{1,160}$/);
+const IntegrationReviewIdSchema = z.string().regex(/^integration-[A-Za-z0-9-]{1,160}$/);
 
 export const IntegrationReviewWriteInputSchema = RepoInputSchema.extend({
   run_ids: z.array(AgentRunnerRunIdSchema).min(2).max(20),
-  validation_id: z.string().regex(/^validation-[A-Za-z0-9-]{1,160}$/),
+  validation_id: ValidationIdSchema,
   expected_head_sha: HeadSchema,
   commit_message: z.string().min(1).max(500),
   dry_run: z.boolean().optional(),

@@ -32,7 +32,7 @@ function commonInput(repoId: string) {
 export function productTaskInput(
   kind: "product_slice" | "product_correction" = "product_slice",
   repoId = "fixture"
-): DelegationTaskV3Input {
+): Extract<DelegationTaskV3Input, { product_alignment: unknown }> {
   return {
     ...commonInput(repoId),
     task_kind: kind,

@@ -1,4 +1,5 @@
 import type { SymbolCall, SymbolContextInput, SymbolContextResult, SymbolDefinition } from "../contracts/symbol-context.contract.js";
+import { isTestPath } from "./file-classifier.js";
 import { PathSandbox, validateRepoPath } from "./path-sandbox.js";
 import { SymbolIndexService } from "./symbol-index-service.js";
 
@@ -102,10 +103,6 @@ function affectedTestsFor(definitions: SymbolDefinition[], references: Array<{ s
   const paths = references.filter((reference) => ids.has(reference.symbol_id) && isTestPath(reference.path)).map((reference) => reference.path);
   for (const definition of definitions) if (isTestPath(definition.path)) paths.push(definition.path);
   return [...new Set(paths)].sort();
-}
-
-function isTestPath(path: string): boolean {
-  return /(^|\/)(__tests__|tests?|spec)(\/|$)|\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(path);
 }
 
 function confidenceFor(seedCount: number, ambiguousCount: number, truncated: boolean): "high" | "medium" | "low" {

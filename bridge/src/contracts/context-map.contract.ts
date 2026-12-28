@@ -20,7 +20,7 @@ export const ContextMapImportEdgeSchema = z.object({
   unresolved: z.boolean().optional()
 });
 
-export const ContextMapReverseDependentSchema = z.object({
+const ContextMapReverseDependentSchema = z.object({
   path: z.string(),
   dependents: z.array(z.string())
 });

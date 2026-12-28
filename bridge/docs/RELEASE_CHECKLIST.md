@@ -45,11 +45,14 @@ Review any full-audit development advisory against
 - Confirm the secret scan reports no credentials, private keys, tokens, or
   sensitive personal information.
 - Confirm the server still binds locally by default.
-- Confirm mutating tools remain opt-in and path-scoped.
+- Confirm file mutations remain opt-in and path-scoped.
 - Confirm validation still uses approved profiles rather than arbitrary
   commands.
-- Confirm no tool can push, merge, deploy, reset, stash, rewrite history, or
-  execute arbitrary shell commands.
+- Verify ship-only [Git sync](TOOL_SURFACE.md#sync-git) against local bare
+  remotes: pull defaults to `--no-ff` and stops on conflicts; push targets
+  one designated branch and only forces with an explicitly requested lease.
+- Confirm no tool can automatically push, deploy, reset, stash, or execute
+  arbitrary shell commands.
 
 ## Documentation
 

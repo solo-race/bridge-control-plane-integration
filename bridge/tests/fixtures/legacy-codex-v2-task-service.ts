@@ -1,15 +1,15 @@
+import { sha256 } from "../../src/runtime/sha256.js";
 import { CodexTaskInputSchema, CodexTaskWriteInputSchema, type CodexTask, type CodexTaskInput, type CodexTaskResult, type CodexTaskWrite, type CodexTaskWriteInput, type CodexTaskWriteResult } from "../../src/contracts/codex-task.contract.js";
 import { FileWriter } from "../../src/services/file-writer.js";
 import { GitService } from "../../src/services/git-service.js";
+import { globCovers } from "../../src/services/glob-service.js";
 import { PathSandbox } from "../../src/services/path-sandbox.js";
 import { codexRunPaths, createCodexRunId } from "../../src/services/codex-run-paths.js";
 import {
   baselineSha256,
   bindPromptToBaseline,
   effectiveForbiddenPatterns,
-  isCodexRunArtifact,
   numberedAcceptanceCriteria,
-  sha256Text,
   type CodexBaseline
 } from "../../src/services/codex-task-policy.js";
 import { renderCodexPrompt } from "../../src/legacy/codex-v2/renderer.js";
@@ -60,7 +60,7 @@ export class LegacyCodexV2TaskFixture {
       result_path: paths.resultPath,
       result_json_path: paths.resultJsonPath,
       manifest_path: paths.manifestPath,
-      prompt_sha256: sha256Text(promptMarkdown),
+      prompt_sha256: sha256(promptMarkdown),
       prompt_byte_count: Buffer.byteLength(promptMarkdown, "utf8"),
       prompt_markdown: promptMarkdown,
       codex_user_prompt: `Implement ${paths.promptPath}`,
@@ -105,12 +105,12 @@ export class LegacyCodexV2TaskFixture {
   ): Promise<CodexTaskWriteResult> {
     const basePrepared = this.prepareTask(input, lineage);
     const dryRun = input.dry_run ?? false;
-    const baseline = await this.captureBaseline(basePrepared.run_id);
+    const baseline = await this.captureBaseline();
     const promptMarkdown = bindPromptToBaseline(basePrepared.prompt_markdown, baseline);
     const prepared: CodexTaskResult = {
       ...basePrepared,
       prompt_markdown: promptMarkdown,
-      prompt_sha256: sha256Text(promptMarkdown),
+      prompt_sha256: sha256(promptMarkdown),
       prompt_byte_count: Buffer.byteLength(promptMarkdown, "utf8")
     };
     const manifest = renderCodexManifest(input, prepared, baseline, lineage);
@@ -154,7 +154,7 @@ export class LegacyCodexV2TaskFixture {
     };
   }
 
-  private async captureBaseline(runId: string) {
+  private async captureBaseline() {
     const [status, worktreeFingerprint] = await Promise.all([
       this.git.status(),
       this.git.worktreeFingerprint()
@@ -162,7 +162,7 @@ export class LegacyCodexV2TaskFixture {
     const initialChangedPaths = status.files
       .flatMap((file) => [file.original_path, file.path])
       .filter((path): path is string => typeof path === "string")
-      .filter((path) => !isCodexRunArtifact(path, runId) && !path.startsWith(".chatgpt/"));
+      .filter((path) => !path.startsWith(".chatgpt/"));
     return {
       head_sha: status.head_sha,
       worktree_fingerprint: worktreeFingerprint,
@@ -199,19 +199,10 @@ function assertCorrectiveScope(
   parent: CodexRunManifestV2,
   allowedPaths: readonly string[]
 ): void {
-  const invalidAllowed = allowedPaths.filter((child) => !parent.allowed_paths.some((parentPattern) => patternCovers(parentPattern, child)));
+  const invalidAllowed = allowedPaths.filter((child) => !parent.allowed_paths.some((parentPattern) => globCovers(parentPattern, child)));
   if (invalidAllowed.length > 0) {
     throw lineageError("Corrective child scope must preserve or narrow the parent allowed paths.", { paths: invalidAllowed });
   }
-}
-
-function patternCovers(parentPattern: string, childPattern: string): boolean {
-  if (parentPattern === childPattern) return true;
-  if (parentPattern.endsWith("/**")) {
-    const prefix = parentPattern.slice(0, -3).replace(/\/$/, "");
-    return childPattern.startsWith(`${prefix}/`);
-  }
-  return false;
 }
 
 function lineageError(message: string, diagnostics: Record<string, unknown> = {}): RepoReaderError {
@@ -252,5 +243,3 @@ export function renderCodexManifest(
     created_at: prepared.run_id.match(/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z/)?.[0] ?? null
   }, null, 2)}\n`;
 }
-
-export { codexRunPaths } from "../../src/services/codex-run-paths.js";

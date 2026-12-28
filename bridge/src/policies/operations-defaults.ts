@@ -1,3 +1,5 @@
+import { AGENT_RUNNER_RUNS_DIR } from "./delegation-control-artifacts.js";
+
 export const DEFAULT_OPERATIONS_POLICY = {
   enabled: false,
   git_stage_enabled: false,
@@ -12,7 +14,7 @@ export const DEFAULT_OPERATIONS_POLICY = {
     ".chatgpt/backups/**",
     ".chatgpt/audits/**",
     ".chatgpt/backlog/**",
-    ".chatgpt/codex-runs/**",
+    `${AGENT_RUNNER_RUNS_DIR}/**`,
     "coverage/**",
     "dist/**",
     "test-results/**"
@@ -20,3 +22,11 @@ export const DEFAULT_OPERATIONS_POLICY = {
 };
 
 export const SHIP_VALIDATION_TEST_PATH_GLOBS = ["tests/**", "**/*.test.ts", "**/*.spec.ts"];
+
+// The CLI persists capabilities, not a mode name. Validation can be opted out of independently.
+export function hasShipOperations(operations?: Partial<Record<
+  "enabled" | "git_stage_enabled" | "git_commit_enabled" | "cleanup_enabled", unknown
+>>): boolean {
+  return operations?.enabled === true && operations.git_stage_enabled === true
+    && operations.git_commit_enabled === true && operations.cleanup_enabled === true;
+}

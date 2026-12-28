@@ -6,15 +6,17 @@ import {
   type CodexReviewInput,
   type CodexReviewResult
 } from "../contracts/codex-task.contract.js";
+import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
+import { MAX_HANDOFF_BYTES } from "../delegation/artifact-contracts.js";
+import { readObservedTerminal, receiptMatches } from "./runner-receipt.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { readFilePrefix } from "./bounded-read.js";
 import {
-  correlateCodexAcceptance,
+  correlateReviewAcceptance,
   correlateCodexReviewPaths,
-  correlateProductAcceptance,
-  correlateTechnicalAcceptance,
+  emptyScopeEvidence,
   readReviewPathStates
 } from "./codex-review-evidence.js";
 import { applyCodexReviewReadiness, evaluateCodexTechnicalReadiness } from "./codex-review-readiness.js";
@@ -26,27 +28,16 @@ import { evaluateCodexRunIntegrity } from "./codex-run-integrity.js";
 import type { GitReviewService } from "./git-review-service.js";
 import { PathSandbox } from "./path-sandbox.js";
 import { SecretScanner } from "./secret-scanner.js";
+import { readUserAcceptance } from "./user-acceptance.js";
 import { codexRunPaths } from "./codex-run-paths.js";
 import { reviewLoopContext } from "./codex-lineage-service.js";
 import { GitService } from "./git-service.js";
+import { readDelegationHeadEvidence } from "./delegation-v3-commits.js";
 import { buildCodexReviewState, inspectCodexReviewAttestation } from "./codex-review-state.js";
 import {
   buildDelegationV3ProductEvidence,
   deriveCodexProductReview
 } from "./delegation-v3-product-evidence.js";
-
-const EMPTY_SCOPE: CodexReviewResult["scope_evidence"] = {
-  newly_observed_paths: [],
-  pre_existing_paths: [],
-  attributed_paths: [],
-  dirty_baseline_attributed_paths: [],
-  unattributed_paths: [],
-  out_of_scope_paths: [],
-  forbidden_paths: [],
-  claimed_but_not_observed: [],
-  observed_but_unreported: [],
-  attribution_ambiguous_paths: []
-};
 
 const EMPTY_RESULT: CodexParsedResult = {
   status: "unknown",
@@ -75,26 +66,43 @@ export class CodexResultService {
     const paths = codexRunPaths(input.run_id);
     const warnings: string[] = [];
     const manifest = await this.readManifest(paths.manifestPath, input.repo_id, input.run_id, paths, warnings);
-    const prompt = await this.readOptionalText(paths.promptPath, false);
+    const prompt = await this.readOptionalText(paths.promptPath, false, MAX_HANDOFF_BYTES);
     const integrityResult = evaluateCodexRunIntegrity(manifest, prompt, paths);
     const integrity = integrityResult.integrity;
     warnings.push(...integrityResult.warnings);
 
-    const structuredText = await this.readOptionalText(paths.resultJsonPath);
+    const observed = manifest?.schema_version === 3 && manifest.result_mode === "runner_observed";
+    const terminal = observed && this.root ? await readObservedTerminal(this.root, manifest) : undefined;
+    const outcomes = async (state: CodexReviewResult["review_state"]) => {
+      if (!observed || !this.root) return {};
+      return { outcomes: {
+        execution: terminal?.execution?.outcome ?? "unknown" as const,
+        tests: terminal?.execution?.tests ?? "not_observed" as const,
+        user_acceptance: await readUserAcceptance(this.root, input.repo_id, input.run_id, state),
+        runner_commit_allowed: terminal?.commit.allowed ?? false
+      } };
+    };
+    const rawResult = observed && this.root
+      ? await readSafeRunArtifact(this.root, paths.resultJsonPath, DEFAULT_LIMITS.max_bytes_per_file)
+      : await this.readOptionalText(paths.resultJsonPath, false);
+    const unbound = observed && rawResult !== undefined && !receiptMatches(terminal, rawResult);
+    if (unbound) warnings.push("RUNNER_RECEIPT_MISMATCH");
+    const structuredText = rawResult === undefined || unbound ? undefined : this.secretScanner.redact(rawResult);
     const legacyText = structuredText === undefined && manifest?.schema_version !== 3
       ? await this.readOptionalText(paths.resultPath)
       : undefined;
-    if (structuredText === undefined && manifest?.schema_version === 3) {
+    if (!observed && structuredText === undefined && manifest?.schema_version === 3) {
       if (await this.readOptionalText(paths.resultPath) !== undefined) warnings.push("DELEGATION_V3_RESULT_JSON_REQUIRED");
     }
     if (structuredText === undefined && legacyText === undefined) {
       const reviewLoop = await reviewLoopContext(this.root, this.sandbox, input.repo_id, manifest);
-      const acceptanceEvidence = correlateCodexAcceptance(manifest, EMPTY_RESULT);
-      const technicalAcceptanceEvidence = correlateTechnicalAcceptance(manifest, EMPTY_RESULT);
-      const productAcceptanceEvidence = correlateProductAcceptance(manifest, EMPTY_RESULT);
+      const emptyScope = emptyScopeEvidence();
+      const { acceptanceEvidence, technicalAcceptanceEvidence, productAcceptanceEvidence } =
+        correlateReviewAcceptance(manifest, EMPTY_RESULT);
       const technicalReadiness = evaluateCodexTechnicalReadiness({
         integrity,
-        scope: EMPTY_SCOPE,
+        baselineVerified: false,
+        scope: emptyScope,
         technicalAcceptance: technicalAcceptanceEvidence,
         status: undefined,
         resultFound: false,
@@ -105,7 +113,7 @@ export class CodexResultService {
       const productEvidence = buildDelegationV3ProductEvidence({
         manifest,
         integrity,
-        scope: EMPTY_SCOPE
+        scope: emptyScope
       });
       const reviewState = buildCodexReviewState({
         manifest: manifest?.schema_version === 3 ? manifest : undefined,
@@ -114,7 +122,7 @@ export class CodexResultService {
         technicalReadiness,
         productReview,
         productEvidence,
-        scopeEvidence: EMPTY_SCOPE,
+        scopeEvidence: emptyScope,
         technicalAcceptance: technicalAcceptanceEvidence,
         productAcceptance: productAcceptanceEvidence
       });
@@ -134,8 +142,9 @@ export class CodexResultService {
         ...(manifest?.schema_version === 3 ? {} : { legacy_result_path: paths.resultPath }),
         result_json_path: paths.resultJsonPath,
         result_found: false,
+        ...await outcomes(reviewState),
         integrity,
-        scope_evidence: EMPTY_SCOPE,
+        scope_evidence: emptyScope,
         acceptance_evidence: acceptanceEvidence,
         technical_acceptance_evidence: technicalAcceptanceEvidence,
         product_acceptance_evidence: productAcceptanceEvidence,
@@ -146,8 +155,12 @@ export class CodexResultService {
         review_attestation: reviewAttestation,
         review_loop: reviewLoop.metadata,
         next_steps: [
-          manifest?.schema_version === 3
-            ? "Strict RESULT.json is missing, so technical readiness is incomplete. Complete the result contract and call repo_codex_review again."
+          observed
+            ? "No bound runner receipt is available. Check repo_agent_runs for execution evidence; do not ask the agent to write JSON."
+            : manifest?.schema_version === 3 && manifest.task.runner.mode === "manual"
+            ? "This is a manual handoff. Review the agent's response and Git diff directly, or queue a new run for automatic execution evidence."
+            : manifest?.schema_version === 3
+            ? "This historical task requires a valid RESULT.json before technical review."
             : "Paste Codex output into ChatGPT, or rerun Codex with the prompt completion contract.",
           productReview.requirement === "required"
             ? "Product review remains pending and cannot be completed from agent claims alone."
@@ -191,13 +204,24 @@ export class CodexResultService {
       ...(modernBinding ? { paths: codexResult.changed_files } : {}),
       ...(input.max_files ? { max_files: input.max_files } : {})
     });
+    let committedPaths: string[] | undefined;
+    let baselineVerified = false;
     if (manifest?.schema_version === 2 || manifest?.schema_version === 3) {
       integrity.head_matches_baseline = gitReview.head_sha === manifest.baseline.head_sha;
-      if (!integrity.head_matches_baseline) warnings.push("CODEX_BASELINE_HEAD_MISMATCH");
+      if (manifest.schema_version === 3 && this.root && git) {
+        if (status?.head_sha === gitReview.head_sha) {
+          committedPaths = (await readDelegationHeadEvidence(this.root, git, manifest, gitReview.head_sha))?.committedPaths;
+        }
+        baselineVerified = committedPaths !== undefined;
+      } else {
+        baselineVerified = integrity.head_matches_baseline;
+      }
+      if (!baselineVerified) warnings.push("CODEX_BASELINE_HEAD_MISMATCH");
     }
-    const currentPaths = status
-      ? status.files.flatMap((entry) => [entry.original_path, entry.path]).filter((path): path is string => Boolean(path))
-      : gitReview.changed_paths.flatMap((entry) => [entry.original_path, entry.path]).filter((path): path is string => Boolean(path));
+    const currentPaths = (status?.files ?? gitReview.changed_paths)
+      .flatMap((entry) => [entry.original_path, entry.path])
+      .filter((path): path is string => Boolean(path))
+      .concat(committedPaths ?? []);
     const currentPathStates = git
       ? await readReviewPathStates(git, manifest, currentPaths, codexResult.changed_files)
       : undefined;
@@ -205,18 +229,20 @@ export class CodexResultService {
       runId: input.run_id,
       manifest,
       currentPaths,
+      committedPaths,
       claimedPaths: codexResult.changed_files,
+      reviewingCompletedReceipt: terminal?.status === "completed",
       currentPathStates
     });
-    const acceptanceEvidence = correlateCodexAcceptance(manifest, codexResult);
-    const technicalAcceptanceEvidence = correlateTechnicalAcceptance(manifest, codexResult);
-    const productAcceptanceEvidence = correlateProductAcceptance(manifest, codexResult);
+    const { acceptanceEvidence, technicalAcceptanceEvidence, productAcceptanceEvidence } =
+      correlateReviewAcceptance(manifest, codexResult);
     const readiness = applyCodexReviewReadiness({
       integrity,
+      baselineVerified,
       scope: scopeEvidence,
       acceptance: acceptanceEvidence,
       technicalAcceptance: technicalAcceptanceEvidence,
-      status: codexResult.status,
+      status: observed && terminal?.status !== "completed" ? "blocked" : codexResult.status,
       resultFound: true,
       connectedChangesComplete: connectedChangesAreComplete(manifest, delegationResultV3),
       manifest,
@@ -232,13 +258,13 @@ export class CodexResultService {
     });
     const worktreeFingerprint = git
       ? modernBinding
-        ? await git.contentFingerprint(scopeEvidence.attributed_paths, manifest.task.runner.requested_runner === "pi_rpc")
-        : await git.reviewStateFingerprint()
+        ? await git.contentFingerprint(scopeEvidence.attributed_paths, observed ? "review" : manifest.task.runner.requested_runner === "pi_rpc")
+        : await git.worktreeFingerprint(status?.files)
       : undefined;
     const reviewState = buildCodexReviewState({
       manifest: manifest?.schema_version === 3 ? manifest : undefined,
       promptText: prompt,
-      resultText: structuredText,
+      resultText: rawResult,
       resultFound: true,
       gitReview,
       technicalReadiness: readiness.technicalReadiness,
@@ -271,7 +297,7 @@ export class CodexResultService {
       this.sandbox,
       input.repo_id,
       manifest,
-      delegationResultV3,
+      { result: delegationResultV3, baselineVerified, scope: scopeEvidence },
       reviewAttestation.status === "valid" && reviewAttestation.verdict === "failed"
         ? {
             rationale: reviewAttestation.rationale ?? "Product review failed.",
@@ -305,6 +331,7 @@ export class CodexResultService {
       result_json_path: paths.resultJsonPath,
       result_source: resultSource,
       result_found: true,
+      ...await outcomes(reviewState),
       integrity,
       scope_evidence: scopeEvidence,
       acceptance_evidence: acceptanceEvidence,
@@ -320,7 +347,10 @@ export class CodexResultService {
       git_review: { ...safeGitReview, next_tool_payloads: {} },
       next_tool_payloads: nextToolPayloads,
       next_steps: suppressHappyPath ? [
-        `Technical readiness is ${technicalReadiness.status}; inspect its deterministic checks together with scope, TAC, and Git evidence.`,
+        `Technical readiness is ${technicalReadiness.status}; inspect its deterministic checks together with scope, tests and Git evidence.`,
+        ...(observed && manifest.task.technical_acceptance_criteria.length
+          ? ["Review the optional technical criteria in the prompt against the actual changes. They are not automatically verified."]
+          : []),
         reviewAttestation.status === "valid"
           ? `State-bound review attestation is valid with verdict ${reviewAttestation.verdict}; run repo_ship_review with the provided payload for final gate, semantic, validation, and Git readiness.`
           : productReview.requirement === "required"
@@ -331,7 +361,7 @@ export class CodexResultService {
         ...(reviewLoop.next_task_payload
           ? [`A bounded ${reviewLoop.metadata.next_child_kind} child payload is available in next_tool_payloads.repo_write_codex_task.`]
           : []),
-        "Direct stage and commit payloads remain suppressed here; the shared gate is enforced through repo_ship_review and every Git mutation path."
+        "Direct stage and commit payloads remain suppressed here; the shared gate is enforced through repo_ship_review and every stage and commit path."
       ] : [
         "Technical readiness passed for this historical technical review.",
         "Product review is unavailable for legacy runs.",
@@ -348,7 +378,7 @@ export class CodexResultService {
     expectedPaths: ReturnType<typeof codexRunPaths>,
     warnings: string[]
   ): Promise<CodexRunManifest | undefined> {
-    const text = await this.readOptionalText(manifestPath, false);
+    const text = await this.readOptionalText(manifestPath, false, MAX_HANDOFF_BYTES);
     if (text === undefined) {
       warnings.push("CODEX_MANIFEST_MISSING_LEGACY_REVIEW");
       return undefined;
@@ -377,13 +407,13 @@ export class CodexResultService {
     return manifest;
   }
 
-  private async readOptionalText(repoPath: string, redact = true): Promise<string | undefined> {
+  private async readOptionalText(repoPath: string, redact = true, maxBytes: number = DEFAULT_LIMITS.max_bytes_per_file): Promise<string | undefined> {
     try {
       const resolved = await this.sandbox.resolve(repoPath);
       if (!resolved.stat.isFile()) {
         throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Not a regular file: ${resolved.repoPath}`);
       }
-      const { buffer, truncated } = await readFilePrefix(resolved.absolutePath, DEFAULT_LIMITS.max_bytes_per_file);
+      const { buffer, truncated } = await readFilePrefix(resolved.absolutePath, maxBytes);
       if (truncated) throw new RepoReaderError("SIZE_LIMIT_EXCEEDED", `File exceeds max_bytes: ${resolved.repoPath}`);
       const text = decodeSafeText(buffer, resolved.repoPath);
       return redact ? this.secretScanner.redact(text) : text;
@@ -399,7 +429,7 @@ function connectedChangesAreComplete(
   result: DelegationResultV3 | undefined
 ): boolean {
   if (manifest?.schema_version !== 3) return true;
-  if (!result) return false;
+  if (!result?.connected_changes.length) return false;
   const changed = [...result.changed_files].sort();
   const connected = delegationConnectedChangePaths(result).sort();
   return changed.length === connected.length

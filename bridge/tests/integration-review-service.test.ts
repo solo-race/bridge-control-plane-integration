@@ -108,6 +108,18 @@ describe("IntegrationReviewService", () => {
     await expect(createIntegration(fixture)).rejects.toMatchObject({ code: "DELEGATION_REVIEW_GATE_BLOCKED" });
   }, 30_000);
 
+  test("integration requires well-formed validation evidence for the selected repository", async () => {
+    const fixture = await preparedFixture();
+    const path = join(fixture.root, ".chatgpt", "validation", VALIDATION_ID, "result.json");
+    const validation = JSON.parse(await readFile(path, "utf8"));
+    for (const text of ["{", "null", JSON.stringify({ ...validation, repo_id: "other" }), JSON.stringify({ ...validation, focused: "no" })]) {
+      await writeFile(path, text);
+      await expect(createIntegration(fixture)).rejects.toMatchObject({
+        code: "DELEGATION_REVIEW_GATE_BLOCKED", message: expect.stringMatching(/validation/)
+      });
+    }
+  }, 30_000);
+
   test("a byte change after integration review makes the pathset stale", async () => {
     const fixture = await preparedFixture();
     const integration = await createIntegration(fixture);

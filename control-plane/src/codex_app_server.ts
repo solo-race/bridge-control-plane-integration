@@ -1,0 +1,683 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { ProjectChatCatalog } from "./catalog.js";
+import { isObject, json_loads_dict, now_iso, parse_iso, VERSION, type Payload } from "./common.js";
+import { is_allowed_path, normcase, WINDOWS_CMD, type ServerConfig } from "./config.js";
+import { app_server_busy, app_server_unavailable, CodexMcpError, send_failed, timeout } from "./errors.js";
+import { execution_json, PROBE_AFTER_MS, PROBE_TIMEOUT_MS } from "./execution_observation.js";
+import { is_supported_interaction_method, PendingInteractionManager, redact_response_for_storage } from "./pending_interactions.js";
+import { TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
+import type { McpStorage } from "./storage.js";
+import { TurnTracker, type RegisterTurn } from "./turn_tracker.js";
+
+type Child = ChildProcessWithoutNullStreams;
+type Timeout = number | null;
+interface Timed { timeout_seconds?: Timeout }
+interface Paging extends Timed { limit?: number | null; cursor?: string | null }
+interface ModelOptions { model?: string | null; reasoning_effort?: string | null }
+interface StartOptions extends Timed {
+  cwd: string;
+  approval_policy: string | null;
+  sandbox_policy: Payload | null;
+  model: string | null;
+}
+interface TurnOptions extends StartOptions {
+  thread_id: string; input_items: Payload[]; effort: string; summary: string;
+  collaboration_mode?: Payload | null; output_schema?: Payload | null;
+  chat_id?: string | null; project_id?: string | null; project_path?: string | null;
+  before_write?: (id: number, generation: number) => void;
+  on_registered?: (turn_id: string, generation: number) => void;
+}
+interface ForkOptions extends Timed {
+  thread_id: string; cwd?: string | null; approval_policy?: string | null; sandbox?: string | null;
+  model?: string | null; config?: Payload | null; ephemeral?: boolean;
+}
+
+const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+const as_object = (value: unknown, key = "result"): Payload => isObject(value) ? value : { [key]: value };
+const STOPPED = "Codex app-server was stopped by MCP server.";
+
+export class CodexAppServerClient {
+  process: Child | null = null;
+  readonly tracker: TurnTracker;
+  readonly interactions: PendingInteractionManager;
+  process_generation = 0;
+  started_at: string | null = null;
+  last_error: string | null = null;
+  initialize_result: Payload | null = null;
+  private request_id = 0;
+  private readonly pending = new Map<number, PromiseWithResolvers<unknown>>();
+  private readonly probes = new Map<number, Payload>();
+  private monitor?: NodeJS.Timeout;
+  private readonly recent_events: Payload[] = [];
+  private starting: Promise<void> | null = null;
+  private stopping: Promise<void> | null = null;
+  private exited: Promise<void> | null = null;
+  private last_exit: Payload | null = null;
+  private disconnected_generation = -1;
+
+  constructor(readonly config: ServerConfig, readonly storage: McpStorage,
+    private readonly catalog = new ProjectChatCatalog(config, storage),
+    private readonly late_review?: (operation_id: string, response: Payload) => void) {
+    this.tracker = new TurnTracker(storage, config, () => this.process ? this.process_generation : null);
+    this.interactions = new PendingInteractionManager(storage);
+  }
+
+  get running(): boolean {
+    const child = this.process;
+    return !!child && this.disconnected_generation !== this.process_generation && child.exitCode == null && child.signalCode == null
+      && !child.stdout.readableEnded && !child.stdin.destroyed && !child.killed;
+  }
+
+  async start(timeout_seconds = 30): Promise<void> {
+    if (this.stopping) await this.stopping;
+    if (this.starting) return this.starting;
+    if (this.running) return;
+    // Exactly one initialize handshake even if unrelated RPCs start together.
+    this.starting = this.launch(timeout_seconds);
+    try { await this.starting; }
+    finally { this.starting = null; }
+  }
+
+  private async launch(timeout_seconds: number): Promise<void> {
+    if (this.process) await this.stop();
+    const { codex_binary_path: binary, codex_home, bound_projects, state_db_path, projects_root } = this.config;
+    if (!existsSync(binary)) throw app_server_unavailable("Codex binary does not exist: " + binary);
+    const batch = process.platform === "win32" && /\.(cmd|bat)$/i.test(binary);
+    if (batch && /["%\r\n]/.test(binary)) throw app_server_unavailable("Invalid Codex launcher path.");
+    this.process_generation = this.storage.allocate_app_server_generation();
+    this.started_at = now_iso();
+    this.last_error = null;
+    this.last_exit = null;
+    this.initialize_result = null;
+    const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: codex_home };
+    // An installed journal hook must follow the owning workspace's database.
+    if (bound_projects !== null) env.CODEX_MCP_STATE_DB = state_db_path;
+    const child = this.process = spawn(batch ? WINDOWS_CMD : binary,
+      batch ? ["/d", "/v:off", "/s", "/c", `""${binary}" app-server"`] : ["app-server"],
+      { cwd: projects_root, env, windowsVerbatimArguments: batch, windowsHide: true });
+    const exited = Promise.withResolvers<void>();
+    this.exited = exited.promise;
+    const fail = (error: Error) => this.disconnected(child, message(error));
+    child.on("error", fail);
+    child.stdin.on("error", fail);
+    child.stdin.once("close", () => this.disconnected(child, "Codex app-server stdin closed."));
+    child.stderr.on("error", error => {
+      if (this.process === child) this.last_error = "Codex app-server stderr: " + message(error);
+    });
+    child.stderr.resume(); // Drain without exposing runtime stderr through MCP.
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    lines.on("error", fail);
+    lines.on("line", line => {
+      if (this.process === child) this.receive(child, line);
+    });
+    lines.once("close", () => this.disconnected(child, "Codex app-server stdout closed."));
+    child.once("exit", (exitCode, signal) => {
+      // 'exit' belongs to the app-server. A tool can inherit its stdout and
+      // delay 'close' indefinitely. Drain final protocol bytes, not the tool.
+      let timer: NodeJS.Timeout | undefined;
+      this.last_exit = { exitCode, signal, exitedAt: now_iso() };
+      const drained = () => {
+        clearTimeout(timer);
+        lines.off("close", drained);
+        lines.close();
+        child.stdout.destroy();
+        child.stderr.destroy();
+        // Let continuations bind a receipt read in the last frame first.
+        setImmediate(() => {
+          const reason = this.last_error && this.disconnected_generation === this.process_generation
+            ? this.last_error : `Codex app-server exited (${signal ?? exitCode}).`;
+          this.disconnect_requests(reason);
+          this.best_effort("active turn cleanup", () => this.tracker.mark_active_turns_unknown({
+            process_generation: this.process_generation, reason, exitCode, signal,
+          }));
+          exited.resolve();
+        });
+      };
+      if (child.stdout.readableEnded || child.stdout.destroyed) drained();
+      else {
+        timer = setTimeout(drained, 50);
+        lines.once("close", drained);
+      }
+    });
+    try {
+      const result = await this.rpc("initialize", {
+        protocolVersion: "2025-01-10", clientInfo: { name: "codex-control-plane-mcp", version: VERSION },
+        capabilities: { experimentalApi: true },
+      }, timeout_seconds);
+      if (this.process !== child || !this.running) throw app_server_unavailable("Codex app-server closed during initialization.");
+      this.initialize_result = as_object(result);
+      await this.notify("initialized", {});
+      if (this.running && ["inline", "worker"].includes(this.config.execution_mode)) {
+        this.monitor = setInterval(() => this.best_effort("turn observation", () => this.observe_quiet_turns()), PROBE_TIMEOUT_MS);
+        this.monitor.unref();
+      }
+    } catch (error) {
+      if (this.process === child) await this.stop();
+      throw error;
+    }
+  }
+
+  private disconnected(child: Child, reason: string): void {
+    if (this.process !== child || this.stopping || (child.pid && (child.exitCode != null || child.signalCode != null))) return;
+    void this.stop(reason);
+  }
+
+  private disconnect_requests(reason: string): void {
+    clearInterval(this.monitor);
+    this.probes.clear();
+    this.disconnected_generation = this.process_generation;
+    this.last_error = reason;
+    for (const future of this.pending.values()) future.reject(app_server_unavailable(reason));
+    this.pending.clear();
+    const options = { process_generation: this.process_generation, reason };
+    this.best_effort("pending interaction cleanup", () => this.interactions.orphan_live(options));
+  }
+
+  async stop(reason = STOPPED): Promise<void> {
+    if (this.stopping) return this.stopping;
+    const child = this.process;
+    if (!child) return;
+    // Serialize restart with both the old handle's exit and the bounded drain.
+    // A spawn failure has no pid and will not emit 'exit'.
+    this.stopping = child.pid ? this.exited : Promise.resolve();
+    let deadline: NodeJS.Timeout | undefined;
+    if (!child.pid || (child.exitCode == null && child.signalCode == null)) {
+      this.disconnect_requests(reason);
+      this.best_effort("disconnected turns", () => this.tracker.mark_active_turns_unknown({
+        process_generation: this.process_generation, reason, disconnected: true,
+      }));
+    }
+    if (child.pid && child.exitCode == null && child.signalCode == null) {
+      deadline = setTimeout(() => child.kill("SIGKILL"), 5000);
+      child.stdin.end();
+      child.kill();
+    }
+    try { await this.stopping; }
+    finally {
+      clearTimeout(deadline);
+      this.process = null;
+      this.stopping = null;
+    }
+  }
+
+  async restart({ start_after_restart, timeout_seconds, force = false }: {
+    start_after_restart: boolean; timeout_seconds: number; force?: boolean;
+  }): Promise<Payload> {
+    if (this.has_active_work() && !force) throw app_server_busy(
+      "Codex app-server has active MCP work and was not restarted.", this.active_work_snapshot(),
+    );
+    const before_pid = this.running ? this.process?.pid ?? null : null;
+    const beforeProcessGeneration = this.process_generation;
+    await this.stop(force ? "Codex app-server was force-restarted by MCP client." : STOPPED);
+    if (start_after_restart) {
+      try { await this.start(Math.min(30, timeout_seconds)); }
+      catch (error) {
+        if (error instanceof CodexMcpError && error.code === "CODEX_TIMEOUT" && timeout_seconds <= 30) {
+          throw timeout("Codex app-server restart timed out.", { action: "restart", timeout_seconds });
+        }
+        throw error;
+      }
+    }
+    const after_pid = this.running ? this.process?.pid ?? null : null;
+    const active_work = this.active_work_snapshot();
+    return {
+      ok: true, restarted: before_pid !== null, started: after_pid !== null,
+      before_pid, after_pid, beforePid: before_pid, afterPid: after_pid,
+      beforeProcessGeneration, processGeneration: this.process_generation, active_work,
+      activeWork: {
+        pendingRequests: active_work.pending_requests, activeTurns: active_work.active_turns,
+        pendingInteractions: active_work.pending_interactions,
+      },
+    };
+  }
+
+  has_active_work(): boolean {
+    const work = this.active_work_snapshot();
+    return !!(work.pending_requests || work.active_turns.length || work.pending_interactions);
+  }
+
+  active_work_snapshot() {
+    return {
+      pending_requests: this.pending.size, active_turns: this.tracker.running_turns(this.process_generation),
+      pending_interactions: this.storage.count_pending_interactions({ process_generation: this.process_generation }),
+    };
+  }
+
+  status_snapshot({ include_recent_events = false } = {}): Payload {
+    return {
+      ok: true, running: this.running, started: this.started_at != null, pid: this.running ? this.process?.pid : null,
+      returnCode: this.process?.exitCode ?? this.last_exit?.exitCode ?? null, lastExit: this.last_exit,
+      startedAt: this.started_at, processGeneration: this.process_generation,
+      pendingRequests: this.pending.size, activeTurns: this.tracker.running_turns(this.process_generation),
+      pendingInteractions: this.interactions.list_interactions({
+        status: "pending", process_generation: this.process_generation, limit: 50,
+      }),
+      recentEventCount: this.recent_events.length, lastError: this.last_error,
+      codexBinaryPath: this.config.codex_binary_path, codexBinaryExists: existsSync(this.config.codex_binary_path),
+      codexHome: this.config.codex_home, ...(include_recent_events ? { recentEvents: this.recent_events.slice(-20) } : {}),
+    };
+  }
+
+  async request(method: string, params: Payload | null, timeout_seconds: Timeout = null): Promise<unknown> {
+    await this.start();
+    return this.rpc(method, params, timeout_seconds);
+  }
+
+  private async rpc(method: string, params: Payload | null, timeout_seconds: Timeout,
+    before_write?: TurnOptions["before_write"]): Promise<unknown> {
+    const id = ++this.request_id;
+    const generation = this.process_generation;
+    const future = Promise.withResolvers<unknown>();
+    this.pending.set(id, future);
+    const timer = timeout_seconds == null ? null : setTimeout(() => {
+      this.last_error = "request timeout: " + method;
+      future.reject(timeout("Codex app-server request timed out: " + method, { method }));
+    }, timeout_seconds * 1000);
+    try {
+      const frame = { jsonrpc: "2.0", id, method, params };
+      const [result] = await Promise.all([future.promise, this.send(frame, frame, before_write)]);
+      return isObject(result) ? { ...result, _requestId: id, _processGeneration: generation } : result;
+    } finally {
+      if (timer) clearTimeout(timer);
+      this.pending.delete(id);
+    }
+  }
+
+  notify(method: string, params: Payload) { return this.send({ jsonrpc: "2.0", method, params }); }
+  respond_success(id: unknown, result: Payload) { return this.send({ jsonrpc: "2.0", id, result }); }
+
+  private async send(payload: Payload, evidence = payload, before_write?: TurnOptions["before_write"]): Promise<void> {
+    const child = this.process;
+    if (!child || !this.running) throw app_server_unavailable("Codex app-server is not running.");
+    // A single stream write per frame keeps concurrent requests ordered. Use
+    // the write callback for backpressure and EPIPE, never another readline.
+    const line = JSON.stringify(payload) + "\n";
+    before_write?.(payload.id, this.process_generation);
+    await new Promise<void>((resolve, reject) => {
+      child.stdin.write(line, error => error ? reject(error) : resolve());
+    });
+    if (child === this.process) this.audit("outbound", evidence, now_iso());
+  }
+
+  private best_effort(label: string, fn: () => void) {
+    try { fn(); }
+    catch (error) { this.last_error = label + " failed: " + message(error); }
+  }
+
+  private audit(direction: string, payload: Payload, received_at: string): void {
+    this.best_effort("app-server audit write", () => this.storage.record_app_server_event(
+      direction, payload, received_at, { process_generation: this.process_generation },
+    ));
+  }
+
+  private may_observe(turn: Payload): boolean {
+    if (!turn.request_id || !turn.project_path || turn.process_generation !== this.process_generation) return false;
+    if (this.config.bound_projects === null) return is_allowed_path(turn.project_path, this.config.allowed_roots);
+    try {
+      this.catalog.require_recorded_project(turn.project_id, turn.project_path);
+      return true;
+    } catch { return false; }
+  }
+
+  // Probe only accepted turns on this exact live handle. Never call request()
+  // here: it starts a replacement server if the original is no longer running.
+  private observe_quiet_turns(): void {
+    if (!this.running) return;
+    const active = this.tracker.running_turns(this.process_generation);
+    for (const [id, probe] of this.probes) {
+      if (!this.pending.has(id) && !active.some(t => t.turn_id === probe.turn_id && t.execution_json === probe.execution_json)) {
+        this.probes.delete(id);
+      }
+    }
+    for (const turn of active) {
+      if (this.pending.size >= this.config.max_app_server_pending_requests) break;
+      const observed = json_loads_dict(turn.execution_json);
+      if (observed.reason && observed.reason !== "unrecognized_turn_status") continue;
+      if (Date.now() - (parse_iso(observed.lastObservedAt) ?? 0) < PROBE_AFTER_MS
+        || [...this.probes.values()].some(p => p.turn_id === turn.turn_id) || !this.may_observe(turn)) continue;
+      const params = { threadId: turn.thread_id, includeTurns: true };
+      void this.rpc("thread/read", params, PROBE_TIMEOUT_MS / 1000, id => this.probes.set(id, turn)).catch(error => {
+        if (!this.running || turn.process_generation !== this.process_generation) return;
+        const reason = error instanceof CodexMcpError && error.code === "CODEX_TIMEOUT" ? "turn_probe_timeout" : "turn_probe_failed";
+        this.best_effort("turn observation failure", () => this.record_probe(turn, null, reason));
+      });
+    }
+  }
+
+  private record_probe(target: Payload, result: unknown, reason: string): void {
+    this.storage.transaction(() => {
+      const turn = this.storage.get_tracked_turn(target.turn_id);
+      // A matching event since dispatch supersedes this potentially old read.
+      if (!turn || turn.process_generation !== target.process_generation || turn.thread_id !== target.thread_id || turn.request_id !== target.request_id
+        || turn.project_id !== target.project_id || turn.project_path !== target.project_path
+        || turn.execution_json !== target.execution_json || !TURN_ACTIVE_STATUSES.has(turn.status) || !this.may_observe(turn)) return;
+      const at = now_iso();
+      const thread = isObject(result) && result.thread;
+      if (isObject(thread) && thread.id === turn.thread_id && Array.isArray(thread.turns)
+        && (thread.cwd == null || typeof thread.cwd === "string" && normcase(thread.cwd) === normcase(turn.project_path))) {
+        const turns = thread.turns.filter((t: unknown) => isObject(t) && t.id === turn.turn_id);
+        if (turns.length === 1) {
+          if (this.tracker.record_thread_snapshot({ id: turn.thread_id, turns }, { received_at: at, method: "thread/read" })) return;
+          reason = "turn_state_unverified";
+        }
+      }
+      // Stop polling on inconclusive evidence. Keep the request association
+      // after timeout so a late reply or a new event can still recover it.
+      target.execution_json = execution_json(turn, {
+        kind: "unknown", reason, connection: reason === "turn_probe_timeout" ? "unresponsive" :
+          reason === "turn_probe_failed" ? "unknown" : "connected",
+      }, at);
+      this.storage.update_tracked_turn_status(turn.turn_id, {
+        status: turn.status, updated_at: turn.updated_at, execution_json: target.execution_json,
+      });
+    });
+  }
+
+  private receive(child: Child, line: string): void {
+    let payload: unknown;
+    try { payload = JSON.parse(line); } catch { return; }
+    if (!isObject(payload)) return;
+    const received_at = now_iso();
+    if ("method" in payload) {
+      const { method, id } = payload;
+      const params = isObject(payload.params) ? payload.params : {};
+      const event = id == null ? payload : { jsonrpc: "2.0", method, params };
+      this.recent_events.push(event);
+      if (this.recent_events.length > 1000) this.recent_events.shift();
+      this.best_effort("turn tracker event write", () => this.storage.transaction(() => this.tracker.record_event(event, { received_at })));
+      if (id != null && this.running) {
+        void this.server_request(child, method, id, params).catch(error => {
+          if (child !== this.process) return;
+          this.last_error = `server request handling failed: ${method}: ${message(error)}`;
+          void this.send({ jsonrpc: "2.0", id, error: { code: -32603, message: "MCP failed to handle app-server request." } })
+            .catch(() => {});
+        });
+      }
+    } else {
+      const future = this.pending.get(payload.id);
+      const probe = this.probes.get(payload.id);
+      if (probe) {
+        this.probes.delete(payload.id);
+        this.pending.delete(payload.id);
+        future?.resolve(null);
+        this.best_effort("turn observation reply", () => {
+          if ("error" in payload) this.record_probe(probe, null, "turn_probe_rejected");
+          else this.record_probe(probe, payload.result, "turn_not_in_snapshot");
+        });
+        return; // Never import or journal the rest of a thread's history.
+      }
+      if (future) {
+        // A matched RPC error is a refusal, unlike a timeout or lost pipe:
+        // the caller has a definite answer about this request.
+        if ("error" in payload) future.reject(send_failed(String(payload.error?.message || "Codex app-server error"), { rpcRejected: true }));
+        else {
+          const result = payload.result ?? null;
+          this.best_effort("thread snapshot write", () => this.tracker.record_thread_snapshot(result, { received_at }));
+          future.resolve(result);
+        }
+      } else if (Number.isSafeInteger(payload.id)) {
+        this.best_effort("late turn receipt", () => this.late_turn_receipt(payload, received_at));
+        if (payload.result?.thread?.turns) return; // Duplicate or superseded read.
+      }
+    }
+    this.audit("inbound", payload, received_at);
+  }
+
+  // Never infer a missing receipt from the newest turn on a thread. A late
+  // response still has a unique (process generation, request id) binding.
+  private late_turn_receipt(reply: Payload, updated_at: string): void {
+    const { storage, process_generation } = this;
+    storage.transaction(() => {
+      const row = storage.get(`SELECT * FROM codex_operations WHERE app_server_generation = ?
+        AND turn_id IS NULL AND status = 'running' AND phase = 'recovery_pending'
+        AND execution_json ->> 'requestId' = ?`, [process_generation, reply.id]);
+      if (!row) return;
+      const { operation_id, thread_id, chat_id, cwd, project_id } = row;
+      const failed = "error" in reply;
+      if (!failed && row.operation_type === "review_start") {
+        this.late_review?.(operation_id, { ...reply.result, _processGeneration: process_generation, _requestId: reply.id });
+        return;
+      }
+      const status = failed ? "failed" : "running";
+      const turn_id = reply.result?.turnId || reply.result?.turn?.id;
+      if (!failed) {
+        if (!turn_id || (reply.result.threadId && reply.result.threadId !== thread_id)) return;
+        const request = json_loads_dict(row.request_json);
+        this.register_start({ thread_id, chat_id, project_id, project_path: cwd, user_message: request.message,
+          turn_id, request_id: String(reply.id), process_generation }, reply.result.turn);
+      }
+      storage.update_operation(operation_id, {
+        status, phase: status, turn_id: failed ? null : turn_id, updated_at, execution_json: null,
+        completed_at: failed ? updated_at : null, last_error: failed ? "Codex rejected " + (row.operation_type === "review_start" ? "review/start." : "turn/start.") : null,
+      });
+      storage.update_prompt_submission_by_operation(operation_id, { status, turn_id: failed ? null : turn_id, updated_at });
+      storage.update_operation_scheduling(operation_id, { queue_status: status, queued_reason: null, updated_at });
+      if (failed) storage.release_resource_locks_for_operation(operation_id);
+    });
+  }
+
+  private async server_request(child: Child, method: string, id: unknown, params: Payload): Promise<void> {
+    if (!is_supported_interaction_method(method)) return this.respond_success(id, {});
+    const timeout_seconds = this.config.approval_response_timeout_seconds;
+    const { interactionId } = this.interactions.create({
+      app_server_request_id: id, method, params, process_generation: this.process_generation, timeout_seconds,
+    });
+    this.best_effort("turn tracker event write", () => this.tracker.mark_pending_interaction(method, params));
+    try {
+      const result = await this.interactions.wait_for_response(interactionId, { timeout_seconds });
+      if (child !== this.process || !this.running) return;
+      // The runtime needs the actual answer; the audit trail must not hold
+      // secret answers or unredacted elicitation content.
+      await this.send({ jsonrpc: "2.0", id, result }, {
+        jsonrpc: "2.0", id, result: redact_response_for_storage(method, params, result),
+      });
+      if (child === this.process) this.tracker.mark_interaction_resolved(params);
+    } catch (error) {
+      if (child !== this.process || !this.running) return;
+      const reason = message(error);
+      this.storage.update_pending_interaction(interactionId, {
+        status: "failed", resolved_at: now_iso(), last_error: reason,
+        event_type: "failed", event_details: { reason },
+      });
+    }
+  }
+
+  private async call(method: string, params: Payload | null, seconds: Timeout, key = "result"): Promise<Payload> {
+    return as_object(await this.request(method, params, seconds), key);
+  }
+
+  private permissions(options: StartOptions) {
+    return this.config.inherit_permissions ? {} : {
+      approvalPolicy: options.approval_policy, sandboxPolicy: options.sandbox_policy,
+    };
+  }
+
+  thread_start(options: StartOptions & ModelOptions) {
+    const { cwd, model, reasoning_effort, timeout_seconds = 60 } = options;
+    return this.call("thread/start", {
+      cwd, serviceName: "codex-control-plane-mcp", ...this.permissions(options),
+      ...(model ? { model } : {}), ...(reasoning_effort != null ? { config: { model_reasoning_effort: reasoning_effort } } : {}),
+    }, timeout_seconds);
+  }
+
+  thread_resume(thread_id: string, cwd: string, timeout_seconds: Timeout = 60, { model, reasoning_effort }: ModelOptions = {}) {
+    return this.call("thread/resume", {
+      threadId: thread_id, cwd, ...(model != null ? { model } : {}),
+      ...(reasoning_effort != null ? { config: { model_reasoning_effort: reasoning_effort } } : {}),
+    }, timeout_seconds);
+  }
+
+  thread_fork({ thread_id, cwd, approval_policy, sandbox, model, config, ephemeral = false, timeout_seconds = 60 }: ForkOptions) {
+    const params: Payload = { threadId: thread_id, ephemeral };
+    if (cwd) params.cwd = cwd;
+    // Fork config can override permissions, not just model settings.
+    if (!this.config.inherit_permissions) {
+      if (approval_policy) params.approvalPolicy = approval_policy;
+      if (sandbox) params.sandbox = sandbox;
+      if (config != null) params.config = config;
+    }
+    if (model) params.model = model;
+    return this.call("thread/fork", params, timeout_seconds);
+  }
+
+  thread_list(cwd: string) { return this.call("thread/list", { cwd }, 60); }
+  thread_read(thread_id: string) { return this.call("thread/read", { threadId: thread_id }, 60); }
+  thread_name_set(thread_id: string, name: string) { return this.call("thread/name/set", { threadId: thread_id, name }, 30); }
+  thread_archive(thread_id: string, timeout_seconds: Timeout = 30) {
+    return this.call("thread/archive", { threadId: thread_id }, timeout_seconds);
+  }
+  thread_unarchive(thread_id: string, timeout_seconds: Timeout = 30) {
+    return this.call("thread/unarchive", { threadId: thread_id }, timeout_seconds);
+  }
+  thread_compact_start(thread_id: string, timeout_seconds: Timeout = 30) {
+    return this.call("thread/compact/start", { threadId: thread_id }, timeout_seconds);
+  }
+  thread_goal_get(thread_id: string, timeout_seconds: Timeout = 2) {
+    return this.call("thread/goal/get", { threadId: thread_id }, timeout_seconds, "goal");
+  }
+  thread_goal_set(thread_id: string, { objective, status = "active", token_budget, timeout_seconds = 5 }: Timed & {
+    objective: string | null; status?: string | null; token_budget?: number | null;
+  }) {
+    const params: Payload = { threadId: thread_id };
+    if (objective != null) params.objective = objective;
+    if (status != null) params.status = status;
+    if (token_budget != null) params.tokenBudget = Math.trunc(token_budget);
+    return this.call("thread/goal/set", params, timeout_seconds, "goal");
+  }
+  async thread_goal_clear(thread_id: string, timeout_seconds: Timeout = 5) {
+    const result = await this.request("thread/goal/clear", { threadId: thread_id }, timeout_seconds);
+    return isObject(result) ? result : { cleared: Boolean(result) };
+  }
+
+  async review_start({ thread_id, target, delivery, timeout_seconds = 60, before_write }: Timed & {
+    thread_id: string; target: Payload; delivery?: string | null; before_write?: TurnOptions["before_write"];
+  }) {
+    if (!before_write) await this.start();
+    return as_object(await this.rpc("review/start", { threadId: thread_id, target, ...(delivery ? { delivery } : {}) },
+      timeout_seconds, before_write));
+  }
+
+  async turn_start(options: TurnOptions): Promise<Payload> {
+    const { thread_id, input_items, cwd, model, effort, summary, collaboration_mode, output_schema,
+      chat_id, project_id, project_path, timeout_seconds = 60 } = options;
+    const params: Payload = { threadId: thread_id, input: input_items, cwd, effort, summary, ...this.permissions(options) };
+    if (model) params.model = model;
+    if (collaboration_mode != null) params.collaborationMode = collaboration_mode;
+    if (output_schema != null) params.outputSchema = output_schema;
+    if (!options.before_write) await this.start();
+    const result = as_object(await this.rpc("turn/start", params, timeout_seconds, options.before_write));
+    if (result.threadId && result.threadId !== thread_id) throw send_failed("turn/start returned another thread.");
+    const turn_id = result.turnId || result.turn?.id;
+    if (turn_id) {
+      const generation = Number(result._processGeneration || this.process_generation);
+      // A replacement worker must see either an unresolved send or the
+      // receipt and its operation binding together, never a detached turn.
+      this.storage.transaction(() => {
+        this.register_start({
+          turn_id: String(turn_id), thread_id, chat_id, project_id, project_path: project_path || cwd,
+          started_at: now_iso(), model, permission_mode: params.approvalPolicy,
+          user_message: input_items.find(item => typeof item?.text === "string" && item.text)?.text ?? null,
+          request_id: result._requestId != null ? String(result._requestId) : null,
+          process_generation: generation,
+        }, result.turn);
+        options.on_registered?.(String(turn_id), generation);
+      });
+    }
+    return result;
+  }
+
+  register_start(options: RegisterTurn, turn?: Payload): void {
+    // A response and its first approval can arrive in the same read.
+    const current = this.storage.get_tracked_turn(options.turn_id);
+    if (turn && ((turn.id != null && turn.id !== options.turn_id)
+      || (turn.turnId != null && turn.turnId !== options.turn_id)
+      || (turn.threadId != null && turn.threadId !== options.thread_id)))
+      throw send_failed("turn/start returned conflicting turn identifiers.");
+    if (current?.request_id && current.request_id !== options.request_id)
+      throw send_failed("turn/start returned a turn bound to another request.");
+    if (current?.process_generation != null && current.process_generation !== options.process_generation)
+      throw send_failed("turn/start returned a turn owned by another app-server generation.");
+    const status = current && ["waiting_for_user_input", "waiting_for_approval", "first_message_received"].includes(current.status)
+      ? current.status : "running";
+    this.tracker.register_turn({ ...options, status });
+    // A short turn can already be settled in the receipt. An in-progress
+    // receipt, however, cannot supersede a notification in the same read.
+    if (turn && TURN_COMPLETION_OBSERVED_STATUSES.has(turn.status?.type ?? turn.status)) {
+      this.tracker.record_thread_snapshot({ id: options.thread_id, turns: [{ ...turn, id: options.turn_id }] },
+        { method: "turn/start" });
+    }
+  }
+
+  async turn_interrupt({ thread_id, turn_id, timeout_seconds = 30 }: Timed & { thread_id: string; turn_id: string }) {
+    // Never auto-start an app-server to interrupt an older process's turn.
+    const generation = this.process_generation;
+    const turn = this.storage.get_tracked_turn(turn_id);
+    if (!this.running || !turn || turn.thread_id !== thread_id || turn.process_generation !== generation
+      || !TURN_ACTIVE_STATUSES.has(turn.status)) throw send_failed("The target turn is not live on this app-server.");
+    const prior = json_loads_dict(turn.interrupt_json);
+    if (prior.requestedAt && !prior.rejectedAt && !prior.unconfirmedAt) return { alreadyRequested: true };
+    // Control traffic is neither execution progress nor evidence of settlement.
+    const request: Payload = { requestedAt: now_iso() };
+    const save = (start: boolean) => this.storage.run(`UPDATE tracked_turns SET interrupt_json = ?
+      WHERE turn_id = ? AND thread_id = ? AND process_generation = ?
+        AND (? OR (status = ? AND completed_at IS NULL))`,
+    [JSON.stringify(request), turn_id, thread_id, generation, Number(!start), turn.status]);
+    if (!save(true).changes) throw send_failed("The interrupt target changed before dispatch.");
+    try {
+      const result = await this.rpc("turn/interrupt", { threadId: thread_id, turnId: turn_id }, timeout_seconds);
+      request.acknowledgedAt = now_iso();
+      return as_object(result);
+    } catch (error) {
+      if (error instanceof CodexMcpError && error.details.rpcRejected) request.rejectedAt = now_iso();
+      else request.unconfirmedAt = now_iso();
+      throw error;
+    } finally { save(false); }
+  }
+
+  turn_steer({ thread_id, expected_turn_id, input_items, client_user_message_id, timeout_seconds = 60 }: Timed & {
+    thread_id: string; expected_turn_id: string; input_items: Payload[]; client_user_message_id?: string | null;
+  }) {
+    return this.call("turn/steer", {
+      threadId: thread_id, expectedTurnId: expected_turn_id, input: input_items,
+      ...(client_user_message_id ? { clientUserMessageId: client_user_message_id } : {}),
+    }, timeout_seconds);
+  }
+
+  model_list({ limit = 100, include_hidden = false, cursor, timeout_seconds = 2 }: Paging & { include_hidden?: boolean | null } = {}) {
+    return this.call("model/list", { limit, includeHidden: include_hidden, ...(cursor ? { cursor } : {}) }, timeout_seconds, "data");
+  }
+
+  permission_profile_list({ cwd, limit = 100, cursor, timeout_seconds = 2 }: Paging & { cwd?: string | null } = {}) {
+    return this.call("permissionProfile/list", { limit, ...(cwd ? { cwd } : {}), ...(cursor ? { cursor } : {}) }, timeout_seconds, "data");
+  }
+
+  windows_sandbox_readiness({ timeout_seconds = 2 }: Timed = {}) {
+    return this.call("windowsSandbox/readiness", null, timeout_seconds, "status");
+  }
+
+  hooks_list({ cwds, timeout_seconds = 2 }: Timed & { cwds: string[] }) {
+    return this.call("hooks/list", { cwds }, timeout_seconds, "data");
+  }
+
+  skills_list({ cwds, force_reload = false, timeout_seconds = 2 }: Timed & { cwds: string[]; force_reload?: boolean }) {
+    return this.call("skills/list", { cwds, forceReload: force_reload }, timeout_seconds, "data");
+  }
+
+  model_provider_capabilities_read({ timeout_seconds = 2 }: Timed = {}) {
+    return this.call("modelProvider/capabilities/read", {}, timeout_seconds);
+  }
+
+  account_read({ refresh_token = false, timeout_seconds = 2 }: Timed & { refresh_token?: boolean } = {}) {
+    return this.call("account/read", { refreshToken: refresh_token }, timeout_seconds, "account");
+  }
+
+  account_usage_read({ timeout_seconds = 2 }: Timed = {}) {
+    return this.call("account/usage/read", {}, timeout_seconds, "summary");
+  }
+
+  account_rate_limits_read({ timeout_seconds = 2 }: Timed = {}) {
+    return this.call("account/rateLimits/read", {}, timeout_seconds, "rateLimits");
+  }
+}

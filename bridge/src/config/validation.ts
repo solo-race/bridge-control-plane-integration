@@ -1,19 +1,21 @@
-import { stat } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
-import { realpath } from "node:fs/promises";
+import { AGENT_RUNNER_RUNS_DIR } from "../policies/delegation-control-artifacts.js";
+import { hasShipOperations } from "../policies/operations-defaults.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
-import { CODEX_RUN_DIR, codexRunPaths } from "../services/codex-run-paths.js";
+import { isRecord } from "../runtime/is-record.js";
+import { codexRunPaths } from "../services/codex-run-paths.js";
 import { WritePolicy } from "../services/write-policy.js";
 import { RepoReaderConfigSchema, type RepoReaderConfig } from "./schema.js";
 import { configExposureIssue } from "./store.js";
 
-export type ConfigIssue = {
+type ConfigIssue = {
   code: string;
   message: string;
 };
 
-export type ConfigWarning = {
+type ConfigWarning = {
   code: string;
   message: string;
 };
@@ -51,7 +53,7 @@ export function runnerRepoIssue(config: RepoReaderConfig, repoId: string): Confi
     if (!(error instanceof RepoReaderError)) throw error;
     return {
       code: "RUNNER_WRITE_POLICY",
-      message: `repo_id="${repoId}" must allow writes to Delegation artifacts under ${CODEX_RUN_DIR}: ${error.message}`
+      message: `repo_id="${repoId}" must allow writes to Delegation artifacts under ${AGENT_RUNNER_RUNS_DIR}: ${error.message}`
     };
   }
 }
@@ -73,7 +75,7 @@ export async function validateConfigDocument(document: unknown, configPath: stri
   }
 
   const config = parsed.data;
-  const rawRepos = getRawRepos(document);
+  const rawRepos: unknown[] = isRecord(document) && Array.isArray(document.repos) ? document.repos : [];
   const issues: ConfigIssue[] = [];
   const warnings: ConfigWarning[] = [];
 
@@ -152,10 +154,7 @@ export async function validateConfigDocument(document: unknown, configPath: stri
       });
     }
 
-    const writeGlobs = [
-      ...(repo.writes?.allowed_globs ?? []),
-      ...(repo.writes?.denied_globs ?? [])
-    ];
+    const writeGlobs = [...repo.writes.allowed_globs, ...repo.writes.denied_globs];
     for (const glob of writeGlobs) {
       if (glob.trim().length === 0) {
         issues.push({
@@ -165,9 +164,12 @@ export async function validateConfigDocument(document: unknown, configPath: stri
       }
     }
 
-    const rawOperations = getRawOperations(rawRepos[index]);
-    if (isShipLikeWithoutValidation(rawOperations)) {
-      const explicitlyDisabled = hasOwn(rawOperations, "validation_enabled");
+    if (!hasShipOperations(repo.operations)) continue;
+    // Legacy migration enables validation only when the original key was absent.
+    const rawRepo = rawRepos[index];
+    const rawOperations = isRecord(rawRepo) ? rawRepo.operations : undefined;
+    if (isRecord(rawOperations) && !rawOperations.validation_enabled) {
+      const explicitlyDisabled = Object.hasOwn(rawOperations, "validation_enabled");
       warnings.push({
         code: "VALIDATION_NOT_ENABLED",
         message: explicitlyDisabled
@@ -175,7 +177,7 @@ export async function validateConfigDocument(document: unknown, configPath: stri
           : `Repo "${repo.repo_id}" uses legacy ship-like local operations with operations.validation_enabled omitted. Runtime config enables validation for this legacy shape; add validation_enabled explicitly to silence this warning.`
       });
     }
-    if (isShipLikeWithoutFocusedValidation(repo.operations)) {
+    if (repo.operations.validation_enabled && !repo.operations.validation_test_path_globs.length) {
       warnings.push({
         code: "SHIP_VALIDATION_TEST_PATHS_NOT_CONFIGURED",
         message: `Repo "${repo.repo_id}" enables ship-like local operations without operations.validation_test_path_globs. Add focused test path globs for trusted ship-mode repos.`
@@ -186,46 +188,6 @@ export async function validateConfigDocument(document: unknown, configPath: stri
   const exposure = await configExposureIssue(configPath, seenRoots.keys());
   if (exposure) issues.push(exposure);
   return { config, issues, warnings };
-}
-
-function isShipLikeWithoutValidation(operations: RepoReaderConfig["repos"][number]["operations"]): boolean {
-  return Boolean(
-    operations?.enabled
-      && operations.git_stage_enabled
-      && operations.git_commit_enabled
-      && operations.cleanup_enabled
-      && !operations.validation_enabled
-  );
-}
-
-function getRawRepos(document: unknown): unknown[] {
-  if (!document || typeof document !== "object" || !("repos" in document)) {
-    return [];
-  }
-  const repos = (document as { repos?: unknown }).repos;
-  return Array.isArray(repos) ? repos : [];
-}
-
-function getRawOperations(repo: unknown): RepoReaderConfig["repos"][number]["operations"] {
-  if (!repo || typeof repo !== "object" || !("operations" in repo)) {
-    return undefined;
-  }
-  return (repo as { operations?: RepoReaderConfig["repos"][number]["operations"] }).operations;
-}
-
-function hasOwn(value: unknown, key: string): boolean {
-  return typeof value === "object" && value !== null && Object.prototype.hasOwnProperty.call(value, key);
-}
-
-function isShipLikeWithoutFocusedValidation(operations: RepoReaderConfig["repos"][number]["operations"]): boolean {
-  return Boolean(
-    operations?.enabled
-      && operations.git_stage_enabled
-      && operations.git_commit_enabled
-      && operations.cleanup_enabled
-      && operations.validation_enabled
-      && (operations.validation_test_path_globs?.length ?? 0) === 0
-  );
 }
 
 async function looksLikeGitRepository(root: string): Promise<boolean> {

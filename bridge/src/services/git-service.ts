@@ -1,16 +1,23 @@
-import { createHash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, readlink, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { sha256 } from "../runtime/sha256.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { delegationControlArtifactGitExcludes, isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { isNotFoundError } from "../runtime/fs-helpers.js";
+import { hasFsErrorCode } from "../runtime/fs-helpers.js";
 import { validateRepoPath } from "./path-sandbox.js";
 import { runGitBounded } from "./git-exec.js";
 
 const STATUS_LIMIT = 16 * 1024 * 1024;
 const SMALL_GIT_LIMIT = 1024 * 1024;
+
+export function isGitEvidenceError(error: unknown): boolean {
+  return error instanceof RepoReaderError
+    ? ["GIT_ERROR", "SIZE_LIMIT_EXCEEDED", "PATH_TRAVERSAL_REJECTED", "ABSOLUTE_PATH_REJECTED"].includes(error.code)
+    : hasFsErrorCode(error, "ENOENT", "EACCES", "EPERM");
+}
 
 export type GitPathState = {
   path: string;
@@ -41,6 +48,19 @@ export class GitService {
     return { branch: branch.trim(), head_sha: headSha.trim(), clean: files.length === 0, files, counts };
   }
 
+  async committedPathsSince(base: string, head: string): Promise<string[] | undefined> {
+    if (base === head) return [];
+    // Any commit reachable only from the baseline means HEAD rewrote or left its history.
+    const env = { PATH: process.env.PATH ?? "", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" };
+    if (await this.gitText(["rev-list", "-1", `${head}..${base}`, "--"], SMALL_GIT_LIMIT, env)) return undefined;
+    // Inspect each commit, not just the net diff: a later revert must not hide a path.
+    const paths = await this.gitText([
+      "log", "--format=", "--no-show-signature", "--name-only", "--no-renames", "--diff-merges=first-parent",
+      "-z", `${base}..${head}`, "--"
+    ], STATUS_LIMIT, env);
+    return [...new Set(paths.split("\0").filter(Boolean))].sort();
+  }
+
   async aheadBehind(originBranch?: string) {
     // Partial clones must not fetch missing objects to answer this local query.
     const env = { PATH: process.env.PATH ?? "", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" };
@@ -65,7 +85,7 @@ export class GitService {
     max_bytes?: number;
     context_lines?: number;
     max_files?: number;
-  }) {
+  }, statusFiles?: readonly StatusFile[]) {
     const requestedPaths = options.paths?.map(validateRepoPath);
     const candidatePaths = requestedPaths ?? await this.diffPathNames(options);
     const totalFileCount = candidatePaths.length;
@@ -81,7 +101,7 @@ export class GitService {
     }
     const args = this.diffArgs(options, false);
     if (requestedPaths || fileLimitTruncated) {
-      const expandedPaths = await this.expandRenamePaths(selectedPaths);
+      const expandedPaths = expandRenamePaths(selectedPaths, statusFiles ?? (await this.status()).files);
       args.push("--", ...expandedPaths);
     } else {
       args.push("--", ".", ...delegationControlArtifactGitExcludes());
@@ -123,36 +143,57 @@ export class GitService {
     for (const path of normalized) {
       const state = await this.pathState(root, path, includeIndex);
       if (indexEntries) {
-        state.index_sha256 = createHash("sha256").update((indexEntries.get(path) ?? []).join("\0")).digest("hex");
+        state.index_sha256 = sha256((indexEntries.get(path) ?? []).join("\0"));
       }
       states.push(state);
     }
     return states;
   }
 
-  async contentFingerprint(paths: readonly string[], includeIndex = false): Promise<string> {
-    const states = await this.pathStates(paths, includeIndex);
+  async contentFingerprint(paths: readonly string[], includeIndex: boolean | "review" = false): Promise<string> {
+    const states = includeIndex === "review"
+      ? await this.reviewedPathStates(paths)
+      : await this.pathStates(paths, includeIndex);
     if (states.length === 0) return "clean";
     const hash = createHash("sha256");
     for (const state of states) hash.update(JSON.stringify(state)).update("\0");
     return hash.digest("hex");
   }
 
-  async reviewStateFingerprint(paths?: readonly string[]): Promise<string> {
-    const selected = paths ? [...paths] : await this.changedProjectPaths(true);
-    return this.contentFingerprint(selected);
+  // HEAD is bound separately. Moving the exact reviewed worktree bytes into
+  // the index must preserve approval, but a third, partially staged version
+  // (including mode changes) must invalidate it. Baselines still use the
+  // complete, unnormalized index in pathStates.
+  private async reviewedPathStates(paths: readonly string[]): Promise<GitPathState[]> {
+    if (!paths.length) return [];
+    const root = await realpath(this.root);
+    const raw = await this.gitText([
+      "diff-index", "--cached", "--no-renames", "--no-abbrev", "-z", "HEAD", "--"
+    ], STATUS_LIMIT);
+    const fields = raw.split("\0");
+    const staged = new Map<string, string>();
+    // Without rename detection, raw -z output is always metadata/path pairs.
+    for (let i = 0; i + 1 < fields.length; i += 2) staged.set(fields[i + 1]!, fields[i]!);
+    const states: GitPathState[] = [];
+    for (const path of [...new Set(paths.map(validateRepoPath))].sort((a, b) => a.localeCompare(b))) {
+      const entry = staged.get(path);
+      const [, mode, , oid, status] = entry?.split(" ") ?? [];
+      const blob = oid ? createHash(oid.length === 64 ? "sha256" : "sha1") : undefined;
+      const state = await this.pathState(root, path, true, blob);
+      const fileMode = state.kind === "symlink" ? "120000" : state.executable ? "100755" : "100644";
+      const matches = status === "D" ? !state.exists
+        : (state.kind === "file" || state.kind === "symlink") && mode === fileMode && blob?.digest("hex") === oid;
+      if (entry && !matches) state.index_sha256 = sha256(entry);
+      states.push(state);
+    }
+    return states;
   }
 
-  async worktreeFingerprint(): Promise<string> {
-    return this.contentFingerprint(await this.changedProjectPaths(true));
-  }
-
-  private async changedProjectPaths(excludeChatgpt: boolean): Promise<string[]> {
-    const status = await this.status();
-    return [...new Set(status.files.flatMap((file) => [file.original_path, file.path])
-      .filter((path): path is string => Boolean(path))
-      .filter((path) => !excludeChatgpt || !path.startsWith(".chatgpt/")))]
-      .sort((a, b) => a.localeCompare(b));
+  async worktreeFingerprint(statusFiles?: readonly StatusFile[]): Promise<string> {
+    const files = statusFiles ?? (await this.status()).files;
+    const paths = files.flatMap(({ original_path, path }) => original_path ? [original_path, path] : [path]);
+    // pathStates already normalizes, deduplicates and sorts these paths.
+    return this.contentFingerprint(paths.filter((path) => !path.startsWith(".chatgpt/")));
   }
 
   private async indexEntries(paths: readonly string[]): Promise<Map<string, string[]>> {
@@ -171,7 +212,7 @@ export class GitService {
     return entries;
   }
 
-  private async pathState(root: string, path: string, includeIndex: boolean): Promise<GitPathState> {
+  private async pathState(root: string, path: string, includeIndex: boolean, blob?: Hash): Promise<GitPathState> {
     const absolute = join(root, path);
     let kind: GitPathState["kind"] = "file";
     let contentSha: string;
@@ -184,16 +225,19 @@ export class GitService {
       if (stat === undefined) return missingPathState(path);
       if (stat.isSymbolicLink()) {
         kind = "symlink";
-        contentSha = createHash("sha256").update(await readlink(absolute)).digest("hex");
+        const target = await readlink(absolute, "buffer");
+        blob?.update(`blob ${target.length}\0`).update(target);
+        contentSha = sha256(target);
       } else if (stat.isFile()) {
         if (includeIndex) executable = Boolean(stat.mode & 0o100);
-        contentSha = await hashFile(absolute);
+        blob?.update(`blob ${stat.size}\0`);
+        contentSha = await hashFile(absolute, blob);
       } else {
         kind = "other";
-        contentSha = createHash("sha256").update(`other:${stat.mode}:${stat.size}`).digest("hex");
+        contentSha = sha256(`other:${stat.mode}:${stat.size}`);
       }
     } catch (error) {
-      if (!isNotFoundError(error) && (error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
+      if (!hasFsErrorCode(error, "ENOENT", "ENOTDIR")) throw error;
       return missingPathState(path);
     }
     return {
@@ -203,17 +247,6 @@ export class GitService {
       content_sha256: contentSha,
       ...(executable === undefined ? {} : { executable })
     };
-  }
-
-  private async expandRenamePaths(paths: readonly string[]): Promise<string[]> {
-    const selected = new Set(paths);
-    const status = await this.status();
-    return [...new Set(status.files.flatMap((entry) => {
-      if (selected.has(entry.path) || (entry.original_path && selected.has(entry.original_path))) {
-        return [entry.original_path, entry.path].filter((path): path is string => Boolean(path));
-      }
-      return selected.has(entry.path) ? [entry.path] : [];
-    }).concat([...selected]))].sort((left, right) => left.localeCompare(right));
   }
 
   private async diffPathNames(options: { base?: string; compare?: string; staged?: boolean }): Promise<string[]> {
@@ -241,22 +274,36 @@ export class GitService {
 }
 
 function missingPathState(path: string): GitPathState {
-  return { path, exists: false, kind: "missing", content_sha256: createHash("sha256").update("missing").digest("hex") };
+  return { path, exists: false, kind: "missing", content_sha256: sha256("missing") };
 }
 
-async function hashFile(path: string): Promise<string> {
+async function hashFile(path: string, blob?: Hash): Promise<string> {
   return new Promise((resolve, reject) => {
     const hash = createHash("sha256");
     const stream = createReadStream(path);
-    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("data", (chunk) => {
+      hash.update(chunk);
+      blob?.update(chunk);
+    });
     stream.on("error", reject);
     stream.on("end", () => resolve(hash.digest("hex")));
   });
 }
 
-
 type StatusFile = { path: string; original_path?: string; index: string; worktree: string };
 type DiffFile = { path: string; original_path?: string; status?: string; hunks: string[] };
+
+function expandRenamePaths(paths: readonly string[], files: readonly StatusFile[]): string[] {
+  const selected = new Set(paths);
+  const expanded = new Set(paths);
+  for (const { path, original_path } of files) {
+    if (original_path && (selected.has(path) || selected.has(original_path))) {
+      expanded.add(path);
+      expanded.add(original_path);
+    }
+  }
+  return [...expanded].sort((left, right) => left.localeCompare(right));
+}
 
 function parseStatus(porcelain: string): StatusFile[] {
   const fields = porcelain.split("\0");

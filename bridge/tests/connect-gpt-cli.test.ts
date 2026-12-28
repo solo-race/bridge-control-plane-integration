@@ -1,6 +1,6 @@
 import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, expect, test, vi } from "vitest";
 import { runConnectGptCli } from "../src/cli/connect-gpt.js";
 
@@ -17,6 +17,7 @@ describe("connect-gpt config CLI", () => {
     const result = await runCli([], sandbox);
 
     expect(result.code).toBe(1);
+    expect(result.stderr).toContain("--sandbox read-only|workspace-write|danger-full-access");
     expect(result.stderr).toContain("gpt-repo doctor [--config <path>]");
     expect(result.stderr).toContain("gpt-repo runner add <repo_id>");
     expect(result.stderr).toContain("gpt-repo runner remove <repo_id>");
@@ -463,7 +464,10 @@ describe("connect-gpt config CLI", () => {
     expect(passing.stdout).toContain("PASS 1 repo(s) validated.");
   });
 
-  test("check warns when ship-like local operations omit validation", async () => {
+  test.each([
+    { label: "omit validation", settings: {}, warning: "operations.validation_enabled omitted" },
+    { label: "opt out", settings: { validation_enabled: false }, warning: "explicitly disables validation for ship-like local operations" }
+  ])("check warns when ship-like local operations $label", async ({ settings, warning }) => {
     const sandbox = await mkdtemp(join(tmpdir(), "connect-gpt-cli-"));
     const configPath = join(sandbox, "config.local.json");
     const repoRoot = join(sandbox, "repo");
@@ -478,7 +482,8 @@ describe("connect-gpt config CLI", () => {
             enabled: true,
             git_stage_enabled: true,
             git_commit_enabled: true,
-            cleanup_enabled: true
+            cleanup_enabled: true,
+            ...settings
           }
         }
       ],
@@ -490,7 +495,8 @@ describe("connect-gpt config CLI", () => {
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("PASS 1 repo(s) validated.");
     expect(result.stdout).toContain("WARN [VALIDATION_NOT_ENABLED]");
-    expect(result.stdout).toContain("operations.validation_enabled");
+    expect(result.stdout).toContain(warning);
+    expect(result.stdout).not.toContain("SHIP_VALIDATION_TEST_PATHS_NOT_CONFIGURED");
   });
 
   test("check warns when ship-like focused validation paths are not configured", async () => {
@@ -578,6 +584,16 @@ describe("connect-gpt config CLI", () => {
 });
 
 describe("gpt-repo runner CLI", () => {
+  test("records the installed server script, not a Node binary or the task checkout", async ({ onTestFinished }) => {
+    const cwd = await mkdtemp(join(tmpdir(), "gpt-repo-enabled-"));
+    onTestFinished(() => rm(cwd, { recursive: true, force: true }));
+    await mkdir(join(cwd, "repo", ".git"), { recursive: true });
+    expect((await runCli(["mcp", "add", "repo", "--mode", "write"], cwd)).code).toBe(0);
+    expect((await runCli(["runner", "add", "repo", "--enable"], cwd)).code).toBe(0);
+    const config = JSON.parse(await readFile(join(cwd, "config.local.json"), "utf8"));
+    expect(config.delegation_runner.control_plane).toEqual({ executable: resolve("../control-plane/dist/server.js") });
+  });
+
   test("MCP exposure and runner access require separate grants and are revoked together", async ({ onTestFinished }) => {
     const cwd = await mkdtemp(join(tmpdir(), "gpt-repo-exposure-"));
     onTestFinished(() => rm(cwd, { recursive: true, force: true }));

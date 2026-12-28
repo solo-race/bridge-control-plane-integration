@@ -6,7 +6,11 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { ZodError } from "zod";
+import { planeCommand } from "../cli/plane-path.js";
+import { PLANE_ROUTING_KEYS, type PlaneRouting } from "./steering-runtime.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { isRecord } from "../runtime/is-record.js";
+import { firstMcpText } from "../runtime/mcp-content.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import {
   ControlPlaneErrorResponseSchema,
@@ -17,12 +21,9 @@ import {
 
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
 const INHERITED_CONTROL_PLANE_ENV_KEYS = [
-  "CODEX_ALLOWED_ROOTS",
   "CODEX_BIN",
   "CODEX_BINARY_PATH",
-  "CODEX_CONTROL_PLANE_MCP_CONFIG",
   "CODEX_CONTROL_PLANE_MCP_LOG",
-  "CODEX_HOME",
   "CODEX_KB_HISTORY_PROJECTS_ROOT",
   "CODEX_MCP_APPROVAL_RESPONSE_TIMEOUT_SECONDS",
   "CODEX_MCP_CONFIG",
@@ -41,22 +42,19 @@ const INHERITED_CONTROL_PLANE_ENV_KEYS = [
   "CODEX_MCP_MAX_APP_SERVER_PENDING_REQUESTS",
   "CODEX_MCP_MAX_IMAGE_INPUT_BYTES",
   "CODEX_MCP_MAX_IMAGE_INPUT_ITEMS",
-  "CODEX_MCP_PERMISSION_MODE",
   "CODEX_MCP_PI_BINARY",
   "CODEX_MCP_STALLED_TURN_ACTION",
-  "CODEX_MCP_STATE_DB",
   "CODEX_MCP_TAIL_MAX_CHARS",
   "CODEX_MCP_TAIL_MAX_MESSAGES",
   "CODEX_MCP_TURN_STALL_TIMEOUT_SECONDS",
-  "CODEX_PROJECTS_REGISTRY",
-  "CODEX_PROJECTS_ROOT",
-  "CODEX_WORKSPACE_BRIDGE_CONFIG"
+  "CODEX_PROJECTS_REGISTRY"
 ] as const;
 
-export type ControlPlaneClientOptions = {
+type ControlPlaneClientOptions = {
   executablePath: string;
   runner: ControlPlaneRunner;
   callTimeoutMs?: number;
+  routing?: PlaneRouting;
 };
 
 type ConnectionState = "disconnected" | "connecting" | "connected" | "closing" | "exited";
@@ -65,6 +63,7 @@ export class ControlPlaneClient {
   private readonly executablePath: string;
   private readonly runner: ControlPlaneRunner;
   private readonly callTimeoutMs: number;
+  private readonly routing?: PlaneRouting;
   private state: ConnectionState = "disconnected";
   private client: Client | undefined;
   private transport: ControlPlaneTransport | undefined;
@@ -81,6 +80,7 @@ export class ControlPlaneClient {
     }
     this.executablePath = options.executablePath;
     this.runner = options.runner;
+    this.routing = options.routing;
     this.callTimeoutMs = options.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
   }
 
@@ -117,9 +117,8 @@ export class ControlPlaneClient {
         undefined,
         { timeout: this.callTimeoutMs }
       );
-      const resultRecord: Record<string, unknown> = isRecord(result) ? result : {};
-      if (resultRecord.isError === true) {
-        const payload = extractToolPayload(resultRecord, false);
+      if (result.isError === true) {
+        const payload = extractToolPayload(result, false);
         // The fork marks an unsuccessful readiness report as an MCP tool error,
         // even when it supplies the complete preflight report.
         if (tool === "codex_preflight_project_run" && payload.ok === false
@@ -128,7 +127,7 @@ export class ControlPlaneClient {
         }
         throw upstreamCallError(tool, payload);
       }
-      return extractToolPayload(resultRecord, true);
+      return extractToolPayload(result, true);
     } catch (error) {
       if (error instanceof RepoReaderError) throw error;
       if (this.connectionState() === "exited") throw processExitedError();
@@ -161,12 +160,12 @@ export class ControlPlaneClient {
     let client: Client | undefined;
     let transport: ControlPlaneTransport | undefined;
     try {
-      const executable = await validateExecutable(this.executablePath);
+      const { executable, args } = await validateExecutable(this.executablePath);
       transport = new ControlPlaneTransport({
         command: executable,
-        args: [],
+        args,
         cwd: tmpdir(),
-        env: controlPlaneEnvironment(this.runner),
+        env: controlPlaneEnvironment(this.runner, this.routing),
         stderr: "pipe"
       });
       transport.stderr?.on("data", () => undefined);
@@ -256,22 +255,23 @@ function isMcpTimeout(error: unknown): boolean {
   return error instanceof McpError && error.code === ErrorCode.RequestTimeout;
 }
 
-async function validateExecutable(executablePath: string): Promise<string> {
+async function validateExecutable(executablePath: string) {
   if (!isAbsolute(executablePath)) throw new Error("Executable path must be absolute.");
   const resolved = await realpath(executablePath);
   const metadata = await stat(resolved);
   if (!metadata.isFile()) throw new Error("Executable path is not a file.");
-  await access(resolved, constants.X_OK);
-  return resolved;
+  const command = planeCommand(resolved);
+  // Compiled TypeScript is a readable Node entrypoint, not an executable shim.
+  await access(resolved, command.args.length ? constants.R_OK : constants.X_OK);
+  return command;
 }
 
 function extractToolPayload(result: Record<string, unknown>, requirePayload: boolean): Record<string, unknown> {
   if (isRecord(result.structuredContent)) return result.structuredContent;
-  const content = Array.isArray(result.content) ? result.content : [];
-  const textEntry = content.find((entry) => isRecord(entry) && entry.type === "text" && typeof entry.text === "string");
-  if (isRecord(textEntry) && typeof textEntry.text === "string") {
+  const text = firstMcpText(result.content);
+  if (text !== undefined) {
     try {
-      const parsed: unknown = JSON.parse(textEntry.text);
+      const parsed: unknown = JSON.parse(text);
       if (isRecord(parsed)) return parsed;
     } catch {
       // The controlled error below intentionally excludes raw upstream text.
@@ -336,7 +336,7 @@ function processExitedError(dispatched?: false): RepoReaderError {
   );
 }
 
-function controlPlaneEnvironment(runner: ControlPlaneRunner): Record<string, string> {
+function controlPlaneEnvironment(runner: ControlPlaneRunner, routing?: PlaneRouting): Record<string, string> {
   const environment: Record<string, string> = {};
   const keys = runner === "pi_rpc"
     ? [...INHERITED_CONTROL_PLANE_ENV_KEYS, "PI_CODING_AGENT_DIR", "PI_SESSION_DIR"]
@@ -345,10 +345,10 @@ function controlPlaneEnvironment(runner: ControlPlaneRunner): Record<string, str
     const value = process.env[key];
     if (value !== undefined) environment[key] = value;
   }
+  for (const key of PLANE_ROUTING_KEYS) {
+    const value = (routing ?? process.env)[key];
+    if (value !== undefined) environment[key] = value;
+  }
   environment.CODEX_MCP_EXECUTION_MODE = "client";
   return environment;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

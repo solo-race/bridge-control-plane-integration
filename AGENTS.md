@@ -12,7 +12,7 @@ Preserve existing Delegation v3 task, review, lineage, path, secret, and stale-s
 
 ## Setup and validation
 
-- From the repository root, run `corepack pnpm install --frozen-lockfile` and `uv sync --locked --package codex-control-plane-mcp --extra dev`. Maintain the root lockfiles; do not create module-local installs.
-- Use `corepack pnpm --dir bridge` for Bridge scripts. Run the relevant test, typecheck, lint, and build gates before declaring an adapter stage complete.
-- Use `uv run --locked --package codex-control-plane-mcp --extra dev pytest -q control-plane/tests` for Control Plane tests. For cross-module changes, run the local fixture smokes documented in the root README; do not use live runtimes or real credentials for routine validation.
+- Use Node.js 24.2+ with Corepack. From the repository root run `corepack pnpm install --frozen-lockfile` once for both modules. Maintain the root `pnpm-lock.yaml`; do not create module-local installs.
+- Use `corepack pnpm --dir bridge` and `corepack pnpm --dir control-plane` for module scripts. Run the relevant test, typecheck, lint, and build gates before declaring an adapter stage complete.
+- Run `corepack pnpm --dir control-plane test` for control-plane tests. For cross-module changes build both modules, then run the local fixture smokes documented in the root README; do not use live runtimes or real credentials for routine validation.
 - Prefer targeted tests while iterating. Update canonical documentation only when shipped behavior makes it inaccurate; keep stage-specific design in `bridge/docs/plans/`.

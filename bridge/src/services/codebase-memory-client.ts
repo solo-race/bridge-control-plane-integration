@@ -1,6 +1,8 @@
 import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { isRecord } from "../runtime/is-record.js";
+import { firstMcpText } from "../runtime/mcp-content.js";
 
 export interface CodebaseMemoryClient {
   call(tool: string, args: Record<string, unknown>, timeoutMs: number): Promise<Record<string, unknown>>;
@@ -46,17 +48,15 @@ export function createCodebaseMemoryClientFactory(executable: string): CodebaseM
 
     return {
       async call(tool, args, timeoutMs) {
-        const result = await client.callTool({ name: tool, arguments: args }, undefined, { timeout: timeoutMs });
-        const response = result as Record<string, unknown>;
-        const content = Array.isArray(response.content) ? response.content : [];
+        const response = await client.callTool({ name: tool, arguments: args }, undefined, { timeout: timeoutMs });
         if (response.isError === true) {
-          throw new Error(toolErrorMessage(content));
+          const text = firstMcpText(response.content);
+          throw new Error(text ? `Codebase Memory tool failed: ${text.slice(0, 500)}` : "Codebase Memory tool failed.");
         }
         if (isRecord(response.structuredContent)) {
           return response.structuredContent;
         }
-        const textEntry = content.find((entry) => isRecord(entry) && entry.type === "text" && typeof entry.text === "string");
-        const text = isRecord(textEntry) && typeof textEntry.text === "string" ? textEntry.text : undefined;
+        const text = firstMcpText(response.content);
         if (!text) return {};
         const parsed: unknown = JSON.parse(text);
         if (!isRecord(parsed)) throw new Error(`Codebase Memory ${tool} returned a non-object result.`);
@@ -83,14 +83,4 @@ export async function findCodebaseMemoryProject(
     if (candidateRoot === approvedRoot) return candidate.name;
   }
   return undefined;
-}
-
-function toolErrorMessage(content: unknown[]): string {
-  const entry = content.find((candidate) => isRecord(candidate) && candidate.type === "text" && typeof candidate.text === "string");
-  const text = isRecord(entry) && typeof entry.text === "string" ? entry.text : undefined;
-  return text ? `Codebase Memory tool failed: ${text.slice(0, 500)}` : "Codebase Memory tool failed.";
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

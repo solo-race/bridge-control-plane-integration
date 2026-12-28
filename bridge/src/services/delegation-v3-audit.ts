@@ -6,7 +6,7 @@ import type {
 import type { z } from "zod";
 import { unique } from "./unique.js";
 
-export type DelegationAuditV3 = z.infer<typeof DelegationAuditV3Schema>;
+type DelegationAuditV3 = z.infer<typeof DelegationAuditV3Schema>;
 
 const HIGH_STARTING_POINT_COUNT = 12;
 const HIGH_AUTHORIZATION_PATTERN_COUNT = 30;
@@ -135,7 +135,7 @@ type TaskTextZones = {
 };
 
 function taskTextZones(task: DelegationTaskV3): TaskTextZones {
-  const outcomeText = [
+  const outcomeText = task.task_kind === "prompt" ? [task.prompt, task.relevant_context ?? ""] : [
     task.assignment,
     task.outcome.beneficiary,
     task.outcome.current_problem,

@@ -118,7 +118,11 @@ describe("PolicyExplainService", () => {
       allowed: false,
       code: "OPERATIONS_DISABLED"
     });
-    expect(result.guidance).toContain("Use --mode ship for trusted repositories when local validation, stage, commit, recover, and cleanup operations should be enabled.");
+    expect(result.operations.git_remote_available).toBe(false);
+    expect(result.guidance).toContain("Use --mode ship for trusted repositories to enable validation, stage, commit, recover, cleanup and explicit Git fetch, pull and push.");
+    const overview = service.explain({});
+    expect(overview.cleanup.notes).toContainEqual(expect.stringContaining("Git fetch, pull and push"));
+    expect(overview.validation.notes).toEqual(overview.cleanup.notes);
   });
 
   test("explains cleanup allowed globs and tracked-file caveat", () => {
@@ -180,6 +184,7 @@ describe("PolicyExplainService", () => {
     const result = service.explain({ operation: "validation" });
 
     expect(result.requested_operation).toBe("validation");
+    expect(result.operations.git_remote_available).toBe(true);
     expect(result.summary).toContain("validation policy for this repository");
     expect(result.validation).toMatchObject({
       allowed: false,

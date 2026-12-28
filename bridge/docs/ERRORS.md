@@ -51,10 +51,11 @@ All tool errors return:
 | `WRITE_FIND_REQUIRED` | `find` was required for the requested exact-match edit action. |
 | `WRITE_FIND_NOT_FOUND` | The requested `find` text was not present in the target file. |
 | `WRITE_FIND_NOT_UNIQUE` | The requested `find` text appeared more than once in the target file. |
-| `OPERATIONS_DISABLED` | A git or cleanup operation was requested without `operations.enabled`. |
+| `OPERATIONS_DISABLED` | Operations are disabled, or a Git remote action was requested without [ship-mode operations](SETUP.md#git-remote-setup). |
 | `GIT_STAGE_DISABLED` | Git stage or unstage was requested without stage operations enabled. |
 | `GIT_COMMIT_DISABLED` | Git commit was requested without commit operations enabled. |
-| `GIT_HEAD_MISMATCH` | Current HEAD did not match the supplied `expected_head_sha`. |
+| `GIT_HEAD_MISMATCH` | HEAD did not match `expected_head_sha`, or the local branch or HEAD changed during pull. |
+| `GIT_MERGE_CONFLICT` | Pull stopped with conflicts. Resolve and finish the merge locally or run `git merge --abort` locally before retrying. |
 | `GIT_OPERATION_PATHS_REQUIRED` | A git operation requiring explicit paths received an empty path list. |
 | `GIT_OPERATION_TOO_MANY_PATHS` | A git operation exceeded `operations.max_paths_per_operation`. |
 | `GIT_OPERATION_UNSAFE_PATHSPEC` | A git pathspec was broad, shell-like, Git-internal, or otherwise unsafe. Absolute paths, traversal, `.env`, and hard-risk secret paths are also rejected by path and secret policy. |
@@ -76,7 +77,7 @@ All tool errors return:
 | `RUNNER_STEER_REJECTED` | The selected run is not eligible for steering, its active turn does not match the binding, or Control Plane rejected the target. |
 | `RUNNER_STEER_RECEIPT_UNKNOWN` | The Bridge could not confirm the steer receipt and did not resend the message. Inspect Control Plane before attempting another steer. |
 | `WORK_SESSION_REPO_MISMATCH` | Requested work-session state belongs to a different repository id. |
-| `GIT_ERROR` | A git operation failed. |
+| `GIT_ERROR` | A Git operation failed. Remote actions omit raw Git output, which may contain credentials. Check the configured remote, Git access, and branch state before retrying. |
 | `INTERNAL_ERROR` | An unexpected failure was sanitized before returning to the caller. |
 
 ## Non-Envelope Skip Reasons

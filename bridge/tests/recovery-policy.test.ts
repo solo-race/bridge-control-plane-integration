@@ -5,10 +5,9 @@ import {
   isRecoveryDeferred,
   isRecoveryExpired,
   isRejectedGuidanceAction,
-  isTransientRecoveryCode,
   nextAttemptDelayMs,
   observationEndsRecoveryEpisode,
-  OBSERVATION_GUIDANCE_ACTIONS,
+  OBSERVATION_GUIDANCE_ACTION_SET,
   RECOVERY_BACKOFF_BASE_MS,
   RECOVERY_BACKOFF_CAP_MS,
   RECOVERY_WINDOW_MS,
@@ -27,6 +26,9 @@ describe("bounded recovery policy", () => {
     // Zero recorded failures is the first step, and a count that is not a
     // number backs off maximally instead of scheduling an eager retry.
     expect(nextAttemptDelayMs(0)).toBe(2_000);
+    expect(nextAttemptDelayMs(-2)).toBe(2_000);
+    expect(nextAttemptDelayMs(2.9)).toBe(4_000);
+    expect(nextAttemptDelayMs(Number.MAX_SAFE_INTEGER)).toBe(60_000);
     expect(nextAttemptDelayMs(Number.NaN)).toBe(60_000);
     expect(nextAttemptDelayMs(Number.POSITIVE_INFINITY)).toBe(60_000);
   });
@@ -87,7 +89,7 @@ describe("bounded recovery policy", () => {
         expected: "RUNNER_CONTROL_PLANE_CALL_FAILED"
       },
       {
-        evidence: { code: "RUNNER_CONTROL_PLANE_STARTUP_FAILED", retryable: true, diagnostics: { category: "startup" } },
+        evidence: { code: "RUNNER_CONTROL_PLANE_STARTUP_FAILED", retryable: false, diagnostics: { category: "startup" } },
         expected: "RUNNER_CONTROL_PLANE_STARTUP_FAILED"
       },
       {
@@ -122,6 +124,10 @@ describe("bounded recovery policy", () => {
         expected: undefined
       },
       {
+        evidence: { code: "RUNNER_CONTROL_PLANE_INVALID_REQUEST", retryable: false },
+        expected: undefined
+      },
+      {
         evidence: { code: "RUNNER_CONTROL_PLANE_INVALID_REQUEST", retryable: true },
         expected: "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
       },
@@ -143,20 +149,10 @@ describe("bounded recovery policy", () => {
     for (const { evidence, expected } of table) {
       expect(transientRecoveryCode(evidence), JSON.stringify(evidence)).toBe(expected);
     }
-
-    // Code-only classification, which is what the daemon can see, never
-    // promotes a rejected request: without its upstream reason it cannot be
-    // told apart from a malformed one.
-    expect(isTransientRecoveryCode("RUNNER_CONTROL_PLANE_CALL_FAILED")).toBe(true);
-    expect(isTransientRecoveryCode("RUNNER_CONTROL_PLANE_STARTUP_FAILED")).toBe(true);
-    expect(isTransientRecoveryCode("RUNNER_CONTROL_PLANE_PROCESS_EXITED")).toBe(true);
-    expect(isTransientRecoveryCode("RUNNER_CONTROL_PLANE_INVALID_REQUEST")).toBe(false);
-    expect(isTransientRecoveryCode("RUNNER_CONTROL_PLANE_NOT_FOUND")).toBe(false);
-    expect(isTransientRecoveryCode("RUNNER_CONTROL_PLANE_RESPONSE_INVALID")).toBe(false);
   });
 
   test("accepts observation guidance and flags every repair-shaped action", () => {
-    expect(OBSERVATION_GUIDANCE_ACTIONS).toEqual([
+    expect([...OBSERVATION_GUIDANCE_ACTION_SET]).toEqual([
       "observe_operation",
       "poll_operation_status",
       "poll_turn_status",
@@ -166,7 +162,7 @@ describe("bounded recovery policy", () => {
       "read_final_report",
       "inspect_diagnostics"
     ]);
-    for (const action of OBSERVATION_GUIDANCE_ACTIONS) {
+    for (const action of OBSERVATION_GUIDANCE_ACTION_SET) {
       expect(describeGuidance(action)).toEqual({ action, recognized: true });
       expect(isRejectedGuidanceAction(action)).toBe(false);
     }

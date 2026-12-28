@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256 } from "../runtime/sha256.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { FileClassifier } from "./file-classifier.js";
@@ -51,14 +51,14 @@ export class FileReader {
     let language: string | undefined;
     let sizeBytes: number;
     let totalLines: number;
-    let sha256: string;
+    let digest: string;
     let text: string;
     if (ranged && !publicEnvTemplate) {
       language = await this.readTextLanguage(resolved.repoPath, resolved.absolutePath);
       sizeBytes = resolved.stat.size;
       const range = await readFileRange(resolved.absolutePath, resolved.repoPath, sizeBytes, startLine, endLine, maxBytes);
       totalLines = range.totalLines;
-      sha256 = range.sha256;
+      digest = range.sha256;
       text = this.secretScanner.redact(range.text);
       if (!range.complete) {
         warnings.push("Full-file SHA-256 and line count unavailable for this range.");
@@ -80,7 +80,7 @@ export class FileReader {
       const lines = this.secretScanner.redact(rawText).split(/\r?\n/);
       sizeBytes = content.byteLength;
       totalLines = lines.length;
-      sha256 = createHash("sha256").update(content).digest("hex");
+      digest = sha256(content);
       text = lines.slice(startLine - 1, endLine).join("\n");
     }
     // UTF-8 decoding and redaction may expand the returned text.
@@ -90,7 +90,7 @@ export class FileReader {
       path: resolved.repoPath,
       language,
       size_bytes: sizeBytes,
-      sha256,
+      sha256: digest,
       total_lines: totalLines,
       start_line: startLine,
       end_line: Math.min(endLine, totalLines),

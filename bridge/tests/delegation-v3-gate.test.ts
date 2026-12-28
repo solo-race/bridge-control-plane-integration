@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -13,6 +13,8 @@ import { GitOperationsService } from "../src/services/git-operations-service.js"
 import { GitReviewService } from "../src/services/git-review-service.js";
 import { OperationsPolicy } from "../src/services/operations-policy.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
+import { SemanticReviewService } from "../src/services/semantic-review-service.js";
+import { ShipReviewService } from "../src/services/ship-review-service.js";
 import { WritePolicy } from "../src/services/write-policy.js";
 import { parseCodexRunManifest } from "../src/services/codex-run-manifest.js";
 import { writeV3Result } from "./fixtures/delegation-v3-run-fixture.js";
@@ -90,6 +92,30 @@ describe("RNV-03C shared delegation gate", () => {
       expected_staged_paths: ["src/app.ts"],
       dry_run: true
     })).resolves.toMatchObject({ committed_paths: ["src/app.ts"] });
+  });
+
+  test("ship review checks the attested run even when its work is already committed", async () => {
+    const { root } = await gateFixture("enforce");
+    await writeTechnicalRun(root, RUN_A);
+    await changeAndResult(root, RUN_A, "export const localCommit = true;\n");
+    await git(root, ["commit", "-m", "agent work", "--", "src/app.ts"]);
+    await attestTechnical(root, RUN_A);
+    const review = await codexReview(root).review({ repo_id: "fixture", run_id: RUN_A });
+    const payload = review.next_tool_payloads?.repo_ship_review;
+    if (!payload) throw new Error("Expected ship review payload.");
+    const ship = new ShipReviewService({
+      gitReview: gitReview(root),
+      semanticReview: new SemanticReviewService(root, new PathSandbox(root)),
+      failureDiagnose: { async diagnose() { throw new Error("Unexpected failure diagnosis."); } }
+    });
+    const result = await ship.review(payload);
+    expect(result.git_review.delegation_gate.status).toBe("passed");
+    expect(result.ship_readiness.reasons).not.toContain("DELEGATION_GATE_RUN_MISMATCH");
+    expect(result.next_tool_payloads.repo_write_stage_commit).toBeUndefined();
+    expect(result.next_tool_payloads.repo_write_commit).toBeUndefined();
+
+    await git(root, ["commit", "--allow-empty", "-m", "later work"]);
+    expect((await ship.review(payload)).ship_readiness.reasons).toContain("DELEGATION_REVIEW_STATE_CHANGED");
   });
 
   test("a valid attestation permits composite stage-and-commit through both gate checks", async () => {
@@ -248,6 +274,19 @@ describe("RNV-03C shared delegation gate", () => {
     expect(decision.applicable_runs[0]).toMatchObject({ status: "passed", review_status: "valid" });
   });
 
+  test.each(["{ malformed", "{}"])("ensureGate rejects an existing malformed gate (%s) without replacing it", async (text) => {
+    const { root } = await gateFixture("enforce");
+    const manifest = await writeProductRun(root, RUN_A);
+    const path = join(root, ".chatgpt", "codex-runs", RUN_A, "review-gate.json");
+    await writeFile(path, text);
+
+    await expect(new DelegationGateService(root).ensureGate({
+      manifest,
+      write_policy: new WritePolicy({ enabled: true, allowed_globs: [".chatgpt/codex-runs/**"] })
+    })).rejects.toMatchObject({ code: "DELEGATION_REVIEW_GATE_INVALID", diagnostics: { run_id: RUN_A } });
+    expect(await readFile(path, "utf8")).toBe(text);
+  });
+
   test("a valid enforce gate still blocks when its bound manifest is removed or malformed", async () => {
     const fixture = await gateFixture("enforce");
     const written = await writeTechnicalRun(fixture.root, RUN_A);
@@ -267,6 +306,47 @@ describe("RNV-03C shared delegation gate", () => {
       governance_mode: "enforce"
     });
     expect(decision.blocking_reasons).toContain("DELEGATION_REVIEW_GATE_INVALID");
+    expect(decision.warnings).toContain("DELEGATION_GATE_MANIFEST_INVALID");
+  });
+
+  test.each(["run.json", "RESULT.json", "review-gate.json", "review.json", "PROMPT.md"])(
+    "preserves the invalid artifact error for symlinked %s instead of treating it as missing",
+    async (name) => {
+      const fixture = await gateFixture("enforce");
+      const written = await writeTechnicalRun(fixture.root, RUN_A);
+      await changeAndResult(fixture.root, RUN_A, "export const unsafeEvidence = true;\n");
+      await attestTechnical(fixture.root, RUN_A);
+      const path = `.chatgpt/codex-runs/${RUN_A}/${name}`;
+      await unlink(join(fixture.root, path));
+      await symlink(join(fixture.root, "docs", "guide.md"), join(fixture.root, path));
+
+      await expect(new DelegationGateService(fixture.root).evaluate({
+        repo_id: "fixture",
+        paths: ["src/app.ts"],
+        operation: "stage"
+      })).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID", diagnostics: { path } });
+      if (name === "review-gate.json") {
+        await unlink(join(fixture.root, written.manifest_path));
+        await expect(new DelegationGateService(fixture.root).evaluate({
+          repo_id: "fixture",
+          paths: ["src/app.ts"],
+          operation: "stage"
+        })).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID", diagnostics: { path } });
+      }
+    }
+  );
+
+  test("does not treat a malformed result as an absent claim", async () => {
+    const fixture = await gateFixture("enforce");
+    await writeTechnicalRun(fixture.root, RUN_A);
+    await changeAndResult(fixture.root, RUN_A, "export const malformedClaim = true;\n");
+    await writeFile(join(fixture.root, ".chatgpt", "codex-runs", RUN_A, "RESULT.json"), "{ malformed\n");
+
+    await expect(new DelegationGateService(fixture.root).evaluate({
+      repo_id: "fixture",
+      paths: ["src/app.ts"],
+      operation: "stage"
+    })).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
   });
 
   test("tracked operational .chatgpt changes do not stale a content-bound attestation", async () => {

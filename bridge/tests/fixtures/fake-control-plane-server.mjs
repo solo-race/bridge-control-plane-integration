@@ -152,7 +152,7 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
     case "codex_submit_task":
       return submit(args);
     case "codex_get_operation_status": {
-      if (args.operation_id === "missing") {
+      if (args.operation_id === "missing" || scenario === "steer-operation-missing") {
         return toolError("INVALID_ARGUMENT", "Codex operation was not found.");
       }
       if (args.operation_id === "invalid") {
@@ -174,6 +174,62 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
         return toolSuccess(malformed);
       }
       const operation = operations.get(args.operation_id) || operationFromCallLog(args.operation_id);
+      if (scenario === "pi-readonly-review") {
+        const status = operationWithStatus({ ...operation, threadId: operation.threadId ?? "pi-thread" },
+          configuredOperationStatus(args.operation_id));
+        if (status.status !== "completed") return toolSuccess(status);
+        return toolSuccess({
+          ...status, reconciliationState: { trustedTerminal: true },
+          sessionResult: { produced: true, source: "assistant" },
+          finalReport: {
+            text: "Reviewed src/app.ts: no defects found in the exported constant.",
+            truncated: false, threadId: status.threadId, turnId: status.turnId
+          }
+        });
+      }
+      if (scenario.startsWith("execution-")) {
+        const failed = scenario === "execution-failed";
+        const red = scenario === "execution-red";
+        const status = operationWithStatus({
+          ...operation, threadId: operation.threadId ?? "thread-1", turnId: "turn-1"
+        }, failed ? "failed" : "completed");
+        return toolSuccess({
+          ...status,
+          executionObservation: {
+            state: "terminal", process: { state: "exited", exitCode: failed ? 12 : 0 }
+          },
+          reconciliationState: { trustedTerminal: scenario !== "execution-untrusted" },
+          sessionResult: { produced: !failed, source: failed ? null : "assistant" },
+          executionEvidence: {
+            truncated: scenario === "execution-truncated" || scenario.startsWith("execution-earlier-"),
+            ...(scenario.startsWith("execution-earlier-") ? { earlierTests: scenario.slice("execution-earlier-".length) } : {}),
+            actions: [
+              { kind: "write", test: null, outcome: "succeeded", durationMs: 10, exitCode: null, observedAt: new Date().toISOString() },
+              {
+                kind: "command", test: "pnpm test", outcome: red ? "failed" : "succeeded", exitCode: red ? 1 : 0,
+                durationMs: 120, observedAt: new Date().toISOString(), rawArgs: "private command line"
+              }
+            ]
+          },
+          finalReport: {
+            text: "已完成。测试通过。 token=fixture_unsafe_secret", truncated: false,
+            threadId: status.threadId, turnId: scenario === "execution-foreign" ? "other" : status.turnId
+          }
+        });
+      }
+      if (scenario === "observation-progress") {
+        const poll = countCalls(name);
+        if (poll === 3) return toolError("CODEX_STATE_BUSY", "State DB is busy.", true);
+        return toolSuccess(observedOperation(operation, poll));
+      }
+      if (scenario === "observation-late-trusted" || scenario === "observation-late-untrusted") {
+        return toolSuccess({
+          ...operationWithStatus(operation, "failed"),
+          reconciliationState: {
+            trustedTerminal: scenario === "observation-late-trusted", terminalEventAt: "2026-12-20T12:00:00.000000+00:00"
+          }
+        });
+      }
       if (scenario.startsWith("steer-pi-") && operation.runner === "pi_rpc" && operation.operationType !== "steer_turn") {
         return toolSuccess(piSteerTarget(operation));
       }
@@ -222,6 +278,18 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
         return toolSuccess(malformed);
       }
       const requestedStatus = configuredOperationStatus(args.operation_id) || operationStatusForScenario(scenario);
+      if (requestedStatus === "running" && scenario === "answer-poll-busy") {
+        return toolError("CODEX_STATE_BUSY", "State DB is busy.", true);
+      }
+      if (requestedStatus === "running" && (scenario === "answer-poll-stale" || scenario === "answer-poll-fresh")) {
+        return toolSuccess({
+          ...operationWithStatus(operation, requestedStatus),
+          executionObservation: {
+            state: "current", currentStatus: "running",
+            lastObservedAt: scenario === "answer-poll-stale" ? "2020-01-01T00:00:00Z" : new Date().toISOString()
+          }
+        });
+      }
       if (requestedStatus !== undefined) {
         return toolSuccess(operationWithStatus(operation, requestedStatus));
       }
@@ -233,6 +301,7 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
       return toolSuccess(operation);
     }
     case "codex_list_pending_interactions":
+      if (scenario === "projection-busy") return toolError("CODEX_STATE_BUSY", "State DB is busy.", true);
       return toolSuccess(pendingInteractions(args));
     case "codex_answer_pending_interaction":
       return answerPendingInteraction(args);
@@ -284,7 +353,7 @@ function submit(args) {
     "agent_id",
     "title",
     "message",
-    ...(pi ? ["runner", "timeout_seconds", "provider", "model_id", "thinking_level"] : ["model", "reasoning_effort"])
+    ...(pi ? ["runner", "timeout_seconds", "provider", "model_id", "thinking_level"] : ["model", "reasoning_effort", "sandbox", "approval_policy"])
   ]);
   if (Object.keys(args).some((key) => !allowedKeys.has(key))) {
     return toolError("INVALID_ARGUMENT", "Submit contained unrestricted arguments.");
@@ -304,8 +373,8 @@ function submit(args) {
       return toolError("INVALID_ARGUMENT", "Pi submission options were invalid.");
     }
     if (args.timeout_seconds !== undefined
-      && (!Number.isInteger(args.timeout_seconds) || args.timeout_seconds < 1 || args.timeout_seconds > 7200)) {
-      return toolError("INVALID_ARGUMENT", "Pi timeout must be a positive integer at most 7200.");
+      && (!Number.isInteger(args.timeout_seconds) || args.timeout_seconds < 1)) {
+      return toolError("INVALID_ARGUMENT", "Pi timeout must be a positive integer.");
     }
     if (scenario === "pi-model-rejected") {
       return toolError("INVALID_ARGUMENT", "Pi does not support this model.");
@@ -354,7 +423,22 @@ function submit(args) {
     writeDurableIdempotencyState();
     process.exit(23);
   }
-  return toolSuccess(operation);
+  return toolSuccess(scenario === "observation-progress" ? observedOperation(operation, 0) : operation);
+}
+
+function observedOperation(operation, poll) {
+  const at = "2026-12-20T12:01:03.123000+00:00";
+  return {
+    ...operationWithStatus(operation, "running"),
+    pollRecommended: false,
+    executionObservation: {
+      state: "current", recordedStatus: "running", currentStatus: "running", lastObservedAt: at,
+      stage: poll === 0 ? "waiting_for_model" : "executing_tool", process: { state: "running" },
+      connection: "connected", method: "progress", rawCommand: "private"
+    },
+    reconciliationState: { trustedTerminal: false, terminalEventAt: null },
+    ...(poll > 3 ? { interruptState: { requestedAt: at, acknowledgedAt: at } } : {})
+  };
 }
 
 function submitSteer(args) {

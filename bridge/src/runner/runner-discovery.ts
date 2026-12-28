@@ -1,30 +1,16 @@
 import { hostname } from "node:os";
 import { ZodError } from "zod";
-import type { AgentRunnerName, AgentRunnerStatus } from "../delegation/artifact-contracts.js";
+import { TERMINAL_RUNNER_STATUSES, type AgentRunnerName, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
-import { RunnerLockStore, type RunnerLockOwnership } from "../delegation/runner-lock-store.js";
+import { isRunnerLockActive, isRunnerLockLost, RunnerLockStore, type RunnerLockOwnership } from "../delegation/runner-lock-store.js";
+import { clockDate } from "../delegation/clock.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import type { RootRegistry } from "../services/root-registry.js";
 
 /** Hard per-pass bound on the runs inspected for one repository. */
-export const RUNNER_DISCOVERY_MAX_RUNS_PER_REPO = 50;
-
-/**
- * Terminal lifecycle states, mirroring the consumer's selection policy. The
- * consumer keeps its set private, so the vocabulary is duplicated here rather
- * than importing runner internals.
- */
-const TERMINAL_STATUSES: Partial<Record<AgentRunnerStatus["status"], true>> = {
-  completed: true,
-  failed: true,
-  blocked_policy: true,
-  blocked_verification: true,
-  timed_out: true,
-  canceled: true,
-  committed: true
-};
+const RUNNER_DISCOVERY_MAX_RUNS_PER_REPO = 50;
 
 const MAX_REPO_WARNINGS = 20;
 const MAX_STATUS_WARNINGS = 20;
@@ -45,7 +31,7 @@ export type DiscoveredRun = {
   status?: AgentRunnerStatus;
 };
 
-export type DiscoverySkipReason =
+type DiscoverySkipReason =
   | "terminal"
   | "manual"
   | "legacy_manifest"
@@ -55,9 +41,9 @@ export type DiscoverySkipReason =
   | "malformed"
   | "unreadable";
 
-export type DiscoveredBlock = { runId: string; requestedRunner: AgentRunnerName };
+type DiscoveredBlock = { runId: string; requestedRunner: AgentRunnerName };
 
-export type DiscoverySkip = { runId: string; reason: DiscoverySkipReason };
+type DiscoverySkip = { runId: string; reason: DiscoverySkipReason };
 
 export type RepoDiscoveryOutcome = {
   repoId: string;
@@ -71,7 +57,7 @@ export type RepoDiscoveryOutcome = {
 
 export type DiscoveryPass = { scannedAt: string; repos: RepoDiscoveryOutcome[] };
 
-export type RunnerDiscoveryOptions = {
+type RunnerDiscoveryOptions = {
   registry: RootRegistry;
   repoIds: string[];
   maxRunsPerRepo?: number;
@@ -115,7 +101,7 @@ export class DelegationRunDiscovery {
   }
 
   async scan(): Promise<DiscoveryPass> {
-    const scannedAt = this.timestamp();
+    const scannedAt = clockDate(this.now).toISOString();
     const repos: RepoDiscoveryOutcome[] = [];
     const count = this.repoIds.length;
     const offset = count === 0 ? 0 : this.passIndex % count;
@@ -239,7 +225,7 @@ export class DelegationRunDiscovery {
     if (run.runner.mode !== "queued") {
       return { kind: "skip", reason: "manual" };
     }
-    if (status !== undefined && TERMINAL_STATUSES[status.status] === true) {
+    if (status !== undefined && TERMINAL_RUNNER_STATUSES.has(status.status)) {
       return { kind: "skip", reason: "terminal" };
     }
 
@@ -361,14 +347,6 @@ export class DelegationRunDiscovery {
       }
     }
   }
-
-  private timestamp(): string {
-    const value = this.now();
-    if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
-      throw new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "Runner discovery clock returned an invalid timestamp.");
-    }
-    return value.toISOString();
-  }
 }
 
 function discoveredRun(
@@ -437,14 +415,6 @@ function isArtifactInvalid(error: unknown): boolean {
     return error.code === "AGENT_RUN_ARTIFACT_INVALID" || error.code === "RUNNER_RUN_ID_INVALID";
   }
   return error instanceof ZodError || error instanceof SyntaxError;
-}
-
-function isRunnerLockActive(error: unknown): boolean {
-  return error instanceof RepoReaderError && error.code === "RUNNER_LOCK_ACTIVE";
-}
-
-function isRunnerLockLost(error: unknown): boolean {
-  return error instanceof RepoReaderError && error.code === "RUNNER_LOCK_LOST";
 }
 
 function pushWarning(outcome: RepoDiscoveryOutcome, code: string): void {

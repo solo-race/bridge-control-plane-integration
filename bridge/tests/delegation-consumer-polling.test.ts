@@ -14,7 +14,9 @@ import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-st
 import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { AgentRunsService } from "../src/services/agent-runs-service.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
+import { PathSandbox } from "../src/services/path-sandbox.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
@@ -23,14 +25,89 @@ const consumers: DelegationConsumer[] = [];
 const tempRoots: string[] = [];
 
 afterEach(async () => {
-  await Promise.all(consumers.splice(0).map(async (consumer) => {
-    const closable = consumer as DelegationConsumer & { close?: () => Promise<void> };
-    await closable.close?.();
-  }));
+  await Promise.all(consumers.splice(0).map((consumer) => consumer.close()));
   await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
 describe("DelegationConsumer polling", () => {
+  test.each([
+    ["observation-late-trusted", "pollSubmitted", 2],
+    ["observation-late-trusted", "observeAndMapSubmitted", 2],
+    ["observation-late-untrusted", "pollSubmitted", 3]
+  ] as const)("charges a late %s report via %s through the last authoritative endpoint", async (scenario, method, hours) => {
+    const fixture = await createFixture(scenario);
+    const runId = "2026-12-20T100000Z-late-poll";
+    const hour = 3_600_000;
+    const now = () => new Date("2026-12-20T13:00:00Z");
+    const { consumer } = await prepareSubmitted(fixture, runId, 4 * hour, now);
+    const store = new DelegationAttemptStore(fixture.root);
+    await store.write({
+      ...(await store.read("fixture", runId))!, started_at: "2026-12-20T10:00:00.000Z",
+      runtime_active_ms: hour, runtime_active_at: "2026-12-20T11:00:00.000Z"
+    });
+    await consumer[method]({ repoId: "fixture", runId });
+    const detail = await new AgentRunsService(fixture.root, new PathSandbox(fixture.root), { now })
+      .read({ repo_id: "fixture", run_id: runId });
+    expect(detail.run?.runtime).toMatchObject({ active_runtime_ms: hours * hour, remaining_runtime_ms: (4 - hours) * hour });
+  }, 30_000);
+
+  test("retains 11h48m accrued before a terminal poll in both public projections", async () => {
+    const fixture = await createFixture("operation-status-failed");
+    const runId = "2026-12-20T120000Z-long-run";
+    const duration = (11 * 60 + 48) * 60_000;
+    let clock = Date.now();
+    const { consumer } = await prepareSubmitted(fixture, runId, undefined, () => new Date(clock));
+    const attempts = new DelegationAttemptStore(fixture.root);
+    const submitted = (await attempts.read("fixture", runId))!;
+    const start = Date.parse(submitted.started_at);
+    await attempts.write({ ...submitted, updated_at: new Date(start + 516).toISOString() });
+    clock = start + duration;
+    expect((await pollSubmitted(consumer, runId)).stopReason).toBe("failed");
+    expect(await attempts.read("fixture", runId)).toMatchObject({ runtime_active_ms: duration });
+    const service = new AgentRunsService(fixture.root, new PathSandbox(fixture.root), {
+      now: () => new Date(clock + 86_400_000)
+    });
+    const detail = await service.read({ repo_id: "fixture", run_id: runId });
+    const list = await service.read({ repo_id: "fixture" });
+    expect(detail.run?.runtime).toMatchObject({ active_runtime_ms: duration, remaining_runtime_ms: null });
+    expect(list.runs?.[0]?.runtime).toEqual(detail.run?.runtime);
+  });
+
+  test("persists changing observations even when the external status stays running", async () => {
+    const fixture = await createFixture("observation-progress");
+    const runId = "2026-12-20T120000Z-observation";
+    const input = { repoId: "fixture", runId };
+    const { consumer } = await prepareSubmitted(fixture, runId);
+    const store = new ControlPlaneStateStore(fixture.root);
+    const read = () => store.read(input.repoId, runId);
+    expect(await read()).toMatchObject({
+      observation_revision: 1,
+      observation: { executionObservation: { stage: "waiting_for_model" } }
+    });
+    await consumer.pollSubmitted(input);
+    const snapshot = await read();
+    expect(snapshot).toMatchObject({
+      last_external_status: "running", observation_revision: 2,
+      observation: { executionObservation: { stage: "executing_tool" }, reconciliationState: { trustedTerminal: false } }
+    });
+    expect(snapshot?.observation?.executionObservation).not.toHaveProperty("rawCommand");
+    await consumer.pollSubmitted(input);
+    expect(await read()).toEqual(snapshot);
+    await expect(consumer.pollSubmitted(input)).rejects.toMatchObject({ retryable: true });
+    expect(await read()).toMatchObject({
+      observation_revision: 3,
+      observation: { ...snapshot?.observation, communicationFailureAt: expect.any(String) }
+    });
+    await consumer.close();
+    await createConsumer(fixture).reconcileSubmission(input);
+    const recovered = await read();
+    expect(recovered).toMatchObject({
+      last_external_status: "running", observation_revision: 4,
+      observation: { ...snapshot?.observation, interruptState: { acknowledgedAt: expect.any(String) } }
+    });
+    expect(recovered?.observation).not.toHaveProperty("communicationFailureAt");
+  }, 30_000);
+
   test("polls queued -> running -> completed with one adapter launch and three observations", async () => {
     const fixture = await createFixture("valid", {
       statusSequence: ["queued", "running", "completed"],

@@ -10,6 +10,7 @@ import { runPaths } from "../src/delegation/run-store.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { normalizePendingInteractionProjection } from "../src/runner/question-artifact-projection.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
+import { CancelIntentStore } from "../src/delegation/cancel-intent-store.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
@@ -24,11 +25,11 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer question projection", () => {
-  test("rejects a local turn index above the contract limit at the normalizer boundary", () => {
-    expect(() => normalizePendingInteractionProjection({
+  test("normalizes only valid turns and uniquely identified questions", () => {
+    const input: Parameters<typeof normalizePendingInteractionProjection>[0] = {
       repo_id: "fixture",
       run_id: "2026-09-05T100000Z-projection-index-boundary",
-      turn_index: 33,
+      turn_index: 1,
       created_at: "2026-09-05T10:00:00.000Z",
       interaction: {
         identity: {
@@ -50,12 +51,19 @@ describe("DelegationConsumer question projection", () => {
           options: ["yes", "no"]
         }]
       }
-    })).toThrowError(expect.objectContaining({
+    };
+    expect(() => normalizePendingInteractionProjection({ ...input, turn_index: 33 })).toThrowError(expect.objectContaining({
       code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
       diagnostics: {
         category: "question_projection",
         reason: "invalid_local_turn_index"
       }
+    }));
+    expect(() => normalizePendingInteractionProjection({ ...input, created_at: "2026-09-05" }))
+      .toThrowError(expect.objectContaining({ diagnostics: { category: "question_projection", reason: "invalid_timestamp" } }));
+    input.interaction.questions.push(input.interaction.questions[0]!);
+    expect(() => normalizePendingInteractionProjection(input)).toThrowError(expect.objectContaining({
+      diagnostics: { category: "question_projection", reason: "invalid_question", question_index: 1 }
     }));
   });
 
@@ -95,6 +103,31 @@ describe("DelegationConsumer question projection", () => {
     expect(JSON.stringify(question)).not.toContain("thread-1");
     expect(JSON.stringify(question)).not.toContain("turn-1");
   });
+
+  test("a status read does not reset recovery while the pending interaction call keeps failing", async () => {
+    const fixture = await createFixture("projection-busy");
+    const runId = "2026-09-05T100001Z-projection-busy";
+    const input = { repoId: "fixture", runId };
+    const consumer = await submit(fixture, runId);
+    const attempts = new DelegationAttemptStore(fixture.root);
+    const failure = {
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
+      diagnostics: { tool: "codex_list_pending_interactions", upstream_code: "CODEX_STATE_BUSY" }
+    };
+    await expect(consumer.pollSubmitted(input)).rejects.toMatchObject(failure);
+    const first = await attempts.read("fixture", runId);
+    expect(first).toMatchObject({ recovery_attempts: 1, recovery_deadline_at: expect.any(String) });
+    await expect(consumer.pollSubmitted(input)).rejects.toMatchObject(failure);
+    await expect(consumer.reconcileSubmission(input)).rejects.toMatchObject(failure);
+    expect(await attempts.read("fixture", runId)).toMatchObject({
+      recovery_attempts: 3,
+      recovery_deadline_at: first?.recovery_deadline_at
+    });
+
+    await fixture.setScenario("projection-valid");
+    expect((await consumer.reconcileSubmission(input)).status.status).toBe("awaiting_input");
+    expect((await attempts.read("fixture", runId))?.recovery_attempts).toBe(0);
+  }, 15_000);
 
   test("repeated projection preserves question bytes and lifecycle evidence", async () => {
     const fixture = await createFixture("projection-valid");
@@ -283,8 +316,8 @@ describe("DelegationConsumer question projection", () => {
     const first = await submit(fixture, runId);
     await first.observeAndMapSubmitted({ repoId: "fixture", runId });
     const paths = runPaths(runId);
+    const state = (await readControlPlaneState(fixture.root, runId))!;
     const before = {
-      state: await readFile(join(fixture.root, paths.control_plane_path), "utf8"),
       question: await readFile(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json"), "utf8"),
       session: await readFile(join(fixture.root, paths.run_dir, "runner.session.json"), "utf8"),
       status: await readFile(join(fixture.root, paths.status_path), "utf8"),
@@ -297,8 +330,13 @@ describe("DelegationConsumer question projection", () => {
     await expect(restarted.reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
       code: "RUNNER_CONTROL_PLANE_CALL_FAILED"
     });
+    expect(await readControlPlaneState(fixture.root, runId)).toEqual({
+      ...state,
+      observation: { ...state.observation, communicationFailureAt: expect.any(String) },
+      observation_revision: state.observation_revision! + 1,
+      updated_at: expect.any(String)
+    });
     expect({
-      state: await readFile(join(fixture.root, paths.control_plane_path), "utf8"),
       question: await readFile(join(fixture.root, paths.run_dir, "interactions", "turn-0001.question.json"), "utf8"),
       session: await readFile(join(fixture.root, paths.run_dir, "runner.session.json"), "utf8"),
       status: await readFile(join(fixture.root, paths.status_path), "utf8"),
@@ -327,6 +365,13 @@ describe("DelegationConsumer question projection", () => {
     expect(JSON.stringify(result)).not.toContain("thread-1");
     expect(JSON.stringify(result)).not.toContain("turn-1");
     expect(JSON.stringify(result)).not.toContain("upstream");
+    await new CancelIntentStore(fixture.root).requestCancel({ repoId: "fixture", runId, reason: "cancel_requested" });
+    const stopping = await new AgentRunsService(fixture.root, new PathSandbox(fixture.root)).read({
+      repo_id: "fixture", run_id: runId
+    });
+    expect(stopping.run?.cancel?.state).toBe("requested");
+    expect(stopping.run?.interaction).toBeUndefined();
+    expect(stopping.next_tool_payloads.repo_write_agent_reply).toBeUndefined();
   });
 
   test("selects one stable interaction and does not advance from a local reply", async () => {
@@ -379,7 +424,8 @@ describe("DelegationConsumer question projection", () => {
     const beforeEvents = await readOptional(join(fixture.root, runPaths(runId).events_path));
     const beforeState = await readControlPlaneState(fixture.root, runId);
 
-    await expect(consumer.observeAndMapSubmitted({ repoId: "fixture", runId })).rejects.toMatchObject({
+    const method = scenario === "projection-approval" ? "projectPendingInteractions" : "observeAndMapSubmitted";
+    await expect(consumer[method]({ repoId: "fixture", runId })).rejects.toMatchObject({
       diagnostics: { category: "question_projection", reason }
     });
 
@@ -387,6 +433,7 @@ describe("DelegationConsumer question projection", () => {
     expect(await readOptional(join(fixture.root, runPaths(runId).events_path))).toBe(beforeEvents);
     expect(await readControlPlaneState(fixture.root, runId)).toEqual({
       ...beforeState,
+      observation_revision: beforeState!.observation_revision! + 1,
       last_external_status: scenario === "projection-approval" ? "waiting_for_approval" : "waiting_for_user_input",
       updated_at: expect.any(String)
     });
@@ -492,6 +539,7 @@ describe("DelegationConsumer question projection", () => {
     });
     expect(await readControlPlaneState(fixture.root, runId)).toEqual({
       ...beforeState,
+      observation_revision: beforeState!.observation_revision! + 1,
       last_external_status: "waiting_for_user_input",
       updated_at: expect.any(String)
     });

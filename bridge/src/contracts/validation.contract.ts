@@ -1,10 +1,11 @@
 import { z } from "zod";
 import { RepoInputSchema } from "./repo.contract.js";
 
+export const ValidationIdSchema = z.string().regex(/^validation-[A-Za-z0-9-]{1,160}$/);
 export const ValidationProfileSchema = z.enum(["test", "build", "lint", "typecheck", "smoke", "all"]);
 export const ValidationCommandStatusSchema = z.enum(["passed", "failed", "skipped"]);
-export const NodeRuntimeSourceSchema = z.enum(["package.json#volta.node", ".node-version", ".nvmrc", "package.json#engines.node"]);
-export const ValidationRuntimeSchema = z.object({
+const NodeRuntimeSourceSchema = z.enum(["package.json#volta.node", ".node-version", ".nvmrc", "package.json#engines.node"]);
+const ValidationRuntimeSchema = z.object({
   name: z.literal("node").describe("Selected project runtime name."),
   version: z.string().regex(/^\d+\.\d+\.\d+$/).describe("Exact selected Node.js version."),
   source: NodeRuntimeSourceSchema.describe("Repository metadata source that requested the Node.js version.")
@@ -17,7 +18,7 @@ export const ValidateInputSchema = RepoInputSchema.extend({
   timeout_ms: z.number().int().positive().max(300_000).optional().describe("Optional per-command timeout in milliseconds, capped at 300000.")
 });
 
-export const ValidateCommandResultSchema = z.object({
+const ValidateCommandResultSchema = z.object({
   profile: ValidationProfileSchema.describe("Validation profile represented by this command, including a repository-owned all profile."),
   script: z.string().min(1).describe("Selected validation runner name, such as an npm script name or pytest."),
   command: z.string().min(1).describe("Display-only command summary such as npm run test or .venv/bin/python -m pytest."),
@@ -49,6 +50,15 @@ export const ValidateResultSchema = z.object({
   validation_artifact: z.object({
     path: z.string().describe("Repo-relative path to the saved redacted validation artifact.")
   }).optional().describe("Saved validation artifact metadata when validation executed.")
+});
+
+export const ValidationSummarySchema = ValidateResultSchema.pick({
+  repo_id: true, profile: true, focused: true, test_paths: true, status: true
+}).extend({
+  schema_version: z.literal(1),
+  validation_id: ValidationIdSchema,
+  head_sha: z.string().min(1).optional(),
+  worktree_fingerprint: z.string().min(1).optional()
 });
 
 export type ValidateInput = z.infer<typeof ValidateInputSchema>;

@@ -1,6 +1,6 @@
 import { open } from "node:fs/promises";
 import { AgentRunnerEventSchema, type AgentRunnerEvent } from "../delegation/artifact-contracts.js";
-import { RepoReaderError } from "../runtime/errors.js";
+import { isArtifactReadError, RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { PathSandbox } from "./path-sandbox.js";
@@ -9,7 +9,7 @@ import { encodeEventCursor, parseEventCursor } from "./agent-runs-cursor.js";
 const MAX_EVENT_READ_BYTES = 512 * 1024;
 const ESTIMATED_EVENT_BYTES = 4 * 1024;
 
-export type AgentRunEventPage = {
+type AgentRunEventPage = {
   events: AgentRunnerEvent[];
   returned_count: number;
   skipped_count: number;
@@ -34,9 +34,10 @@ export class AgentRunEventsReader {
       resolved = await this.sandbox.resolve(eventsPath);
     } catch (error) {
       if (isNotFoundError(error)) return emptyPage();
+      if (!isArtifactReadError(error)) throw error;
       return emptyPage("AGENT_RUN_EVENTS_UNSAFE");
     }
-    if (!resolved.stat.isFile() || resolved.stat.isSymbolicLink()) {
+    if (!resolved.stat.isFile()) {
       return emptyPage("AGENT_RUN_EVENTS_UNSAFE");
     }
 
@@ -112,7 +113,8 @@ function parseBoundEvent(
         ...(event.summary === undefined ? {} : { summary: redactSensitiveText(event.summary) })
       }
     };
-  } catch {
+  } catch (error) {
+    if (!isArtifactReadError(error)) throw error;
     return { ok: false, warning: "AGENT_RUN_EVENT_INVALID" };
   }
 }

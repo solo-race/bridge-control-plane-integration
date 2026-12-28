@@ -1,15 +1,8 @@
-import type { AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { CANCEL_UNRESOLVED_WARNING } from "../delegation/cancel-intent-store.js";
-import {
-  accrueAttemptRuntime,
-  attemptRuntimeChargeMs,
-  CHARGEABLE_RUNTIME_STATUSES
-} from "../delegation/runtime-accounting.js";
 import { sleepUntil } from "./runner-sleep.js";
 import type { ConsumerSession } from "./delegation-session.js";
 import type {
   DelegationRunSelectionInput,
-  EligibleDelegationRun,
   DelegationPollStopReason,
   DelegationPollOptions,
   PolledDelegationRun
@@ -32,11 +25,6 @@ import {
  */
 export const POLL_IDLE_SLICE_MS = 1_000;
 
-async function delay(milliseconds: number): Promise<void> {
-  if (milliseconds <= 0) return;
-  await new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
-}
-
 /**
  * Wait for an upstream polling recommendation in bounded slices, re-running the
  * caller's idle hook between them. A recommendation longer than one slice can
@@ -46,7 +34,8 @@ async function delay(milliseconds: number): Promise<void> {
 async function waitForRecommendedPoll(
   milliseconds: number,
   signal: AbortSignal,
-  onIdle: (() => Promise<void>) | undefined
+  onIdle: (() => Promise<void>) | undefined,
+  cancelRequested: () => Promise<boolean>
 ): Promise<void> {
   const deadline = Date.now() + milliseconds;
   while (!signal.aborted) {
@@ -55,6 +44,7 @@ async function waitForRecommendedPoll(
     await sleepUntil(Math.min(remainingMs, POLL_IDLE_SLICE_MS), signal);
     if (signal.aborted) return;
     await onIdle?.();
+    if (Date.now() < deadline && await cancelRequested()) return;
   }
 }
 
@@ -65,6 +55,7 @@ export async function pollSubmitted(
 ): Promise<PolledDelegationRun> {
   const context = await consumer.resolveSubmittedObservation(input);
   const adapter = consumer.createAdapter(context);
+  const signal = options.signal ?? new AbortController().signal;
   let observations = 0;
   let status = context.status;
   /** Bounded code for observed guidance the runner records but never executes. */
@@ -78,16 +69,16 @@ export async function pollSubmitted(
     await connectHealthyAdapter(adapter);
     while (true) {
       const operation = await consumer.readAndCacheOperation(adapter, context);
-      await settleRecoveryEpisode(consumer, context.selected, operation.status);
       guidance = guidanceWarning(operation.nextRecommendedAction) ?? guidance;
       observations += 1;
-      await accrueRuntimeCharge(consumer, context.selected, status);
 
       const mapped = await mapObservedOperation(
         consumer,
         buildSubmittedObservation(context.selected, status, operation),
         adapter
       );
+      // Mapping a waiting operation may itself require another upstream call.
+      await settleRecoveryEpisode(consumer, context.selected, operation.status);
       const observed = mapped.observed;
       status = observed.status;
 
@@ -108,13 +99,10 @@ export async function pollSubmitted(
         return finish(mapped.stopReason);
       }
 
-      if (options.signal?.aborted) {
+      if (signal.aborted) {
         return finish("stop_requested");
       }
       const remainingMs = await consumer.remainingRuntimeMs(context.selected, status);
-      if (!operation.pollRecommended && remainingMs !== 0) {
-        return finish("poll_not_recommended");
-      }
       if (remainingMs === 0 && await loadStopIntent(consumer, context.selected.repoId, context.selected.runId) === undefined) {
         await requestRuntimeStop(consumer, context.selected, context.binding.operationId);
       }
@@ -127,26 +115,28 @@ export async function pollSubmitted(
       if (remainingMs === 0 && (attemptedStopIntent?.state !== "requested" || !operation.pollRecommended)) {
         return finish("runtime_budget_exhausted");
       }
-      const recommendedDelayMs = operation.recommendedPollAfterSeconds * 1_000;
-      const delayMs = remainingMs === null || remainingMs === 0
-        ? recommendedDelayMs
-        : Math.min(recommendedDelayMs, remainingMs);
+      if (!operation.pollRecommended) return finish("poll_not_recommended");
+      // An interrupt changes what we're waiting for. Check for confirmation
+      // promptly, but never resubmit an acknowledged request.
+      const delayMs = Math.min(
+        operation.recommendedPollAfterSeconds * 1_000,
+        attemptedStopIntent && attemptedStopIntent.state !== "unresolved" ? POLL_IDLE_SLICE_MS : Infinity,
+        remainingMs || Infinity
+      );
       // The durable runtime checkpoint and lease liveness both run before the
       // wait: a long recommendation must neither lose the runtime it already
       // consumed nor starve the caller's heartbeat.
-      await accrueRuntimeCharge(consumer, context.selected, status);
+      await consumer.accrueRuntimeCharge(context.selected, status);
       await options.onIdle?.();
-      if (options.signal?.aborted) {
+      if (signal.aborted) {
         return finish("stop_requested");
       }
       if (delayMs > 0) {
-        if (options.signal === undefined) {
-          await delay(delayMs);
-        } else {
-          await waitForRecommendedPoll(delayMs, options.signal, options.onIdle);
-        }
+        await waitForRecommendedPoll(delayMs, signal, options.onIdle, async () =>
+          (await loadStopIntent(consumer, input.repoId, input.runId))?.state === "requested"
+        );
       }
-      if (options.signal?.aborted) {
+      if (signal.aborted) {
         return finish("stop_requested");
       }
     }
@@ -160,32 +150,4 @@ export async function pollSubmitted(
   } finally {
     await adapter.close();
   }
-}
-
-/**
- * Checkpoint the runtime charged since the attempt's last anchor. Only
- * statuses whose wall-clock intervals are charged accrue. The cap is what is
- * left *before* the unpersisted interval, so charging that interval can never
- * exceed the budget and can never reopen budget it already consumed.
- */
-async function accrueRuntimeCharge(
-  consumer: ConsumerSession,
-  selected: EligibleDelegationRun,
-  status: AgentRunnerStatus
-): Promise<void> {
-  if (CHARGEABLE_RUNTIME_STATUSES[status.status] !== true) return;
-  const attemptStore = consumer.attemptsFor(selected.root);
-  const attempt = await attemptStore.read(selected.repoId, selected.runId);
-  if (attempt === undefined) return;
-
-  const now = consumer.now();
-  const budget = await consumer.runtimeReaderFor(selected.root).read(selected.run, status, []);
-  const unchargedMs = attemptRuntimeChargeMs(attempt, now.getTime()) - attempt.runtime_active_ms;
-  const remainingBeforeMs = budget.effective_max_runtime_ms === null
-    ? null
-    : Math.max(0, budget.effective_max_runtime_ms - (budget.active_runtime_ms - unchargedMs));
-  await accrueAttemptRuntime(attemptStore, selected.repoId, selected.runId, {
-    now,
-    remainingMs: remainingBeforeMs
-  });
 }

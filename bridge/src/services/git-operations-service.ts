@@ -15,7 +15,6 @@ import { validateRepoPath } from "./path-sandbox.js";
 import { OperationsPolicy } from "./operations-policy.js";
 import { SecretScanner } from "./secret-scanner.js";
 import { DelegationGateService } from "./delegation-gate-service.js";
-import { GitService } from "./git-service.js";
 import { IntegrationReviewService } from "./integration-review-service.js";
 import { PathSandbox } from "./path-sandbox.js";
 import { runGitBounded } from "./git-exec.js";
@@ -87,8 +86,7 @@ export class GitOperationsService {
       repo_id: input.repo_id ?? "unknown",
       paths,
       operation: "stage",
-      head_sha: headSha,
-      review_state_fingerprint: await new GitService(this.root).reviewStateFingerprint()
+      head_sha: headSha
     });
 
     if (!input.dry_run) {
@@ -159,8 +157,7 @@ export class GitOperationsService {
       repo_id: input.repo_id ?? "unknown",
       paths: actualPaths,
       operation: "commit",
-      head_sha: headBefore,
-      review_state_fingerprint: await new GitService(this.root).reviewStateFingerprint()
+      head_sha: headBefore
     });
 
     if (input.dry_run) {
@@ -216,8 +213,7 @@ export class GitOperationsService {
       repo_id: input.repo_id ?? "unknown",
       paths,
       operation: "stage_commit",
-      head_sha: headBefore,
-      review_state_fingerprint: await new GitService(this.root).reviewStateFingerprint()
+      head_sha: headBefore
     });
 
     if (input.dry_run) {
@@ -259,8 +255,7 @@ export class GitOperationsService {
         repo_id: input.repo_id ?? "unknown",
         paths: actualPaths,
         operation: "stage_commit",
-        head_sha: headBefore,
-        review_state_fingerprint: await new GitService(this.root).reviewStateFingerprint()
+        head_sha: headBefore
       });
     } catch (error) {
       if (preStagedPaths.length === 0) {

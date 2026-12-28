@@ -1,3 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
+import { ZodError } from "zod";
+import { sha256 } from "../runtime/sha256.js";
 import type {
   CodexReviewAttestationStatus,
   CodexReviewResult,
@@ -10,7 +13,6 @@ import {
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
 import { delegationManifestSha256V3 } from "./delegation-v3-normalizer.js";
-import { sha256Text } from "./codex-task-policy.js";
 import { hashCanonical } from "./product-contract-service.js";
 import { uniqueSorted } from "./unique.js";
 
@@ -54,8 +56,8 @@ export function buildCodexReviewState(input: {
   const binding = {
     status: "available" as const,
     manifest_sha256: delegationManifestSha256V3(input.manifest),
-    prompt_sha256: sha256Text(input.promptText ?? ""),
-    result_sha256: sha256Text(input.resultText),
+    prompt_sha256: sha256(input.promptText ?? ""),
+    result_sha256: sha256(input.resultText),
     head_sha: input.gitReview.head_sha,
     worktree_fingerprint: input.worktreeFingerprint,
     ...(modernBinding ? { binding_version: 2 as const, pathset_fingerprint: input.worktreeFingerprint } : {}),
@@ -90,7 +92,8 @@ export async function inspectCodexReviewAttestation(input: {
   let attestation: CodexReviewAttestationAny;
   try {
     attestation = CodexReviewAttestationAnySchema.parse(JSON.parse(text) as unknown);
-  } catch {
+  } catch (error) {
+    if (!(error instanceof SyntaxError || error instanceof ZodError)) throw error;
     return { status: "tampered", review_path: input.reviewPath, reasons: ["REVIEW_ATTESTATION_INVALID"] };
   }
   if (attestation.repo_id !== input.repoId || attestation.run_id !== input.runId) {
@@ -110,10 +113,7 @@ export async function inspectCodexReviewAttestation(input: {
   if (input.currentState.status !== "available") {
     return { status: "stale", ...summary, reasons: ["REVIEW_STATE_UNAVAILABLE"] };
   }
-  if (
-    attestation.binding.state_sha256 !== input.currentState.state_sha256
-    || hashCanonical(attestation.binding) !== hashCanonical(input.currentState)
-  ) {
+  if (!isDeepStrictEqual(attestation.binding, input.currentState)) {
     return { status: "stale", ...summary, reasons: ["REVIEW_STATE_CHANGED"] };
   }
   return { status: "valid", ...summary, reasons: [] };

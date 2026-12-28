@@ -8,7 +8,7 @@ import { RepoReaderError } from "../runtime/errors.js";
 import { readSafeRunArtifact, writeSafeRunJson } from "../delegation/safe-artifact.js";
 import { codexRunPaths } from "./codex-run-paths.js";
 import { CodexResultService } from "./codex-result-service.js";
-import { codexReviewAttestationAnySha256 } from "./codex-review-state.js";
+import { hashCanonical } from "./product-contract-service.js";
 import { redactCodexReviewText } from "./codex-review-text.js";
 import { DelegationGateService } from "./delegation-gate-service.js";
 import { parseCodexRunManifest } from "./codex-run-manifest.js";
@@ -109,13 +109,11 @@ export class CodexReviewAttestationService {
       reviewed_at: reviewedAt,
       binding: review.review_state,
       technical_readiness: review.technical_readiness,
-      product_review: review.product_review,
-      review_sha256: "0".repeat(64)
+      product_review: review.product_review
     };
-    const placeholder = CodexReviewAttestationV2Schema.parse(unsigned);
     const attestation = CodexReviewAttestationV2Schema.parse({
       ...unsigned,
-      review_sha256: codexReviewAttestationAnySha256(placeholder)
+      review_sha256: hashCanonical(unsigned)
     });
     const bytes = Buffer.byteLength(`${JSON.stringify(attestation, null, 2)}\n`, "utf8");
     this.writePolicy.assertAllowed({ path: paths.reviewPath, bytes, action: "write" });
@@ -188,7 +186,7 @@ export class CodexReviewAttestationService {
         failed_ids: failed.map(({ criterion_id }) => criterion_id)
       });
     }
-    if (input.product_verdict === "failed" && failed.length === 0) {
+    if (input.product_verdict === "failed" && expectedIds.length > 0 && failed.length === 0) {
       throw reviewError("CODEX_REVIEW_EVIDENCE_INVALID", "Failed product verdict requires at least one failed PAC verdict.");
     }
   }

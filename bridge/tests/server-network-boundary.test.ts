@@ -1,12 +1,14 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { createConnection, createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, onTestFinished, test } from "vitest";
+import { MAX_CHUNK_BYTES } from "../src/contracts/file-transfer.contract.js";
 import { resolveServerHost } from "../src/runtime/network-boundary.js";
 import { PNG_FIXTURE } from "./fixtures/bitmap-previews.js";
 
@@ -153,6 +155,57 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     const next = await postModernMcp(before.port, listRootsCall(2));
     expect(next.headers.get("mcp-session-id")).toBeNull();
     await expectListRoots(next, 2);
+  });
+
+  test("HTTP resumes full-sized file chunks after a restart without logging the payload", { timeout: 45_000 }, async () => {
+    const sandbox = await realpath(await mkdtemp(join(tmpdir(), "bridge-http-transfer-")));
+    const root = join(sandbox, "repo");
+    const digest = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
+    onTestFinished(async () => {
+      await rm(sandbox, { recursive: true, force: true });
+      await rm(join(tmpdir(), `gpt-repo-uploads-${digest(root)}`), { recursive: true, force: true });
+    });
+    const env = { GPT_REPO_CONFIG: join(sandbox, "config.json") };
+    const file = { repo_id: "sample", path: "docs/data.bin" };
+    await mkdir(root);
+    await writeFile(env.GPT_REPO_CONFIG, JSON.stringify({
+      repos: [{ repo_id: file.repo_id, root, display_name: "Sample", writes: { enabled: true } }]
+    }));
+    const prefix = Buffer.alloc(MAX_CHUNK_BYTES, Buffer.from([0x00, 0xff, 0x87, 0x43]));
+    const suffix = Buffer.from("final chunk");
+    const bytes = Buffer.concat([prefix, suffix]);
+    const key = { ...file, size_bytes: bytes.length, sha256: digest(bytes), create_dirs: true };
+    let id = 0;
+    const call = async (port: number, name: string, args: Record<string, unknown>) => {
+      const response = await postModernMcp(port, { id: ++id, method: "tools/call", params: { name, arguments: args } });
+      expect(response.status).toBe(200);
+      return readMcpResponse(response);
+    };
+    const first = await startServer(env);
+    await waitForHealth(first);
+    const partial = await call(first.port, "repo_upload_file", {
+      ...key, offset: 0, chunk_sha256: digest(prefix), data_base64: prefix.toString("base64")
+    });
+    expect(partial).toMatchObject({ result: { structuredContent: { next_offset: prefix.length, complete: false } } });
+    await stopChild(first.child);
+    const second = await startServer(env);
+    await waitForHealth(second);
+    expect(await call(second.port, "repo_upload_file", key)).toMatchObject({
+      result: { structuredContent: { next_offset: prefix.length, complete: false } }
+    });
+    expect(await call(second.port, "repo_upload_file", {
+      ...key, offset: prefix.length, data_base64: suffix.toString("base64")
+    })).toMatchObject({ result: { structuredContent: { next_offset: bytes.length, complete: true } } });
+    expect((await readFile(join(root, file.path))).equals(bytes)).toBe(true);
+    for (const [offset, chunk] of [[0, prefix], [prefix.length, suffix]] as const) {
+      expect(await call(second.port, "repo_download_file", { ...file, offset, expected_sha256: key.sha256 }))
+        .toMatchObject({ result: { structuredContent: {
+          offset, chunk_sha256: digest(chunk), data_base64: chunk.toString("base64"), sha256: key.sha256,
+          next_offset: offset + chunk.length, complete: offset + chunk.length === bytes.length
+        } } });
+    }
+    expect(first.output() + second.output()).not.toContain(prefix.toString("base64").slice(0, 64));
+    expect(first.output() + second.output()).not.toContain(suffix.toString("base64"));
   });
 
   test("stateless HTTP returns native images and document review text", async () => {

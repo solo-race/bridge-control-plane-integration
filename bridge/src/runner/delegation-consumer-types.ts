@@ -1,17 +1,19 @@
+import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import type { AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import type { DelegationRunRecord } from "../delegation/run-store.js";
 import type { RootRegistry } from "../services/root-registry.js";
 import type { ControlPlaneOperation } from "./control-plane-contracts.js";
-import type { ValidatedPendingInteraction } from "./pending-interaction-observation.js";
 
 export type DelegationRunSelectionInput = {
   repoId: string;
   runId: string;
 };
 
+export type DelegationV3RunRecord = DelegationRunRecord & { manifest: DelegationRunManifestV3 };
+
 type SelectedRun = DelegationRunSelectionInput & {
   root: string;
-  run: DelegationRunRecord;
+  run: DelegationV3RunRecord;
 };
 
 export type EligibleDelegationRun = SelectedRun & { existingStatus?: AgentRunnerStatus };
@@ -34,14 +36,6 @@ export type DelegationSubmissionStop = ClaimedDelegationRun & {
 };
 
 export type DelegationSubmissionResult = SubmittedDelegationRun | DelegationSubmissionStop;
-
-export type PendingInteractionsObservation = {
-  operationId: string;
-  threadId?: string;
-  turnId?: string;
-  interactions: ValidatedPendingInteraction[];
-  ignoredUnrelatedCount: number;
-};
 
 export type DelegationPollStopReason =
   | "completed_observed"

@@ -1,5 +1,6 @@
 import type { SemanticFinding, SemanticReviewInput, SemanticReviewResult, SemanticRiskCategory } from "../contracts/semantic-review.contract.js";
 import { FailureEvidenceLoader } from "./failure-evidence-loader.js";
+import { isTestPath } from "./file-classifier.js";
 import { GitService } from "./git-service.js";
 import { PathSandbox, validateRepoPath } from "./path-sandbox.js";
 import { detectSemanticRisks, type ReviewDiffFile } from "./semantic-risk-detectors.js";
@@ -13,18 +14,23 @@ export class SemanticReviewService {
   constructor(private readonly root: string, private readonly sandbox: PathSandbox) {}
 
   async review(input: SemanticReviewInput): Promise<SemanticReviewResult> {
-    const scopedPaths = input.paths ? [...new Set(input.paths.map(validateRepoPath))].sort() : undefined;
+    const scope = input.paths ? new Set(input.paths.map(validateRepoPath)) : undefined;
+    const scopedPaths = scope ? [...scope].sort() : undefined;
     const categories = new Set(input.categories ?? ALL_CATEGORIES);
     const maxFindings = input.max_findings ?? DEFAULT_MAX_FINDINGS;
     const git = new GitService(this.root);
+    const snapshot = git.status();
+    const diff = async (staged: boolean) => scopedPaths
+      ? git.diff({ staged, paths: scopedPaths }, (await snapshot).files)
+      : git.diff({ staged });
     const [status, unstaged, staged, validationEvidence] = await Promise.all([
-      git.status(),
-      git.diff(scopedPaths ? { paths: scopedPaths } : {}),
-      git.diff(scopedPaths ? { staged: true, paths: scopedPaths } : { staged: true }),
+      snapshot,
+      diff(false),
+      diff(true),
       new FailureEvidenceLoader(this.root, this.sandbox).load({ repo_id: input.repo_id })
     ]);
-    const files = mergeDiffFiles(staged.files, unstaged.files).filter((file) => !scopedPaths || scopedPaths.includes(file.path));
-    const reviewedPaths = [...new Set(files.map((file) => file.path))].sort();
+    const files = mergeDiffFiles(staged.files, unstaged.files).filter((file) => !scope || scope.has(file.path));
+    const reviewedPaths = files.map((file) => file.path).sort();
     const symbolPaths = reviewedPaths.filter((path) => SOURCE_PATH.test(path));
     const symbolContext = symbolPaths.length > 0
       ? await new SymbolContextService(this.root, this.sandbox).analyze({
@@ -50,14 +56,14 @@ export class SemanticReviewService {
     const allFindingCount = findings.length;
     findings = findings.slice(0, maxFindings);
     const blockingIds = findings.filter((finding) => finding.blocks_ship).map((finding) => finding.id);
-    const validationStatus = validationEvidence.validation.status ?? "missing";
+    const validationStatus = validationEvidence.validation.status ?? (validationEvidence.invalid ? "invalid" : "missing");
     const warnings = [...validationEvidence.warnings];
     if (unstaged.truncated || staged.truncated) warnings.push("SEMANTIC_DIFF_TRUNCATED");
     if (symbolContext?.truncated) warnings.push("SEMANTIC_SYMBOL_CONTEXT_TRUNCATED");
     if (allFindingCount > findings.length) warnings.push("SEMANTIC_FINDING_LIMIT_REACHED");
-    if (status.files.some((file) => file.index === "?" && (!scopedPaths || scopedPaths.includes(file.path)))) warnings.push("SEMANTIC_UNTRACKED_CONTENT_NOT_REVIEWED");
+    if (status.files.some((file) => file.index === "?" && (!scope || scope.has(file.path)))) warnings.push("SEMANTIC_UNTRACKED_CONTENT_NOT_REVIEWED");
     if (findings.some((finding) => finding.confidence !== "high")) warnings.push("SEMANTIC_HEURISTIC_FINDINGS_PRESENT");
-    const reviewRequired = blockingIds.length > 0 || validationStatus === "failed";
+    const reviewRequired = blockingIds.length > 0 || validationStatus === "failed" || validationStatus === "invalid";
 
     return {
       ok: true,
@@ -81,7 +87,7 @@ export class SemanticReviewService {
         ...(symbolPaths.length > 0 ? { repo_symbol_context: { repo_id: input.repo_id, paths: symbolPaths, direction: "both" as const, depth: 1 } } : {}),
         ...(validationStatus === "failed" ? { repo_failure_diagnose: { repo_id: input.repo_id } } : {})
       },
-      truncated: unstaged.truncated || staged.truncated || Boolean(symbolContext?.truncated) || allFindingCount > findings.length,
+      truncated: validationEvidence.truncated || unstaged.truncated || staged.truncated || Boolean(symbolContext?.truncated) || allFindingCount > findings.length,
       warnings: [...new Set(warnings)].sort()
     };
   }
@@ -94,12 +100,11 @@ function testGapFindings(
   symbolContext: Awaited<ReturnType<SymbolContextService["analyze"]>>
 ): SemanticFinding[] {
   const changedTests = new Set(changedPaths.filter(isTestPath));
+  const relatedTests = symbolContext.affected_tests;
+  if (relatedTests.some((test) => changedTests.has(test))) return [];
   const findings: SemanticFinding[] = [];
   for (const file of files) {
     if (!SOURCE_PATH.test(file.path) || isTestPath(file.path) || renamedPaths.has(file.path) || file.hunks.length === 0 || !hasBehaviorChange(file.hunks)) continue;
-    const symbols = symbolContext.definitions.filter((definition) => definition.path === file.path).map((definition) => definition.name);
-    const relatedTests = symbolContext.affected_tests.filter((test) => !changedTests.has(test));
-    if (symbolContext.affected_tests.some((test) => changedTests.has(test))) continue;
     const confidence = relatedTests.length > 0 ? "medium" : "low";
     findings.push({
       id: `test_gap:${file.path}:1`,
@@ -109,7 +114,7 @@ function testGapFindings(
       title: "Behavior-bearing source changed without a related test change",
       path: file.path,
       evidence: ["The diff changes non-comment source lines.", "No symbol-affine test path is changed in the current worktree."],
-      affected_symbols: symbols,
+      affected_symbols: [],
       related_paths: relatedTests,
       recommended_check: relatedTests.length > 0 ? `Review or run the nearest affected tests: ${relatedTests.slice(0, 5).join(", ")}.` : "Add or identify a focused regression test for the changed behavior.",
       blocks_ship: false
@@ -152,10 +157,6 @@ function mergeDiffFiles(staged: ReviewDiffFile[], unstaged: ReviewDiffFile[]): R
 
 function hasBehaviorChange(hunks: string[]): boolean {
   return hunks.some((hunk) => hunk.split("\n").some((line) => /^[+-](?![+-])/.test(line) && !/^\s*(?:\/\/|\/\*|\*|#|$)/.test(line.slice(1))));
-}
-
-function isTestPath(path: string): boolean {
-  return /(^|\/)(__tests__|tests?|spec)(\/|$)|\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(path);
 }
 
 function compareFindings(left: SemanticFinding, right: SemanticFinding): number {

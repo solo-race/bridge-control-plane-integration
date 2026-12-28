@@ -1,12 +1,11 @@
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { z } from "zod";
 import {
   CurrentWorkSessionInputSchema,
   CurrentWorkSessionResultSchema,
   StartWorkSessionInputSchema,
   StartWorkSessionResultSchema,
   UpdateWorkSessionInputSchema,
-  UpdateWorkSessionResultSchema,
   WorkSessionSchema,
   type CurrentWorkSessionInput,
   type CurrentWorkSessionResult,
@@ -21,40 +20,36 @@ import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { FileWriter } from "./file-writer.js";
 import { formatUtcWorkSessionTimestamp, slugifyLabel } from "./local-id.js";
-import { validateRepoPath, type PathSandbox } from "./path-sandbox.js";
+import { validateRepoPath, PathSandbox } from "./path-sandbox.js";
+import { unique } from "./unique.js";
 import type { WritePolicy } from "./write-policy.js";
 
 const WORK_SESSION_DIR = ".chatgpt/work-sessions";
 const CURRENT_PATH = `${WORK_SESSION_DIR}/current.json`;
 
-type CurrentPointer = {
-  schema_version: 1;
-  repo_id: string;
-  work_session_id: string;
-  session_path: string;
-  title: string;
-  objective: string;
-  status: WorkSession["status"];
-  next_action: string;
-  updated_at: string;
-};
+const CurrentPointerSchema = WorkSessionSchema.pick({ repo_id: true, work_session_id: true })
+  .extend({ session_path: z.string() })
+  .refine((pointer) => pointer.session_path === sessionPath(pointer.work_session_id), "Mismatched work-session pointer.");
 
 export class WorkSessionService {
   private readonly writer?: FileWriter;
+  private readonly sandbox: PathSandbox;
 
   constructor(
-    private readonly root: string,
+    root: string,
     sandbox?: PathSandbox,
     policy?: WritePolicy,
     private readonly now: () => Date = () => new Date()
   ) {
+    this.sandbox = sandbox ?? new PathSandbox(root);
     if (sandbox && policy) this.writer = new FileWriter(root, sandbox, policy);
   }
 
   async start(rawInput: StartWorkSessionInput): Promise<StartWorkSessionResult> {
     const input = StartWorkSessionInputSchema.parse(rawInput);
-    const timestamp = this.now().toISOString();
-    const workSessionId = input.work_session_id ?? generatedId(input.title, this.now());
+    const now = this.now();
+    const timestamp = now.toISOString();
+    const workSessionId = input.work_session_id ?? generatedId(input.title, now);
     const session: WorkSession = WorkSessionSchema.parse({
       schema_version: 1,
       work_session_id: workSessionId,
@@ -64,16 +59,10 @@ export class WorkSessionService {
       status: "active",
       created_at: timestamp,
       updated_at: timestamp,
-      constraints: uniqueStrings(input.constraints ?? []),
+      constraints: unique(input.constraints ?? []),
       files_inspected: uniquePaths(input.files_inspected ?? []),
-      decisions: [],
-      assumptions: [],
       touched_files: uniquePaths(input.touched_files ?? []),
-      pending_patchsets: [],
-      validation_results: [],
-      unresolved_risks: [],
-      next_action: input.next_action,
-      warnings: []
+      next_action: input.next_action
     });
     assertSafeSessionText(session);
     return this.writeSession(session, input.dry_run ?? false);
@@ -89,17 +78,17 @@ export class WorkSessionService {
       ...existing,
       status: input.status ?? existing.status,
       updated_at: this.now().toISOString(),
-      files_inspected: uniquePaths([...(existing.files_inspected ?? []), ...(input.append_files_inspected ?? [])]),
-      touched_files: uniquePaths([...(existing.touched_files ?? []), ...(input.append_touched_files ?? [])]),
-      decisions: uniqueStrings([...(existing.decisions ?? []), ...(input.append_decisions ?? [])]),
-      assumptions: uniqueStrings([...(existing.assumptions ?? []), ...(input.append_assumptions ?? [])]),
-      pending_patchsets: uniqueObjects([...(existing.pending_patchsets ?? []), ...(input.append_pending_patchsets ?? [])]),
-      validation_results: uniqueObjects([...(existing.validation_results ?? []), ...(input.append_validation_results ?? [])]),
-      unresolved_risks: uniqueStrings([...(existing.unresolved_risks ?? []), ...(input.append_unresolved_risks ?? [])]),
+      files_inspected: uniquePaths([...existing.files_inspected, ...(input.append_files_inspected ?? [])]),
+      touched_files: uniquePaths([...existing.touched_files, ...(input.append_touched_files ?? [])]),
+      decisions: unique([...existing.decisions, ...(input.append_decisions ?? [])]),
+      assumptions: unique([...existing.assumptions, ...(input.append_assumptions ?? [])]),
+      pending_patchsets: uniqueObjects([...existing.pending_patchsets, ...(input.append_pending_patchsets ?? [])]),
+      validation_results: uniqueObjects([...existing.validation_results, ...(input.append_validation_results ?? [])]),
+      unresolved_risks: unique([...existing.unresolved_risks, ...(input.append_unresolved_risks ?? [])]),
       next_action: input.next_action ?? existing.next_action
     });
     assertSafeSessionText(session);
-    return UpdateWorkSessionResultSchema.parse(await this.writeSession(session, input.dry_run ?? false));
+    return this.writeSession(session, input.dry_run ?? false);
   }
 
   async current(rawInput: CurrentWorkSessionInput): Promise<CurrentWorkSessionResult> {
@@ -108,9 +97,9 @@ export class WorkSessionService {
       return this.currentById(input.repo_id, input.work_session_id, "explicit_id");
     }
 
-    let pointer: CurrentPointer;
+    let pointer: z.infer<typeof CurrentPointerSchema>;
     try {
-      pointer = parseCurrentPointer(await readFile(join(this.root, CURRENT_PATH), "utf8"));
+      pointer = CurrentPointerSchema.parse(await this.readJson(CURRENT_PATH));
     } catch (error) {
       if (isNotFoundError(error)) {
         return CurrentWorkSessionResultSchema.parse({
@@ -132,14 +121,13 @@ export class WorkSessionService {
         warnings: ["CURRENT_WORK_SESSION_REPO_MISMATCH"]
       });
     }
-    return this.currentById(input.repo_id, pointer.work_session_id, "current_pointer", CURRENT_PATH);
+    return this.currentById(input.repo_id, pointer.work_session_id, "current_pointer");
   }
 
   private async currentById(
     repoId: string,
     workSessionId: string,
-    lookupSource: "current_pointer" | "explicit_id",
-    currentPath?: typeof CURRENT_PATH
+    lookupSource: "current_pointer" | "explicit_id"
   ): Promise<CurrentWorkSessionResult> {
     try {
       const session = await this.readSession(workSessionId);
@@ -156,7 +144,7 @@ export class WorkSessionService {
         continuity_state: session.status === "completed" ? "completed_history" : session.status,
         work_session_id: workSessionId,
         session_path: sessionPath(workSessionId),
-        ...(currentPath ? { current_path: currentPath } : {}),
+        ...(lookupSource === "current_pointer" ? { current_path: CURRENT_PATH } : {}),
         ...(includeSession ? { session } : {}),
         warnings: lookupSource === "current_pointer"
           ? session.status === "completed"
@@ -223,8 +211,16 @@ export class WorkSessionService {
   }
 
   private async readSession(workSessionId: string): Promise<WorkSession> {
-    const raw = await readFile(join(this.root, sessionPath(workSessionId)), "utf8");
-    return WorkSessionSchema.parse(JSON.parse(raw));
+    const session = WorkSessionSchema.parse(await this.readJson(sessionPath(workSessionId)));
+    if (session.work_session_id !== workSessionId) {
+      throw new RepoReaderError("VALIDATION_ERROR", "Work-session identity does not match the requested file.");
+    }
+    return session;
+  }
+
+  private async readJson(path: string): Promise<unknown> {
+    const { absolutePath } = await this.sandbox.resolve(path);
+    return JSON.parse(await readFile(absolutePath, "utf8"));
   }
 }
 
@@ -236,7 +232,7 @@ function sessionPath(workSessionId: string): string {
   return `${WORK_SESSION_DIR}/${workSessionId}.json`;
 }
 
-function currentPointer(session: WorkSession, path: string): CurrentPointer {
+function currentPointer(session: WorkSession, path: string) {
   return {
     schema_version: 1,
     repo_id: session.repo_id,
@@ -250,24 +246,15 @@ function currentPointer(session: WorkSession, path: string): CurrentPointer {
   };
 }
 
-function parseCurrentPointer(raw: string): CurrentPointer {
-  const parsed = JSON.parse(raw) as CurrentPointer;
-  validateRepoPath(parsed.session_path);
-  return parsed;
-}
-
 function uniquePaths(values: string[]): string[] {
-  return uniqueStrings(values.map((value) => {
+  return unique(values.map((value) => {
     try {
       return validateRepoPath(value);
-    } catch {
+    } catch (error) {
+      if (!(error instanceof RepoReaderError)) throw error;
       throw new RepoReaderError("VALIDATION_ERROR", `Unsafe work-session path: ${value}`);
     }
   }));
-}
-
-function uniqueStrings(values: string[]): string[] {
-  return [...new Set(values)];
 }
 
 function uniqueObjects<T>(values: T[]): T[] {

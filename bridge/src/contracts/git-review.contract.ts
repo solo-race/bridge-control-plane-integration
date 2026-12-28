@@ -71,7 +71,7 @@ const CommitPayloadSchema = z.object({
   dry_run: z.boolean()
 });
 
-export const GitReviewNextToolPayloadsSchema = z.object({
+const GitReviewNextToolPayloadsSchema = z.object({
   repo_write_stage_commit: StageCommitPayloadSchema.extend({ dry_run: z.literal(false) }).optional(),
   repo_write_commit: CommitPayloadSchema.extend({ dry_run: z.literal(false) }).optional(),
   repo_write_recover: RecoverPayloadSchema.extend({ dry_run: z.literal(false) }).optional(),
@@ -124,6 +124,6 @@ export const GitReviewResultSchema = z.object({
   next_tool_payloads: GitReviewNextToolPayloadsSchema
 });
 
-export type ReviewDetail = z.infer<typeof ReviewDetailSchema>;
-export type GitReviewInput = z.infer<typeof GitReviewInputSchema>;
+// Ship review binds its gate to a run without exposing run_id on repo_git_review.
+export type GitReviewInput = z.infer<typeof GitReviewInputSchema> & { run_id?: string };
 export type GitReviewResult = z.infer<typeof GitReviewResultSchema>;

@@ -1,12 +1,12 @@
 # Tools And Workflows
 
-GPT Repo MCP exposes 50 focused repository tools to ChatGPT. You normally do
+GPT Repo MCP exposes 56 focused repository tools to ChatGPT. You normally do
 not need to call them by name. Describe the outcome you want, and ChatGPT uses
 the connector's instructions and tool descriptions to choose an appropriate
 workflow.
 
 This guide explains what the tools enable, when ChatGPT uses them, which calls
-have local side effects, and where the safety boundaries are. For exact machine
+have local or remote side effects, and where the safety boundaries are. For exact machine
 schemas, inspect the connected server through ChatGPT Developer Mode or the
 [MCP Inspector](#inspect-exact-schemas).
 
@@ -42,6 +42,7 @@ review, and an approved local commit.
 | Validate | Runs a repository-approved check | `repo_validate` |
 | Review | Examines Git state, the real diff, and readiness evidence | `repo_git_review`, `repo_ship_review` |
 | Finish | Creates one reviewed local commit | `repo_write_stage_commit` |
+| Sync on request | Fetches branches, pulls changes, or publishes HEAD to one named branch | `repo_git_fetch`, `repo_git_pull`, `repo_git_push` |
 | Recover | Reverses only the reviewed affected paths | `repo_write_recover` |
 
 Specialist tools for code indexing, transactional patchsets, work continuity,
@@ -56,27 +57,28 @@ repository work.
 | Read-only | `read`, `write`, or `ship` | Reads bounded repository or Git evidence without changing local state |
 | File or local-note write | `write` or `ship` | Changes approved files or creates approved local working metadata |
 | Validation or local Git mutation | `ship` | Runs an approved profile, recovers paths, stages files, or creates a local commit |
+| Git remote action | `ship` | Contacts a configured remote using Git/gh credentials, without a separate Bridge grant |
 | Optional code indexing | Explicit approval and configured provider | Starts or checks bounded indexing for the approved repository |
 
-The ChatGPT host normally presents an approval prompt for calls with local side
-effects. Host approval does not replace server policy: the server rechecks the
-repository, path, permission, current state, size, secret, validation, and Git
-requirements before acting.
+The ChatGPT host may present an approval prompt for calls with side effects.
+Host approval does not replace server policy: the server rechecks the
+applicable requirements for each tool before acting.
 
 No tool provides arbitrary shell execution, unrestricted filesystem access,
-automatic push, automatic deployment, force operations, or branch management.
+automatic push, automatic deployment, blind force push, or branch deletion.
 
 ## Tool Groups
 
 | Goal | Tools | Count |
 | --- | --- | ---: |
 | Access and policy | Repository discovery and effective-policy explanation | 2 |
-| Understand and plan | Tree, search, reads, context, indexing, briefs, inventory, decisions, and planning | 11 |
-| Edit and continue | Direct writes, work sessions, handoffs, and latest-write evidence | 7 |
+| Understand and plan | Tree, search, reads, context, indexing, briefs, inventory, decisions, and planning | 14 |
+| Edit and continue | Direct writes, work sessions, handoffs, and latest-write evidence | 8 |
 | Validate and review | Approved checks, diagnosis, semantic review, ship review, and Git evidence | 8 |
+| Sync Git | Fetch, pull, or push one designated branch | 3 |
 | Complete or recover | Local Git completion, recovery, cleanup, and operation history | 8 |
 | Transactional patchsets | Prepare, apply, review, and roll back a bounded change set | 4 |
-| External-agent coordination | Prepare tasks, inspect results, answer questions, steer Codex or Pi, and record reviews | 8 |
+| External-agent coordination | Prepare tasks, inspect results, answer questions, steer a supported turn or cancel Codex or Pi, and record reviews | 9 |
 
 ## Access And Policy
 
@@ -89,8 +91,8 @@ does not scan repository contents.
 ### `repo_policy_explain`
 
 **Read-only.** Explains what ChatGPT may read, write, validate, recover, clean,
-stage, or commit for a repository and optional path. Use it when a capability
-is unexpectedly blocked or before enabling broader access.
+stage, or commit for a repository and optional path. `operations.git_remote_available`
+indicates ship-mode access, not whether the Git host will accept a request.
 
 ## Understand And Plan
 
@@ -125,6 +127,15 @@ separate 1,000,000-byte scan budget; exceeding either limit returns a
 still require the bounded whole-file secret check. When a range ends before
 the whole file has been read, `sha256` is empty and `total_lines` is a lower
 bound, with a warning. Use a full-file read when you need the file hash.
+
+### `repo_download_file`
+
+**Read-only byte ranges.** Pass `repo_id` and `path` for the first chunk, or
+`max_bytes: 0` for metadata. Decode `data_base64` at `offset`, check
+`chunk_sha256`, then request `offset: next_offset` with the first response's
+`sha256` as `expected_sha256`. Stop at `complete: true` and verify the full
+size and SHA-256. Restart if the source changes. This is independent of
+delegation; it supports binary files and does not redact or return secret matches.
 
 ### `repo_preview_image`
 
@@ -200,6 +211,25 @@ does not edit files or make the plan authoritative.
 
 ## Edit And Continue
 
+### `repo_upload_file`
+
+**Policy-controlled binary write.** Send `repo_id`, `path`, full decoded
+`size_bytes` and lowercase hex `sha256` on each call. To replace existing bytes,
+also supply `expected_old_sha256`; use `create_dirs: true` for missing parents.
+Add `offset`, `data_base64` and optionally `chunk_sha256` per chunk. Start at
+zero, follow `next_offset`, and omit chunk fields to query progress after
+interruption. Retrying identical bytes is safe. Use `abort: true` to discard
+a partial upload. Only a complete verified file is published.
+
+Both directions allow up to 64 KiB per decoded chunk and 32 MiB per file.
+Read limits can further constrain a chunk. The **entire** upload must fit
+`writes.max_bytes_per_write` (default 1 MiB). Up to 16 unfinished uploads
+per repository use private OS temporary storage outside exposed roots;
+inactive partials expire after 24 hours. Use authorized regular files, not
+links, Git internals or nested repositories. Uploads cannot change run state.
+See [Resumable file delivery](WRITE_WORKFLOWS.md#resumable-file-delivery)
+for a worked example, including recovery after a lost response.
+
 ### `repo_write_file`
 
 **Writes one approved file.** Creates, replaces, appends, prepends, or performs
@@ -261,7 +291,8 @@ checks. It does not run the suggested check or claim a heuristic as proof.
 
 **Read-only.** Reviews bounded diffs for deterministic semantic risks and marks
 confidence. Use it when the user wants focused risk evidence without a full
-completion review.
+completion review. Invalid or oversized saved validation evidence reports
+`validation_status: "invalid"` and requires review; absent evidence reports `"missing"`.
 
 ### `repo_ship_review`
 
@@ -293,6 +324,53 @@ evidence for reviewing what actually changed.
 **Read-only.** Reviews current Git status and diff, identifies risk, considers
 validation and applicable review gates, and returns exact completion or
 recovery payloads when safe. It does not mutate Git itself.
+
+## Sync Git
+
+These are explicit **ship-mode** actions over HTTP, stdio, or the local CLI.
+Provide `repo_id` and optionally a configured `remote` name (default `origin`).
+Git uses [existing credentials](SETUP.md#git-remote-setup). No separate Bridge
+approval is required. Do not send URLs, tokens, refspecs or command-line flags.
+For pull and push, `expected_head_sha` optionally pins the starting local commit.
+Cancellation is best effort. A stateless HTTP client may stop waiting while
+Git continues. After a timeout or cancellation, verify the outcome locally and
+on the remote before retrying. Cancellation cannot undo a published update.
+
+Example request:
+
+```text
+In app, pull origin/main into my current branch only if it can fast-forward.
+If that succeeds, push HEAD to origin's review/fix branch without forcing it.
+```
+
+### `repo_git_fetch`
+
+**Updates remote-tracking refs.** Pass a short `branch` name for one branch
+and its `fetched_sha`, or omit it for all branches. Does not merge, prune,
+fetch tags or change the worktree. Use before comparing a cached origin ref
+with the local HEAD when fresh counts are needed.
+
+### `repo_git_pull`
+
+**Fetches and merges into the checked-out branch.** The remote `branch`
+defaults to the local branch name. Start with a clean index and tracked files.
+Pull refuses changes that overlap ignored local files or private delegation
+run state. A failed merge can still leave refreshed remote-tracking refs.
+The default `--no-ff` creates a merge commit for incoming changes even when a
+fast-forward is possible. Conflicts stop with `GIT_MERGE_CONFLICT`; resolve
+or abort the merge locally. Set `ff_only: true` to refuse divergent histories
+instead of creating a merge commit.
+
+### `repo_git_push`
+
+**Publishes local HEAD to one required destination `branch`.** For example,
+`{"repo_id":"app","branch":"review/fix"}` asks Git to create or fast-forward
+only `refs/heads/review/fix`. Choose a trusted remote with a single push URL
+and normal same-name tracking mappings. Bridge sends no other branch or tag
+updates. The remote server controls its own symbolic refs and hooks.
+Only set `force: true` on explicit user request. This uses a branch-specific
+`--force-with-lease` against the cached remote tip. A missing or stale tip
+blocks the rewrite; fetch and review new work before reconsidering it.
 
 ## Complete Or Recover
 
@@ -381,13 +459,27 @@ and lifecycle.
 
 ### `repo_prepare_codex_task`
 
-**Read-only preview.** Validates a bounded external-agent task, authorization
-scope, preservation rules, exclusions, acceptance criteria, and approved
-validation before writing any artifact.
+**Read-only preview.** Supply an original `prompt` (up to 32,000 characters)
+and an explicit `authorization_scope`. Use the same input for the write tool;
+preview is optional. Structured tasks are still supported. Product contracts and
+product or technical acceptance criteria are not needed to delegate a prompt.
 
-Delegation v3 limits `assignment` to 4,000 characters and
-`relevant_context` to 2,000. Reference long specifications by repository
-path rather than pasting them into the task.
+```json
+{
+  "repo_id": "demo",
+  "prompt": "Fix the empty-state label and report what you tested.",
+  "authorization_scope": ["src/**", "tests/**"],
+  "runner": {
+    "mode": "queued", "requested_runner": "codex_app_server",
+    "model": "configured-model", "reasoning_effort": "high",
+    "max_runtime_ms": 3600000, "sandbox": "workspace-write",
+    "approval_policy": "on-request"
+  }
+}
+```
+
+Use an available model or omit the model override. Scope, runner allowlists,
+sandbox, approval settings, secrets and repository policy remain in effect.
 
 ### `repo_write_codex_task`
 
@@ -417,10 +509,17 @@ options before setting them.
 ### `repo_agent_runs`
 
 **Read-only.** Lists bounded run state or reads one selected run with sanitized
-events and current structured questions. For a bound Codex run, the optional
-`control_plane_status` is the last recorded upstream operation status.
-`effective_status` still reports the bridge's local lifecycle and verification;
-an upstream status update alone does not advance the local lifecycle revision.
+events and current structured questions. `effective_status` describes the local
+lifecycle; `control_plane_status` is history, **not** proof of live work.
+Use `control_plane.activity` and its `executionObservation`,
+`reconciliationState` and `interruptState` to distinguish waiting for a model,
+tool execution, approval, process exit, communication failure and unknown
+outcome. A stale observation cannot establish live activity. Detail mode
+includes `run.status.execution` for new queued tasks: observed actions, tests,
+exit information, Git and artifact hashes, and the agent’s bounded prose report.
+See [observations and outcomes](DELEGATION_ARTIFACTS.md#observations-and-outcomes).
+`runtime.active_runtime_ms` records active budget time, not liveness; terminal
+totals no longer advance.
 When a local runner daemon publishes
 supervisor evidence for the repository, the same response reports its readiness,
 liveness, upstream worker status, heartbeat, last scan, and active run. It does
@@ -433,11 +532,21 @@ environment values, or the daemon's publisher identity.
 questions for an external run. It cannot change scope, supply commands, select
 models, or resume the external process.
 
+### `repo_cancel_codex_task`
+
+Request cancellation by `repo_id` and `run_id`. The same binding and intent
+as the operator CLI are used. The runner owning the lease interrupts the bound
+Plane operation; `requested` does **not** mean stopped. Check `repo_agent_runs`
+for confirmation. Before submission, the lease holder closes a canceled queue
+entry locally. `run.cancel` shows delivery separately from the observed outcome.
+Callers cannot choose a process or Plane operation ID.
+
 ### `repo_steer_codex_turn`
 
 **Approval-required write.** Send `repo_id`, `run_id`, and `message` to steer an
-active queued Delegation v3 Codex App Server or Pi RPC run within its original
-scope. The repository must permit writes to the run's prompt path and be enabled in
+active queued Delegation v3 Codex App Server run within its original scope.
+Pi steering requires a Plane with Pi steer support; the bundled Plane supports
+Codex steering only. The repository must permit writes to the run's prompt path and be enabled in
 `delegation_runner.repos`; the Bridge uses the absolute path configured in
 `delegation_runner.control_plane.executable` in client mode against the same
 Control Plane as the runner. For an enabled repository, a missing or relative
@@ -465,7 +574,9 @@ resend, switch runners, or fall back to a new turn.
 
 **Read-only.** Reviews an external result against its task, authorized paths,
 acceptance evidence, current Git state, and actual changed files. Agent claims
-are evidence, not automatic approval.
+are evidence, not automatic approval. For observed runs, `outcomes` separates
+execution, observed tests, [user acceptance](DELEGATION_ARTIFACTS.md#observations-and-outcomes)
+and runner commit permission.
 
 ### `repo_write_codex_review`
 
@@ -550,7 +661,7 @@ for the minimal client configuration.
 
 The built package also declares the `gpt-repo-stdio` bin for that entrypoint.
 The stdio adapter registers the reviewed default tier, optionally adding
-[three delegation tools](SETUP.md#local-pi-review-from-spinecodex) with
+[four delegation tools](SETUP.md#local-pi-review-from-spinecodex) with
 `--enable-delegation`, while the
 HTTP adapter registers the full registry; schemas are identical either way
 because both adapters register the same canonical contracts. Configuration is

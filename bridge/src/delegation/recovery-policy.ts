@@ -59,7 +59,7 @@ export const RUNNER_RECOVERY_GUIDANCE_REJECTED = "RUNNER_RECOVERY_GUIDANCE_REJEC
  * the work itself. Everything else, and especially a malformed response or a
  * rejected request, stays a failure of this pass only.
  */
-export const TRANSIENT_RECOVERY_CODES: Readonly<Partial<Record<RepoReaderErrorCode, true>>> = {
+const TRANSIENT_RECOVERY_CODES: Readonly<Partial<Record<RepoReaderErrorCode, true>>> = {
   RUNNER_CONTROL_PLANE_CALL_FAILED: true,
   RUNNER_CONTROL_PLANE_PROCESS_EXITED: true,
   RUNNER_CONTROL_PLANE_STARTUP_FAILED: true
@@ -83,31 +83,22 @@ const BUSY_UPSTREAM_CODES: Readonly<Partial<Record<string, true>>> = {
 };
 
 /** Upstream's explicit "nothing to do" vocabulary; never an unknown action. */
-export const NO_RECOMMENDED_ACTION = "none";
+const NO_RECOMMENDED_ACTION = "none";
 
-/**
- * The observation actions the runner recognizes as guidance. This table is the
- * single source of truth for the allowlist, and every entry is passive: the
- * runner paces itself by it and it never repairs, restarts, or cleans up
- * anything. The exported list below is derived from it, so the two cannot drift
- * apart.
- */
-const OBSERVATION_GUIDANCE_ACTION_SET: Readonly<Partial<Record<string, true>>> = {
-  observe_operation: true,
-  poll_operation_status: true,
-  poll_turn_status: true,
-  wait_for_background_worker: true,
-  wait_for_resource_lock: true,
-  wait_for_worker_slot: true,
-  read_final_report: true,
-  inspect_diagnostics: true
-};
-
-/** The allowlist as ordered data, for callers that report or compare with it. */
-export const OBSERVATION_GUIDANCE_ACTIONS: readonly string[] = Object.keys(OBSERVATION_GUIDANCE_ACTION_SET);
+/** Guidance is passive: the runner never repairs, restarts, or cleans up anything. */
+export const OBSERVATION_GUIDANCE_ACTION_SET: ReadonlySet<string> = new Set([
+  "observe_operation",
+  "poll_operation_status",
+  "poll_turn_status",
+  "wait_for_background_worker",
+  "wait_for_resource_lock",
+  "wait_for_worker_slot",
+  "read_final_report",
+  "inspect_diagnostics"
+]);
 
 /** The bounded recovery fields of one runner attempt record. */
-export type RecoveryEpisodeRecord = {
+type RecoveryEpisodeRecord = {
   recovery_attempts: number;
   recovery_deadline_at?: string | undefined;
   recovery_next_attempt_at?: string | undefined;
@@ -115,7 +106,7 @@ export type RecoveryEpisodeRecord = {
 };
 
 /** The durable episode after one more transient failure. */
-export type RecoveryEpisodeStep = {
+type RecoveryEpisodeStep = {
   recovery_attempts: number;
   recovery_deadline_at: string;
   recovery_next_attempt_at: string;
@@ -130,7 +121,7 @@ export type RecoveryFailureEvidence = {
 };
 
 /** One classified guidance action: recognized observation actions only. */
-export type GuidanceDescription = {
+type GuidanceDescription = {
   action: string;
   recognized: boolean;
 };
@@ -145,9 +136,7 @@ const MAX_CODE_LENGTH = 200;
  * The three transport codes are transient by construction and the error object
  * cannot narrow them; `retryable` and the busy upstream code can only widen the
  * set, by promoting a rejected request whose upstream reason was a bounded busy
- * condition. A code-only caller (the daemon, which sees no error object) uses
- * {@link isTransientRecoveryCode} and therefore never promotes a rejected
- * request.
+ * condition.
  */
 export function transientRecoveryCode(evidence: RecoveryFailureEvidence): RepoReaderErrorCode | undefined {
   if (evidence.code === RETRYABLE_REQUEST_CODE) {
@@ -159,15 +148,6 @@ export function transientRecoveryCode(evidence: RecoveryFailureEvidence): RepoRe
 }
 
 /**
- * Code-only classification, for callers that hold just a bounded code. A
- * rejected request is not in the set: without its upstream reason it cannot be
- * told apart from a malformed one.
- */
-export function isTransientRecoveryCode(code: RepoReaderErrorCode): boolean {
-  return TRANSIENT_RECOVERY_CODES[code] === true;
-}
-
-/**
  * Delay before the attempt that follows `attempts` recorded transient failures:
  * a doubling backoff from {@link RECOVERY_BACKOFF_BASE_MS}, capped at
  * {@link RECOVERY_BACKOFF_CAP_MS}.
@@ -176,10 +156,7 @@ export function nextAttemptDelayMs(attempts: number): number {
   // A count that is not a number cannot describe an episode: it backs off
   // maximally instead of scheduling an eager retry.
   if (!Number.isFinite(attempts)) return RECOVERY_BACKOFF_CAP_MS;
-  if (attempts < 1) return RECOVERY_BACKOFF_BASE_MS;
-  // The cap dominates well before this exponent, so clamping it keeps the
-  // exponentiation in exact integer range for any recorded count.
-  const exponent = Math.min(Math.trunc(attempts) - 1, 32);
+  const exponent = Math.max(0, Math.trunc(attempts) - 1);
   return Math.min(RECOVERY_BACKOFF_BASE_MS * 2 ** exponent, RECOVERY_BACKOFF_CAP_MS);
 }
 
@@ -192,14 +169,13 @@ export function advanceRecoveryEpisode(
   record: RecoveryEpisodeRecord,
   options: { now: Date; code: string }
 ): RecoveryEpisodeStep {
-  const recorded = Number.isFinite(record.recovery_attempts) ? Math.max(0, Math.trunc(record.recovery_attempts)) : 0;
-  const attempts = recorded + 1;
+  const attempts = record.recovery_attempts + 1;
   const nowMs = options.now.getTime();
   return {
     recovery_attempts: attempts,
     recovery_deadline_at: record.recovery_deadline_at ?? new Date(nowMs + RECOVERY_WINDOW_MS).toISOString(),
     recovery_next_attempt_at: new Date(nowMs + nextAttemptDelayMs(attempts)).toISOString(),
-    recovery_last_code: options.code.length > MAX_CODE_LENGTH ? options.code.slice(0, MAX_CODE_LENGTH) : options.code
+    recovery_last_code: options.code.slice(0, MAX_CODE_LENGTH)
   };
 }
 
@@ -230,7 +206,7 @@ export function isRecoveryDeferred(record: RecoveryEpisodeRecord, now: Date | nu
  * unrecognized and is never executed.
  */
 export function describeGuidance(action: string): GuidanceDescription {
-  return { action, recognized: OBSERVATION_GUIDANCE_ACTION_SET[action] === true };
+  return { action, recognized: OBSERVATION_GUIDANCE_ACTION_SET.has(action) };
 }
 
 /**

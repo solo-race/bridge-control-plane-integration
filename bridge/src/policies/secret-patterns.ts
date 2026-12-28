@@ -1,11 +1,14 @@
-export type SecretValueMatch = {
+type SecretValueMatch = {
   start: number;
   end: number;
   value: string;
 };
 
+// A hyphen already creates a word boundary before the key. Matching an
+// arbitrary prefix across those boundaries rescans long lines quadratically.
+// Underscores do need an explicit prefix; keep it a single character class.
 const SENSITIVE_KEY =
-  String.raw`(?:[A-Za-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|refresh[_-]?token|private[_-]?key|apiKey|accessToken|authToken|bearerToken|clientSecret|refreshToken|privateKey|token|secret|password|passwd|pwd)`;
+  String.raw`(?:[A-Za-z0-9_]+_)?(?:api[_-]?key|access[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|refresh[_-]?token|private[_-]?key|token|secret|password|passwd|pwd)`;
 
 const PRIVATE_KEY_TYPES = ["RSA ", "EC ", "DSA ", "OPENSSH "];
 const OPTIONAL_KEY_TYPE = `(?:${PRIVATE_KEY_TYPES.join("|")})?`;
@@ -36,8 +39,7 @@ const SECRET_VALUE_PATTERNS: ReadonlyArray<{ pattern: RegExp; valueGroup: number
   }
 ];
 
-export function findSecretValues(text: string): SecretValueMatch[] {
-  const matches: SecretValueMatch[] = [];
+function* secretMatches(text: string): Generator<SecretValueMatch> {
   for (const definition of SECRET_VALUE_PATTERNS) {
     const pattern = new RegExp(definition.pattern.source, definition.pattern.flags);
     let match: RegExpExecArray | null;
@@ -50,14 +52,21 @@ export function findSecretValues(text: string): SecretValueMatch[] {
       if (relativeStart < 0) {
         continue;
       }
-      matches.push({
+      yield {
         start: match.index + relativeStart,
         end: match.index + relativeStart + value.length,
         value
-      });
+      };
     }
   }
-  return removeOverlappingMatches(matches);
+}
+
+export function hasSecretValue(text: string): boolean {
+  return !secretMatches(text).next().done;
+}
+
+export function findSecretValues(text: string): SecretValueMatch[] {
+  return removeOverlappingMatches([...secretMatches(text)]);
 }
 
 export function redactSecretValues(text: string): string {

@@ -1,7 +1,7 @@
-export function unique(values: readonly string[]): string[] {
+export function unique<T extends string>(values: readonly T[]): T[] {
   return [...new Set(values)];
 }
 
-export function uniqueSorted(values: readonly string[]): string[] {
+export function uniqueSorted<T extends string>(values: readonly T[]): T[] {
   return unique(values).sort((left, right) => left.localeCompare(right));
 }

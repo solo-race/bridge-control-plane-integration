@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { access, chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
@@ -14,10 +14,16 @@ try {
   }
 
   const launchLogPath = join(tempRoot, "control-plane.launches");
-  const relativeControlPlane = await createFakeExecutable(tempRoot, launchLogPath);
+  const relativeControlPlane = "./control-plane.mjs";
+  await writeFile(join(tempRoot, relativeControlPlane),
+    `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(launchLogPath)}, "launched");\n`);
+  // Keep the privileged runner configuration outside the exposed checkout so
+  // this reaches the control-plane executable validation.
+  const repoRoot = join(tempRoot, "repo");
+  await mkdir(repoRoot);
   const configPath = join(tempRoot, "config.json");
   await writeFile(configPath, `${JSON.stringify({
-    repos: [{ repo_id: "fixture", display_name: "Fixture", root: tempRoot }],
+    repos: [{ repo_id: "fixture", display_name: "Fixture", root: repoRoot }],
     delegation_runner: {
       enabled: true,
       repos: ["fixture"],
@@ -31,13 +37,13 @@ try {
     || !relativeLines[0].includes("control_plane.executable")) {
     throw new Error(`Built run-codex-runner configuration smoke failed.\nstdout: ${relative.stdout}\nstderr: ${relative.stderr}`);
   }
-  if (await exists(launchLogPath) || await exists(join(tempRoot, ".chatgpt"))) {
+  if (await exists(launchLogPath) || await exists(join(tempRoot, ".chatgpt")) || await exists(join(repoRoot, ".chatgpt"))) {
     throw new Error("Built run-codex-runner rejected configuration launched an upstream process or wrote artifacts.");
   }
 
   const disabledPath = join(tempRoot, "disabled.json");
   await writeFile(disabledPath, `${JSON.stringify({
-    repos: [{ repo_id: "fixture", display_name: "Fixture", root: tempRoot }],
+    repos: [{ repo_id: "fixture", display_name: "Fixture", root: repoRoot }],
     delegation_runner: { enabled: false }
   }, null, 2)}\n`, "utf8");
   const disabled = await runCli(["--config", disabledPath], { cwd: tempRoot });
@@ -76,18 +82,6 @@ function sanitizedEnv() {
   delete env.GPT_REPO_CONFIG;
   delete env.REPO_READER_CONFIG;
   return env;
-}
-
-async function createFakeExecutable(directory, launchLogPath) {
-  if (process.platform === "win32") {
-    const name = "control-plane.cmd";
-    await writeFile(join(directory, name), `@echo off\r\necho launched>>"${launchLogPath}"\r\n`, "utf8");
-    return `.\\${name}`;
-  }
-  const name = "control-plane";
-  await writeFile(join(directory, name), `#!/bin/sh\necho launched >> ${JSON.stringify(launchLogPath)}\n`, "utf8");
-  await chmod(join(directory, name), 0o755);
-  return `./${name}`;
 }
 
 async function exists(path) {

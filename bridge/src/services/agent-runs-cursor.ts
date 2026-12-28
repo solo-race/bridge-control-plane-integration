@@ -2,6 +2,7 @@ import { z } from "zod";
 import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
 import { AgentRunEffectiveStatusSchema, type AgentRunEffectiveStatus } from "../contracts/agent-runs.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { uniqueSorted } from "./unique.js";
 
 const ListCursorSchema = z.object({
   v: z.literal(1),
@@ -20,7 +21,7 @@ const EventCursorSchema = z.object({
 }).strict();
 
 export function encodeListCursor(repoId: string, statuses: readonly AgentRunEffectiveStatus[], afterRunId: string): string {
-  return encode({ v: 1, kind: "runs", repo_id: repoId, statuses: normalizedStatuses(statuses), after_run_id: afterRunId });
+  return encode({ v: 1, kind: "runs", repo_id: repoId, statuses: uniqueSorted(statuses), after_run_id: afterRunId });
 }
 
 export function parseListCursor(
@@ -30,7 +31,7 @@ export function parseListCursor(
 ): string | undefined {
   if (!cursor) return undefined;
   const parsed = parseCursor(cursor, ListCursorSchema);
-  if (parsed.repo_id !== repoId || !sameValues(parsed.statuses, normalizedStatuses(statuses))) {
+  if (parsed.repo_id !== repoId || !sameValues(parsed.statuses, uniqueSorted(statuses))) {
     throw invalidCursor();
   }
   return parsed.after_run_id;
@@ -59,10 +60,6 @@ function parseCursor<T>(cursor: string, schema: z.ZodType<T>): T {
 
 function encode(value: unknown): string {
   return Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
-}
-
-function normalizedStatuses(statuses: readonly AgentRunEffectiveStatus[]): AgentRunEffectiveStatus[] {
-  return [...new Set(statuses)].sort((left, right) => left.localeCompare(right));
 }
 
 function sameValues(left: readonly string[], right: readonly string[]): boolean {

@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 const TERMINATION_GRACE_MS = 250;
 const FORCE_SETTLE_GRACE_MS = 250;
 
-export type ProcessTailResult = {
+type ProcessTailResult = {
   exit_code?: number;
   signal?: string;
   timed_out: boolean;
@@ -19,9 +19,12 @@ export async function runProcessWithTail(input: {
   env: NodeJS.ProcessEnv;
   timeout_ms: number;
   tail_bytes: number;
+  signal?: AbortSignal;
 }): Promise<ProcessTailResult> {
+  const abortSignal = input.signal;
+  abortSignal?.throwIfAborted();
   const started = Date.now();
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const child = spawn(input.executable, input.args, {
       cwd: input.cwd,
       env: input.env,
@@ -36,22 +39,27 @@ export async function runProcessWithTail(input: {
     };
     child.stdout.on("data", (chunk: Buffer) => { stdout = append(stdout, chunk); });
     child.stderr.on("data", (chunk: Buffer) => { stderr = append(stderr, chunk); });
-    let timedOut = false;
+    let termination: "abort" | "timeout" | undefined;
     let forced = false;
     let settled = false;
     let forceTimer: NodeJS.Timeout | undefined;
     let forceSettleTimer: NodeJS.Timeout | undefined;
 
-    const finish = (result: Omit<ProcessTailResult, "duration_ms" | "stdout_tail" | "stderr_tail"> & {
+    const finish = (result: Pick<ProcessTailResult, "exit_code" | "signal"> & {
       stderrSuffix?: string;
     }): void => {
       if (settled) {
         return;
       }
       settled = true;
+      abortSignal?.removeEventListener("abort", onAbort);
       clearTimeout(timeoutTimer);
       if (forceTimer) clearTimeout(forceTimer);
       if (forceSettleTimer) clearTimeout(forceSettleTimer);
+      if (termination === "abort") {
+        reject(abortSignal?.reason);
+        return;
+      }
       const stderrText = result.stderrSuffix
         ? append(stderr, Buffer.from(`\n${result.stderrSuffix}`, "utf8")).toString("utf8").trim()
         : stderr.toString("utf8");
@@ -59,38 +67,43 @@ export async function runProcessWithTail(input: {
       delete processResult.stderrSuffix;
       resolve({
         ...processResult,
+        timed_out: termination === "timeout",
         duration_ms: Date.now() - started,
         stdout_tail: stdout.toString("utf8"),
         stderr_tail: stderrText
       });
     };
 
-    const timeoutTimer = setTimeout(() => {
-      timedOut = true;
+    const forceKill = () => {
+      forced = true;
+      terminateProcessTree(child, "SIGKILL");
+      forceSettleTimer = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        child.unref();
+        finish({ signal: "SIGKILL" });
+      }, FORCE_SETTLE_GRACE_MS);
+    };
+
+    const terminate = (cause: "abort" | "timeout") => {
+      if (termination || settled) return;
+      termination = cause;
+      // On Windows SIGTERM immediately removes the parent PID that taskkill /T needs.
+      if (cause === "abort" && process.platform === "win32") return forceKill();
       terminateProcessTree(child, "SIGTERM");
-      forceTimer = setTimeout(() => {
-        forced = true;
-        terminateProcessTree(child, "SIGKILL");
-        forceSettleTimer = setTimeout(() => {
-          child.stdout.destroy();
-          child.stderr.destroy();
-          child.unref();
-          finish({ signal: "SIGKILL", timed_out: true });
-        }, FORCE_SETTLE_GRACE_MS);
-      }, TERMINATION_GRACE_MS);
-    }, input.timeout_ms);
+      forceTimer = setTimeout(forceKill, TERMINATION_GRACE_MS);
+    };
+    const timeoutTimer = setTimeout(() => terminate("timeout"), input.timeout_ms);
+    const onAbort = () => terminate("abort");
+    abortSignal?.addEventListener("abort", onAbort, { once: true });
 
     child.once("error", (error) => {
-      finish({
-        timed_out: timedOut,
-        stderrSuffix: error.message
-      });
+      finish({ stderrSuffix: error.message });
     });
     child.once("close", (code, signal) => {
       finish({
         ...(typeof code === "number" ? { exit_code: code } : {}),
-        ...(signal ? { signal } : forced ? { signal: "SIGKILL" } : {}),
-        timed_out: timedOut
+        ...(signal ? { signal } : forced ? { signal: "SIGKILL" } : {})
       });
     });
   });

@@ -19,13 +19,17 @@ const LANGUAGE_BY_EXT: Record<string, string> = {
   ".yaml": "yaml"
 };
 
-export type FileClassification = {
+type FileClassification = {
   path: string;
   language?: string;
   is_binary: boolean;
   is_secret_candidate: boolean;
   is_generated: boolean;
 };
+
+export function isTestPath(path: string): boolean {
+  return /(^|\/)(__tests__|tests?|spec)(\/|$)|\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(path);
+}
 
 export class FileClassifier {
   constructor(private readonly ignoreEngine = new IgnoreEngine()) {}

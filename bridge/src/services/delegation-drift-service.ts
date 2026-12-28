@@ -7,10 +7,13 @@ import {
   type DelegationDriftSummary
 } from "../contracts/delegation-drift.contract.js";
 import type { DelegationResultV3, DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
+import { isArtifactReadError } from "../runtime/errors.js";
+import type { ProductContract, ProductContractLoadResult } from "../contracts/product-contract.contract.js";
 import type { PathSandbox } from "./path-sandbox.js";
 import { ProductContractService } from "./product-contract-service.js";
 import { codexReviewAttestationAnySha256 } from "./codex-review-state.js";
 import { codexRunPaths } from "./codex-run-paths.js";
+import { readObservedTerminal, receiptMatches } from "./runner-receipt.js";
 import { parseDelegationResultV3 } from "./delegation-v3-normalizer.js";
 
 const MAX_DISCOVERED_RUNS = 250;
@@ -25,8 +28,9 @@ const SIGNAL_PRODUCT_REVIEW_FAILURE = "DELEGATION_DRIFT_PRODUCT_REVIEW_FAILURES"
 const SIGNAL_CHECKPOINT_DUE = "DELEGATION_PRODUCT_CHECKPOINT_DUE";
 const SIGNAL_TECHNICAL_DOMINANCE = "DELEGATION_DRIFT_TECHNICAL_ROOT_DOMINANCE";
 
-export type DelegationDriftServiceOptions = {
+type DelegationDriftServiceOptions = {
   records?: readonly DelegationRunRecord[];
+  productContext?: ProductContractLoadResult;
 };
 
 type Observation = {
@@ -62,14 +66,9 @@ export class DelegationDriftService {
     }
     observations.sort(compareObservations);
 
-    const productContext = await new ProductContractService(this.sandbox).load().catch(() => undefined);
-    const checkpoint = checkpointFor(observations, productContext?.status === "configured"
-      ? {
-          mode: productContext.contract.governance.mode,
-          threshold: productContext.contract.governance.checkpoint_every_root_runs
-        }
-      : undefined);
+    const productContext = options.productContext ?? await new ProductContractService(this.sandbox).load();
     const roots = observations.filter(({ manifest }) => !manifest.task.lineage);
+    const checkpoint = checkpointFor(roots, productContext.status === "configured" ? productContext.contract.governance : undefined);
     const productRoots = roots.filter(({ manifest }) => manifest.review_requirement === "product_required");
     const technicalRoots = roots.filter(({ manifest }) => manifest.review_requirement === "technical_only");
     const children = observations.filter(({ manifest }) => Boolean(manifest.task.lineage));
@@ -117,7 +116,7 @@ export class DelegationDriftService {
   }
 
   private async discoverRecords(repoId: string, warnings: string[]): Promise<DelegationRunRecord[]> {
-    const discovered = (await this.store.discoverRunIds()).sort((left, right) => left.localeCompare(right));
+    const discovered = await this.store.discoverRunIds();
     const runIds = discovered.slice(-MAX_DISCOVERED_RUNS);
     if (discovered.length > runIds.length) warnings.push("DELEGATION_DRIFT_DISCOVERY_TRUNCATED");
     const records: DelegationRunRecord[] = [];
@@ -125,7 +124,8 @@ export class DelegationDriftService {
       try {
         const record = await this.store.readRun(runId);
         if (record.repo_id === repoId) records.push(record);
-      } catch {
+      } catch (error) {
+        if (!isArtifactReadError(error)) throw error;
         warnings.push(`DELEGATION_DRIFT_RUN_INVALID:${runId}`);
       }
     }
@@ -135,11 +135,15 @@ export class DelegationDriftService {
   private async readResult(manifest: DelegationRunManifestV3, warnings: string[]): Promise<DelegationResultV3 | undefined> {
     try {
       const text = await readSafeRunArtifact(this.root, manifest.result_json_path, MAX_RESULT_BYTES);
-      return text === undefined ? undefined : parseDelegationResultV3(text, manifest.repo_id, manifest.run_id);
-    } catch {
-      warnings.push(`DELEGATION_DRIFT_RESULT_INVALID:${manifest.run_id}`);
-      return undefined;
+      if (text === undefined) return undefined;
+      if (!manifest.result_mode || receiptMatches(await readObservedTerminal(this.root, manifest), text)) {
+        return parseDelegationResultV3(text, manifest.repo_id, manifest.run_id);
+      }
+    } catch (error) {
+      if (!isArtifactReadError(error)) throw error;
     }
+    warnings.push(`DELEGATION_DRIFT_RESULT_INVALID:${manifest.run_id}`);
+    return undefined;
   }
 
   private async readReview(manifest: DelegationRunManifestV3, warnings: string[]): Promise<Observation["review"]> {
@@ -148,26 +152,25 @@ export class DelegationDriftService {
       if (text === undefined) return undefined;
       const review = CodexReviewAttestationAnySchema.parse(JSON.parse(text) as unknown);
       if (
-        review.repo_id !== manifest.repo_id
-        || review.run_id !== manifest.run_id
-        || review.review_requirement !== manifest.review_requirement
-        || review.review_sha256 !== codexReviewAttestationAnySha256(review)
+        review.repo_id === manifest.repo_id
+        && review.run_id === manifest.run_id
+        && review.review_requirement === manifest.review_requirement
+        && review.review_sha256 === codexReviewAttestationAnySha256(review)
       ) {
-        throw new Error("Review binding mismatch.");
+        return { product_verdict: review.product_verdict, reviewed_at: review.reviewed_at };
       }
-      return { product_verdict: review.product_verdict, reviewed_at: review.reviewed_at };
-    } catch {
-      warnings.push(`DELEGATION_DRIFT_REVIEW_INVALID:${manifest.run_id}`);
-      return undefined;
+    } catch (error) {
+      if (!isArtifactReadError(error)) throw error;
     }
+    warnings.push(`DELEGATION_DRIFT_REVIEW_INVALID:${manifest.run_id}`);
+    return undefined;
   }
 }
 
 function checkpointFor(
-  observations: readonly Observation[],
-  governance?: { mode: "advisory" | "enforce"; threshold: number }
+  roots: readonly Observation[],
+  governance?: ProductContract["governance"]
 ): DelegationCheckpoint {
-  const roots = observations.filter(({ manifest }) => !manifest.task.lineage);
   if (!governance) {
     return {
       status: "unavailable",
@@ -179,21 +182,21 @@ function checkpointFor(
     return {
       status: "no_history",
       governance_mode: governance.mode,
-      threshold_root_runs: governance.threshold,
+      threshold_root_runs: governance.checkpoint_every_root_runs,
       root_runs_since_last_product_checkpoint: 0
     };
   }
-  const passingProductReviews = observations
-    .filter(({ manifest, review }) => !manifest.task.lineage && manifest.review_requirement === "product_required" && review?.product_verdict === "passed")
+  const passingProductReviews = roots
+    .filter(({ manifest, review }) => manifest.review_requirement === "product_required" && review?.product_verdict === "passed")
     .sort((left, right) => (left.review!.reviewed_at.localeCompare(right.review!.reviewed_at)));
   const latest = passingProductReviews.at(-1);
   const since = latest
     ? roots.filter(({ manifest }) => manifest.created_at > latest.review!.reviewed_at).length
     : roots.length;
   return {
-    status: since >= governance.threshold ? "due" : "current",
+    status: since >= governance.checkpoint_every_root_runs ? "due" : "current",
     governance_mode: governance.mode,
-    threshold_root_runs: governance.threshold,
+    threshold_root_runs: governance.checkpoint_every_root_runs,
     root_runs_since_last_product_checkpoint: since,
     ...(latest ? {
       latest_product_checkpoint_run_id: latest.manifest.run_id,

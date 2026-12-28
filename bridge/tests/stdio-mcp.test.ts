@@ -2,11 +2,10 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
-import { EXIT_SERVER_ERROR } from "../src/cli/stdio-mcp.js";
+import { afterEach, describe, expect, onTestFinished, test, vi } from "vitest";
 import { STDIO_SERVER_INSTRUCTIONS } from "../src/instructions.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { resolveRunnerStartup } from "../src/runner/runner-config.js";
@@ -15,9 +14,8 @@ import { progressAdmittedRun } from "../src/runner/runner-progress.js";
 import { toolContracts } from "../src/tools/contracts.js";
 import { CANONICAL_TOOL_ORDER, toolRegistry } from "../src/tools/registry.js";
 import { STDIO_TOOL_PROFILE } from "../src/tools/stdio-tool-profile.js";
-import { technicalTaskInput } from "./fixtures/delegation-v3-fixtures.js";
-import { writeV3Result } from "./fixtures/delegation-v3-run-fixture.js";
 import { createFakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
+import { commitFile, createGitRemoteFixture, git } from "./fixtures/git-remote-fixture.js";
 
 /**
  * The native stdio adapter is exercised through the tsx loader against the
@@ -124,13 +122,91 @@ describe("stdio MCP adapter", () => {
     expect(file.text).not.toContain("Decoy repository");
   }, SPAWN_TIMEOUT_MS);
 
-  test("adds only the three delegation tools with --enable-delegation", async ({ onTestFinished }) => {
+  test("ships explicit Git actions on the default profile without an extra authorization step", async () => {
+    const { client, root, remote, base, advanceRemote } = await connectGitFixture();
+    const next = await advanceRemote();
+    // Discovery makes the SDK validate structuredContent even on tool errors.
+    await client.listTools();
+    const call = (name: string, args: Record<string, unknown> = {}) =>
+      client.callTool({ name, arguments: { repo_id: "ship", ...args } });
+
+    for (const name of ["repo_git_fetch", "repo_git_pull", "repo_git_push"]) {
+      const denied = await call(name, { repo_id: "write", branch: "main" });
+      expect(denied.isError).toBe(true);
+      expect(denied.structuredContent).toMatchObject({ ok: false, error: { code: "OPERATIONS_DISABLED" } });
+      expect((await call(name, { branch: "main", args: ["--all"] })).isError).toBe(true);
+    }
+    expect((await call("repo_git_push")).isError).toBe(true);
+    expect((await call("repo_policy_explain")).structuredContent).toMatchObject({
+      operations: { git_remote_available: true, validation_enabled: false }
+    });
+
+    const fetch = await call("repo_git_fetch", { branch: "main" });
+    expect(toolContracts.repo_git_fetch.output.parse(fetch.structuredContent)).toMatchObject({ fetched_sha: next });
+    expect(await git(root, "rev-parse", "HEAD")).toBe(base);
+    const pull = await call("repo_git_pull", { expected_head_sha: base });
+    const merged = toolContracts.repo_git_pull.output.parse(pull.structuredContent);
+    expect(merged).toMatchObject({ strategy: "no-ff", head_before: base, fetched_sha: next });
+    expect(await git(root, "show", "-s", "--format=%P", merged.head_after)).toBe(`${base} ${next}`);
+    const branch = "review/選定";
+    const push = await call("repo_git_push", { branch, expected_head_sha: merged.head_after });
+    expect(toolContracts.repo_git_push.output.parse(push.structuredContent)).toEqual({
+      ok: true, remote: "origin", branch, head_sha: merged.head_after, force_with_lease: false
+    });
+    expect(await git(remote, "rev-parse", branch)).toBe(merged.head_after);
+    expect(await git(remote, "rev-parse", "main")).toBe(next);
+
+    const stale = await call("repo_git_push", { branch, expected_head_sha: base });
+    expect(stale).toMatchObject({
+      isError: true,
+      structuredContent: {
+        ok: false,
+        error: { code: "GIT_HEAD_MISMATCH", diagnostics: { expected_head_sha: base, head_sha: merged.head_after } }
+      }
+    });
+    await commitFile(root, "local");
+    const upstream = await advanceRemote("remote");
+    expect(await call("repo_git_push", { branch: "main" })).toMatchObject({
+      isError: true, structuredContent: { ok: false, error: { code: "GIT_ERROR" } }
+    });
+    expect(await git(remote, "rev-parse", "main")).toBe(upstream);
+    expect(await call("repo_git_pull")).toMatchObject({
+      isError: true, structuredContent: { ok: false, error: { code: "GIT_MERGE_CONFLICT" } }
+    });
+    expect(await git(root, "status", "--porcelain")).toBe("UU tracked.txt");
+  }, SPAWN_TIMEOUT_MS);
+
+  test.skipIf(process.platform === "win32")("cancels a Git push during a local pre-push hook", async () => {
+    const { client, root, remote } = await connectGitFixture();
+    const gitDir = join(root, ".git");
+    // Wait for Git itself to exit, not just for the client to stop waiting.
+    await writeFile(join(gitDir, "hooks", "pre-push"), [
+      "#!/bin/sh",
+      "echo $PPID > .git/push-pid",
+      "sleep 10"
+    ].join("\n"), { mode: 0o755 });
+    const controller = new AbortController();
+    const push = client.callTool({
+      name: "repo_git_push", arguments: { repo_id: "ship", branch: "cancelled" }
+    }, undefined, { signal: controller.signal });
+    const pid = await vi.waitFor(async () => {
+      const value = await readFile(join(gitDir, "push-pid"), "utf8");
+      expect(value).toMatch(/^\d+\s*$/);
+      return Number(value);
+    }, { timeout: 5_000 });
+    controller.abort();
+    await expect(push).rejects.toThrow(/abort/i);
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5_000 });
+    expect(await git(remote, "for-each-ref", "refs/heads/cancelled")).toBe("");
+  }, SPAWN_TIMEOUT_MS);
+
+  test("adds only the four delegation tools with --enable-delegation", async ({ onTestFinished }) => {
     const sandbox = await mkdtemp(join(tmpdir(), "gpt-repo-stdio-"));
     onTestFinished(() => rm(sandbox, { recursive: true, force: true }));
     const configPath = await writeConfig(sandbox, "config.json", []);
     const client = await connectStdioServer(configPath, "--enable-delegation");
     const { tools } = await client.listTools();
-    const delegation = ["repo_prepare_codex_task", "repo_write_codex_task", "repo_agent_runs"];
+    const delegation = ["repo_prepare_codex_task", "repo_write_codex_task", "repo_agent_runs", "repo_cancel_codex_task"];
     expect(tools.map((tool) => tool.name)).toEqual(
       toolRegistry.filter((tool) => tool.tier === "default" || delegation.includes(tool.name)).map((tool) => tool.name)
     );
@@ -150,7 +226,7 @@ describe("stdio MCP adapter", () => {
     git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "initial");
 
     const plane = await createFakeControlPlane({
-      directory: sandbox, piProject: { id: "mock-pi", cwd: root },
+      directory: sandbox, scenario: "pi-readonly-review", piProject: { id: "mock-pi", cwd: root },
       statusSequence: ["running", "completed"], recommendedPollAfterSeconds: 0
     });
     const configPath = join(sandbox, "config.json");
@@ -165,16 +241,12 @@ describe("stdio MCP adapter", () => {
     }));
 
     const client = await connectStdioServer(configPath, "--enable-delegation");
-    const input = technicalTaskInput();
+    await client.listTools();
     const task = {
-      ...input,
-      title: "Read-only Pi review",
-      assignment: "Review src/app.ts and report findings in RESULT.json without editing the source.",
-      starting_points: ["src/app.ts"],
-      authorization_scope: [`.chatgpt/codex-runs/${input.run_id}/RESULT.json`],
+      repo_id: "fixture",
+      prompt: "Review src/app.ts and report findings without editing the source.",
+      authorization_scope: ["docs/**"],
       forbidden_paths: ["src/**"],
-      technical_acceptance_criteria: ["Report findings and leave all source files unchanged."],
-      validation: undefined,
       runner: { mode: "queued", requested_runner: "pi_rpc" }
     };
     const preview = await client.callTool({ name: "repo_prepare_codex_task", arguments: task });
@@ -201,7 +273,7 @@ describe("stdio MCP adapter", () => {
     const outcome = await progressAdmittedRun(consumer, candidate, {
       signal: new AbortController().signal,
       onIdle: async () => {
-        await writeV3Result(root, candidate.runId, { summary, changed_files: [] });
+        await expect(access(join(root, written.result_json_path))).rejects.toMatchObject({ code: "ENOENT" });
       }
     });
     expect(outcome).toEqual({ kind: "terminal", status: "completed" });
@@ -213,7 +285,10 @@ describe("stdio MCP adapter", () => {
     const { run } = toolContracts.repo_agent_runs.output.parse(status.structuredContent);
     expect(run).toMatchObject({
       run_id: written.run_id, effective_status: "completed", result_presence: { result_json: true },
-      status: { runner: "pi_rpc", changed_paths: [] }
+      status: {
+        runner: "pi_rpc", changed_paths: [],
+        execution: { outcome: "completed", report: summary, tests: "not_observed" }
+      }
     });
     const fetched = await client.callTool({
       name: "repo_fetch_file", arguments: { repo_id: written.repo_id, path: run!.result_json_path }
@@ -311,7 +386,7 @@ describe("stdio MCP adapter", () => {
     });
 
     const exitCode = await waitForChildExit(child, 10_000);
-    expect(exitCode).toBe(EXIT_SERVER_ERROR);
+    expect(exitCode).toBe(1);
     expect(stdout).toBe("");
     expect(stderr).toContain('repo_id="unavailable"');
     expect(stderr).toContain('display_name="Unavailable repository"');
@@ -341,7 +416,7 @@ describe("stdio MCP adapter", () => {
     });
 
     const exitCode = await waitForChildExit(child, 10_000);
-    expect(exitCode).toBe(EXIT_SERVER_ERROR);
+    expect(exitCode).toBe(1);
     expect(stdout).toBe("");
     expect(stderr.trim().length).toBeGreaterThan(0);
     expect(stderr).toContain("[REDACTED_PATH]");
@@ -372,6 +447,26 @@ describe("stdio MCP adapter", () => {
     }
   }, SPAWN_TIMEOUT_MS);
 });
+
+async function connectGitFixture() {
+  const sandbox = await mkdtemp(join(tmpdir(), "gpt-repo-stdio-git-"));
+  onTestFinished(async () => {
+    vi.unstubAllEnvs();
+    await rm(sandbox, { recursive: true, force: true, maxRetries: 3 });
+  });
+  vi.stubEnv("HOME", sandbox);
+  vi.stubEnv("XDG_CONFIG_HOME", sandbox);
+  const { root, remote, base, advanceRemote } = await createGitRemoteFixture(sandbox);
+  const configPath = await writeConfig(sandbox, "config.json", [
+    {
+      repo_id: "ship", display_name: "Ship", root, writes: { enabled: true },
+      operations: { enabled: true, git_stage_enabled: true, git_commit_enabled: true, cleanup_enabled: true, validation_enabled: false }
+    },
+    { repo_id: "write", display_name: "Write", root: join(sandbox, "peer"), writes: { enabled: true } }
+  ]);
+  const client = await connectStdioServer(configPath);
+  return { client, root, remote, base, advanceRemote };
+}
 
 async function connectStdioServer(configPath: string, ...args: string[]): Promise<Client> {
   const transport = new StdioClientTransport({

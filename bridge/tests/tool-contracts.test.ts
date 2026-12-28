@@ -47,10 +47,10 @@ import { PatchsetApplyInputSchema, PatchsetApplyResultSchema, PatchsetPrepareInp
 import { ValidateInputSchema, ValidateResultSchema } from "../src/contracts/validation.contract.js";
 import { CurrentWorkSessionInputSchema, CurrentWorkSessionResultSchema, StartWorkSessionInputSchema, StartWorkSessionResultSchema, UpdateWorkSessionInputSchema, UpdateWorkSessionResultSchema } from "../src/contracts/work-session.contract.js";
 import { RepoReaderConfigSchema } from "../src/config/schema.js";
-import { nonDestructiveMutationAnnotations, readOnlyAnnotations, safeMutationAnnotations, writeAnnotations } from "../src/tools/annotations.js";
-import { CANONICAL_TOOL_ORDER, toolRegistry, toolsForPackage } from "../src/tools/registry.js";
+import { nonDestructiveMutationAnnotations, readOnlyAnnotations, remoteGitAnnotations, safeMutationAnnotations, writeAnnotations } from "../src/tools/annotations.js";
+import { CANONICAL_TOOL_ORDER, toolRegistry } from "../src/tools/registry.js";
 import { toolContracts } from "../src/tools/contracts.js";
-import { MUTATING_TOOL_NAMES, isMutatingToolName } from "../src/tools/mutating-tools.js";
+import { MUTATING_TOOL_NAMES } from "../src/tools/mutating-tools.js";
 import { createAuditEvent } from "../src/runtime/telemetry.js";
 
 function expectFieldDescriptions(fields: Array<[string, { description?: string }]>): void {
@@ -74,6 +74,8 @@ describe("tool registry contracts", () => {
       "repo_tree",
       "repo_search",
       "repo_fetch_file",
+      "repo_download_file",
+      "repo_upload_file",
       "repo_preview_image",
       "repo_review_document",
       "repo_read_many",
@@ -85,6 +87,9 @@ describe("tool registry contracts", () => {
       "repo_ship_review",
       "repo_git_status",
       "repo_git_ahead_behind",
+      "repo_git_fetch",
+      "repo_git_pull",
+      "repo_git_push",
       "repo_git_diff",
       "repo_git_review",
       "repo_git_restore_paths",
@@ -103,6 +108,7 @@ describe("tool registry contracts", () => {
       "repo_agent_runs",
       "repo_write_agent_reply",
       "repo_steer_codex_turn",
+      "repo_cancel_codex_task",
       "repo_codex_review",
       "repo_write_codex_review",
       "repo_write_integration_review",
@@ -124,7 +130,10 @@ describe("tool registry contracts", () => {
       expect(tool.description.startsWith("Use this when")).toBe(true);
       expect(tool.inputSchema).toBeDefined();
       expect(tool.outputSchema).toBeDefined();
-      if (isMutatingToolName(tool.name)) {
+      if (["repo_git_fetch", "repo_git_pull", "repo_git_push"].includes(tool.name)) {
+        expect(tool.annotations).toEqual(remoteGitAnnotations);
+        expect(tool.preserveInputSchema).toBe(true);
+      } else if (MUTATING_TOOL_NAMES.includes(tool.name)) {
         expect(tool.annotations).toEqual(
           tool.name === "repo_code_index"
             ? safeMutationAnnotations
@@ -172,7 +181,11 @@ describe("tool registry contracts", () => {
 
   test("mutating tools use central contracts and annotations", () => {
     expect(MUTATING_TOOL_NAMES).toEqual([
+      "repo_upload_file",
       "repo_code_index",
+      "repo_git_fetch",
+      "repo_git_pull",
+      "repo_git_push",
       "repo_git_restore_paths",
       "repo_write_stage",
       "repo_write_unstage",
@@ -183,6 +196,7 @@ describe("tool registry contracts", () => {
       "repo_write_codex_task",
       "repo_write_agent_reply",
       "repo_steer_codex_turn",
+      "repo_cancel_codex_task",
       "repo_write_codex_review",
       "repo_write_integration_review",
       "repo_prepare_patchset",
@@ -329,16 +343,17 @@ describe("tool registry contracts", () => {
     expect(restorePaths?.outputSchema).toBe(GitRestorePathsResultSchema);
     expect(restorePaths?.annotations).toEqual(writeAnnotations);
 
-    expect(isMutatingToolName("repo_git_review")).toBe(false);
-    expect(isMutatingToolName("repo_last_write")).toBe(false);
+    expect(MUTATING_TOOL_NAMES.includes("repo_git_review")).toBe(false);
+    expect(MUTATING_TOOL_NAMES.includes("repo_last_write")).toBe(false);
   });
 
   test("internal registry composes exact packages without changing the canonical surface", () => {
     expect(toolRegistry.map((tool) => tool.name)).toEqual(CANONICAL_TOOL_ORDER);
-    expect(new Set(CANONICAL_TOOL_ORDER).size).toBe(50);
+    expect(new Set(CANONICAL_TOOL_ORDER).size).toBe(56);
     expect(new Set(toolRegistry.map((tool) => tool.handler)).size).toBe(toolRegistry.length);
     expect([...CANONICAL_TOOL_ORDER].sort()).toEqual(Object.keys(toolContracts).sort());
 
+    const toolsForPackage = (name: string) => toolRegistry.filter((tool) => tool.package === name);
     expect(toolsForPackage("developer").map((tool) => tool.name)).toEqual([
       "repo_list_roots",
       "repo_policy_explain",
@@ -346,6 +361,8 @@ describe("tool registry contracts", () => {
       "repo_tree",
       "repo_search",
       "repo_fetch_file",
+      "repo_download_file",
+      "repo_upload_file",
       "repo_preview_image",
       "repo_review_document",
       "repo_read_many",
@@ -353,6 +370,9 @@ describe("tool registry contracts", () => {
       "repo_symbol_context",
       "repo_ship_review",
       "repo_git_status",
+      "repo_git_fetch",
+      "repo_git_pull",
+      "repo_git_push",
       "repo_git_diff",
       "repo_git_review",
       "repo_write_stage_commit",
@@ -367,7 +387,7 @@ describe("tool registry contracts", () => {
       "repo_write_changes",
       "repo_write_handoff"
     ]);
-    expect(toolsForPackage("delegation")).toHaveLength(8);
+    expect(toolsForPackage("delegation")).toHaveLength(9);
     expect(toolsForPackage("patchsets")).toHaveLength(4);
     expect(toolsForPackage("advanced_operations")).toHaveLength(6);
     expect(toolsForPackage("diagnostics_and_discovery")).toHaveLength(5);
@@ -1190,7 +1210,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": true,
           },
-          "description": "Use this when repository access is blocked or policy capabilities are unclear. It explains effective read, write, cleanup, validation, and Git-operation policy without mutation.",
+          "description": "Use this when checking effective read, write, cleanup, validation and Git policies.",
           "inputKeys": [
             "operation",
             "path",
@@ -1241,7 +1261,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": true,
           },
-          "description": "Use this when inspecting receipt history. Prefer repo_last_write for the latest write.",
+          "description": "Use this when inspecting receipt history. Use repo_last_write for the latest.",
           "inputKeys": [
             "after_operation_id",
             "cursor",
@@ -1345,6 +1365,72 @@ describe("tool registry contracts", () => {
             "warnings",
           ],
           "title": "Fetch one file",
+        },
+        {
+          "annotations": {
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false,
+            "readOnlyHint": true,
+          },
+          "description": "Use this when reading exact bytes. Resume with next_offset and expected_sha256.",
+          "inputKeys": [
+            "expected_sha256",
+            "max_bytes",
+            "offset",
+            "override_default_excludes",
+            "path",
+            "repo_id",
+          ],
+          "name": "repo_download_file",
+          "outputKeys": [
+            "chunk_sha256",
+            "complete",
+            "data_base64",
+            "next_offset",
+            "offset",
+            "ok",
+            "path",
+            "sha256",
+            "size_bytes",
+            "warnings",
+          ],
+          "title": "Download a verified file chunk",
+        },
+        {
+          "annotations": {
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": false,
+            "readOnlyHint": false,
+          },
+          "description": "Use this when uploading base64 chunks. Repeat size and SHA-256 without data to resume.",
+          "inputKeys": [
+            "abort",
+            "chunk_sha256",
+            "create_dirs",
+            "data_base64",
+            "expected_old_sha256",
+            "offset",
+            "path",
+            "repo_id",
+            "sha256",
+            "size_bytes",
+          ],
+          "name": "repo_upload_file",
+          "outputKeys": [
+            "aborted",
+            "changed",
+            "complete",
+            "created",
+            "next_offset",
+            "ok",
+            "path",
+            "sha256",
+            "size_bytes",
+            "warnings",
+          ],
+          "title": "Upload a verified file chunk",
         },
         {
           "annotations": {
@@ -1624,7 +1710,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": true,
           },
-          "description": "Use this when checking branch, HEAD, cleanliness, or changed-file status. It does not read file contents.",
+          "description": "Use this when checking branch, HEAD or changed paths.",
           "inputKeys": [
             "repo_id",
           ],
@@ -1645,7 +1731,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": true,
           },
-          "description": "Use this when you need ahead/behind counts for local HEAD versus a cached origin branch, without fetching or calling GitHub.",
+          "description": "Use this when comparing HEAD to a cached origin branch without fetching.",
           "inputKeys": [
             "origin_branch",
             "repo_id",
@@ -1657,6 +1743,81 @@ describe("tool registry contracts", () => {
             "origin_ref",
           ],
           "title": "Compare local HEAD with cached origin",
+        },
+        {
+          "annotations": {
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true,
+            "readOnlyHint": false,
+          },
+          "description": "Use this when refreshing remote-tracking branches without merging (ship mode).",
+          "inputKeys": [
+            "branch",
+            "remote",
+            "repo_id",
+          ],
+          "name": "repo_git_fetch",
+          "outputKeys": [
+            "branch",
+            "fetched_sha",
+            "ok",
+            "remote",
+          ],
+          "title": "Fetch remote branches",
+        },
+        {
+          "annotations": {
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true,
+            "readOnlyHint": false,
+          },
+          "description": "Use this when pulling into the current branch (ship mode). Defaults to --no-ff; stop on conflicts.",
+          "inputKeys": [
+            "branch",
+            "expected_head_sha",
+            "ff_only",
+            "remote",
+            "repo_id",
+          ],
+          "name": "repo_git_pull",
+          "outputKeys": [
+            "branch",
+            "fetched_sha",
+            "head_after",
+            "head_before",
+            "local_branch",
+            "ok",
+            "remote",
+            "strategy",
+          ],
+          "title": "Pull into the current branch",
+        },
+        {
+          "annotations": {
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true,
+            "readOnlyHint": false,
+          },
+          "description": "Use this when asked to push HEAD to one designated branch (ship mode). Force only by explicit user request, with lease.",
+          "inputKeys": [
+            "branch",
+            "expected_head_sha",
+            "force",
+            "remote",
+            "repo_id",
+          ],
+          "name": "repo_git_push",
+          "outputKeys": [
+            "branch",
+            "force_with_lease",
+            "head_sha",
+            "ok",
+            "remote",
+          ],
+          "title": "Push HEAD to one branch",
         },
         {
           "annotations": {
@@ -1698,7 +1859,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": true,
           },
-          "description": "Use this when reviewing current Git state or planning commit and recovery without mutation. Compact is default; detail=full adds granular and dry-run payloads.",
+          "description": "Use this when reviewing Git state or planning commit and recovery. Compact by default; detail=full adds dry-run and granular payloads.",
           "inputKeys": [
             "detail",
             "max_files",
@@ -1729,7 +1890,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": false,
           },
-          "description": "Use this when explicitly restoring reviewed unstaged tracked paths. Prefer repo_write_recover for normal composite recovery.",
+          "description": "Use this when restoring reviewed unstaged paths separately. Prefer repo_write_recover.",
           "inputKeys": [
             "dry_run",
             "expected_head_sha",
@@ -1755,7 +1916,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": false,
           },
-          "description": "Use this when reviewed paths must be staged separately. Prefer the composite stage-and-commit payload when available.",
+          "description": "Use this when staging reviewed paths separately. Prefer repo_write_stage_commit.",
           "inputKeys": [
             "dry_run",
             "expected_head_sha",
@@ -1781,7 +1942,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": false,
           },
-          "description": "Use this when reviewed paths must be unstaged separately. Prefer repo_write_recover for normal composite recovery.",
+          "description": "Use this when unstaging reviewed paths separately. Prefer repo_write_recover.",
           "inputKeys": [
             "dry_run",
             "expected_head_sha",
@@ -1807,7 +1968,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": false,
           },
-          "description": "Use this when committing an exact already-staged path set locally. It verifies HEAD and staged paths and never pushes.",
+          "description": "Use this when committing an exact staged set locally. Never pushes.",
           "inputKeys": [
             "dry_run",
             "expected_head_sha",
@@ -1835,7 +1996,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": false,
           },
-          "description": "Use this when review returns the canonical stage-and-commit payload. Normal review supplies explicit paths; multi-run integration supplies only its opaque review_pathset_id. The server rechecks exact HEAD, bytes, paths, gates, and staged set, creates one local commit, and never pushes.",
+          "description": "Use this when review returns the canonical stage-and-commit payload: explicit paths, or just review_pathset_id for multi-run integration. Rechecks HEAD, bytes, paths, gates and staged set; commits locally, never pushes.",
           "inputKeys": [
             "dry_run",
             "expected_head_sha",
@@ -2034,7 +2195,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": true,
           },
-          "description": "Use this when previewing a product-grounded Delegation v3 task before writing it. Use complete review-provided payloads for lineage children.",
+          "description": "Use this when previewing a scoped prompt or structured Delegation v3 task before writing it.",
           "inputKeys": [
             "assignment",
             "authorization_scope",
@@ -2045,6 +2206,7 @@ describe("tool registry contracts", () => {
             "must_preserve",
             "outcome",
             "product_alignment",
+            "prompt",
             "relevant_context",
             "repo_id",
             "run_id",
@@ -2083,7 +2245,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": false,
           },
-          "description": "Use this when the user explicitly requests durable Codex or implementation-agent delegation. It writes bound Delegation v3 artifacts but never starts a runner, commits, or pushes.",
+          "description": "Use this when asked for durable Codex or Pi delegation. Supply prompt, authorization_scope and runner. No runner starts here.",
           "inputKeys": [
             "assignment",
             "authorization_scope",
@@ -2095,6 +2257,7 @@ describe("tool registry contracts", () => {
             "must_preserve",
             "outcome",
             "product_alignment",
+            "prompt",
             "reason",
             "relevant_context",
             "repo_id",
@@ -2137,7 +2300,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": true,
           },
-          "description": "Use this when inspecting agent lifecycle, runtime, questions, events, drift, or checkpoint state. It is read-only and never selects work.",
+          "description": "Use this when checking live activity, stale observations, runtime, questions or results.",
           "inputKeys": [
             "cursor",
             "events_after",
@@ -2175,7 +2338,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": false,
           },
-          "description": "Use this when answering the exact current structured questions for an awaiting-input run. It rejects stale or incomplete replies and only writes the reply artifact.",
+          "description": "Use this when answering current structured questions. Replies must be complete.",
           "inputKeys": [
             "answers",
             "expected_question_sha256",
@@ -2221,12 +2384,37 @@ describe("tool registry contracts", () => {
         },
         {
           "annotations": {
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": false,
+            "readOnlyHint": false,
+          },
+          "description": "Use this when canceling queued or active work. Confirm via repo_agent_runs.",
+          "inputKeys": [
+            "repo_id",
+            "run_id",
+          ],
+          "name": "repo_cancel_codex_task",
+          "outputKeys": [
+            "cancel_state",
+            "lease",
+            "ok",
+            "reason",
+            "repo_id",
+            "requested_at",
+            "run_id",
+            "status",
+          ],
+          "title": "Request cancellation of a bound run",
+        },
+        {
+          "annotations": {
             "destructiveHint": false,
             "idempotentHint": true,
             "openWorldHint": false,
             "readOnlyHint": true,
           },
-          "description": "Use this when an implementation agent has finished. It validates bound result, scope, Git state, TAC/PAC evidence, technical readiness, and product-review requirements without self-approving product claims.",
+          "description": "Use this when reviewing execution evidence, scope, Git changes and any requested criteria. Not acceptance.",
           "inputKeys": [
             "max_files",
             "repo_id",
@@ -2242,6 +2430,7 @@ describe("tool registry contracts", () => {
             "next_steps",
             "next_tool_payloads",
             "ok",
+            "outcomes",
             "product_acceptance_evidence",
             "product_evidence",
             "product_review",
@@ -2267,7 +2456,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": false,
           },
-          "description": "Use this when recording the state-bound qualitative review returned by repo_codex_review. It validates the exact state and writes review evidence without staging or committing.",
+          "description": "Use this when recording the state-bound verdict from repo_codex_review. Never commits.",
           "inputKeys": [
             "dry_run",
             "evidence",
@@ -2306,7 +2495,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": false,
           },
-          "description": "Use this when the owner explicitly approves integrating multiple currently attested Delegation v3 runs in one worktree, and only for that integration case. It requires exact run, HEAD, pathset, validation, product-verdict, semantic, scope, and content state, then writes an opaque pathset for one atomic local commit; it is not a force or skip-review path.",
+          "description": "Use this when the owner approves integrating multiple attested runs in one worktree. Verifies exact HEAD, paths, scope, validation and verdicts before issuing a local commit pathset.",
           "inputKeys": [
             "commit_message",
             "dry_run",

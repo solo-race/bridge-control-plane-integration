@@ -11,7 +11,7 @@ export const SearchInputSchema = RepoInputSchema.extend({
   cursor: z.string().optional()
 });
 
-export const SearchResultSchema = z.object({
+const SearchResultSchema = z.object({
   path: z.string(),
   line: z.number().int().positive(),
   column: z.number().int().positive(),

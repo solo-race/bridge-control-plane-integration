@@ -1,11 +1,11 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { OperationLedgerInputSchema, OperationLedgerResultSchema, type OperationLedgerInput, type OperationLedgerResult } from "../contracts/operation-ledger.contract.js";
+import { OperationLedgerResultSchema, type OperationLedgerInput, type OperationLedgerResult } from "../contracts/operation-ledger.contract.js";
 import { OperationLedgerEntrySchema, type OperationLedgerEntry } from "../contracts/operation-receipt.contract.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { OPERATION_LEDGER_PATH } from "./operation-receipt-service.js";
-import { validateRepoPath } from "./path-sandbox.js";
+import { isNormalizedRepoPath } from "./path-sandbox.js";
 
 const DEFAULT_LIMIT = 20;
 
@@ -21,24 +21,20 @@ export class OperationLedgerService {
     };
   }
 
-  async read(input: OperationLedgerInput): Promise<OperationLedgerResult> {
-    const args = OperationLedgerInputSchema.parse(input);
-    const warnings = new Set<string>();
-    const entries = await this.readEntries(warnings);
-    const repoEntries = entries.filter((entry) => entry.repo_id === args.repo_id);
-    const afterFiltered = filterAfterOperation(repoEntries, args.after_operation_id);
-    const newestFirst = [...afterFiltered].reverse();
-    const start = args.cursor ? Number(args.cursor) : 0;
+  async read(args: OperationLedgerInput): Promise<OperationLedgerResult> {
+    const { events, warnings } = await this.readAllForRepo(args.repo_id);
+    const entries = filterAfterOperation(events, args.after_operation_id);
+    const cursor = Number(args.cursor ?? 0);
     const limit = args.limit ?? DEFAULT_LIMIT;
-    const events = newestFirst.slice(start, start + limit);
-    const nextCursor = start + limit < newestFirst.length ? String(start + limit) : undefined;
-
+    // The ledger is chronological. Reverse only the requested page.
+    const end = Math.max(0, entries.length - cursor);
+    const start = Math.max(0, end - limit);
     return OperationLedgerResultSchema.parse({
       ok: true,
       repo_id: args.repo_id,
-      events,
-      ...(nextCursor ? { next_cursor: nextCursor } : {}),
-      warnings: [...warnings]
+      events: entries.slice(start, end).reverse(),
+      ...(start > 0 ? { next_cursor: String(cursor + limit) } : {}),
+      warnings
     });
   }
 
@@ -92,17 +88,9 @@ function isSafeLedgerEntry(entry: OperationLedgerEntry): boolean {
     ...(entry.rollback_hint?.paths ?? []).map((hint) => hint.path)
   ];
   return (
-    paths.every(isSafeRepoPath)
+    paths.every(isNormalizedRepoPath)
     && redactSensitiveText(entry.summary) === entry.summary
     && (!entry.rollback_hint || redactSensitiveText(entry.rollback_hint.reason) === entry.rollback_hint.reason)
     && (entry.rollback_hint?.paths ?? []).every((hint) => redactSensitiveText(hint.reason) === hint.reason)
   );
-}
-
-function isSafeRepoPath(path: string): boolean {
-  try {
-    return validateRepoPath(path) === path && !path.startsWith("/");
-  } catch {
-    return false;
-  }
 }

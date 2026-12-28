@@ -3,7 +3,9 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
+import { FailureEvidenceLoader } from "../src/services/failure-evidence-loader.js";
+import { GitService } from "../src/services/git-service.js";
 import { FailureDiagnoseService } from "../src/services/failure-diagnose-service.js";
 import { OperationsPolicy } from "../src/services/operations-policy.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
@@ -30,6 +32,41 @@ describe("FailureDiagnoseService", () => {
     expect(result.next_tool_payloads.repo_symbol_context?.paths).toEqual(["src/service.ts"]);
     expect(result.next_tool_payloads.repo_validate?.test_paths).toContain("tests/service.test.ts");
     expect(result.correlations.touched_paths).toContain("src/service.ts");
+  });
+
+  test("separates missing, invalid, mismatched and oversized artifacts from usable evidence", async () => {
+    const root = await mkdtemp(join(tmpdir(), "failure-evidence-"));
+    const loader = new FailureEvidenceLoader(root, new PathSandbox(root));
+    const load = () => loader.load({ repo_id: "fixture" });
+    const dir = join(root, ".chatgpt/validation");
+    const path = ".chatgpt/validation/validation-test/result.json";
+    await mkdir(join(dir, "validation-test"), { recursive: true });
+    expect((await load()).warnings).toEqual(["FAILURE_VALIDATION_NOT_FOUND"]);
+    await writeFile(join(dir, "latest.json"), "null");
+    expect((await load()).warnings).toEqual(["FAILURE_VALIDATION_LATEST_INVALID"]);
+    await writeFile(join(dir, "latest.json"), JSON.stringify({ artifact_path: path }));
+    expect((await load()).warnings).toEqual(["FAILURE_VALIDATION_ARTIFACT_MISSING"]);
+    const result = { validation_id: "validation-test", status: "passed", commands: [] };
+    for (const raw of ["[", "null", "[]", JSON.stringify({ ...result, repo_id: "other" }), JSON.stringify({ ...result, validation_id: "validation-other" })]) {
+      await writeFile(join(root, path), raw);
+      expect(await load()).toMatchObject({ validation: { found: false }, warnings: ["FAILURE_VALIDATION_ARTIFACT_INVALID"], truncated: false });
+    }
+    await writeFile(join(root, path), " ".repeat(256 * 1024 + 1));
+    expect(await load()).toMatchObject({ validation: { found: false }, warnings: ["FAILURE_VALIDATION_ARTIFACT_TRUNCATED"], truncated: true });
+  });
+
+  test("does not convert unexpected read or Git faults into absent evidence", async () => {
+    const root = await mkdtemp(join(tmpdir(), "failure-evidence-"));
+    const sandbox = new PathSandbox(root);
+    const bug = new TypeError("unexpected fault");
+    vi.spyOn(sandbox, "resolve").mockRejectedValueOnce(bug);
+    await expect(new FailureEvidenceLoader(root, sandbox).load({ repo_id: "fixture" })).rejects.toBe(bug);
+    const status = vi.spyOn(GitService.prototype, "status").mockRejectedValueOnce(bug);
+    try {
+      await expect(service(root).diagnose({ repo_id: "fixture" })).rejects.toBe(bug);
+    } finally {
+      status.mockRestore();
+    }
   });
 
   test("does not suggest focused validation when repository policy does not allow test paths", async () => {

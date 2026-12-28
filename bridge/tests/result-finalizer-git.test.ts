@@ -147,7 +147,67 @@ describe("Delegation v3 Git evidence finalization", () => {
     expect(status.warnings).toContain("CODEX_SCOPE_FORBIDDEN_PATHS");
   });
 
-  test("blocks completion when the repository HEAD drifts from the baseline", async () => {
+  test("accepts a reported local commit on a clean worktree", async () => {
+    const fixture = await createRun("2026-08-31T140016Z-git-commit");
+    await writeFile(join(fixture.root, "src/app.ts"), "export const app = 2;\n");
+    await git(fixture.root, ["commit", "-m", "app change", "--", "src/app.ts"]);
+    const { decision } = await resultDecision(fixture, ["src/app.ts"]);
+
+    const status = await persistFinalizationDecision({ ...fixture, decision });
+
+    expect(status).toMatchObject({
+      status: "completed",
+      head_before: fixture.run.manifest.baseline.head_sha,
+      head_after: (await git(fixture.root, ["rev-parse", "HEAD"])).trim(),
+      worktree_fingerprint_after: "clean",
+      changed_paths: ["src/app.ts"],
+      warnings: []
+    });
+  });
+
+  test("combines both sides of a committed rename with staged and unstaged work", async () => {
+    const fixture = await createRun("2026-08-31T140017Z-git-mixed");
+    await git(fixture.root, ["mv", "src/app.ts", "src/renamed.ts"]);
+    await git(fixture.root, ["commit", "-m", "rename"]);
+    await writeFile(join(fixture.root, "src/new.ts"), "export const value = 2;\n");
+    await git(fixture.root, ["add", "src/new.ts"]);
+    await writeFile(join(fixture.root, "src/preexisting.ts"), "export const value = 3;\n");
+    const changed = ["src/app.ts", "src/new.ts", "src/preexisting.ts", "src/renamed.ts"];
+    const { decision } = await resultDecision(fixture, changed);
+
+    const status = await persistFinalizationDecision({ ...fixture, decision });
+
+    expect(status).toMatchObject({ status: "completed", changed_paths: changed });
+  });
+
+  test("rejects forbidden control paths even when reverted before completion", async () => {
+    const fixture = await createRun("2026-08-31T140018Z-git-transient");
+    await writeFile(join(fixture.root, ".chatgpt/hidden"), "not project work");
+    await git(fixture.root, ["add", "-f", ".chatgpt/hidden"]);
+    await git(fixture.root, ["commit", "-m", "outside scope"]);
+    await git(fixture.root, ["revert", "--no-edit", "HEAD"]);
+    const { decision } = await resultDecision(fixture);
+
+    const status = await persistFinalizationDecision({ ...fixture, decision });
+
+    expect(status.status).toBe("blocked_verification");
+    expect(status.warnings).toEqual(expect.arrayContaining([
+      "CODEX_SCOPE_OUT_OF_SCOPE_PATHS", "CODEX_SCOPE_FORBIDDEN_PATHS", "CODEX_RESULT_CLAIM_MISMATCH"
+    ]));
+  });
+
+  test("does not treat a commit of unchanged pre-existing work as an agent edit", async () => {
+    const fixture = await createRun("2026-08-31T140019Z-git-existing", { dirtyBaseline: true });
+    await git(fixture.root, ["commit", "-m", "pre-existing work", "--", "src/preexisting.ts"]);
+    const { decision } = await resultDecision(fixture, ["src/preexisting.ts"]);
+
+    const status = await persistFinalizationDecision({ ...fixture, decision });
+
+    expect(status.status).toBe("blocked_verification");
+    expect(status.warnings).toContain("CODEX_PREEXISTING_PATH_ATTRIBUTION_AMBIGUOUS");
+  });
+
+  test("blocks unreported committed changes", async () => {
     const fixture = await createRun("2026-08-31T140009Z-git-head-drift");
     await writeFile(join(fixture.root, "src", "app.ts"), "export const app = 'head drift';\n");
     await git(fixture.root, ["add", "--", "src/app.ts"]);
@@ -155,6 +215,17 @@ describe("Delegation v3 Git evidence finalization", () => {
     const { decision } = await resultDecision(fixture);
 
     const status = await persistFinalizationDecision({ root: fixture.root, run: fixture.run, decision });
+
+    expect(status.status).toBe("blocked_verification");
+    expect(status.warnings).toContain("CODEX_RESULT_CLAIM_MISMATCH");
+  });
+
+  test("blocks a HEAD which no longer descends from the baseline", async () => {
+    const fixture = await createRun("2026-08-31T140020Z-git-diverged");
+    await git(fixture.root, ["commit", "--amend", "-m", "replace baseline"]);
+    const { decision } = await resultDecision(fixture);
+
+    const status = await persistFinalizationDecision({ ...fixture, decision });
 
     expect(status.status).toBe("blocked_verification");
     expect(status.warnings).toContain("CODEX_BASELINE_HEAD_MISMATCH");

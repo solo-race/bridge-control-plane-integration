@@ -2,8 +2,9 @@ import { TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus } from "../delegation/
 import { DelegationRunStore } from "../delegation/run-store.js";
 import { reanchorAttemptRuntime } from "../delegation/runtime-accounting.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { publicAgentRunObservation } from "../services/agent-run-observation.js";
 import type { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
-import { readPiStoppedGitEvidence } from "./git-evidence-finalizer.js";
+import { terminalEvidence } from "./git-evidence-finalizer.js";
 import type { ConsumerSession } from "./delegation-session.js";
 import type {
   ClaimedDelegationRun,
@@ -12,22 +13,20 @@ import type {
   DelegationPollStopReason
 } from "./delegation-consumer-types.js";
 import {
-  type LifecycleStatusValue,
+  type TerminalTransition,
+  TERMINAL_OPERATION_STATUSES,
   withSubmittedObservation,
-  buildRunningStatus,
   buildObservedLifecycleStatus,
   controlPlaneStateSummary,
   lifecycleEvidenceInvalid
 } from "./delegation-observation.js";
-import { pendingInteractionProjectionInvalid, projectWaitingForUserInput } from "./delegation-interactions.js";
+import { projectWaitingForUserInput } from "./delegation-interactions.js";
 import { STOP_INTENT_STATUS, loadStopIntent } from "./delegation-recovery.js";
 
 type MappedObservation = {
   observed: SubmittedDelegationRun;
   stopReason?: Exclude<DelegationPollStopReason, "poll_not_recommended" | "runtime_budget_exhausted">;
 };
-
-type LifecycleEventType = "input_requested" | "failed" | "canceled" | "timed_out";
 
 /** A run plus the bounded upstream summary an observed transition carries. */
 type LifecycleSubject = ClaimedDelegationRun & { summary?: string };
@@ -62,7 +61,16 @@ export async function mapObservedOperation(
   observed: SubmittedDelegationRun,
   adapter: CodexControlPlaneAdapter
 ): Promise<MappedObservation> {
-  switch (observed.operation.status) {
+  // Polling, a one-shot observation and answer recovery all converge here.
+  // Snapshot the active charge before a lifecycle transition freezes it.
+  const { status, reconciliationState } = observed.operation;
+  if (status !== "completed" || !consumer.bindingFor(observed).completionRecorded) {
+    const terminalAt = TERMINAL_OPERATION_STATUSES.has(status) && reconciliationState?.trustedTerminal
+      ? reconciliationState.terminalEventAt
+      : undefined;
+    await consumer.accrueRuntimeCharge(observed, observed.status, terminalAt);
+  }
+  switch (status) {
     case "queued":
     case "starting_app_server":
     case "starting_thread":
@@ -82,8 +90,13 @@ export async function mapObservedOperation(
       }
       return { observed };
     case "waiting_for_approval":
-      throw pendingInteractionProjectionInvalid("unsupported_type");
+      // An approval is observable and interruptible, never a question that
+      // Bridge can project or answer on behalf of an operator.
+      return { observed };
     case "waiting_for_user_input": {
+      if (observed.status.status !== "awaiting_input" && await loadStopIntent(consumer, observed.repoId, observed.runId)) {
+        return { observed };
+      }
       const mapped = await projectWaitingForUserInput(consumer, observed, adapter);
       return { observed: mapped, stopReason: "awaiting_input" };
     }
@@ -92,7 +105,7 @@ export async function mapObservedOperation(
     case "orphaned":
     case "unknown_after_app_server_exit":
       {
-        const mapped = await mapObservedLifecycle(consumer, observed, "failed", "failed");
+        const mapped = await mapObservedLifecycle(consumer, observed, "failed");
         return { observed: mapped, stopReason: "failed" };
       }
     case "interrupted": {
@@ -101,19 +114,19 @@ export async function mapObservedOperation(
       // historical cancellation mapping.
       const intent = await loadStopIntent(consumer, observed.repoId, observed.runId);
       const statusValue = intent === undefined ? "canceled" : STOP_INTENT_STATUS[intent.reason];
-      const mapped = await mapObservedLifecycle(consumer, observed, statusValue, statusValue);
+      const mapped = await mapObservedLifecycle(consumer, observed, statusValue);
       return { observed: mapped, stopReason: "canceled" };
     }
     case "cancelled":
     case "canceled":
       {
-        const mapped = await mapObservedLifecycle(consumer, observed, "canceled", "canceled");
+        const mapped = await mapObservedLifecycle(consumer, observed, "canceled");
         return { observed: mapped, stopReason: "canceled" };
       }
     case "completed": {
       const recoveringWaiting = observed.status.status === "awaiting_input";
       const reconciled = recoveringWaiting
-        ? await mapAwaitingInputToRunning(consumer, observed, false)
+        ? await mapAwaitingInputToRunning(consumer, observed)
         : observed;
       const binding = consumer.bindingFor(reconciled);
       if (binding.completionRecorded) {
@@ -151,25 +164,23 @@ export async function mapObservedOperation(
 async function mapObservedLifecycle(
   consumer: ConsumerSession,
   observed: SubmittedDelegationRun,
-  statusValue: LifecycleStatusValue,
-  eventType: LifecycleEventType
+  statusValue: TerminalTransition
 ): Promise<SubmittedDelegationRun> {
-  const evidence = observed.operation.runner === "pi_rpc"
-    ? await readPiStoppedGitEvidence(observed.root, observed.run)
+  const evidence = observed.run.manifest.result_mode || observed.operation.runner === "pi_rpc"
+    ? await terminalEvidence(observed)
     : undefined;
   if (evidence !== undefined) await consumer.refreshOwnedLease(observed);
   const status = await applyLifecycleStatus(
     consumer,
     { ...observed, summary: controlPlaneStateSummary(observed.operation) },
     statusValue,
-    eventType,
     evidence
   );
   return status === observed.status ? observed : { ...observed, status };
 }
 
 /**
- * The single lifecycle transition writer: one status write at `revision + 1`
+ * The failure and stop transition writer: one status write at `revision + 1`
  * with its terminal timestamp, exactly one event, and a lease refresh on both
  * sides of the write when the run was parked. A terminal status is never
  * reopened and never earns a second event.
@@ -177,21 +188,11 @@ async function mapObservedLifecycle(
 export async function applyLifecycleStatus(
   consumer: ConsumerSession,
   subject: LifecycleSubject,
-  statusValue: LifecycleStatusValue,
-  eventType: LifecycleEventType,
-  evidence?: Awaited<ReturnType<typeof readPiStoppedGitEvidence>>
+  statusValue: TerminalTransition,
+  evidence?: Awaited<ReturnType<typeof terminalEvidence>>
 ): Promise<AgentRunnerStatus> {
   const store = new DelegationRunStore(subject.root);
   if (TERMINAL_RUNNER_STATUSES.has(subject.status.status)) return subject.status;
-  if (subject.status.status === statusValue) {
-    if (subject.status.status === "awaiting_input") await consumer.refreshOwnedLease(subject);
-    await store.appendEventIfAbsent({
-      repo_id: subject.repoId,
-      run_id: subject.runId,
-      event_type: eventType
-    });
-    return subject.status;
-  }
   const timestamp = new Date().toISOString();
   if (subject.status.status === "awaiting_input") await consumer.refreshOwnedLease(subject);
   const lifecycle = buildObservedLifecycleStatus(subject.status, statusValue, timestamp);
@@ -204,19 +205,28 @@ export async function applyLifecycleStatus(
   await store.appendEventIfAbsent({
     repo_id: subject.repoId,
     run_id: subject.runId,
-    event_type: eventType,
+    event_type: statusValue,
     timestamp,
     ...(subject.summary === undefined ? {} : { summary: subject.summary })
   });
   return status;
 }
 
-async function mapAwaitingInputToRunning(
+export async function mapAwaitingInputToRunning(
   consumer: ConsumerSession,
-  observed: SubmittedDelegationRun,
-  appendResumeEvent = true
+  observed: SubmittedDelegationRun
 ): Promise<SubmittedDelegationRun> {
   if (observed.status.status !== "awaiting_input") return observed;
+  const { status: external, phase, executionObservation } = observed.operation;
+  // A delivered answer and a stored "running" row are not proof of a resume.
+  // Keep pre-observation v1 lifecycle compatibility, but never promote a
+  // recovery-pending or stale observation, or start charging for parked time.
+  if (external !== "completed") {
+    const snapshot = publicAgentRunObservation(external, { executionObservation }, consumer.now());
+    if (phase === "recovery_pending" || (executionObservation !== undefined && snapshot.executionObservation?.state !== "current")) {
+      return observed;
+    }
+  }
   const timestamp = new Date().toISOString();
   await consumer.refreshOwnedLease(observed);
   // The interval this run spent parked is never charged: moving the attempt's
@@ -228,13 +238,14 @@ async function mapAwaitingInputToRunning(
     observed.runId,
     { now: consumer.now() }
   );
-  const status = await new DelegationRunStore(observed.root).writeStatus(
-    buildRunningStatus(observed.status, timestamp)
+  const store = new DelegationRunStore(observed.root);
+  const status = await store.writeStatus(
+    buildObservedLifecycleStatus(observed.status, "running", timestamp)
   );
   const mapped = { ...observed, status };
-  if (appendResumeEvent) {
+  if (external !== "completed") {
     await consumer.refreshOwnedLease(mapped);
-    await new DelegationRunStore(observed.root).appendEventIfAbsent({
+    await store.appendEventIfAbsent({
       repo_id: observed.repoId,
       run_id: observed.runId,
       event_type: "thread_resumed",

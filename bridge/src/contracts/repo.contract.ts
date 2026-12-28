@@ -15,7 +15,7 @@ export const RepoTreeInputSchema = RepoInputSchema.extend({
   cursor: z.string().optional().describe("Opaque cursor returned by a previous repo_tree call with the same path and filters.")
 });
 
-export const RepoSummarySchema = z.object({
+const RepoSummarySchema = z.object({
   repo_id: z.string(),
   display_name: z.string(),
   root: z.string()

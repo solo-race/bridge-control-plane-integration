@@ -1,17 +1,19 @@
-import { createHash } from "node:crypto";
-import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
-import { join, relative, resolve, sep } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { join, posix } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { sha256 } from "../runtime/sha256.js";
 import {
   AgentInteractionQuestionSchema,
   AgentInteractionReplySchema,
-  AgentRunnerRunIdSchema,
   AgentRunnerSessionSchema,
   type AgentInteractionQuestion,
   type AgentInteractionReply,
   type AgentRunnerSession
 } from "./artifact-contracts.js";
-import { RepoReaderError } from "../runtime/errors.js";
-import { atomicWriteJson, isAlreadyExistsError, isNotFoundError, writeExclusiveJson } from "../runtime/fs-helpers.js";
+import { runDirectory } from "../services/codex-run-paths.js";
+import { assertSafeRunDirectory, createExclusiveRunJson, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
+import { isArtifactReadError, RepoReaderError } from "../runtime/errors.js";
+import { isNotFoundError } from "../runtime/fs-helpers.js";
 
 const MAX_INTERACTION_BYTES = 128 * 1024;
 
@@ -19,29 +21,28 @@ export class DelegationInteractionStore {
   constructor(private readonly root: string, private readonly now: () => Date = () => new Date()) {}
 
   async readSession(repoId: string, runId: string): Promise<AgentRunnerSession | undefined> {
-    const value = await this.readArtifact(sessionPath(runId), AgentRunnerSessionSchema);
-    if (!value) return undefined;
+    const artifact = await this.readArtifact(runId, sessionPath(runId), AgentRunnerSessionSchema);
+    if (!artifact) return undefined;
+    const { value } = artifact;
     assertBinding(value.repo_id, value.run_id, repoId, runId);
     return value;
   }
 
   async writeSession(input: Omit<AgentRunnerSession, "schema_version" | "updated_at" | "active_runtime_ms"> & { updated_at?: string; active_runtime_ms?: number }): Promise<AgentRunnerSession> {
-    await this.assertSafeRunDirectory(input.run_id);
-    await this.assertWritableSessionArtifact(sessionPath(input.run_id));
     const session = AgentRunnerSessionSchema.parse({
       schema_version: 1,
       ...input,
       updated_at: input.updated_at ?? this.now().toISOString()
     });
-    await atomicWriteJson(join(this.root, sessionPath(session.run_id)), session);
+    await writeSafeRunJson(this.root, sessionPath(session.run_id), session).catch(mapUnsafeInteraction);
     return session;
   }
 
   async readQuestion(repoId: string, runId: string, turnIndex: number): Promise<{ question: AgentInteractionQuestion; sha256: string } | undefined> {
     const path = interactionPaths(runId, turnIndex).question_path;
-    const raw = await this.readRawArtifact(path);
-    if (!raw) return undefined;
-    const question = AgentInteractionQuestionSchema.parse(JSON.parse(raw));
+    const artifact = await this.readArtifact(runId, path, AgentInteractionQuestionSchema);
+    if (!artifact) return undefined;
+    const { value: question, raw } = artifact;
     assertInteractionBinding(question, repoId, runId, turnIndex);
     return { question, sha256: sha256(raw) };
   }
@@ -52,25 +53,21 @@ export class DelegationInteractionStore {
       ...input,
       created_at: input.created_at ?? this.now().toISOString()
     });
-    await this.assertSafeInteractionDirectory(question.run_id);
-    const path = join(this.root, interactionPaths(question.run_id, question.turn_index).question_path);
-    const raw = `${JSON.stringify(question, null, 2)}\n`;
-    try {
-      await writeExclusiveJson(path, question);
-    } catch (error) {
-      if (!isAlreadyExistsError(error)) throw error;
+    const path = interactionPaths(question.run_id, question.turn_index).question_path;
+    if (!await this.createInteraction(question.run_id, path, question)) {
       const existing = await this.readQuestion(question.repo_id, question.run_id, question.turn_index);
-      if (!existing || JSON.stringify(existing.question) !== JSON.stringify(question)) {
+      if (!existing || !isDeepStrictEqual(existing.question, question)) {
         throw interactionError("Question artifact already exists with different content.");
       }
       return existing;
     }
-    return { question, sha256: sha256(raw) };
+    return { question, sha256: sha256(`${JSON.stringify(question, null, 2)}\n`) };
   }
 
   async readReply(repoId: string, runId: string, turnIndex: number): Promise<AgentInteractionReply | undefined> {
-    const reply = await this.readArtifact(interactionPaths(runId, turnIndex).reply_path, AgentInteractionReplySchema);
-    if (!reply) return undefined;
+    const artifact = await this.readArtifact(runId, interactionPaths(runId, turnIndex).reply_path, AgentInteractionReplySchema);
+    if (!artifact) return undefined;
+    const reply = artifact.value;
     assertInteractionBinding(reply, repoId, runId, turnIndex);
     return reply;
   }
@@ -81,63 +78,42 @@ export class DelegationInteractionStore {
       ...input,
       created_at: input.created_at ?? this.now().toISOString()
     });
-    await this.assertSafeInteractionDirectory(reply.run_id);
-    try {
-      await writeExclusiveJson(join(this.root, interactionPaths(reply.run_id, reply.turn_index).reply_path), reply);
-    } catch (error) {
-      if (isAlreadyExistsError(error)) {
-        throw new RepoReaderError("RUNNER_REPLY_ALREADY_EXISTS", "A reply already exists for this agent turn.");
-      }
-      throw error;
+    const path = interactionPaths(reply.run_id, reply.turn_index).reply_path;
+    if (!await this.createInteraction(reply.run_id, path, reply)) {
+      throw new RepoReaderError("RUNNER_REPLY_ALREADY_EXISTS", "A reply already exists for this agent turn.");
     }
     return reply;
   }
 
-  private async readArtifact<T>(path: string, schema: { parse(value: unknown): T }): Promise<T | undefined> {
-    const raw = await this.readRawArtifact(path);
-    return raw === undefined ? undefined : schema.parse(JSON.parse(raw));
-  }
-
-  private async readRawArtifact(path: string): Promise<string | undefined> {
-    const absolute = join(this.root, path);
+  private async readArtifact<T>(runId: string, path: string, schema: { parse(value: unknown): T }) {
     try {
-      const [stat, rootReal, targetReal] = await Promise.all([lstat(absolute), realpath(this.root), realpath(absolute)]);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_INTERACTION_BYTES || !isWithin(rootReal, targetReal)) {
-        throw interactionError("Interaction artifact is not a safe bounded regular file.");
-      }
-      return await readFile(targetReal, "utf8");
+      const runDir = runDirectory(runId);
+      const dir = posix.dirname(path);
+      await assertSafeRunDirectory(this.root, runDir);
+      if (dir !== runDir) await assertSafeRunDirectory(this.root, dir);
+      const raw = await readSafeRunArtifact(this.root, path, MAX_INTERACTION_BYTES);
+      return raw === undefined ? undefined : { raw, value: schema.parse(JSON.parse(raw)) };
     } catch (error) {
       if (isNotFoundError(error)) return undefined;
-      throw error;
+      if (!isArtifactReadError(error)) throw error;
+      throw interactionError("Agent interaction artifact is malformed, oversized, or unsafe.");
     }
   }
 
-  private async assertSafeRunDirectory(runId: string): Promise<void> {
-    const path = join(this.root, runDirectory(runId));
-    const [stat, rootReal, targetReal] = await Promise.all([lstat(path), realpath(this.root), realpath(path)]);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || !isWithin(rootReal, targetReal)) {
-      throw interactionError("Agent run directory is unsafe.");
-    }
+  private async createInteraction(runId: string, path: string, value: AgentInteractionQuestion | AgentInteractionReply) {
+    const dir = posix.dirname(path);
+    await assertSafeRunDirectory(this.root, runDirectory(runId)).catch(mapUnsafeInteraction);
+    await mkdir(join(this.root, dir), { recursive: true });
+    await assertSafeRunDirectory(this.root, dir).catch(mapUnsafeInteraction);
+    return createExclusiveRunJson(this.root, path, value);
   }
+}
 
-  private async assertWritableSessionArtifact(path: string): Promise<void> {
-    try {
-      const stat = await lstat(join(this.root, path));
-      if (!stat.isFile() || stat.isSymbolicLink()) throw interactionError("Agent interaction artifact target is unsafe.");
-    } catch (error) {
-      if (!isNotFoundError(error)) throw error;
-    }
+function mapUnsafeInteraction(error: unknown): never {
+  if (error instanceof RepoReaderError && error.code === "AGENT_RUN_ARTIFACT_INVALID") {
+    throw interactionError("Agent interaction artifact target is unsafe.");
   }
-
-  private async assertSafeInteractionDirectory(runId: string): Promise<void> {
-    await this.assertSafeRunDirectory(runId);
-    const path = join(this.root, runDirectory(runId), "interactions");
-    await mkdir(path, { recursive: true });
-    const [stat, rootReal, targetReal] = await Promise.all([lstat(path), realpath(this.root), realpath(path)]);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || !isWithin(rootReal, targetReal)) {
-      throw interactionError("Agent interaction directory is unsafe.");
-    }
-  }
+  throw error;
 }
 
 export function interactionPaths(runId: string, turnIndex: number) {
@@ -149,14 +125,8 @@ export function interactionPaths(runId: string, turnIndex: number) {
   return { question_path: `${dir}/turn-${turn}.question.json`, reply_path: `${dir}/turn-${turn}.reply.json` };
 }
 
-export function sessionPath(runId: string): string {
+function sessionPath(runId: string): string {
   return `${runDirectory(runId)}/runner.session.json`;
-}
-
-function runDirectory(runId: string): string {
-  const parsed = AgentRunnerRunIdSchema.safeParse(runId);
-  if (!parsed.success) throw interactionError("Invalid agent runner run id.");
-  return `.chatgpt/codex-runs/${parsed.data}`;
 }
 
 function assertBinding(actualRepo: string, actualRun: string, repoId: string, runId: string): void {
@@ -171,15 +141,6 @@ function assertInteractionBinding(
 ): void {
   assertBinding(value.repo_id, value.run_id, repoId, runId);
   if (value.turn_index !== turnIndex) throw interactionError("Agent interaction turn does not match its artifact path.");
-}
-
-function sha256(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex");
-}
-
-function isWithin(rootPath: string, targetPath: string): boolean {
-  const rel = relative(resolve(rootPath), resolve(targetPath));
-  return rel === "" || (!rel.startsWith("..") && !rel.includes(`..${sep}`));
 }
 
 function interactionError(message: string): RepoReaderError {

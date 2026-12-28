@@ -1,6 +1,6 @@
 import ignore from "ignore";
 import type { FailureCandidate, FailureDiagnoseInput, FailureDiagnoseResult } from "../contracts/failure-diagnose.contract.js";
-import { GitService } from "./git-service.js";
+import { GitService, isGitEvidenceError } from "./git-service.js";
 import { FailureEvidenceLoader } from "./failure-evidence-loader.js";
 import { OperationsPolicy } from "./operations-policy.js";
 import { PathSandbox, validateRepoPath } from "./path-sandbox.js";
@@ -131,7 +131,8 @@ export class FailureDiagnoseService {
         lines.set(file.path, bucket);
       }
       return { paths: status.files.map((file) => file.path).sort(), lines };
-    } catch {
+    } catch (error) {
+      if (!isGitEvidenceError(error)) throw error;
       return { paths: [], lines: new Map() };
     }
   }

@@ -15,7 +15,7 @@ export const CHARGEABLE_RUNTIME_STATUSES: Readonly<Partial<Record<string, true>>
  * Runtime charged to one attempt: the persisted accumulated charge plus the
  * interval since its last anchor. The anchor never precedes `started_at`, so
  * intervals before the attempt started are never charged, and an invalid
- * timestamp charges only what has already been persisted.
+ * clock charges only what has already been persisted.
  *
  * The result is the same whether the caller observes an in-flight or a settled
  * attempt; the chargeable interval itself is decided by the caller's effective
@@ -23,11 +23,11 @@ export const CHARGEABLE_RUNTIME_STATUSES: Readonly<Partial<Record<string, true>>
  */
 export function attemptRuntimeChargeMs(attempt: AgentRunnerAttempt, nowMs: number): number {
   const anchorMs = attemptAnchorMs(attempt);
-  if (anchorMs === undefined || !Number.isFinite(nowMs)) return attempt.runtime_active_ms;
+  if (!Number.isFinite(nowMs)) return attempt.runtime_active_ms;
   return attempt.runtime_active_ms + Math.max(0, nowMs - anchorMs);
 }
 
-export type AccrueAttemptRuntimeOptions = {
+type AccrueAttemptRuntimeOptions = {
   now: Date;
   remainingMs: number | null;
 };
@@ -53,7 +53,7 @@ export async function accrueAttemptRuntime(
 
   const nowMs = options.now.getTime();
   const anchorMs = attemptAnchorMs(attempt);
-  if (anchorMs === undefined || !Number.isFinite(nowMs)) return attempt;
+  if (!Number.isFinite(nowMs)) return attempt;
 
   const elapsedMs = Math.max(0, nowMs - anchorMs);
   const deltaMs = options.remainingMs === null
@@ -68,7 +68,7 @@ export async function accrueAttemptRuntime(
   });
 }
 
-export type AttemptRuntimeAnchorOptions = {
+type AttemptRuntimeAnchorOptions = {
   now: Date;
   /** Drop the accumulated charge: the caller moved it into a durable checkpoint. */
   absorbed?: boolean;
@@ -99,7 +99,7 @@ export async function reanchorAttemptRuntime(
   if (attempt === undefined) return undefined;
   const requestedMs = options.now.getTime();
   const currentMs = attemptAnchorMs(attempt);
-  const anchor = new Date(currentMs === undefined ? requestedMs : Math.max(currentMs, requestedMs)).toISOString();
+  const anchor = new Date(Math.max(currentMs, requestedMs)).toISOString();
   const runtimeActiveMs = options.absorbed === true ? 0 : attempt.runtime_active_ms;
   if (attempt.runtime_active_at === anchor && attempt.runtime_active_ms === runtimeActiveMs) return attempt;
   return store.write({
@@ -114,11 +114,9 @@ export async function reanchorAttemptRuntime(
  * `started_at` so a shifted or corrupt timestamp cannot re-charge the interval
  * before the attempt started.
  */
-function attemptAnchorMs(attempt: AgentRunnerAttempt): number | undefined {
+function attemptAnchorMs(attempt: AgentRunnerAttempt): number {
   const startedAtMs = Date.parse(attempt.started_at);
-  if (!Number.isFinite(startedAtMs)) return undefined;
-  if (attempt.runtime_active_at === undefined) return startedAtMs;
-  const anchorMs = Date.parse(attempt.runtime_active_at);
-  if (!Number.isFinite(anchorMs)) return undefined;
-  return Math.max(startedAtMs, anchorMs);
+  return attempt.runtime_active_at === undefined
+    ? startedAtMs
+    : Math.max(startedAtMs, Date.parse(attempt.runtime_active_at));
 }

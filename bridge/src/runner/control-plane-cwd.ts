@@ -1,14 +1,14 @@
-import { createHash } from "node:crypto";
+import { sha256 } from "../runtime/sha256.js";
 
 export function matchesPlaneCwd(cwd: string | null | undefined, root: string): boolean {
   if (cwd === root) return true;
-  // Plane's agent_safe_redactor.py (_redact_text/_path_ref at 543d340) treats
+  // Plane's agent_safe_redactor.ts (redact_text/path_ref) treats
   // cwd as text: spaces or delimiters can leave a literal suffix. The integration
   // fixture returns raw cwd; recorded unit cases exercise the real projection.
   // Compare the entire result; a mismatch fails closed as RUNNER_STEER_REJECTED.
   const reference = (fragment: string) => {
     const name = fragment.replace(/[.,;:]+$/, "").split(/[\\/]+/).filter(Boolean).at(-1) ?? "path";
-    const digest = createHash("sha256").update(fragment).digest("hex").slice(0, 10);
+    const digest = sha256(fragment).slice(0, 10);
     return `[redacted-path:${name}:${digest}]`;
   };
   const projected = root

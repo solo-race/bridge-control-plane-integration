@@ -4,19 +4,25 @@
 
 ## Checks
 
-Run the applicable checks from each module directory.
+Run the applicable checks from each module directory after
+`corepack pnpm install --frozen-lockfile` at the workspace root.
 
 ### Bridge (`bridge/`)
 
-- [ ] `pnpm run typecheck` and `pnpm run lint`
-- [ ] `pnpm test`
-- [ ] `pnpm run build`
+- [ ] `corepack pnpm run typecheck` and `corepack pnpm run lint`
+- [ ] `corepack pnpm test`
+- [ ] `corepack pnpm run build`
 
 ### Control plane (`control-plane/`)
 
-- [ ] `python -m pytest -q`
-- [ ] `python -m compileall -q codex_control_plane_mcp tests scripts`
-- [ ] `python scripts/mcp_live_smoke.py --scenario protocol`
+- [ ] `corepack pnpm run typecheck` and `corepack pnpm run lint`
+- [ ] `corepack pnpm test`
+- [ ] `corepack pnpm run build` and `corepack pnpm run smoke`
+
+### Cross-module changes
+
+- [ ] After both builds, run `node scripts/smoke-workspace-cli.mjs` and
+      `node --import tsx scripts/smoke-control-plane.mjs` from `bridge/`.
 
 ## Notes
 

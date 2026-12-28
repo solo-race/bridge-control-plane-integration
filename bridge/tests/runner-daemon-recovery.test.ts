@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   AgentRunnerEventSchema,
   AgentRunnerStatusSchema,
@@ -15,6 +15,8 @@ import {
   type AgentRunnerSupervisorState
 } from "../src/delegation/artifact-contracts.js";
 import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
+import { RunnerLockStore } from "../src/delegation/runner-lock-store.js";
+import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { runCodexCancelCli } from "../src/cli/run-codex-cancel.js";
 import { runPaths } from "../src/delegation/run-store.js";
@@ -79,6 +81,52 @@ afterEach(async () => {
 });
 
 describe("runner daemon bounded recovery", () => {
+  test("does not exhaust an episode cleared before the lease was acquired", async () => {
+    const runId = "2026-09-16T122000Z-recovery-handoff";
+    const fixture = await expiredFixture(runId);
+    const { root } = repoOf(fixture);
+    const consumer = new DelegationConsumer({ registry: fixture.registry });
+    const acquire = RunnerLockStore.prototype.acquire;
+    const handoff = vi.spyOn(RunnerLockStore.prototype, "acquire").mockImplementationOnce(async function (
+      this: RunnerLockStore, input
+    ) {
+      const store = new DelegationAttemptStore(root);
+      const attempt = (await store.read(REPO_ID, runId))!;
+      await store.write({
+        ...attempt, recovery_attempts: 0, recovery_deadline_at: undefined,
+        recovery_next_attempt_at: undefined, recovery_last_code: undefined
+      });
+      return acquire.call(this, input);
+    });
+    try {
+      await expect(consumer.finalizeExhaustedRecovery({ repoId: REPO_ID, runId })).resolves.toBeUndefined();
+      expect(handoff).toHaveBeenCalledOnce();
+      expect((await readStatus(root, runId))?.status).toBe("claimed");
+    } finally {
+      handoff.mockRestore();
+      await consumer.close();
+    }
+  });
+
+  test("reports a release failure after exhaustion without progressing a terminal run", async () => {
+    const runId = "2026-09-16T122000Z-recovery-release";
+    const fixture = await expiredFixture(runId);
+    const release = vi.spyOn(DelegationConsumer.prototype, "releaseOwned").mockRejectedValueOnce(new TypeError("release"));
+    try {
+      const { daemon, result } = startDaemon(fixture);
+      await waitFor("release after exhaustion", async () => release.mock.calls.length > 0);
+      daemon.requestStop("requested");
+      await result;
+      expect(daemonWarnings(daemon)).toEqual(expect.arrayContaining(["RUNNER_DAEMON_PASS_FAILED", RUNNER_RECOVERY_EXHAUSTED]));
+      expect((await readSupervisor(fixture))?.blocked_run_ids).toContain(runId);
+      expect((await readStatus(repoOf(fixture).root, runId))?.status).toBe("failed");
+      expect(await fixture.controlPlane.readLaunches()).toEqual([]);
+      expect(release).toHaveBeenCalledOnce();
+    } finally {
+      release.mockRestore();
+    }
+  });
+
   test("records one attempt for a transient outage, holds the launches, and resets on a healthy answer", async () => {
     const fixture = await createFixture({ scenario: "operation-status-running", pollRecommended: false });
     const runId = "2026-09-16T120000Z-recovery-backoff";
@@ -410,8 +458,6 @@ describe("runner daemon bounded recovery", () => {
       return status?.status === "failed" ? status : undefined;
     }, WAIT_TIMEOUT_MS);
     expect(failed).toMatchObject({ status: "failed" });
-    const failedEvents = (await readEvents(fixture, exhaustedRunId)).filter((event) => event.event_type === "failed");
-    expect(failedEvents.map((event) => event.summary)).toEqual([RUNNER_RECOVERY_EXHAUSTED]);
 
     // The block is durable and names exactly the run whose window expired: its
     // upstream operation may still be live, so the repository stays closed.
@@ -420,6 +466,9 @@ describe("runner daemon bounded recovery", () => {
       return state?.blocked_run_ids.includes(exhaustedRunId) === true ? state : undefined;
     }, WAIT_TIMEOUT_MS);
     expect(blocked.blocked_run_ids).toEqual([exhaustedRunId]);
+    // Status is written before the event. Publishing the block waits for both writes.
+    const failedEvents = (await readEvents(fixture, exhaustedRunId)).filter((event) => event.event_type === "failed");
+    expect(failedEvents.map((event) => event.summary)).toEqual([RUNNER_RECOVERY_EXHAUSTED]);
 
     // A second run of the same repository is queued while the block stands. The
     // pass simply finds no candidate: the run is never submitted, no upstream
@@ -527,6 +576,37 @@ describe("runner daemon bounded recovery", () => {
       `gpt-repo:${otherRepoId}:${otherRunId}`
     ]);
     await expectNoInterrupts(fixture);
+  }, TEST_TIMEOUT_MS);
+
+  test("a healthy serial poll supersedes another repository's outage without clearing its admission block", async () => {
+    const otherRepoId = "fixture-other";
+    const fixture = await createFixture(
+      { scenario: "broken-health", pollRecommended: true, recommendedPollAfterSeconds: 30 },
+      [REPO_ID, otherRepoId]
+    );
+    const failedRun = "2026-09-16T125200Z-recovery-outage";
+    const healthyRun = "2026-09-16T125300Z-recovery-healthy";
+    await prepareRun(fixture, failedRun);
+    const { daemon, result } = startDaemon(fixture);
+    await waitFor("the first repository's outage", async () =>
+      (await readSupervisor(fixture))?.upstream_status === "degraded");
+
+    await fixture.controlPlane.setScenario("operation-status-running");
+    await expireRecoveryWindow(fixture, failedRun);
+    await prepareRun(fixture, healthyRun, otherRepoId);
+    await waitFor("the second repository's long poll", async () =>
+      (await readSupervisor(fixture, otherRepoId))?.active_run_id === healthyRun);
+    expect(daemon.snapshot()).toMatchObject({ status: "running", upstreamStatus: "healthy" });
+    expect(await readSupervisor(fixture, otherRepoId)).toMatchObject({ status: "running", upstream_status: "healthy" });
+    await waitFor("the shared upstream recovery", async () =>
+      (await readSupervisor(fixture))?.upstream_status === "healthy");
+    expect(await readSupervisor(fixture)).toMatchObject({
+      status: "ready", active_run_id: null, blocked_run_ids: [failedRun]
+    });
+
+    daemon.requestStop("requested");
+    await result;
+    expect(await submitIdentities(fixture)).toEqual([`gpt-repo:${otherRepoId}:${healthyRun}`]);
   }, TEST_TIMEOUT_MS);
 
   test("records rejected guidance as a bounded warning and executes nothing", async () => {
@@ -678,6 +758,22 @@ function repoOf(fixture: Fixture, repoId: string = REPO_ID): RepoEntry {
   const entry = fixture.repos.get(repoId);
   if (entry === undefined) throw new Error(`Unknown fixture repository ${repoId}.`);
   return entry;
+}
+
+async function expiredFixture(runId: string): Promise<Fixture> {
+  const fixture = await createFixture({ scenario: "broken-health" });
+  await prepareRun(fixture, runId);
+  const { root } = repoOf(fixture);
+  const consumer = new DelegationConsumer({ registry: fixture.registry });
+  try {
+    const { status } = await consumer.claim({ repoId: REPO_ID, runId });
+    await new ControlPlaneStateStore(root).create({ repo_id: REPO_ID, run_id: runId, provider: "codex_app_server" });
+    await new DelegationAttemptStore(root).beginStart(REPO_ID, runId, status.started_at ?? undefined, "codex_app_server");
+    await expireRecoveryWindow(fixture, runId);
+  } finally {
+    await consumer.close();
+  }
+  return fixture;
 }
 
 /**

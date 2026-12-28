@@ -1,12 +1,13 @@
-import { createHash } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { ZodError, type ZodType } from "zod";
+import { sha256 } from "../runtime/sha256.js";
 import type { CodexSteerReceipt } from "../contracts/codex-steer.contract.js";
-import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
-import { runPaths } from "../delegation/run-store.js";
+import { AgentRunnerRunIdSchema, formatClientRequestId, type AgentRunnerMetadata } from "../delegation/artifact-contracts.js";
+import { runPaths } from "../services/codex-run-paths.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import type { PlaneRouting } from "./steering-runtime.js";
 import { ControlPlaneClient } from "./control-plane-client.js";
 import {
   ControlPlaneAnswerAcknowledgementSchema,
@@ -38,6 +39,7 @@ export type CodexControlPlaneAdapterOptions = {
     root: string;
   };
   callTimeoutMs?: number;
+  routing?: PlaneRouting;
 };
 
 export class CodexControlPlaneAdapter {
@@ -54,6 +56,7 @@ export class CodexControlPlaneAdapter {
     this.client = new ControlPlaneClient({
       executablePath: options.executablePath,
       runner: options.runner,
+      routing: options.routing,
       ...(options.callTimeoutMs === undefined ? {} : { callTimeoutMs: options.callTimeoutMs })
     });
   }
@@ -80,11 +83,16 @@ export class CodexControlPlaneAdapter {
 
   async submit(
     runId: string,
-    { resumeThreadId, threadName, model, reasoning_effort, piProjectId, timeout_seconds, provider, model_id, thinking_level }: {
+    {
+      resumeThreadId, threadName, model, reasoning_effort, sandbox, approval_policy,
+      piProjectId, timeout_seconds, provider, model_id, thinking_level
+    }: {
       resumeThreadId?: string;
       threadName?: string;
       model?: string;
       reasoning_effort?: string;
+      sandbox?: AgentRunnerMetadata["sandbox"];
+      approval_policy?: AgentRunnerMetadata["approval_policy"];
       piProjectId?: string;
       timeout_seconds?: number;
       provider?: string;
@@ -102,7 +110,9 @@ export class CodexControlPlaneAdapter {
       : { operation_type: "send_message", thread_mode: "continue_thread", chat_id: parseId(resumeThreadId, "chat_id") };
     const response = await this.callAndParse("codex_submit_task", {
       ...request,
-      ...(pi ? { runner: "pi_rpc", timeout_seconds, provider, model_id, thinking_level } : { model, reasoning_effort }),
+      ...(pi
+        ? { runner: "pi_rpc", timeout_seconds, provider, model_id, thinking_level }
+        : { model, reasoning_effort, sandbox, approval_policy }),
       client_request_id: identity,
       project_id: pi ? piProjectId : root,
       cwd: root,
@@ -113,7 +123,7 @@ export class CodexControlPlaneAdapter {
     if (response.clientRequestId !== identity) throw malformedResponse("codex_submit_task", ["clientRequestId"]);
     if (response.operationType !== request.operation_type) throw malformedResponse("codex_submit_task", ["operationType"]);
     if (pi && piProjectId === undefined
-      && response.acceptedCwdSha256 !== createHash("sha256").update(root).digest("hex")) {
+      && response.acceptedCwdSha256 !== sha256(root)) {
       throw malformedResponse("codex_submit_task", ["acceptedCwdSha256"]);
     }
     if (request.chat_id !== undefined && response.threadId !== request.chat_id) {
@@ -144,9 +154,9 @@ export class CodexControlPlaneAdapter {
       throw new RepoReaderError("RUNNER_STEER_REJECTED", `Only an active ${pi ? "Pi" : "Codex"} turn supports steering.`);
     }
     // The same text on the same bound turn has one durable Plane operation.
-    const digest = createHash("sha256").update(JSON.stringify([
+    const digest = sha256(JSON.stringify([
       target.clientRequestId, target.operationId, target.projectId, target.threadId, target.turnId, message
-    ])).digest("hex");
+    ]));
     const clientRequestId = `gpt-repo:steer:${digest}`;
     const threadId = parseId(target.threadId, "thread_id");
     const turnId = parseId(target.turnId, "expected_turn_id");
@@ -326,7 +336,7 @@ function parseResponse<T>(tool: ControlPlaneToolName, payload: unknown, schema: 
 export function controlPlaneClientRequestId(repoId: string, runId: string): string {
   const validatedRepoId = validateRepoId(repoId);
   const validatedRunId = parseRunId(runId);
-  return `gpt-repo:${validatedRepoId}:${validatedRunId}`;
+  return formatClientRequestId(validatedRepoId, validatedRunId);
 }
 
 async function validateApprovedRoot(root: string): Promise<string> {

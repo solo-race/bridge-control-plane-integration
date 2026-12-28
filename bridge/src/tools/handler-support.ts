@@ -1,12 +1,12 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { GitService } from "../services/git-service.js";
+import { GitService, isGitEvidenceError } from "../services/git-service.js";
 import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
 import { createErrorEnvelope } from "../runtime/result-envelope.js";
 import { audit } from "../runtime/telemetry.js";
 import type { RuntimeContext } from "../runtime/context.js";
 import { toolContracts, type ToolName } from "./contracts.js";
 
-export type ToolHandler = (input: unknown, context: RuntimeContext) => Promise<CallToolResult>;
+export type ToolHandler = (input: unknown, context: RuntimeContext, signal?: AbortSignal) => Promise<CallToolResult>;
 
 export async function safeTool<TInput extends Record<string, unknown>>(
   tool: ToolName,
@@ -30,7 +30,8 @@ export async function safeTool<TInput extends Record<string, unknown>>(
 export async function readHeadSha(root: string): Promise<string | undefined> {
   try {
     return (await new GitService(root).status()).head_sha;
-  } catch {
+  } catch (error) {
+    if (!isGitEvidenceError(error)) throw error;
     return undefined;
   }
 }
@@ -62,7 +63,7 @@ function legacyDelegationMigrationError(tool: ToolName, input: unknown): RepoRea
   if (legacyFields.length === 0) return undefined;
   return new RepoReaderError(
     "VALIDATION_ERROR",
-    "Codex Task v2 creation fields are no longer accepted. Use task_kind, assignment, outcome, kind-specific product/technical/security context, starting_points, authorization_scope, explicit exclusions, PACs, and TACs. Historical v1/v2 runs remain reviewable.",
+    "Codex Task v2 creation fields are no longer accepted. Use prompt, authorization_scope and runner, or a structured Delegation v3 task. Historical v1/v2 runs remain reviewable.",
     { diagnostics: { recovery_hint: `Remove legacy fields: ${legacyFields.join(", ")}` } }
   );
 }

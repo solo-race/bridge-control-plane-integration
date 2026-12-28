@@ -5,12 +5,13 @@ import type { ToolDefinition } from "./tool-definition.js";
 const delegationToolNames = new Set<ToolName>([
   "repo_prepare_codex_task",
   "repo_write_codex_task",
-  "repo_agent_runs"
+  "repo_agent_runs",
+  "repo_cancel_codex_task"
 ]);
 
 /**
- * Preserve canonical order and definitions. Opt in only to task submission
- * and inspection, not to the entire specialist delegation package.
+ * Preserve canonical order and definitions. Opt in only to task submission,
+ * inspection and bound cancellation, not to the entire specialist delegation package.
  */
 function stdioToolProfile(enableDelegation: boolean): readonly ToolDefinition[] {
   return toolRegistry.filter(

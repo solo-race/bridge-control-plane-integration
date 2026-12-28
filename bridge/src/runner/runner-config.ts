@@ -8,13 +8,11 @@ import {
 } from "../config/schema.js";
 import { readConfigDocument, resolveConfigPath } from "../config/store.js";
 import { runnerProjectIdIssue, runnerRepoIssue } from "../config/validation.js";
-import { AGENT_RUNNER_LOCK_STALE_AFTER_MS } from "../delegation/runner-lock-store.js";
+import { RUNNER_LOCK_STALE_AFTER_MS } from "../delegation/runner-lock-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { isNotFoundError } from "../runtime/fs-helpers.js";
+import { hasFsErrorCode, isNotFoundError } from "../runtime/fs-helpers.js";
 import { RootRegistry } from "../services/root-registry.js";
 
-/** Only the Codex app-server control plane is supported by the daemon today. */
-const SUPPORTED_PROVIDER = "codex_app_server" as const;
 /** Mirrors the control-plane client default for one request/response exchange. */
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
 const CONFIG_FIELD_PREFIX = "delegation_runner";
@@ -41,7 +39,7 @@ export type RunnerStartupSource = {
 };
 
 export type DelegationRunnerSettings = {
-  provider: "codex_app_server";
+  provider: DelegationRunnerConfig["provider"];
   repoIds: string[];
   maxConcurrentTasks: number;
   controlPlane: { executablePath: string; callTimeoutMs: number };
@@ -51,7 +49,7 @@ export type DelegationRunnerSettings = {
   supervisorStaleAfterMs: number;
 };
 
-export type RunnerStartupDisabled = {
+type RunnerStartupDisabled = {
   enabled: false;
   reason: "missing_configuration" | "disabled";
   configPath: string;
@@ -64,7 +62,7 @@ export type RunnerStartupEnabled = {
   settings: DelegationRunnerSettings;
 };
 
-export type RunnerStartup = RunnerStartupDisabled | RunnerStartupEnabled;
+type RunnerStartup = RunnerStartupDisabled | RunnerStartupEnabled;
 
 /**
  * Resolve the startup snapshot for the Delegation runner daemon.
@@ -90,7 +88,7 @@ export async function resolveRunnerStartup(source: RunnerStartupSource): Promise
     if (isNotFoundError(error)) {
       return { enabled: false, reason: "missing_configuration", configPath };
     }
-    if (error instanceof Error && "code" in error && (error.code === "EACCES" || error.code === "EPERM")) {
+    if (hasFsErrorCode(error, "EACCES", "EPERM")) {
       throw invalidConfiguration("config", "permission_denied");
     }
     throw invalidConfiguration("config", error instanceof SyntaxError ? "invalid_json" : "unreadable_config");
@@ -102,7 +100,7 @@ export async function resolveRunnerStartup(source: RunnerStartupSource): Promise
     return { enabled: false, reason: "disabled", configPath };
   }
 
-  const registry = await buildRegistry(config);
+  const registry = await buildRegistry(config, configPath);
   const settings = resolveSettings(runner, source.controlPlaneExecutablePath, registry);
   if (workspaceConfig !== undefined) {
     if (runnerProjectIdIssue(config, settings.repoIds)) {
@@ -127,9 +125,9 @@ function parseConfigDocument(document: unknown): ValidatedRepoReaderConfig {
   }
 }
 
-async function buildRegistry(config: ValidatedRepoReaderConfig): Promise<RootRegistry> {
+async function buildRegistry(config: ValidatedRepoReaderConfig, configPath: string): Promise<RootRegistry> {
   try {
-    return await RootRegistry.fromConfig(config);
+    return await RootRegistry.fromConfig(config, configPath);
   } catch (error) {
     if (error instanceof RepoReaderError && error.diagnostics.reason === "CONFIG_IN_EXPOSED_ROOT") {
       throw invalidConfiguration("config", "config_in_exposed_root");
@@ -148,17 +146,13 @@ function resolveSettings(
   controlPlaneExecutablePath: string | undefined,
   registry: RootRegistry
 ): DelegationRunnerSettings {
-  if (runner.provider !== SUPPORTED_PROVIDER) {
-    throw invalidConfiguration("provider", "unsupported_provider");
-  }
-
   const repoIds = resolveRepoIds(runner.repos);
   const executablePath = resolveExecutablePath(runner.control_plane?.executable, controlPlaneExecutablePath);
 
   if (runner.supervisor_stale_after_ms < 2 * runner.heartbeat_interval_ms) {
     throw invalidConfiguration("supervisor_stale_after_ms", "incompatible_thresholds");
   }
-  if (runner.heartbeat_interval_ms > AGENT_RUNNER_LOCK_STALE_AFTER_MS / 2) {
+  if (runner.heartbeat_interval_ms > RUNNER_LOCK_STALE_AFTER_MS / 2) {
     throw invalidConfiguration("heartbeat_interval_ms", "incompatible_thresholds");
   }
 
@@ -176,7 +170,7 @@ function resolveSettings(
   }
 
   return {
-    provider: SUPPORTED_PROVIDER,
+    provider: runner.provider,
     repoIds,
     maxConcurrentTasks: runner.max_concurrent_tasks,
     controlPlane: {

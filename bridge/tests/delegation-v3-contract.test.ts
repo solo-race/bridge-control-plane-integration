@@ -183,6 +183,46 @@ function productManifest() {
 }
 
 describe("Delegation v3 contracts", () => {
+  test("a prompt and explicit scope replace the structured intake, without weakening validation", () => {
+    const raw = { repo_id: "fixture", prompt: "  修好构建。\n  保留输出格式。\n", authorization_scope: ["src/**"] };
+    for (const schema of [DelegationTaskV3InputSchema, DelegationTaskV3ToolInputSchema, DelegationTaskV3WriteToolInputSchema]) {
+      expect(schema.parse(raw)).toMatchObject({ prompt: raw.prompt, runner: { mode: "manual" } });
+      expect(schema.safeParse({ ...raw, prompt: "x".repeat(32_000) }).success).toBe(true);
+      for (const invalid of [
+        { prompt: undefined }, { prompt: " \t " }, { prompt: "a\0b" }, { prompt: "x".repeat(32_001) },
+        { authorization_scope: undefined }, { authorization_scope: [] }, { authorization_scope: ["../src/**"] },
+        { authorization_scope: ["src/**", "src/**"] }, { title: "a\nb" }, { run_id: "../../escape" },
+        { assignment: "Conflicting request" }, { task_kind: "product_slice" }, { product_alignment: productAlignment() },
+        { runner: { mode: "queued", requested_runner: "codex_app_server", sandbox: "unrestricted" } },
+        { runner: { mode: "queued", requested_runner: "codex_app_server", max_runtime_ms: 0 } },
+        { runner: { mode: "manual", requested_runner: "codex_app_server" } }, { extra: true }
+      ]) {
+        expect(schema.safeParse({ ...raw, ...invalid }).success, JSON.stringify(invalid).slice(0, 128)).toBe(false);
+      }
+    }
+    const task = normalizeDelegationTaskV3(raw);
+    expect(task).toMatchObject({
+      task_kind: "prompt", prompt: raw.prompt, technical_acceptance_criteria: [], authorization_scope: raw.authorization_scope
+    });
+    expect(task).not.toHaveProperty("outcome");
+    expect(task).not.toHaveProperty("assignment");
+    expect(buildDelegationProductBindingV3(task)).toEqual({ kind: "not_required" });
+    expect(reviewRequirementForDelegationTaskV3(task)).toBe("technical_only");
+  });
+
+  test("structured callers may omit PACs and TACs without losing their declared frame", () => {
+    const input = productInput();
+    if (!("product_alignment" in input)) throw new Error("Expected product task.");
+    delete input.product_alignment.product_acceptance_criteria;
+    delete input.technical_acceptance_criteria;
+    const task = normalizeDelegationTaskV3(input);
+    expect(task).toMatchObject({
+      task_kind: "product_slice", outcome: input.outcome, technical_acceptance_criteria: [],
+      product_alignment: { product_acceptance_criteria: [] }
+    });
+    expect(buildDelegationProductBindingV3(task, productSelection()).kind).toBe("selected");
+  });
+
   test.each([
     ["assignment", 4_000],
     ["relevant_context", 2_000]
@@ -197,10 +237,10 @@ describe("Delegation v3 contracts", () => {
     }
   });
 
-  test("normalizes every task kind with an explicit outcome frame", () => {
+  test("normalizes every structured task kind with an explicit outcome frame", () => {
     for (const input of [productInput("product_slice"), productInput("product_correction"), technicalInput(), securityInput()]) {
       const task = normalizeDelegationTaskV3(input);
-      expect(task.outcome.beneficiary).toBe("Repository operator");
+      expect(task).toHaveProperty("outcome.beneficiary", "Repository operator");
       expect(task.authorization_scope).toEqual(["src/**", "tests/**", "docs/**"]);
       expect(task.technical_acceptance_criteria.map(({ id }) => id)).toEqual(["TAC-1", "TAC-7"]);
       expect(task).not.toHaveProperty("objective");
@@ -213,11 +253,16 @@ describe("Delegation v3 contracts", () => {
   });
 
   test.each([
+    [{ mode: "manual", sandbox: "read-only" }, "sandbox"],
+    [{ mode: "queued", requested_runner: "pi_rpc", sandbox: "workspace-write" }, "sandbox"],
+    [{ mode: "queued", requested_runner: "pi_rpc", approval_policy: "never" }, "approval_policy"],
+    [{ mode: "queued", requested_runner: "codex_app_server", sandbox: "unrestricted" }, "sandbox"],
+    [{ mode: "queued", requested_runner: "codex_app_server", approval_policy: "allow" }, "approval_policy"],
     [{ mode: "manual", model: "custom-model" }, "model"],
     [{ mode: "queued", requested_runner: "codex_sdk", reasoning_effort: "high" }, "reasoning_effort"],
     [{ mode: "queued", requested_runner: "codex_app_server", model: "" }, "model"],
     [{ mode: "queued", requested_runner: "codex_app_server", reasoning_effort: " high " }, "reasoning_effort"]
-  ])("rejects unusable runner model settings (%j)", (runner, field) => {
+  ])("rejects unusable runner settings (%j)", (runner, field) => {
     const result = DelegationTaskV3WriteToolInputSchema.safeParse({ ...technicalInput(), runner });
     expect(result.success).toBe(false);
     expect(result.error?.issues).toEqual(expect.arrayContaining([
@@ -265,6 +310,23 @@ describe("Delegation v3 contracts", () => {
       { id: "TAC-7", criterion: "Unknown fields remain rejected." }
     ]);
     expect(delegationTaskSha256V3(first)).toBe(delegationTaskSha256V3(reordered));
+  });
+
+  test("normalization never treats caller lineage as a server-resolved binding", () => {
+    expect(() => normalizeDelegationTaskV3({
+      ...technicalInput(),
+      lineage: { kind: "corrective", parent_run_id: "2026-07-18T230000Z-parent", reason: "Retry" }
+    })).toThrow("lineage must be resolved");
+    const duplicate = DelegationTaskV3InputSchema.safeParse({
+      ...technicalInput(),
+      lineage: {
+        kind: "scope_amendment", parent_run_id: "2026-07-18T230000Z-parent", reason: "Retry",
+        authorization_additions: ["docs/**", "docs/**"]
+      }
+    });
+    expect(duplicate.error?.issues).toEqual([
+      expect.objectContaining({ path: ["lineage", "authorization_additions"] })
+    ]);
   });
 
   test("rejects duplicate explicit and normalized criterion ids", () => {
@@ -320,6 +382,15 @@ describe("Delegation v3 contracts", () => {
     wrongJob.snapshot.jobs_to_be_done[0]!.id = "other-job";
     wrongJob.snapshot_sha256 = hashCanonical(wrongJob.snapshot);
     expect(() => buildDelegationProductBindingV3(task, wrongJob)).toThrow();
+
+    const twoJobs = normalizeDelegationTaskV3({
+      ...productInput(),
+      product_alignment: { ...productAlignment(), job_ids: ["delegate-coherent-work", "other-job"] }
+    });
+    const duplicate = productSelection();
+    duplicate.snapshot.jobs_to_be_done.push(duplicate.snapshot.jobs_to_be_done[0]!);
+    duplicate.snapshot_sha256 = hashCanonical(duplicate.snapshot);
+    expect(() => buildDelegationProductBindingV3(twoJobs, duplicate)).toThrow("Selected product jobs");
   });
 
   test("parses a strict product manifest with bound task and product snapshot", () => {
@@ -423,6 +494,20 @@ describe("Delegation v3 contracts", () => {
       ...value,
       product_acceptance_criteria: [{ id: "PAC-1", status: "complete", evidence: "Unknown status." }]
     }), "fixture", RUN_ID)).toThrow();
+  });
+
+  test("connected-change explanations and acceptance forms are optional, not path authority", () => {
+    const base = {
+      schema_version: 3, repo_id: "fixture", run_id: RUN_ID, status: "completed", summary: "Done",
+      changed_files: ["src/a.ts", "src/b.ts"], commands_run: [], tests: [],
+      scope_extension_required: [], blockers: [], followups: []
+    };
+    expect(DelegationResultV3Schema.parse(base)).toMatchObject({
+      connected_changes: [], product_acceptance_criteria: [], technical_acceptance_criteria: []
+    });
+    expect(DelegationResultV3Schema.parse({ ...base, connected_changes: [{ path: "src/a.ts" }] }))
+      .toMatchObject({ connected_changes: [{ path: "src/a.ts", reason: "" }] });
+    expect(DelegationResultV3Schema.safeParse({ ...base, connected_changes: [{ path: "src/other.ts" }] }).success).toBe(false);
   });
 
   test("represents blocked work through structured scope extension", () => {

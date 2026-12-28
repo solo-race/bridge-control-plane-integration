@@ -1,0 +1,36 @@
+{
+  "name": "codex-control-plane-mcp",
+  "version": "0.2.1",
+  "description": "Durable MCP control plane for long-running Codex and Pi tasks.",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=24.2.0" },
+  "files": ["dist/*.js", "LICENSE", "README.md", "README.ru.md", "server.json"],
+  "bin": {
+    "codex-control-plane-mcp": "dist/server.js",
+    "codex-control-plane-mcp-hooks": "dist/hook_installer.js",
+    "codex-control-plane-mcp-admin": "dist/admin.js",
+    "codex-control-plane-mcp-worker": "dist/worker.js",
+    "codex-control-plane-mcp-local": "dist/local_cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src tests",
+    "test": "vitest run",
+    "smoke": "node dist/scripts/mcp_live_smoke.js --scenario protocol",
+    "check:public": "node dist/scripts/public_hygiene_check.js",
+    "start": "node dist/server.js",
+    "prepack": "tsc -p tsconfig.build.json"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.1",
+    "@types/node": "^24.10.1",
+    "eslint": "^9.39.1",
+    "smol-toml": "^1.9.1",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.48.0",
+    "vitest": "^4.0.14"
+  }
+}

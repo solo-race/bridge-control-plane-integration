@@ -1,0 +1,142 @@
+#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { parseArgs } from "node:util";
+import { isObject, type Payload } from "./common.js";
+import { is_absolute_path, ServerConfig } from "./config.js";
+import { absolute_path, doctor_hooks, hook_status, install_hooks } from "./hook_installer.js";
+
+const SERVER_NAME = "codex-control-plane-mcp";
+const installedServer = join(import.meta.dirname, "server.js");
+
+interface ServerEntry {
+  command: string;
+  args?: string[];
+  env: Record<string, string>;
+}
+
+function standalone_server({ state_db, projects_root, allowed_root }: {
+  state_db: string; projects_root: string; allowed_root?: string[];
+}): ServerEntry {
+  const roots = allowed_root?.length ? allowed_root : [projects_root];
+  return {
+    command: SERVER_NAME,
+    env: {
+      CODEX_MCP_STATE_DB: absolute_path(state_db),
+      CODEX_PROJECTS_ROOT: absolute_path(projects_root),
+      CODEX_ALLOWED_ROOTS: roots.map(absolute_path).join(";"),
+    },
+  };
+}
+
+function bridge_server(path: string, config: ServerConfig): ServerEntry {
+  // Keep the binding live: do not copy Bridge grants into a second allowlist.
+  const { delegation_runner } = JSON.parse(readFileSync(path, "utf8"));
+  const bin = process.env.CODEX_WORKSPACE_PLANE_BIN;
+  const executable = delegation_runner.control_plane?.executable
+    ?? (bin ? join(bin, SERVER_NAME + (process.platform === "win32" ? ".exe" : "")) : installedServer);
+  if (typeof executable !== "string" || !is_absolute_path(executable) || !is_absolute_path(config.codex_home)) {
+    throw new Error("Bridge requires an absolute MCP executable and Codex home.");
+  }
+  const env: Record<string, string> = {
+    CODEX_WORKSPACE_BRIDGE_CONFIG: path,
+    CODEX_MCP_EXECUTION_MODE: "client",
+    CODEX_MCP_STATE_DB: config.state_db_path,
+    CODEX_HOME: config.codex_home,
+  };
+  for (const key of [
+    "CODEX_CONTROL_PLANE_MCP_CONFIG", "CODEX_MCP_PERMISSION_MODE", "CODEX_MCP_PI_BINARY", "CODEX_BINARY_PATH",
+    "CODEX_MCP_DEFAULT_MODEL", "CODEX_MCP_DEFAULT_EFFORT", "CODEX_MCP_DEFAULT_APPROVAL_POLICY",
+    "CODEX_MCP_DEFAULT_SANDBOX", "CODEX_MCP_DEFAULT_SANDBOX_POLICY",
+  ]) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  // JavaScript entrypoints need neither a PATH shim nor shell execution.
+  return /\.[cm]?js$/i.test(executable)
+    ? { command: process.execPath, args: [executable], env } : { command: executable, env };
+}
+
+function protocol_smoke({ state_db, bridge_server: bridge }: {
+  state_db?: string; bridge_server?: ServerEntry;
+}): Payload {
+  const env = { ...process.env, ...bridge?.env };
+  if (!bridge && state_db) env.CODEX_MCP_STATE_DB = absolute_path(state_db);
+  const request = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-01-10" } };
+  const child = spawnSync(bridge?.command ?? process.execPath, bridge ? bridge.args ?? [] : [installedServer], {
+    env, input: JSON.stringify(request) + "\n", encoding: "utf8", timeout: 15_000, windowsHide: true,
+  });
+  if (child.error) throw child.error;
+  const first = child.stdout.trim().split(/\r?\n/, 1)[0];
+  const frame = first ? JSON.parse(first) : null;
+  const serverInfo = isObject(frame?.result?.serverInfo) ? frame.result.serverInfo : {};
+  return { ok: child.status === 0 && serverInfo.name === SERVER_NAME, returnCode: child.status, serverInfo };
+}
+
+function parse_options([command, ...args]: string[], bridge: boolean) {
+  if (!["init", "doctor", "print-config"].includes(command)) throw new Error("Expected an admin command.");
+  const { values } = parseArgs({ args, options: {
+    "skip-hooks": { type: "boolean" }, "skip-smoke": { type: "boolean" }, "state-db": { type: "string" },
+    "codex-home": { type: "string" }, "projects-root": { type: "string" }, "allowed-root": { type: "string", multiple: true },
+  } });
+  // In Bridge mode the worker and the client must use the same projects and DB.
+  const allowed = new Set<string>();
+  if (command === "init") allowed.add("skip-hooks");
+  if (command !== "print-config") allowed.add("skip-smoke");
+  if (!bridge) {
+    allowed.add("state-db");
+    if (command !== "print-config") allowed.add("codex-home");
+    if (command !== "doctor") allowed.add("projects-root").add("allowed-root");
+  }
+  for (const key of Object.keys(values)) {
+    if (!allowed.has(key)) throw new Error("Unexpected option --" + key);
+  }
+  return { command, values };
+}
+
+function execute({ command, values }: ReturnType<typeof parse_options>, path?: string): Payload {
+  const config = path !== undefined ? ServerConfig.load() : undefined;
+  const bridge = config ? bridge_server(path!, config) : undefined;
+  const codex_home = config?.codex_home ?? values["codex-home"];
+  const state_db = config?.state_db_path ?? values["state-db"];
+  if (command === "doctor") {
+    const hooks = doctor_hooks({ codex_home, state_db });
+    const protocolSmoke = values["skip-smoke"] ? { skipped: true } : protocol_smoke({ state_db, bridge_server: bridge });
+    return { ok: hooks.ok && protocolSmoke.ok !== false, hooks, protocolSmoke, status: hook_status({ codex_home }) };
+  }
+  const server = bridge ?? standalone_server({
+    state_db: state_db ?? join("state", "codex-mcp-state.sqlite3"),
+    projects_root: values["projects-root"] ?? process.cwd(), allowed_root: values["allowed-root"],
+  });
+  const mcpClientConfig = { mcpServers: { [SERVER_NAME]: server } };
+  if (command === "print-config") return { ok: true, mcpClientConfig };
+  const stateDb = server.env.CODEX_MCP_STATE_DB;
+  const hooks = values["skip-hooks"] ? { skipped: true } : install_hooks({ codex_home, state_db: stateDb });
+  const protocolSmoke = values["skip-smoke"] ? { skipped: true } : protocol_smoke({ state_db: stateDb, bridge_server: bridge });
+  return { ok: hooks.ok !== false && protocolSmoke.ok !== false, stateDb, hooks, protocolSmoke, mcpClientConfig };
+}
+
+export function main(args = process.argv.slice(2)): number {
+  const path = process.env.CODEX_WORKSPACE_BRIDGE_CONFIG;
+  const usage = "Usage: codex-control-plane-mcp-admin <init|doctor|print-config> [--skip-hooks] [--skip-smoke]"
+    + (path === undefined ? " [--state-db FILE] [--projects-root DIR] [--allowed-root DIR] [--codex-home DIR]" : "");
+  if (args.includes("-h") || args.includes("--help")) { console.log(usage); return 0; }
+  let options;
+  try {
+    options = parse_options(args, path !== undefined);
+  } catch (error) {
+    console.error(usage + "\n" + String(error));
+    return 2;
+  }
+  let result;
+  try {
+    result = execute(options, path);
+  } catch (error) {
+    result = { ok: false, error: { type: error instanceof Error ? error.name : "Error", message: String(error) } };
+  }
+  console.log(JSON.stringify(result, null, 2));
+  return result.ok ? 0 : 1;
+}
+
+if (import.meta.main) process.exitCode = main();

@@ -26,3 +26,5 @@ build/
 Thumbs.db
 secrets*
 .chatgpt/
+node_modules/
+coverage/

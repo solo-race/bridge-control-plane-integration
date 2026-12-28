@@ -1,7 +1,16 @@
 import { z } from "zod";
-import { ControlPlaneOperationStatusValueSchema, ControlPlaneRunnerSchema } from "../runner/control-plane-contracts.js";
+import {
+  ControlPlaneExecutionEvidenceSchema,
+  ControlPlaneObservationSchema,
+  ControlPlaneOperationStatusValueSchema,
+  ControlPlaneRunnerSchema,
+  ControlPlaneSessionResultSchema
+} from "../runner/control-plane-contracts.js";
 
-export const AGENT_RUNNER_RUNS_DIR = ".chatgpt/codex-runs";
+export { AGENT_RUNNER_RUNS_DIR } from "../policies/delegation-control-artifacts.js";
+
+// Per internal handoff (prompt or manifest), not a generic file-read limit.
+export const MAX_HANDOFF_BYTES = 512 * 1024;
 
 /**
  * Maximum runs one repository's supervisor record may list as admission-blocked.
@@ -25,11 +34,15 @@ const RunnerOptionSchema = z.string().min(1).max(500)
   // eslint-disable-next-line no-control-regex -- Reject control characters in runner options.
   .regex(/^[^\s\u0000-\u001f\u007f-\u009f]+$/u, "Use a single value without whitespace or control characters.");
 
-export const CodexRunnerModelOptionsShape = {
+export const CodexRunnerOptionsShape = {
   model: RunnerOptionSchema.optional()
     .describe("Codex model ID for this queued task. Omit to preserve the current model behavior."),
   reasoning_effort: RunnerOptionSchema.optional()
-    .describe("Codex reasoning effort for this queued task. Omit to preserve the current reasoning behavior.")
+    .describe("Codex reasoning effort for this queued task. Omit to preserve the current reasoning behavior."),
+  sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional()
+    .describe("Requested Codex sandbox for this task. Omit for runtime defaults. Does not change repository authorization."),
+  approval_policy: z.enum(["never", "on-request", "on-failure", "untrusted"]).optional()
+    .describe("Requested Codex approval policy for this task. Omit for runtime defaults.")
 };
 
 export const PiRunnerModelOptionsShape = {
@@ -42,11 +55,12 @@ export const AgentRunnerMetadataSchema = z.object({
   mode: z.enum(["manual", "queued"]).default("manual"),
   requested_runner: AgentRunnerNameSchema.optional(),
   resume_from_run_id: AgentRunnerRunIdSchema.optional(),
-  ...CodexRunnerModelOptionsShape,
+  ...CodexRunnerOptionsShape,
   ...PiRunnerModelOptionsShape,
-  auto_start: z.boolean().optional(),
   max_runtime_ms: z.number().int().positive().optional(),
   validation_profile: z.string().min(1).optional(),
+  // Read-only compatibility for v1 runner metadata, not execution or commit authority.
+  auto_start: z.boolean().optional(),
   commit_after_green: z.boolean().optional()
 }).strict();
 
@@ -125,6 +139,32 @@ export const LegacyAgentRunnerStatusV1Schema = z.object({
   warnings: z.array(z.string()).default([])
 }).strict();
 
+const DigestSchema = z.string().regex(/^[a-f0-9]{64}$/);
+
+// A turn ending is independent of what was tested, the human decision and
+// the repository's commit gate. Never infer one of these from another.
+export const RunnerExecutionSchema = z.object({
+  operation_status: ControlPlaneOperationStatusValueSchema,
+  outcome: z.enum(["completed", "failed", "canceled", "unknown"]),
+  process_exit_code: z.number().int().nullable(),
+  session_result: ControlPlaneSessionResultSchema.nullable(),
+  evidence: ControlPlaneExecutionEvidenceSchema.nullable(),
+  tests: z.enum(["not_observed", "unknown", "passed", "failed"]),
+  report: z.string().max(16_384).nullable(),
+  report_truncated: z.boolean(),
+  result_sha256: DigestSchema.nullable(),
+  git_diff: z.object({
+    sha256: DigestSchema,
+    truncated: z.boolean(),
+    changed_count: z.number().int().nonnegative()
+  }).strict().nullable(),
+  artifacts: z.array(z.object({
+    path: z.string().min(1).max(512),
+    sha256: DigestSchema
+  }).strict()).max(100)
+}).strict();
+export type RunnerExecution = z.infer<typeof RunnerExecutionSchema>;
+
 export const AgentRunnerStatusSchema = z.object({
   schema_version: z.literal(2).default(2),
   manifest_version: z.union([z.literal(1), z.literal(2), z.literal(3)]),
@@ -141,6 +181,7 @@ export const AgentRunnerStatusSchema = z.object({
   legacy_result_path: z.string().min(1).optional(),
   result_json_path: z.string().min(1),
   result_found: z.boolean(),
+  execution: RunnerExecutionSchema.optional(),
   head_before: z.string().nullable().default(null),
   head_after: z.string().nullable().default(null),
   worktree_fingerprint_before: z.string().nullable().default(null),
@@ -245,9 +286,9 @@ const BoundedInteractionTextSchema = z.string().min(1).max(2_000).refine(
   "NUL characters are not allowed."
 );
 
-export const AgentQuestionIdSchema = z.string().regex(/^q-[a-z0-9][a-z0-9-]{0,63}$/);
+const AgentQuestionIdSchema = z.string().regex(/^q-[a-z0-9][a-z0-9-]{0,63}$/);
 
-export const AgentTurnQuestionSchema = z.object({
+const AgentTurnQuestionSchema = z.object({
   question_id: AgentQuestionIdSchema,
   prompt: BoundedInteractionTextSchema,
   options: z.array(z.string().min(1).max(500)).max(8).optional()
@@ -257,22 +298,6 @@ export const AgentTurnAnswerSchema = z.object({
   question_id: AgentQuestionIdSchema,
   answer: BoundedInteractionTextSchema
 }).strict();
-
-export const AgentTurnOutcomeSchema = z.discriminatedUnion("outcome", [
-  z.object({ outcome: z.literal("completed"), summary: z.string().min(1).max(2_000) }).strict(),
-  z.object({ outcome: z.literal("blocked"), summary: z.string().min(1).max(2_000) }).strict(),
-  z.object({
-    outcome: z.literal("needs_input"),
-    summary: z.string().min(1).max(2_000).optional(),
-    questions: z.array(AgentTurnQuestionSchema).min(1).max(3)
-  }).strict()
-]).superRefine((value, context) => {
-  if (value.outcome !== "needs_input") return;
-  const ids = value.questions.map(({ question_id }) => question_id);
-  if (new Set(ids).size !== ids.length) {
-    context.addIssue({ code: "custom", path: ["questions"], message: "Each question_id must be unique within a turn." });
-  }
-});
 
 export const AgentRunnerSessionSchema = z.object({
   schema_version: z.literal(1),
@@ -381,15 +406,24 @@ export const AgentRunnerControlPlaneProjectionSchema = z.object({
   created_at: BoundedIsoTimestampSchema,
   questions: z.array(AgentRunnerControlPlaneProjectionQuestionSchema).min(1).max(3)
 }).strict().superRefine((value, context) => {
-  const localIds = value.questions.map(({ question_id }) => question_id);
-  const upstreamIds = value.questions.map(({ upstream_question_id }) => upstream_question_id);
-  if (new Set(localIds).size !== localIds.length) {
-    context.addIssue({ code: "custom", path: ["questions"], message: "Each projected question_id must be unique." });
-  }
-  if (new Set(upstreamIds).size !== upstreamIds.length) {
-    context.addIssue({ code: "custom", path: ["questions"], message: "Each upstream_question_id must be unique." });
+  for (const field of ["question_id", "upstream_question_id"] as const) {
+    const ids = value.questions.map((question) => question[field]);
+    const duplicate = ids.findIndex((id, index) => ids.indexOf(id) !== index);
+    if (duplicate !== -1) {
+      context.addIssue({ code: "custom", path: ["questions", duplicate, field], message: `Each projected ${field} must be unique.` });
+    }
   }
 });
+
+// A local transport failure invalidates live claims but must not replace
+// Plane's last observation or invent facts about the underlying process.
+export const AgentRunnerObservationSchema = ControlPlaneObservationSchema.extend({
+  communicationFailureAt: BoundedIsoTimestampSchema.optional()
+}).strict();
+
+export function formatClientRequestId(repoId: string, runId: string): string {
+  return `gpt-repo:${repoId}:${runId}`;
+}
 
 export const AgentRunnerControlPlaneStateSchema = z.object({
   schema_version: z.literal(1),
@@ -406,11 +440,13 @@ export const AgentRunnerControlPlaneStateSchema = z.object({
   project_id: BoundedControlPlaneIdentitySchema.nullable(),
   pi_cwd_submission: z.literal(true).optional(),
   last_external_status: ControlPlaneOperationStatusValueSchema.nullable(),
+  observation: AgentRunnerObservationSchema.optional(),
+  observation_revision: z.number().int().nonnegative().optional(),
   projection: AgentRunnerControlPlaneProjectionSchema.optional(),
   created_at: BoundedIsoTimestampSchema,
   updated_at: BoundedIsoTimestampSchema
 }).strict().superRefine((value, context) => {
-  const expectedClientRequestId = `gpt-repo:${value.repo_id}:${value.run_id}`;
+  const expectedClientRequestId = formatClientRequestId(value.repo_id, value.run_id);
   if (value.client_request_id !== expectedClientRequestId) {
     context.addIssue({
       code: "custom",
@@ -451,9 +487,6 @@ export type AgentRunnerEventType = z.infer<typeof AgentRunnerEventTypeSchema>;
 export type AgentRunnerLock = z.infer<typeof AgentRunnerLockSchema>;
 export type AgentRunnerControlPlaneProjection = z.infer<typeof AgentRunnerControlPlaneProjectionSchema>;
 export type AgentRunnerControlPlaneState = z.infer<typeof AgentRunnerControlPlaneStateSchema>;
-export type AgentTurnOutcome = z.infer<typeof AgentTurnOutcomeSchema>;
-export type AgentTurnQuestion = z.infer<typeof AgentTurnQuestionSchema>;
-export type AgentTurnAnswer = z.infer<typeof AgentTurnAnswerSchema>;
 export type AgentRunnerSession = z.infer<typeof AgentRunnerSessionSchema>;
 export type AgentRunnerAttempt = z.infer<typeof AgentRunnerAttemptSchema>;
 export type AgentInteractionQuestion = z.infer<typeof AgentInteractionQuestionSchema>;

@@ -1,0 +1,221 @@
+import { describe, expect, test } from "vitest";
+import {
+  ControlPlaneOperationResponseSchema,
+  ControlPlanePendingInteractionsResponseSchema,
+  controlPlaneObservation
+} from "../src/runner/control-plane-contracts.js";
+import { validatePendingInteractions } from "../src/runner/pending-interaction-observation.js";
+import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
+import { AgentRunsResultSchema } from "../src/contracts/agent-runs.contract.js";
+import { publicAgentRunObservation } from "../src/services/agent-run-observation.js";
+import { AgentRunsService } from "../src/services/agent-runs-service.js";
+import { PathSandbox } from "../src/services/path-sandbox.js";
+import { createRepoFixture } from "./fixtures/repo-fixture.js";
+import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+
+const runId = "2026-12-20T120000Z-observation";
+const at = "2026-12-20T12:01:03.123000+00:00";
+const metadata = {
+  ok: true, operationId: "private-op", clientRequestId: `gpt-repo:fixture:${runId}`, operationType: "start_chat",
+  status: "unknown_after_app_server_exit", phase: "unknown_after_app_server_exit", projectId: "private-project",
+  chatId: "private-chat", threadId: "private-thread", turnId: "private-turn", workflowId: null,
+  nextRecommendedAction: "inspect_diagnostics", recommendedPollAfterSeconds: 0, pollRecommended: false
+};
+const facts = {
+  executionObservation: {
+    state: "unknown", recordedStatus: metadata.status, currentStatus: null, lastObservedAt: at,
+    lastProgressAt: at, method: "item/commandExecution/outputDelta", stage: "executing_tool",
+    process: { state: "exited", exitCode: null, signal: "SIGKILL", exitedAt: at },
+    connection: "disconnected", reason: "app_server_exit", reasonAt: at, recoveryAction: "inspect_diagnostics"
+  },
+  reconciliationState: {
+    trustedTerminal: false, terminalEvidenceSource: null, terminalEvidenceRecovered: false,
+    terminalEventAt: null, statusCorrected: true
+  },
+  interruptState: { requestedAt: at, unconfirmedAt: at }
+};
+const current = {
+  state: "current", recordedStatus: "running", currentStatus: "running",
+  stage: "executing_tool", lastObservedAt: at, lastProgressAt: at, process: { state: "running" },
+  connection: "connected", reason: null
+} as const;
+
+describe("Plane operation status observations", () => {
+  test("binds normalized pending identities without accepting incomplete or uncounted questions", () => {
+    const operation = ControlPlaneOperationResponseSchema.parse(metadata);
+    const input = {
+      ok: true, operationId: operation.operationId, workflowId: null, threadId: operation.threadId,
+      turn_id: operation.turnId, returnedCount: 1,
+      interactions: [{
+        interactionId: "first", operation_id: operation.operationId, method: "user_input", kind: "user_input",
+        threadId: operation.threadId, turn_id: operation.turnId, status: "pending", terminal: false,
+        prompt: "Choose", questions: []
+      }]
+    };
+    const pending = ControlPlanePendingInteractionsResponseSchema.parse(input);
+    for (const fields of [{ turn_id: undefined, turnId: undefined }, { turn_id: "other", turnId: operation.turnId }]) {
+      expect(ControlPlaneOperationResponseSchema.safeParse({ ...metadata, ...fields }).success).toBe(false);
+      expect(ControlPlanePendingInteractionsResponseSchema.safeParse({ ...input, ...fields }).success).toBe(false);
+      expect(ControlPlanePendingInteractionsResponseSchema.safeParse({
+        ...input, interactions: [{ ...input.interactions[0], ...fields }]
+      }).success).toBe(false);
+    }
+    expect(validatePendingInteractions({ operation, pending }).interactions[0]?.identity.turnId).toBe(operation.turnId);
+    for (const [change, reason] of [
+      [{ returnedCount: 0 }, "malformed"],
+      [{ operationId: null }, "malformed"],
+      [{ turnId: null }, "ambiguous"],
+      [{ interactions: [{ ...pending.interactions[0]!, threadId: null }] }, "malformed"]
+    ] satisfies [Partial<typeof pending>, string][]) {
+      expect(() => validatePendingInteractions({ operation, pending: { ...pending, ...change } }))
+        .toThrow(expect.objectContaining({ diagnostics: { category: "pending_interaction", reason } }));
+    }
+  });
+
+  test("projects only bound final prose and whitelisted action evidence, not raw commands or another turn", () => {
+    const action = { kind: "command", outcome: "succeeded", exitCode: 0, test: "pnpm test", durationMs: 15, observedAt: at };
+    const terminal = {
+      ...metadata, status: "completed",
+      sessionResult: { produced: true, source: "assistant" },
+      executionEvidence: { truncated: false, actions: [{ ...action, command: "private command", output: "private" }] },
+      finalReport: { threadId: metadata.threadId, turnId: metadata.turnId, text: "Done.", truncated: false, structured: { private: true } }
+    };
+    const projected = ControlPlaneOperationResponseSchema.parse(terminal);
+    expect(projected.finalReport).toEqual({ text: "Done.", truncated: false });
+    expect(projected.sessionResult).toEqual(terminal.sessionResult);
+    expect(projected.executionEvidence).toEqual({ truncated: false, actions: [action] });
+    expect(ControlPlaneOperationResponseSchema.parse({
+      ...terminal, executionEvidence: { truncated: false, actions: [
+        { ...action, command: "git diff", test: "cat secrets" },
+        { ...action, command: "git show private", test: "corepack pnpm test" }
+      ] }
+    }).executionEvidence?.actions).toEqual([
+      { ...action, command: "git diff", test: null }, { ...action, test: "corepack pnpm test" }
+    ]);
+    for (const change of [{ threadId: "other" }, { turnId: "other" }, { status: "running" }]) {
+      expect(ControlPlaneOperationResponseSchema.parse({ ...terminal, ...change })).not.toHaveProperty("finalReport");
+    }
+  });
+
+  test.each(["codex_app_server", "pi_rpc"] as const)("round-trips only the bounded %s fields through durable state", async (runner) => {
+    const { root } = await createRepoFixture();
+    await writeQueuedV3Run(root, runId, {
+      runner,
+      baseline: { head_sha: "a".repeat(40), worktree_fingerprint: "clean", initial_changed_paths: [], initial_path_states: [] }
+    });
+    const operation = ControlPlaneOperationResponseSchema.parse({
+      ...metadata, runner, ...facts,
+      executionObservation: { ...facts.executionObservation, output: "private tool output" },
+      interruptState: { ...facts.interruptState, raw_request: "private request" },
+      reconciliationState: { ...facts.reconciliationState, threadId: "private-thread" }
+    });
+    expect(controlPlaneObservation(operation)).toEqual(facts);
+    const store = new ControlPlaneStateStore(root);
+    await store.create({ repo_id: "fixture", run_id: runId, provider: runner });
+    await store.bindSubmission("fixture", runId, {
+      operation_id: operation.operationId, project_id: metadata.projectId,
+      last_external_status: operation.status, observation: controlPlaneObservation(operation)
+    });
+    expect((await new ControlPlaneStateStore(root).read("fixture", runId))?.observation).toEqual(facts);
+    const service = new AgentRunsService(root, new PathSandbox(root), { now: () => new Date("2027-03-10T11:00:00Z") });
+    const run = AgentRunsResultSchema.parse(await service.read({ repo_id: "fixture", run_id: runId })).run;
+    expect(run?.control_plane).toEqual({ ...facts, activity: "process_exited" });
+    expect(JSON.stringify(run)).not.toContain("private-");
+  });
+
+  test.each(["waiting_for_model", "executing_tool", "generating", "background", "settling"])(
+    "distinguishes fresh %s observations from expired activity without a new poll", (stage) => {
+      const snapshot = { executionObservation: { ...current, stage } };
+      const fresh = publicAgentRunObservation("running", snapshot, new Date(Date.parse(at) + 90_000));
+      expect(fresh).toEqual({ ...snapshot, activity: stage });
+      const stale = publicAgentRunObservation("running", snapshot, new Date(Date.parse(at) + 90_001));
+      expect(stale).toMatchObject({
+        activity: "outcome_unknown",
+        executionObservation: {
+          state: "unknown", recordedStatus: "running", currentStatus: null, stage, lastObservedAt: at,
+          reason: "observation_stale", process: { state: "unknown" }, connection: "unknown"
+        }
+      });
+      expect(snapshot.executionObservation.state).toBe("current");
+    }
+  );
+
+  test("treats status-only, communication loss, unknown outcome, approval and terminal evidence separately", () => {
+    const now = new Date(at);
+    expect(publicAgentRunObservation("running", {}, now).activity).toBe("outcome_unknown");
+    expect(publicAgentRunObservation("running", { executionObservation: { ...current, currentStatus: null } }, now))
+      .toMatchObject({ activity: "outcome_unknown", executionObservation: { state: "unknown" } });
+    expect(publicAgentRunObservation("running", { executionObservation: { ...current, lastObservedAt: null } }, now))
+      .toMatchObject({ activity: "outcome_unknown", executionObservation: { currentStatus: null } });
+    for (const status of ["waiting_for_approval", "waiting_for_user_input"] as const) {
+      expect(publicAgentRunObservation(status, {
+        executionObservation: { ...current, recordedStatus: status, currentStatus: status }
+      }, now).activity).toBe(status);
+    }
+    const probe = {
+      ...current, state: "unknown", currentStatus: null, lastObservedAt: "2026-12-20T11:00:00Z",
+      connection: "unresponsive", reason: "turn_probe_timeout", reasonAt: at
+    } as const;
+    expect(publicAgentRunObservation("running", { executionObservation: probe }, now).activity).toBe("communication_failed");
+    expect(publicAgentRunObservation("running", { executionObservation: probe }, new Date(Date.parse(at) + 95_000)))
+      .toMatchObject({ activity: "outcome_unknown", executionObservation: { reason: probe.reason, connection: "unknown" } });
+    expect(publicAgentRunObservation("running", { executionObservation: current, communicationFailureAt: now.toISOString() }, now))
+      .toMatchObject({ activity: "communication_failed", executionObservation: { state: "unknown", currentStatus: null } });
+    expect(publicAgentRunObservation("unknown_after_app_server_exit", {}, now).activity).toBe("outcome_unknown");
+    expect(publicAgentRunObservation("completed", {
+      executionObservation: { state: "terminal", currentStatus: "completed" },
+      reconciliationState: { trustedTerminal: false }
+    }, now).activity).toBe("outcome_unknown");
+    expect(publicAgentRunObservation("failed", {
+      executionObservation: { ...current, state: "terminal", currentStatus: "failed", recordedStatus: "failed",
+        process: { state: "exited", exitCode: 1, exitedAt: at } }
+    }, now)).toMatchObject({ activity: "process_exited", executionObservation: { process: { exitCode: 1 } } });
+    expect(publicAgentRunObservation("completed", {
+      executionObservation: { ...current, state: "terminal", currentStatus: "completed", recordedStatus: "completed" },
+      reconciliationState: { trustedTerminal: true, terminalEvidenceSource: "turn_completed", terminalEventAt: at }
+    }, new Date(Date.parse(at) + 300_000))).toMatchObject({
+      activity: "settled", executionObservation: { state: "terminal", currentStatus: "completed", process: { state: "unknown" } }
+    });
+  });
+
+  test("wakes detail and list waits on new observations, then expires stale activity despite a new state write", async () => {
+    const { root } = await createRepoFixture();
+    await writeQueuedV3Run(root, runId, { runner: "codex_app_server" });
+    const store = new ControlPlaneStateStore(root);
+    const input = { repo_id: "fixture", run_id: runId };
+    const observation = { executionObservation: current, interruptState: { requestedAt: at } };
+    await store.create({
+      ...input, provider: "codex_app_server", operation_id: metadata.operationId,
+      project_id: metadata.projectId, last_external_status: "running", observation
+    });
+    let now = new Date(at);
+    const service = new AgentRunsService(root, new PathSandbox(root), {
+      now: () => now, sleep: async () => { throw new Error("a snapshot change must wake the wait"); }
+    });
+    const detail = await service.read(input);
+    const list = await service.read({ repo_id: "fixture" });
+    expect(list.runs?.[0]?.control_plane).toEqual({ ...observation, activity: "executing_tool" });
+    await store.update({ ...input, observation: {
+      ...observation, interruptState: { requestedAt: at, acknowledgedAt: at }
+    } });
+    const updated = await service.read({ ...input, wait_after_revision: detail.revision });
+    expect(updated.run?.control_plane?.interruptState?.acknowledgedAt).toBe(at);
+    expect((await service.read({ repo_id: "fixture", wait_after_revision: list.revision })).revision).not.toBe(list.revision);
+    now = new Date(Date.parse(at) + 90_001);
+    const stale = await service.read({ ...input, wait_after_revision: updated.revision });
+    expect(stale.run?.control_plane).toMatchObject({
+      activity: "outcome_unknown", executionObservation: { state: "unknown", currentStatus: null }
+    });
+    expect(stale.revision).toBeGreaterThan(updated.revision!);
+    expect((await store.read(input.repo_id, runId))?.observation?.executionObservation).toEqual(current);
+  });
+
+  test("accepts older Plane replies but rejects invalid timestamps and arbitrary diagnostic text", () => {
+    expect(controlPlaneObservation(ControlPlaneOperationResponseSchema.parse(metadata))).toEqual({});
+    for (const field of [{ lastObservedAt: "yesterday" }, { method: "cat /tmp/private" }, { reason: "sk-secret" }]) {
+      expect(ControlPlaneOperationResponseSchema.safeParse({
+        ...metadata, executionObservation: { ...facts.executionObservation, ...field }
+      }).success).toBe(false);
+    }
+  });
+});

@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   AgentRunnerLockSchema,
   type AgentRunnerLock
@@ -10,7 +10,7 @@ import {
 import {
   RUNNER_LOCK_STALE_AFTER_MS,
   RunnerLockStore,
-  type RunnerLockAcquireInput
+  type RunnerLockOwnerInput
 } from "../src/delegation/runner-lock-store.js";
 import { runPaths } from "../src/delegation/run-store.js";
 
@@ -24,6 +24,17 @@ afterEach(async () => {
 });
 
 describe("RunnerLockStore", () => {
+  test("rejects an invalid injected clock before creating or expiring a lease", async () => {
+    const fixture = await createFixture();
+    const store = new RunnerLockStore(fixture.root, { now: () => new Date(NaN) });
+
+    await expect(acquire(store, fixture.runId, "owner-a")).rejects.toMatchObject({
+      code: "AGENT_RUN_ARTIFACT_INVALID"
+    });
+    expect(() => store.isStale(makeLock({}))).toThrow(/clock/);
+    expect(await store.read(REPO_ID, fixture.runId)).toBeUndefined();
+  });
+
   test("acquires the first lease exclusively and persists a schema-valid lock", async () => {
     const fixture = await createFixture();
     const clock = fakeClock();
@@ -78,6 +89,25 @@ describe("RunnerLockStore", () => {
     });
     expect(refreshed.updated_at).not.toBe(first.updated_at);
     expect(await store.read(REPO_ID, fixture.runId)).toEqual(refreshed);
+  });
+
+  test("a completed refresh does not unlink a new contender's replacement marker", async () => {
+    const { root, runId } = await createFixture();
+    const clock = fakeClock();
+    const store = createStore(root, clock);
+    const original = await acquire(store, runId, "owner-a");
+    clock.advance(1_000);
+    const next = makeLock({ owner_id: "next-owner" });
+    const marker = replacementPath(root, runId);
+    const read = store.read.bind(store);
+    vi.spyOn(store, "read").mockImplementation(async (repoId, id) => {
+      const lock = await read(repoId, id);
+      if (lock && lock.updated_at !== original.updated_at) writeLockSync(marker, next);
+      return lock;
+    });
+
+    await store.refresh(original);
+    expect(JSON.parse(await readFile(marker, "utf8"))).toEqual(next);
   });
 
   test("rejects refresh with a wrong token or owner and preserves the lease", async () => {
@@ -313,6 +343,25 @@ describe("RunnerLockStore", () => {
     expect(await readOptional(lockPath(fixture.root, fixture.runId))).toBeUndefined();
   });
 
+  test("a contender taking the marker path during quarantine blocks acquisition", async () => {
+    const { root, runId } = await createFixture();
+    const markerPath = replacementPath(root, runId);
+    const contender = makeLock({ owner_id: "new-owner", updated_at: staleReplacementTime() });
+    writeLockSync(markerPath, makeLock({}));
+    let reads = 0;
+    const store = new RunnerLockStore(root, {
+      now: () => {
+        // The third clock read is the staleness check of the claimed instance.
+        if (++reads === 3) writeLockSync(markerPath, contender);
+        return new Date(staleReplacementTime());
+      }
+    });
+
+    await expect(acquire(store, runId, "owner-a")).rejects.toMatchObject({ code: "RUNNER_LOCK_ACTIVE" });
+    expect(JSON.parse(await readFile(markerPath, "utf8"))).toEqual(contender);
+    expect(await readOptional(lockPath(root, runId))).toBeUndefined();
+  });
+
   test("does not delete a replacement marker that disappears during recovery", async () => {
     const fixture = await createFixture();
     const clock = fakeClock();
@@ -335,6 +384,19 @@ describe("RunnerLockStore", () => {
     expect(acquired.owner_id).toBe("owner-a");
     expect(await readOptional(markerPath)).toBeUndefined();
     expect(await racingStore.read(REPO_ID, fixture.runId)).toEqual(acquired);
+  });
+
+  test("enforces the byte limit even on otherwise valid lock JSON", async () => {
+    const { root, runId } = await createFixture();
+    const store = createStore(root, fakeClock());
+    const path = lockPath(root, runId);
+    const lock = makeLock({});
+    const content = JSON.stringify(lock).padEnd(16 * 1024);
+
+    await writeFile(path, content);
+    await expect(store.read(REPO_ID, runId)).resolves.toEqual(lock);
+    await writeFile(path, `${content} `);
+    await expect(store.read(REPO_ID, runId)).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
   });
 
   test("fails closed on malformed lock content without replacing it", async () => {
@@ -510,12 +572,12 @@ function createStore(
 function ownerInput(
   runId: string,
   ownerId: string,
-  metadata: Pick<RunnerLockAcquireInput, "pid" | "hostname"> = {}
-): RunnerLockAcquireInput {
+  metadata: Pick<RunnerLockOwnerInput, "pid" | "hostname"> = {}
+): RunnerLockOwnerInput {
   return {
-    repoId: REPO_ID,
-    runId,
-    ownerId,
+    repo_id: REPO_ID,
+    run_id: runId,
+    owner_id: ownerId,
     ...metadata
   };
 }
@@ -524,7 +586,7 @@ function acquire(
   store: RunnerLockStore,
   runId: string,
   ownerId: string,
-  metadata: Pick<RunnerLockAcquireInput, "pid" | "hostname"> = {}
+  metadata: Pick<RunnerLockOwnerInput, "pid" | "hostname"> = {}
 ): Promise<AgentRunnerLock> {
   return store.acquire(ownerInput(runId, ownerId, metadata));
 }

@@ -11,7 +11,7 @@ export type RequestTelemetryContext = {
   mcp_tool?: string;
 };
 
-export type AuditEvent = {
+type AuditEvent = {
   tool: string;
   repo_id?: string;
   paths?: string[];
@@ -24,7 +24,7 @@ export type AuditEvent = {
   mcp_tool?: string;
 };
 
-export type RequestAuditEvent = {
+type RequestAuditEvent = {
   event: "mcp_request_start" | "mcp_request_finish" | "mcp_request_error";
   request_id: string;
   http_method: string;
@@ -63,18 +63,18 @@ export function withRequestTelemetry<T>(
   return requestTelemetry.run(context, fn);
 }
 
-export function getRequestTelemetry(): RequestTelemetryContext | undefined {
+function getRequestTelemetry(): RequestTelemetryContext | undefined {
   return requestTelemetry.getStore();
 }
 
-export function sanitizeAuditLabel(value: string | undefined): string | undefined {
+function sanitizeAuditLabel(value: string | undefined): string | undefined {
   if (value === undefined) {
     return undefined;
   }
   return redactSensitiveText(value).slice(0, AUDIT_LABEL_MAX_LENGTH);
 }
 
-export function getLogFormat(): LogFormat {
+function getLogFormat(): LogFormat {
   const value = process.env.GPT_REPO_LOG_FORMAT ?? process.env.REPO_READER_LOG_FORMAT;
   return value === "pretty" ? "pretty" : "json";
 }
@@ -84,7 +84,7 @@ function getLogColor(): LogColor {
   return value === "always" || value === "never" ? value : "auto";
 }
 
-export function shouldColorize(): boolean {
+function shouldColorize(): boolean {
   if (process.env.NO_COLOR !== undefined) {
     return false;
   }
@@ -98,7 +98,7 @@ export function shouldColorize(): boolean {
   return Boolean(process.stderr.isTTY);
 }
 
-export function colorize(value: string, color: "green" | "red" | "cyan" | "dim"): string {
+function colorize(value: string, color: "green" | "red" | "cyan" | "dim"): string {
   if (!shouldColorize()) {
     return value;
   }
@@ -120,7 +120,7 @@ function compactParts(parts: Array<string | undefined>): string {
   return parts.filter((part): part is string => Boolean(part)).join(" ");
 }
 
-export function formatAuditLine(event: AuditEvent): string {
+function formatAuditLine(event: AuditEvent): string {
   return compactParts([
     colorize("*", "cyan"),
     event.tool,
@@ -130,7 +130,7 @@ export function formatAuditLine(event: AuditEvent): string {
   ]);
 }
 
-export function formatRequestAuditLine(event: RequestAuditEvent): string {
+function formatRequestAuditLine(event: RequestAuditEvent): string {
   if (event.event === "mcp_request_start") {
     return compactParts([
       colorize("->", "green"),
@@ -180,7 +180,7 @@ export function audit(event: AuditEvent): void {
   console.error(JSON.stringify({ level: "audit", ...safe }));
 }
 
-export function createRequestAuditEvent(event: RequestAuditEvent): RequestAuditEvent {
+function createRequestAuditEvent(event: RequestAuditEvent): RequestAuditEvent {
   return {
     event: event.event,
     request_id: event.request_id,

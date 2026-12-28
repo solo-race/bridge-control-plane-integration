@@ -1,15 +1,15 @@
-import type { AgentRunnerStatus, AgentRunnerEventType } from "../delegation/artifact-contracts.js";
+import { TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus, type AgentRunnerEventType } from "../delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
 import { RootRegistry } from "../services/root-registry.js";
+import { publicAgentRunObservation } from "../services/agent-run-observation.js";
 import { DelegationConsumer } from "./delegation-consumer.js";
 import type { DelegationPollStopReason, DelegationSubmissionResult } from "./delegation-consumer-types.js";
-import type { ControlPlaneOperation } from "./control-plane-contracts.js";
-import { persistFinalizationDecision } from "./git-evidence-finalizer.js";
-import { ResultFinalizer } from "./result-finalizer.js";
+import { controlPlaneObservation, type ControlPlaneOperation } from "./control-plane-contracts.js";
+import { finalizeCompleted } from "./git-evidence-finalizer.js";
 import { RepoReaderError } from "../runtime/errors.js";
 
-export type SingleRunOptions = {
+type SingleRunOptions = {
   configPath: string;
   repoId: string;
   runId: string;
@@ -17,7 +17,7 @@ export type SingleRunOptions = {
   callTimeoutMs?: number;
 };
 
-export type SingleRunResult = {
+type SingleRunResult = {
   repoId: string;
   runId: string;
   status: AgentRunnerStatus["status"];
@@ -28,7 +28,15 @@ export type SingleRunResult = {
   stopReason: DelegationPollStopReason | "terminal" | "stopped";
   observations: number;
   upstreamStatus: ControlPlaneOperation["status"] | null;
+  controlPlane?: ReturnType<typeof publicAgentRunObservation>;
 };
+
+function operationSummary(operation: ControlPlaneOperation) {
+  return {
+    upstreamStatus: operation.status,
+    controlPlane: publicAgentRunObservation(operation.status, controlPlaneObservation(operation), new Date())
+  };
+}
 
 export async function runSingleDelegation(options: SingleRunOptions, registry?: RootRegistry): Promise<SingleRunResult> {
   const consumer = new DelegationConsumer({
@@ -44,7 +52,7 @@ export async function runSingleDelegation(options: SingleRunOptions, registry?: 
     const selected = await consumer.selectOwnedForSingleRun(input);
     const existingStatus = selected.existingStatus;
 
-    if (existingStatus !== undefined && isTerminalStatus(existingStatus.status)) {
+    if (existingStatus !== undefined && TERMINAL_RUNNER_STATUSES.has(existingStatus.status)) {
       // Event repair is a durable mutation, so retain the same lease boundary
       // as every other single-run write even though terminal status itself is
       // never reopened.
@@ -56,7 +64,10 @@ export async function runSingleDelegation(options: SingleRunOptions, registry?: 
         status: existingStatus.status,
         stopReason: "terminal",
         observations: 0,
-        upstreamStatus: binding?.last_external_status ?? null
+        upstreamStatus: binding?.last_external_status ?? null,
+        ...(binding && (binding.last_external_status !== null || binding.observation) ? {
+          controlPlane: publicAgentRunObservation(binding.last_external_status, binding.observation ?? {}, new Date())
+        } : {})
       };
     }
 
@@ -81,19 +92,14 @@ export async function runSingleDelegation(options: SingleRunOptions, registry?: 
     }
 
     if (submitted.recoveryStopReason === "completed_observed") {
-      const decision = await new ResultFinalizer(submitted.root).finalize(submitted.run);
-      const finalizedStatus = await persistFinalizationDecision({
-        root: submitted.root,
-        run: submitted.run,
-        decision
-      });
+      const finalizedStatus = await finalizeCompleted(submitted);
       return {
         repoId: submitted.repoId,
         runId: submitted.runId,
         status: finalizedStatus.status,
         stopReason: "completed_observed",
         observations: 1,
-        upstreamStatus: submitted.operation.status
+        ...operationSummary(submitted.operation)
       };
     }
     if (submitted.recoveryStopReason === "failed" || submitted.recoveryStopReason === "canceled") {
@@ -103,7 +109,7 @@ export async function runSingleDelegation(options: SingleRunOptions, registry?: 
         status: submitted.status.status,
         stopReason: submitted.recoveryStopReason,
         observations: 1,
-        upstreamStatus: submitted.operation.status
+        ...operationSummary(submitted.operation)
       };
     }
 
@@ -116,7 +122,7 @@ export async function runSingleDelegation(options: SingleRunOptions, registry?: 
         status: submitted.status.status,
         stopReason: "awaiting_input",
         observations: 1,
-        upstreamStatus: submitted.operation.status
+        ...operationSummary(submitted.operation)
       };
     }
 
@@ -125,12 +131,7 @@ export async function runSingleDelegation(options: SingleRunOptions, registry?: 
     let status = result.status.status;
 
     if (result.stopReason === "completed_observed") {
-      const decision = await new ResultFinalizer(result.root).finalize(result.run);
-      const finalizedStatus = await persistFinalizationDecision({
-        root: result.root,
-        run: result.run,
-        decision
-      });
+      const finalizedStatus = await finalizeCompleted(result);
       status = finalizedStatus.status;
     }
 
@@ -140,25 +141,11 @@ export async function runSingleDelegation(options: SingleRunOptions, registry?: 
       status,
       stopReason: result.stopReason,
       observations: result.observations,
-      upstreamStatus: result.operation.status
+      ...operationSummary(result.operation)
     };
   } finally {
     await consumer.close();
   }
-}
-
-const TERMINAL_STATUSES = new Set<AgentRunnerStatus["status"]>([
-  "completed",
-  "failed",
-  "blocked_policy",
-  "blocked_verification",
-  "timed_out",
-  "canceled",
-  "committed"
-]);
-
-function isTerminalStatus(status: AgentRunnerStatus["status"]): boolean {
-  return TERMINAL_STATUSES.has(status);
 }
 
 /**

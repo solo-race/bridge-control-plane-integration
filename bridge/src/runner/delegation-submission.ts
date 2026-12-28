@@ -1,6 +1,5 @@
 import {
-  AgentRunnerAttemptSchema,
-  type AgentRunnerAttempt,
+  MAX_HANDOFF_BYTES,
   type AgentRunnerControlPlaneState,
   type AgentRunnerStatus
 } from "../delegation/artifact-contracts.js";
@@ -10,16 +9,21 @@ import {
   type CancelIntentRecord
 } from "../delegation/cancel-intent-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
+import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
 import { readResumeSourceBinding } from "../delegation/resume-source.js";
 import { DelegationRunStore } from "../delegation/run-store.js";
-import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { isFileWriteError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { GitService } from "../services/git-service.js";
-import { piBaselineDrift } from "../services/codex-review-evidence.js";
+import { evaluateCodexRunIntegrity } from "../services/codex-run-integrity.js";
+import { codexRunPaths } from "../services/codex-run-paths.js";
+import { hasBoundReviewGate } from "../services/delegation-gate-service.js";
+import { indexedBaselineDrift } from "../services/codex-review-evidence.js";
 import type { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
+import { recordSteeringRuntime, STEERING_WRITE_FAILED } from "./steering-runtime.js";
 import { runnerFor } from "./delegation-binding.js";
-import type { ControlPlaneOperation, ControlPlaneRunner } from "./control-plane-contracts.js";
+import { controlPlaneObservation, type ControlPlaneOperation, type ControlPlaneRunner } from "./control-plane-contracts.js";
 import {
   type ConsumerSession,
   bindingFromState,
@@ -38,16 +42,15 @@ import {
   buildSubmittedObservation,
   connectHealthyAdapter,
   readBoundOperation,
-  buildRunningStatus,
+  buildObservedLifecycleStatus,
   controlPlaneCallFailed,
   controlPlaneOperationIdentityInvalid
 } from "./delegation-observation.js";
-import { pendingInteractionProjectionInvalid, projectWaitingForUserInput } from "./delegation-interactions.js";
+import { projectWaitingForUserInput } from "./delegation-interactions.js";
 import { mapObservedOperation, applyLifecycleStatus } from "./delegation-lifecycle.js";
 import {
   STOP_INTENT_STATUS,
   guidanceWarning,
-  settleRecoveryEpisode,
   loadStopIntent,
   requestRuntimeStop,
   attemptStopIntent
@@ -56,9 +59,9 @@ import {
 type SubmitRejectionCode = "CODEX_PROJECT_NOT_FOUND" | "INVALID_ARGUMENT";
 type SubmissionRejectionCode = SubmitRejectionCode
   | "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
-  | "PI_BASELINE_CHANGED_BEFORE_SUBMISSION";
-
-const MAX_PI_TIMEOUT_SECONDS = 7_200;
+  | "PI_BASELINE_CHANGED_BEFORE_SUBMISSION"
+  | "CODEX_BASELINE_CHANGED_BEFORE_SUBMISSION"
+  | "RUNNER_HANDOFF_CHANGED_BEFORE_SUBMISSION";
 
 async function readReadyPreflight(adapter: CodexControlPlaneAdapter) {
   const preflight = await adapter.preflight();
@@ -71,9 +74,9 @@ async function readReadyPreflight(adapter: CodexControlPlaneAdapter) {
   return preflight;
 }
 
-function generatedThreadName(title: string | undefined, runId: string): string {
+function generatedThreadName(title: string, runId: string): string {
   // eslint-disable-next-line no-control-regex -- Display a single-line title without any control characters.
-  const safeTitle = redactSensitiveText(title ?? "").replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 160);
+  const safeTitle = redactSensitiveText(title).replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 160);
   const timestamp = runId.slice(0, 10) + " " + runId.slice(11, 13) + ":" + runId.slice(13, 15) + ":" + runId.slice(15, 17) + "Z";
   return (safeTitle || "Delegation task") + " [" + timestamp + "]";
 }
@@ -94,40 +97,20 @@ function conclusiveSubmitRejection(
 
 function assertSubmittedOperation(
   operation: ControlPlaneOperation,
-  repoId: string,
-  runId: string,
   projectId: string | undefined,
   state: AgentRunnerControlPlaneState
 ): asserts operation is ControlPlaneOperation & { projectId: string } {
   const projectMismatch = operation.projectId === null
     || (projectId !== undefined && operation.projectId !== projectId);
   if (
-    operation.clientRequestId !== `gpt-repo:${repoId}:${runId}`
+    operation.clientRequestId !== state.client_request_id
     || operation.operationType !== state.operation_type
     || (state.resume_thread_id !== undefined && operation.threadId !== state.resume_thread_id)
-    || operation.operationId.length === 0
     || projectMismatch
   ) {
     throw projectMismatch
       ? controlPlaneResponseInvalid("project_identity")
       : controlPlaneOperationIdentityInvalid();
-  }
-}
-
-function assertStartAttempt(attempt: AgentRunnerAttempt, repoId: string, runId: string, runner: ControlPlaneRunner): void {
-  const parsed = AgentRunnerAttemptSchema.safeParse(attempt);
-  if (
-    !parsed.success
-    || parsed.data.repo_id !== repoId
-    || parsed.data.run_id !== runId
-    || parsed.data.provider !== runner
-    || parsed.data.operation !== "start"
-    || parsed.data.turn_index !== 0
-  ) {
-    throw new RepoReaderError(
-      "RUNNER_INTERACTION_INVALID",
-      "Runner attempt is not a valid codex start checkpoint."
-    );
   }
 }
 
@@ -149,20 +132,15 @@ function controlPlaneResponseInvalid(category: "project_identity"): RepoReaderEr
 export async function reconcileOwnedSubmission(
   consumer: ConsumerSession,
   selected: EligibleDelegationRun,
-  status: AgentRunnerStatus,
-  allowSubmit: boolean
+  status: AgentRunnerStatus
 ): Promise<DelegationSubmissionResult> {
-  const controlPlane = consumer.requireControlPlane();
   const stateStore = new ControlPlaneStateStore(selected.root);
   const attemptStore = consumer.attemptsFor(selected.root);
   const runner = runnerFor(selected.run);
   const pi = runner === "pi_rpc";
   let state = await stateStore.read(selected.repoId, selected.runId);
   if (state !== undefined) assertSubmissionMode(selected, state);
-  const attempt = await attemptStore.read(selected.repoId, selected.runId);
-  if (attempt !== undefined) {
-    assertStartAttempt(attempt, selected.repoId, selected.runId, runner);
-  }
+  const attempt = await attemptStore.readStart(selected.repoId, selected.runId, runner);
 
   // A recorded stop intent outranks every submission decision. Closing the
   // run locally with the intent as its evidence is only safe when the run
@@ -174,9 +152,10 @@ export async function reconcileOwnedSubmission(
   // idempotently, and the bound path delivers the stop against the operation
   // it names.
   const hasOperationBinding = state !== undefined && state.operation_id !== null;
-  // Pi checkpoints the request target before submit. Runtime accounting
+  const { manifest } = selected.run;
+  // New observed runs and Pi checkpoint the target before submit. Accounting
   // alone is not evidence: it can start after a connection error.
-  const mayHaveSubmitted = pi
+  const mayHaveSubmitted = pi || manifest.result_mode
     ? state?.project_id != null || state?.pi_cwd_submission === true
     : attempt !== undefined;
   let stopIntent = await loadStopIntent(consumer, selected.repoId, selected.runId);
@@ -187,22 +166,19 @@ export async function reconcileOwnedSubmission(
     return await closeStoppedUnboundRun(consumer, selected, status, stopIntent);
   }
 
-  if (attempt?.state === "settled" && (state === undefined || state.operation_id === null)) {
+  if (attempt?.state === "settled" && !hasOperationBinding) {
     throw inconsistentStartAttempt();
   }
 
-  if (status.status === "awaiting_input" && (state === undefined || state.operation_id === null)) {
+  if (status.status === "awaiting_input" && !hasOperationBinding) {
     throw controlPlaneBindingMissing();
   }
-  if (state?.operation_id === null && !allowSubmit) {
-    throw controlPlaneBindingMissing();
-  }
+  const controlPlane = consumer.requireControlPlane();
 
   // Establish the durable run identity before opening the external control
   // plane. This leaves a validated checkpoint even if health/preflight or
   // the subsequent submit call fails.
-  if (state === undefined && allowSubmit) {
-    const manifest = selected.run.manifest;
+  if (state === undefined) {
     const resumeFrom = selected.run.runner.resume_from_run_id;
     state = await stateStore.create({
       repo_id: selected.repoId,
@@ -210,7 +186,7 @@ export async function reconcileOwnedSubmission(
       provider: runner,
       ...(resumeFrom === undefined ? {} : { resume_from_run_id: resumeFrom }),
       ...(pi || resumeFrom !== undefined ? {} : {
-        thread_name: generatedThreadName(manifest.schema_version === 3 ? manifest.title : undefined, selected.runId)
+        thread_name: generatedThreadName(manifest.title, selected.runId)
       })
     });
   }
@@ -219,7 +195,7 @@ export async function reconcileOwnedSubmission(
   try {
     await connectHealthyAdapter(adapter);
 
-    if (state?.operation_id !== null && state !== undefined) {
+    if (state.operation_id !== null) {
       let expectedProjectId = state.project_id;
       if (expectedProjectId === null) {
         // Pi bindings always carry a project ID (enforced by the state schema),
@@ -230,15 +206,7 @@ export async function reconcileOwnedSubmission(
 
       const binding = bindingFromState(state, expectedProjectId);
       const operation = await readBoundOperation(adapter, binding);
-      if (state.project_id === null || state.last_external_status !== operation.status) {
-        await consumer.refreshOwnedLease(selected);
-        state = await stateStore.update(state.repo_id, state.run_id, {
-          operation_id: operation.operationId,
-          project_id: operation.projectId,
-          last_external_status: operation.status
-        });
-      }
-      await settleRecoveryEpisode(consumer, selected, operation.status);
+      state = await consumer.cacheExternalStatus(selected, operation, state) ?? state;
       const guidance = guidanceWarning(operation.nextRecommendedAction);
       await attemptStore.settleStart(
         selected.repoId,
@@ -263,16 +231,12 @@ export async function reconcileOwnedSubmission(
       return warnings.length === 0 ? reconciled : { ...reconciled, warnings };
     }
 
-    if (!allowSubmit) {
-      throw controlPlaneBindingMissing();
-    }
-
     let projectId: string | undefined;
     try {
       // Replays use the original target (explicit ID or cwd), not new configuration.
       if (pi) {
-        if (!state?.pi_cwd_submission) {
-          projectId = state?.project_id ?? consumer.registry.get(selected.repoId).pi_project_id;
+        if (!state.pi_cwd_submission) {
+          projectId = state.project_id ?? consumer.registry.get(selected.repoId).pi_project_id;
         }
       } else {
         projectId = (await readReadyPreflight(adapter)).projectId;
@@ -285,29 +249,40 @@ export async function reconcileOwnedSubmission(
         || attempt !== undefined
         || !(error instanceof RepoReaderError)
         || error.code !== "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
-        || error.diagnostics?.tool !== "codex_preflight_project_run"
-        || error.diagnostics?.upstream_code !== "INVALID_ARGUMENT"
+        || error.diagnostics.tool !== "codex_preflight_project_run"
+        || error.diagnostics.upstream_code !== "INVALID_ARGUMENT"
       ) throw error;
       return await closeRejectedSubmission(consumer, selected, status, error.code);
     }
-    if (state === undefined) {
-      throw controlPlaneBindingMissing();
-    }
-    if (pi && !mayHaveSubmitted) {
-      const manifest = selected.run.manifest as DelegationRunManifestV3;
-      const git = new GitService(selected.root);
-      const [gitStatus, fingerprint, currentPathStates] = await Promise.all([
-        git.status(), git.worktreeFingerprint(), git.pathStates(manifest.baseline.initial_changed_paths, true)
+    if (manifest.result_mode) {
+      const paths = codexRunPaths(selected.runId);
+      const [prompt, gateBound] = await Promise.all([
+        readSafeRunArtifact(selected.root, paths.promptPath, MAX_HANDOFF_BYTES),
+        hasBoundReviewGate(selected.root, manifest)
       ]);
-      const changedPaths = piBaselineDrift(manifest, currentPathStates);
+      if (!gateBound || !evaluateCodexRunIntegrity(manifest, prompt, paths).integrity.manifest_bound) {
+        // A lost submit acknowledgement could hide a live operation. Never
+        // turn an uncertain replay into a spurious local terminal.
+        if (mayHaveSubmitted) throw policyBlocked("handoff_changed", "Restore the bound task before retrying submission.");
+        return await closeRejectedSubmission(consumer, selected, status, "RUNNER_HANDOFF_CHANGED_BEFORE_SUBMISSION");
+      }
+    }
+    if ((pi || manifest.result_mode) && !mayHaveSubmitted) {
+      const git = new GitService(selected.root);
+      const gitStatus = await git.status();
+      const [fingerprint, currentPathStates] = await Promise.all([
+        git.worktreeFingerprint(gitStatus.files), git.pathStates(manifest.baseline.initial_changed_paths, true)
+      ]);
+      const changedPaths = indexedBaselineDrift(manifest, currentPathStates);
       if (gitStatus.head_sha !== manifest.baseline.head_sha
         || fingerprint !== manifest.baseline.worktree_fingerprint
         || changedPaths.length > 0) {
-        return await closeRejectedSubmission(consumer, selected, status, "PI_BASELINE_CHANGED_BEFORE_SUBMISSION");
+        return await closeRejectedSubmission(consumer, selected, status,
+          pi ? "PI_BASELINE_CHANGED_BEFORE_SUBMISSION" : "CODEX_BASELINE_CHANGED_BEFORE_SUBMISSION");
       }
       if (state.operation_type === "start_chat") {
         await consumer.refreshOwnedLease(selected);
-        state = await stateStore.update(selected.repoId, selected.runId, projectId === undefined
+        state = await stateStore.update(selected.repoId, selected.runId, pi && projectId === undefined
           ? { pi_cwd_submission: true }
           : { project_id: projectId });
       }
@@ -341,6 +316,13 @@ export async function reconcileOwnedSubmission(
         throw controlPlaneResponseInvalid("project_identity");
       }
     }
+    // A request can arrive while health, preflight or the resume lookup is
+    // in flight. Do not launch new work to cancel it. If a prior submission
+    // is uncertain, retain the original request identity for reconciliation.
+    if (!mayHaveSubmitted) {
+      const intent = await loadStopIntent(consumer, selected.repoId, selected.runId);
+      if (intent) return await closeStoppedUnboundRun(consumer, selected, status, intent);
+    }
     await attemptStore.beginStart(
       selected.repoId,
       selected.runId,
@@ -353,16 +335,17 @@ export async function reconcileOwnedSubmission(
       const piBudget = pi
         ? (await consumer.runtimeReaderFor(selected.root).read(selected.run, status, [])).effective_max_runtime_ms
         : null;
-      const manifest = selected.run.manifest;
       operation = await adapter.submit(selected.runId, {
         resumeThreadId: state.resume_thread_id,
         threadName: pi
-          ? generatedThreadName(manifest.schema_version === 3 ? manifest.title : undefined, selected.runId)
+          ? generatedThreadName(manifest.title, selected.runId)
           : state.thread_name,
         model: selected.run.runner.model,
         reasoning_effort: selected.run.runner.reasoning_effort,
+        sandbox: selected.run.runner.sandbox,
+        approval_policy: selected.run.runner.approval_policy,
         piProjectId: pi ? projectId : undefined,
-        timeout_seconds: piBudget === null ? undefined : Math.min(MAX_PI_TIMEOUT_SECONDS, Math.ceil(piBudget / 1_000)),
+        timeout_seconds: piBudget === null ? undefined : Math.ceil(piBudget / 1_000),
         provider: selected.run.runner.provider,
         model_id: selected.run.runner.model_id,
         thinking_level: selected.run.runner.thinking_level
@@ -374,17 +357,15 @@ export async function reconcileOwnedSubmission(
       const detail = error.diagnostics.upstream_message;
       return await closeRejectedSubmission(consumer, selected, status, code, pi && typeof detail === "string" ? detail : undefined);
     }
-    assertSubmittedOperation(operation, selected.repoId, selected.runId, projectId, state);
-    // The upstream answered with the operation it created, which is exactly
-    // the evidence a recovery episode was waiting for.
-    await settleRecoveryEpisode(consumer, selected, operation.status);
+    assertSubmittedOperation(operation, projectId, state);
 
     state = await stateStore.bindSubmission({
       repo_id: state.repo_id,
       run_id: state.run_id,
       operation_id: operation.operationId,
       project_id: operation.projectId,
-      last_external_status: operation.status
+      last_external_status: operation.status,
+      observation: controlPlaneObservation(operation)
     });
     await attemptStore.settleStart(
       selected.repoId,
@@ -410,6 +391,20 @@ async function convergeLocalSubmission(
   operation: ControlPlaneOperation,
   adapter: CodexControlPlaneAdapter
 ): Promise<SubmittedDelegationRun> {
+  // Steering is optional: a private state directory unavailable to this account
+  // must not turn an already accepted submission into a failed run.
+  const store = new DelegationRunStore(selected.root);
+  try {
+    await recordSteeringRuntime(consumer.registry, selected.repoId, operation.operationId);
+  } catch (error) {
+    if (!isFileWriteError(error)) throw error;
+    if (!status.warnings.includes(STEERING_WRITE_FAILED)) {
+      status = await store.writeStatus({
+        ...status, revision: status.revision + 1, updated_at: consumer.now().toISOString(),
+        warnings: [...status.warnings, STEERING_WRITE_FAILED]
+      });
+    }
+  }
   const observed = buildSubmittedObservation(selected, status, operation);
   if (status.status === "awaiting_input") {
     const mapped = await mapObservedOperation(consumer, observed, adapter);
@@ -417,17 +412,13 @@ async function convergeLocalSubmission(
       ? mapped.observed
       : { ...mapped.observed, recoveryStopReason: mapped.stopReason };
   }
-  if (operation.status === "waiting_for_approval") {
-    throw pendingInteractionProjectionInvalid("unsupported_type");
-  }
-  if (operation.status === "waiting_for_user_input") {
+  if (operation.status === "waiting_for_user_input" && !await loadStopIntent(consumer, selected.repoId, selected.runId)) {
     return await projectWaitingForUserInput(consumer, observed, adapter);
   }
 
-  const store = new DelegationRunStore(selected.root);
   let nextStatus = status;
   if (status.status === "claimed") {
-    nextStatus = await store.writeStatus(buildRunningStatus(status, new Date().toISOString()));
+    nextStatus = await store.writeStatus(buildObservedLifecycleStatus(status, "running", new Date().toISOString()));
   }
   if (nextStatus.status === "running") {
     await store.appendEventIfAbsent({
@@ -450,7 +441,7 @@ async function closeRejectedSubmission(
   if (intent !== undefined) return await closeStoppedUnboundRun(consumer, selected, status, intent);
   const subject = { repoId: selected.repoId, runId: selected.runId, root: selected.root, run: selected.run, status };
   const summary = detail ? `${code}: ${detail}` : code;
-  const failed = await applyLifecycleStatus(consumer, { ...subject, summary }, "failed", "failed");
+  const failed = await applyLifecycleStatus(consumer, { ...subject, summary }, "failed");
   return { ...subject, status: failed, submissionStopReason: "terminal" };
 }
 
@@ -480,7 +471,6 @@ async function closeStoppedUnboundRun(
       run: selected.run,
       status
     },
-    statusValue,
     statusValue
   );
   return {

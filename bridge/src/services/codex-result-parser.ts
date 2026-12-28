@@ -1,3 +1,4 @@
+import { isRecord } from "../runtime/is-record.js";
 import { CodexParsedResultSchema, type CodexParsedResult } from "../contracts/codex-task.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import {
@@ -35,7 +36,8 @@ export function parseStructuredCodexResult(
         acceptance_results: [...productAcceptance, ...technicalAcceptance],
         product_acceptance_results: productAcceptance,
         technical_acceptance_results: technicalAcceptance,
-        connected_changes: parsed.connected_changes,
+        connected_changes: parsed.connected_changes.flatMap((entry) => "path" in entry
+          ? [entry] : entry.paths.map((path) => ({ path, reason: entry.reason }))),
         scope_extension_required: parsed.scope_extension_required,
         blockers: parsed.blockers,
         followups: parsed.followups,
@@ -58,8 +60,4 @@ export function parseJson(text: string, path: string): unknown {
   } catch {
     throw new RepoReaderError("VALIDATION_ERROR", `Invalid JSON in ${path}.`);
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

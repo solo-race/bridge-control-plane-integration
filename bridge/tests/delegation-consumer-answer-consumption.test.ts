@@ -2,7 +2,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   AgentRunnerEventSchema,
   AgentRunnerLockSchema,
@@ -13,10 +13,12 @@ import {
   type AgentRunnerStatus
 } from "../src/delegation/artifact-contracts.js";
 import { AnswerDeliveryStore } from "../src/delegation/answer-delivery-store.js";
+import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { AgentRunRuntimeReader } from "../src/services/agent-run-runtime-reader.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
@@ -30,6 +32,52 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer answer consumption", () => {
+  test("neither a failed post-answer read nor stale running resumes a parked run", async () => {
+    const fixture = await createFixture("answer-poll-busy");
+    const runId = "2026-09-05T150000Z-answer-stale-progress";
+    const input = { repoId: "fixture", runId };
+    const consumer = await prepareWaiting(fixture, runId);
+    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+    await expect(consumer.reconcileSubmission(input)).rejects.toMatchObject({ retryable: true });
+    expect((await readState(fixture.root, runId))?.observation?.communicationFailureAt).toBeDefined();
+    const delivery = new AnswerDeliveryStore(fixture.root);
+    expect((await delivery.read("fixture", runId))?.state).toBe("acknowledged");
+
+    await setScenario(fixture, "answer-poll-stale");
+    expect((await consumer.reconcileSubmission(input)).status.status).toBe("awaiting_input");
+    expect((await delivery.read("fixture", runId))?.state).toBe("consumed");
+    expect((await consumer.reconcileSubmission(input)).status.status).toBe("awaiting_input");
+    expect((await readEvents(fixture.root, runId)).some((event) => event.event_type === "thread_resumed")).toBe(false);
+
+    await setScenario(fixture, "answer-poll-fresh");
+    expect((await consumer.reconcileSubmission(input)).status.status).toBe("running");
+    expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
+  }, 30_000);
+
+  test("excludes time parked for a reply from resumed and terminal runtime", async () => {
+    const fixture = await createFixture("answer-valid");
+    const runId = "2026-09-05T150000Z-answer-runtime";
+    const input = { repoId: "fixture", runId };
+    let clock = Date.now() + 60_000;
+    const now = () => new Date(clock);
+    const consumer = await prepareWaiting(fixture, runId, now);
+    const checkpoint = (await new DelegationInteractionStore(fixture.root).readSession("fixture", runId))!;
+    const runtime = new AgentRunRuntimeReader(fixture.root, { now });
+    clock += 2 * 60 * 60_000;
+    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+    const resumed = await consumer.consumePendingReply(input);
+    expect(resumed.status.status).toBe("running");
+    clock += 7_000;
+    expect((await runtime.read(resumed.run, resumed.status, [])).active_runtime_ms)
+      .toBe(checkpoint.active_runtime_ms + 7_000);
+    await setScenario(fixture, "operation-status-failed");
+    const terminal = await consumer.pollSubmitted(input);
+    expect(terminal.status.status).toBe("failed");
+    clock += 24 * 60 * 60_000;
+    expect((await runtime.read(terminal.run, terminal.status, [])).active_runtime_ms)
+      .toBe(checkpoint.active_runtime_ms + 7_000);
+  }, 30_000);
+
   test("maps local answers to upstream question ids and consumes only after an exact acknowledgement", async () => {
     const fixture = await createFixture("answer-multi");
     const runId = "2026-09-05T150000Z-answer-map";
@@ -82,6 +130,30 @@ describe("DelegationConsumer answer consumption", () => {
     expect(metadata).not.toContain("branch-choice");
   });
 
+  test("a pending reply uses bounded recovery when the control plane is busy", async () => {
+    const fixture = await createFixture("answer-valid");
+    const runId = "2026-09-05T150000Z-answer-busy";
+    const input = { repoId: "fixture", runId };
+    const consumer = await prepareWaiting(fixture, runId);
+    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+    const attempts = new DelegationAttemptStore(fixture.root);
+    await setScenario(fixture, "health-tool-error");
+    await expect(consumer.reconcileSubmission(input)).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED"
+    });
+    expect(await attempts.read("fixture", runId)).toMatchObject({
+      recovery_attempts: 1,
+      recovery_next_attempt_at: expect.any(String),
+      recovery_deadline_at: expect.any(String)
+    });
+
+    await setScenario(fixture, "answer-valid");
+    expect((await consumer.reconcileSubmission(input)).status.status).toBe("running");
+    expect((await attempts.read("fixture", runId))?.recovery_attempts).toBe(0);
+    const calls = await readCalls(fixture.callLogPath);
+    expect(calls.filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
+  }, 15_000);
+
   test("polls a queued answer across restarts without sending it again", async () => {
     const fixture = await createFixture("answer-worker-pending");
     const runId = "2026-09-05T150000Z-answer-queued";
@@ -109,6 +181,26 @@ describe("DelegationConsumer answer consumption", () => {
     expect(calls.filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
     expect(calls.slice(before.length).filter(({ name }) => name === "codex_get_worker_command_status"))
       .toEqual([{ name: "codex_get_worker_command_status", args: { command_id: commandId } }]);
+  });
+
+  test("surfaces a failed command checkpoint without submitting the reply twice", async () => {
+    const fixture = await createFixture("answer-worker-pending");
+    const runId = "2026-09-05T150000Z-answer-no-receipt";
+    const input = { repoId: "fixture", runId };
+    const consumer = await prepareWaiting(fixture, runId);
+    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+    const failure = new TypeError("receipt write failed");
+    const checkpoint = vi.spyOn(AnswerDeliveryStore.prototype, "recordCommand").mockRejectedValueOnce(failure);
+    try {
+      await expect(consumer.consumePendingReply(input)).rejects.toBe(failure);
+    } finally {
+      checkpoint.mockRestore();
+    }
+    expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({
+      state: "uncertain", diagnostic: "answer_dispatch_failed"
+    });
+    await expect(consumer.consumePendingReply(input)).rejects.toMatchObject({ retryable: false });
+    expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
   });
 
   test("reconciles a truncated worker result using the exact answered interaction", async () => {
@@ -144,6 +236,24 @@ describe("DelegationConsumer answer consumption", () => {
         .toHaveLength(scenario === "wrong-receipt" ? 0 : 1);
     }
   );
+
+  test("does not deliver a prior round's reply to an identical later projection", async () => {
+    const fixture = await createFixture("answer-valid");
+    const runId = "2026-09-05T150001Z-answer-round-mismatch";
+    const consumer = await prepareWaiting(fixture, runId);
+    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+    const state = await readState(fixture.root, runId);
+    if (!state?.projection) throw new Error("Missing projection.");
+    await new ControlPlaneStateStore(fixture.root).update("fixture", runId, {
+      projection: { ...state.projection, turn_index: 2, interaction_id: "different" }
+    });
+
+    await expect(consumer.consumePendingReply({ repoId: "fixture", runId })).rejects.toMatchObject({
+      diagnostics: { category: "answer_delivery", reason: "session_binding_conflict" }
+    });
+    expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toBeUndefined();
+    expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(0);
+  });
 
   test("rejects a stale reply before creating delivery intent or calling upstream", async () => {
     const fixture = await createFixture("answer-valid");
@@ -560,9 +670,10 @@ async function createFixture(scenario: string): Promise<Fixture> {
   return { root, registry, ...executable };
 }
 
-function createConsumer(fixture: Fixture): DelegationConsumer {
+function createConsumer(fixture: Fixture, now?: () => Date): DelegationConsumer {
   const consumer = new DelegationConsumer({
     registry: fixture.registry,
+    now,
     controlPlane: {
       executablePath: fixture.executablePath,
       callTimeoutMs: 5_000
@@ -572,9 +683,9 @@ function createConsumer(fixture: Fixture): DelegationConsumer {
   return consumer;
 }
 
-async function prepareWaiting(fixture: Fixture, runId: string): Promise<DelegationConsumer> {
+async function prepareWaiting(fixture: Fixture, runId: string, now?: () => Date): Promise<DelegationConsumer> {
   await writeQueuedV3Run(fixture.root, runId, { runner: "codex_app_server" });
-  const consumer = createConsumer(fixture);
+  const consumer = createConsumer(fixture, now);
   await consumer.claim({ repoId: "fixture", runId });
   await consumer.submitClaimed({ repoId: "fixture", runId });
   const waiting = await consumer.observeAndMapSubmitted({ repoId: "fixture", runId });

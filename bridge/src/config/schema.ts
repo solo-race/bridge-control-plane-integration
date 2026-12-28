@@ -1,6 +1,8 @@
+import { isRecord } from "../runtime/is-record.js";
 import { z } from "zod";
+import { ControlPlaneRunnerSchema } from "../runner/control-plane-contracts.js";
 import { isAbsolute } from "node:path";
-import { DEFAULT_OPERATIONS_POLICY, SHIP_VALIDATION_TEST_PATH_GLOBS } from "../policies/operations-defaults.js";
+import { DEFAULT_OPERATIONS_POLICY, hasShipOperations, SHIP_VALIDATION_TEST_PATH_GLOBS } from "../policies/operations-defaults.js";
 import { DEFAULT_WRITE_POLICY } from "../policies/write-defaults.js";
 
 const PositiveIntSchema = z.number().int().positive();
@@ -60,7 +62,7 @@ export const PiProjectIdSchema = z.string().trim().min(1).max(1_024).refine(
   "pi_project_id must not contain NUL, CR, or LF"
 );
 
-export const RepoConfigSchema = z.object({
+const RepoConfigSchema = z.object({
   repo_id: z.string().min(1),
   display_name: z.string().min(1),
   root: z.string().min(1),
@@ -94,14 +96,14 @@ export const DelegationRunnerRepoIdSchema = z.string().min(1).max(200).refine(
   "delegation_runner.repos entries must not contain NUL, CR, or LF"
 );
 
-export const DelegationRunnerControlPlaneConfigSchema = z.object({
+const DelegationRunnerControlPlaneConfigSchema = z.object({
   executable: DelegationRunnerExecutableSchema,
   call_timeout_ms: z.number().int().min(1).max(300_000).optional()
 }).strict();
 
 export const DelegationRunnerConfigSchema = z.object({
   enabled: z.boolean().default(false),
-  provider: z.enum(["codex_app_server"]).default("codex_app_server"),
+  provider: ControlPlaneRunnerSchema.default("codex_app_server"),
   repos: z.array(DelegationRunnerRepoIdSchema).default([]),
   max_concurrent_tasks: PositiveIntSchema.default(1),
   control_plane: DelegationRunnerControlPlaneConfigSchema.optional(),
@@ -118,8 +120,8 @@ export const RepoReaderConfigSchema = z.object({
   delegation_runner: DelegationRunnerConfigSchema.optional()
 }).strict();
 
-export type WritePolicyConfigDocument = z.input<typeof WritePolicyConfigSchema>;
-export type OperationsPolicyConfigDocument = z.input<typeof OperationsPolicyConfigObjectSchema>;
+type WritePolicyConfigDocument = z.input<typeof WritePolicyConfigSchema>;
+type OperationsPolicyConfigDocument = z.input<typeof OperationsPolicyConfigObjectSchema>;
 export type RepoConfig = {
   repo_id: string;
   display_name: string;
@@ -145,11 +147,7 @@ function migrateLegacyShipValidation(value: unknown): unknown {
   if (!isRecord(value) || Object.prototype.hasOwnProperty.call(value, "validation_enabled")) {
     return value;
   }
-  const shipLike = operationEnabled(value, "enabled")
-    && operationEnabled(value, "git_stage_enabled")
-    && operationEnabled(value, "git_commit_enabled")
-    && operationEnabled(value, "cleanup_enabled");
-  if (!shipLike) return value;
+  if (!hasShipOperations(value)) return value;
   const configuredGlobs = value.validation_test_path_globs;
   return {
     ...value,
@@ -158,15 +156,4 @@ function migrateLegacyShipValidation(value: unknown): unknown {
       ? configuredGlobs
       : SHIP_VALIDATION_TEST_PATH_GLOBS
   };
-}
-
-function operationEnabled(
-  value: Record<string, unknown>,
-  field: "enabled" | "git_stage_enabled" | "git_commit_enabled" | "cleanup_enabled"
-): boolean {
-  return (value[field] ?? DEFAULT_OPERATIONS_POLICY[field]) === true;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

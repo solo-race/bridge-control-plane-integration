@@ -3,9 +3,10 @@
 Decision: keep one Git tree, one operator command (`gpt-repo`), and two
 independently testable modules. Bridge owns repository exposure, policy, review,
 and command routing. The control plane owns sessions, scheduling, and evidence
-of execution. Retain the Python implementation: the existing durable queue,
-Codex app-server and Pi protocols, and recovery code need no translation to
-TypeScript to expose CLI actions. Neither module is a Git submodule.
+of execution. Both modules use TypeScript, Node.js and the same pnpm workspace,
+but compile separately. The Bridge runner still communicates with the control
+plane over MCP stdio, not by importing its implementation or opening its
+SQLite database. Neither module is a Git submodule.
 
 ## Which surface owns an action?
 
@@ -18,11 +19,13 @@ TypeScript to expose CLI actions. Neither module is a Git submodule.
 | Enable automatic remote execution, run/cancel configured tasks | Operator: `gpt-repo runner add/remove/list/start/run/cancel` | Execution is opt-in, a subset of exposed repos. The runner consumes queued work, not arbitrary MCP commands. |
 | Execute a prompt locally and inspect or control its session | CLI only: `gpt-repo delegate run/submit/list/status/wait/pending/reply/steer/cancel/worker` | Current Git worktree. No Bridge config, registration, public MCP call, or remote worker required for a foreground run. |
 | Manage central worker, diagnostics, hooks and services | CLI only: `gpt-repo plane worker/admin/hooks/service` | Trusted operator, fixed entrypoints. No public tool to install hooks or start services. |
-| Control an existing remote execution | Private control-plane MCP over stdio | Keep the existing protocol for the Bridge runner and trusted clients. Never proxy the entire Python surface to remote Bridge callers. |
+| Control an existing remote execution | Private control-plane MCP over stdio | Keep the existing protocol for the Bridge runner and trusted clients. Never proxy the entire control-plane surface to remote Bridge callers. |
 
 Compatibility binaries remain supported. The unified entrypoint preserves
 stdin, stdout, signals, exit codes and the caller's working directory. It
-dispatches fixed actions with argument vectors, never shell fragments.
+dispatches fixed actions with argument vectors, never shell fragments. By
+default it runs compiled control-plane scripts with its own Node executable,
+resolving the scripts from the installation, not the target worktree.
 
 ## Bind by origin, not request data
 
@@ -62,9 +65,10 @@ Use the same rule for live and recovered task operations:
    `no_session_result`. Decide before display truncation. Pure control
    acknowledgements (such as a message-free fork) are not task attempts.
 4. Keep optional report parsing and repository verification separate.
-   A completed session may still lack a valid `RESULT.json`, fail Git
-   checks or require review. Never manufacture evidence or grant a commit
-   just because the session returned output.
+   For new queued Bridge tasks the runner generates the review receipt from
+   runtime and Git evidence. The agent reports in prose. Execution may complete
+   without passing tests, user acceptance or commit permission. See
+   [Bridge outcomes](../bridge/docs/DELEGATION_ARTIFACTS.md#observations-and-outcomes).
 
 ## Acceptance checks
 

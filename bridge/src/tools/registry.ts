@@ -5,7 +5,7 @@ import { delegationTools } from "./packages/delegation.js";
 import { developerTools } from "./packages/developer.js";
 import { diagnosticAndDiscoveryTools } from "./packages/diagnostics-and-discovery.js";
 import { patchsetTools } from "./packages/patchsets.js";
-import type { ToolDefinition, ToolPackage } from "./tool-definition.js";
+import type { ToolDefinition } from "./tool-definition.js";
 
 export const CANONICAL_TOOL_ORDER = [
   "repo_list_roots",
@@ -15,6 +15,8 @@ export const CANONICAL_TOOL_ORDER = [
   "repo_tree",
   "repo_search",
   "repo_fetch_file",
+  "repo_download_file",
+  "repo_upload_file",
   "repo_preview_image",
   "repo_review_document",
   "repo_read_many",
@@ -26,6 +28,9 @@ export const CANONICAL_TOOL_ORDER = [
   "repo_ship_review",
   "repo_git_status",
   "repo_git_ahead_behind",
+  "repo_git_fetch",
+  "repo_git_pull",
+  "repo_git_push",
   "repo_git_diff",
   "repo_git_review",
   "repo_git_restore_paths",
@@ -44,6 +49,7 @@ export const CANONICAL_TOOL_ORDER = [
   "repo_agent_runs",
   "repo_write_agent_reply",
   "repo_steer_codex_turn",
+  "repo_cancel_codex_task",
   "repo_codex_review",
   "repo_write_codex_review",
   "repo_write_integration_review",
@@ -84,7 +90,3 @@ if (missingDefinitions.length > 0 || unknownDefinitions.length > 0) {
 }
 
 export const toolRegistry: readonly ToolDefinition[] = CANONICAL_TOOL_ORDER.map((name) => definitionsByName.get(name)!);
-
-export function toolsForPackage(packageName: ToolPackage): readonly ToolDefinition[] {
-  return toolRegistry.filter((tool) => tool.package === packageName);
-}

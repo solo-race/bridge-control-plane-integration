@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { AnswerDeliveryStore } from "../src/delegation/answer-delivery-store.js";
 import { DelegationAttemptStore, attemptPath } from "../src/delegation/attempt-store.js";
 import {
@@ -43,6 +43,71 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer stop delivery", () => {
+  test("does not turn failure to persist an interrupt acknowledgement into a remote rejection", async () => {
+    const fixture = await createFixture({ statusSequence: ["running"], pollRecommended: false });
+    const runId = runIdFor("bound", "ack-write");
+    const consumer = await prepareBoundRun(fixture, runId);
+    await recordStopIntent(fixture, runId, "cancel_requested");
+    const failure = Object.assign(new Error("Cannot persist acknowledgement"), { code: "ENOSPC" });
+    const write = vi.spyOn(CancelIntentStore.prototype, "markAcknowledged").mockRejectedValueOnce(failure);
+    try {
+      await expect(consumer.reconcileSubmission({ repoId: REPO_ID, runId })).rejects.toBe(failure);
+      expect(await interruptCalls(fixture)).toHaveLength(1);
+      expect(await readIntent(fixture.root, runId)).toMatchObject({ state: "requested", interrupt_attempts: 1 });
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  test("does not move a bound cancellation onto a different operation", async () => {
+    const fixture = await createFixture({ statusSequence: ["running"], pollRecommended: false });
+    const runId = runIdFor("bound", "wrong-operation");
+    const consumer = await prepareBoundRun(fixture, runId);
+    await new CancelIntentStore(fixture.root).requestCancel({
+      repoId: REPO_ID, runId, operationId: "another-operation", reason: "cancel_requested"
+    });
+    const polled = await consumer.pollSubmitted({ repoId: REPO_ID, runId });
+    expect(polled.warnings).toContain(CANCEL_UNRESOLVED_WARNING);
+    expect(polled.status.status).toBe("running");
+    expect(await interruptCalls(fixture)).toEqual([]);
+    expect(await readIntent(fixture.root, runId)).toMatchObject({ state: "unresolved", interrupt_attempts: 0 });
+  });
+
+  test.each(["waiting_for_approval", "waiting_for_user_input", "running"])(
+    "delivers a cancellation before a %s no-poll boundary, without answering", async (status) => {
+      const fixture = await createFixture({ statusSequence: [status], pollRecommended: false });
+      const runId = runIdFor("bound", status);
+      const consumer = await prepareBoundRun(fixture, runId);
+      await recordStopIntent(fixture, runId, "cancel_requested");
+      const polled = await consumer.pollSubmitted({ repoId: REPO_ID, runId });
+      expect(polled.stopReason).toBe("poll_not_recommended");
+      expect(polled.status.status).toBe("running");
+      expect((await fixture.controlPlane.readCalls()).map(({ name }) => name).slice(-2))
+        .toEqual(["codex_get_operation_status", "codex_interrupt_turn"]);
+      expect(await readIntent(fixture.root, runId)).toMatchObject({ state: "acked", interrupt_attempts: 1 });
+      expect(await new DelegationInteractionStore(fixture.root).readQuestion(REPO_ID, runId, 1)).toBeUndefined();
+    }
+  );
+
+  test("a new stop during a long poll wakes the owner to recheck identity and interrupt", async () => {
+    const fixture = await createFixture({
+      statusSequence: ["running", "waiting_for_approval", "interrupted"], recommendedPollAfterSeconds: 60
+    });
+    const runId = runIdFor("bound", "while-idle");
+    const consumer = await prepareBoundRun(fixture, runId);
+    let requested = false;
+    const polled = await consumer.pollSubmitted({ repoId: REPO_ID, runId }, {
+      onIdle: async () => {
+        if (!requested) await recordStopIntent(fixture, runId, "cancel_requested");
+        requested = true;
+      }
+    });
+    expect(polled.status.status).toBe("canceled");
+    expect((await fixture.controlPlane.readCalls()).map(({ name }) => name).slice(-4)).toEqual([
+      "codex_get_operation_status", "codex_get_operation_status", "codex_interrupt_turn", "codex_get_operation_status"
+    ]);
+  }, 15_000);
+
   test.each([
     ["cancel_requested", "canceled"],
     ["runtime_budget_exhausted", "timed_out"]

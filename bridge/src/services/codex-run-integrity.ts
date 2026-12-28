@@ -1,12 +1,13 @@
+import { sameStringSet } from "../runtime/string-set.js";
+import { sha256 } from "../runtime/sha256.js";
 import type { CodexReviewResult } from "../contracts/codex-task.contract.js";
 import type { CodexRunManifest } from "./codex-run-manifest.js";
 import { evaluateCodexV2RunIntegrity } from "../legacy/codex-v2/integrity.js";
 import {
   bindPromptToBaseline,
-  effectiveForbiddenPatterns,
-  sha256Text
+  effectiveForbiddenPatterns
 } from "./codex-task-policy.js";
-import { renderDelegationPromptV3 } from "./delegation-v3-renderer.js";
+import { renderDelegationPromptV3, type LegacyTemplate } from "./delegation-v3-renderer.js";
 import {
   delegationBaselineSha256V3,
   delegationTaskSha256V3
@@ -47,20 +48,21 @@ export function evaluateCodexRunIntegrity(
   const productBindingMatches = manifest.product_binding.kind === "not_required"
     ? true
     : hashCanonical(manifest.product_binding.snapshot) === manifest.product_binding.snapshot_sha256;
-  const renderExpectedPrompt = (includeReceiptChangeRule: boolean) => bindPromptToBaseline(renderDelegationPromptV3({
+  const renderExpectedPrompt = (legacyTemplate?: LegacyTemplate) => bindPromptToBaseline(renderDelegationPromptV3({
     task: manifest.task,
     runId: manifest.run_id,
     paths,
     productBinding: manifest.product_binding,
     effectiveForbiddenPaths: manifest.authorization.effective_forbidden_paths,
     audit: manifest.delegation_audit,
-    includeReceiptChangeRule
+    legacyTemplate
   }), manifest.baseline);
-  const promptHashMatches = prompt === undefined ? false : sha256Text(prompt) === manifest.prompt_sha256;
+  const promptHashMatches = prompt === undefined ? false : sha256(prompt) === manifest.prompt_sha256;
   const promptByteCountMatches = prompt === undefined ? false : Buffer.byteLength(prompt, "utf8") === manifest.prompt_byte_count;
-  // Runs prepared before the receipt rule must still match their original template exactly.
+  // Previously prepared runs must still match one complete historical template.
   const promptContentMatches = prompt !== undefined
-    && (prompt === renderExpectedPrompt(true) || prompt === renderExpectedPrompt(false));
+    && (prompt === renderExpectedPrompt() || (manifest.task_kind !== "prompt" &&
+      (["git", "receipt", "initial"] as const).some((template) => prompt === renderExpectedPrompt(template))));
   const manifestBound = policyMatches
     && authorizationMatches
     && baselineMatches
@@ -95,10 +97,6 @@ export function evaluateCodexRunIntegrity(
     },
     warnings
   };
-}
-
-function sameStringSet(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((value) => right.includes(value));
 }
 
 function sameOrderedList(left: readonly string[], right: readonly string[]): boolean {
