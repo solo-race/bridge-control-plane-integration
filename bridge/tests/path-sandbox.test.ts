@@ -2,11 +2,35 @@ import { lstat, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, test, vi } from "vitest";
-import { PathSandbox } from "../src/services/path-sandbox.js";
+import { PathSandbox, validateRepoPath } from "../src/services/path-sandbox.js";
 
 vi.mock("node:fs/promises", { spy: true });
 
 describe("PathSandbox", () => {
+  test("rejects absolute Windows paths before separator normalization", () => {
+    for (const path of ["C:\\Windows\\file", "\\\\server\\share\\file", "\\rooted", "\\\\?\\C:\\file"]) {
+      expect(() => validateRepoPath(path)).toThrow(expect.objectContaining({ code: "ABSOLUTE_PATH_REJECTED" }));
+    }
+    expect(validateRepoPath("docs\\nested\\file")).toBe("docs/nested/file");
+  });
+
+  test("blocks Windows aliases and streams without rejecting valid POSIX names", () => {
+    const paths = ["docs/.env ", "docs/.git./config", "docs/note.md:stream", "docs/AUX.txt", "C:relative"];
+    if (process.platform !== "win32") {
+      for (const path of paths) expect(validateRepoPath(path)).toBe(path);
+    }
+    vi.stubGlobal("process", Object.create(process, { platform: { value: "win32" } }));
+    try {
+      for (const path of paths) {
+        expect(() => validateRepoPath(path)).toThrow(expect.objectContaining({ code: "VALIDATION_ERROR" }));
+      }
+      expect(validateRepoPath("./docs/.env.example")).toBe("docs/.env.example");
+      expect(validateRepoPath(".")).toBe(".");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   test("rejects absolute model-supplied paths", async () => {
     const root = await mkdtemp(join(tmpdir(), "repo-reader-"));
     const sandbox = new PathSandbox(root);

@@ -210,6 +210,12 @@ If a write turn uses either of those, `workspace-write`, or `danger-full-access`
 `resource_keys`, the worker takes a broad project write lock that conflicts
 with all scoped writes in that project. Disjoint `resource_keys` allow parallel
 Codex writes only up to `CODEX_MCP_MAX_ACTIVE_WRITE_TURNS_PER_PROJECT` (default 1).
+Relative write scopes resolve from the operation's working directory, not the
+worker's launch directory. Absolute and relative keys for the same file
+conflict. Ambiguous Windows drive-relative or drive-less rooted keys cause a
+broad lock rather than guessing a drive. The worker also takes a broad lock
+when collapsing whitespace in resource keys would change the working
+directory's name (for example, `Acme  Corp`).
 Each active writer occupies one slot regardless of how many keys it holds.
 A disjoint write at capacity queues with `queuedReason="write_project_slot_limit"`.
 Pi writes take a broad lock even when resource keys are supplied.

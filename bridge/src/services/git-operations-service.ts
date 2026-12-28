@@ -9,6 +9,7 @@ import type {
   GitUnstageResult
 } from "../contracts/git-operations.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { isDependencyPath, isGeneratedPath } from "./file-classifier.js";
 import { isHardSecretPath, isPublicEnvTemplatePath } from "./ignore-engine.js";
@@ -20,8 +21,9 @@ import { DelegationGateService } from "./delegation-gate-service.js";
 import { IntegrationReviewService } from "./integration-review-service.js";
 import { runGitBounded } from "./git-exec.js";
 import {
+  assertDisjointDeletionPaths,
   assertExistingParentWithinRoot,
-  assertNoDuplicateDeletionPaths,
+  assertUntrackedForDeletion,
   gitOperationEnv,
   samePathSet
 } from "./git-operation-safety.js";
@@ -301,7 +303,7 @@ export class GitOperationsService {
     const cleanupPreview = cleanupPathsInput.length > 0
       ? await cleanupService.cleanup({ paths: cleanupPathsInput, dry_run: true })
       : { deleted: [], skipped: [], warnings: [] };
-    assertNoDuplicateDeletionPaths(cleanupPreview.deleted, discardPreview);
+    assertDisjointDeletionPaths([...cleanupPathsInput, ...discardPathsInput], "GIT_OPERATION_UNSAFE_PATHSPEC", unstagePaths);
 
     if (!input.dry_run) {
       if (unstagePaths.length > 0) {
@@ -380,12 +382,9 @@ export class GitOperationsService {
     const normalized = await this.validateExplicitPaths(paths, { scanEnvTemplateContent: false });
     const discarded: Array<{ path: string; type: "file" | "directory" }> = [];
     for (const path of normalized) {
-      if (isGeneratedPath(path) || isDependencyPath(path)) {
+      const name = process.platform === "win32" ? path.toLowerCase() : path;
+      if (isGeneratedPath(name) || isDependencyPath(name)) {
         throw new RepoReaderError("DISCARD_PATH_NOT_ALLOWED", `Discard path is generated, cached, or dependency-owned: ${path}`);
-      }
-      const tracked = (await this.git(["ls-files", "--", path])).trim();
-      if (tracked.length > 0) {
-        throw new RepoReaderError("DISCARD_TRACKED_PATH_REJECTED", `Discard refuses tracked files: ${path}`);
       }
       const stat = await lstat(join(this.root, path));
       if (stat.isSymbolicLink()) {
@@ -394,6 +393,7 @@ export class GitOperationsService {
       if (!stat.isFile()) {
         throw new RepoReaderError("DISCARD_UNSUPPORTED_FILE_TYPE", `Discard supports regular untracked files only: ${path}`);
       }
+      await assertUntrackedForDeletion(this.root, path, "discard");
       discarded.push({ path, type: "file" });
     }
     return discarded;
@@ -407,8 +407,11 @@ export class GitOperationsService {
     if (/[\0\r\n;&|`$<>]/.test(normalized) || normalized.startsWith(":") || normalized.startsWith("-")) {
       throw new RepoReaderError("GIT_OPERATION_UNSAFE_PATHSPEC", `Unsafe git pathspec rejected: ${path}`);
     }
-    if (normalized === ".git" || normalized.startsWith(".git/")) {
+    if (normalized.toLowerCase().split("/").includes(".git")) {
       throw new RepoReaderError("GIT_OPERATION_UNSAFE_PATHSPEC", `Git internals cannot be staged: ${path}`);
+    }
+    if (isDelegationControlArtifact(normalized)) {
+      throw new RepoReaderError("INTERNAL_ARTIFACT_BLOCKED", "Internal delegation control artifact blocked.");
     }
     if (isHardSecretPath(normalized)) {
       throw new RepoReaderError("SECRET_CANDIDATE_BLOCKED", `Secret candidate blocked: ${normalized}`);

@@ -3,10 +3,11 @@ import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { ProjectChatCatalog } from "./catalog.js";
 import { isObject, json_loads_dict, now_iso, parse_iso, VERSION, type Payload } from "./common.js";
-import { is_allowed_path, normcase, WINDOWS_CMD, type ServerConfig } from "./config.js";
+import { is_allowed_path, normcase, type ServerConfig } from "./config.js";
 import { app_server_busy, app_server_unavailable, CodexMcpError, send_failed, timeout } from "./errors.js";
 import { execution_json, PROBE_AFTER_MS, PROBE_TIMEOUT_MS } from "./execution_observation.js";
 import { is_supported_interaction_method, PendingInteractionManager, redact_response_for_storage } from "./pending_interactions.js";
+import { force_stop_runtime, WINDOWS_CMD } from "./runtime_process.js";
 import { TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
 import { TurnTracker, type RegisterTurn } from "./turn_tracker.js";
@@ -54,6 +55,7 @@ export class CodexAppServerClient {
   private starting: Promise<void> | null = null;
   private stopping: Promise<void> | null = null;
   private exited: Promise<void> | null = null;
+  private killing?: Promise<boolean>;
   private last_exit: Payload | null = null;
   private disconnected_generation = -1;
 
@@ -125,12 +127,14 @@ export class CodexAppServerClient {
         child.stdout.destroy();
         child.stderr.destroy();
         // Let continuations bind a receipt read in the last frame first.
-        setImmediate(() => {
+        setImmediate(async () => {
+          // The launcher can exit before taskkill finishes the runtime tree.
+          const unconfirmed = this.killing && !await this.killing;
           const reason = this.last_error && this.disconnected_generation === this.process_generation
             ? this.last_error : `Codex app-server exited (${signal ?? exitCode}).`;
           this.disconnect_requests(reason);
           this.best_effort("active turn cleanup", () => this.tracker.mark_active_turns_unknown({
-            process_generation: this.process_generation, reason, exitCode, signal,
+            process_generation: this.process_generation, reason, exitCode, signal, disconnected: unconfirmed,
           }));
           exited.resolve();
         });
@@ -190,13 +194,16 @@ export class CodexAppServerClient {
       }));
     }
     if (child.pid && child.exitCode == null && child.signalCode == null) {
-      deadline = setTimeout(() => child.kill("SIGKILL"), 5000);
+      deadline = setTimeout(() => { this.killing = force_stop_runtime(child); }, 5000);
       child.stdin.end();
-      child.kill();
+      // Killing cmd.exe here would orphan its app-server and release the
+      // operation's locks early. Let stdin EOF retire the batch launcher.
+      if (child.spawnfile !== WINDOWS_CMD) child.kill();
     }
     try { await this.stopping; }
     finally {
       clearTimeout(deadline);
+      this.killing = undefined;
       this.process = null;
       this.stopping = null;
     }

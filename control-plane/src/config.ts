@@ -49,9 +49,6 @@ const DEFAULT_LOCAL_CODEX_BIN = join(
 const DEFAULT_REAL_CODEX = join(DEFAULT_LOCAL_CODEX_BIN, "codex.exe");
 const DEFAULT_SANDBOX_CODEX = join(DEFAULT_CODEX_HOME, ".sandbox-bin", "codex.exe");
 
-// A runtime's cwd may be a task checkout. Never search it for cmd.exe.
-export const WINDOWS_CMD = win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe");
-
 type ServerOptions = Partial<Omit<ServerConfig, "bind_projects" | "bound_projects" | "local_worktree" | "bridge_project_ids">>;
 
 export class ServerConfig {

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -33,12 +33,13 @@ import {
   type V3ResultOptions
 } from "./fixtures/delegation-v3-run-fixture.js";
 import { createFakeControlPlane, type FakeControlPlane, type FakeControlPlaneOptions } from "./fixtures/fake-control-plane-executable.js";
+import { removeRepoFixture } from "./fixtures/repo-fixture.js";
 
 const execFileAsync = promisify(execFile);
 const tempRoots: string[] = [];
 
 afterEach(async () => {
-  await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  await Promise.all(tempRoots.splice(0).map(removeRepoFixture));
 });
 
 describe("single-run entrypoint", () => {

@@ -63,13 +63,20 @@ export function validateRepoPath(repoPath: string): string {
   if (repoPath.length === 0) {
     return ".";
   }
-  if (repoPath.startsWith("/") || /^[A-Za-z]:[\\/]/.test(repoPath)) {
+  if (/^(?:[A-Za-z]:)?[\\/]/.test(repoPath)) {
     throw new RepoReaderError("ABSOLUTE_PATH_REJECTED", `Absolute paths are not allowed: ${repoPath}`);
   }
 
   const normalized = posix.normalize(normalizeRepoPath(repoPath));
   if (normalized === ".." || normalized.startsWith("../") || normalized.includes("/../")) {
     throw new RepoReaderError("PATH_TRAVERSAL_REJECTED", `Path traversal is not allowed: ${repoPath}`);
+  }
+  // Win32 may silently open a different file (or an alternate data stream)
+  // than the name checked by the repository policy and Git.
+  if (process.platform === "win32" && normalized.split("/").some(part => part !== "." && (
+    part.includes(":") || /[. ]$/.test(part) || /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/i.test(part)
+  ))) {
+    throw new RepoReaderError("VALIDATION_ERROR", "Use canonical Windows path components.");
   }
   return normalized === "." ? "." : normalized.replace(/^\.\//, "");
 }

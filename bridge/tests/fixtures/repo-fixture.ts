@@ -1,5 +1,4 @@
-import { mkdir, symlink, writeFile } from "node:fs/promises";
-import { mkdtemp } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,6 +6,12 @@ type RepoFixture = {
   root: string;
   outside: string;
 };
+
+// On Windows a Git helper or batch launcher can hold the test cwd briefly
+// after the child exits. Retry transient removal failures, never ignore them.
+export function removeRepoFixture(root: string) {
+  return rm(root, { recursive: true, force: true, maxRetries: process.platform === "win32" ? 5 : 0 });
+}
 
 export async function createRepoFixture(): Promise<RepoFixture> {
   const root = await mkdtemp(join(tmpdir(), "repo-reader-fixture-"));

@@ -29,6 +29,18 @@ describe("CleanupService", () => {
     await expect(readFile(join(fixture.root, ".chatgpt", "tool-tests", "result.txt"), "utf8")).resolves.toBe("temporary\n");
   });
 
+  test.each([true, false])("rejects overlapping cleanup targets before deletion (dry_run: %s)", async dry_run => {
+    const { root } = await createCleanupFixture();
+    const service = createService(root);
+    const dir = ".chatgpt/tool-tests";
+    const file = dir + "/result.txt";
+    const alias = process.platform === "win32" ? dir + "/RESULT.TXT" : dir + "/./result.txt";
+    for (const paths of [[file, alias], [dir, file], [file, dir + "/"]]) {
+      await expect(service.cleanup({ paths, dry_run })).rejects.toMatchObject({ code: "CLEANUP_UNSAFE_PATH" });
+      await expect(readFile(join(root, file), "utf8")).resolves.toBe("temporary\n");
+    }
+  });
+
   test("cleanup deletes allowed .chatgpt/tool-tests file", async () => {
     const fixture = await createCleanupFixture();
     const service = createService(fixture.root);
@@ -117,6 +129,13 @@ describe("CleanupService", () => {
       paths: [".chatgpt/audits/tracked.md"]
     })).rejects.toMatchObject({ code: "CLEANUP_TRACKED_PATH" });
     await expect(readFile(join(fixture.root, ".chatgpt", "audits", "tracked.md"), "utf8")).resolves.toBe("tracked\n");
+  });
+
+  test.runIf(process.platform === "win32")("cannot delete a tracked path using different casing", async () => {
+    const { root } = await createGitCleanupFixture();
+    await expect(createService(root).cleanup({ paths: [".chatgpt/audits/TRACKED.md"] }))
+      .rejects.toMatchObject({ code: "CLEANUP_TRACKED_PATH" });
+    await expect(readFile(join(root, ".chatgpt", "audits", "tracked.md"), "utf8")).resolves.toBe("tracked\n");
   });
 
   test("cleanup fails closed when the Git listing exceeds the 128 KiB bound", async () => {

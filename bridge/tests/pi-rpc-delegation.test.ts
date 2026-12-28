@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
@@ -16,6 +16,7 @@ import { agentRunsHandler, codexReviewHandler, writeCodexTaskHandler } from "../
 import { writeV3Result } from "./fixtures/delegation-v3-run-fixture.js";
 import { DELEGATION_V3_FIXTURE_RUN_ID as runId, technicalTaskInput } from "./fixtures/delegation-v3-fixtures.js";
 import { createFakeControlPlane, type FakeControlPlaneOptions } from "./fixtures/fake-control-plane-executable.js";
+import { removeRepoFixture } from "./fixtures/repo-fixture.js";
 
 const repoId = "bridge-alias";
 const projectId = "worker-project-key";
@@ -27,7 +28,7 @@ const tempRoots: string[] = [];
 
 afterEach(async () => {
   await Promise.all(consumers.splice(0).map((consumer) => consumer.close()));
-  await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  await Promise.all(tempRoots.splice(0).map(removeRepoFixture));
 });
 
 async function fixture(
@@ -167,16 +168,21 @@ test("records actual paths on completed turns even when Pi produces no RESULT.js
   });
 });
 
-test.each(["stage", "mode"] as const)("detects an unreported %s change to an already dirty path", async (change) => {
+const changes = process.platform === "win32" ? ["stage", "index mode"] : ["stage", "index mode", "chmod"];
+test.each(changes)("detects an unreported %s change to an already dirty path", async (change) => {
   const f = await fixture({ statusSequence: ["running", "completed"] });
   const path = "src/preexisting.ts";
   await expect(progressAdmittedRun(f.consumer(), target, {
     ...progressOptions(),
     onIdle: async () => {
       if (change === "stage") execFileSync("git", ["add", "--", path], { cwd: f.root });
-      // NTFS worktrees cannot represent the Unix executable bit, but Git's index can.
-      else if (process.platform === "win32") execFileSync("git", ["update-index", "--chmod=+x", "--", path], { cwd: f.root });
-      else await chmod(join(f.root, path), 0o755);
+      else if (change === "chmod") await chmod(join(f.root, path), 0o755);
+      else {
+        // --chmod would stage the dirty content too. Change only the mode
+        // of the original index blob, including on NTFS.
+        const blob = execFileSync("git", ["rev-parse", ":" + path], { cwd: f.root, encoding: "utf8" }).trim();
+        execFileSync("git", ["update-index", "--cacheinfo", "100755", blob, path], { cwd: f.root });
+      }
       await writeV3Result(f.root, runId, { changed_files: [] });
     }
   })).resolves.toEqual({ kind: "terminal", status: "completed" });

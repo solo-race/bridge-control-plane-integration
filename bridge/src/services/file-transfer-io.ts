@@ -15,9 +15,6 @@ export function transferPath(path: string): string {
   if (normalized === "." || normalized.endsWith("/")) {
     throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", "A regular file is required.");
   }
-  if (process.platform === "win32" && normalized.split("/").some(part => /[. ]$/.test(part))) {
-    throw new RepoReaderError("VALIDATION_ERROR", "Use canonical Windows path components.");
-  }
   if (isDelegationControlArtifact(normalized)) {
     throw new RepoReaderError("INTERNAL_ARTIFACT_BLOCKED", "Internal delegation control artifact blocked.");
   }

@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { future_iso, now_iso, type Payload } from "../src/common.js";
@@ -24,7 +25,7 @@ function setup(options: ConstructorParameters<typeof ServerConfig>[0] = {}) {
   function add(operation_id: string, fields: Payload = {}, request: Payload = {}, resources: string[] = [], agent_id = "a") {
     const now = now_iso();
     expect(storage.create_operation({
-      operation_id, operation_type: "start_chat", project_id, request_json: JSON.stringify(request),
+      operation_id, operation_type: "start_chat", project_id, cwd: fixture.project, request_json: JSON.stringify(request),
       created_at: now, updated_at: now, status: "queued", phase: "queued", ...fields,
     })).toBe(true);
     client.operations.ensure_operation_scheduling({ operation_id }, { resource_keys: resources, agent_id });
@@ -308,11 +309,70 @@ it("serializes broad writes and overlapping resource keys and lets disjoint writ
   expect(worker.can_start_operation(add("safe", {}, { sandbox: "read-only" }, ["one"])).allowed).toBe(true);
 });
 
-it("retains the project lock when stored resource hints are malformed or unresolvable", () => {
-  const { worker, project_id, config } = setup();
-  const operation = { operation_type: "start_chat", project_id };
+it("resolves directory links when comparing project resource keys", () => {
+  const { worker, add, storage, project } = setup({ max_active_write_turns_per_project: 2 });
   const write = { sandbox: "workspace-write" };
-  for (const resource_keys_json of ["{", "null", '["one", 1]', '[" "]', JSON.stringify([config.state_db_path + "/child"])]) {
+  mkdirSync(join(project, "src"));
+  symlinkSync(join(project, "src"), join(project, "alias"), "junction");
+  const first = add("first", {}, write, ["src/worker.ts"]);
+  storage.replace_resource_locks_for_operation({ operation_id: "first", locks: worker.can_start_operation(first).locks });
+  expect(worker.can_start_operation(add("second", {}, write, ["alias/worker.ts"])).reason).toBe("resource_lock_conflict");
+});
+
+it("keeps resource scopes project-relative across worker directories, path aliases and lock recovery", () => {
+  const { worker, add, storage, project, project_id } = setup({ max_active_write_turns_per_project: 2 });
+  const write = { sandbox: "workspace-write" };
+  mkdirSync(join(project, "src"));
+  // src exists in the worker's checkout too. Its files must not define the operation's scope.
+  const first = add("first", {}, write, ["src/worker.ts"]);
+  const held = worker.can_start_operation(first).locks;
+  storage.replace_resource_locks_for_operation({ operation_id: "first", locks: held });
+  storage.update_operation_scheduling("first", { queue_status: "scheduled", queued_reason: null, updated_at: now_iso() });
+  writeFileSync(join(project, "src", "worker.ts"), "");
+  const aliases = [join(project, "src", "worker.ts"), "./src/worker.ts"];
+  if (process.platform === "win32") aliases.push(join("SRC", "WORKER.TS"));
+  for (const [index, alias] of aliases.entries()) {
+    const other = add("alias" + index, {}, write, [alias]);
+    expect(worker.can_start_operation(other).reason).toBe("resource_lock_conflict");
+  }
+  const same = add("same", {}, write, ["src/worker.ts"]);
+  // Earlier workers resolved relative keys against their own working directory.
+  storage.replace_resource_locks_for_operation({
+    operation_id: "first", locks: [{ ...held[0], lock_key: `resource:${project_id}:src/worker.ts:write` }],
+  });
+  expect(worker.can_start_operation(same).reason).toBe("resource_lock_conflict");
+  storage.release_resource_locks_for_operation("first");
+  expect(worker.can_start_operation(same).reason).toBe("resource_lock_conflict");
+  expect(worker.can_start_operation(add("other", {}, write, ["src/other.ts"])).allowed).toBe(true);
+});
+
+it.each(["Acme Corp", "Acme  Corp"])("keeps submitted absolute and relative scopes exclusive under %s", name => {
+  const { worker, submit, storage, project } = setup({ max_active_write_turns_per_project: 2 });
+  const cwd = join(project, name);
+  mkdirSync(join(cwd, "src"), { recursive: true });
+  const fields = { cwd, sandbox: "workspace-write" };
+  const first = submit("edit the implementation", { ...fields, resource_keys: ["src/p.ts"] });
+  const absolute = submit("audit the cache", { ...fields, resource_keys: [join(cwd, "src", "p.ts")] });
+  const disjoint = submit("update tests", { sandbox: "workspace-write", resource_keys: ["src/q.ts"] });
+  const decision = (id: string) => worker.can_start_operation(storage.get_operation(id)!);
+  const held = decision(first);
+  expect(held.allowed).toBe(true);
+  storage.replace_resource_locks_for_operation({ operation_id: first, locks: held.locks });
+  expect(decision(absolute).reason).toBe("resource_lock_conflict");
+  // Re-plan the persisted claim after lock expiry, even for a peer working from the project root.
+  storage.update_operation_scheduling(first, { queue_status: "scheduled", queued_reason: null, updated_at: now_iso() });
+  storage.release_resource_locks_for_operation(first);
+  expect(decision(absolute).reason).toBe("resource_lock_conflict");
+  expect(decision(disjoint).allowed).toBe(name === "Acme Corp");
+});
+
+it("retains the project lock when stored resource hints are malformed or unresolvable", () => {
+  const { worker, project_id, project, config } = setup();
+  const operation = { operation_type: "start_chat", project_id, cwd: project };
+  const write = { sandbox: "workspace-write" };
+  const malformed = ["{", "null", '["one", 1]', '[" "]', JSON.stringify([config.state_db_path + "/child"])];
+  if (process.platform === "win32") malformed.push('["C:relative"]', '["/rooted-without-drive"]');
+  for (const resource_keys_json of malformed) {
     expect(worker.locks_for_operation(operation, write, { resource_keys_json }))
       .toMatchObject([{ lock_key: `project:${project_id}:write` }]);
   }

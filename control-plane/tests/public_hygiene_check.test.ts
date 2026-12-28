@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { check_forbidden_paths, check_public_hygiene, main, tracked_files } from "../src/scripts/public_hygiene_check.js";
+import { remove_fixture } from "./service_fixture.js";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "mcp-hygiene-"));
-  onTestFinished(() => { rmSync(root, { recursive: true, force: true }); vi.restoreAllMocks(); });
+  onTestFinished(() => { vi.restoreAllMocks(); return remove_fixture(root); });
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" });
   git("init", "--quiet");
   const write = (path: string, value: string) => {

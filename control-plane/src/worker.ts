@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 import { hostname } from "node:os";
-import { join } from "node:path";
+import { join, parse, sep } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { worker_active_turns_snapshot } from "./active_work.js";
 import { future_iso, isObject, json_loads_dict, now_iso, optional_string, parse_iso, stored_resource_keys, type Payload } from "./common.js";
-import { path_key, ServerConfig } from "./config.js";
+import { clean_windows_path, is_absolute_path, path_key, ServerConfig } from "./config.js";
 import { redact_payload, redact_text } from "./diagnostics.js";
 import { CodexMcpError } from "./errors.js";
 import { operation_consumes_turn_slot, operation_is_write_turn, operation_thread_id, project_key } from "./lock_planner.js";
@@ -361,22 +361,18 @@ export class CentralWorker {
     const writing = locks.some(lock => lock.lock_key.endsWith(":write"));
     let activeWriters = 0;
     if (writing) {
-      // A turn can outlive its lock TTL or have been scheduled before its
-      // permissions were classified as writable. Recover its scope from the
-      // active receipt, not from an expired lock or the next request.
+      // Keep the original locks and re-plan from active receipts. A prior
+      // worker may have resolved relative keys against its own cwd, or lost
+      // its locks to expiry. Either way the operation still owns its scope.
       const owners = new Set(existing.filter(row => row.lock_key.endsWith(":write")).map(row => row.operation_id));
       for (const row of inProject) {
-        if (!owners.has(row.operation_id)) {
-          // Inherited submissions omit sandbox. A cross-config recovery
-          // worker may also have ignored the submitter's sandbox override.
-          const prior = operation_request_from_row(row);
-          const inherited = prior.sandbox == null || (row.worker_config_fingerprint != null
-            && row.worker_config_fingerprint !== row.submitter_config_fingerprint);
-          const planned = this.locks_for_operation(row, prior, row, inherited)
-            .filter(lock => lock.lock_key.endsWith(":write"));
-          if (!planned.length) continue;
-          existing.push(...planned);
-        }
+        const prior = operation_request_from_row(row);
+        const mayWrite = owners.has(row.operation_id) || prior.sandbox == null || (row.worker_config_fingerprint != null
+          && row.worker_config_fingerprint !== row.submitter_config_fingerprint);
+        const planned = this.locks_for_operation(row, prior, row, mayWrite)
+          .filter(lock => lock.lock_key.endsWith(":write"));
+        if (!planned.length) continue;
+        existing.push(...planned);
         activeWriters++; // One slot per operation, not per resource key.
       }
     }
@@ -411,7 +407,18 @@ export class CentralWorker {
     if (thread_id) keys.add(`thread:${thread_id}:active-turn`);
     if (operation_is_write_turn(operation, request, { inherit_permissions })) {
       const pi = request.runner === "pi_rpc";
-      const resources = pi ? [] : stored_resource_keys(scheduling.resource_keys_json).map(path_key);
+      // Submission collapses whitespace in stored resource keys. If that
+      // changes the cwd, absolute hints can no longer identify its files.
+      const cwd = operation.cwd;
+      const ambiguousCwd = cwd && cwd !== cwd.replace(/\s+/gu, " ");
+      const resources = pi || ambiguousCwd ? [] : stored_resource_keys(scheduling.resource_keys_json).map(value => {
+        const key = clean_windows_path(value);
+        // Drive-relative or drive-less rooted keys depend on ambient Windows
+        // state. Resolve ordinary relative names against the actual task cwd.
+        if (!key) return "";
+        if (parse(key).root) return is_absolute_path(key) ? path_key(key) : "";
+        return cwd && is_absolute_path(cwd) ? path_key(cwd + sep + key) : "";
+      });
       if (resources.length && resources.every(Boolean)) {
         for (const key of resources) keys.add(`resource:${project}:${key}:write`);
       } else {

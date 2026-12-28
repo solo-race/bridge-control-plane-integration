@@ -1,11 +1,11 @@
 import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
-import { isAbsolute } from "node:path";
 import { tmpdir } from "node:os";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { ZodError } from "zod";
+import { isAbsoluteHostPath } from "../runtime/fs-helpers.js";
 import { planeCommand } from "../cli/plane-path.js";
 import { PLANE_ROUTING_KEYS, type PlaneRouting } from "./steering-runtime.js";
 import { RepoReaderError } from "../runtime/errors.js";
@@ -250,7 +250,7 @@ function isMcpTimeout(error: unknown): boolean {
 }
 
 async function validateExecutable(executablePath: string) {
-  if (!isAbsolute(executablePath)) throw new Error("Executable path must be absolute.");
+  if (!isAbsoluteHostPath(executablePath)) throw new Error("Executable path must be absolute.");
   const resolved = await realpath(executablePath);
   const metadata = await stat(resolved);
   if (!metadata.isFile()) throw new Error("Executable path is not a file.");

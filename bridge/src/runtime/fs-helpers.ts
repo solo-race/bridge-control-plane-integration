@@ -1,5 +1,11 @@
 import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, isAbsolute, parse } from "node:path";
+
+// A Windows path rooted on the current drive is not a stable grant or
+// executable: the worker and the Bridge may start on different drives.
+export function isAbsoluteHostPath(path: string): boolean {
+  return isAbsolute(path) && (process.platform !== "win32" || parse(path).root.length > 1);
+}
 
 export async function atomicWriteJson(path: string, value: unknown): Promise<void> {
   await atomicWriteFile(path, Buffer.from(`${JSON.stringify(value, null, 2)}\n`, "utf8"));

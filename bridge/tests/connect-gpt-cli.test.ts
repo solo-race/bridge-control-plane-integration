@@ -758,6 +758,7 @@ describe("gpt-repo runner CLI", () => {
     const sandbox = await mkdtemp(join(tmpdir(), "connect-gpt-runner-cli-"));
     onTestFinished(() => rm(sandbox, { recursive: true, force: true }));
     const configPath = join(sandbox, "config.local.json");
+    // Use short directory names below to test the ID limit, not Windows path length.
     const longRepoId = "x".repeat(201);
     const repos = [
       { repo_id: "read-only", writes: { enabled: false } },
@@ -765,7 +766,7 @@ describe("gpt-repo runner CLI", () => {
       { repo_id: "denied-artifact", writes: { enabled: true, denied_globs: [".chatgpt/codex-runs/**/review-gate.json"] } },
       { repo_id: "writable", writes: { enabled: true } },
       { repo_id: longRepoId, writes: { enabled: true } }
-    ].map((repo) => ({ ...repo, display_name: repo.repo_id, root: join(sandbox, repo.repo_id) }));
+    ].map((repo, index) => ({ ...repo, display_name: repo.repo_id, root: join(sandbox, `repo-${index}`) }));
     await Promise.all(repos.map(({ root }) => mkdir(join(root, ".git"), { recursive: true })));
     const original = JSON.stringify({ repos });
     await writeFile(configPath, original);

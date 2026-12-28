@@ -20,6 +20,10 @@ node .\gpt-repo --help
 From another worktree, use `node C:\path\to\codex-workspace\gpt-repo` in
 place of `gpt-repo` in the examples below.
 
+Use fully qualified Windows paths for shared repository roots and executable
+settings, such as `C:\work\repo` or `\\host\share\repo`. A path like
+`\work\repo` depends on the current drive and is rejected.
+
 ## Local delegation
 
 Change to the target Git worktree. A nested directory selects its worktree

@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import {
   appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync,
-  rmSync, statSync, symlinkSync,
+  statSync, symlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { project_id_for_path } from "../src/config.js";
 import { CodexMcpError } from "../src/errors.js";
 import { current_worktree, local_config } from "../src/local_workspace.js";
+import { remove_fixture } from "./service_fixture.js";
 
 let home: string;
 let repo: string;
@@ -55,7 +56,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
-  rmSync(home, { recursive: true, force: true });
+  return remove_fixture(home);
 });
 
 describe("isolated local workspace", () => {

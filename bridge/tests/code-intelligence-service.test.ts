@@ -155,12 +155,12 @@ describe("CodeIntelligenceService", () => {
       limits: {},
       code_intelligence: {
         provider: "codebase_memory",
-        executable: "/usr/local/bin/codebase-memory-mcp"
+        executable: join(root, "codebase-memory-mcp")
       }
     });
     expect(registry.codeIntelligence).toMatchObject({
       provider: "codebase_memory",
-      executable: "/usr/local/bin/codebase-memory-mcp",
+      executable: join(root, "codebase-memory-mcp"),
       query_timeout_ms: 3_000,
       index_timeout_ms: 1_800_000
     });

@@ -1,4 +1,4 @@
-import { isAbsolute, resolve } from "node:path";
+import { resolve } from "node:path";
 import { ZodError } from "zod";
 import {
   hasControlCharacters,
@@ -10,7 +10,7 @@ import { readConfigDocument, resolveConfigPath } from "../config/store.js";
 import { runnerProjectIdIssue, runnerRepoIssue } from "../config/validation.js";
 import { RUNNER_LOCK_STALE_AFTER_MS } from "../delegation/runner-lock-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { hasFsErrorCode, isNotFoundError } from "../runtime/fs-helpers.js";
+import { hasFsErrorCode, isAbsoluteHostPath, isNotFoundError } from "../runtime/fs-helpers.js";
 import { RootRegistry } from "../services/root-registry.js";
 
 /** Mirrors the control-plane client default for one request/response exchange. */
@@ -215,7 +215,7 @@ function resolveExecutablePath(
   }
 
   for (const candidate of candidates) {
-    if (!isAbsolute(candidate)) {
+    if (!isAbsoluteHostPath(candidate)) {
       throw invalidConfiguration("control_plane.executable", "not_absolute");
     }
     if (hasControlCharacters(candidate)) {

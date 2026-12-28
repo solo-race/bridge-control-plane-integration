@@ -29,6 +29,7 @@ import {
   type FakeControlPlaneCall,
   type FakeControlPlaneOptions
 } from "./fixtures/fake-control-plane-executable.js";
+import { removeRepoFixture } from "./fixtures/repo-fixture.js";
 import {
   writeQueuedV3Run,
   writeV3Result,
@@ -52,7 +53,7 @@ afterEach(async () => {
     daemon.requestStop("requested");
     await result.catch(() => undefined);
   }
-  await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  await Promise.all(tempRoots.splice(0).map(removeRepoFixture));
 });
 
 describe("runner daemon consumer loop", () => {

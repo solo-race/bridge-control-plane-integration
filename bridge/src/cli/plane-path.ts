@@ -1,5 +1,6 @@
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isAbsoluteHostPath } from "../runtime/fs-helpers.js";
 
 const planeScripts = {
   "codex-control-plane-mcp": "server.js",
@@ -15,7 +16,7 @@ export function planeBinary(name: keyof typeof planeScripts, env: NodeJS.Process
   if (directory === undefined) {
     return fileURLToPath(new URL(`../../../control-plane/dist/${planeScripts[name]}`, import.meta.url));
   }
-  if (!isAbsolute(directory)) {
+  if (!isAbsoluteHostPath(directory)) {
     throw new Error("CODEX_WORKSPACE_PLANE_BIN must be an absolute directory.");
   }
   return join(directory, process.platform === "win32" ? `${name}.exe` : name);

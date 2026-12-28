@@ -48,7 +48,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       // Signal pipe loss first, but deliberately keep the actual owner alive.
       process.on("SIGTERM", () => {});
       setTimeout(() => process.exit(17), 500);
-      closeSync(1);
+      if (process.platform === "win32") process.stdout.end();
+      else closeSync(1);
       break;
     case "exit after finish":
       finish("delivered before exit");

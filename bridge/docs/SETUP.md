@@ -233,7 +233,7 @@ configured scheduled task (default `ChatCodexBridge`). It runs at the current
 user's logon with highest privileges. Only install it intentionally from a
 trusted location; it is not part of normal setup.
 
-Manual check on Windows with Node.js on PATH: run
+To reproduce the Windows CI check with Node.js on PATH, run
 `pwsh -NoProfile -File .\tests\windows-mcp-process.test.ps1`. It exercises
 start, status, stop and stale PID handling with temporary Node processes,
 without installing the scheduled task.

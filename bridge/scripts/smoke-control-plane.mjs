@@ -111,7 +111,7 @@ try {
   await verifyWorker(queued, environment);
   await verifyWorker([], { ...environment, CODEX_MCP_STATE_DB: join(dirname(db), "service.sqlite3") });
 } finally {
-  await rm(home, { recursive: true, force: true });
+  await rm(home, { recursive: true, force: true, maxRetries: windows ? 5 : 0 });
 }
 
 function rejectedByPolicy(error) {
@@ -169,7 +169,10 @@ async function verifyWorker(queued, environment) {
     if (windows) {
       // Windows signals stop the CLI alone, not its worker child.
       if (worker.exitCode === null && worker.signalCode === null) {
-        execFileSync("taskkill", ["/pid", String(worker.pid), "/t", "/f"], { stdio: "ignore" });
+        const taskkill = join(process.env.SystemRoot, "System32", "taskkill.exe");
+        execFileSync(taskkill, ["/pid", String(worker.pid), "/t", "/f"], {
+          stdio: "ignore", timeout: 10_000, windowsHide: true
+        });
       }
       await closed;
     } else {

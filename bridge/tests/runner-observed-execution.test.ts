@@ -24,12 +24,13 @@ import { PathSandbox } from "../src/services/path-sandbox.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { WritePolicy } from "../src/services/write-policy.js";
 import { createFakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
+import { removeRepoFixture } from "./fixtures/repo-fixture.js";
 import { productSelection } from "./fixtures/delegation-v3-fixtures.js";
 
 const dirs: string[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
-  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  await Promise.all(dirs.splice(0).map(removeRepoFixture));
 });
 
 async function setup(scenario: string, runner: "pi_rpc" | "codex_app_server" = "codex_app_server", criteria?: string[], enforce = false) {

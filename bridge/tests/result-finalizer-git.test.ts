@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -15,6 +15,7 @@ import { persistFinalizationDecision } from "../src/runner/git-evidence-finalize
 import { finalizeDelegationResult, mapResultInspection, type ResultFinalizationDecision } from "../src/runner/result-finalizer.js";
 import { GitService } from "../src/services/git-service.js";
 import { RootRegistry } from "../src/services/root-registry.js";
+import { removeRepoFixture } from "./fixtures/repo-fixture.js";
 import {
   runnerStatusBinding,
   writeQueuedV3Run,
@@ -26,7 +27,7 @@ const tempRoots: string[] = [];
 const SNAPSHOT_TIME = "2026-08-31T14:00:00.000Z";
 
 afterEach(async () => {
-  await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  await Promise.all(tempRoots.splice(0).map(removeRepoFixture));
 });
 
 describe("Delegation v3 Git evidence finalization", () => {

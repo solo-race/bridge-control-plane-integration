@@ -20,6 +20,15 @@ async function createSandbox(): Promise<string> {
 }
 
 describe("RootRegistry", () => {
+  test.runIf(process.platform === "win32")("rejects unified Windows roots that depend on the current drive", async ({ onTestFinished }) => {
+    vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", join(await createSandbox(), "remote.json"));
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    for (const root of ["/", "\\", "C:relative"]) {
+      await expect(RootRegistry.fromConfig({ repos: [{ repo_id: "one", display_name: "One", root }] }))
+        .rejects.toThrow("absolute repository roots");
+    }
+  });
+
   test.skipIf(process.platform === "win32")("rejects config links into or out of an exposed root", async () => {
     const root = await createSandbox();
     const outside = await createSandbox();

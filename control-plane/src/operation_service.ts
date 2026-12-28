@@ -429,7 +429,9 @@ export class OperationService extends OperationStatus {
       const detail = stopped ? "Worker stopped during the Pi turn; it was not retried."
         : timeout ? "Pi RPC timed out; the prompt was not retried." : message(error);
       const uncertain = dispatched && (stopped || timeout || error instanceof PiTransportError);
-      if (uncertain && !exit) {
+      // A protocol error is not proof of process exit either. A failed
+      // Windows tree kill can leave the executor running behind its launcher.
+      if (dispatched && !exit) {
         update(row => storage.hold_uncertain_operation(row, now_iso(), "pi_exit_unconfirmed", detail));
       } else finish(uncertain ? "unknown_after_app_server_exit" : "failed", detail);
       return;

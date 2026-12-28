@@ -40,6 +40,7 @@ import {
   type FakeControlPlaneCall,
   type FakeControlPlaneOptions
 } from "./fixtures/fake-control-plane-executable.js";
+import { removeRepoFixture } from "./fixtures/repo-fixture.js";
 import {
   writeQueuedV3Run,
   writeV3Result,
@@ -103,7 +104,7 @@ afterEach(async () => {
     await result.catch(() => undefined);
   }
   vi.restoreAllMocks();
-  await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  await Promise.all(tempRoots.splice(0).map(removeRepoFixture));
 });
 
 /**

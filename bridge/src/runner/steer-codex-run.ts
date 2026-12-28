@@ -1,4 +1,4 @@
-import { isAbsolute } from "node:path";
+import { isAbsoluteHostPath } from "../runtime/fs-helpers.js";
 import type { CodexSteerReceipt } from "../contracts/codex-steer.contract.js";
 import { CancelIntentStore } from "../delegation/cancel-intent-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
@@ -33,7 +33,7 @@ export async function steerCodexRun(
     throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "This repository is not enabled for steering through a configured Delegation runner.");
   }
   const controlPlane = runner.control_plane;
-  if (!controlPlane || !isAbsolute(controlPlane.executable)) {
+  if (!controlPlane || !isAbsoluteHostPath(controlPlane.executable)) {
     throw new RepoReaderError("RUNNER_CONFIG_INVALID", "Steering requires an absolute delegation_runner.control_plane.executable.",
       { diagnostics: { field: "control_plane.executable", reason: controlPlane ? "not_absolute" : "missing_control_plane" } });
   }

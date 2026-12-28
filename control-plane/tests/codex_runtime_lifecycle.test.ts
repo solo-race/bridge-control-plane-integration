@@ -4,9 +4,11 @@ import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { ServerConfig } from "../src/config.js";
 import { PROBE_AFTER_MS, PROBE_TIMEOUT_MS } from "../src/execution_observation.js";
+import * as runtime from "../src/runtime_process.js";
 import { ToolService } from "../src/tools.js";
 import { CentralWorker } from "../src/worker.js";
 import { service_fixture } from "./service_fixture.js";
+import { windows_stdout_eof } from "./windows_stdout_fixture.js";
 
 async function dispatch(message: string) {
   const { service: client, storage, config, project_id } = service_fixture({ execution_mode: "client" });
@@ -23,11 +25,16 @@ async function dispatch(message: string) {
   return { operation_id, storage, worker, status, task, app: owner.app_server!, client };
 }
 
-it.skipIf(process.platform === "win32")("holds claims on stdout EOF until the owned child actually exits", async () => {
+it("holds claims on stdout EOF until the owned child actually exits", async () => {
   const { app, worker, status, storage, operation_id } = await dispatch("hold");
   const child = app.process!;
   const exited = once(child, "exit");
-  await expect(app.request("drop stdout", {}, 2)).rejects.toThrow("stdout closed");
+  const disconnected = expect(app.request("drop stdout", {}, 2)).rejects.toThrow("stdout closed");
+  if (process.platform === "win32") {
+    await vi.waitFor(() => expect(storage.list_app_server_events().some(e => e.method === "drop stdout")).toBe(true));
+    await windows_stdout_eof(child);
+  }
+  await disconnected;
   expect(child.exitCode).toBeNull();
   expect(status()).toMatchObject({
     status: "running", phase: "recovery_pending", pollRecommended: true, slotState: { claimed: true },
@@ -48,6 +55,26 @@ it.skipIf(process.platform === "win32")("holds claims on stdout EOF until the ow
     executionObservation: { state: "unknown", currentStatus: null, reason: "app_server_disconnected",
       process: { state: "exited", exitCode: 17, signal: null } },
   });
+});
+
+it("does not release claims if only a batch launcher's exit could be verified", async () => {
+  const { app, status, storage, operation_id, worker } = await dispatch("hold");
+  const child = app.process!;
+  const forced = vi.spyOn(runtime, "force_stop_runtime").mockImplementationOnce(async () => false);
+  onTestFinished(() => { forced.mockRestore(); vi.useRealTimers(); });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  // Drive the deadline before processing the real fixture's exit event.
+  const stopping = app.stop();
+  vi.advanceTimersByTime(5000);
+  vi.useRealTimers();
+  await stopping;
+  expect(forced).toHaveBeenCalledWith(child);
+  worker.cleanup_terminal_locks();
+  expect(status()).toMatchObject({
+    status: "running", phase: "recovery_pending", slotState: { claimed: true },
+    executionObservation: { state: "unknown", reason: "app_server_disconnected" },
+  });
+  expect(storage.list_resource_locks({ operation_id }).length).toBeGreaterThan(0);
 });
 
 it.skipIf(process.platform === "win32")("settles an unbound start on confirmed exit and never replays it", async () => {

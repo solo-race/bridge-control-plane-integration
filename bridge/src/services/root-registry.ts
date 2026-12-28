@@ -1,6 +1,6 @@
 import { readFile, realpath } from "node:fs/promises";
-import { isAbsolute } from "node:path";
 import { z } from "zod";
+import { isAbsoluteHostPath } from "../runtime/fs-helpers.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { configExposureIssue } from "../config/store.js";
@@ -46,7 +46,7 @@ export class RootRegistry {
     for (const repo of parsed.repos) {
       // The unified CLI can run anywhere. A relative remote grant would bind
       // to a different repository every time the operator changed directory.
-      if (unified && !isAbsolute(repo.root)) {
+      if (unified && !isAbsoluteHostPath(repo.root)) {
         throw new RepoReaderError("VALIDATION_ERROR", "The unified Bridge config requires absolute repository roots.");
       }
       let root: string;

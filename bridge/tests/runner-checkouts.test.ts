@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { expect, test } from "vitest";
 import { independentCheckouts, resolveCheckouts } from "../src/runner/runner-admission.js";
 import { RootRegistry } from "../src/services/root-registry.js";
+import { removeRepoFixture } from "./fixtures/repo-fixture.js";
 
 test("only distinct, non-overlapping Git checkouts can share runner capacity", async () => {
   const dir = await mkdtemp(join(tmpdir(), "runner-checkouts-"));
@@ -33,6 +34,6 @@ test("only distinct, non-overlapping Git checkouts can share runner capacity", a
     expect(independentCheckouts(checkouts, "repo/nested", "repo")).toBe(false);
     expect(independentCheckouts(checkouts, "repo", "unverified")).toBe(false);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await removeRepoFixture(dir);
   }
 });

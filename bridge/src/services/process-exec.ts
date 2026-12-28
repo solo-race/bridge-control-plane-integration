@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { win32 } from "node:path";
 
 const TERMINATION_GRACE_MS = 250;
 const FORCE_SETTLE_GRACE_MS = 250;
@@ -49,6 +50,7 @@ export async function runProcessWithTail(input: {
     let forceTimer: NodeJS.Timeout | undefined;
     let forceSettleTimer: NodeJS.Timeout | undefined;
     let windowsKill: ReturnType<typeof killWindowsProcessTree>;
+    let parentExit: Pick<ProcessTailResult, "exit_code" | "signal"> | undefined;
 
     const finish = (result: Pick<ProcessTailResult, "exit_code" | "signal"> & {
       stderrSuffix?: string;
@@ -81,8 +83,18 @@ export async function runProcessWithTail(input: {
 
     const forceKill = () => {
       forced = true;
-      if (windows) windowsKill = killWindowsProcessTree(child);
-      else terminatePosixProcessGroup(child, "SIGKILL");
+      if (windows) {
+        try {
+          windowsKill = killWindowsProcessTree(child);
+        } catch (error) {
+          // spawn can also fail synchronously (e.g. E2BIG) in this timer.
+          stderr = append(stderr, Buffer.from("\ntaskkill: " + String(error)));
+          child.kill("SIGKILL");
+        }
+      } else {
+        signalPosixProcessGroup(child, "SIGKILL");
+      }
+      if (parentExit) return finish(parentExit);
       forceSettleTimer = setTimeout(() => {
         if (windowsKill) {
           // The helper did not finish in time. Still stop the direct child.
@@ -93,7 +105,7 @@ export async function runProcessWithTail(input: {
         child.stderr.destroy();
         child.unref();
         finish({ signal: "SIGKILL" });
-      }, windows ? WINDOWS_FORCE_SETTLE_GRACE_MS : FORCE_SETTLE_GRACE_MS);
+      }, windowsKill ? WINDOWS_FORCE_SETTLE_GRACE_MS : FORCE_SETTLE_GRACE_MS);
     };
 
     const terminate = (cause: "abort" | "timeout") => {
@@ -101,7 +113,7 @@ export async function runProcessWithTail(input: {
       termination = cause;
       // On Windows SIGTERM immediately removes the parent PID that taskkill /T needs.
       if (windows) return forceKill();
-      terminatePosixProcessGroup(child, "SIGTERM");
+      signalPosixProcessGroup(child, "SIGTERM");
       forceTimer = setTimeout(forceKill, TERMINATION_GRACE_MS);
     };
     const timeoutTimer = setTimeout(() => terminate("timeout"), input.timeout_ms);
@@ -114,17 +126,24 @@ export async function runProcessWithTail(input: {
     child.once("close", async (code, signal) => {
       // The parent may close while taskkill is still processing descendants.
       if (windowsKill) await windowsKill.done;
-      finish({
+      const result = {
         ...(typeof code === "number" ? { exit_code: code } : {}),
         ...(signal ? { signal } : forced ? { signal: "SIGKILL" } : {})
-      });
+      };
+      // A POSIX descendant can close both pipes and ignore SIGTERM. Keep
+      // the escalation timer alive until the whole process group is gone.
+      if (forceTimer && !forced && signalPosixProcessGroup(child, 0)) parentExit = result;
+      else finish(result);
     });
   });
 }
 
 function killWindowsProcessTree(child: ChildProcess): { helper: ChildProcess; done: Promise<void> } | undefined {
-  if (!child.pid) return;
-  const taskkill = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+  // A descendant can keep pipes open after the parent exits. Don't hand
+  // a potentially recycled PID to taskkill or resolve it via the host PATH.
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  const executable = win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
+  const taskkill = spawn(executable, ["/pid", String(child.pid), "/T", "/F"], {
     stdio: "ignore",
     windowsHide: true
   });
@@ -137,11 +156,11 @@ function killWindowsProcessTree(child: ChildProcess): { helper: ChildProcess; do
   return { helper: taskkill, done };
 }
 
-function terminatePosixProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
-  if (!child.pid) return;
+function signalPosixProcessGroup(child: ChildProcess, signal: NodeJS.Signals | 0): boolean {
+  if (!child.pid) return false;
   try {
-    process.kill(-child.pid, signal);
+    return process.kill(-child.pid, signal);
   } catch {
-    child.kill(signal);
+    return child.kill(signal);
   }
 }

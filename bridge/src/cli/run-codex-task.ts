@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import { isAbsolute, resolve } from "node:path";
+import { resolve } from "node:path";
+import { isAbsoluteHostPath } from "../runtime/fs-helpers.js";
 import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
 import { resolveRunnerStartup } from "../runner/runner-config.js";
 import { runSingleDelegation } from "../runner/single-run-entrypoint.js";
@@ -59,7 +60,7 @@ function parseArguments(argv: string[], cwd: string) {
   const { repoId, runId } = runIdentity(values);
 
   const executablePath = values.get("--control-plane");
-  if (executablePath !== undefined && !isAbsolute(executablePath)) {
+  if (executablePath !== undefined && !isAbsoluteHostPath(executablePath)) {
     throw new CliUsageError("Invalid value for --control-plane; an absolute path is required.");
   }
 

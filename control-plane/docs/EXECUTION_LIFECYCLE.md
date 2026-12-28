@@ -46,6 +46,11 @@ The owner watches the direct child, separately from pipe EOF and errors. A
 tool can exit normally or keep an inherited pipe open after its parent exits.
 Neither tool PID nor pipe lifetime identifies the executor. After a disconnect
 the owner retires the affected runtime; EOF alone does not confirm exit.
+For a Windows batch launcher the owner first closes stdin, then escalates
+to the system `taskkill /T /F` on the launcher's PID if it does not exit.
+If tree termination fails, the worker warns. Stopping just the launcher
+does not release outstanding run claims. Verify the remaining runtime
+independently before retrying.
 
 After about 60 seconds without an observation, the owner can issue one bounded
 probe per quiet turn at a time (10-second response window). Codex checks on a

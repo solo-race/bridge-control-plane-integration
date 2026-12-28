@@ -1,7 +1,7 @@
 import { realpath, stat } from "node:fs/promises";
-import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { ZodError, type ZodType } from "zod";
+import { isAbsoluteHostPath } from "../runtime/fs-helpers.js";
 import { sha256 } from "../runtime/sha256.js";
 import type { CodexSteerReceipt } from "../contracts/codex-steer.contract.js";
 import { AgentRunnerRunIdSchema, formatClientRequestId, type AgentRunnerMetadata } from "../delegation/artifact-contracts.js";
@@ -341,7 +341,7 @@ export function controlPlaneClientRequestId(repoId: string, runId: string): stri
 
 async function validateApprovedRoot(root: string): Promise<string> {
   try {
-    if (!isAbsolute(root)) throw new Error("Repository root must be absolute.");
+    if (!isAbsoluteHostPath(root)) throw new Error("Repository root must be absolute.");
     const canonical = await realpath(root);
     if (!(await stat(canonical)).isDirectory()) throw new Error("Repository root is not a directory.");
     return canonical;

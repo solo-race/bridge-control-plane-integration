@@ -60,15 +60,20 @@ text. Delivery is not review approval.
 
 ## Verify the checkout
 
-After setup, these Linux smoke tests exercise the built CLI in unregistered
-worktrees and the Bridge MCP client against a temporary control-plane worker.
-They use local Codex and Pi fixtures, not live models.
+After setup, CI checks the Bridge MCP client against a temporary control-plane
+worker on both Linux and Windows. On Linux it also exercises the built CLI in
+unregistered worktrees. Both checks use local Codex and Pi fixtures, not live models.
 
 ```bash
-(cd bridge && node scripts/smoke-workspace-cli.mjs && node --import tsx scripts/smoke-control-plane.mjs)
+cd bridge
+node --import tsx scripts/smoke-control-plane.mjs
+node scripts/smoke-workspace-cli.mjs  # Linux only
+cd ..
 ```
 
-Run the module checks from the workspace root:
+CI runs both modules' test suites on Linux and Windows. Run the checks
+below from the workspace root. On Windows use `--maxWorkers=2` for Bridge,
+as in CI, and see the [Windows process helper check](bridge/docs/SETUP.md#optional-windows-process-helpers).
 
 ```bash
 corepack pnpm --dir bridge run typecheck

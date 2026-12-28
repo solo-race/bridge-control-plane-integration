@@ -5,6 +5,7 @@ import { future_iso, type Payload } from "../src/common.js";
 import { ServerConfig } from "../src/config.js";
 import { PROBE_AFTER_MS, PROBE_TIMEOUT_MS } from "../src/execution_observation.js";
 import { operation_request_from_row } from "../src/operation_payloads.js";
+import * as runtime from "../src/runtime_process.js";
 import { ToolService } from "../src/tools.js";
 import { CentralWorker } from "../src/worker.js";
 import { fixture_executable, service_fixture } from "./service_fixture.js";
@@ -283,7 +284,7 @@ it.each(["ack only", "exit"])("does not infer Pi cancellation from %s when the b
 });
 
 it("keeps Pi leases through agent_end, resumes the same session across worker restarts and refuses lost state", async () => {
-  const { worker, client, storage, submit, run, status, connection, root, wait, touch, commands } = pi();
+  const { worker, client, storage, submit, run, status, connection, root, touch, commands } = pi();
   const selection = { provider: "fixture", model_id: "chosen", thinking_level: "high" };
   const options = { ...selection, timeout_seconds: 10800, resource_keys: ["sample.cjs"], client_request_id: "pi-1" };
   const first = submit("first", options);
@@ -296,7 +297,8 @@ it("keeps Pi leases through agent_end, resumes the same session across worker re
   const rpc = vi.spyOn(worker.service.pi_runner!, "run");
   worker.schedule_startable_operations();
   const dispatched = worker.service.operation_tasks.get(operationId)!.promise;
-  await wait("agent-ended");
+  // The fixture's filesystem marker may arrive before its stdout was read.
+  await vi.waitFor(() => expect(status(operationId).executionObservation.method).toBe("agent_end"), { timeout: 4000 });
   expect(rpc).toHaveBeenCalledWith(expect.objectContaining({ ...selection, timeout: 10800 }));
   expect(status(operationId)).toMatchObject({
     status: "running", nextRecommendedAction: "poll_operation_status", turnId: chatId,
@@ -334,11 +336,11 @@ it("keeps Pi leases through agent_end, resumes the same session across worker re
 });
 
 it("does not replay after loss of ownership and accepts the original Pi settlement exactly once", async () => {
-  const { worker, storage, submit, status, wait, touch, connection, commands } = pi();
+  const { worker, storage, submit, status, touch, connection, commands } = pi();
   const id = submit("first", { client_request_id: "lost-owner" }).operationId;
   worker.schedule_startable_operations();
   const dispatched = worker.service.operation_tasks.get(id)!.promise;
-  await wait("agent-ended");
+  await vi.waitFor(() => expect(status(id).executionObservation.method).toBe("agent_end"), { timeout: 4000 });
   const seen = status(id).executionObservation;
   expect(seen).toMatchObject({ state: "current", lastObservedAt: expect.any(String) });
   storage.update_operation(id, { lease_expires_at: future_iso(-10) });
@@ -383,17 +385,40 @@ it.skipIf(process.platform === "win32")("observes Pi SIGKILL before an inherited
   expect(commands().filter(row => row.message === "kill with inherited pipe")).toHaveLength(1);
 });
 
+it.each(["stop", "protocol error"])("retains the Pi claim after %s if only the launcher exited", async cause => {
+  const { worker, id, read, seen, touch, storage, done } = quiet_turn("first");
+  await seen({ method: "agent_end" });
+  const child = worker.service.pi_runner!["sessions"].get(id)!.child!;
+  const forced = vi.spyOn(runtime, "force_stop_runtime").mockImplementationOnce(async () => {
+    touch("finish-first");
+    return false;
+  });
+  onTestFinished(() => { forced.mockRestore(); touch("finish-first"); });
+  vi.spyOn(child, "kill").mockReturnValue(true); // The launcher survives the grace period.
+  if (cause === "stop") worker.service.operation_tasks.get(id)!.controller.abort();
+  else child.stdout.push(Buffer.from("invalid json\n"));
+  await vi.waitFor(() => expect(child.stdin.writableEnded).toBe(true));
+  await vi.advanceTimersByTimeAsync(2000);
+  await done;
+  expect(forced).toHaveBeenCalledWith(child);
+  worker.cleanup_terminal_locks();
+  expect(read()).toMatchObject({
+    status: "running", phase: "recovery_pending", slotState: { claimed: true },
+    executionObservation: { state: "unknown", reason: "pi_exit_unconfirmed" },
+  });
+  expect(storage.list_resource_locks({ operation_id: id })).toHaveLength(2);
+});
+
 it("retains Pi claims after stdout EOF until actual exit, including unacknowledged prompts", async () => {
   const { worker, status, submit, wait, touch, storage, run } = pi();
-  const close_stdout = windows_stdout_eof();
   const id = submit("close pipe").operationId;
   worker.schedule_startable_operations();
   const task = worker.service.operation_tasks.get(id)!.promise;
   try {
     await wait("pipe-closed");
-    if (close_stdout) {
+    if (process.platform === "win32") {
       await vi.waitFor(() => expect(status(id).executionObservation).toMatchObject({ method: "text_delta" }));
-      await close_stdout();
+      await windows_stdout_eof(worker.service.pi_runner!["sessions"].get(id)!.child!);
     }
     await vi.waitFor(() => expect(status(id)).toMatchObject({
       status: "running", phase: "recovery_pending", slotState: { claimed: true }, pollRecommended: true,

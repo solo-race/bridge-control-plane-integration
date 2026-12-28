@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import process from "node:process";
 import { URL } from "node:url";
 import { describe, expect, it } from "vitest";
-import { renderPlaneUnits } from "../scripts/plane.mjs";
+import { planeMain, renderPlaneUnits } from "../scripts/plane.mjs";
 
 describe("plane user units", () => {
   it("keeps worker and runner independent while sharing runtime configuration", () => {
@@ -34,6 +34,12 @@ describe("plane user units", () => {
     expect(runner).toContain("After=gpt-repo-plane-worker.service");
   });
 
+  it("rejects Windows-only paths even when rendering on Windows", () => {
+    const input = { root: "/repo", node: "/node", worker: "/worker", config: "/config", envFile: "/env", path: "/bin" };
+    expect(() => renderPlaneUnits({ ...input, root: "C:\\repo" })).toThrow("Invalid absolute service path");
+    expect(() => renderPlaneUnits({ ...input, envFile: "\\\\server\\share\\runtime.env" })).toThrow("Invalid absolute service path");
+  });
+
   it("pins the same config for the unified worker and runner after loading the service env file", () => {
     const units = renderPlaneUnits({
       root: "/opt/bridge", node: "/bin/node", worker: "/opt/control plane/dist/worker.js", unified: true,
@@ -57,6 +63,10 @@ describe("plane user units", () => {
       root: "/path\nbad", node: "/node", worker: "/worker", config: "/config", envFile: "/env", path: "/usr/bin"
     })).toThrow("newline");
   });
+});
+
+it.skipIf(process.platform === "linux")("rejects the service CLI on non-Linux hosts", () => {
+  expect(() => planeMain(["check-runtime"])).toThrow("Linux systemd");
 });
 
 it.skipIf(process.platform !== "linux")("installs against executable files and controls the user units in order", () => {

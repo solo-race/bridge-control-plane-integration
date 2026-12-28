@@ -1017,7 +1017,7 @@ describe("tool registry contracts", () => {
       limits: {},
       code_intelligence: {
         provider: "codebase_memory",
-        executable: "/usr/local/bin/codebase-memory-mcp"
+        executable: process.execPath
       }
     });
     expect(valid.success).toBe(true);
@@ -1033,7 +1033,7 @@ describe("tool registry contracts", () => {
       limits: {},
       code_intelligence: {
         provider: "codebase_memory",
-        executable: "/usr/local/bin/codebase-memory-mcp",
+        executable: process.execPath,
         args: ["--unsafe"]
       }
     }).success).toBe(false);

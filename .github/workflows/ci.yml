@@ -10,8 +10,18 @@ permissions:
 
 jobs:
   bridge:
-    name: Bridge / Node.js 24
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: Bridge / Node.js 24
+            workers: 3
+          - os: windows-latest
+            name: Bridge / Node.js 24 / Windows
+            workers: 2
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -19,16 +29,21 @@ jobs:
           node-version: "24"
       - run: corepack pnpm install --frozen-lockfile
       - name: Check production entry points and unused exports in both modules
+        if: runner.os == 'Linux'
         run: corepack pnpm run check:exports
       - run: corepack pnpm --dir bridge run typecheck
       - run: corepack pnpm --dir bridge run lint
-      - run: corepack pnpm --dir bridge test --maxWorkers=3 --testTimeout=30000
+      - run: corepack pnpm --dir bridge test --maxWorkers=${{ matrix.workers }} --testTimeout=30000
       - run: corepack pnpm --dir bridge run build
+      - name: Check Windows process helpers with disposable Node processes
+        if: runner.os == 'Windows'
+        run: pwsh -NoProfile -File bridge/tests/windows-mcp-process.test.ps1
       - run: corepack pnpm --dir control-plane run build
       - name: Check Bridge against the local control plane
         working-directory: bridge
         run: node --import tsx scripts/smoke-control-plane.mjs
       - name: Check the built CLI in unregistered Git worktrees
+        if: runner.os == 'Linux'
         working-directory: bridge
         run: node scripts/smoke-workspace-cli.mjs
 

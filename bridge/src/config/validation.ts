@@ -1,9 +1,9 @@
 import { realpath, stat } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import { AGENT_RUNNER_RUNS_DIR } from "../policies/delegation-control-artifacts.js";
 import { hasShipOperations } from "../policies/operations-defaults.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { isNotFoundError } from "../runtime/fs-helpers.js";
+import { isAbsoluteHostPath, isNotFoundError } from "../runtime/fs-helpers.js";
 import { isRecord } from "../runtime/is-record.js";
 import { codexRunPaths } from "../services/codex-run-paths.js";
 import { WritePolicy } from "../services/write-policy.js";
@@ -109,7 +109,7 @@ export async function validateConfigDocument(document: unknown, configPath: stri
 
   const seenRoots = new Map<string, string>();
   for (const [index, repo] of config.repos.entries()) {
-    if (!isAbsolute(repo.root)) {
+    if (!isAbsoluteHostPath(repo.root)) {
       issues.push({ code: "ROOT_NOT_ABSOLUTE", message: `Use an absolute root for repo_id "${repo.repo_id}".` });
       continue;
     }

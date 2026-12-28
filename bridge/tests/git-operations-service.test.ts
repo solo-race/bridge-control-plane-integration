@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -710,10 +710,31 @@ describe("GitOperationsService", () => {
     await expect(worktreePaths(fixture.root)).resolves.toEqual([]);
   });
 
+  test("discard refuses tracked files even after losing the index", async () => {
+    const { root, head } = await createRecoverFixture();
+    const service = createService(root);
+    const discard = (path: string) => service.recover({ discard_paths: [path], expected_head_sha: head });
+    await expect(discard(process.platform === "win32" ? "docs/A.md" : "docs/a.md"))
+      .rejects.toMatchObject({ code: "DISCARD_TRACKED_PATH_REJECTED" });
+    await rename(join(root, ".git", "index"), join(root, ".git", "saved-index"));
+    await expect(discard("docs/a.md")).rejects.toMatchObject({ code: "GIT_ERROR" });
+    await expect(readFile(join(root, "docs", "a.md"), "utf8")).resolves.toBe("A changed\n");
+  });
+
+  test("discard cannot follow a directory alias to a tracked file", async () => {
+    const { root, head } = await createRecoverFixture();
+    await symlink(join(root, "docs"), join(root, "alias"), "junction");
+    await expect(createService(root).recover({ discard_paths: ["alias/a.md"], expected_head_sha: head }))
+      .rejects.toMatchObject({ code: "SYMLINK_ESCAPE_REJECTED" });
+    await expect(readFile(join(root, "docs", "a.md"), "utf8")).resolves.toBe("A changed\n");
+  });
+
   test("discard cannot bypass cleanup policy for generated, cached, or dependency files", async () => {
     const fixture = await createRecoverFixture();
     const service = createService(fixture.root);
-    for (const dir of ["build", "out", ".cache", ".next", "test-results", "node_modules"]) {
+    const blocked = ["build", "out", ".cache", ".next", "test-results", "node_modules"];
+    if (process.platform === "win32") blocked.push("DiSt", "Playwright-Report");
+    for (const dir of blocked) {
       await mkdir(join(fixture.root, "nested", dir), { recursive: true });
       const path = `nested/${dir}/artifact.js`;
       await writeFile(join(fixture.root, path), "generated\n");
@@ -721,6 +742,20 @@ describe("GitOperationsService", () => {
         .rejects.toMatchObject({ code: "DISCARD_PATH_NOT_ALLOWED" });
       await expect(readFile(join(fixture.root, path), "utf8")).resolves.toBe("generated\n");
     }
+  });
+
+  test("discard rejects Git and delegation internals even with alternative casing", async () => {
+    const { root, head } = await createRecoverFixture();
+    const service = createService(root);
+    const run = ".chatgpt/codex-runs/test";
+    await mkdir(join(root, run), { recursive: true });
+    const file = run + "/Runner.Lock.json";
+    await writeFile(join(root, file), "sensitive");
+    await expect(service.recover({ discard_paths: [".GiT/config"], expected_head_sha: head, dry_run: true }))
+      .rejects.toMatchObject({ code: "GIT_OPERATION_UNSAFE_PATHSPEC" });
+    await expect(service.recover({ discard_paths: [file], expected_head_sha: head }))
+      .rejects.toMatchObject({ code: "INTERNAL_ARTIFACT_BLOCKED" });
+    await expect(readFile(join(root, file), "utf8")).resolves.toBe("sensitive");
   });
 
   test("actual recover cleans up allowed generated artifact", async () => {
@@ -761,9 +796,57 @@ describe("GitOperationsService", () => {
     await expect(worktreePaths(fixture.root)).resolves.toEqual([]);
   });
 
+  test.each([true, false])("rejects overlapping deletion targets before unstaging (dry_run: %s)", async dry_run => {
+    const { root, head } = await createRecoverFixture({ changedPath: "docs/a.md", cleanupArtifact: true });
+    const service = createService(root);
+    const dir = ".chatgpt/tool-tests";
+    const file = dir + "/recover.txt";
+    const alias = process.platform === "win32" ? dir + "/RECOVER.TXT" : dir + "/./recover.txt";
+    await git(root, ["add", "--", "docs/a.md"]);
+    for (const paths of [{ discard_paths: [file, alias] }, { cleanup_paths: [dir], discard_paths: [file] }]) {
+      await expect(service.recover({
+        ...paths, unstage_paths: ["docs/a.md"], expected_head_sha: head, dry_run
+      })).rejects.toMatchObject({ code: "GIT_OPERATION_UNSAFE_PATHSPEC" });
+      await expect(stagedPaths(root)).resolves.toEqual(["docs/a.md"]);
+      await expect(readFile(join(root, file), "utf8")).resolves.toBe("temporary\n");
+    }
+  });
+
+  test.each([true, false])("does not re-track a deletion target during recovery (dry_run: %s)", async dry_run => {
+    const { root, head } = await createRecoverFixture();
+    const service = new GitOperationsService(root, new OperationsPolicy({
+      enabled: true, git_stage_enabled: true, cleanup_enabled: true, cleanup_allowed_globs: ["docs/**"]
+    }));
+    await git(root, ["update-index", "--force-remove", "--", "docs/a.md", "docs/b.md"]);
+    const file = process.platform === "win32" ? "docs/A.md" : "docs/a.md";
+    for (const paths of [
+      { unstage_paths: ["docs/a.md"], discard_paths: [file] },
+      { unstage_paths: ["docs/"], discard_paths: [file] },
+      { unstage_paths: ["docs/a.md"], cleanup_paths: ["docs"] }
+    ]) {
+      await expect(service.recover({ ...paths, expected_head_sha: head, dry_run }))
+        .rejects.toMatchObject({ code: "GIT_OPERATION_UNSAFE_PATHSPEC" });
+      await expect(git(root, ["ls-files", "--", "docs"])).resolves.toBe("");
+      await expect(readFile(join(root, "docs/a.md"), "utf8")).resolves.toBe("A changed\n");
+    }
+  });
+
+  test("allows independent recovery targets with a common name prefix", async () => {
+    const { root, head } = await createRecoverFixture();
+    await git(root, ["add", "--", "docs/a.md"]);
+    await writeFile(join(root, "docs/a.md.bak"), "backup");
+    const result = await createService(root).recover({
+      unstage_paths: ["docs/a.md"], restore_paths: ["docs/a.md"],
+      discard_paths: ["docs/a.md.bak"], expected_head_sha: head
+    });
+    expect(result.clean_after).toBe(true);
+    await expect(readFile(join(root, "docs/a.md"), "utf8")).resolves.toBe("A\n");
+  });
+
   test("recover rejects duplicate paths across mutating phases before changing anything", async () => {
     const fixture = await createRecoverFixture({ changedPath: "docs/a.md", cleanupArtifact: true });
     const service = createService(fixture.root);
+    const duplicate = process.platform === "win32" ? ".chatgpt/tool-tests/RECOVER.TXT" : ".chatgpt/tool-tests/recover.txt";
     await writeFile(join(fixture.root, "docs", "b.md"), "B changed\n");
     await git(fixture.root, ["add", "--", "docs/b.md"]);
 
@@ -771,11 +854,11 @@ describe("GitOperationsService", () => {
       unstage_paths: ["docs/b.md"],
       restore_paths: ["docs/a.md"],
       cleanup_paths: [".chatgpt/tool-tests/recover.txt"],
-      discard_paths: [".chatgpt/tool-tests/recover.txt"],
+      discard_paths: [duplicate],
       expected_head_sha: fixture.head
     })).rejects.toMatchObject({
       code: "GIT_OPERATION_UNSAFE_PATHSPEC",
-      diagnostics: { failed_path: ".chatgpt/tool-tests/recover.txt" }
+      diagnostics: { failed_path: duplicate }
     });
 
     await expect(stagedPaths(fixture.root)).resolves.toEqual(["docs/b.md"]);

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { isAbsolute } from "node:path";
+import { isAbsoluteHostPath } from "../runtime/fs-helpers.js";
 import { isDirectCliEntry } from "../cli/entrypoint.js";
 import { resolveConfigPath } from "../config/store.js";
 import { hasControlCharacters } from "../config/schema.js";
@@ -107,7 +107,7 @@ function parseArguments(argv: string[]): Map<string, string> {
   }
 
   const controlPlaneExecutablePath = values.get("--control-plane");
-  if (controlPlaneExecutablePath !== undefined && !isAbsolute(controlPlaneExecutablePath)) {
+  if (controlPlaneExecutablePath !== undefined && !isAbsoluteHostPath(controlPlaneExecutablePath)) {
     throw new CliUsageError("Invalid value for --control-plane; an absolute path is required.");
   }
   return values;

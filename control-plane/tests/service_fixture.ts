@@ -14,6 +14,11 @@ export function fixture_executable(root: string, name: "pi_rpc" | "codex_app_ser
   return launcher;
 }
 
+// A Windows fixture can still have open Git files or a busy cwd just after exit.
+export function remove_fixture(root: string) {
+  return rm(root, { recursive: true, force: true, maxRetries: process.platform === "win32" ? 5 : 0 });
+}
+
 /** Isolate even optional history, logging inputs and runtime executables. */
 export function service_fixture(options: ConstructorParameters<typeof ServerConfig>[0] = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "plane-service-")));
@@ -33,8 +38,7 @@ export function service_fixture(options: ConstructorParameters<typeof ServerConf
   const service = new ToolService(config);
   onTestFinished(async () => {
     await service.close();
-    // A Windows fixture child can hold its cwd briefly after the .cmd launcher exits.
-    await rm(root, { recursive: true, force: true, maxRetries: process.platform === "win32" ? 5 : 0 });
+    await remove_fixture(root);
   });
   return { service, config, storage: service.storage, root, project, project_id: project_id_for_path(project) };
 }

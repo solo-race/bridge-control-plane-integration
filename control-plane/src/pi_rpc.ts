@@ -4,9 +4,9 @@ import { closeSync, mkdirSync, openSync, readSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { isObject, type Payload } from "./common.js";
-import { WINDOWS_CMD } from "./config.js";
 import { pi_action, type ObservedAction } from "./execution_evidence.js";
 import { PROBE_AFTER_MS, PROBE_TIMEOUT_MS, type ExecutionEvent } from "./execution_observation.js";
+import { force_stop_runtime, WINDOWS_CMD } from "./runtime_process.js";
 import { NO_SESSION_RESULT, has_output, nonblank } from "./session_result.js";
 
 class PiRpcError extends Error {}
@@ -167,7 +167,7 @@ class Session {
   constructor(readonly cwd: string) {}
   private output!: AsyncGenerator<Payload>;
   private closed!: Promise<void>;
-  private closing?: Promise<void>;
+  private closing?: Promise<boolean>;
   private request_id = 0;
   readonly lifetime = new AbortController();
   operation_id: string | null = null;
@@ -448,25 +448,27 @@ class Session {
     return { status: aborted ? "interrupted" : error ? "failed" : "completed", text, error: aborted ? null : error, settled, result_source };
   }
 
-  close(): Promise<void> {
+  close(): Promise<boolean> {
     this.lifetime.abort();
     return this.closing ??= this.reap();
   }
 
-  private async reap(): Promise<void> {
-    if (!this.child) return;
+  private async reap(): Promise<boolean> {
+    if (!this.child) return true;
     const child = this.child;
     child.stdin.end();
     child.stdout.resume();
     // EOF lets Pi dispose native tools. Escalate only for a stuck child.
-    const term = setTimeout(() => child.kill(), 1000);
+    const term = child.spawnfile === WINDOWS_CMD ? undefined : setTimeout(() => child.kill(), 1000);
+    let killing: Promise<boolean> | undefined;
     const kill = setTimeout(() => {
-      child.kill("SIGKILL");
+      killing = force_stop_runtime(child);
       child.stdout.destroy();
       child.stdin.destroy();
     }, 2000);
     try {
       await this.closed;
+      return killing ?? true;
     } finally {
       clearTimeout(term);
       clearTimeout(kill);
@@ -584,9 +586,9 @@ export class PiRpcRunner {
       if (keep) session.operation_id = null;
       else {
         if (this.sessions.get(session_id) === session) this.sessions.delete(session_id);
-        await session.close();
+        const confirmed = await session.close();
         const child = session.child;
-        if (child && (child.exitCode != null || child.signalCode != null)) {
+        if (confirmed && child && (child.exitCode != null || child.signalCode != null)) {
           options.on_observation?.({ kind: "exit", reason: "pi_exited", exitCode: child.exitCode, signal: child.signalCode });
         }
       }

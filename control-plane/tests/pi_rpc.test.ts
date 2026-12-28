@@ -1,9 +1,9 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PiRpcRunner, type PiRunOptions } from "../src/pi_rpc.js";
+import { fixture_executable, remove_fixture } from "./service_fixture.js";
 import { windows_stdout_eof } from "./windows_stdout_fixture.js";
 
 let runner: PiRpcRunner, root: string, cwd: string;
@@ -13,17 +13,12 @@ beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "pi rpc ")));
   cwd = join(root, "Project");
   mkdirSync(cwd);
-  let executable = fileURLToPath(new URL("./fixtures/pi_rpc.ts", import.meta.url));
-  if (process.platform === "win32") {
-    writeFileSync(join(root, "pi.cmd"), `@echo off\n"${process.execPath}" "${executable}" %*\n`);
-    executable = join(root, "pi.cmd");
-  }
-  runner = new PiRpcRunner(executable, root, { capacity: 1 });
+  runner = new PiRpcRunner(fixture_executable(root, "pi_rpc"), root, { capacity: 1 });
   vi.clearAllMocks();
 });
 afterEach(async () => {
   await runner.close();
-  rmSync(root, { recursive: true, force: true });
+  await remove_fixture(root);
 });
 function run(message: string, options: Partial<PiRunOptions> = {}) {
   return runner.run({
@@ -98,10 +93,9 @@ it("does not release the slot on agent_end until settlement", async () => {
 });
 
 it("keeps a settlement delivered just before EOF but never sends another prompt on the disconnected session", async () => {
-  const close_stdout = windows_stdout_eof();
   await expect(run("exit after settlement")).resolves.toMatchObject({ status: "completed", settled: true });
   await wait("idle-pipe-closed");
-  await close_stdout?.();
+  if (process.platform === "win32") await windows_stdout_eof(runner["sessions"].get("s")!.child!);
   await expect(run("follow-up", { resume: true })).resolves.toMatchObject({
     status: "completed", text: expect.stringMatching(/:exit after settlement\|follow-up$/),
   });
@@ -167,6 +161,23 @@ it("bounds JSONL, accepts long complete results and reaps a timed-out process", 
   await expect(run("oversized")).rejects.toThrow("invalid or oversized");
   expect(contents("launches")).toHaveLength(3);
 });
+
+it("reaps the Pi process, not just its launcher, when setup cannot consume EOF", async () => {
+  touch("hold-setup");
+  const controller = new AbortController();
+  const active = run("no prompt", { signal: controller.signal });
+  try {
+    await wait("setup-sent");
+    const pid = Number(contents("launches")[0]);
+    expect(process.kill(pid, 0)).toBe(true);
+    controller.abort();
+    await expect(active).rejects.toMatchObject({ name: "AbortError" });
+    expect(() => process.kill(pid, 0)).toThrow();
+  } finally {
+    touch("release-setup");
+    controller.abort();
+  }
+}, 10_000);
 
 it("runs a fixture with a 30-day timeout instead of overflowing Node's timer", async () => {
   await expect(run("long deadline", { timeout: 2_592_000 })).resolves.toMatchObject({ status: "completed" });

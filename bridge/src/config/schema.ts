@@ -1,7 +1,7 @@
+import { isAbsoluteHostPath } from "../runtime/fs-helpers.js";
 import { isRecord } from "../runtime/is-record.js";
 import { z } from "zod";
 import { ControlPlaneRunnerSchema } from "../runner/control-plane-contracts.js";
-import { isAbsolute } from "node:path";
 import { DEFAULT_OPERATIONS_POLICY, hasShipOperations, SHIP_VALIDATION_TEST_PATH_GLOBS } from "../policies/operations-defaults.js";
 import { DEFAULT_WRITE_POLICY } from "../policies/write-defaults.js";
 
@@ -14,7 +14,7 @@ export function hasControlCharacters(value: string): boolean {
 
 export const CodeIntelligenceConfigSchema = z.object({
   provider: z.literal("codebase_memory"),
-  executable: z.string().min(1).refine(isAbsolute, "code_intelligence.executable must be an absolute path"),
+  executable: z.string().min(1).refine(isAbsoluteHostPath, "code_intelligence.executable must be an absolute path"),
   query_timeout_ms: PositiveIntSchema.max(60_000).default(3_000),
   index_timeout_ms: PositiveIntSchema.max(3_600_000).default(1_800_000)
 }).strict();

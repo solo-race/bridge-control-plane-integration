@@ -44,6 +44,16 @@ describe("unified CLI", () => {
     expect(planeBinary("codex-control-plane-mcp", env)).toBe(native("codex-control-plane-mcp"));
   });
 
+  test("does not bind a Windows executable to the caller's current drive", () => {
+    const binary = (path: string) => planeBinary("codex-control-plane-mcp", { CODEX_WORKSPACE_PLANE_BIN: path });
+    if (process.platform === "win32") {
+      for (const path of ["/tools", "\\tools", "C:tools"]) expect(() => binary(path)).toThrow("absolute");
+      expect(binary("\\\\host\\share\\tools")).toBe("\\\\host\\share\\tools\\codex-control-plane-mcp.exe");
+    } else {
+      expect(binary("/tools")).toBe("/tools/codex-control-plane-mcp");
+    }
+  });
+
   test("preserves hooks options and only selects named Bridge and control-plane actions", () => {
     expect(directPlaneAction(["plane", "hooks", "install", "--config", "hooks.toml"], {})).toMatchObject({
       executable: process.execPath,
