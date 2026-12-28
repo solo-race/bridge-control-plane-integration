@@ -88,7 +88,7 @@ export class ServerConfig {
   max_image_input_items = 10;
   max_image_input_bytes = 20_000_000;
   turn_stall_timeout_seconds = 900;
-  stalled_turn_action = "diagnose_only";
+  stalled_turn_action = "diagnose_only"; // v1 diagnostic echo, never execution authority
   execution_mode = "inline";
   max_active_turns_global = 4;
   max_active_turns_per_project = 3;
@@ -180,6 +180,9 @@ export class ServerConfig {
       env.CODEX_MCP_STALLED_TURN_ACTION || payload.stalled_turn_action || config.stalled_turn_action,
       ["diagnose_only", "interrupt"], "stalled turn action",
     );
+    if (config.stalled_turn_action === "interrupt") {
+      process.emitWarning("Stalled turns are diagnose_only. Remove the legacy interrupt setting; no automatic interrupt will be sent.");
+    }
     config.execution_mode = choice(
       String(env.CODEX_MCP_EXECUTION_MODE || payload.execution_mode || config.execution_mode).toLowerCase(),
       ["inline", "client", "worker", "observe"], "execution mode",

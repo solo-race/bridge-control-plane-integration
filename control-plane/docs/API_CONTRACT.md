@@ -12,6 +12,10 @@ verify:
   discovery
 - required stable tools are present in `version.stableTools`
 
+For compatibility with v1 startup clients, `configHints.startAppServerForReadTools`
+remains `false`: passive reads do not start an app-server. This is not a
+configurable option. Use tool annotations to identify passive reads.
+
 Agents do not need a separate client guide to discover the basic workflow.
 `tools/list` returns `codexMcpGuide`, `toolGroups`,
 `recommendedStartupTool`, and `recommendedPrimaryWriteTool` next to the normal
@@ -714,22 +718,22 @@ for an explicit goal sync check or a repair flow.
 MCP reports stalled turns in `codex_health_summary.stallSupervisor` without
 calling app-server:
 
-- `mode`: `diagnose_only` or `interrupt`
+- `mode`: `diagnose_only` (default) or the deprecated `interrupt` setting
 - `timeoutSeconds`: configured inactivity threshold
 - `stalledTurnCount`
 - `stalledTurns`
 - `automaticInterruptEnabled`
 - `nextRecommendedAction`
 
-Public defaults are conservative:
-
-- `CODEX_MCP_TURN_STALL_TIMEOUT_SECONDS=900`
-- `CODEX_MCP_STALLED_TURN_ACTION=diagnose_only`
-
-The snapshot excludes currently observed turns and pending interactions. It
-reports `automaticInterruptEnabled=false` even if the configured mode is
-`interrupt`. The diagnostic threshold is not a runtime deadline. Collect
-diagnostics and preview repairs with `dry_run=true` before intervening.
+The threshold defaults to `CODEX_MCP_TURN_STALL_TIMEOUT_SECONDS=900`. The
+snapshot excludes currently observed turns and pending interactions.
+`automaticInterruptEnabled` is always false. For older configurations,
+`CODEX_MCP_STALLED_TURN_ACTION=interrupt` and its JSON equivalent produce a
+startup warning. Both `mode` and `configHints.stalledTurnAction` echo the
+configured value for v1 clients; neither requests an interrupt.
+The diagnostic threshold is not a runtime
+deadline. Collect diagnostics and preview repairs with `dry_run=true` before
+intervening.
 
 ## Session results
 
@@ -1124,6 +1128,10 @@ history data before legacy `_kb_history`. Fresh threads can therefore return
 `source="tracked_turn"`, `source="hook_history"`, or
 `source="tracked_turn+hook_history"` instead of `CODEX_THREAD_NOT_FOUND` while
 the catalog catches up.
+
+For `codex_get_chat`, select a range and inspect `pagination.range_used`,
+`has_more_before` and `has_more_after`. This range response does not have
+list cursors. List and search endpoints still return their own `next_cursor`.
 
 ## Version block
 

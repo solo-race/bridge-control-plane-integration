@@ -140,7 +140,7 @@ describe("configuration", () => {
     const env = {
       CODEX_ALLOWED_ROOTS: "one; ;two;", CODEX_MCP_DEFAULT_MODEL: "override", CODEX_MCP_DEFAULT_APPROVAL_POLICY: "untrusted",
       CODEX_MCP_DEFAULT_SANDBOX: "workspace-write", CODEX_MCP_DEFAULT_SANDBOX_POLICY: "readOnly",
-      CODEX_MCP_EXECUTION_MODE: " WORKER ", CODEX_MCP_STALLED_TURN_ACTION: "interrupt",
+      CODEX_MCP_EXECUTION_MODE: " WORKER ", CODEX_MCP_STALLED_TURN_ACTION: "diagnose_only",
       CODEX_MCP_MAX_IMAGE_INPUT_ITEMS: "6", CODEX_MCP_TAIL_MAX_MESSAGES: "12",
       DEEPSEEK_SUMMARY_ENABLED: "", DEEPSEEK_MAX_SUMMARY_TOKENS: "-10", CODEX_MCP_TURN_STALL_TIMEOUT_SECONDS: "NaN",
       CODEX_MCP_HOOK_HISTORY_ENABLED: "0", ROLLING_SUMMARY_ENABLED: " YES ", CODEX_MCP_MAX_ACTIVE_TURNS_GLOBAL: "2.5",
@@ -155,10 +155,22 @@ describe("configuration", () => {
       deepseek_max_summary_tokens: 2000, hook_history_enabled: false, hook_history_max_text_chars: 20_000,
       max_image_input_items: 6, max_active_turns_per_project: 7, max_active_turns_global: 4, default_tail_max_messages: 12,
       rolling_summary_enabled: true, execution_mode: "worker",
-      stalled_turn_action: "interrupt", turn_stall_timeout_seconds: 900, pi_binary_path: join(home, "pi"),
+      stalled_turn_action: "diagnose_only", turn_stall_timeout_seconds: 900, pi_binary_path: join(home, "pi"),
     });
     vi.stubEnv("CODEX_MCP_PERMISSION_MODE", "inherit");
     expect(ServerConfig.load().inherit_permissions).toBe(true);
+  });
+
+  it("warns rather than suggesting that legacy stall interruption is enabled", () => {
+    const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+    try {
+      runtime({ stalled_turn_action: "interrupt" });
+      expect(ServerConfig.load().stalled_turn_action).toBe("interrupt");
+      expect(warning).toHaveBeenCalledWith(expect.stringContaining("diagnose_only"));
+      vi.stubEnv("CODEX_MCP_STALLED_TURN_ACTION", "diagnose_only");
+      expect(ServerConfig.load().stalled_turn_action).toBe("diagnose_only");
+      expect(warning).toHaveBeenCalledTimes(1);
+    } finally { warning.mockRestore(); }
   });
 
   it.each([

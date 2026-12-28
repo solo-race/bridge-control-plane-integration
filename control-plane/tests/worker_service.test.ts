@@ -134,6 +134,23 @@ it("bounds command results by Unicode character count and redacts raw paths and 
   expect(JSON.stringify(status)).not.toContain("/secret");
 });
 
+it("summarizes raw request objects and serialized requests inside stored worker results", async () => {
+  const { service, storage } = service_fixture({ execution_mode: "client" });
+  const { commandId } = service.enqueue_worker_command("codex_get_runtime_capabilities", {});
+  const raw = { message: "private prompt", input_items: [{ url: "private image" }] };
+  const details = { requestPayload: raw, request_json: raw, requestJson: raw };
+  const result = { events: [{ details }, { details: { request_json: JSON.stringify(raw) } }] };
+  storage.run("UPDATE codex_worker_commands SET status = 'completed', result_json = ? WHERE command_id = ?",
+    [JSON.stringify(result), commandId]);
+  const status = await service.call("codex_get_worker_command_status", { command_id: commandId });
+  const summary = { messageSummary: { chars: 14 }, inputItemState: { count: 1 } };
+  expect(status.result.events[0].details).toMatchObject({
+    requestPayloadSummary: summary, request_jsonSummary: summary, requestJsonSummary: summary,
+  });
+  expect(status.result.events[1].details.request_jsonSummary.chars).toBe(JSON.stringify(raw).length);
+  expect(JSON.stringify(status)).not.toContain("private");
+});
+
 it("makes timed out and unparseable commands unambiguous, and rejects bad lookups", async () => {
   const { storage, service } = service_fixture({ execution_mode: "client" });
   const { commandId: command_id } = service.enqueue_worker_command("codex_restart_app_server", {});

@@ -2,7 +2,8 @@ import { isObject, parse_iso, sha256, type Payload } from "./common.js";
 
 const REF_KEYS = ["operationId", "operation_id", "workflowId", "workflow_id", "threadId", "thread_id", "turnId", "turn_id"];
 const PUBLIC_CONTEXT_KEYS = [...REF_KEYS, "actionId", "action_id"];
-// Nested runtime and worker payloads also cross this redaction boundary.
+// Stored command results can include raw request objects or serialized requests
+// under arbitrary nested keys (worker_service.ts: bounded_worker_command_result).
 const REQUEST_KEYS = ["request", "requestPayload", "request_json", "requestJson"];
 const TEXT_KEYS = ["instructions", "prompt", "message", "title"];
 
@@ -61,12 +62,13 @@ function replace_raw_requests(payload: unknown): void {
   if (!isObject(payload)) return;
   const publicContext = PUBLIC_CONTEXT_KEYS.some(k => Object.hasOwn(payload, k));
   for (const [key, value] of Object.entries(payload)) {
-    if (REQUEST_KEYS.includes(key) && isObject(value)) {
+    const request = REQUEST_KEYS.includes(key);
+    if (request && isObject(value)) {
       payload[key + "Summary"] = request_summary(value);
       delete payload[key];
     } else if ((key === "reviewTarget" || key === "target") && isObject(value)) {
       payload[key] = target_summary(value);
-    } else if (publicContext && TEXT_KEYS.includes(key) && typeof value === "string") {
+    } else if (typeof value === "string" && (request || (publicContext && TEXT_KEYS.includes(key)))) {
       payload[key + "Summary"] = text_summary(value);
       delete payload[key];
     } else replace_raw_requests(value);

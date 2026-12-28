@@ -35,16 +35,8 @@ function interrupt(run: LiveRun, operation_id: string) {
 }
 
 export async function run_parallel_stress_scenario(run: LiveRun): Promise<Payload> {
-  run.start("parallel stress scenario");
-  const queue = await run.tool("codex_get_queue_status", {}, 10);
-  const result: Payload = { initialQueue: queue, initialConcurrency: await run.tool("codex_get_concurrency_status", {}, 10) };
-  const initialSlots = active_slots(queue);
-  if (initialSlots !== 0) {
-    const reason = initialSlots === null ? "unknown active slots" : "active work present";
-    run.finding("codex_get_queue_status", "parallel stress safety gate", "no active test/work slots before starting stress",
-      reason, evidence(queue.result?.queueSummary ?? {}), "S1");
-    return run.finish(result, { ok: false, reason }, "Parallel Stress", 30_000);
-  }
+  const { result, ready } = await run.start_idle_scenario("Parallel Stress");
+  if (!ready) return result;
 
   const ids = await run.project_ids();
   result.resolvedSandboxProjectIds = ids;

@@ -782,7 +782,7 @@ idempotency, признак passive read и `mayStartTurn`. Если клиен�
 - `CODEX_MCP_MAX_IMAGE_INPUT_ITEMS`: максимум image attachments на `codex_submit_task`. По умолчанию `10`.
 - `CODEX_MCP_MAX_IMAGE_INPUT_BYTES`: максимум bytes для одного local image input. По умолчанию `20000000`.
 - `CODEX_MCP_TURN_STALL_TIMEOUT_SECONDS`: порог неактивности для stalled-turn отчетов. По умолчанию `900`.
-- `CODEX_MCP_STALLED_TURN_ACTION`: режим для диагностики (по умолчанию `diagnose_only`); `interrupt` не включает автоматическое прерывание.
+- Зависшие ходы только диагностируются. Удалите устаревшую настройку `CODEX_MCP_STALLED_TURN_ACTION=interrupt`: при запуске выводится предупреждение, автоматического прерывания нет.
 - `CODEX_MCP_APPROVAL_RESPONSE_TIMEOUT_SECONDS`: timeout pending interactions.
 - `CODEX_MCP_INSTRUCTIONS_FILE`: опциональный UTF-8 текстовый файл, который
   возвращается MCP-клиентам как `instructions` в ответе `initialize`. По умолчанию

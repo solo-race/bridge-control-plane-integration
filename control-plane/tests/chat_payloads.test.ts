@@ -29,7 +29,7 @@ test("legacy summary cache keys retain sub-millisecond precision and Unicode bud
 
 test("all six range modes expose pagination only at actual boundaries", () => {
   expect(select_messages(messages, {})).toEqual([messages, {
-    range_used: { mode: "last_messages", limit: 50 }, has_more_before: false, has_more_after: false, next_cursor: null, prev_cursor: null,
+    range_used: { mode: "last_messages", limit: 50 }, has_more_before: false, has_more_after: false,
   }]);
   expect(select_messages(messages, { mode: "all" })[0]).toEqual(messages);
   expect(select_messages(messages, { limit: 1 })[0]).toEqual(messages.slice(-1));

@@ -68,7 +68,7 @@ export class DiagnosticReads extends DiagnosticEvidence {
       defaultModel: config.default_model,
       defaultApprovalPolicy: config.inherit_permissions ? null : config.default_approval_policy,
       defaultSandboxPolicy: config.inherit_permissions ? null : config.default_sandbox_policy,
-      startAppServerForReadTools: false, // Passive reads do not start the app server.
+      startAppServerForReadTools: false, // Retain the v1 passive-read hint for clients, not as a setting.
     };
   }
 
@@ -129,6 +129,7 @@ export class DiagnosticReads extends DiagnosticEvidence {
       this.collect_snapshot(args, true, 50, staleAfterMinutes);
     const { operationId, workflowId, threadId, turnId } = context;
     const activeTurns = this.active_turns_snapshot(app);
+    const stallSupervisor = this.stall_supervisor_snapshot(activeTurns, pending);
     const recentErrors = (args.include_recent_errors ?? true) ? recent_error_events(events).slice(0, max_errors) : [];
     const historical = scoped ? [] : storage.list_workflows({ limit: 50 }).filter(row => this.scope.workflow(row));
     const recommendations = recommended_actions_from_checks(checks);
@@ -157,7 +158,7 @@ export class DiagnosticReads extends DiagnosticEvidence {
         pendingRequests: app.pendingRequests ?? 0, activeTurns, pendingInteractions: pending, activeTurnCount: activeTurns.length,
         pendingInteractionCount: pending.length, staleActiveRecordsExcluded: app.staleActiveRecordsExcluded ?? 0,
       },
-      stallSupervisor: this.stall_supervisor_snapshot(activeTurns, pending),
+      stallSupervisor,
       historicalDebt: {
         staleOperationCount: stale.length, prematureTerminalOperationCount: premature.length,
         orphanedWorkflowCount: historical.filter(row => row.phase === "orphaned_after_app_server_exit").length,
@@ -173,7 +174,7 @@ export class DiagnosticReads extends DiagnosticEvidence {
       ...hook_fields(hook),
       runtimeCapabilities: runtime_health_subset(runtime_capabilities_cache, { cache_age_seconds: age }),
       configHints: {
-        ...this.defaults(), turnStallTimeoutSeconds: config.turn_stall_timeout_seconds, stalledTurnAction: config.stalled_turn_action,
+        ...this.defaults(), turnStallTimeoutSeconds: stallSupervisor.timeoutSeconds, stalledTurnAction: stallSupervisor.mode,
       },
       recommendedActions: unique_strings(recommendations), nextRecommendedAction,
       recommendedPollAfterSeconds: pollRecommended ? 15 : 0, pollRecommended,

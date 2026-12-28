@@ -177,6 +177,19 @@ export class LiveRun {
     });
   }
 
+  async start_idle_scenario(title: "Durable Matrix" | "Parallel Stress") {
+    const scenario = title.toLowerCase();
+    this.start(scenario + " scenario");
+    const queue = await this.tool("codex_get_queue_status", {}, 10);
+    const result: Payload = { initialQueue: queue, initialConcurrency: await this.tool("codex_get_concurrency_status", {}, 10) };
+    const slots = active_slots(queue);
+    if (slots === 0) return { result, ready: true };
+    const reason = slots === null ? "unknown active slots" : "active work present";
+    this.finding("codex_get_queue_status", scenario + " safety gate", "no active turn slots before starting " + scenario,
+      reason, evidence(queue.result?.queueSummary ?? {}), "S1");
+    return { result: this.finish(result, { ok: false, reason }, title, 30_000), ready: false };
+  }
+
   list_projects_args(): Payload {
     return { compact: true, refresh: true, roots: this.sandboxes, limit: 50 };
   }

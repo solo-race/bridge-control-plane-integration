@@ -57,6 +57,7 @@ it.each(["diagnose_only", "interrupt"])("reports stalls without interrupting or 
     status: "pending", params_json: "{}", created_at: old, expires_at: future_iso(15), process_generation: 1,
   });
   expect(diagnostics.codex_health_summary({})).toMatchObject({
+    configHints: { stalledTurnAction: mode },
     stallSupervisor: {
       mode, timeoutSeconds: 900, automaticInterruptEnabled: false, stalledTurnCount: 1,
       stalledTurns: [{ turnId: "other" }], nextRecommendedAction: "inspect_diagnostics",

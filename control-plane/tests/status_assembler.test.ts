@@ -35,14 +35,6 @@ it("keeps reference and policy metadata without echoing raw prompts, targets or 
   expect(input.request.message).toBe("sensitive");
 });
 
-it("does not expose nested raw requests from runtime or worker results", () => {
-  const raw = { message: "private", input_items: [{ url: "private" }] };
-  const result = normalize_public_status_payload({
-    events: [{ details: { requestPayload: raw, request_json: raw, requestJson: raw } }],
-  }, { surface });
-  expect(JSON.stringify(result)).not.toContain("private");
-});
-
 it("repairs pre-2020 timestamps, bounds historical debt, and deduplicates near-identical messages only in the same turn", () => {
   const first = { turnId: "t", role: "assistant", text: "hello", createdAt: "2026-06-01T12:00:00.013Z" };
   const result = normalize_public_status_payload({

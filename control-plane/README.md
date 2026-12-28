@@ -793,7 +793,7 @@ Common variables:
 - `CODEX_MCP_MAX_IMAGE_INPUT_ITEMS`: max image attachments per `codex_submit_task`. Defaults to `10`.
 - `CODEX_MCP_MAX_IMAGE_INPUT_BYTES`: max bytes for one local image input. Defaults to `20000000`.
 - `CODEX_MCP_TURN_STALL_TIMEOUT_SECONDS`: inactivity threshold for stalled-turn reporting. Defaults to `900`.
-- `CODEX_MCP_STALLED_TURN_ACTION`: reported mode only (default `diagnose_only`); `interrupt` does not enable automatic interruption.
+- Stalls are diagnostic only. Remove the legacy `CODEX_MCP_STALLED_TURN_ACTION=interrupt` setting: it warns at startup and never interrupts a turn.
 - `CODEX_MCP_APPROVAL_RESPONSE_TIMEOUT_SECONDS`: pending interaction timeout.
 - `CODEX_MCP_INSTRUCTIONS_FILE`: optional UTF-8 text file returned to MCP clients as
   `instructions` in the `initialize` response. Defaults to
