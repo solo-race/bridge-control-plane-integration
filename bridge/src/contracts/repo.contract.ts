@@ -1,4 +1,9 @@
 import { z } from "zod";
+import { isRepoRelativeFilePath } from "../policies/repo-relative-file-path.js";
+
+export const RepoRelativePathSchema = z.string().refine(isRepoRelativeFilePath, {
+  message: "Expected a safe repo-relative POSIX path."
+});
 
 export const RepoInputSchema = z.object({
   repo_id: z.string().min(1).describe("Stable approved repository id from repo_list_roots.")

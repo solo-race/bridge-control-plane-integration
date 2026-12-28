@@ -1,14 +1,12 @@
 import { z } from "zod";
-import { isRepoRelativeFilePath } from "../policies/repo-relative-file-path.js";
-import { RepoInputSchema } from "./repo.contract.js";
+import { hasSecretValue } from "../policies/secret-patterns.js";
+import { RepoInputSchema, RepoRelativePathSchema } from "./repo.contract.js";
 import { ValidationProfileSchema, ValidationCommandStatusSchema } from "./validation.contract.js";
 
 const NonEmptyStringSchema = z.string().min(1);
-const WorkSessionIdSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,120}$/)
-  .refine((id) => id !== "current", "The id current is reserved for the work-session pointer.");
-const RepoRelativePathSchema = z.string().refine(isRepoRelativeFilePath, {
-  message: "Expected a safe repo-relative POSIX path."
-});
+export const WorkSessionIdSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,120}$/)
+  .refine((id) => id !== "current", "The id current is reserved for the work-session pointer.")
+  .refine((id) => !hasSecretValue(id), "Work-session ids must not contain secrets.");
 
 const WorkSessionStatusSchema = z.enum(["active", "blocked", "completed"]);
 

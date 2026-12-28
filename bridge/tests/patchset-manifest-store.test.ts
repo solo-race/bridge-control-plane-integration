@@ -1,4 +1,4 @@
-import { access, readFile } from "node:fs/promises";
+import { access, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { PatchsetManifestStore, patchsetAffectedPaths } from "../src/services/patchset-manifest-store.js";
@@ -40,6 +40,30 @@ describe("PatchsetManifestStore", () => {
       }
     });
     await expect(readFile(join(fixture.root, prepared.manifest_path), "utf8")).resolves.toContain(prepared.patchset_id);
+  });
+
+  test("never persists a secret-shaped work-session reference", async () => {
+    const { root } = await createRepoFixture();
+    const store = new PatchsetManifestStore(root, new WritePolicy({ enabled: true, allowed_globs: ["docs/**"] }));
+    await expect(store.prepare({
+      repo_id: "fixture", intent: "Session reference", work_session_id: "sk-" + "a".repeat(24),
+      files: [{ path: "docs/new.md", operation: "create", content: "New" }]
+    })).rejects.toThrow("must not contain secrets");
+    await expect(access(join(root, ".chatgpt/patchsets"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  test.each(["path", "new_path"] as const)("rejects a noncanonical %s in a stored manifest", async (field) => {
+    const { root } = await createRepoFixture();
+    const store = new PatchsetManifestStore(root, new WritePolicy({ enabled: true, allowed_globs: ["docs/**"] }));
+    const { patchset_id, manifest, manifest_path } = await store.prepare({
+      repo_id: "fixture", intent: "Rename docs",
+      files: [{ path: "./docs/guide.md", operation: "rename", new_path: "./docs/renamed.md" }]
+    });
+    const [file] = manifest.files;
+    if (file.operation !== "rename") throw new Error("Expected rename");
+    file[field] = "./" + file[field];
+    await writeFile(join(root, manifest_path), JSON.stringify(manifest));
+    await expect(store.read(patchset_id)).rejects.toThrow("canonical repo-relative paths");
   });
 
   test("reports affected paths including rename destinations", () => {

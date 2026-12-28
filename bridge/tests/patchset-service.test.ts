@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { access, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test, vi } from "vitest";
@@ -225,6 +225,7 @@ describe("PatchsetService", () => {
     await service.apply(target);
     const ledgerPath = join(root, ".chatgpt", "operations", "ledger.jsonl");
     const entry = JSON.parse(await readFile(ledgerPath, "utf8"));
+    expect(entry.work_session_id).toBe("docs-session");
     await writeFile(ledgerPath, JSON.stringify({ ...entry, commit_sha: head, validation_ids: undefined }) + "\n");
     await expect(service.review(target)).resolves.toMatchObject({
       applied: true,
@@ -234,6 +235,49 @@ describe("PatchsetService", () => {
       code: "PATCHSET_ALREADY_COMMITTED"
     });
     await expect(readFile(join(root, "docs", "new.md"), "utf8")).resolves.toBe("New\n");
+  });
+
+  test.each([true, false])("a later commit cannot authorize rollback with a replacement HEAD (dry_run: %s)", async (dry_run) => {
+    const { root } = await createRepoFixture();
+    const head = await initGitRepo(root);
+    const service = createRollbackService(root);
+    const { patchset_id } = await service.prepare({
+      repo_id: "fixture",
+      intent: "Apply before commit",
+      files: [
+        { path: "docs/guide.md", operation: "modify", content: "Committed\n" },
+        { path: "docs/new.md", operation: "create", content: "Pending\n", expected_missing: true }
+      ]
+    });
+    const target = { repo_id: "fixture", patchset_id };
+    await service.apply({ ...target, expected_head_sha: head });
+    await execFileAsync("git", ["commit", "-m", "partial commit", "--", "docs/guide.md"], { cwd: root });
+    const { stdout } = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: root });
+    await expect(service.rollback({ ...target, expected_head_sha: stdout.trim(), dry_run }))
+      .rejects.toMatchObject({ code: "GIT_HEAD_MISMATCH" });
+    expect(await readFile(join(root, "docs/new.md"), "utf8")).toBe("Pending\n");
+    expect((await service.review(target)).rolled_back).toBe(false);
+  });
+
+  test.each(["unbound", "different_after"])("rollback refuses %s apply evidence", async (scenario) => {
+    const { root } = await createRepoFixture();
+    const expected_head_sha = await initGitRepo(root);
+    const service = createRollbackService(root);
+    const { patchset_id } = await service.prepare({
+      repo_id: "fixture", intent: "Check apply evidence",
+      files: [{ path: "docs/new.md", operation: "create", content: "Pending\n", expected_missing: true }]
+    });
+    const target = { repo_id: "fixture", patchset_id };
+    if (scenario === "unbound") {
+      await service.apply(target);
+    } else {
+      await service.apply({ ...target, expected_head_sha });
+      const path = join(root, ".chatgpt/operations/ledger.jsonl");
+      const entry = JSON.parse(await readFile(path, "utf8"));
+      await writeFile(path, JSON.stringify({ ...entry, head_sha_after: "0".repeat(40) }) + "\n");
+    }
+    await expect(service.rollback({ ...target, expected_head_sha })).rejects.toMatchObject({ code: "GIT_HEAD_MISMATCH" });
+    expect(await readFile(join(root, "docs/new.md"), "utf8")).toBe("Pending\n");
   });
 
   test("apply without a bound HEAD keeps rollback guidance accurate but does not invent a rollback payload", async () => {
@@ -347,6 +391,193 @@ describe("PatchsetService", () => {
     await expect(readFile(join(fixture.root, "src", "app.ts"), "utf8")).resolves.toContain("rawFetch");
   });
 
+  test.each(["create", "rename"] as const)("failed %s batch removes only its own empty directories", async (operation) => {
+    const { root } = await createRepoFixture();
+    await initGitRepo(root);
+    const service = createService(root);
+    const destination = "docs/existing/new/nested/file.md";
+    await mkdir(join(root, "docs/existing"));
+    const prepared = await service.prepare({
+      repo_id: "fixture",
+      intent: "Recover a nested destination",
+      files: [
+        operation === "create"
+          ? { path: destination, operation, content: "First", expected_missing: true }
+          : { path: "docs/guide.md", operation, new_path: destination },
+        { path: "docs/foreign.md", operation: "create", content: "Second", expected_missing: true },
+        { path: "docs/later.md", operation: "create", content: "Third", expected_missing: true }
+      ]
+    });
+    const target = { repo_id: "fixture", patchset_id: prepared.patchset_id };
+    await service.apply({ ...target, dry_run: true });
+    await expect(access(join(root, "docs/existing/new"))).rejects.toMatchObject({ code: "ENOENT" });
+    const write = FileWriter.prototype.write;
+    const writer = vi.spyOn(FileWriter.prototype, "write").mockImplementation(async function (this: FileWriter, input) {
+      if (!input.dry_run && input.path === "docs/foreign.md") {
+        await access(join(root, destination));
+        await writeFile(join(root, "docs/foreign.md"), "Another writer");
+        await writeFile(join(root, "docs/later.md"), "Not reached");
+      }
+      return write.call(this, input);
+    });
+    try {
+      await expect(service.apply(target)).rejects.toMatchObject({ code: "WRITE_TARGET_EXISTS" });
+    } finally {
+      writer.mockRestore();
+    }
+    await expect(readFile(join(root, "docs/foreign.md"), "utf8")).resolves.toBe("Another writer");
+    await expect(readFile(join(root, "docs/later.md"), "utf8")).resolves.toBe("Not reached");
+    await expect(readFile(join(root, "docs/guide.md"), "utf8")).resolves.toContain("# Guide");
+    await access(join(root, "docs/existing"));
+    await expect(access(join(root, "docs/existing/new"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  test("a failed write does not remove another writer's contents from new directories", async () => {
+    const { root } = await createRepoFixture();
+    const service = createService(root);
+    const prepared = await service.prepare({
+      repo_id: "fixture", intent: "Preserve concurrent files",
+      files: [
+        { path: "docs/new/deep/file", operation: "create", content: "A" },
+        { path: "docs/new/other", operation: "create", content: "B", expected_missing: true }
+      ]
+    });
+    const write = FileWriter.prototype.write;
+    const writer = vi.spyOn(FileWriter.prototype, "write").mockImplementation(async function (this: FileWriter, input) {
+      if (!input.dry_run && input.path === "docs/new/other") {
+        await writeFile(join(root, input.path), "Other");
+      }
+      return write.call(this, input);
+    });
+    try {
+      await expect(service.apply({ repo_id: "fixture", patchset_id: prepared.patchset_id }))
+        .rejects.toMatchObject({ code: "WRITE_TARGET_EXISTS" });
+    } finally {
+      writer.mockRestore();
+    }
+    await expect(access(join(root, "docs/new/deep"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(readFile(join(root, "docs/new/other"), "utf8")).resolves.toBe("Other");
+  });
+
+  test.each(["replace", "redirect"])("recovery leaves a foreign directory alone after %s", async (change) => {
+    const { root, outside } = await createRepoFixture();
+    const service = createService(root);
+    const { patchset_id } = await service.prepare({
+      repo_id: "fixture", intent: "Check directory identity",
+      files: [{ path: "docs/new/nested/file", operation: "create", content: "A" }]
+    });
+    const parent = join(root, "docs/new");
+    const failure = new Error("Write failed");
+    const write = FileWriter.prototype.write;
+    const writer = vi.spyOn(FileWriter.prototype, "write").mockImplementation(async function (this: FileWriter, input) {
+      if (input.dry_run) return write.call(this, input);
+      await rename(parent, join(root, "docs/original"));
+      if (change === "redirect") await symlink(outside, parent, "junction");
+      else await mkdir(parent);
+      await mkdir(join(parent, "nested"));
+      throw failure;
+    });
+    try {
+      await expect(service.apply({ repo_id: "fixture", patchset_id })).rejects.toBe(failure);
+    } finally {
+      writer.mockRestore();
+    }
+    await access(join(parent, "nested"));
+  });
+
+  test("recovery preserves a concurrent edit and undoes unaffected writes", async () => {
+    const { root } = await createRepoFixture();
+    const service = createService(root);
+    const { patchset_id } = await service.prepare({
+      repo_id: "fixture", intent: "Recover only unchanged results",
+      files: [
+        { path: "docs/first", operation: "create", content: "A" },
+        { path: "docs/edited", operation: "create", content: "B" },
+        { path: "docs/last", operation: "create", content: "C" }
+      ]
+    });
+    const write = FileWriter.prototype.write;
+    const writer = vi.spyOn(FileWriter.prototype, "write").mockImplementation(async function (this: FileWriter, input) {
+      if (!input.dry_run && input.path === "docs/last") {
+        await writeFile(join(root, "docs/edited"), "Another writer");
+        throw new Error("Last write failed");
+      }
+      return write.call(this, input);
+    });
+    try {
+      await expect(service.apply({ repo_id: "fixture", patchset_id })).rejects.toMatchObject({
+        code: "PATCHSET_ROLLBACK_DRIFT", diagnostics: { actual_paths: ["docs/edited"] }
+      });
+    } finally {
+      writer.mockRestore();
+    }
+    await expect(readFile(join(root, "docs/edited"), "utf8")).resolves.toBe("Another writer");
+    await expect(access(join(root, "docs/first"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  test.each(["moved", "redirected", "replaced", "recreated"])("a %s parent cannot prevent recovery of unrelated edits", async (change) => {
+    const { root, outside } = await createRepoFixture();
+    await initGitRepo(root);
+    const guide = join(root, "docs/guide.md");
+    await writeFile(guide, "Uncommitted work");
+    const service = createService(root);
+    const path = "docs/new/nested/file";
+    const { patchset_id } = await service.prepare({
+      repo_id: "fixture", intent: "Recover unrelated edits",
+      files: [
+        { path: "docs/guide.md", operation: "delete" },
+        { path, operation: "create", content: "A" },
+        { path: "docs/last", operation: "create", content: "B" }
+      ]
+    });
+    const parent = join(root, "docs/new");
+    const write = FileWriter.prototype.write;
+    const writer = vi.spyOn(FileWriter.prototype, "write").mockImplementation(async function (this: FileWriter, input) {
+      if (!input.dry_run && input.path === "docs/last") {
+        await rename(parent, join(root, "docs/moved"));
+        if (change === "redirected") await symlink(outside, parent, "junction");
+        if (change === "replaced") await writeFile(parent, "Other");
+        if (change === "recreated") {
+          await mkdir(join(parent, "nested"), { recursive: true });
+          await writeFile(join(root, path), "A");
+        }
+        throw new Error("Final write failed");
+      }
+      return write.call(this, input);
+    });
+    try {
+      await expect(service.apply({ repo_id: "fixture", patchset_id })).rejects.toMatchObject({
+        code: "PATCHSET_ROLLBACK_DRIFT", diagnostics: { actual_paths: [path] }
+      });
+    } finally {
+      writer.mockRestore();
+    }
+    expect(await readFile(guide, "utf8")).toBe("Uncommitted work");
+    if (change === "recreated") expect(await readFile(join(root, path), "utf8")).toBe("A");
+    expect(await readFile(join(root, "docs/moved/nested/file"), "utf8")).toBe("A");
+  });
+
+  test("a failure while creating parents removes the directories made before the failure", async () => {
+    const { root } = await createRepoFixture();
+    const service = createService(root);
+    const prepared = await service.prepare({
+      repo_id: "fixture", intent: "Partial parent creation",
+      files: [{ path: "docs/new/nested/file", operation: "create", content: "A" }]
+    });
+    const failure = new Error("Checking the new directory failed");
+    const classify = PathSandbox.prototype.classifyBoundary;
+    const boundary = vi.spyOn(PathSandbox.prototype, "classifyBoundary").mockImplementation(function (this: PathSandbox, path) {
+      if (path === "docs/new") throw failure;
+      return classify.call(this, path);
+    });
+    try {
+      await expect(service.apply({ repo_id: "fixture", patchset_id: prepared.patchset_id })).rejects.toBe(failure);
+    } finally {
+      boundary.mockRestore();
+    }
+    await expect(access(join(root, "docs/new"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   test("rollback dry run reports patchset restore and delete actions without mutating", async () => {
     const fixture = await createRepoFixture();
     const head = await initGitRepo(fixture.root);
@@ -396,7 +627,7 @@ describe("PatchsetService", () => {
     const prepared = await service.prepare({
       repo_id: "fixture",
       intent: "Rollback actual",
-      base_head_sha: head,
+      work_session_id: "guide-update",
       files: [
         {
           path: "docs/guide.md",
@@ -434,6 +665,9 @@ describe("PatchsetService", () => {
     const ledger = await readFile(join(fixture.root, ".chatgpt", "operations", "ledger.jsonl"), "utf8");
     const entries = ledger.trim().split("\n").map((line) => JSON.parse(line));
     expect(entries.map((entry) => entry.event_type)).toEqual(["write_applied", "patchset_rolled_back"]);
+    for (const entry of entries) {
+      expect(entry).toMatchObject({ work_session_id: "guide-update", head_sha_before: head });
+    }
     expect(entries[1]).toMatchObject({
       tool: "repo_rollback_patchset",
       patchset_id: prepared.patchset_id,

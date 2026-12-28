@@ -1,7 +1,9 @@
 import { z } from "zod";
+import { isRepoRelativeFilePath } from "../policies/repo-relative-file-path.js";
 import { GitReviewResultSchema } from "./git-review.contract.js";
 import { OperationReceiptRefSchema, OperationReceiptRollbackHintSchema } from "./operation-receipt.contract.js";
 import { RepoInputSchema } from "./repo.contract.js";
+import { WorkSessionIdSchema } from "./work-session.contract.js";
 
 const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/).describe("Lowercase SHA-256 hex digest.");
 const GitHeadShaSchema = z.string().regex(/^[a-f0-9]{40}$/).describe("Lowercase 40-character git commit SHA.");
@@ -52,7 +54,10 @@ const PatchsetManifestFileSchema = PatchsetFileInputSchema.and(z.object({
   new_sha256: Sha256Schema.optional()
     .describe("SHA-256 of the proposed resulting file content for write, edit, and rename operations."),
   hunk_count: z.number().int().nonnegative().optional().describe("Number of structured hunks for edit operations.")
-})).describe("Normalized patchset manifest file entry.");
+})).refine(
+  (file) => isRepoRelativeFilePath(file.path) && (file.operation !== "rename" || isRepoRelativeFilePath(file.new_path)),
+  "Stored patchset paths must be canonical repo-relative paths."
+).describe("Normalized patchset manifest file entry.");
 
 export const PatchsetManifestSchema = z.object({
   patchset_schema_version: z.literal(1).describe("Patchset manifest schema version."),
@@ -61,7 +66,7 @@ export const PatchsetManifestSchema = z.object({
   created_at: z.string().datetime().describe("UTC timestamp when the patchset manifest was prepared."),
   intent: z.string().min(1).describe("Short content-free intent for the patchset."),
   base_head_sha: GitHeadShaSchema.optional().describe("Git HEAD SHA the patchset was prepared from when available."),
-  work_session_id: z.string().optional().describe("Caller-provided work-session reference returned with the prepared and reviewed manifest."),
+  work_session_id: WorkSessionIdSchema.optional().describe("Work-session reference carried into apply and rollback receipts."),
   files: z.array(PatchsetManifestFileSchema).min(1).max(25).describe("Normalized create, full-file modify, delete, rename, and edit entries."),
   counts: z.object({
     files: z.number().int().nonnegative().describe("Number of files in the patchset."),
@@ -76,7 +81,7 @@ export const PatchsetManifestSchema = z.object({
 export const PatchsetPrepareInputSchema = RepoInputSchema.extend({
   intent: z.string().min(1).describe("Short content-free intent for the patchset."),
   base_head_sha: GitHeadShaSchema.optional().describe("Optional Git HEAD SHA the patchset was prepared from."),
-  work_session_id: z.string().optional().describe("Caller-provided work-session reference returned with the prepared and reviewed manifest."),
+  work_session_id: PatchsetManifestSchema.shape.work_session_id,
   files: z.array(PatchsetFileInputSchema).min(1).max(25).describe("Create/full-file modify/delete/rename/edit entries to normalize into a patchset manifest.")
 });
 
@@ -155,7 +160,7 @@ export const PatchsetReviewInputSchema = RepoInputSchema.extend({
 
 export const PatchsetRollbackInputSchema = RepoInputSchema.extend({
   patchset_id: PatchsetIdSchema,
-  expected_head_sha: GitHeadShaSchema.describe("Current Git HEAD SHA expected before rollback."),
+  expected_head_sha: GitHeadShaSchema.describe("Git HEAD verified at apply; it must still be current before rollback."),
   dry_run: z.boolean().optional().describe("Validate rollback without changing the git index, worktree, or filesystem.")
 });
 

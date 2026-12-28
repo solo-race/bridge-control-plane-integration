@@ -414,6 +414,10 @@ If rollback succeeds, the error envelope may include `rolled_back_paths` and `fa
 
 Successful actual `repo_write_file` and changed `repo_write_changes` calls save a local last-write receipt at `.chatgpt/operations/last-write.json`. The receipt is safe metadata only: tool name, repo id, timestamp, best-effort HEAD SHAs, touched/changed/created/modified repo-relative paths, counts, and summary. It does not store file contents, snippets, raw diffs, prompts, command output, secrets, or absolute paths. Receipt files are local runtime state and are ignored by Git.
 
+Patchsets carry their optional work-session ID into apply and rollback receipts. Rollback requires the original apply ledger entry, its verified HEAD, and the same current and caller-supplied HEAD. After a commit, even a partial one, review the current Git state instead. A patchset applied without a bound HEAD is not eligible for automatic rollback.
+
+If applying a patchset fails partway through, recovery undoes completed changes and removes only empty directories created by that attempt. It leaves later edits in place and reports `PATCHSET_ROLLBACK_DRIFT` for manual review.
+
 Use `repo_last_write` when returning to a write workflow across ChatGPT turns:
 
 ```text

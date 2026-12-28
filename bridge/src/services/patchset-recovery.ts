@@ -1,10 +1,12 @@
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { lstat, readFile, realpath, rename, rmdir, unlink } from "node:fs/promises";
+import { join, sep } from "node:path";
 import type { OperationLedgerEntry } from "../contracts/operation-receipt.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { isNotFoundError } from "../runtime/fs-helpers.js";
+import { atomicWriteFile, hasFsErrorCode, isNotFoundError } from "../runtime/fs-helpers.js";
+import { sha256 } from "../runtime/sha256.js";
 import { OperationLedgerService } from "./operation-ledger-service.js";
-import type { PathSandbox } from "./path-sandbox.js";
+import type { PatchsetApplyFileResult } from "./patchset-apply-results.js";
+import { checkParents, type CreatedParent, type PathSandbox } from "./path-sandbox.js";
 
 export async function patchsetLedgerState(root: string, repoId: string, patchsetId: string): Promise<{
   applyEntry?: OperationLedgerEntry;
@@ -58,35 +60,79 @@ export async function assertDeletableCreatedFile(sandbox: PathSandbox, path: str
   }
 }
 
-type PathSnapshot = {
-  path: string;
-  existed: boolean;
-  content?: Buffer;
-};
+type PathSnapshot = { content: Buffer; mode: number };
 
-export async function captureSnapshots(root: string, paths: string[]): Promise<PathSnapshot[]> {
-  const snapshots: PathSnapshot[] = [];
+export async function captureSnapshots(root: string, paths: string[]) {
+  const snapshots = new Map<string, PathSnapshot>();
   for (const path of paths) {
-    try {
-      snapshots.push({ path, existed: true, content: await readFile(join(root, path)) });
-    } catch (error) {
-      if (!isNotFoundError(error)) throw error;
-      snapshots.push({ path, existed: false });
-    }
+    const content = await readExistingFile(root, path);
+    if (content) snapshots.set(path, { content, mode: (await lstat(join(root, path))).mode });
   }
   return snapshots;
 }
 
-export async function restoreSnapshots(root: string, snapshots: PathSnapshot[]): Promise<void> {
-  for (const snapshot of [...snapshots].reverse()) {
-    const absolutePath = join(root, snapshot.path);
-    if (snapshot.existed && snapshot.content) {
-      await mkdir(dirname(absolutePath), { recursive: true });
-      await writeFile(absolutePath, snapshot.content);
-    } else {
-      await unlink(absolutePath).catch((error: unknown) => {
-        if (!isNotFoundError(error)) throw error;
-      });
+async function ownsParent({ path, dev, ino }: CreatedParent): Promise<boolean> {
+  try {
+    const current = await lstat(path, { bigint: true });
+    return current.dev === dev && current.ino === ino && current.isDirectory() && await realpath(path) === path;
+  } catch (error) {
+    if (hasFsErrorCode(error, "ENOENT", "ENOTDIR")) return false;
+    throw error;
+  }
+}
+
+async function matchesAppliedState(root: string, path: string, expected: string | undefined, parents: CreatedParent[]): Promise<boolean> {
+  // A moved or redirected parent disowns this result, not the rest of the batch.
+  try {
+    await checkParents(root, path, "existing");
+  } catch (error) {
+    if (error instanceof RepoReaderError && ["WRITE_PARENT_MISSING", "UNSUPPORTED_FILE_TYPE", "SYMLINK_ESCAPE_REJECTED"].includes(error.code)) {
+      return false;
     }
+    throw error;
+  }
+  const absolute = join(root, path);
+  // Matching bytes under a replacement directory do not belong to this apply.
+  for (const parent of parents) {
+    if (absolute.startsWith(parent.path + sep) && !await ownsParent(parent)) return false;
+  }
+  const stat = await lstat(absolute).catch((error: unknown) => {
+    if (!isNotFoundError(error)) throw error;
+  });
+  if (!stat) return expected === undefined;
+  return expected !== undefined && stat.isFile() && sha256(await readFile(absolute)) === expected;
+}
+
+export async function restoreSnapshots(
+  root: string, snapshots: Map<string, PathSnapshot>, results: PatchsetApplyFileResult[], createdParents: CreatedParent[]
+): Promise<void> {
+  const drift: string[] = [];
+  for (const result of results.reverse()) {
+    if (!result.changed) continue;
+    // Never overwrite later changes. A rename must still own both ends.
+    const target = result.new_path ?? result.path;
+    if (!await matchesAppliedState(root, target, result.new_sha256, createdParents)
+      || (result.new_path && !await matchesAppliedState(root, result.path, undefined, createdParents))) {
+      drift.push(target);
+      continue;
+    }
+    const original = join(root, result.path);
+    const snapshot = snapshots.get(result.path);
+    if (result.new_path) await rename(join(root, result.new_path), original);
+    else if (snapshot) await atomicWriteFile(original, snapshot.content, snapshot.mode);
+    else await unlink(original);
+  }
+  for (const parent of createdParents.reverse()) {
+    if (!await ownsParent(parent)) continue;
+    try {
+      await rmdir(parent.path);
+    } catch (error) {
+      if (!hasFsErrorCode(error, "ENOTEMPTY", "EEXIST", "ENOENT", "ENOTDIR")) throw error;
+    }
+  }
+  if (drift.length) {
+    throw new RepoReaderError("PATCHSET_ROLLBACK_DRIFT", "Failed apply recovery preserved paths changed by another writer.", {
+      diagnostics: { actual_paths: drift }
+    });
   }
 }

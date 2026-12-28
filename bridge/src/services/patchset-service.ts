@@ -19,7 +19,7 @@ import { GitService } from "./git-service.js";
 import { OperationReceiptService } from "./operation-receipt-service.js";
 import { OperationsPolicy } from "./operations-policy.js";
 import { PatchsetManifestStore, patchsetAffectedPaths } from "./patchset-manifest-store.js";
-import { checkParents, PathSandbox } from "./path-sandbox.js";
+import { checkParents, type CreatedParent, PathSandbox } from "./path-sandbox.js";
 import { WritePolicy } from "./write-policy.js";
 import {
   changedPathsForResults,
@@ -119,6 +119,15 @@ export class PatchsetService {
       throw new RepoReaderError("PATCHSET_ALREADY_ROLLED_BACK", "Patchset already has a rollback ledger event.");
     }
 
+    // A caller can supply the new HEAD after committing some or all of
+    // the changes. Only the HEAD verified at apply can authorize rollback.
+    const { head_sha_before, head_sha_after, work_session_id } = ledger.applyEntry;
+    if (!head_sha_before || head_sha_before !== args.expected_head_sha
+      || (head_sha_after && head_sha_after !== head_sha_before)) {
+      throw new RepoReaderError("GIT_HEAD_MISMATCH", "Rollback requires the Git HEAD verified at patchset apply.", {
+        diagnostics: { head_sha_before, head_sha_after, expected_head_sha: args.expected_head_sha }
+      });
+    }
     const status = await new GitService(this.root).status();
     if (status.head_sha !== args.expected_head_sha) {
       throw new RepoReaderError("GIT_HEAD_MISMATCH", "Current HEAD does not match expected_head_sha.", {
@@ -146,7 +155,8 @@ export class PatchsetService {
       ? await new OperationReceiptService(this.root).writeLastWrite({
           tool: "repo_rollback_patchset",
           repo_id: args.repo_id,
-          ...(manifest.base_head_sha ? { head_sha_before: manifest.base_head_sha, head_sha_after: manifest.base_head_sha } : {}),
+          head_sha_before: status.head_sha,
+          work_session_id,
           touched_paths: affected,
           changed_paths: changedPaths,
           created_paths: [],
@@ -216,14 +226,13 @@ export class PatchsetService {
       }
     }
 
+    const preview: PatchsetApplyFileResult[] = [];
     for (const file of manifest.files) {
-      await this.validateApplyFile(file);
+      preview.push(await this.applyFile(file, true));
     }
 
     const dryRun = args.dry_run ?? false;
-    const results = dryRun
-      ? await Promise.all(manifest.files.map((file) => this.applyFile(file, true)))
-      : await this.applyWithRecovery(manifest.files);
+    const results = dryRun ? preview : await this.applyWithRecovery(manifest.files);
 
     const changedResults = results.filter((result) => result.changed);
     const createdPaths = changedResults.filter((result) => result.operation === "create").map((result) => result.path);
@@ -268,7 +277,8 @@ export class PatchsetService {
     const receipt = await new OperationReceiptService(this.root).writeLastWrite({
       tool: "repo_apply_patchset",
       repo_id: args.repo_id,
-      ...(rollbackHead ? { head_sha_before: rollbackHead, head_sha_after: rollbackHead } : {}),
+      head_sha_before: rollbackHead,
+      work_session_id: manifest.work_session_id,
       touched_paths: results.map((result) => result.path),
       changed_paths: changedPaths,
       created_paths: createdPaths,
@@ -326,46 +336,25 @@ export class PatchsetService {
   }
 
   private async applyWithRecovery(files: PatchsetManifest["files"]): Promise<PatchsetApplyFileResult[]> {
-    const snapshots = await captureSnapshots(this.root, patchsetAffectedPaths(files));
+    const snapshots = await captureSnapshots(this.root, files
+      .filter(file => file.operation !== "create" && file.operation !== "rename")
+      .map(file => file.path));
     const results: PatchsetApplyFileResult[] = [];
+    const createdParents: CreatedParent[] = [];
     try {
       for (const file of files) {
+        if (file.operation === "create" || file.operation === "rename") {
+          const destination = file.operation === "rename" ? file.new_path : file.path;
+          await checkParents(this.root, destination, "create", createdParents);
+        }
         results.push(await this.applyFile(file, false));
       }
     } catch (error) {
-      await restoreSnapshots(this.root, snapshots);
+      // A failed or unattempted target can now belong to another writer.
+      await restoreSnapshots(this.root, snapshots, results, createdParents);
       throw error;
     }
     return results;
-  }
-
-  private async validateApplyFile(file: PatchsetManifest["files"][number]): Promise<void> {
-    if (file.operation === "create" || file.operation === "modify") {
-      await this.writer.write({
-        path: file.path,
-        action: "write",
-        content: file.content,
-        create_dirs: file.operation === "create",
-        expected_old_sha256: file.expected_old_sha256,
-        expected_missing: file.expected_missing,
-        dry_run: true
-      });
-      return;
-    }
-    if (file.operation === "delete") {
-      await this.validateExistingRegularFile(file.path, file.expected_old_sha256);
-      await assertTrackedPath(this.root, file.path);
-      return;
-    }
-    if (file.operation === "rename") {
-      await this.validateExistingRegularFile(file.path, file.expected_old_sha256);
-      await assertTrackedPath(this.root, file.path);
-      await this.validateMissingPath(file.new_path, "allow_missing");
-      return;
-    }
-    if (file.operation === "edit") {
-      await this.validateEditFile(file);
-    }
   }
 
   private async applyFile(file: PatchsetManifest["files"][number], dryRun: boolean): Promise<PatchsetApplyFileResult> {
@@ -374,9 +363,9 @@ export class PatchsetService {
         path: file.path,
         action: "write",
         content: file.content,
-        create_dirs: file.operation === "create",
+        create_dirs: dryRun && file.operation === "create",
         expected_old_sha256: file.expected_old_sha256,
-        expected_missing: file.expected_missing,
+        expected_missing: file.operation === "create" || file.expected_missing,
         dry_run: dryRun
       });
       return {
@@ -409,9 +398,8 @@ export class PatchsetService {
 
     if (file.operation === "delete") {
       const existing = await this.validateExistingRegularFile(file.path, file.expected_old_sha256);
-      if (!dryRun) {
-        await unlink(existing.absolutePath);
-      }
+      if (dryRun) await assertTrackedPath(this.root, file.path);
+      else await unlink(existing.absolutePath);
       return {
         operation: "delete",
         path: file.path,
@@ -422,7 +410,8 @@ export class PatchsetService {
 
     if (file.operation === "rename") {
       const existing = await this.validateExistingRegularFile(file.path, file.expected_old_sha256);
-      await this.validateMissingPath(file.new_path, dryRun ? "allow_missing" : "create");
+      if (dryRun) await assertTrackedPath(this.root, file.path);
+      await this.validateMissingPath(file.new_path);
       if (!dryRun) {
         await rename(existing.absolutePath, join(this.root, file.new_path));
       }
@@ -493,11 +482,11 @@ export class PatchsetService {
     return { absolutePath: resolved.absolutePath, content, sha256: currentSha };
   }
 
-  private async validateMissingPath(path: string, mode: "allow_missing" | "create"): Promise<void> {
+  private async validateMissingPath(path: string): Promise<void> {
     const resolved = await this.sandbox.resolve(path).catch((error) => {
       if (!isNotFoundError(error)) throw error;
     });
-    await checkParents(this.root, path, mode);
+    await checkParents(this.root, path, "allow_missing");
     if (!resolved) return;
     const content = resolved.stat.isFile() ? await readFile(resolved.absolutePath) : undefined;
     throw new RepoReaderError("WRITE_TARGET_EXISTS", `Path already exists: ${path}`, {

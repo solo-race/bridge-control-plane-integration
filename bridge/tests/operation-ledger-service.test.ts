@@ -53,7 +53,10 @@ describe("OperationLedgerService", () => {
 
   test("skips invalid and unsafe ledger lines with warnings", async () => {
     const root = await mkdtemp(join(tmpdir(), "repo-reader-ledger-"));
-    await mkdir(join(root, ".chatgpt", "operations"), { recursive: true });
+    await writeLedger(root, [{
+      ...event({ operation_id: "write-secret-id", repo_id: "fixture", touched_paths: ["docs/a.md"] }),
+      work_session_id: "sk-" + "a".repeat(24)
+    }]);
     await appendFile(join(root, ".chatgpt", "operations", "ledger.jsonl"), "not json\n", "utf8");
     await appendFile(join(root, ".chatgpt", "operations", "ledger.jsonl"), `${JSON.stringify(event({ operation_id: "write-leak", repo_id: "fixture", touched_paths: ["/tmp/leak.md"] }))}\n`, "utf8");
     await appendFile(join(root, ".chatgpt", "operations", "ledger.jsonl"), `${JSON.stringify(event({ operation_id: "write-safe", repo_id: "fixture", touched_paths: ["docs/safe.md"] }))}\n`, "utf8");

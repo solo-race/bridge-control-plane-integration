@@ -90,9 +90,11 @@ export function isNormalizedRepoPath(path: string): boolean {
   }
 }
 
+export type CreatedParent = { path: string; dev: bigint; ino: bigint };
+
 // Check each parent before creating anything. Never follow an alias into a
 // different write glob, an internal run directory or a nested repository.
-export async function checkParents(root: string, path: string, mode: "existing" | "allow_missing" | "create") {
+export async function checkParents(root: string, path: string, mode: "existing" | "allow_missing" | "create", createdParents?: CreatedParent[]) {
   if (await realpath(root) !== root) {
     throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "The approved repository root has moved.");
   }
@@ -110,6 +112,10 @@ export async function checkParents(root: string, path: string, mode: "existing" 
         throw new RepoReaderError("WRITE_PARENT_MISSING", `Parent directory does not exist: ${parent}`);
       }
       await mkdir(absolute);
+      if (createdParents) {
+        const { dev, ino } = await lstat(absolute, { bigint: true });
+        createdParents.push({ path: absolute, dev, ino });
+      }
     }
     if (stat?.isSymbolicLink() || await realpath(absolute) !== absolute) {
       throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "Symbolic link parents are not allowed.");
