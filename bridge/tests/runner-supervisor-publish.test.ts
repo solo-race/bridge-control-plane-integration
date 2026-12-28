@@ -24,7 +24,8 @@ import { runPaths } from "../src/delegation/run-store.js";
 import { AgentRunsResultSchema } from "../src/contracts/agent-runs.contract.js";
 import { RepoReaderError } from "../src/runtime/errors.js";
 import { atomicWriteJson } from "../src/runtime/fs-helpers.js";
-import { DelegationRunnerDaemon, type RunnerDaemonResult } from "../src/runner/runner-daemon.js";
+import type { RunnerDaemonResult } from "../src/runner/runner-daemon.js";
+import { ObservingDaemon } from "./fixtures/observing-daemon.js";
 import type { DelegationRunnerSettings, RunnerStartupEnabled } from "../src/runner/runner-config.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
 import { GitService } from "../src/services/git-service.js";
@@ -48,7 +49,7 @@ const PUBLISHER_B = "gpt-repo-runner:1002:publisher-b";
 /** A predecessor daemon identity that never matches this process's own. */
 const PREDECESSOR_PUBLISHER = "gpt-repo-runner:1000:predecessor";
 const tempRoots: string[] = [];
-const startedDaemons: Array<{ daemon: DelegationRunnerDaemon; result: Promise<RunnerDaemonResult> }> = [];
+const startedDaemons: Array<{ daemon: ObservingDaemon; result: Promise<RunnerDaemonResult> }> = [];
 
 afterEach(async () => {
   for (const { daemon, result } of startedDaemons.splice(0)) {
@@ -503,28 +504,15 @@ describe("runner supervisor publication", () => {
     expect(await statusFor(fixture, "fixture", runId)).toMatchObject({ status: "running" });
   }, TEST_TIMEOUT_MS);
 
-  test("warns instead of crashing for a configured repository whose root no longer resolves", async () => {
+  test("rejects inconsistent startup settings before publishing any repository", async () => {
     const fixture = await createFixture(["fixture"], {
       scenario: "operation-status-running",
       pollRecommended: false
     });
-    const { daemon, result } = startDaemon(fixture, { repoIds: ["fixture", "retired"] });
-
-    const published = await waitForValue("the resolvable publication", async () => readSupervisor(fixture, "fixture"));
-
-    // The unresolvable repository publishes nothing and stays a bounded code,
-    // while the resolvable repository keeps publishing.
-    expect(published.repo_id).toBe("fixture");
-    expect(published.warnings).toContain("RUNNER_SUPERVISOR_REPO_UNRESOLVED");
-    expect(daemon.snapshot().warnings).toContain("RUNNER_SUPERVISOR_REPO_UNRESOLVED");
-
-    daemon.requestStop("requested");
-    const finished = await result;
-    expect(finished.stopReason).toBe("requested");
-    // Every configured repository is still scanned; only the resolvable one
-    // publishes.
-    expect([...(finished.lastPass?.repos.map((repo) => repo.repoId) ?? [])].sort()).toEqual(["fixture", "retired"]);
-  }, TEST_TIMEOUT_MS);
+    expect(() => startDaemon(fixture, { repoIds: ["fixture", "retired"] }))
+      .toThrow(expect.objectContaining({ code: "UNKNOWN_REPO" }));
+    await expect(readSupervisor(fixture, "fixture")).resolves.toBeUndefined();
+  });
 });
 
 describe("supervisor publisher ownership", () => {
@@ -755,7 +743,11 @@ describe("public supervisor projection", () => {
     expect(serialized).not.toContain("thread_id");
     expect(serialized).not.toContain("turn_id");
     const supervisorPayload = JSON.stringify(list.supervisor);
-    expect(supervisorPayload).not.toContain(String(process.pid));
+    // A PID can coincide with the year or other digits in a public timestamp.
+    expect(supervisorPayload).not.toContain("publisher_pid");
+    expect(supervisorPayload).not.toContain("publisher_id");
+    expect(supervisorPayload).not.toContain("gpt-repo-runner:");
+    expect(() => AgentRunsResultSchema.parse(list)).not.toThrow();
     expect(supervisorPayload).not.toContain(hostname());
 
     daemon.requestStop("requested");
@@ -891,7 +883,7 @@ function startDaemon(
   fixture: Fixture,
   overrides: Partial<DelegationRunnerSettings> = {},
   publisherId?: string
-): { daemon: DelegationRunnerDaemon; result: Promise<RunnerDaemonResult> } {
+): { daemon: ObservingDaemon; result: Promise<RunnerDaemonResult> } {
   const startup: RunnerStartupEnabled = {
     enabled: true,
     configPath: fixture.configPath,
@@ -911,7 +903,7 @@ function startDaemon(
       ...overrides
     }
   };
-  const daemon = new DelegationRunnerDaemon({
+  const daemon = new ObservingDaemon({
     startup,
     ...(publisherId === undefined ? {} : { publisherId })
   });
@@ -1004,7 +996,15 @@ async function plantSupervisor(
   root: string,
   input: Omit<SupervisorPublishInput, "publisher_id"> & { publisher_id?: string }
 ): Promise<void> {
-  await atomicWriteJson(join(root, AGENT_RUNNER_SUPERVISOR_STATE_PATH), AgentRunnerSupervisorStateSchema.parse(input));
+  // Serialize the fixture takeover with any in-flight heartbeat. Otherwise
+  // a publisher that already read the old owner can erase the test record.
+  const store = new DelegationSupervisorStore(root);
+  const held = await store["acquireMutex"](input.publisher_id, 2_000);
+  try {
+    await atomicWriteJson(join(root, AGENT_RUNNER_SUPERVISOR_STATE_PATH), AgentRunnerSupervisorStateSchema.parse(input));
+  } finally {
+    await store["releaseMutex"](held);
+  }
 }
 
 function publishInput(

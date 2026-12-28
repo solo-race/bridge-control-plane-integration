@@ -47,27 +47,10 @@ export type RunnerDaemonResult = {
   lastPass: DiscoveryPass | null;
 };
 
-/**
- * Lifecycle evidence for one daemon, bounded by the configured repositories.
- */
-type RunnerDaemonSnapshot = {
-  status: "starting" | "ready" | "running" | "degraded" | "stopping" | "stopped";
-  admission: "idle" | "active" | "parked";
-  /** Oldest active admission (including parked runs). */
-  activeRunId: string | null;
-  activeRuns: Array<Pick<AdmittedRun, "repoId" | "runId" | "parked">>;
-  lastScanAt: string | null;
-  lastHeartbeatAt: string | null;
-  upstreamStatus: "unknown" | "healthy" | "degraded";
-  warnings: string[];
-};
-
 /** Bounded diagnostic for a failure without an owning error code. */
 const WARNING_PASS_FAILED = "RUNNER_DAEMON_PASS_FAILED";
 /** A publication refused because another live publisher owns the repository. */
 const PUBLISHER_CONFLICT_CODE = "RUNNER_DAEMON_ACTIVE";
-/** A configured repository whose root no longer resolves publishes nothing. */
-const WARNING_SUPERVISOR_REPO_UNRESOLVED = "RUNNER_SUPERVISOR_REPO_UNRESOLVED";
 /** A failed supervisor publication, distinct from publisher contention. */
 const WARNING_SUPERVISOR_PUBLISH_FAILED = "RUNNER_SUPERVISOR_PUBLISH_FAILED";
 /**
@@ -132,7 +115,7 @@ export class DelegationRunnerDaemon {
   /** Last claim per repository, so one repository never reports another's work. */
   private readonly lastClaimedByRepo = new Map<string, string>();
   private lastHeartbeatAtMs: number | null = null;
-  private readonly upstream = new Map<string, RunnerDaemonSnapshot["upstreamStatus"]>();
+  private readonly upstream = new Map<string, AgentRunnerSupervisorState["upstream_status"]>();
   /**
    * Run and publication codes per repository. A conflict is published only while it is
    * still true for that repository: each attempt clears it and only a refusal
@@ -166,7 +149,9 @@ export class DelegationRunnerDaemon {
       registry: options.startup.registry,
       repoIds: options.startup.settings.repoIds
     });
-    this.supervisors = this.openSupervisors(options.startup);
+    this.supervisors = new Map(options.startup.settings.repoIds.map((repoId) => [
+      repoId, new DelegationSupervisorStore(options.startup.registry.get(repoId).root)
+    ]));
     this.publisherId = options.publisherId ?? `gpt-repo-runner:${process.pid}:${hostname()}`.slice(0, 128);
     this.heartbeatIntervalMs = options.startup.settings.heartbeatIntervalMs;
     this.maxConcurrentTasks = options.startup.settings.maxConcurrentTasks;
@@ -183,22 +168,6 @@ export class DelegationRunnerDaemon {
     for (const slot of this.admitted.values()) slot.controller.abort();
   }
 
-  /** In-flight state includes unpublished admissions and foreign publisher refusals. */
-  snapshot(): RunnerDaemonSnapshot {
-    const published = [...this.repoWarnings.values()].flat();
-    const activeRuns = [...this.admitted.values()].map(({ repoId, runId, parked }) => ({ repoId, runId, parked }));
-    return {
-      status: this.statusFor(null),
-      admission: !activeRuns.length ? "idle" : activeRuns.every((run) => run.parked) ? "parked" : "active",
-      activeRunId: activeRuns[0]?.runId ?? null,
-      activeRuns,
-      lastScanAt: this.lastPass?.scannedAt ?? null,
-      lastHeartbeatAt: this.lastHeartbeatAtMs === null ? null : new Date(this.lastHeartbeatAtMs).toISOString(),
-      upstreamStatus: this.upstreamFor(null),
-      warnings: [...new Set([...this.warnings, ...published])].slice(0, MAX_WARNINGS)
-    };
-  }
-
   async run(): Promise<RunnerDaemonResult> {
     const { scanIntervalMs, pollIntervalMs } = this.options.startup.settings;
     try {
@@ -210,7 +179,7 @@ export class DelegationRunnerDaemon {
       // it with this process's empty view.
       await this.seedAdmissionBlocks();
       // The startup publication makes a fresh process visible as `starting`
-      // before its first pass, exactly like the snapshot it publishes.
+      // before its first pass.
       await this.publishSupervisor();
       while (!this.controller.signal.aborted) {
         let progressed = false;
@@ -579,40 +548,21 @@ export class DelegationRunnerDaemon {
   }
 
   /**
-   * The bounded lifecycle status. `repoId === null` is the daemon-wide view;
-   * a repository only reports `running` while it owns the admitted run, so a
+   * A repository only reports `running` while it owns the admitted run, so a
    * second repository never inherits another repository's work.
    */
-  private statusFor(repoId: string | null): RunnerDaemonSnapshot["status"] {
+  private statusFor(repoId: string): AgentRunnerSupervisorState["status"] {
     if (this.exited) return "stopped";
     if (this.stopReason !== null) return "stopping";
     if (this.upstreamFor(repoId) === "degraded") return "degraded";
-    if (repoId === null ? this.admitted.size > 0 : this.admitted.has(repoId)) return "running";
+    if (this.admitted.has(repoId)) return "running";
     return this.lastPass === null ? "starting" : "ready";
   }
 
-  private upstreamFor(repoId: string | null): RunnerDaemonSnapshot["upstreamStatus"] {
-    if (repoId !== null && this.maxConcurrentTasks > 1) return this.upstream.get(repoId) ?? "unknown";
+  private upstreamFor(repoId: string): AgentRunnerSupervisorState["upstream_status"] {
+    if (this.maxConcurrentTasks > 1) return this.upstream.get(repoId) ?? "unknown";
     if ([...this.upstream.values()].includes("degraded")) return "degraded";
     return this.upstream.size ? "healthy" : "unknown";
-  }
-
-  /**
-   * One supervisor store per configured repository root. A root that no longer
-   * resolves is a bounded warning: the repository publishes nothing while the
-   * remaining repositories keep publishing.
-   */
-  private openSupervisors(startup: RunnerStartupEnabled): Map<string, DelegationSupervisorStore> {
-    const supervisors = new Map<string, DelegationSupervisorStore>();
-    for (const repoId of startup.settings.repoIds) {
-      try {
-        supervisors.set(repoId, new DelegationSupervisorStore(startup.registry.get(repoId).root));
-      } catch (error) {
-        if (!(error instanceof RepoReaderError && error.code === "UNKNOWN_REPO")) throw error;
-        this.recordWarning(WARNING_SUPERVISOR_REPO_UNRESOLVED);
-      }
-    }
-    return supervisors;
   }
 
   /**
@@ -741,8 +691,7 @@ export class DelegationRunnerDaemon {
    * Deduplicated diagnostic codes only: this daemon's codes, this repository's
    * publication codes, and its own discovery codes, never paths or values. The
    * ownership conflict is excluded because a record this process wrote is proof
-   * that the conflict is already resolved; it stays visible in `snapshot()`
-   * until a publication of ours succeeds.
+   * that the conflict is already resolved.
    */
   private supervisorWarnings(repoId: string): string[] {
     const discovery = this.lastPass?.repos.find((outcome) => outcome.repoId === repoId)?.warnings ?? [];

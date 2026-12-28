@@ -25,7 +25,8 @@ import {
   RUNNER_RECOVERY_EXHAUSTED,
   RUNNER_RECOVERY_GUIDANCE_REJECTED
 } from "../src/delegation/recovery-policy.js";
-import { DelegationRunnerDaemon, type RunnerDaemonResult } from "../src/runner/runner-daemon.js";
+import type { RunnerDaemonResult } from "../src/runner/runner-daemon.js";
+import { ObservingDaemon } from "./fixtures/observing-daemon.js";
 import type { DelegationRunnerSettings, RunnerStartupEnabled } from "../src/runner/runner-config.js";
 import { GitService } from "../src/services/git-service.js";
 import { RootRegistry } from "../src/services/root-registry.js";
@@ -43,7 +44,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 const tempRoots: string[] = [];
-const startedDaemons: Array<{ daemon: DelegationRunnerDaemon; result: Promise<RunnerDaemonResult> }> = [];
+const startedDaemons: Array<{ daemon: ObservingDaemon; result: Promise<RunnerDaemonResult> }> = [];
 const TEST_TIMEOUT_MS = 90_000;
 const WAIT_TIMEOUT_MS = 30_000;
 /**
@@ -714,7 +715,7 @@ async function createGitRepo(tempRoot: string, repoId: string): Promise<RepoEntr
 function startDaemon(
   fixture: Fixture,
   overrides: Partial<DelegationRunnerSettings> = {}
-): { daemon: DelegationRunnerDaemon; result: Promise<RunnerDaemonResult> } {
+): { daemon: ObservingDaemon; result: Promise<RunnerDaemonResult> } {
   const startup: RunnerStartupEnabled = {
     enabled: true,
     configPath: fixture.configPath,
@@ -734,7 +735,7 @@ function startDaemon(
       ...overrides
     }
   };
-  const daemon = new DelegationRunnerDaemon({ startup });
+  const daemon = new ObservingDaemon({ startup });
   const started = { daemon, result: daemon.run() };
   startedDaemons.push(started);
   return started;
@@ -915,7 +916,7 @@ const PUBLISH_TRANSIENT_WARNINGS: Record<string, true> = {
   RUNNER_LEASE_REFRESH_FAILED: true
 };
 
-function daemonWarnings(daemon: DelegationRunnerDaemon): string[] {
+function daemonWarnings(daemon: ObservingDaemon): string[] {
   return daemon.snapshot().warnings.filter((code) => PUBLISH_TRANSIENT_WARNINGS[code] !== true);
 }
 

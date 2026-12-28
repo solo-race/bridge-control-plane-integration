@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 
 import { resolve } from "node:path";
-import { isAbsoluteHostPath } from "../runtime/fs-helpers.js";
 import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
 import { resolveRunnerStartup } from "../runner/runner-config.js";
 import { runSingleDelegation } from "../runner/single-run-entrypoint.js";
 import { isDirectCliEntry } from "./entrypoint.js";
-import { CliUsageError, parseRunOptions, requiredValue, runIdentity, type RunCodexCliIo } from "./run-options.js";
+import { CliUsageError, controlPlaneOption, parseRunOptions, requiredValue, runIdentity, type RunCodexCliIo } from "./run-options.js";
 
 const MAX_CALL_TIMEOUT_MS = 300_000;
 const USAGE = "Usage: run-codex-task --repo <repo_id> --run <run_id> --control-plane <absolute-path> --config <path> [--call-timeout-ms <1..300000>]";
@@ -56,14 +55,12 @@ export async function runCodexTaskCli(
 }
 
 function parseArguments(argv: string[], cwd: string) {
-  const { values } = parseRunOptions(argv, { valueOptions: ["--control-plane", "--call-timeout-ms"] });
+  const { values } = parseRunOptions(argv, {
+    valueOptions: ["--config", "--repo", "--run", "--control-plane", "--call-timeout-ms"]
+  });
   const { repoId, runId } = runIdentity(values);
 
-  const executablePath = values.get("--control-plane");
-  if (executablePath !== undefined && !isAbsoluteHostPath(executablePath)) {
-    throw new CliUsageError("Invalid value for --control-plane; an absolute path is required.");
-  }
-
+  const executablePath = controlPlaneOption(values);
   const configPath = resolve(cwd, requiredValue(values, "--config"));
   const timeoutText = values.get("--call-timeout-ms");
   const callTimeoutMs = timeoutText === undefined ? undefined : parseCallTimeout(timeoutText);

@@ -19,6 +19,15 @@ export const MAX_HANDOFF_BYTES = 512 * 1024;
  */
 export const MAX_BLOCKED_ADMISSION_RUNS = 50;
 
+export const BoundedControlPlaneRepositoryIdSchema = z.string()
+  .min(1)
+  .max(200)
+  .refine((value) => !/[\0\r\n]/.test(value), "Control-plane ids must not contain control characters.");
+export const BoundedControlPlaneIdentitySchema = z.string()
+  .min(1)
+  .max(1_024)
+  .refine((value) => !/[\0\r\n]/.test(value), "Control-plane ids must not contain control characters.");
+
 export const AgentRunnerRunIdSchema = z.string()
   .regex(/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z-[a-z0-9][a-z0-9-]{0,79}$/);
 
@@ -58,8 +67,9 @@ export const AgentRunnerMetadataSchema = z.object({
   ...CodexRunnerOptionsShape,
   ...PiRunnerModelOptionsShape,
   max_runtime_ms: z.number().int().positive().optional(),
-  // Read-only compatibility for v1 runner metadata, not execution or commit authority.
+  // Read-only compatibility for v1 runner metadata.
   validation_profile: z.string().min(1).optional(),
+  // Scheduling hints, not execution or commit authority.
   auto_start: z.boolean().optional(),
   commit_after_green: z.boolean().optional()
 }).strict();
@@ -233,7 +243,7 @@ const BoundedSupervisorPublisherPidSchema = z.number().int().positive();
  */
 export const AgentRunnerSupervisorStateSchema = z.object({
   schema_version: z.literal(1).default(1),
-  repo_id: z.string().min(1).max(200),
+  repo_id: BoundedControlPlaneRepositoryIdSchema,
   runner: AgentRunnerNameSchema,
   status: z.enum(["starting", "ready", "running", "degraded", "stopping", "stopped"]),
   revision: z.number().int().nonnegative().default(0),
@@ -302,10 +312,10 @@ export const AgentTurnAnswerSchema = z.object({
 
 export const AgentRunnerSessionSchema = z.object({
   schema_version: z.literal(1),
-  repo_id: z.string().min(1).max(200),
+  repo_id: BoundedControlPlaneRepositoryIdSchema,
   run_id: AgentRunnerRunIdSchema,
   provider: AgentRunnerNameSchema,
-  thread_id: z.string().min(1).max(1_024).refine((value) => !/[\0\r\n]/.test(value)),
+  thread_id: BoundedControlPlaneIdentitySchema,
   turn_index: z.number().int().min(0).max(32),
   max_runtime_ms: z.number().int().positive().optional(),
   active_runtime_ms: z.number().int().nonnegative().default(0),
@@ -324,7 +334,7 @@ export const AgentRunnerSessionSchema = z.object({
  */
 export const AgentRunnerAttemptSchema = z.object({
   schema_version: z.literal(1),
-  repo_id: z.string().min(1).max(200),
+  repo_id: BoundedControlPlaneRepositoryIdSchema,
   run_id: AgentRunnerRunIdSchema,
   provider: AgentRunnerNameSchema,
   operation: z.enum(["start", "resume"]),
@@ -346,7 +356,7 @@ export const AgentRunnerAttemptSchema = z.object({
 
 export const AgentInteractionQuestionSchema = z.object({
   schema_version: z.literal(1),
-  repo_id: z.string().min(1).max(200),
+  repo_id: BoundedControlPlaneRepositoryIdSchema,
   run_id: AgentRunnerRunIdSchema,
   turn_index: z.number().int().min(1).max(32),
   questions: z.array(AgentTurnQuestionSchema).min(1).max(3),
@@ -355,7 +365,7 @@ export const AgentInteractionQuestionSchema = z.object({
 
 export const AgentInteractionReplySchema = z.object({
   schema_version: z.literal(1),
-  repo_id: z.string().min(1).max(200),
+  repo_id: BoundedControlPlaneRepositoryIdSchema,
   run_id: AgentRunnerRunIdSchema,
   turn_index: z.number().int().min(1).max(32),
   question_sha256: z.string().regex(/^[a-f0-9]{64}$/),
@@ -384,15 +394,6 @@ export const AgentRunnerLockSchema = z.object({
   acquired_at: z.string().max(64).datetime(),
   updated_at: z.string().max(64).datetime()
 }).strict();
-
-export const BoundedControlPlaneRepositoryIdSchema = z.string()
-  .min(1)
-  .max(200)
-  .refine((value) => !/[\0\r\n]/.test(value), "Control-plane ids must not contain control characters.");
-export const BoundedControlPlaneIdentitySchema = z.string()
-  .min(1)
-  .max(1_024)
-  .refine((value) => !/[\0\r\n]/.test(value), "Control-plane ids must not contain control characters.");
 
 const DeliveryTimestampSchema = z.string().max(64).refine((value) => !Number.isNaN(Date.parse(value)));
 

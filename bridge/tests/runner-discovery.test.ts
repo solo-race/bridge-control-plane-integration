@@ -12,7 +12,7 @@ import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-st
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { RunnerLockStore } from "../src/delegation/runner-lock-store.js";
 import { resolveRunnerStartup } from "../src/runner/runner-config.js";
-import { DelegationRunnerDaemon } from "../src/runner/runner-daemon.js";
+import { ObservingDaemon } from "./fixtures/observing-daemon.js";
 import { DelegationRunDiscovery } from "../src/runner/runner-discovery.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { RootRegistry } from "../src/services/root-registry.js";
@@ -406,7 +406,7 @@ describe("DelegationRunDiscovery", () => {
     });
     expect(await listRunArtifacts(approvedRoot)).toEqual(before);
 
-    const daemon = new DelegationRunnerDaemon({ startup });
+    const daemon = new ObservingDaemon({ startup });
     const running = daemon.run();
     // Wait for an observable pass instead of a fixed window. The claim
     // checkpoint proves the in-flight phase entered the consumer's flow, and the
@@ -601,7 +601,7 @@ async function expectArtifactsUnchanged(
 }
 
 /** Wait for the first observable scan so the stop never depends on a fixed delay. */
-async function waitForFirstScan(daemon: DelegationRunnerDaemon): Promise<void> {
+async function waitForFirstScan(daemon: ObservingDaemon): Promise<void> {
   for (let attempt = 0; attempt < 1_000; attempt += 1) {
     if (daemon.snapshot().lastScanAt !== null) return;
     await sleep(10);

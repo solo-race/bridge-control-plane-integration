@@ -1,3 +1,5 @@
+import { hasControlCharacters } from "../config/schema.js";
+import { isAbsoluteHostPath } from "../runtime/fs-helpers.js";
 import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
 
 export class CliUsageError extends Error {}
@@ -10,9 +12,8 @@ export type RunCodexCliIo = {
 
 export function parseRunOptions(
   argv: string[],
-  { valueOptions = [], flagOptions = [] }: { valueOptions?: string[]; flagOptions?: string[] }
+  { valueOptions, flagOptions = [] }: { valueOptions: string[]; flagOptions?: string[] }
 ) {
-  const allowed = new Set(["--config", "--repo", "--run", ...valueOptions]);
   const values = new Map<string, string>();
   const flags = new Set<string>();
 
@@ -36,7 +37,7 @@ export function parseRunOptions(
       continue;
     }
 
-    if (!allowed.has(name)) {
+    if (!valueOptions.includes(name)) {
       throw new CliUsageError(`Unknown option: ${name}`);
     }
     if (values.has(name)) {
@@ -54,13 +55,21 @@ export function parseRunOptions(
       value = next;
       index += 1;
     }
-    if (!value || /[\0\r\n]/.test(value)) {
+    if (!value || hasControlCharacters(value)) {
       throw new CliUsageError(`Invalid value for ${name}.`);
     }
     values.set(name, value);
   }
 
   return { values, flags };
+}
+
+export function controlPlaneOption(values: Map<string, string>) {
+  const path = values.get("--control-plane");
+  if (path !== undefined && !isAbsoluteHostPath(path)) {
+    throw new CliUsageError("Invalid value for --control-plane; an absolute path is required.");
+  }
+  return path;
 }
 
 export function runIdentity(values: Map<string, string>) {

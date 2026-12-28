@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { AGENT_RUNNER_RUNS_DIR } from "../src/delegation/artifact-contracts.js";
 import { DelegationSupervisorStore } from "../src/delegation/supervisor-store.js";
-import { DelegationRunnerDaemon } from "../src/runner/runner-daemon.js";
+import { ObservingDaemon } from "./fixtures/observing-daemon.js";
 import { sleepUntil } from "../src/runner/runner-sleep.js";
 import { runRunnerMain, type RunnerMainIo } from "../src/runner/main.js";
 import { resolveRunnerStartup, type RunnerStartupEnabled } from "../src/runner/runner-config.js";
@@ -39,6 +39,9 @@ describe("runner daemon entrypoint", () => {
     const scenarios: Array<{ name: string; argv: string[]; message: string }> = [
       { name: "no options", argv: [], message: "Missing required option: --config." },
       { name: "unknown option", argv: ["--root", sandbox.root], message: "Unknown option: --root" },
+      { name: "task-only value", argv: ["--repo=fixture"], message: "Unknown option: --repo" },
+      { name: "cancel-only flag", argv: ["--clear-admission-block"], message: "Unknown option: --clear-admission-block" },
+      { name: "control characters", argv: ["--config=a\nb"], message: "Invalid value for --config." },
       { name: "positional argument", argv: ["config.json"], message: "Unexpected positional argument: config.json" },
       { name: "duplicate option", argv: ["--config=a.json", "--config=b.json"], message: "Duplicate option: --config" },
       { name: "empty value", argv: ["--config="], message: "Invalid value for --config." },
@@ -225,7 +228,7 @@ describe("runner daemon entrypoint", () => {
 
     vi.useFakeTimers();
     try {
-      const daemon = new DelegationRunnerDaemon({ startup });
+      const daemon = new ObservingDaemon({ startup });
       const running = daemon.run();
       try {
         // Startup and every scan do real I/O. Wait for the cadence timer
@@ -256,7 +259,7 @@ describe("runner daemon entrypoint", () => {
   test("does not scan when the stop precedes the run and keeps the first reason", async () => {
     const sandbox = await createSandbox("runner-daemon-prearranged-");
     const startup = await enabledStartup(sandbox);
-    const daemon = new DelegationRunnerDaemon({ startup });
+    const daemon = new ObservingDaemon({ startup });
 
     daemon.requestStop("signal");
     daemon.requestStop("requested");

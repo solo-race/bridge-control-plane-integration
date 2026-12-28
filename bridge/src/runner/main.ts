@@ -1,15 +1,13 @@
 #!/usr/bin/env node
 
-import { isAbsoluteHostPath } from "../runtime/fs-helpers.js";
 import { isDirectCliEntry } from "../cli/entrypoint.js";
 import { resolveConfigPath } from "../config/store.js";
-import { hasControlCharacters } from "../config/schema.js";
+import { CliUsageError, controlPlaneOption, parseRunOptions } from "../cli/run-options.js";
 import { toRepoReaderError } from "../runtime/errors.js";
 import { DelegationRunnerDaemon } from "./runner-daemon.js";
 import { resolveRunnerStartup } from "./runner-config.js";
 
 const USAGE = "Usage: run-codex-runner [--config <path>] [--control-plane <absolute-path>]";
-const VALUE_OPTIONS = ["--config", "--control-plane"];
 
 export type RunnerMainIo = {
   cwd?: string;
@@ -34,8 +32,8 @@ export async function runRunnerMain(argv: string[], io: RunnerMainIo = {}): Prom
   const stderr = io.stderr ?? ((line: string) => process.stderr.write(`${line}\n`));
 
   try {
-    const values = parseArguments(argv);
-    const controlPlaneExecutablePath = values.get("--control-plane");
+    const { values } = parseRunOptions(argv, { valueOptions: ["--config", "--control-plane"] });
+    const controlPlaneExecutablePath = controlPlaneOption(values);
     const startup = await resolveRunnerStartup({
       configPath: resolveConfigPath({ cliConfigPath: values.get("--config"), env, cwd }),
       ...(controlPlaneExecutablePath === undefined ? {} : { controlPlaneExecutablePath })
@@ -71,48 +69,6 @@ export async function runRunnerMain(argv: string[], io: RunnerMainIo = {}): Prom
   }
 }
 
-function parseArguments(argv: string[]): Map<string, string> {
-  const values = new Map<string, string>();
-
-  for (let index = 0; index < argv.length; index += 1) {
-    const argument = argv[index]!;
-    if (!argument.startsWith("--")) {
-      throw new CliUsageError(`Unexpected positional argument: ${argument}`);
-    }
-
-    const separator = argument.indexOf("=");
-    const name = separator < 0 ? argument : argument.slice(0, separator);
-    if (!VALUE_OPTIONS.includes(name)) {
-      throw new CliUsageError(`Unknown option: ${name}`);
-    }
-    if (values.has(name)) {
-      throw new CliUsageError(`Duplicate option: ${name}`);
-    }
-
-    let value: string;
-    if (separator >= 0) {
-      value = argument.slice(separator + 1);
-    } else {
-      const next = argv[index + 1];
-      if (next === undefined || next.startsWith("-")) {
-        throw new CliUsageError(`Missing value for ${name}.`);
-      }
-      value = next;
-      index += 1;
-    }
-    if (!value || hasControlCharacters(value)) {
-      throw new CliUsageError(`Invalid value for ${name}.`);
-    }
-    values.set(name, value);
-  }
-
-  const controlPlaneExecutablePath = values.get("--control-plane");
-  if (controlPlaneExecutablePath !== undefined && !isAbsoluteHostPath(controlPlaneExecutablePath)) {
-    throw new CliUsageError("Invalid value for --control-plane; an absolute path is required.");
-  }
-  return values;
-}
-
 /** Stop the daemon on operator signals; only the direct entry owns process signals. */
 function registerStopHandlers(daemon: DelegationRunnerDaemon): () => void {
   const stopOnSignal = (): void => {
@@ -125,8 +81,6 @@ function registerStopHandlers(daemon: DelegationRunnerDaemon): () => void {
     process.off("SIGTERM", stopOnSignal);
   };
 }
-
-class CliUsageError extends Error {}
 
 if (isDirectCliEntry(import.meta.url, process.argv[1])) {
   const code = await runRunnerMain(process.argv.slice(2));

@@ -37,6 +37,14 @@ test("only absent interactions are missing; empty, oversized and dangling artifa
   await expect(read()).rejects.toMatchObject(invalid);
 });
 
+test("interaction artifacts reject control characters even when the supplied identity matches", async () => {
+  const { store, path } = await fixture();
+  await mkdir(dirname(path));
+  const repo_id = "fixture\nsecond";
+  await writeFile(path, JSON.stringify({ schema_version: 1, ...question, repo_id }));
+  await expect(store.readQuestion(repo_id, runId, 1)).rejects.toMatchObject(invalid);
+});
+
 test("interaction reads and writes reject a redirected directory even inside the repository", async () => {
   const { root, store, path } = await fixture();
   await symlink(root, dirname(path), "dir");

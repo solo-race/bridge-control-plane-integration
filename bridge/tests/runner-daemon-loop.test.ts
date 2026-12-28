@@ -18,7 +18,8 @@ import { DelegationInteractionStore } from "../src/delegation/interaction-store.
 import { DelegationSupervisorStore } from "../src/delegation/supervisor-store.js";
 import { runPaths } from "../src/delegation/run-store.js";
 import { POLL_IDLE_SLICE_MS } from "../src/runner/delegation-polling.js";
-import { DelegationRunnerDaemon, type RunnerDaemonResult } from "../src/runner/runner-daemon.js";
+import type { RunnerDaemonResult } from "../src/runner/runner-daemon.js";
+import { ObservingDaemon } from "./fixtures/observing-daemon.js";
 import type { DelegationRunnerSettings, RunnerStartupEnabled } from "../src/runner/runner-config.js";
 import { RepoReaderError } from "../src/runtime/errors.js";
 import { GitService } from "../src/services/git-service.js";
@@ -38,7 +39,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 const tempRoots: string[] = [];
-const startedDaemons: Array<{ daemon: DelegationRunnerDaemon; result: Promise<RunnerDaemonResult> }> = [];
+const startedDaemons: Array<{ daemon: ObservingDaemon; result: Promise<RunnerDaemonResult> }> = [];
 const TEST_TIMEOUT_MS = 90_000;
 /** A stop request must land long before this window in the responsiveness tests. */
 const STOP_WINDOW_MS = 5_000;
@@ -736,7 +737,7 @@ function startDaemon(
   fixture: Fixture,
   overrides: Partial<DelegationRunnerSettings> = {},
   stderr: (line: string) => void = () => undefined
-): { daemon: DelegationRunnerDaemon; result: Promise<RunnerDaemonResult> } {
+): { daemon: ObservingDaemon; result: Promise<RunnerDaemonResult> } {
   const startup: RunnerStartupEnabled = {
     enabled: true,
     configPath: fixture.configPath,
@@ -756,7 +757,7 @@ function startDaemon(
       ...overrides
     }
   };
-  const daemon = new DelegationRunnerDaemon({ startup, io: { stderr } });
+  const daemon = new ObservingDaemon({ startup, io: { stderr } });
   const started = { daemon, result: daemon.run() };
   startedDaemons.push(started);
   return started;
@@ -890,7 +891,7 @@ const PUBLISH_TRANSIENT_WARNINGS: Record<string, true> = {
   RUNNER_LEASE_REFRESH_FAILED: true
 };
 
-function expectDaemonWarnings(daemon: DelegationRunnerDaemon, forbidden: string[]): void {
+function expectDaemonWarnings(daemon: ObservingDaemon, forbidden: string[]): void {
   const warnings = daemon.snapshot().warnings;
   expect(warnings.filter((code) => PUBLISH_TRANSIENT_WARNINGS[code] !== true)).toEqual(forbidden);
 }
@@ -913,7 +914,7 @@ async function waitFor(
 }
 
 /** Wait for the first completed scan and return its bounded timestamp. */
-async function waitForScan(daemon: DelegationRunnerDaemon): Promise<string> {
+async function waitForScan(daemon: ObservingDaemon): Promise<string> {
   await waitFor("the first scan", async () => daemon.snapshot().lastScanAt !== null);
   return daemon.snapshot().lastScanAt!;
 }

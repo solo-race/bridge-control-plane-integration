@@ -87,7 +87,10 @@ export async function runCodexCancelCli(
 }
 
 function parseArguments(argv: string[], cwd: string) {
-  const { values, flags } = parseRunOptions(argv, { flagOptions: ["--clear-admission-block"] });
+  const { values, flags } = parseRunOptions(argv, {
+    valueOptions: ["--config", "--repo", "--run"],
+    flagOptions: ["--clear-admission-block"]
+  });
   const configPath = resolve(cwd, requiredValue(values, "--config"));
   return { configPath, ...runIdentity(values), clearAdmissionBlock: flags.has("--clear-admission-block") };
 }

@@ -35,7 +35,8 @@ import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { RunnerLockStore } from "../src/delegation/runner-lock-store.js";
 import { AGENT_RUNNER_SUPERVISOR_STATE_PATH } from "../src/delegation/supervisor-store.js";
 import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
-import { DelegationRunnerDaemon, type RunnerDaemonResult } from "../src/runner/runner-daemon.js";
+import type { RunnerDaemonResult } from "../src/runner/runner-daemon.js";
+import { ObservingDaemon } from "./fixtures/observing-daemon.js";
 import type { DelegationRunnerSettings, RunnerStartupEnabled } from "../src/runner/runner-config.js";
 import { progressAdmittedRun } from "../src/runner/runner-progress.js";
 import { AgentRunRuntimeReader } from "../src/services/agent-run-runtime-reader.js";
@@ -64,7 +65,7 @@ const BUDGET_MS = 10_000;
 const OFFSET_MS = 60 * 60_000;
 const tempRoots: string[] = [];
 const consumers: DelegationConsumer[] = [];
-const startedDaemons: Array<{ daemon: DelegationRunnerDaemon; result: Promise<RunnerDaemonResult> }> = [];
+const startedDaemons: Array<{ daemon: ObservingDaemon; result: Promise<RunnerDaemonResult> }> = [];
 
 afterEach(async () => {
   for (const { daemon, result } of startedDaemons.splice(0)) {
@@ -913,7 +914,7 @@ async function createGitRepo(tempRoot: string, repoId: string): Promise<RepoEntr
 function startDaemon(
   fixture: Fixture,
   overrides: Partial<DelegationRunnerSettings> = {}
-): { daemon: DelegationRunnerDaemon; result: Promise<RunnerDaemonResult> } {
+): { daemon: ObservingDaemon; result: Promise<RunnerDaemonResult> } {
   const startup: RunnerStartupEnabled = {
     enabled: true,
     configPath: fixture.configPath,
@@ -933,7 +934,7 @@ function startDaemon(
       ...overrides
     }
   };
-  const daemon = new DelegationRunnerDaemon({ startup });
+  const daemon = new ObservingDaemon({ startup });
   const started = { daemon, result: daemon.run() };
   startedDaemons.push(started);
   return started;
