@@ -17,7 +17,6 @@ import {
   type DelegationTaskV3ToolOutput
 } from "../contracts/delegation-v3.contract.js";
 import { isArtifactReadError } from "../runtime/errors.js";
-import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { isMatchingV3Manifest, readCodexRunManifest, type CodexRunManifest } from "./codex-run-manifest.js";
 import { GitService } from "./git-service.js";
 import { globCovers } from "./glob-service.js";
@@ -30,7 +29,6 @@ import {
   normalizeDelegationTaskV3,
   parseDelegationResultV3
 } from "./delegation-v3-normalizer.js";
-import type { PathSandbox } from "./path-sandbox.js";
 import { hashCanonical } from "./product-contract-service.js";
 import {
   assertCanonicalEqual,
@@ -103,10 +101,7 @@ type ResolvedDelegationV3Child = {
 
 export class DelegationV3LineageService {
   private readonly git: GitService;
-  constructor(
-    private readonly rootPath: string,
-    private readonly sandbox: PathSandbox
-  ) {
+  constructor(private readonly rootPath: string) {
     this.git = new GitService(rootPath);
   }
 
@@ -493,17 +488,12 @@ export class DelegationV3LineageService {
   }
 
   private async readManifest(repoId: string, runId: string): Promise<DelegationRunManifestV3> {
-    const path = codexRunPaths(runId).manifestPath;
     let manifest: CodexRunManifest | undefined;
     try {
-      const resolved = await this.sandbox.resolve(path);
-      if (!resolved.stat.isFile()) {
-        throw lineageError("Delegation v3 parent manifest is unavailable or unsafe.");
-      }
       manifest = await readCodexRunManifest(this.rootPath, runId);
     } catch (error) {
       if (error instanceof SyntaxError) throw lineageError("Delegation v3 parent manifest contains invalid JSON.");
-      if (!isNotFoundError(error)) throw error;
+      throw error;
     }
     if (!manifest) throw lineageError("Delegation v3 parent manifest is unavailable.", { parent_run_id: runId });
     if (!isMatchingV3Manifest(manifest, repoId, runId)) {

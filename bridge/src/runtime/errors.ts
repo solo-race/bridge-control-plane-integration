@@ -131,7 +131,7 @@ export function toRepoReaderError(error: unknown): RepoReaderError {
   if (error instanceof ZodError) {
     const message = error.issues.length === 1
       ? error.issues[0]!.message
-      : error.issues.map((issue) => `${formatPath(issue.path)}: ${issue.message}`).join("; ");
+      : error.issues.map((issue) => `${formatIssuePath("input", issue.path)}: ${issue.message}`).join("; ");
     return new RepoReaderError("VALIDATION_ERROR", message);
   }
   if (error instanceof Error) {
@@ -140,9 +140,6 @@ export function toRepoReaderError(error: unknown): RepoReaderError {
   return new RepoReaderError("INTERNAL_ERROR", "Unexpected internal error");
 }
 
-function formatPath(path: PropertyKey[]): string {
-  if (path.length === 0) {
-    return "input";
-  }
-  return `input.${path.map((segment) => String(segment)).join(".")}`;
+export function formatIssuePath(root: "input" | "config", path: PropertyKey[]): string {
+  return [root, ...path.map(String)].join(".");
 }

@@ -12,7 +12,7 @@ import { DelegationDriftService } from "../src/services/delegation-drift-service
 import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
 import { delegationTaskSha256V3 } from "../src/services/delegation-v3-normalizer.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
-import { codexReviewAttestationAnySha256 } from "../src/services/codex-review-state.js";
+import { hashCanonical } from "../src/services/product-contract-service.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { WritePolicy } from "../src/services/write-policy.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
@@ -221,7 +221,7 @@ async function writeLatePassingReview(
   manifest: DelegationRunManifestV3,
   reviewedAt: string
 ): Promise<void> {
-  const placeholder = CodexReviewAttestationV2Schema.parse({
+  const unsigned = {
     schema_version: 2,
     review_gate_sha256: "d".repeat(64),
     repo_id: manifest.repo_id,
@@ -276,13 +276,9 @@ async function writeLatePassingReview(
       requirement: "required",
       status: "pending",
       source: "manifest"
-    },
-    review_sha256: "0".repeat(64)
-  });
-  const review = CodexReviewAttestationV2Schema.parse({
-    ...placeholder,
-    review_sha256: codexReviewAttestationAnySha256(placeholder)
-  });
+    }
+  };
+  const review = CodexReviewAttestationV2Schema.parse({ ...unsigned, review_sha256: hashCanonical(unsigned) });
   await writeFile(join(root, codexRunPaths(manifest.run_id).reviewPath), `${JSON.stringify(review, null, 2)}\n`);
 }
 

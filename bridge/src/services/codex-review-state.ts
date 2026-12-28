@@ -83,8 +83,8 @@ type ReviewArtifact = {
 };
 
 export async function readReviewAttestation(input: ReviewArtifact, maxBytes: number): Promise<
-  | { attestation: CodexReviewAttestationAny; identityMatches: boolean }
-  | { error: string }
+  | { attestation: CodexReviewAttestationAny; identityMatches: boolean; hashMatches: boolean }
+  | { error: "REVIEW_ATTESTATION_INVALID" }
   | undefined
 > {
   const text = await readSafeRunArtifact(input.root, input.reviewPath, maxBytes);
@@ -97,10 +97,8 @@ export async function readReviewAttestation(input: ReviewArtifact, maxBytes: num
     return { error: "REVIEW_ATTESTATION_INVALID" };
   }
   const identityMatches = attestation.repo_id === input.repoId && attestation.run_id === input.runId;
-  if (attestation.review_sha256 !== codexReviewAttestationAnySha256(attestation)) {
-    return { error: identityMatches ? "REVIEW_ATTESTATION_HASH_MISMATCH" : "REVIEW_ATTESTATION_IDENTITY_MISMATCH" };
-  }
-  return { attestation, identityMatches };
+  const { review_sha256, ...unsigned } = attestation;
+  return { attestation, identityMatches, hashMatches: review_sha256 === hashCanonical(unsigned) };
 }
 
 export async function inspectCodexReviewAttestation(
@@ -112,8 +110,9 @@ export async function inspectCodexReviewAttestation(
       ? { status: "missing", review_path: input.reviewPath, reasons: ["REVIEW_ATTESTATION_MISSING"] }
       : { status: "unavailable", review_path: input.reviewPath, reasons: ["REVIEW_STATE_UNAVAILABLE"] };
   }
-  if ("error" in review || !review.identityMatches) {
-    const reason = "error" in review ? review.error : "REVIEW_ATTESTATION_IDENTITY_MISMATCH";
+  if ("error" in review || !review.identityMatches || !review.hashMatches) {
+    const reason = "error" in review ? review.error
+      : !review.identityMatches ? "REVIEW_ATTESTATION_IDENTITY_MISMATCH" : "REVIEW_ATTESTATION_HASH_MISMATCH";
     return { status: "tampered", review_path: input.reviewPath, reasons: [reason] };
   }
   const { attestation } = review;
@@ -132,10 +131,4 @@ export async function inspectCodexReviewAttestation(
     return { status: "stale", ...summary, reasons: ["REVIEW_STATE_CHANGED"] };
   }
   return { status: "valid", ...summary, reasons: [] };
-}
-
-export function codexReviewAttestationAnySha256(attestation: CodexReviewAttestationAny): string {
-  const unsigned = { ...attestation } as Partial<CodexReviewAttestationAny>;
-  delete unsigned.review_sha256;
-  return hashCanonical(unsigned);
 }

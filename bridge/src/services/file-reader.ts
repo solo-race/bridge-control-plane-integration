@@ -1,3 +1,4 @@
+import type { FetchFileInput } from "../contracts/file.contract.js";
 import { sha256 } from "../runtime/sha256.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
@@ -9,13 +10,7 @@ import { hasSecretValue, redactSecretValues } from "../policies/secret-patterns.
 import { readFilePrefix } from "./bounded-read.js";
 import { rangeOutputLimit, readFileRange } from "./file-range-reader.js";
 
-export type FetchFileOptions = {
-  path: string;
-  start_line?: number;
-  end_line?: number;
-  max_bytes?: number;
-  override_default_excludes?: boolean;
-};
+type FetchFileOptions = Omit<FetchFileInput, "repo_id">;
 
 export class FileReader {
   constructor(private readonly sandbox: PathSandbox) {}

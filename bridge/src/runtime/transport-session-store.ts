@@ -53,11 +53,14 @@ export class TransportSessionStore {
 
   async sweepExpired(): Promise<void> {
     const deadline = Date.now() - this.options.idleTtlMs;
-    const expired = [...this.sessions.entries()].filter(([, entry]) => entry.lastAccessedAt <= deadline);
-    for (const [sessionId] of expired) {
-      this.sessions.delete(sessionId);
+    const expired: StreamableHTTPServerTransport[] = [];
+    for (const [sessionId, entry] of this.sessions) {
+      if (entry.lastAccessedAt <= deadline) {
+        this.sessions.delete(sessionId);
+        expired.push(entry.transport);
+      }
     }
-    await closeTransports(expired.map(([, entry]) => entry));
+    await closeTransports(expired);
   }
 
   async close(sessionId: string): Promise<void> {
@@ -68,15 +71,15 @@ export class TransportSessionStore {
   }
 
   async closeAll(): Promise<void> {
-    const entries = [...this.sessions.values()];
+    const transports = Array.from(this.sessions.values(), (entry) => entry.transport);
     this.sessions.clear();
     this.reservations = 0;
-    await closeTransports(entries);
+    await closeTransports(transports);
   }
 }
 
-async function closeTransports(entries: SessionEntry[]): Promise<void> {
-  const results = await Promise.allSettled(entries.map(({ transport }) => transport.close()));
+async function closeTransports(transports: StreamableHTTPServerTransport[]): Promise<void> {
+  const results = await Promise.allSettled(transports.map((transport) => transport.close()));
   const failures = results.filter((result) => result.status === "rejected").length;
   if (failures) console.error(`Failed to close ${failures} MCP session transport(s).`);
 }

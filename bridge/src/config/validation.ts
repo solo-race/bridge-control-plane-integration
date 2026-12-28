@@ -2,7 +2,7 @@ import { realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { AGENT_RUNNER_RUNS_DIR } from "../policies/delegation-control-artifacts.js";
 import { hasShipOperations } from "../policies/operations-defaults.js";
-import { RepoReaderError } from "../runtime/errors.js";
+import { formatIssuePath, RepoReaderError } from "../runtime/errors.js";
 import { isAbsoluteHostPath, isNotFoundError } from "../runtime/fs-helpers.js";
 import { isRecord } from "../runtime/is-record.js";
 import { codexRunPaths } from "../services/codex-run-paths.js";
@@ -68,7 +68,7 @@ export async function validateConfigDocument(document: unknown, configPath: stri
     return {
       issues: parsed.error.issues.map((issue) => ({
         code: "SCHEMA_INVALID",
-        message: `${formatPath(issue.path)}: ${issue.message}`
+        message: `${formatIssuePath("config", issue.path)}: ${issue.message}`
       })),
       warnings: []
     };
@@ -200,11 +200,4 @@ async function looksLikeGitRepository(root: string): Promise<boolean> {
     }
     throw error;
   }
-}
-
-function formatPath(path: PropertyKey[]): string {
-  if (path.length === 0) {
-    return "config";
-  }
-  return `config.${path.map((segment) => String(segment)).join(".")}`;
 }

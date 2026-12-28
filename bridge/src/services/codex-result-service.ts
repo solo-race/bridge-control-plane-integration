@@ -94,7 +94,7 @@ export class CodexResultService {
       if (await this.resolveOptionalFile(paths.resultPath)) warnings.push("DELEGATION_V3_RESULT_JSON_REQUIRED");
     }
     if (structuredText === undefined && legacyText === undefined) {
-      const reviewLoop = await reviewLoopContext(this.root, this.sandbox, input.repo_id, manifest);
+      const reviewLoop = await reviewLoopContext(this.root, input.repo_id, manifest);
       const emptyScope = emptyScopeEvidence();
       const { acceptanceEvidence, technicalAcceptanceEvidence, productAcceptanceEvidence } =
         correlateReviewAcceptance(manifest, EMPTY_RESULT);
@@ -182,9 +182,8 @@ export class CodexResultService {
     let delegationResultV3: DelegationResultV3 | undefined;
     if (structuredText !== undefined) {
       resultSource = "RESULT.json";
-      const requireV3 = manifest?.schema_version === 3;
-      const parsed = parseStructuredCodexResult(structuredText, input.repo_id, input.run_id, requireV3);
-      if (requireV3) delegationResultV3 = parsed.delegationResult;
+      const parsed = parseStructuredCodexResult(structuredText, input.repo_id, input.run_id, manifest?.schema_version === 3);
+      delegationResultV3 = parsed.delegationResult;
       codexResult = parsed.result;
       warnings.push(...parsed.warnings);
     } else {
@@ -292,7 +291,6 @@ export class CodexResultService {
     const { suppressHappyPath, gitReview: safeGitReview, technicalReadiness } = readiness;
     const reviewLoop = await reviewLoopContext(
       this.root,
-      this.sandbox,
       input.repo_id,
       manifest,
       { result: delegationResultV3, baselineVerified, scope: scopeEvidence },

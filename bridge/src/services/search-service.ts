@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
+import type { SearchInput } from "../contracts/search.contract.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { classifyFile } from "./file-classifier.js";
@@ -7,15 +8,7 @@ import { isExcludedByGlob, isIncludedByGlob } from "./glob-service.js";
 import { PathSandbox } from "./path-sandbox.js";
 import { encodeTreeCursor, RepoTreeService } from "./repo-tree-service.js";
 
-export type SearchOptions = {
-  query: string;
-  mode?: "literal" | "regex";
-  include_globs?: string[];
-  exclude_globs?: string[];
-  context_lines?: number;
-  max_results?: number;
-  cursor?: string;
-};
+type SearchOptions = Omit<SearchInput, "repo_id">;
 
 const ScanCursorSchema = z.object({
   treeCursor: z.string().optional(),

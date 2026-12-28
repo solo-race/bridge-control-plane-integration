@@ -1,21 +1,12 @@
 import { readdir } from "node:fs/promises";
+import type { RepoTreeInput } from "../contracts/repo.contract.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isBuildOutputPath, isDependencyPath } from "./file-classifier.js";
 import { IgnoreEngine } from "./ignore-engine.js";
 import { PathSandbox, validateRepoPath } from "./path-sandbox.js";
 
-export type TreeOptions = {
-  path?: string;
-  max_depth?: number;
-  page_size?: number;
-  include_files?: boolean;
-  respect_default_excludes?: boolean;
-  include_generated?: boolean;
-  include_dependencies?: boolean;
-  cursor?: string;
-  exclude_prefixes?: string[];
-};
+type TreeOptions = Omit<RepoTreeInput, "repo_id"> & { exclude_prefixes?: string[] };
 
 type TreeEntry = {
   path: string;

@@ -346,7 +346,7 @@ export class DelegationGateService {
     if (!review) {
       return runDecision(input, mode, "open", "missing", ["DELEGATION_REVIEW_ATTESTATION_MISSING"]);
     }
-    if ("error" in review) {
+    if ("error" in review || !review.hashMatches) {
       return runDecision(input, mode, "tampered", "tampered", ["DELEGATION_REVIEW_ATTESTATION_TAMPERED"]);
     }
     const { attestation } = review;

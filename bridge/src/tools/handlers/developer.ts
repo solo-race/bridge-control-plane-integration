@@ -31,7 +31,7 @@ import { audit } from "../../runtime/telemetry.js";
 import type { ChangePlanInput } from "../../contracts/change-plan.contract.js";
 import type { ContextMapInput } from "../../contracts/context-map.contract.js";
 import type { DocumentReviewInput } from "../../contracts/document-review.contract.js";
-import type { ReadManyInput } from "../../contracts/file.contract.js";
+import type { FetchFileInput, ReadManyInput } from "../../contracts/file.contract.js";
 import type { DownloadFileInput, UploadFileInput } from "../../contracts/file-transfer.contract.js";
 import type { GitDiffInput } from "../../contracts/git.contract.js";
 import type { GitRecoverInput, GitStageCommitInput } from "../../contracts/git-operations.contract.js";
@@ -42,15 +42,13 @@ import type { ImagePreviewInput } from "../../contracts/image-preview.contract.j
 import type { LastWriteInput } from "../../contracts/operation-receipt.contract.js";
 import type { PolicyExplainInput } from "../../contracts/policy.contract.js";
 import type { ProjectBriefInput } from "../../contracts/project.contract.js";
-import type { RepoInput } from "../../contracts/repo.contract.js";
+import type { RepoInput, RepoTreeInput } from "../../contracts/repo.contract.js";
+import type { SearchInput } from "../../contracts/search.contract.js";
 import type { ShipReviewToolInput } from "../../contracts/ship-review.contract.js";
 import type { SymbolContextInput } from "../../contracts/symbol-context.contract.js";
 import type { ValidateInput } from "../../contracts/validation.contract.js";
 import type { CurrentWorkSessionInput, StartWorkSessionInput, UpdateWorkSessionInput } from "../../contracts/work-session.contract.js";
 import type { WriteChangesInput, WriteFileInput } from "../../contracts/write.contract.js";
-import type { FetchFileOptions } from "../../services/file-reader.js";
-import type { SearchOptions } from "../../services/search-service.js";
-import type { TreeOptions } from "../../services/repo-tree-service.js";
 import { assertExpectedHead, readHeadSha, safeTool, type ToolHandler } from "../handler-support.js";
 
 export const listRootsHandler: ToolHandler = async (_input, context) => {
@@ -72,14 +70,14 @@ export const lastWriteHandler: ToolHandler = async (input, context) => safeTool<
   return createSuccessEnvelope(result, result.found ? `Last write receipt found for ${args.repo_id}.` : "No last write receipt found.");
 });
 
-export const treeHandler: ToolHandler = async (input, context) => safeTool<TreeOptions & RepoInput>("repo_tree", input, async (args) => {
+export const treeHandler: ToolHandler = async (input, context) => safeTool<RepoTreeInput>("repo_tree", input, async (args) => {
   const repo = context.registry.get(args.repo_id);
   const result = await new RepoTreeService(new PathSandbox(repo.root)).tree(args);
   audit({ tool: "repo_tree", repo_id: args.repo_id, counts: { entries: result.entries.length }, truncated: result.truncated });
   return createSuccessEnvelope(result, `Returned ${result.entries.length} tree entries.`);
 });
 
-export const searchHandler: ToolHandler = async (input, context) => safeTool<SearchOptions & RepoInput>("repo_search", input, async (args) => {
+export const searchHandler: ToolHandler = async (input, context) => safeTool<SearchInput>("repo_search", input, async (args) => {
   const repo = context.registry.get(args.repo_id);
   const result = await new SearchService(new PathSandbox(repo.root)).search(args);
   audit({ tool: "repo_search", repo_id: args.repo_id, counts: { results: result.returned_count }, truncated: result.truncated });
@@ -89,7 +87,7 @@ export const searchHandler: ToolHandler = async (input, context) => safeTool<Sea
   return createSuccessEnvelope(result, summary);
 });
 
-export const fetchFileHandler: ToolHandler = async (input, context) => safeTool<FetchFileOptions & RepoInput>("repo_fetch_file", input, async (args) => {
+export const fetchFileHandler: ToolHandler = async (input, context) => safeTool<FetchFileInput>("repo_fetch_file", input, async (args) => {
   const repo = context.registry.get(args.repo_id);
   const result = await new FileReader(new PathSandbox(repo.root)).read(args);
   audit({ tool: "repo_fetch_file", repo_id: args.repo_id, paths: [result.path], counts: { bytes: result.size_bytes }, truncated: result.truncated, warnings: result.warnings });

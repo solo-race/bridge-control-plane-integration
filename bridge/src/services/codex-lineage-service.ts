@@ -5,7 +5,6 @@ import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { countLineageChildren, MAX_LINEAGE_CHILDREN } from "./lineage-children.js";
 import type { CodexRunManifest, CodexRunManifestV2 } from "./codex-run-manifest.js";
-import type { PathSandbox } from "./path-sandbox.js";
 import { parseLegacyCodexResult } from "../legacy/codex-v2/result.js";
 import { parseStructuredCodexResult } from "./codex-result-parser.js";
 import type { DelegationTaskV3ToolOutput } from "../contracts/delegation-v3.contract.js";
@@ -77,7 +76,6 @@ async function reviewLoopMetadata(
 
 export async function reviewLoopContext(
   root: string | undefined,
-  sandbox: PathSandbox,
   repoId: string,
   manifest: CodexRunManifest | undefined,
   evidence?: DelegationV3ReviewEvidence,
@@ -102,7 +100,7 @@ export async function reviewLoopContext(
         }
       };
     }
-    return new DelegationV3LineageService(root, sandbox).reviewLoop(repoId, manifest, evidence, productReviewCorrection);
+    return new DelegationV3LineageService(root).reviewLoop(repoId, manifest, evidence, productReviewCorrection);
   }
   return {
     metadata: await reviewLoopMetadata(root, repoId, manifest)

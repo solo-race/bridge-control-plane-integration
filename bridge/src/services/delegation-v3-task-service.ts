@@ -63,7 +63,7 @@ export class DelegationV3TaskService {
     this.writer = new FileWriter(root, sandbox, writePolicy);
     this.git = new GitService(root);
     this.productContracts = new ProductContractService(sandbox);
-    this.lineage = new DelegationV3LineageService(root, sandbox);
+    this.lineage = new DelegationV3LineageService(root);
     this.gates = new DelegationGateService(root);
     this.drift = new DelegationDriftService(root, sandbox);
   }

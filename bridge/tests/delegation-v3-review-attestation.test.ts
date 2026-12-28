@@ -7,7 +7,7 @@ import { CodexReviewAttestationV2Schema } from "../src/contracts/codex-review-at
 import { CodexReviewResultSchema } from "../src/contracts/codex-task.contract.js";
 import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
 import { CodexReviewAttestationService } from "../src/services/codex-review-attestation-service.js";
-import { codexReviewAttestationAnySha256 } from "../src/services/codex-review-state.js";
+import { hashCanonical } from "../src/services/product-contract-service.js";
 import { CodexResultService } from "../src/services/codex-result-service.js";
 import { DelegationDriftService } from "../src/services/delegation-drift-service.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
@@ -84,7 +84,8 @@ describe("RNV-03B review attestation", () => {
     const artifact = CodexReviewAttestationV2Schema.parse(JSON.parse(
       await readFile(join(fixture.root, result.review_path), "utf8")
     ));
-    expect(artifact.review_sha256).toBe(codexReviewAttestationAnySha256(artifact));
+    const { review_sha256, ...unsigned } = artifact;
+    expect(review_sha256).toBe(hashCanonical(unsigned));
     expect(artifact.binding.state_sha256).toBe(before.review_state.state_sha256);
     expect(artifact.schema_version).toBe(2);
     if (artifact.schema_version !== 2) throw new Error("Expected gate-bound review attestation v2.");
@@ -275,9 +276,13 @@ describe("RNV-03B review attestation", () => {
     });
     expect(review.warnings).toContain("DELEGATION_V3_REVIEW_ATTESTATION_TAMPERED");
 
-    const foreign = CodexReviewAttestationV2Schema.parse({ ...artifact, repo_id: "another" });
-    foreign.review_sha256 = codexReviewAttestationAnySha256(foreign);
-    await writeFile(path, JSON.stringify(foreign));
+    const { review_sha256, ...unsigned } = CodexReviewAttestationV2Schema.parse({ ...artifact, repo_id: "another" });
+    await writeFile(path, JSON.stringify({ ...unsigned, review_sha256 }));
+    const bothMismatched = await reviewService(fixture.root).review({ repo_id: "fixture", run_id: PRODUCT_RUN });
+    expect(bothMismatched.review_attestation).toMatchObject({
+      status: "tampered", reasons: ["REVIEW_ATTESTATION_IDENTITY_MISMATCH"]
+    });
+    await writeFile(path, JSON.stringify({ ...unsigned, review_sha256: hashCanonical(unsigned) }));
     const mismatched = await reviewService(fixture.root).review({ repo_id: "fixture", run_id: PRODUCT_RUN });
     expect(mismatched.review_attestation).toMatchObject({
       status: "tampered", reasons: ["REVIEW_ATTESTATION_IDENTITY_MISMATCH"]

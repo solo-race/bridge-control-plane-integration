@@ -10,7 +10,7 @@ import {
 } from "../src/contracts/delegation-v3.contract.js";
 import { DelegationRunStore } from "../src/delegation/run-store.js";
 import { CodexResultService } from "../src/services/codex-result-service.js";
-import { parseCodexRunManifest } from "../src/services/codex-run-manifest.js";
+import * as manifests from "../src/services/codex-run-manifest.js";
 import { DelegationV3LineageService } from "../src/services/delegation-v3-lineage-service.js";
 import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
 import { GitReviewService } from "../src/services/git-review-service.js";
@@ -82,10 +82,13 @@ describe("Delegation v3 lineage", () => {
     const review = await reviewService(root).review({ repo_id: "fixture", run_id: parent.run_id });
     const child = await service.write({ ...childPayload(review.next_tool_payloads?.repo_write_codex_task), run_id: CHILD_ONE_ID });
     const manifest = await readV3Manifest(root, child.manifest_path);
-    const sandbox = new PathSandbox(root);
-    const bug = new TypeError("unexpected resolver failure");
-    vi.spyOn(sandbox, "resolve").mockRejectedValueOnce(bug);
-    await expect(new DelegationV3LineageService(root, sandbox).reviewLoop("fixture", manifest)).rejects.toBe(bug);
+    const bug = new TypeError("unexpected manifest reader failure");
+    const reader = vi.spyOn(manifests, "readCodexRunManifest").mockRejectedValueOnce(bug);
+    try {
+      await expect(new DelegationV3LineageService(root).reviewLoop("fixture", manifest)).rejects.toBe(bug);
+    } finally {
+      reader.mockRestore();
+    }
   });
 
   test("returns a structured lineage error when the requested parent run is missing", async () => {
@@ -143,7 +146,7 @@ describe("Delegation v3 lineage", () => {
     expect((await readV3Manifest(root, child.manifest_path)).authorization.effective_scope).toEqual(narrowed);
   });
 
-  test.each(["PROMPT.md", "RESULT.json"])("rejects an unsafe parent %s without treating it as missing", async (name) => {
+  test.each(["run.json", "PROMPT.md", "RESULT.json"])("rejects an unsafe parent %s without treating it as missing", async (name) => {
     const { root } = await lineageFixture();
     const service = taskService(root);
     const parent = await service.write(rootTask());
@@ -623,7 +626,7 @@ function reviewService(root: string): CodexResultService {
 }
 
 async function readV3Manifest(root: string, path: string) {
-  const manifest = parseCodexRunManifest(JSON.parse(await readFile(join(root, path), "utf8")) as unknown);
+  const manifest = manifests.parseCodexRunManifest(JSON.parse(await readFile(join(root, path), "utf8")) as unknown);
   if (manifest.schema_version !== 3) throw new Error("Expected Delegation v3 manifest.");
   return manifest;
 }

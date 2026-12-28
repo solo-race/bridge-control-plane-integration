@@ -152,7 +152,8 @@ export class DelegationDriftService {
         repoId: manifest.repo_id, runId: manifest.run_id
       }, MAX_REVIEW_BYTES);
       if (!review) return undefined;
-      if ("attestation" in review && review.identityMatches && review.attestation.review_requirement === manifest.review_requirement) {
+      if ("attestation" in review && review.identityMatches && review.hashMatches
+        && review.attestation.review_requirement === manifest.review_requirement) {
         const { product_verdict, reviewed_at } = review.attestation;
         return { product_verdict, reviewed_at };
       }

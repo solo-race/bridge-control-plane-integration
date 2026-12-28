@@ -93,7 +93,7 @@ export class LegacyCodexV2TaskFixture {
       if (parent?.schema_version !== 2 || parent.repo_id !== input.repo_id || parent.run_id !== parentRunId) {
         throw lineageError("Corrective children require a matching v2 parent run.");
       }
-      const { metadata: loop } = await reviewLoopContext(this.root, this.sandbox, input.repo_id, parent);
+      const { metadata: loop } = await reviewLoopContext(this.root, input.repo_id, parent);
       if (loop.status !== "eligible" || loop.next_child_index === null) {
         throw lineageError("Parent run is not eligible for a corrective child.");
       }

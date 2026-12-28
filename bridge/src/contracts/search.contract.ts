@@ -10,6 +10,7 @@ export const SearchInputSchema = RepoInputSchema.extend({
   max_results: z.number().int().positive().optional(),
   cursor: z.string().optional()
 });
+export type SearchInput = z.input<typeof SearchInputSchema>;
 
 const SearchResultSchema = z.object({
   path: z.string(),

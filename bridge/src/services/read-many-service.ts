@@ -1,3 +1,4 @@
+import type { ReadManyInput } from "../contracts/file.contract.js";
 import { RootRegistry } from "./root-registry.js";
 import { PathSandbox } from "./path-sandbox.js";
 import { FileReader } from "./file-reader.js";
@@ -6,15 +7,7 @@ import { isExcludedByGlob, isIncludedByGlob } from "./glob-service.js";
 import { parseOffsetCursor } from "./offset-cursor.js";
 import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
 
-type ReadManyOptions = {
-  paths?: string[];
-  include_globs?: string[];
-  exclude_globs?: string[];
-  max_files?: number;
-  max_bytes_per_file?: number;
-  max_total_bytes?: number;
-  cursor?: string;
-};
+type ReadManyOptions = Omit<ReadManyInput, "repo_id">;
 
 export type ReadManyResult = {
   files: Array<Awaited<ReturnType<FileReader["read"]>>>;

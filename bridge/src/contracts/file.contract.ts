@@ -17,6 +17,7 @@ export const FetchFileInputSchema = RepoInputSchema.extend({
   max_bytes: z.number().int().positive().optional(),
   override_default_excludes: z.boolean().optional()
 });
+export type FetchFileInput = z.input<typeof FetchFileInputSchema>;
 
 export const ReadManyInputSchema = RepoInputSchema.extend({
   paths: z.array(z.string()).optional(),
