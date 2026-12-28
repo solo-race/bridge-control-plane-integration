@@ -1,16 +1,11 @@
 import { constants, type Stats } from "node:fs";
-import { lstat, mkdir, open, realpath, type FileHandle } from "node:fs/promises";
-import { join } from "node:path";
+import { open, type FileHandle } from "node:fs/promises";
 import { sha256 } from "../runtime/sha256.js";
 import { MAX_CHUNK_BYTES, MAX_TRANSFER_BYTES } from "../contracts/file-transfer.contract.js";
 import { isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
-import { PRIVATE_KEY_MARKER } from "../policies/secret-patterns.js";
+import { hasSecretValue, PRIVATE_KEY_MARKER } from "../policies/secret-patterns.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { isNotFoundError } from "../runtime/fs-helpers.js";
-import { PathSandbox, validateRepoPath } from "./path-sandbox.js";
-import { SecretScanner } from "./secret-scanner.js";
-
-const scanner = new SecretScanner();
+import { validateRepoPath } from "./path-sandbox.js";
 
 export function transferPath(path: string): string {
   if (path.startsWith("\\") || /[\0\n\r:]/.test(path)) {
@@ -32,36 +27,6 @@ export function transferPath(path: string): string {
   return normalized;
 }
 
-// Check each parent before creating anything. Never follow an alias into a
-// different write glob, an internal run directory or a nested repository.
-export async function checkParents(root: string, path: string, mode: "existing" | "allow_missing" | "create") {
-  if (await realpath(root) !== root) {
-    throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "The approved repository root has moved.");
-  }
-  const sandbox = new PathSandbox(root);
-  let parent = "";
-  for (const part of path.split("/").slice(0, -1)) {
-    parent = parent ? `${parent}/${part}` : part;
-    const absolute = join(root, parent);
-    try {
-      const stat = await lstat(absolute);
-      if (stat.isSymbolicLink() || await realpath(absolute) !== absolute) {
-        throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "Transfers do not follow symbolic link parents.");
-      }
-      if (!stat.isDirectory() || (await sandbox.classifyBoundary(parent)).kind !== "normal") {
-        throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Not a directory in this repository: ${parent}`);
-      }
-    } catch (error) {
-      if (!isNotFoundError(error)) throw error;
-      if (mode === "allow_missing") return;
-      if (mode !== "create") {
-        throw new RepoReaderError("WRITE_PARENT_MISSING", `Parent directory does not exist: ${parent}`);
-      }
-      await mkdir(absolute);
-    }
-  }
-}
-
 // Exact byte transfers cannot redact. Scan the complete file, not just the
 // requested range: tokens and private key markers can span any chunk boundary.
 export function assertTransferContent(bytes: Buffer): void {
@@ -71,7 +36,7 @@ export function assertTransferContent(bytes: Buffer): void {
     const newline = bytes.indexOf(0x0a, start + MAX_CHUNK_BYTES);
     const end = newline === -1 ? bytes.length : newline + 1;
     const text = bytes.toString("utf8", start, end);
-    if (text.search(PRIVATE_KEY_MARKER) !== -1 || scanner.hasSecretValue(text)) {
+    if (text.search(PRIVATE_KEY_MARKER) !== -1 || hasSecretValue(text)) {
       throw new RepoReaderError("SECRET_CANDIDATE_BLOCKED", "Secret content cannot be transferred.");
     }
     start = end;

@@ -34,7 +34,7 @@ import type { DelegationRuntimeBudget } from "../src/delegation/runtime-budget.j
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { RunnerLockStore } from "../src/delegation/runner-lock-store.js";
 import { AGENT_RUNNER_SUPERVISOR_STATE_PATH } from "../src/delegation/supervisor-store.js";
-import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
 import { DelegationRunnerDaemon, type RunnerDaemonResult } from "../src/runner/runner-daemon.js";
 import type { DelegationRunnerSettings, RunnerStartupEnabled } from "../src/runner/runner-config.js";
 import { progressAdmittedRun } from "../src/runner/runner-progress.js";
@@ -933,7 +933,7 @@ function startDaemon(
       ...overrides
     }
   };
-  const daemon = new DelegationRunnerDaemon({ startup, io: { stdout: () => undefined, stderr: () => undefined } });
+  const daemon = new DelegationRunnerDaemon({ startup });
   const started = { daemon, result: daemon.run() };
   startedDaemons.push(started);
   return started;

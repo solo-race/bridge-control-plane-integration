@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, rename, unlink } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { readFile, rename, unlink } from "node:fs/promises";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { sha256 } from "../runtime/sha256.js";
 import type { OperationLedgerEntry } from "../contracts/operation-receipt.contract.js";
@@ -12,14 +12,14 @@ import {
 } from "../contracts/patchset.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
-import { FileWriter } from "./file-writer.js";
+import { FileWriter, matchEdit } from "./file-writer.js";
 import { GitOperationsService } from "./git-operations-service.js";
 import { GitReviewService } from "./git-review-service.js";
 import { GitService } from "./git-service.js";
 import { OperationReceiptService } from "./operation-receipt-service.js";
 import { OperationsPolicy } from "./operations-policy.js";
 import { PatchsetManifestStore, patchsetAffectedPaths } from "./patchset-manifest-store.js";
-import { PathSandbox } from "./path-sandbox.js";
+import { checkParents, PathSandbox } from "./path-sandbox.js";
 import { WritePolicy } from "./write-policy.js";
 import {
   changedPathsForResults,
@@ -221,44 +221,9 @@ export class PatchsetService {
     }
 
     const dryRun = args.dry_run ?? false;
-    if (dryRun) {
-      const planned = await Promise.all(manifest.files.map((file) => this.applyFile(file, true)));
-      return PatchsetApplyResultSchema.parse({
-        ok: true,
-        dry_run: true,
-        patchset_id: args.patchset_id,
-        changed_paths: changedPathsForResults(planned),
-        created_paths: planned.filter((file) => file.operation === "create" && file.changed).map((file) => file.path),
-        modified_paths: planned.filter((file) => (file.operation === "modify" || file.operation === "edit") && file.changed).map((file) => file.path),
-        deleted_paths: planned.filter((file) => file.operation === "delete" && file.changed).map((file) => file.path),
-        renamed_paths: planned.filter((file) => file.operation === "rename" && file.changed && file.new_path).map((file) => ({ from: file.path, to: file.new_path! })),
-        hunk_diagnostics: hunkDiagnosticsForResults(planned),
-        counts: {
-          files: manifest.files.length,
-          changed: planned.filter((file) => file.changed).length,
-          created: planned.filter((file) => file.operation === "create" && file.changed).length,
-          modified: planned.filter((file) => (file.operation === "modify" || file.operation === "edit") && file.changed).length,
-          deleted: planned.filter((file) => file.operation === "delete" && file.changed).length,
-          renamed: planned.filter((file) => file.operation === "rename" && file.changed).length,
-          edited: planned.filter((file) => file.operation === "edit" && file.changed).length
-        },
-        warnings: [],
-        next_tool_payloads: {
-          repo_review_patchset: { repo_id: args.repo_id, patchset_id: args.patchset_id }
-        }
-      });
-    }
-
-    const snapshots = await captureSnapshots(this.root, patchsetAffectedPaths(manifest.files));
-    const results: PatchsetApplyFileResult[] = [];
-    try {
-      for (const file of manifest.files) {
-        results.push(await this.applyFile(file, false));
-      }
-    } catch (error) {
-      await restoreSnapshots(this.root, snapshots);
-      throw error;
-    }
+    const results = dryRun
+      ? await Promise.all(manifest.files.map((file) => this.applyFile(file, true)))
+      : await this.applyWithRecovery(manifest.files);
 
     const changedResults = results.filter((result) => result.changed);
     const createdPaths = changedResults.filter((result) => result.operation === "create").map((result) => result.path);
@@ -269,6 +234,31 @@ export class PatchsetService {
       .map((result) => ({ from: result.path, to: result.new_path! }));
     const changedPaths = changedPathsForResults(changedResults);
     const hunkDiagnostics = hunkDiagnosticsForResults(results);
+    const summary = {
+      ok: true,
+      dry_run: dryRun,
+      patchset_id: args.patchset_id,
+      changed_paths: changedPaths,
+      created_paths: createdPaths,
+      modified_paths: modifiedPaths,
+      deleted_paths: deletedPaths,
+      renamed_paths: renamedPaths,
+      hunk_diagnostics: hunkDiagnostics,
+      counts: {
+        files: manifest.files.length,
+        changed: changedResults.length,
+        created: createdPaths.length,
+        modified: modifiedPaths.length,
+        deleted: deletedPaths.length,
+        renamed: renamedPaths.length,
+        edited: changedResults.filter((result) => result.operation === "edit").length
+      },
+      next_tool_payloads: {
+        repo_review_patchset: { repo_id: args.repo_id, patchset_id: args.patchset_id }
+      }
+    };
+    if (dryRun) return PatchsetApplyResultSchema.parse({ ...summary, warnings: [] });
+
     const requestedRollbackHint = rollbackHintForResults(changedResults, Boolean(rollbackHead));
     const pendingRollbackHint = rollbackHintForResults(
       changedResults,
@@ -313,30 +303,15 @@ export class PatchsetService {
     );
 
     return PatchsetApplyResultSchema.parse({
-      ok: true,
-      dry_run: false,
-      patchset_id: args.patchset_id,
-      ...(receipt.operation_receipt ? { operation_id: receipt.operation_receipt.operation_id } : {}),
-      changed_paths: changedPaths,
-      created_paths: createdPaths,
-      modified_paths: modifiedPaths,
-      deleted_paths: deletedPaths,
-      renamed_paths: renamedPaths,
-      hunk_diagnostics: hunkDiagnostics,
-      counts: {
-        files: manifest.files.length,
-        changed: changedResults.length,
-        created: createdPaths.length,
-        modified: modifiedPaths.length,
-        deleted: deletedPaths.length,
-        renamed: renamedPaths.length,
-        edited: changedResults.filter((result) => result.operation === "edit").length
-      },
+      ...summary,
       rollback_hint: rollbackHint,
-      ...(receipt.operation_receipt ? { operation_receipt: receipt.operation_receipt } : {}),
+      ...(receipt.operation_receipt ? {
+        operation_id: receipt.operation_receipt.operation_id,
+        operation_receipt: receipt.operation_receipt
+      } : {}),
       warnings: receipt.warnings,
       next_tool_payloads: {
-        repo_review_patchset: { repo_id: args.repo_id, patchset_id: args.patchset_id },
+        ...summary.next_tool_payloads,
         ...(changedResults.length > 0 && rollbackHead && rollbackRecorded
           ? {
               repo_rollback_patchset: {
@@ -348,6 +323,20 @@ export class PatchsetService {
           : {})
       }
     });
+  }
+
+  private async applyWithRecovery(files: PatchsetManifest["files"]): Promise<PatchsetApplyFileResult[]> {
+    const snapshots = await captureSnapshots(this.root, patchsetAffectedPaths(files));
+    const results: PatchsetApplyFileResult[] = [];
+    try {
+      for (const file of files) {
+        results.push(await this.applyFile(file, false));
+      }
+    } catch (error) {
+      await restoreSnapshots(this.root, snapshots);
+      throw error;
+    }
+    return results;
   }
 
   private async validateApplyFile(file: PatchsetManifest["files"][number]): Promise<void> {
@@ -371,7 +360,7 @@ export class PatchsetService {
     if (file.operation === "rename") {
       await this.validateExistingRegularFile(file.path, file.expected_old_sha256);
       await assertTrackedPath(this.root, file.path);
-      await this.validateMissingPath(file.new_path);
+      await this.validateMissingPath(file.new_path, "allow_missing");
       return;
     }
     if (file.operation === "edit") {
@@ -401,7 +390,8 @@ export class PatchsetService {
 
     if (file.operation === "edit") {
       const validation = await this.validateEditFile(file);
-      const result = await this.writer.writeGroupedEdit({
+      const result = await this.writer.write({
+        action: "edit",
         path: file.path,
         edits: file.hunks.map((hunk) => ({ type: "replace", find: hunk.find, replace: hunk.replace })),
         expected_old_sha256: file.expected_old_sha256,
@@ -432,9 +422,8 @@ export class PatchsetService {
 
     if (file.operation === "rename") {
       const existing = await this.validateExistingRegularFile(file.path, file.expected_old_sha256);
-      await this.validateMissingPath(file.new_path);
+      await this.validateMissingPath(file.new_path, dryRun ? "allow_missing" : "create");
       if (!dryRun) {
-        await mkdir(dirname(join(this.root, file.new_path)), { recursive: true });
         await rename(existing.absolutePath, join(this.root, file.new_path));
       }
       return {
@@ -464,10 +453,10 @@ export class PatchsetService {
     const diagnostics: PatchsetHunkDiagnostic[] = [];
     for (let index = 0; index < file.hunks.length; index += 1) {
       const hunk = file.hunks[index]!;
-      const occurrences = countOccurrences(currentText, hunk.find);
-      if (occurrences !== 1) {
-        const status = occurrences === 0 ? "not_found" : "not_unique";
-        diagnostics.push({ path: file.path, hunk_index: index, status, occurrences });
+      const match = matchEdit(currentText, { type: "replace", ...hunk });
+      if (match.status !== "matched") {
+        const occurrences = match.status === "not_found" ? 0 : countOccurrences(currentText, hunk.find);
+        diagnostics.push({ path: file.path, hunk_index: index, status: match.status, occurrences });
         throw new RepoReaderError("PATCHSET_HUNK_VALIDATION_FAILED", `Structured patchset hunk ${index} failed for ${file.path}.`, {
           diagnostics: {
             failed_path: file.path,
@@ -476,14 +465,15 @@ export class PatchsetService {
           }
         });
       }
-      diagnostics.push({ path: file.path, hunk_index: index, status: "matched", occurrences });
-      currentText = currentText.replace(hunk.find, hunk.replace);
+      diagnostics.push({ path: file.path, hunk_index: index, status: "matched", occurrences: 1 });
+      currentText = match.text;
     }
     return diagnostics;
   }
 
   private async validateExistingRegularFile(path: string, expectedSha?: string): Promise<{ absolutePath: string; content: Buffer; sha256: string }> {
     const resolved = await this.sandbox.resolve(path);
+    await checkParents(this.root, resolved.repoPath, "existing");
     if (!resolved.stat.isFile()) {
       throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", "Patchset operation supports regular files only.", {
         diagnostics: { failed_path: path }
@@ -503,43 +493,19 @@ export class PatchsetService {
     return { absolutePath: resolved.absolutePath, content, sha256: currentSha };
   }
 
-  private async validateMissingPath(path: string): Promise<void> {
-    try {
-      const resolved = await this.sandbox.resolve(path);
-      const content = resolved.stat.isFile() ? await readFile(resolved.absolutePath) : undefined;
-      throw new RepoReaderError("WRITE_TARGET_EXISTS", `Path already exists: ${path}`, {
-        diagnostics: {
-          failed_path: path,
-          ...(content ? { current_sha256: sha256(content) } : {})
-        }
-      });
-    } catch (error) {
-      if (isNotFoundError(error)) {
-        await this.validateDestinationParent(path);
-        return;
+  private async validateMissingPath(path: string, mode: "allow_missing" | "create"): Promise<void> {
+    const resolved = await this.sandbox.resolve(path).catch((error) => {
+      if (!isNotFoundError(error)) throw error;
+    });
+    await checkParents(this.root, path, mode);
+    if (!resolved) return;
+    const content = resolved.stat.isFile() ? await readFile(resolved.absolutePath) : undefined;
+    throw new RepoReaderError("WRITE_TARGET_EXISTS", `Path already exists: ${path}`, {
+      diagnostics: {
+        failed_path: path,
+        ...(content ? { current_sha256: sha256(content) } : {})
       }
-      throw error;
-    }
-  }
-
-  private async validateDestinationParent(path: string): Promise<void> {
-    const parent = dirname(path);
-    if (parent === ".") {
-      return;
-    }
-    try {
-      const resolved = await this.sandbox.resolve(parent);
-      if (!resolved.stat.isDirectory()) {
-        throw new RepoReaderError("WRITE_PARENT_MISSING", `Parent is not a directory: ${parent}`, {
-          diagnostics: { failed_path: parent }
-        });
-      }
-    } catch (error) {
-      if (isNotFoundError(error)) {
-        return;
-      }
-      throw error;
-    }
+    });
   }
 
   private async planRollback(
@@ -669,7 +635,7 @@ function countOccurrences(text: string, find: string): number {
   let index = text.indexOf(find);
   while (index !== -1) {
     count += 1;
-    index = text.indexOf(find, index + find.length);
+    index = text.indexOf(find, index + 1);
   }
   return count;
 }

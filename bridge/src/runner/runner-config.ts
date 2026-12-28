@@ -239,7 +239,7 @@ function resolveExecutablePath(
 /** Bounded field name plus short snake_case reason for a rejected configuration document. */
 function zodDiagnostics(error: ZodError): [field: string, reason: string] {
   const unknownKeyIssue = error.issues.find((issue) => issue.code === "unrecognized_keys");
-  if (unknownKeyIssue !== undefined && unknownKeyIssue.code === "unrecognized_keys") {
+  if (unknownKeyIssue !== undefined) {
     const [unknownKey] = unknownKeyIssue.keys;
     return [boundedFieldName(unknownKey ?? CONFIG_FIELD_PREFIX), "unknown_key"];
   }
@@ -255,7 +255,6 @@ function zodDiagnostics(error: ZodError): [field: string, reason: string] {
       .filter((segment) => segment !== CONFIG_FIELD_PREFIX && !/^\d+$/.test(segment))
       .join(".")
   );
-  if (issue.code === "unrecognized_keys") return [field, "unknown_key"];
   if (issue.code === "too_small" || issue.code === "too_big") return [field, "out_of_range"];
   if (issue.code === "invalid_type") return [field, "invalid_type"];
   return [field, FIELD_REASONS[field] ?? "invalid_value"];

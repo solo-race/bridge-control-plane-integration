@@ -4,8 +4,8 @@ import { redactSensitiveText } from "./result-envelope.js";
 
 export type RequestTelemetryContext = {
   request_id: string;
-  http_method?: string;
-  route?: string;
+  http_method: string;
+  route: string;
   mcp_session?: "present" | "missing";
   mcp_method?: string;
   mcp_tool?: string;
@@ -15,7 +15,6 @@ type AuditEvent = {
   tool: string;
   repo_id?: string;
   paths?: string[];
-  globs?: string[];
   counts?: Record<string, number>;
   truncated?: boolean;
   warnings?: string[];
@@ -161,11 +160,13 @@ export function createAuditEvent(event: AuditEvent): AuditEvent {
   const context = getRequestTelemetry();
   const safe: AuditEvent = {
     request_id: event.request_id ?? context?.request_id,
-    ...event,
+    tool: event.tool,
+    repo_id: event.repo_id,
+    counts: event.counts,
+    truncated: event.truncated,
     mcp_method: sanitizeAuditLabel(event.mcp_method ?? context?.mcp_method),
     mcp_tool: sanitizeAuditLabel(event.mcp_tool ?? context?.mcp_tool),
     paths: event.paths?.map((path) => redactSensitiveText(path)),
-    globs: event.globs?.map((glob) => redactSensitiveText(glob)),
     warnings: event.warnings?.map((warning) => redactSensitiveText(warning))
   };
   return withoutUndefinedAuditFields(safe);
@@ -188,22 +189,11 @@ function createRequestAuditEvent(event: RequestAuditEvent): RequestAuditEvent {
     route: event.route,
     status_code: event.status_code,
     duration_ms: event.duration_ms,
-    error_category: sanitizeErrorCategory(event.error_category),
+    error_category: event.error_category,
     mcp_session: event.mcp_session,
     mcp_method: sanitizeAuditLabel(event.mcp_method),
     mcp_tool: sanitizeAuditLabel(event.mcp_tool)
   };
-}
-
-function sanitizeErrorCategory(value: McpRequestErrorCategory | undefined): McpRequestErrorCategory | undefined {
-  return [
-    "invalid_session",
-    "session_capacity",
-    "transport_request",
-    "transport_close",
-    "server_initialization",
-    "internal"
-  ].includes(value ?? "") ? value : undefined;
 }
 
 export function requestAudit(event: RequestAuditEvent): void {

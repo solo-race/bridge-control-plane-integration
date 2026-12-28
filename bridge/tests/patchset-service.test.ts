@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { access, mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test, vi } from "vitest";
@@ -154,11 +154,16 @@ describe("PatchsetService", () => {
       ]
     });
 
-    const result = await service.apply({
-      repo_id: "fixture",
-      patchset_id: prepared.patchset_id,
-      expected_head_sha: head
-    });
+    const target = { repo_id: "fixture", patchset_id: prepared.patchset_id, expected_head_sha: head };
+    const planned = await service.apply({ ...target, dry_run: true });
+    expect(planned.operation_receipt).toBeUndefined();
+    expect(planned.rollback_hint).toBeUndefined();
+    expect(planned.next_tool_payloads.repo_rollback_patchset).toBeUndefined();
+    await expect(readFile(join(fixture.root, "docs", "new.md"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(readFile(join(fixture.root, ".chatgpt", "operations", "ledger.jsonl"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    const result = await service.apply(target);
+    expect(result).toMatchObject({ ...planned, dry_run: false });
 
     expect(result).toMatchObject({
       ok: true,
@@ -203,6 +208,32 @@ describe("PatchsetService", () => {
       await readFile(join(fixture.root, ".chatgpt", "operations", "last-write.json"), "utf8")
     );
     expect(receipt.rollback_hint.executable).toBe(true);
+  });
+
+  test("review preserves session metadata and rollback refuses a recorded commit link", async () => {
+    const { root } = await createRepoFixture();
+    const head = await initGitRepo(root);
+    const service = createRollbackService(root);
+    const prepared = await service.prepare({
+      repo_id: "fixture",
+      intent: "Linked patchset",
+      work_session_id: "docs-session",
+      base_head_sha: head,
+      files: [{ path: "docs/new.md", operation: "create", content: "New\n", expected_missing: true }]
+    });
+    const target = { repo_id: "fixture", patchset_id: prepared.patchset_id };
+    await service.apply(target);
+    const ledgerPath = join(root, ".chatgpt", "operations", "ledger.jsonl");
+    const entry = JSON.parse(await readFile(ledgerPath, "utf8"));
+    await writeFile(ledgerPath, JSON.stringify({ ...entry, commit_sha: head, validation_ids: undefined }) + "\n");
+    await expect(service.review(target)).resolves.toMatchObject({
+      applied: true,
+      manifest: { work_session_id: "docs-session" }
+    });
+    await expect(service.rollback({ ...target, expected_head_sha: head })).rejects.toMatchObject({
+      code: "PATCHSET_ALREADY_COMMITTED"
+    });
+    await expect(readFile(join(root, "docs", "new.md"), "utf8")).resolves.toBe("New\n");
   });
 
   test("apply without a bound HEAD keeps rollback guidance accurate but does not invent a rollback payload", async () => {
@@ -536,6 +567,63 @@ describe("PatchsetService", () => {
     await expect(readFile(join(fixture.root, "src", "app.ts"), "utf8")).resolves.toContain("rawFetch");
   });
 
+  test.each([true, false])("structured hunks use literal replacement text (dry_run=%s)", async (dry_run) => {
+    const { root } = await createRepoFixture();
+    const service = createService(root);
+    const path = "docs/guide.md";
+    const { patchset_id } = await service.prepare({
+      repo_id: "fixture",
+      intent: "Replace a literal marker",
+      files: [{ path, operation: "edit", hunks: [
+        { find: "Guide", replace: "$&" },
+        { find: "$&", replace: "Title" }
+      ] }]
+    });
+
+    const result = await service.apply({ repo_id: "fixture", patchset_id, dry_run });
+    expect(result.hunk_diagnostics).toEqual([
+      { path, hunk_index: 0, status: "matched", occurrences: 1 },
+      { path, hunk_index: 1, status: "matched", occurrences: 1 }
+    ]);
+    expect(await readFile(join(root, path), "utf8")).toBe(dry_run ? "# Guide\nSearchable docs\n" : "# Title\nSearchable docs\n");
+  });
+
+  test.each([true, false])("structured hunks reject overlapping matches before any writes (dry_run=%s)", async (dry_run) => {
+    const { root } = await createRepoFixture();
+    const service = createService(root);
+    const path = "docs/guide.md";
+    await writeFile(join(root, path), "aaa");
+    const { patchset_id } = await service.prepare({
+      repo_id: "fixture",
+      intent: "Reject an ambiguous anchor",
+      files: [
+        { path: "docs/new.md", operation: "create", content: "New\n" },
+        { path, operation: "edit", hunks: [{ find: "aa", replace: "changed" }] }
+      ]
+    });
+
+    await expect(service.apply({ repo_id: "fixture", patchset_id, dry_run })).rejects.toMatchObject({
+      code: "PATCHSET_HUNK_VALIDATION_FAILED",
+      diagnostics: { hunks: [{ path, hunk_index: 0, status: "not_unique", occurrences: 2 }] }
+    });
+    await expect(access(join(root, "docs/new.md"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(join(root, path), "utf8")).toBe("aaa");
+  });
+
+  test("structured edit preflight rejects an aliased parent before inspecting hunks", async () => {
+    const { root } = await createRepoFixture();
+    const service = createService(root);
+    await symlink(join(root, "src"), join(root, "docs", "alias"), "dir");
+    const { patchset_id } = await service.prepare({
+      repo_id: "fixture",
+      intent: "Do not edit through an alias",
+      files: [{ path: "docs/alias/app.ts", operation: "edit", hunks: [{ find: "absent", replace: "changed" }] }]
+    });
+    await expect(service.apply({ repo_id: "fixture", patchset_id })).rejects.toMatchObject({
+      code: "SYMLINK_ESCAPE_REJECTED"
+    });
+  });
+
   test("apply reports per-hunk diagnostics before writing structured edit hunks", async () => {
     const fixture = await createRepoFixture();
     const service = createService(fixture.root);
@@ -598,6 +686,23 @@ describe("PatchsetService", () => {
       diagnostics: { failed_path: "docs/scratch.md" }
     });
     await expect(readFile(join(fixture.root, "docs", "scratch.md"), "utf8")).resolves.toBe("Scratch\n");
+  });
+
+  test("rename cannot create a missing directory through an aliased ancestor", async () => {
+    const { root } = await createRepoFixture();
+    await initGitRepo(root);
+    const service = createService(root);
+    await symlink(join(root, "src"), join(root, "docs", "alias"), "dir");
+    const { patchset_id } = await service.prepare({
+      repo_id: "fixture",
+      intent: "Check rename destination",
+      files: [{ path: "docs/guide.md", operation: "rename", new_path: "docs/alias/missing/guide.md" }]
+    });
+    await expect(service.apply({ repo_id: "fixture", patchset_id })).rejects.toMatchObject({
+      code: "SYMLINK_ESCAPE_REJECTED"
+    });
+    await expect(access(join(root, "docs/guide.md"))).resolves.toBeUndefined();
+    await expect(access(join(root, "src/missing"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   test("apply rejects rename of untracked paths", async () => {

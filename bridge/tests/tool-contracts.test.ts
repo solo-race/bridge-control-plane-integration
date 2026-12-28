@@ -42,7 +42,7 @@ import { ContextMapInputSchema, ContextMapResultSchema } from "../src/contracts/
 import { SymbolContextInputSchema, SymbolContextResultSchema } from "../src/contracts/symbol-context.contract.js";
 import { FailureDiagnoseInputSchema, FailureDiagnoseResultSchema } from "../src/contracts/failure-diagnose.contract.js";
 import { SemanticReviewInputSchema, SemanticReviewResultSchema } from "../src/contracts/semantic-review.contract.js";
-import { ShipReviewInputSchema, ShipReviewResultSchema, ShipReviewToolInputSchema } from "../src/contracts/ship-review.contract.js";
+import { ShipReviewResultSchema, ShipReviewToolInputSchema } from "../src/contracts/ship-review.contract.js";
 import { PatchsetApplyInputSchema, PatchsetApplyResultSchema, PatchsetPrepareInputSchema, PatchsetPrepareResultSchema, PatchsetReviewInputSchema, PatchsetReviewResultSchema, PatchsetRollbackInputSchema, PatchsetRollbackResultSchema } from "../src/contracts/patchset.contract.js";
 import { ValidateInputSchema, ValidateResultSchema } from "../src/contracts/validation.contract.js";
 import { CurrentWorkSessionInputSchema, CurrentWorkSessionResultSchema, StartWorkSessionInputSchema, StartWorkSessionResultSchema, UpdateWorkSessionInputSchema, UpdateWorkSessionResultSchema } from "../src/contracts/work-session.contract.js";
@@ -289,7 +289,6 @@ describe("tool registry contracts", () => {
     expect(semanticReview?.outputSchema).toBe(SemanticReviewResultSchema);
     expect(semanticReview?.annotations).toEqual(readOnlyAnnotations);
     expect(shipReview).toBeDefined();
-    expect(ShipReviewInputSchema).toBe(SemanticReviewInputSchema);
     expect(shipReview?.inputSchema).toBe(ShipReviewToolInputSchema);
     expect(shipReview?.outputSchema).toBe(ShipReviewResultSchema);
     expect(shipReview?.annotations).toEqual(readOnlyAnnotations);

@@ -55,7 +55,6 @@ export function get_logger(name: string) {
   };
   return {
     info: output("INFO"), warning: output("WARNING"), error: output("ERROR"),
-    exception: output("ERROR"), critical: output("CRITICAL"),
   };
 }
 

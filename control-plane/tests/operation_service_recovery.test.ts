@@ -231,13 +231,15 @@ it.each([
   expect(service.app_server).toBeNull();
 });
 
-it("protects active leases and foreign configurations during exhausted-worker sweeps", () => {
+it("protects active leases and foreign configurations during exhausted-worker sweeps and direct dispatch", async () => {
   const { id, service, storage, expectFailed } = exhaustedOperation();
   storage.update_operation(id, { lease_expires_at: future_iso(60) });
   service.operations.schedule_recoverable_operations();
+  await service.operations.run_operation(id);
   expect(storage.get_operation(id)?.lease_owner).toBe("crashed");
   storage.update_operation(id, { lease_expires_at: future_iso(-10), submitter_config_fingerprint: "other" });
   service.operations.schedule_recoverable_operations();
+  await service.operations.run_operation(id);
   expect(storage.get_operation(id)?.status).toBe("starting_turn");
   expect(storage.list_resource_locks({ operation_id: id })).toHaveLength(1);
   storage.update_operation(id, { submitter_config_fingerprint: service.config_fingerprint });

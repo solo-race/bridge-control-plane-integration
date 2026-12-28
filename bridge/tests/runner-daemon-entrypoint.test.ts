@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { AGENT_RUNNER_RUNS_DIR } from "../src/delegation/artifact-contracts.js";
 import { DelegationSupervisorStore } from "../src/delegation/supervisor-store.js";
-import { DelegationRunnerDaemon, sleepUntil } from "../src/runner/runner-daemon.js";
+import { DelegationRunnerDaemon } from "../src/runner/runner-daemon.js";
+import { sleepUntil } from "../src/runner/runner-sleep.js";
 import { runRunnerMain, type RunnerMainIo } from "../src/runner/main.js";
 import { resolveRunnerStartup, type RunnerStartupEnabled } from "../src/runner/runner-config.js";
 
@@ -255,7 +256,7 @@ describe("runner daemon entrypoint", () => {
   test("does not scan when the stop precedes the run and keeps the first reason", async () => {
     const sandbox = await createSandbox("runner-daemon-prearranged-");
     const startup = await enabledStartup(sandbox);
-    const daemon = new DelegationRunnerDaemon({ startup, io: { stdout: () => undefined } });
+    const daemon = new DelegationRunnerDaemon({ startup });
 
     daemon.requestStop("signal");
     daemon.requestStop("requested");

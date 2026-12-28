@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import { now_iso } from "../src/common.js";
 import { service_fixture } from "./service_fixture.js";
 
 it("does not let unlisted methods or internal markers control the server", async () => {
@@ -41,6 +42,46 @@ it("persists repair guards and does not count dry runs", () => {
   });
 });
 
+it("keeps status surface labels and redacts prompts, secrets and paths on passive polls", async () => {
+  const { service, storage, project, project_id } = service_fixture({ execution_mode: "client" });
+  const { workflowId, planOperationId } = await service.workflows.codex_start_plan_workflow({
+    project_id, message: "confidential plan text",
+  });
+  const now = now_iso();
+  storage.upsert_tracked_turn({
+    turn_id: "turn", thread_id: "thread", project_id, project_path: project, status: "running",
+    started_at: now, updated_at: now, last_error: 'api_key="private value"',
+  });
+  for (const [surface, args] of [
+    ["operation_status", { operation_id: planOperationId }],
+    ["turn_status", { turn_id: "turn" }],
+    ["workflow_status", { workflow_id: workflowId }],
+  ] as const) {
+    const result = await service.call("codex_get_" + surface, args);
+    expect(result.statusContract).toEqual({ version: "status-v2", surface });
+    expect(JSON.stringify(result)).not.toMatch(/confidential plan text|private value/);
+    expect(JSON.stringify(result)).not.toContain(project);
+  }
+});
+
+it("still compacts review targets and events added after a live workflow refresh", async () => {
+  const { service, storage, project_id } = service_fixture({ execution_mode: "client" });
+  const review = service.reviews.codex_start_review_workflow({
+    project_id, target_type: "custom", instructions: "sensitive review request",
+  });
+  const result = await service.call("codex_get_workflow_status", { workflow_id: review.workflowId });
+  expect(result.reviewTarget.instructionsSummary).toMatchObject({ chars: 24 });
+  expect(JSON.stringify(result)).not.toContain("sensitive review request");
+  const { workflowId } = await service.workflows.codex_start_plan_workflow({ project_id, message: "plan" });
+  storage.record_workflow_event(workflowId, {
+    event_type: "test", message: "private event", details: {}, created_at: now_iso(),
+  });
+  const refreshed = await service.call("codex_get_workflow_status", { workflow_id: workflowId, refresh_live_goal: true });
+  expect(refreshed.events).toContainEqual(expect.objectContaining({ eventType: "test", messageSummary: expect.any(Object) }));
+  expect(JSON.stringify(refreshed)).not.toContain("private event");
+  expect(service.app_server).toBeNull();
+});
+
 it("does not start work while polling operation status", async () => {
   const { service } = service_fixture();
   const schedule = vi.spyOn(service.operations, "schedule_recoverable_operations");
@@ -50,6 +91,18 @@ it("does not start work while polling operation status", async () => {
   expect(schedule).not.toHaveBeenCalled();
   expect(await service.call("codex_list_projects")).toMatchObject({ returnedCount: 1 });
   expect(schedule).toHaveBeenCalledOnce();
+});
+
+it.each(["codex_send_message", "codex_execute_plan"])("delegates %s to the client queue without starting a runtime", async tool => {
+  const { service, project_id, project, storage } = service_fixture({ execution_mode: "client" });
+  storage.upsert_tracked_turn({
+    thread_id: "thread", turn_id: "complete", project_id, project_path: project,
+    status: "completed", started_at: now_iso(), updated_at: now_iso(), completed_at: now_iso(),
+  });
+  const result = await service.call(tool, { project_id, chat_id: "thread", message: "follow up" });
+  expect(result).toMatchObject({ status: "queued", compatibilityDelegated: true });
+  expect(storage.get_operation(result.operationId)?.operation_type).toBe(tool.slice("codex_".length));
+  expect(service.app_server).toBeNull();
 });
 
 it("uses the durable client queue for compatibility writes and keeps repeated requests idempotent", async () => {

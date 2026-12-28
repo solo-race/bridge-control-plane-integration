@@ -9,8 +9,8 @@ it("keeps reference and policy metadata without echoing raw prompts, targets or 
     operationId: "op", title: "sensitive", prompt: "  sensitive ",
     threadState: { title: "sensitive" },
     target: { type: "custom", instructions: "sensitive", rawDiff: "sensitive", description: "🦊".repeat(241) },
-    requestPayload: {
-      thread_id: "t", workflowId: "w", project_id: "p", source_thread_id: "s",
+    request: {
+      thread_id: "t", workflow_id: "w", project_id: "p", source_thread_id: "s",
       operation_type: "fork_thread", message: "sensitive", commit_title: "sensitive",
       _runtime_policy: { requestedSandbox: "read-only", effectiveSandbox: "read-only", runtimePolicyAdjusted: false, private: "sensitive" },
       input_items: [{ type: "image", data: "sensitive" }],
@@ -24,15 +24,23 @@ it("keeps reference and policy metadata without echoing raw prompts, targets or 
     statusContract: { version: "status-v2", surface }, titleSummary: summary, promptSummary: summary,
     target: { instructionsSummary: summary, rawDiffSummary: summary, descriptionSummary: { chars: 241, truncated: true } },
     threadState: { titleSummary: summary },
-    requestPayloadSummary: {
+    requestSummary: {
       operationType: "fork_thread", threadRef: "t", sourceThreadRef: "s", projectRef: "p", workflowRef: "w",
       allowHistoricalContinuation: false, messageSummary: summary, commitTitleSummary: summary, inputItemState: { count: 1 },
       outputSchemaHash: "abc", runtimePolicy: { runtimePolicyAdjusted: false, effectiveSandbox: "read-only" },
     },
   });
-  expect(result.requestPayloadSummary.resourceKeys).toEqual(Array(20).fill("x".repeat(120)));
+  expect(result.requestSummary.resourceKeys).toEqual(Array(20).fill("x".repeat(120)));
   expect(JSON.stringify(result)).not.toContain("sensitive");
-  expect(input.requestPayload.message).toBe("sensitive");
+  expect(input.request.message).toBe("sensitive");
+});
+
+it("does not expose nested raw requests from runtime or worker results", () => {
+  const raw = { message: "private", input_items: [{ url: "private" }] };
+  const result = normalize_public_status_payload({
+    events: [{ details: { requestPayload: raw, request_json: raw, requestJson: raw } }],
+  }, { surface });
+  expect(JSON.stringify(result)).not.toContain("private");
 });
 
 it("repairs pre-2020 timestamps, bounds historical debt, and deduplicates near-identical messages only in the same turn", () => {

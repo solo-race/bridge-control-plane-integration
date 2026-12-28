@@ -2,11 +2,11 @@ import { z } from "zod";
 import { OperationReceiptRefSchema } from "./operation-receipt.contract.js";
 import { RepoInputSchema } from "./repo.contract.js";
 
-export const WriteFileActionSchema = z.enum(["write", "replace", "append", "prepend", "insert_before", "insert_after"]);
+const WriteFileActionSchema = z.enum(["write", "replace", "append", "prepend", "insert_before", "insert_after"]);
 const WriteGroupedEditActionSchema = z.enum(["replace", "insert_before", "insert_after"]);
 const WriteChangeTypeSchema = z.enum(["write", "replace", "append", "prepend", "insert_before", "insert_after", "edit"]);
 
-export const WriteSimpleChangeSchema = z.object({
+const WriteSimpleChangeSchema = z.object({
   type: WriteFileActionSchema.describe("Per-file operation to apply. Use write for full-file create or overwrite when complete content is available."),
   path: z.string().min(1).describe("Repo-relative POSIX path to write or edit. Absolute paths, traversal, symlink escapes, denied globs, and hard-risk secret paths are rejected."),
   content: z.string().optional().describe("UTF-8 text to write, append, prepend, or insert. Required for write, append, prepend, insert_before, and insert_after."),
@@ -99,7 +99,6 @@ export const WriteChangesResultSchema = z.object({
 
 export type WriteFileInput = z.infer<typeof WriteFileInputSchema>;
 export type WriteFileResult = z.infer<typeof WriteFileResultSchema>;
-export type WriteSimpleChange = z.infer<typeof WriteSimpleChangeSchema>;
 export type WriteGroupedEditChange = z.infer<typeof WriteGroupedEditChangeSchema>;
 export type WriteChange = z.infer<typeof WriteChangeSchema>;
 export type WriteChangesInput = z.infer<typeof WriteChangesInputSchema>;

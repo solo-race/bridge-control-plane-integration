@@ -103,7 +103,6 @@ export class OperationReceiptService {
         ledger_schema_version: 1,
         ledger_entry_id: createLedgerEntryId(),
         event_type: eventType,
-        validation_ids: receipt.validation_ids ?? [],
         ledger_path: OPERATION_LEDGER_PATH
       });
       const absolutePath = join(this.root, OPERATION_LEDGER_PATH);

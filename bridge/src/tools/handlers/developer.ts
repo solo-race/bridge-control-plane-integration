@@ -31,7 +31,9 @@ import { audit } from "../../runtime/telemetry.js";
 import type { ChangePlanInput } from "../../contracts/change-plan.contract.js";
 import type { ContextMapInput } from "../../contracts/context-map.contract.js";
 import type { DocumentReviewInput } from "../../contracts/document-review.contract.js";
+import type { ReadManyInput } from "../../contracts/file.contract.js";
 import type { DownloadFileInput, UploadFileInput } from "../../contracts/file-transfer.contract.js";
+import type { GitDiffInput } from "../../contracts/git.contract.js";
 import type { GitRecoverInput, GitStageCommitInput } from "../../contracts/git-operations.contract.js";
 import type { GitFetchInput, GitPullInput, GitPushInput } from "../../contracts/git-remote.contract.js";
 import type { GitReviewInput } from "../../contracts/git-review.contract.js";
@@ -40,7 +42,8 @@ import type { ImagePreviewInput } from "../../contracts/image-preview.contract.j
 import type { LastWriteInput } from "../../contracts/operation-receipt.contract.js";
 import type { PolicyExplainInput } from "../../contracts/policy.contract.js";
 import type { ProjectBriefInput } from "../../contracts/project.contract.js";
-import type { ShipReviewInput, ShipReviewToolInput } from "../../contracts/ship-review.contract.js";
+import type { RepoInput } from "../../contracts/repo.contract.js";
+import type { ShipReviewToolInput } from "../../contracts/ship-review.contract.js";
 import type { SymbolContextInput } from "../../contracts/symbol-context.contract.js";
 import type { ValidateInput } from "../../contracts/validation.contract.js";
 import type { CurrentWorkSessionInput, StartWorkSessionInput, UpdateWorkSessionInput } from "../../contracts/work-session.contract.js";
@@ -49,27 +52,6 @@ import type { FetchFileOptions } from "../../services/file-reader.js";
 import type { SearchOptions } from "../../services/search-service.js";
 import type { TreeOptions } from "../../services/repo-tree-service.js";
 import { assertExpectedHead, readHeadSha, safeTool, type ToolHandler } from "../handler-support.js";
-
-type RepoInput = { repo_id: string };
-type ReadManyInput = RepoInput & {
-  paths?: string[];
-  include_globs?: string[];
-  exclude_globs?: string[];
-  max_files?: number;
-  max_bytes_per_file?: number;
-  max_total_bytes?: number;
-  cursor?: string;
-};
-type GitDiffInput = RepoInput & {
-  base?: string;
-  compare?: string;
-  staged?: boolean;
-  unstaged?: boolean;
-  paths?: string[];
-  max_bytes?: number;
-  max_files?: number;
-  context_lines?: number;
-};
 
 export const listRootsHandler: ToolHandler = async (_input, context) => {
   const repos = context.registry.list();
@@ -176,16 +158,15 @@ export const symbolContextHandler: ToolHandler = async (input, context) => safeT
   return createSuccessEnvelope(result, `Returned ${result.definitions.length} symbol definitions with ${result.calls.length} call edges.`);
 });
 
-export const shipReviewHandler: ToolHandler = async (input, context) => safeTool<ShipReviewInput>("repo_ship_review", input, async (args) => {
-  const toolArgs = args as ShipReviewToolInput;
-  const repo = context.registry.get(toolArgs.repo_id);
+export const shipReviewHandler: ToolHandler = async (input, context) => safeTool<ShipReviewToolInput>("repo_ship_review", input, async (args) => {
+  const repo = context.registry.get(args.repo_id);
   const sandbox = new PathSandbox(repo.root);
   const result = await new ShipReviewService({
     gitReview: new GitReviewService(repo.root, new OperationsPolicy(repo.operations)),
     semanticReview: new SemanticReviewService(repo.root, sandbox),
     failureDiagnose: new FailureDiagnoseService(repo.root, sandbox, new OperationsPolicy(repo.operations))
-  }).review(toolArgs);
-  audit({ tool: "repo_ship_review", repo_id: toolArgs.repo_id, paths: result.semantic_review.reviewed_paths, counts: { changed: result.git_review.changed_paths.length, findings: result.semantic_review.findings.length, diagnostics: result.failure_diagnosis?.diagnostics.length ?? 0 }, truncated: result.truncated, warnings: result.warnings });
+  }).review(args);
+  audit({ tool: "repo_ship_review", repo_id: args.repo_id, paths: result.semantic_review.reviewed_paths, counts: { changed: result.git_review.changed_paths.length, findings: result.semantic_review.findings.length, diagnostics: result.failure_diagnosis?.diagnostics.length ?? 0 }, truncated: result.truncated, warnings: result.warnings });
   return createSuccessEnvelope(result, `Ship review is ${result.ship_readiness.status} with ${result.ship_readiness.reasons.length} readiness reasons.`);
 });
 
@@ -323,9 +304,8 @@ export const writeFileHandler: ToolHandler = async (input, context) => safeTool<
         paths: [{ path: result.path, strategy: result.created ? "cleanup_created" : "restore_tracked", reason: result.created ? "Created path can be removed through reviewed cleanup workflow." : "Modified tracked path can be restored through reviewed git restore workflow." }]
       }
     });
-    const resultWithReceipt = { ...result, warnings: [...result.warnings, ...receipt.warnings], ...(receipt.operation_receipt ? { operation_receipt: receipt.operation_receipt } : {}) };
-    audit({ tool: "repo_write_file", repo_id: args.repo_id, paths: [resultWithReceipt.path], counts: { bytes: resultWithReceipt.bytes_written }, warnings: resultWithReceipt.warnings });
-    return createSuccessEnvelope(resultWithReceipt, resultWithReceipt.dry_run ? `Dry run checked write to ${resultWithReceipt.path}.` : `Wrote ${resultWithReceipt.path}.`, { warnings: resultWithReceipt.warnings });
+    result.warnings.push(...receipt.warnings);
+    if (receipt.operation_receipt) result.operation_receipt = receipt.operation_receipt;
   }
   audit({ tool: "repo_write_file", repo_id: args.repo_id, paths: [result.path], counts: { bytes: result.bytes_written }, warnings: result.warnings });
   return createSuccessEnvelope(result, result.dry_run ? `Dry run checked write to ${result.path}.` : `Wrote ${result.path}.`, { warnings: result.warnings });
@@ -356,9 +336,8 @@ export const writeChangesHandler: ToolHandler = async (input, context) => safeTo
         paths: result.files.filter((file) => file.changed).map((file) => ({ path: file.path, strategy: file.created ? "cleanup_created" : "restore_tracked", reason: file.created ? "Created path can be removed through reviewed cleanup workflow." : "Modified tracked path can be restored through reviewed git restore workflow." }))
       }
     });
-    const resultWithReceipt = { ...result, warnings: [...result.warnings, ...receipt.warnings], ...(receipt.operation_receipt ? { operation_receipt: receipt.operation_receipt } : {}) };
-    audit({ tool: "repo_write_changes", repo_id: args.repo_id, paths: resultWithReceipt.changed_paths, counts: resultWithReceipt.counts, warnings: resultWithReceipt.warnings });
-    return createSuccessEnvelope(resultWithReceipt, resultWithReceipt.dry_run ? `Dry run checked ${resultWithReceipt.files.length} changes.` : resultWithReceipt.summary, { warnings: resultWithReceipt.warnings });
+    result.warnings.push(...receipt.warnings);
+    if (receipt.operation_receipt) result.operation_receipt = receipt.operation_receipt;
   }
   audit({ tool: "repo_write_changes", repo_id: args.repo_id, paths: result.changed_paths, counts: result.counts, warnings: result.warnings });
   return createSuccessEnvelope(result, result.dry_run ? `Dry run checked ${result.files.length} changes.` : result.summary, { warnings: result.warnings });

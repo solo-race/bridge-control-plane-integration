@@ -102,7 +102,7 @@ it.each(["observe", "client"])("reads live and stale worker status passively in 
 it("ignores expired worker inventory but reuses a new snapshot in client mode", async () => {
   const { service, storage } = service_fixture({ execution_mode: "client" });
   const snapshot = {
-    snapshot_key: "runtime_capabilities:latest", snapshot_type: "runtime_capabilities", scope_id: null,
+    snapshot_key: "runtime_capabilities:latest", snapshot_type: "runtime_capabilities",
     payload: { ok: true, runtimeCapabilities: { status: "ok", models: { count: 1 } } }, created_at: now_iso(),
   };
   storage.upsert_status_snapshot({ ...snapshot, expires_at: future_iso(-1) });

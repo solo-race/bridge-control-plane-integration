@@ -1,7 +1,19 @@
 import { describe, expect, test } from "vitest";
 import { IgnoreEngine } from "../src/services/ignore-engine.js";
+import { WritePolicy } from "../src/services/write-policy.js";
 
 describe("IgnoreEngine", () => {
+  test("hard secret rules apply even with unrestricted write globs", () => {
+    const engine = new IgnoreEngine();
+    const policy = new WritePolicy({ enabled: true, allowed_globs: ["**"], denied_globs: [] });
+    for (const path of [".env", "config/.env.example", "cert.PEM", "prod.key", "a.p12", "a.pfx", "id_rsa", "ID_ED25519", "a/secrets/b", "a/Credentials/b"]) {
+      expect(engine.isSensitiveCandidate(path)).toBe(true);
+      expect(engine.isSensitiveCandidate(path.replaceAll("/", "\\"))).toBe(true);
+      expect(() => policy.assertAllowed({ path, bytes: 0, action: "write" })).toThrow("Secret candidate blocked");
+    }
+    expect(() => policy.assertAllowed({ path: ".env.example", bytes: 0, action: "write" })).not.toThrow();
+  });
+
   test("applies default excludes consistently", () => {
     const engine = new IgnoreEngine();
 

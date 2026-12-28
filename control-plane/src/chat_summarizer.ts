@@ -4,6 +4,7 @@ import {
   type CompletionMessage, type CompletionOptions, DeepSeekClient, DeepSeekClientError,
   DEFAULT_MODEL, load_deepseek_settings,
 } from "./deepseek_client.js";
+import { redact_text } from "./diagnostics.js";
 import { get_logger } from "./logging_utils.js";
 import type { TranscriptMessage } from "./models.js";
 
@@ -101,12 +102,12 @@ export async function summarize_chat_history(messages: TranscriptMessage[], conf
   } catch (error) {
     result.status = "failed";
     if (error instanceof DeepSeekClientError) {
-      result.warnings.push(error.message);
+      result.warnings.push(redact_text(error.message));
       LOG.warning("summary failed retryable=%s status_code=%s", error.retryable, error.status_code);
     } else {
       const reason = error instanceof Error ? error.message : String(error);
-      result.warnings.push("DeepSeek summary failed: " + redact_sensitive_text(reason));
-      LOG.exception("summary unexpected failure");
+      result.warnings.push("DeepSeek summary failed: " + redact_text(reason, { embedded_keys: true }));
+      LOG.error("summary unexpected failure");
     }
   }
   LOG.info("summary done status=%s messages=%d warnings=%d", result.status, limited.length, result.warnings.length);
@@ -140,7 +141,7 @@ function render_recent_history(messages: TranscriptMessage[], config: ServerConf
 function local_small_history_summary(messages: TranscriptMessage[]): string {
   const parts: string[] = [];
   for (const message of messages) {
-    const text = redact_sensitive_text(message.text || "").trim().replace(/[\r\n]/g, " ");
+    const text = redact_text(message.text || "", { embedded_keys: true }).trim().replace(/[\r\n]/g, " ");
     if (text) parts.push(message.role + ": " + truncate_text(text, 500)[0]);
   }
   return parts.join("\n");
@@ -151,7 +152,7 @@ function render_message_body(message: TranscriptMessage): string {
   if (message.created_at) metadata.push("time=" + message.created_at);
   if (message.turn_id) metadata.push("turn_id=" + message.turn_id);
   if (message.source_line_start) metadata.push("lines=" + message.source_line_start + "-" + (message.source_line_end || message.source_line_start));
-  let text = redact_sensitive_text(message.text || "");
+  let text = redact_text(message.text || "", { embedded_keys: true });
   if (text.length > MAX_RENDERED_MESSAGE_CHARS) {
     const chars = Array.from(text);
     if (chars.length > MAX_RENDERED_MESSAGE_CHARS) {
@@ -159,14 +160,6 @@ function render_message_body(message: TranscriptMessage): string {
     }
   }
   return metadata.join(" ") + "]\n" + text;
-}
-
-export function redact_sensitive_text(value: string): string {
-  return value
-    .replace(/\b(api[_-]?key|token|password|secret)["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s'";]+)/gi, "$1=[redacted]")
-    .replace(/\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Authorization: Bearer [redacted]")
-    .replace(/sk-[A-Za-z0-9_-]{12,}/g, "sk-[redacted]")
-    .replace(/\b\d{8,}:[A-Za-z0-9_-]{20,}\b/g, "[telegram-token-redacted]");
 }
 
 function summary_messages(history: string): CompletionMessage[] {

@@ -12,13 +12,12 @@ import { AgentRunsService } from "../src/services/agent-runs-service.js";
 import { AgentRunnerStatusSchema } from "../src/delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationRunStore as AgentRunnerRunStore } from "../src/delegation/run-store.js";
-import { parseCodexRunManifest } from "../src/services/codex-run-manifest.js";
+import { parseCodexRunManifest, type CodexRunManifest } from "../src/services/codex-run-manifest.js";
 import {
   CodexCorrectiveLineageSchema,
   CodexRunManifestV2Schema,
-  type CodexRunManifest,
   type CodexRunManifestV2
-} from "../src/services/codex-run-manifest.js";
+} from "../src/legacy/codex-v2/manifest.js";
 import * as legacyRenderer from "../src/legacy/codex-v2/renderer.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { prepareCodexTaskHandler, writeCodexTaskHandler } from "../src/tools/handlers/delegation.js";

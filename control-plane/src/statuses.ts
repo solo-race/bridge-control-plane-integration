@@ -16,3 +16,22 @@ export const PROMPT_SUBMISSION_CLEANUP_STATUSES = new Set([...OPERATION_TERMINAL
 export const PENDING_INTERACTION_TERMINAL_STATUSES = new Set([
   "answered", "auto_declined", "expired", "failed", "orphaned_after_app_server_exit",
 ]);
+
+export function queued_reason_action(reason: string | null): string | null {
+  switch (reason) {
+    case "resource_lock_conflict":
+      return "wait_for_resource_lock";
+    case "app_server_backpressure":
+    case "config_fingerprint_mismatch":
+      return "inspect_worker_health";
+    case "global_slot_limit":
+    case "project_slot_limit":
+    case "write_project_slot_limit":
+    case "agent_slot_limit":
+    case "thread_slot_limit":
+    case "waiting_for_worker":
+      return "wait_for_worker_slot";
+    default:
+      return null;
+  }
+}

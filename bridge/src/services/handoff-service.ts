@@ -1,9 +1,8 @@
 import { HandoffInputSchema, type HandoffInput, type HandoffResult, type HandoffNextStep } from "../contracts/handoff.contract.js";
-import { RepoReaderError } from "../runtime/errors.js";
 import { FileWriter } from "./file-writer.js";
 import type { GitService } from "./git-service.js";
 import { formatLocalHandoffMinuteTimestamp, slugifyLabel } from "./local-id.js";
-import { PathSandbox, validateRepoPath } from "./path-sandbox.js";
+import { PathSandbox } from "./path-sandbox.js";
 import { WritePolicy } from "./write-policy.js";
 
 const HANDOFF_DIR = ".chatgpt/handoffs";
@@ -30,8 +29,6 @@ export class HandoffService {
     const input = HandoffInputSchema.parse(rawInput);
     const status = await this.gitService.status();
     const handoffPath = detailedHandoffPath(input.title, this.now());
-    assertHandoffPath(handoffPath);
-    assertCurrentPath(CURRENT_PATH);
 
     const updateCurrent = input.update_current !== false;
     const dryRun = input.dry_run ?? false;
@@ -77,22 +74,6 @@ export class HandoffService {
 
 function detailedHandoffPath(title: string, date: Date): string {
   return `${HANDOFF_DIR}/${formatLocalHandoffMinuteTimestamp(date)}-${slugifyLabel(title, "handoff")}.local.md`;
-}
-
-function assertHandoffPath(path: string): void {
-  const normalized = validateRepoPath(path);
-  if (!normalized.startsWith(`${HANDOFF_DIR}/`)) {
-    throw new RepoReaderError("PATH_TRAVERSAL_REJECTED", `Handoff path must stay under ${HANDOFF_DIR}`);
-  }
-  if (!normalized.endsWith(".local.md")) {
-    throw new RepoReaderError("VALIDATION_ERROR", "Detailed handoff path must end with .local.md");
-  }
-}
-
-function assertCurrentPath(path: string): void {
-  if (validateRepoPath(path) !== CURRENT_PATH) {
-    throw new RepoReaderError("VALIDATION_ERROR", `Current handoff pointer must be ${CURRENT_PATH}`);
-  }
 }
 
 function renderDetailedHandoff(input: HandoffInput, status: GitStatus, handoffPath: string, startupPrompt: string): string {

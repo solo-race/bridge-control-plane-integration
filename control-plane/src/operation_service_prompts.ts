@@ -18,8 +18,6 @@ interface PromptSubmission {
   chat_id?: string | null;
   thread_id?: string | null;
   workflow_id?: string | null;
-  ignore_submission_id?: string | null;
-  ignore_operation_id?: string | null;
   strict_hash_only?: boolean;
   resource_keys?: string[];
   dedup_policy?: string;
@@ -130,8 +128,6 @@ export class OperationPrompts {
     }
     const matches: Payload[] = [];
     for (const [row, similarity] of candidates.values()) {
-      if ((options.ignore_submission_id && row.prompt_submission_id === options.ignore_submission_id)
-          || (options.ignore_operation_id && row.operation_id === options.ignore_operation_id)) continue;
       const effective_status = this.effective_status(row);
       const active = OPERATION_ACTIVE_STATUSES.has(effective_status);
       const scheduling = row.operation_id ? storage.get_operation_scheduling(row.operation_id) : null;

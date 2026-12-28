@@ -114,7 +114,7 @@ export function operation_request_from_row(row: Payload): Payload {
 }
 
 export function operation_tool_args(payload: Payload): Payload {
-  const args: Payload = { first_message_timeout_seconds: 0, ...payload };
+  const args: Payload = { ...payload };
   delete args.operation_type;
   delete args.client_request_id;
   return args;
@@ -306,7 +306,16 @@ export function operation_review_start_attempted(operation: Payload): boolean {
   return hasValue(operation_request_from_row(operation)._review_start_attempted);
 }
 
-export function plan_row_to_tool(row: Payload, max_chars: number): Payload {
+export function plans_to_tool(rows: Payload[], max_chars: number) {
+  const plans = rows.map(row => plan_row_to_tool(row, max_chars));
+  // A chat page can span turns. Keep its last completed turn, then use
+  // the same per-turn plan as approval, regardless of preview insertion order.
+  const turn = rows.findLast(row => row.status === "completed") ?? rows.at(-1);
+  const latestIndex = rows.findIndex(row => row.turn_id === turn?.turn_id && row.is_latest);
+  return { plans, latestPlan: plans[latestIndex] ?? null, latestIndex };
+}
+
+function plan_row_to_tool(row: Payload, max_chars: number): Payload {
   const raw = String(row.text || "");
   const [text, meta] = truncate_text(raw, max_chars);
   const [created_at, created] = safe_codex_timestamp(row.created_at);

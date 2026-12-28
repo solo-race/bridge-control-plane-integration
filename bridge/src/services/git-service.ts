@@ -29,6 +29,18 @@ export type GitPathState = {
   executable?: boolean;
 };
 
+export function gitPathStateChanged(
+  baseline: GitPathState | undefined,
+  current: GitPathState | undefined,
+  indexed: boolean
+): boolean {
+  if (!baseline || !current) return false;
+  return baseline.exists !== current.exists
+    || baseline.kind !== current.kind
+    || baseline.content_sha256 !== current.content_sha256
+    || (indexed && (baseline.index_sha256 !== current.index_sha256 || baseline.executable !== current.executable));
+}
+
 export class GitService {
   constructor(private readonly root: string) {}
 

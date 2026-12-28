@@ -3,6 +3,7 @@ import { z } from "zod";
 export const RepoInputSchema = z.object({
   repo_id: z.string().min(1).describe("Stable approved repository id from repo_list_roots.")
 });
+export type RepoInput = z.infer<typeof RepoInputSchema>;
 
 export const RepoTreeInputSchema = RepoInputSchema.extend({
   path: z.string().optional(),

@@ -4,13 +4,12 @@ import { RepoReaderError } from "../../runtime/errors.js";
 import { readFilePrefix } from "../bounded-read.js";
 import type { PathSandbox } from "../path-sandbox.js";
 import { resolveReviewableFile } from "../reviewable-file.js";
-import { SecretScanner } from "../secret-scanner.js";
+import { redactSecretValues } from "../../policies/secret-patterns.js";
 import { extractOffice } from "./office.js";
 import { extractPdf } from "./pdf.js";
 import { reviewItem, type ReviewWindow } from "./types.js";
 
 const MAX_BYTES = 8 * 1024 * 1024;
-const scanner = new SecretScanner();
 const units = { pdf: "page", docx: "paragraph", xlsx: "row" } as const;
 
 export async function reviewDocument(sandbox: PathSandbox, options: Omit<DocumentReviewInput, "repo_id">): Promise<DocumentReviewResult> {
@@ -35,9 +34,9 @@ export async function reviewDocument(sandbox: PathSandbox, options: Omit<Documen
     path: repoPath,
     format,
     unit: units[format],
-    ...(extracted.sheet ? { sheet: { ...extracted.sheet, name: scanner.redact(extracted.sheet.name) } } : {}),
+    ...(extracted.sheet ? { sheet: { ...extracted.sheet, name: redactSecretValues(extracted.sheet.name) } } : {}),
     items: extracted.items.map(({ index, text, truncated }) => {
-      const safe = reviewItem(index, scanner.redact(text));
+      const safe = reviewItem(index, redactSecretValues(text));
       return { ...safe, truncated: truncated || safe.truncated };
     }),
     warnings

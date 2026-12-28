@@ -1,5 +1,6 @@
 import { json_loads_dict, optional_string, staleness_seconds, type Payload } from "./common.js";
 import { execution_observation } from "./execution_observation.js";
+import { operation_consumes_turn_slot } from "./lock_planner.js";
 import { ACTIVE_QUEUE_STATUSES, OPERATION_ACTIVE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
 
@@ -50,8 +51,9 @@ function active_turn_from_candidate(row: Payload): Payload | string {
   const operationType = String(row.operation_type || "");
   const turnId = optional_string(row.turn_id);
   if (OPERATION_TERMINAL_STATUSES.has(operationStatus)) return "terminal_operation";
-  if (operationType === "steer_turn") return "auxiliary_operation";
-  if (operationType === "fork_thread" && !optional_string(json_loads_dict(row.request_json).message)) return "fork_only_operation";
+  if (!operation_consumes_turn_slot(row, json_loads_dict(row.request_json))) {
+    return operationType === "fork_thread" ? "fork_only_operation" : "auxiliary_operation";
+  }
   if (!turnId) return "no_turn_id";
   if (turnStatus) {
     if (!TURN_ACTIVE_STATUSES.has(turnStatus)) return "non_active_turn_status:" + turnStatus;

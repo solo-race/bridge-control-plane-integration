@@ -130,6 +130,28 @@ describe("WriteChangesService", () => {
     await expect(readFile(join(fixture.root, "src", "app.ts"), "utf8")).resolves.toContain("rawFetch");
   });
 
+  test.each([
+    [{ expected_old_sha256: "0".repeat(64) }, "WRITE_STALE_EXPECTED_SHA"],
+    [{ expected_missing: true }, "WRITE_TARGET_EXISTS"]
+  ] as const)("rejects stale grouped edit guard %j before writing any changes", async (guard, code) => {
+    const fixture = await createRepoFixture();
+    const service = createService(fixture.root, { enabled: true, allowed_globs: ["docs/**", "src/**"] });
+
+    await expect(service.apply({
+      changes: [
+        { type: "write", path: "docs/guarded.md", content: "New" },
+        {
+          type: "edit",
+          path: "src/app.ts",
+          edits: [{ type: "replace", find: "rawFetch", replace: "safeFetch" }],
+          ...guard
+        }
+      ]
+    })).rejects.toMatchObject({ code });
+    await expect(access(join(fixture.root, "docs", "guarded.md"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(readFile(join(fixture.root, "src", "app.ts"), "utf8")).resolves.toContain("rawFetch");
+  });
+
   test("grouped edit applies two replacements to one file result", async () => {
     const fixture = await createRepoFixture();
     const service = createService(fixture.root, { enabled: true, allowed_globs: ["src/**"] });

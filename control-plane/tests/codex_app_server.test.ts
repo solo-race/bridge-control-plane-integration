@@ -42,7 +42,7 @@ function start_turn(prompt: string) {
 it("single-flights concurrent initialization and handles out-of-order, large and malformed frames", async () => {
   expect(client.status_snapshot()).toMatchObject({ running: false, started: false, processGeneration: 0 });
   const [slow, fast, large] = await Promise.all([
-    client.request("slow", { slow: true }, 1), client.thread_list(root), client.request("large", {}, 1),
+    client.request("slow", { slow: true }, 1), client.request("thread/list", { cwd: root }, 60), client.request("large", {}, 1),
   ]);
   expect(slow).toMatchObject({ params: { slow: true }, _processGeneration: 1 });
   expect(fast).toMatchObject({ params: { cwd: root }, _processGeneration: 1 });
@@ -90,20 +90,20 @@ it("tracks start/steer, late registration, snapshots and first-message delivery"
   const done = await start_turn("immediate");
   expect(storage.get_tracked_turn(done.turn.id)).toMatchObject({ status: "completed", final_message: "already done" });
   const held = await start_turn("hold");
-  const first = client.tracker.wait_first_message(held.turn.id, 1);
   const result = await client.turn_steer({
     thread_id: "thread", expected_turn_id: held.turn.id, input_items: [{ type: "text", text: "finish" }], client_user_message_id: "msg",
   });
   expect(result.params).toMatchObject({ expectedTurnId: held.turn.id, clientUserMessageId: "msg" });
-  expect(await first).toMatchObject([{ text: "finish" }, false]);
-  await client.thread_read("thread");
+  await vi.waitFor(() => expect(storage.get_last_tracked_turn_messages(held.turn.id, 1, "thread"))
+    .toMatchObject([{ text: "finish" }]));
+  await client.request("thread/read", { threadId: "thread" }, 60);
   expect(storage.get_tracked_turn("snapshot")).toMatchObject({ status: "completed", final_message: "restored" });
   expect(client.status_snapshot({ include_recent_events: true }).recentEvents.at(-1).method).toBe("turn/completed");
 });
 
 it("routes a secret answer to its own live request but never to the persisted audit trail", async () => {
   const { turn } = await start_turn("ask");
-  await vi.waitFor(() => expect(client.interactions.pending_count()).toBe(1));
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
   expect(storage.get_tracked_turn(turn.id)?.status).toBe("waiting_for_user_input");
   const [{ interactionId }] = client.interactions.list_interactions();
   expect(client.interactions.answer(interactionId, { answers: { q: "hidden-value" } }, { current_process_generation: 1 }))
@@ -131,7 +131,7 @@ it("auto-declines an unanswered approval without blocking unrelated requests", a
 
 it("rejects a busy restart, force-orphans live interactions and ignores stale-generation replies", async () => {
   const { turn } = await start_turn("ask");
-  await vi.waitFor(() => expect(client.interactions.pending_count()).toBe(1));
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
   const [{ interactionId }] = client.interactions.list_interactions();
   const options = { start_after_restart: true, timeout_seconds: 3 };
   await expect(client.restart(options)).rejects.toMatchObject({ code: "CODEX_BUSY" });
@@ -226,7 +226,7 @@ it("releases pending requests after protocol errors, timeout, audit failure, wri
   await expect(client.request("timeout", {}, 0.03)).rejects.toMatchObject({ code: "CODEX_TIMEOUT", details: { method: "timeout" } });
   expect(client.active_work_snapshot().pending_requests).toBe(0);
   vi.spyOn(storage, "record_app_server_event").mockImplementation(() => { throw new Error("database locked"); });
-  expect(await client.thread_list(root)).toMatchObject({ _processGeneration: 1 });
+  expect(await client.request("thread/list", { cwd: root }, 60)).toMatchObject({ _processGeneration: 1 });
   expect(client.last_error).toContain("audit write failed");
   vi.restoreAllMocks();
   const cycle: Record<string, unknown> = {};
@@ -239,7 +239,7 @@ it("releases pending requests after protocol errors, timeout, audit failure, wri
   await vi.waitFor(() => expect(storage.get_tracked_turn(turn.id)?.status).toBe("unknown_after_app_server_exit"));
   expect(client.status_snapshot()).toMatchObject({ returnCode: 2, lastExit: { exitCode: 2, signal: null } });
   expect(client.active_work_snapshot().pending_requests).toBe(0);
-  expect(await client.thread_list(root)).toMatchObject({ _processGeneration: 2 });
+  expect(await client.request("thread/list", { cwd: root }, 60)).toMatchObject({ _processGeneration: 2 });
 });
 
 it("cleans up failed launches and initialization timeouts", async () => {

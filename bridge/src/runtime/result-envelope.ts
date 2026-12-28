@@ -1,7 +1,7 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { isRepoRelativeFilePath } from "../policies/repo-relative-file-path.js";
 import { redactSecretValues } from "../policies/secret-patterns.js";
-import { RepoReaderError, toRepoReaderError } from "./errors.js";
+import { toRepoReaderError } from "./errors.js";
 
 export type ToolContent = { type: "text"; text: string };
 
@@ -52,19 +52,8 @@ export function createSuccessEnvelope<T>(
   } as SuccessEnvelope<T> & CallToolResult;
 }
 
-export function createErrorEnvelope(error: RepoReaderError | Error | {
-  code: string;
-  message: string;
-  retryable?: boolean;
-  diagnostics?: Record<string, unknown>;
-}): ErrorEnvelope & CallToolResult {
-  const normalized = error instanceof RepoReaderError || error instanceof Error
-    ? toRepoReaderError(error)
-    : new RepoReaderError("INTERNAL_ERROR", error.message, {
-        retryable: error.retryable,
-        diagnostics: error.diagnostics
-      });
-
+export function createErrorEnvelope(error: Error): ErrorEnvelope & CallToolResult {
+  const normalized = toRepoReaderError(error);
   const message = redactSensitiveText(normalized.message).slice(0, MAX_ERROR_MESSAGE_CHARS);
   const diagnostics = sanitizeDiagnostics(normalized.diagnostics);
   return {

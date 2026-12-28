@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isRepoRelativeFilePath } from "../policies/repo-relative-file-path.js";
 import { RepoInputSchema } from "./repo.contract.js";
 
 export const OperationReceiptRefSchema = z.object({
@@ -16,7 +17,7 @@ const ReceiptCountsSchema = z.object({
 
 const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/).describe("Lowercase SHA-256 hex digest.");
 const GitHeadShaSchema = z.string().regex(/^[a-f0-9]{40}$/).describe("Lowercase 40-character git commit SHA.");
-const RepoRelativePathSchema = z.string().refine(isRepoRelativePathLiteral, {
+const RepoRelativePathSchema = z.string().refine(isRepoRelativeFilePath, {
   message: "Expected a safe repo-relative POSIX path."
 });
 
@@ -58,22 +59,18 @@ export const OperationReceiptSchema = z.object({
   summary: z.string().describe("Safe content-free summary of the write operation."),
   files: z.array(OperationReceiptFileSchema).optional().describe("Content-free per-file metadata for the operation."),
   rollback_hint: OperationReceiptRollbackHintSchema.optional().describe("Content-free rollback hints for the operation."),
-  patchset_id: z.string().optional().describe("Future patchset id linked to this operation when available."),
-  work_session_id: z.string().optional().describe("Future work-session id linked to this operation when available."),
-  commit_sha: GitHeadShaSchema.optional().describe("Future commit SHA linked to this operation when available."),
-  committed_at: z.string().datetime().optional().describe("Future commit timestamp linked to this operation when available."),
-  validation_ids: z.array(z.string()).optional().describe("Future validation result ids linked to this operation.")
+  patchset_id: z.string().optional().describe("Patchset id recorded by patchset apply and rollback."),
+  work_session_id: z.string().optional().describe("Work-session reference when present in the saved receipt."),
+  commit_sha: GitHeadShaSchema.optional().describe("Recorded commit linkage; blocks patchset rollback."),
+  committed_at: z.string().datetime().optional().describe("Timestamp of the recorded commit, when present."),
+  validation_ids: z.array(z.string()).optional().describe("Validation references recorded with this operation.")
 });
 
 export const OperationLedgerEntrySchema = OperationReceiptSchema.extend({
   ledger_schema_version: z.literal(1).describe("Ledger entry schema version."),
   ledger_entry_id: z.string().describe("Stable identifier for this append-only ledger entry."),
   event_type: z.enum(["write_applied", "patchset_rolled_back"]).describe("Append-only ledger event type."),
-  patchset_id: z.string().optional().describe("Future patchset id linked to this event when available."),
-  work_session_id: z.string().optional().describe("Future work-session id linked to this event when available."),
-  commit_sha: GitHeadShaSchema.optional().describe("Future commit SHA linked to this event when available."),
-  committed_at: z.string().datetime().optional().describe("Future commit timestamp linked to this event when available."),
-  validation_ids: z.array(z.string()).default([]).describe("Future validation result ids linked to this event."),
+  validation_ids: OperationReceiptSchema.shape.validation_ids.default([]),
   ledger_path: z.literal(".chatgpt/operations/ledger.jsonl").describe("Repo-relative ledger path.")
 });
 
@@ -94,10 +91,3 @@ export type OperationLedgerEntry = z.infer<typeof OperationLedgerEntrySchema>;
 export type OperationReceiptRef = z.infer<typeof OperationReceiptRefSchema>;
 export type LastWriteInput = z.infer<typeof LastWriteInputSchema>;
 export type LastWriteResult = z.infer<typeof LastWriteResultSchema>;
-
-function isRepoRelativePathLiteral(value: string): boolean {
-  if (value.length === 0 || value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value) || value.includes("\\")) {
-    return false;
-  }
-  return value.split("/").every((part) => part.length > 0 && part !== "." && part !== "..");
-}

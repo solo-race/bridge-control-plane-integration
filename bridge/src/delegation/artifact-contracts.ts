@@ -58,8 +58,8 @@ export const AgentRunnerMetadataSchema = z.object({
   ...CodexRunnerOptionsShape,
   ...PiRunnerModelOptionsShape,
   max_runtime_ms: z.number().int().positive().optional(),
-  validation_profile: z.string().min(1).optional(),
   // Read-only compatibility for v1 runner metadata, not execution or commit authority.
+  validation_profile: z.string().min(1).optional(),
   auto_start: z.boolean().optional(),
   commit_after_green: z.boolean().optional()
 }).strict();
@@ -258,6 +258,7 @@ export const AgentRunnerSupervisorStateSchema = z.object({
   publisher_pid: BoundedSupervisorPublisherPidSchema.optional()
 }).strict();
 
+// Retain the complete v1 vocabulary for historical logs, including lifecycle events no longer emitted.
 export const AgentRunnerEventTypeSchema = z.enum([
   "queued",
   "claimed",
@@ -377,20 +378,40 @@ export const AgentRunnerLockSchema = z.object({
   run_id: AgentRunnerRunIdSchema,
   owner_id: z.string().min(1).max(128),
   lease_token: z.string().uuid(),
-  pid: z.number().int().positive().nullable().default(null),
-  hostname: z.string().min(1).max(255).nullable().default(null),
+  // Older locks may include these hints; only updated_at determines staleness.
+  pid: z.number().int().positive().nullable().optional(),
+  hostname: z.string().min(1).max(255).nullable().optional(),
   acquired_at: z.string().max(64).datetime(),
   updated_at: z.string().max(64).datetime()
 }).strict();
 
-const BoundedControlPlaneRepositoryIdSchema = z.string()
+export const BoundedControlPlaneRepositoryIdSchema = z.string()
   .min(1)
   .max(200)
   .refine((value) => !/[\0\r\n]/.test(value), "Control-plane ids must not contain control characters.");
-const BoundedControlPlaneIdentitySchema = z.string()
+export const BoundedControlPlaneIdentitySchema = z.string()
   .min(1)
   .max(1_024)
   .refine((value) => !/[\0\r\n]/.test(value), "Control-plane ids must not contain control characters.");
+
+const DeliveryTimestampSchema = z.string().max(64).refine((value) => !Number.isNaN(Date.parse(value)));
+
+export const AgentRunnerAnswerDeliverySchema = z.object({
+  schema_version: z.literal(1),
+  repo_id: BoundedControlPlaneRepositoryIdSchema,
+  run_id: AgentRunnerRunIdSchema,
+  turn_index: z.number().int().min(1).max(32),
+  question_sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  operation_id: BoundedControlPlaneIdentitySchema,
+  thread_id: BoundedControlPlaneIdentitySchema,
+  turn_id: BoundedControlPlaneIdentitySchema,
+  interaction_id: BoundedControlPlaneIdentitySchema,
+  worker_command_id: BoundedControlPlaneIdentitySchema.optional(),
+  state: z.enum(["intent", "acknowledged", "consumed", "uncertain"]),
+  created_at: DeliveryTimestampSchema,
+  updated_at: DeliveryTimestampSchema,
+  diagnostic: z.string().min(1).max(500).refine((value) => !/[\0\r\n]/.test(value)).optional()
+}).strict().refine((record) => Date.parse(record.updated_at) >= Date.parse(record.created_at));
 
 const AgentRunnerControlPlaneProjectionQuestionSchema = AgentTurnQuestionSchema.extend({
   upstream_question_id: BoundedControlPlaneIdentitySchema

@@ -57,12 +57,12 @@ export function evidence(value: unknown, max_chars = 1000): string {
 }
 
 export function count(value: unknown): number | null {
-  if (typeof value === "number" && Number.isInteger(value)) return value;
-  return Array.isArray(value) ? value.length : null;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
-export function active_slots(queue: Payload): number {
-  return count(queue.result?.queueSummary?.activeTurnSlots) ?? 0;
+export function active_slots(queue: Payload): number | null {
+  if (queue.ok === false || queue.result?.ok === false || queue.result?._mcpIsError) return null;
+  return count(queue.result?.queueSummary?.activeTurnSlots);
 }
 
 export interface LiveOptions {

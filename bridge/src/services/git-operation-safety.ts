@@ -1,15 +1,7 @@
-import { realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
-import { isPathWithinRoot } from "./path-sandbox.js";
-
-const ALLOWED_ENV_TEMPLATE_PATHS = new Set([
-  ".env.example",
-  ".env.sample",
-  ".env.template",
-  "example.env"
-]);
+import { assertRealPathWithinRoot } from "./path-sandbox.js";
 
 export function gitOperationEnv(): NodeJS.ProcessEnv {
   return {
@@ -34,13 +26,6 @@ export async function assertExistingParentWithinRoot(root: string, repoPath: str
   await assertRealPathWithinRoot(root, root);
 }
 
-export async function assertRealPathWithinRoot(root: string, target: string): Promise<void> {
-  const [rootReal, targetReal] = await Promise.all([realpath(root), realpath(target)]);
-  if (!isPathWithinRoot(rootReal, targetReal)) {
-    throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", `Path escapes approved repository: ${target}`);
-  }
-}
-
 export function samePathSet(actual: string[], expected: string[]): boolean {
   return JSON.stringify([...actual].sort()) === JSON.stringify([...expected].sort());
 }
@@ -56,30 +41,4 @@ export function assertNoDuplicateDeletionPaths(
       diagnostics: { failed_path: duplicate.path }
     });
   }
-}
-
-export function isGeneratedOrDependencyPath(path: string): boolean {
-  return /(^|\/)(node_modules|dist|coverage|test-results|\.cache|\.next)(\/|$)/.test(path);
-}
-
-export function isAllowedEnvTemplatePath(repoPath: string): boolean {
-  return ALLOWED_ENV_TEMPLATE_PATHS.has(repoPath);
-}
-
-export function isHardSecretPath(repoPath: string): boolean {
-  const lower = repoPath.toLowerCase();
-  const base = lower.split("/").at(-1) ?? lower;
-  const segments = lower.split("/");
-  return (
-    base === ".env"
-    || base.startsWith(".env.")
-    || base.endsWith(".pem")
-    || base.endsWith(".key")
-    || base.endsWith(".p12")
-    || base.endsWith(".pfx")
-    || base === "id_rsa"
-    || base === "id_ed25519"
-    || segments.includes("secrets")
-    || segments.includes("credentials")
-  );
 }

@@ -223,6 +223,21 @@ Use `https://<public-host>/t/<that-token>/mcp`.
 
 You can also use `pnpm run tunnel` to start only the bundled ngrok command for local debugging.
 
+## Optional Windows process helpers
+
+From `bridge/` in PowerShell, review the machine-specific paths in
+`scripts/mcp.config.ps1` before using `scripts/start-mcp.ps1`,
+`scripts/status-mcp.ps1` or `scripts/stop-mcp.ps1` with a built server.
+The optional `scripts/install-mcp-autostart.ps1` **replaces and starts** the
+configured scheduled task (default `ChatCodexBridge`). It runs at the current
+user's logon with highest privileges. Only install it intentionally from a
+trusted location; it is not part of normal setup.
+
+Manual check on Windows with Node.js on PATH: run
+`pwsh -NoProfile -File .\tests\windows-mcp-process.test.ps1`. It exercises
+start, status, stop and stale PID handling with temporary Node processes,
+without installing the scheduled task.
+
 ## Launch As A Local Stdio MCP Server
 
 `pnpm run build` also produces `dist/cli/stdio-mcp.js`, a native stdio MCP

@@ -109,14 +109,14 @@ it("acknowledges direct start, rejects busy send, and executes a plan on a known
   const { service, project_id, operations, settle } = worker();
   const client = await service.app();
   const turns = vi.spyOn(client, "turn_start");
-  const started = await operations.codex_start_chat({ project_id, message: "plan", first_message_timeout_seconds: 60 });
+  const started = await operations.writes.codex_start_chat({ project_id, message: "plan", first_message_timeout_seconds: 60 });
   expect(started).toMatchObject({
     accepted: true, threadId: "thread", status: "running", pollRecommended: true,
     first_message: null, first_message_observed: false, first_message_timed_out: false,
   });
-  await expect(operations.codex_send_message({ chat_id: "thread", message: "another message" })).rejects.toMatchObject({ code: "CODEX_BUSY" });
+  await expect(operations.writes.codex_send_message({ chat_id: "thread", message: "another message" })).rejects.toMatchObject({ code: "CODEX_BUSY" });
   settle(started.turnId, "plan text");
-  const accepted = await operations.codex_execute_plan({ chat_id: "thread" });
+  const accepted = await operations.writes.codex_execute_plan({ chat_id: "thread" });
   expect(accepted).toMatchObject({ accepted: true, threadId: "thread", planExecution: true });
   expect(turns).toHaveBeenCalledTimes(2);
   expect(turns.mock.calls[1][0]).toMatchObject({ input_items: [{ type: "text", text: "Implement the plan." }] });
@@ -323,13 +323,21 @@ it("blocks a stale worker target both at lease time and after runtime setup", as
   expect(storage.get_operation(second.operationId)).toMatchObject({ thread_id: "new", turn_id: null });
 });
 
+it.each([{ timeout_seconds: 0 }, { first_message_max_chars: 499 }])("validates direct turn bounds before recording a prompt: %j", async args => {
+  const { project_id, operations, storage } = worker();
+  const submit = vi.spyOn(operations.prompts, "prepare_prompt_submission");
+  await expect(operations.writes.codex_start_chat({ project_id, message: "plan", ...args })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+  expect(submit).not.toHaveBeenCalled();
+  expect(storage.list_operations()).toEqual([]);
+});
+
 it("does not strand the direct prompt guard if startup fails before creating a thread", async () => {
   const { service, operations, project_id, storage } = worker();
   const request = { project_id, message: "direct retry" };
   vi.spyOn(service, "app").mockRejectedValueOnce(new Error("app not ready"));
-  await expect(operations.codex_start_chat(request)).rejects.toThrow("app not ready");
+  await expect(operations.writes.codex_start_chat(request)).rejects.toThrow("app not ready");
   expect(storage.list_prompt_submissions()).toMatchObject([{ status: "failed", turn_id: null }]);
-  expect(await operations.codex_start_chat(request)).toMatchObject({ accepted: true, threadId: "thread" });
+  expect(await operations.writes.codex_start_chat(request)).toMatchObject({ accepted: true, threadId: "thread" });
 });
 
 it("dispatches a fresh fork with an initial turn once even across competing workers", async () => {

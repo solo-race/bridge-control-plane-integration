@@ -208,9 +208,11 @@ The worker treats `respect_existing` and inherited permission profiles as
 potentially writable because the runtime resolves them after scheduling.
 If a write turn uses either of those, `workspace-write`, or `danger-full-access` without
 `resource_keys`, the worker takes a broad project write lock that conflicts
-with all scoped writes in that project. With disjoint `resource_keys`,
-Codex write turns in one project may run in parallel. Pi writes take a broad
-lock even when resource keys are supplied.
+with all scoped writes in that project. Disjoint `resource_keys` allow parallel
+Codex writes only up to `CODEX_MCP_MAX_ACTIVE_WRITE_TURNS_PER_PROJECT` (default 1).
+Each active writer occupies one slot regardless of how many keys it holds.
+A disjoint write at capacity queues with `queuedReason="write_project_slot_limit"`.
+Pi writes take a broad lock even when resource keys are supplied.
 
 Operation status adds:
 
@@ -1103,10 +1105,12 @@ Low-level write compatibility tools return after `turn/start`. Prefer
 
 The response includes `cacheState`, `totalCount`, `returnedCount`, `truncated`,
 and `compact`. Compact mode is intended for startup and polling loops.
+The five-second threshold in `cacheState` reports slow calls; it does not
+interrupt the catalog refresh.
 
 `codex_search_chats` enforces the requested `index_time_budget_seconds` as an
 end-to-end refresh budget. When refresh work cannot finish inside that budget,
-the response is partial and includes `timeBudgetExhausted=true` with
+the response is partial and includes `index_status.time_budget_exhausted=true` with
 `nextRecommendedAction="retry_without_refresh_or_increase_budget"`.
 
 `codex_get_chat_status` and `codex_get_chat` prefer fresh tracked turn and hook

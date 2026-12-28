@@ -10,6 +10,7 @@ import {
   type AgentInteractionReply,
   type AgentRunnerSession
 } from "./artifact-contracts.js";
+import { clockDate } from "./clock.js";
 import { runDirectory } from "../services/codex-run-paths.js";
 import { assertSafeRunDirectory, createExclusiveRunJson, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 import { isArtifactReadError, RepoReaderError } from "../runtime/errors.js";
@@ -32,7 +33,7 @@ export class DelegationInteractionStore {
     const session = AgentRunnerSessionSchema.parse({
       schema_version: 1,
       ...input,
-      updated_at: input.updated_at ?? this.now().toISOString()
+      updated_at: input.updated_at ?? clockDate(this.now, interactionError).toISOString()
     });
     await writeSafeRunJson(this.root, sessionPath(session.run_id), session).catch(mapUnsafeInteraction);
     return session;
@@ -51,7 +52,7 @@ export class DelegationInteractionStore {
     const question = AgentInteractionQuestionSchema.parse({
       schema_version: 1,
       ...input,
-      created_at: input.created_at ?? this.now().toISOString()
+      created_at: input.created_at ?? clockDate(this.now, interactionError).toISOString()
     });
     const path = interactionPaths(question.run_id, question.turn_index).question_path;
     if (!await this.createInteraction(question.run_id, path, question)) {
@@ -76,7 +77,7 @@ export class DelegationInteractionStore {
     const reply = AgentInteractionReplySchema.parse({
       schema_version: 1,
       ...input,
-      created_at: input.created_at ?? this.now().toISOString()
+      created_at: input.created_at ?? clockDate(this.now, interactionError).toISOString()
     });
     const path = interactionPaths(reply.run_id, reply.turn_index).reply_path;
     if (!await this.createInteraction(reply.run_id, path, reply)) {

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { McpStorage } from "../src/storage.js";
+import { interaction_events } from "./storage_fixture.js";
 
 let store: McpStorage;
 beforeEach(() => { store = new McpStorage(":memory:"); });
@@ -41,7 +42,7 @@ it("updates interactions and their audit trail as a unit, retaining earlier risk
     recommended_action: "deny", status: "answered", resolved_at: "t2", response_redacted: 1, auto_resolved: 0,
     response_json: JSON.stringify(answer.response),
   });
-  expect(store.list_pending_interaction_events("a").map(row => row.event_type)).toEqual(["answered", "opened"]);
+  expect(interaction_events(store, "a").map(row => row.event_type)).toEqual(["answered", "opened"]);
   expect(store.count_pending_interactions({ status: "answered" })).toBe(1);
 });
 
@@ -55,11 +56,11 @@ it("expires and orphans only pending interactions in the selected process genera
   expect(store.mark_pending_interactions_orphaned(orphan)).toBe(1);
   expect(store.mark_pending_interactions_orphaned(orphan)).toBe(0);
   expect(store.get_pending_interaction("b")).toMatchObject({ status: "expired", last_error: "time" });
-  expect(store.list_pending_interaction_events("a")).toHaveLength(1);
-  expect(store.list_pending_interaction_events("d")).toEqual([]);
+  expect(interaction_events(store, "a")).toHaveLength(1);
+  expect(interaction_events(store, "d")).toEqual([]);
   expect(store.list_pending_interactions({ status: "pending" }).map(row => row.interaction_id).sort()).toEqual(["c", "d"]);
   expect(store.mark_pending_interactions_orphaned({ ...orphan, process_generation: null })).toBe(2);
-  expect(store.list_pending_interaction_events("d")[0]).toMatchObject({ event_type: "orphaned" });
+  expect(interaction_events(store, "d")[0]).toMatchObject({ event_type: "orphaned" });
 });
 
 it("persists diagnostic evidence, repair effects and counted versus observation-only guidance", () => {
@@ -82,6 +83,6 @@ it("persists diagnostic evidence, repair effects and counted versus observation-
   expect(store.get_agent_guidance_attempt("g")).toMatchObject({
     attempt_count: 2, first_seen_at: "t1", last_attempt_at: "t3", cooldown_until: null,
   });
-  expect(store.list_agent_guidance_attempts({ scope_id: "ch", scope_type: "chat", action: "retry" })).toHaveLength(1);
-  expect(store.list_agent_guidance_attempts({ scope_id: "other" })).toEqual([]);
+  expect(store.all("SELECT scope_id, scope_type, action FROM agent_guidance_attempts"))
+    .toEqual([{ scope_id: "ch", scope_type: "chat", action: "retry" }]);
 });

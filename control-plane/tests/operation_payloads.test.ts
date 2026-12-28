@@ -6,7 +6,7 @@ import {
   operation_client_request_id,
   operation_next_action, operation_poll_after, operation_reconciliation_state, operation_request_from_row,
   operation_request_payload, operation_review_start_attempted, operation_row_to_tool, operation_tool_args,
-  plan_row_to_tool, review_target_from_args, review_target_label,
+  plans_to_tool, review_target_from_args, review_target_label,
   review_turn_initial_status, stable_mtime_ns, terminal_evidence_from_status,
   turn_status_has_trusted_terminal_evidence,
 } from "../src/operation_payloads.js";
@@ -70,7 +70,7 @@ describe("durable request projections", () => {
     expect(operation_client_request_id({ ...request, _attempt: 42 })).toBe(operation_client_request_id(request));
     expect(operation_client_request_id({ ...request, force: true })).not.toBe(operation_client_request_id(request));
     expect(operation_tool_args({ client_request_id: "id", operation_type: "type", _private: 1 }))
-      .toEqual({ first_message_timeout_seconds: 0, _private: 1 });
+      .toEqual({ _private: 1 });
     expect(operation_tool_args({ first_message_timeout_seconds: 7 })).toEqual({ first_message_timeout_seconds: 7 });
     for (const request_json of ["[1]", "[]", "null", "{", "{bad", "42"]) expect(operation_request_from_row({ request_json })).toEqual({});
   });
@@ -156,7 +156,7 @@ test("review compatibility handles both nested and legacy IDs, target labels and
 
 test("plans are classified before display truncation and cache mtimes retain submillisecond precision", () => {
   const text = "🌳 build <proposed_plan>steps</proposed_plan>";
-  expect(plan_row_to_tool({ item_id: "id", text, created_at: 1704067200 }, 1)).toMatchObject({
+  expect(plans_to_tool([{ item_id: "id", turn_id: "t", text, created_at: 1704067200, is_latest: 1 }], 1).latestPlan).toMatchObject({
     itemId: "id", markdown: "🌳...", text: "🌳...", originalChars: Array.from(text).length, planQuality: "valid_plan",
     truncated: true, timestampCorrected: true, createdAt: "2024-01-01T00:00:00+00:00",
   });

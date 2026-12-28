@@ -1,17 +1,18 @@
-import { describe, expect, test } from "vitest";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { TransportSessionStore } from "../src/runtime/transport-session-store.js";
 
-class TestTransport {
-  closeCalls = 0;
-
-  async close(): Promise<void> {
-    this.closeCalls += 1;
-  }
+function testTransport() {
+  const transport = new StreamableHTTPServerTransport();
+  vi.spyOn(transport, "close");
+  return transport;
 }
+
+afterEach(() => { vi.restoreAllMocks(); });
 
 describe("TransportSessionStore", () => {
   test("bounds committed sessions and outstanding reservations", async () => {
-    const store = new TransportSessionStore<TestTransport>({ maxSessions: 2, idleTtlMs: 60_000 });
+    const store = new TransportSessionStore({ maxSessions: 2, idleTtlMs: 60_000 });
     const first = await store.reserve();
     const second = await store.reserve();
 
@@ -19,14 +20,15 @@ describe("TransportSessionStore", () => {
     expect(second).toBeDefined();
     expect(await store.reserve()).toBeUndefined();
 
-    first?.commit("__proto__", new TestTransport());
-    second?.commit("second", new TestTransport());
-    expect(store.size).toBe(2);
-    expect(store.get("__proto__")).toBeInstanceOf(TestTransport);
+    first?.commit("__proto__", testTransport());
+    second?.commit("second", testTransport());
+    expect(await store.reserve()).toBeUndefined();
+    expect(store.get("second")).toBeDefined();
+    expect(store.get("__proto__")).toBeInstanceOf(StreamableHTTPServerTransport);
   });
 
   test("releasing a reservation returns its capacity", async () => {
-    const store = new TransportSessionStore<TestTransport>({ maxSessions: 1, idleTtlMs: 60_000 });
+    const store = new TransportSessionStore({ maxSessions: 1, idleTtlMs: 60_000 });
     const reservation = await store.reserve();
     reservation?.release();
 
@@ -34,50 +36,60 @@ describe("TransportSessionStore", () => {
   });
 
   test("expires idle sessions and closes their transports", async () => {
-    let now = 1_000;
-    const store = new TransportSessionStore<TestTransport>({
-      maxSessions: 2,
-      idleTtlMs: 100,
-      now: () => now
-    });
-    const idle = new TestTransport();
-    const active = new TestTransport();
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    const store = new TransportSessionStore({ maxSessions: 2, idleTtlMs: 100 });
+    const idle = testTransport();
+    const active = testTransport();
     (await store.reserve())?.commit("idle", idle);
     (await store.reserve())?.commit("active", active);
 
-    now = 1_080;
+    now.mockReturnValue(1_080);
     expect(store.get("active")).toBe(active);
-    now = 1_150;
-    const result = await store.sweepExpired();
+    now.mockReturnValue(1_150);
+    await store.sweepExpired();
 
-    expect(result).toEqual({ expired: 1, close_failures: 0 });
     expect(store.get("idle")).toBeUndefined();
     expect(store.get("active")).toBe(active);
-    expect(idle.closeCalls).toBe(1);
-    expect(active.closeCalls).toBe(0);
+    expect(idle.close).toHaveBeenCalledTimes(1);
+    expect(active.close).toHaveBeenCalledTimes(0);
   });
 
   test("close removes one session and closes its transport exactly once", async () => {
-    const store = new TransportSessionStore<TestTransport>({ maxSessions: 1, idleTtlMs: 60_000 });
-    const transport = new TestTransport();
+    const store = new TransportSessionStore({ maxSessions: 1, idleTtlMs: 60_000 });
+    const transport = testTransport();
     (await store.reserve())?.commit("session", transport);
 
-    await expect(store.close("session")).resolves.toBe(true);
-    await expect(store.close("session")).resolves.toBe(false);
+    await store.close("session");
+    await store.close("session");
     expect(store.get("session")).toBeUndefined();
-    expect(transport.closeCalls).toBe(1);
+    expect(transport.close).toHaveBeenCalledTimes(1);
   });
 
   test("closeAll releases every transport during shutdown", async () => {
-    const store = new TransportSessionStore<TestTransport>({ maxSessions: 2, idleTtlMs: 60_000 });
-    const first = new TestTransport();
-    const second = new TestTransport();
+    const store = new TransportSessionStore({ maxSessions: 2, idleTtlMs: 60_000 });
+    const first = testTransport();
+    const second = testTransport();
     (await store.reserve())?.commit("first", first);
     (await store.reserve())?.commit("second", second);
 
-    await expect(store.closeAll()).resolves.toEqual({ closed: 2, close_failures: 0 });
-    expect(store.size).toBe(0);
-    expect(first.closeCalls).toBe(1);
-    expect(second.closeCalls).toBe(1);
+    await store.closeAll();
+    expect(store.get("first")).toBeUndefined();
+    expect(store.get("second")).toBeUndefined();
+    expect(first.close).toHaveBeenCalledTimes(1);
+    expect(second.close).toHaveBeenCalledTimes(1);
+  });
+
+  test("continues shutdown after a failed close without logging sensitive errors", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const store = new TransportSessionStore({ maxSessions: 2, idleTtlMs: 60_000 });
+    const first = testTransport();
+    const second = testTransport();
+    vi.mocked(first.close).mockRejectedValue(new Error("private details"));
+    (await store.reserve())?.commit("first", first);
+    (await store.reserve())?.commit("second", second);
+
+    await store.closeAll();
+    expect(second.close).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls).toEqual([["Failed to close 1 MCP session transport(s)."]]);
   });
 });

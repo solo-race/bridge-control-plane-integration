@@ -4,13 +4,12 @@ import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
 import { type DelegationRunRecord } from "../delegation/run-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { parseDelegationResultV3WithWarnings } from "../services/delegation-v3-normalizer.js";
-import { mapResultInspection, type ResultFinalizationDecision } from "./status-mapper.js";
 
 const MAX_RESULT_BYTES = 128 * 1024;
 const FINALIZATION_WINDOW_MS = 2_000;
 const FINALIZATION_INTERVAL_MS = 100;
 
-export type ResultInspectionInvalidReason = "artifact_invalid" | "result_invalid" | "acceptance_mismatch";
+type ResultInspectionInvalidReason = "artifact_invalid" | "result_invalid" | "acceptance_mismatch";
 
 export type ResultInspection =
   | { status: "missing"; warnings: string[] }
@@ -48,28 +47,50 @@ export async function inspectDelegationResult({ root, run }: InspectDelegationRe
   return { status: "valid", result: parsed.result, warnings: parsed.warnings };
 }
 
-export class ResultFinalizer {
-  constructor(private readonly root: string) {}
+export type ResultFinalizationDecision =
+  | {
+    status: "completion_eligible";
+    result: DelegationResultV3;
+    warnings: string[];
+  }
+  | {
+    status: "agent_blocked";
+    result: DelegationResultV3;
+    warnings: string[];
+  }
+  | {
+    status: "verification_blocked";
+    reason: "missing_result" | ResultInspectionInvalidReason;
+    warnings: string[];
+  };
 
-  async inspect(run: DelegationRunRecord): Promise<ResultInspection> {
-    return inspectDelegationResult({ root: this.root, run });
+export function mapResultInspection(inspection: ResultInspection): ResultFinalizationDecision {
+  if (inspection.status !== "valid") {
+    return {
+      status: "verification_blocked",
+      reason: inspection.status === "missing" ? "missing_result" : inspection.reason,
+      warnings: [...inspection.warnings]
+    };
   }
 
-  async finalize(run: DelegationRunRecord): Promise<ResultFinalizationDecision> {
-    const deadline = Date.now() + FINALIZATION_WINDOW_MS;
-    let inspection = await this.inspect(run);
-    if (inspection.status !== "missing") return mapResultInspection(inspection);
+  return {
+    status: inspection.result.status === "completed" ? "completion_eligible" : "agent_blocked",
+    result: inspection.result,
+    warnings: [...inspection.warnings]
+  };
+}
 
-    while (true) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) return mapResultInspection(inspection);
-      await delay(Math.min(FINALIZATION_INTERVAL_MS, remaining));
-
-      if (Date.now() >= deadline) return mapResultInspection(inspection);
-      inspection = await this.inspect(run);
-      if (inspection.status !== "missing") return mapResultInspection(inspection);
-    }
+export async function finalizeDelegationResult(input: InspectDelegationResultInput): Promise<ResultFinalizationDecision> {
+  const deadline = Date.now() + FINALIZATION_WINDOW_MS;
+  let inspection = await inspectDelegationResult(input);
+  while (inspection.status === "missing") {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await delay(Math.min(FINALIZATION_INTERVAL_MS, remaining));
+    if (Date.now() >= deadline) break;
+    inspection = await inspectDelegationResult(input);
   }
+  return mapResultInspection(inspection);
 }
 
 function acceptanceAligned(task: DelegationTaskV3, result: DelegationResultV3): boolean {

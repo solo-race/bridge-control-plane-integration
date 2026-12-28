@@ -44,7 +44,6 @@ export class OperationWrites {
   }
 
   async codex_send_message(args: Payload): Promise<Payload> {
-    if (this.ctx.delegates_control_to_worker()) return this.ctx.delegated_compatibility_write_payload("codex_send_message", args);
     const { catalog, config, operations } = this.ctx;
     let chat_id = required_string(args, "chat_id");
     const message = required_string(args, "message");
@@ -90,7 +89,6 @@ export class OperationWrites {
   }
 
   async codex_start_chat(args: Payload): Promise<Payload> {
-    if (this.ctx.delegates_control_to_worker()) return this.ctx.delegated_compatibility_write_payload("codex_start_chat", args);
     const { catalog, config } = this.ctx;
     const project_id = required_string(args, "project_id");
     const message = required_string(args, "message");
@@ -102,9 +100,8 @@ export class OperationWrites {
   }
 
   private async prepare_turn(target: TurnTarget, message: string, args: Payload): Promise<Payload> {
-    timeout(args);
-    preview_limit(args);
     if (!args._skip_prompt_dedup && !optional_string(args._prompt_submission_id)) {
+      const timeout_seconds = timeout(args), message_max_chars = preview_limit(args);
       const { prompts } = this.ctx.operations;
       const { chat_id, thread_id, cwd, project_id } = target;
       const operation_type = String(args._prompt_dedup_operation_type || (thread_id ? "send_message" : "start_chat"));
@@ -121,7 +118,7 @@ export class OperationWrites {
         target = { ...target, thread_id, chat_id: optional_string(dedup.existingChatId) || thread_id };
       }
       try {
-        return await this.issue_turn(target, message, args);
+        return await this.issue_turn(target, message, args, timeout_seconds, message_max_chars);
       } catch (error) {
         // Direct writes have no durable dispatcher to release their prompt
         // guard if validation or app-server startup fails before thread setup.
@@ -135,7 +132,9 @@ export class OperationWrites {
     return this.issue_turn(target, message, args);
   }
 
-  private async issue_turn(target: TurnTarget, message: string, args: Payload): Promise<Payload> {
+  private async issue_turn(
+    target: TurnTarget, message: string, args: Payload, timeout_seconds = timeout(args), message_max_chars = preview_limit(args),
+  ): Promise<Payload> {
     const { catalog, storage, config, operations } = this.ctx;
     const operation_id = optional_string(args._operation_id), prompt_id = optional_string(args._prompt_submission_id);
     const resume = !!target.thread_id;
@@ -152,7 +151,6 @@ export class OperationWrites {
       if (storage.get(`SELECT 1 FROM codex_operations WHERE thread_id = ? AND status = 'running'
           AND phase = 'recovery_pending' AND turn_id IS NULL`, [thread_id])) throw busy(thread_id, "recovery_pending");
     }
-    const timeout_seconds = timeout(args), message_max_chars = preview_limit(args);
     apply_plan_mode_runtime_policy(args, { config });
     let approval_policy: string | null = null, sandbox: Payload | null = null;
     if (!config.inherit_permissions) {
@@ -245,6 +243,7 @@ export class OperationWrites {
     return {
       ok: true, chat_id, chatId: chat_id, thread_id, threadId: thread_id, project_id, projectId: project_id,
       accepted: true, turn_id, turnId: turn_id, status: status?.status ?? "running",
+      // Compatibility ACK only. Direct writes never wait for a first message.
       first_message: null, firstMessage: { role: null, text: null, createdAt: null, truncated: false, observed: false, timedOut: false },
       first_message_observed: false, first_message_timed_out: false, first_message_truncated: false,
       latestMessages: status?.latestMessages ?? [], pollRecommended: true, recommendedPollAfterSeconds: 5,
@@ -261,7 +260,6 @@ export class OperationWrites {
   }
 
   async codex_execute_plan(args: Payload): Promise<Payload> {
-    if (this.ctx.delegates_control_to_worker()) return this.ctx.delegated_compatibility_write_payload("codex_execute_plan", args);
     const { storage, workflows, catalog, operations } = this.ctx;
     const workflow_id = optional_string(args.workflow_id);
     if (workflow_id && !args._operation_id && !args._skip_prompt_dedup && !args.force) return workflows.codex_approve_plan(args);
@@ -438,7 +436,7 @@ export class OperationWrites {
     const turn = await this.issue_turn({ chat_id: thread_id, thread_id, project_id, cwd: result_cwd }, String(args.message), {
       ...args, chat_id: thread_id, project_id, _resolved_thread_id: thread_id, _resolved_project_path: result_cwd,
       _skip_prompt_dedup: true, _prompt_submission_id: null,
-    });
+    }, timeout_seconds);
     forkState.turnId = optional_string(turn.turnId) || optional_string(turn.turn_id);
     const result = {
       ...turn, operationType: "fork_thread", sourceThreadId: source_thread_id, forkState, forkResult,

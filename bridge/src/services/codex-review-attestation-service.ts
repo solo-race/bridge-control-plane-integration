@@ -5,13 +5,14 @@ import {
   type CodexReviewWriteResult
 } from "../contracts/codex-review-attestation.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { readSafeRunArtifact, writeSafeRunJson } from "../delegation/safe-artifact.js";
+import { writeSafeRunJson } from "../delegation/safe-artifact.js";
 import { codexRunPaths } from "./codex-run-paths.js";
 import { CodexResultService } from "./codex-result-service.js";
 import { hashCanonical } from "./product-contract-service.js";
 import { redactCodexReviewText } from "./codex-review-text.js";
 import { DelegationGateService } from "./delegation-gate-service.js";
-import { parseCodexRunManifest } from "./codex-run-manifest.js";
+import { isMatchingV3Manifest, readCodexRunManifest } from "./codex-run-manifest.js";
+import { delegationManifestSha256V3 } from "./delegation-v3-normalizer.js";
 import type { GitReviewService } from "./git-review-service.js";
 import type { PathSandbox } from "./path-sandbox.js";
 import type { WritePolicy } from "./write-policy.js";
@@ -70,13 +71,16 @@ export class CodexReviewAttestationService {
     this.assertVerdictEvidence(input, reviewRequirement, review);
 
     const paths = codexRunPaths(input.run_id);
-    const manifestText = await readSafeRunArtifact(this.root, paths.manifestPath, 512 * 1024);
-    if (manifestText === undefined) {
+    // Recheck the on-disk binding after review and before publishing the gate.
+    const manifest = await readCodexRunManifest(this.root, input.run_id);
+    if (!manifest) {
       throw reviewError("CODEX_REVIEW_NOT_ELIGIBLE", "Delegation v3 manifest is unavailable for gate binding.");
     }
-    const manifest = parseCodexRunManifest(JSON.parse(manifestText) as unknown);
-    if (manifest.schema_version !== 3 || manifest.repo_id !== input.repo_id || manifest.run_id !== input.run_id) {
+    if (!isMatchingV3Manifest(manifest, input.repo_id, input.run_id)) {
       throw reviewError("CODEX_REVIEW_NOT_ELIGIBLE", "Delegation v3 manifest identity is invalid for gate binding.");
+    }
+    if (delegationManifestSha256V3(manifest) !== review.review_state.manifest_sha256) {
+      throw reviewError("CODEX_REVIEW_STATE_MISMATCH", "Delegation v3 manifest changed during review.");
     }
     const dryRun = input.dry_run ?? false;
     const gateResult = await new DelegationGateService(this.root).ensureGate({

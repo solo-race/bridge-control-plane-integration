@@ -8,7 +8,7 @@ import { DelegationRunStore } from "../src/delegation/run-store.js";
 import { runPaths } from "../src/delegation/run-store.js";
 import { createFakeControlPlane, type FakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
 import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
-import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 
 const REPO_ID = "fixture";

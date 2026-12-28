@@ -5,6 +5,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { canonical_json, isObject, now_iso, sha256, VERSION, type Payload } from "./common.js";
 import { clean_windows_path, DEFAULT_CODEX_HOME, path_key, ServerConfig } from "./config.js";
+import { redact_text } from "./diagnostics.js";
 import { McpStorage } from "./storage.js";
 
 export const HOOK_EVENTS = ["UserPromptSubmit", "Stop", "SessionStart", "PreCompact", "PostCompact"];
@@ -109,13 +110,14 @@ export function install_hooks(options: HookPaths & { state_db?: string | null; m
     }
     changedEvents.push(event);
   }
-  const backupPath = backup_file(hooksJson);
+  const changed = changedEvents.length > 0;
+  const backupPath = changed ? backup_file(hooksJson) : null;
   write_json(configPath, {
     stateDb, maxTextChars: Math.max(1000, Math.trunc(options.max_text_chars ?? DEFAULT_MAX_TEXT_CHARS)),
     installedBy: "codex-control-plane-mcp", version: VERSION, installedAt: now_iso(),
   });
-  write_json(hooksJson, payload);
-  return { ok: true, installed: true, changed: changedEvents.length > 0, changedEvents, hooksJson, configPath, stateDb, backupPath };
+  if (changed) write_json(hooksJson, payload);
+  return { ok: true, installed: true, changed, changedEvents, hooksJson, configPath, stateDb, backupPath };
 }
 
 export function uninstall_hooks(options: HookPaths = {}): Payload {
@@ -136,8 +138,8 @@ export function uninstall_hooks(options: HookPaths = {}): Payload {
     });
     if (!hooks[event].length) delete hooks[event];
   }
-  const backupPath = backup_file(hooksJson);
-  write_json(hooksJson, payload);
+  const backupPath = removedHandlers ? backup_file(hooksJson) : null;
+  if (removedHandlers) write_json(hooksJson, payload);
   return { ok: true, installed: false, removedHandlers, hooksJson, configPath, backupPath };
 }
 
@@ -180,12 +182,6 @@ function text_value(value: unknown): string {
     .filter(item => typeof item === "string" && item).join("\n");
 }
 
-function redact(text: string): string {
-  return text.replace(/sk-[A-Za-z0-9_-]{12,}/g, "sk-[REDACTED]")
-    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, "Bearer [REDACTED]")
-    .replace(/(api[_-]?key|token|password|secret)\s*[:=]\s*['"]?[^'"\s]{8,}/gi, "$1=[REDACTED]");
-}
-
 function text_item(payload: Payload, event: string, limit: number) {
   let role = "assistant";
   let text_kind = "visible_agent_text";
@@ -208,7 +204,7 @@ function text_item(payload: Payload, event: string, limit: number) {
     if (text) break;
   }
   if (!text || (event === "Stop" && !text.trim())) return null;
-  text = redact(text);
+  text = redact_text(text, { embedded_keys: true });
   const chars = Array.from(text);
   if (chars.length > limit) {
     const marker = "\n[truncated by codex-control-plane-mcp hook history]";
@@ -232,7 +228,7 @@ export function record_payload(payload: Payload, { state_db, max_text_chars = DE
   const timestamp = [payload.timestamp, payload.created_at, payload.createdAt]
     .find(value => typeof value === "string" && value)?.replaceAll("Z", "+00:00") ?? now_iso();
   const item = text_item(payload, event, max_text_chars);
-  const title = redact(string(payload.title)) || (item?.role === "user" ? item.text.trim().split(/[\r\n]/)[0] : "");
+  const title = redact_text(string(payload.title), { embedded_keys: true }) || (item?.role === "user" ? item.text.trim().split(/[\r\n]/)[0] : "");
   const status = event === "Stop" ? (payload.error ? "failed" : "completed") : event === "SessionStart" ? "unknown" : "running";
   const storage = new McpStorage(state_db);
   try {
@@ -240,7 +236,7 @@ export function record_payload(payload: Payload, { state_db, max_text_chars = DE
       if (turn_id && !storage.upsert_hook_turn({
         turn_id, thread_id, project_path, status, started_at: timestamp, updated_at: timestamp,
         completed_at: event === "Stop" ? timestamp : null, model: string(payload.model),
-        permission_mode: string(payload.permission_mode), last_error: redact(string(payload.error)),
+        permission_mode: string(payload.permission_mode), last_error: redact_text(string(payload.error), { embedded_keys: true }),
         last_assistant_message: item?.role === "assistant" ? item.text : null,
       })) return { recorded: false, message: "Hook event did not match the recorded turn binding." };
       storage.upsert_hook_thread({

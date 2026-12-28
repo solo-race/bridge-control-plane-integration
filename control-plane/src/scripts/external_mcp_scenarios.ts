@@ -30,12 +30,6 @@ function status_compact(response: Payload = {}): Payload {
   ]);
 }
 
-function queued_count(queue: Payload) {
-  const summary = queue.result?.queueSummary ?? {};
-  return count(summary.queued) ?? count(summary.queuedCount) ?? count(summary.queuedOperations)
-    ?? queue.result?.queued?.length ?? 0;
-}
-
 function interrupt(run: LiveRun, operation_id: string) {
   return run.tool("codex_interrupt_turn", { operation_id, timeout_seconds: 30 }, 40);
 }
@@ -44,10 +38,12 @@ export async function run_parallel_stress_scenario(run: LiveRun): Promise<Payloa
   run.start("parallel stress scenario");
   const queue = await run.tool("codex_get_queue_status", {}, 10);
   const result: Payload = { initialQueue: queue, initialConcurrency: await run.tool("codex_get_concurrency_status", {}, 10) };
-  if (active_slots(queue)) {
+  const initialSlots = active_slots(queue);
+  if (initialSlots !== 0) {
+    const reason = initialSlots === null ? "unknown active slots" : "active work present";
     run.finding("codex_get_queue_status", "parallel stress safety gate", "no active test/work slots before starting stress",
-      "active turn slots present", evidence(queue.result?.queueSummary ?? {}), "S1");
-    return run.finish(result, { ok: false, reason: "active work present" }, "Parallel Stress", 30_000);
+      reason, evidence(queue.result?.queueSummary ?? {}), "S1");
+    return run.finish(result, { ok: false, reason }, "Parallel Stress", 30_000);
   }
 
   const ids = await run.project_ids();
@@ -96,14 +92,14 @@ export async function run_parallel_stress_scenario(run: LiveRun): Promise<Payloa
       const health = await run.tool("codex_health_summary", {}, 10);
       const activeTurnSlots = active_slots(queue);
       samples.push({
-        at: utc_now(), activeTurnSlots, queuedCount: queued_count(queue),
+        at: utc_now(), activeTurnSlots, queuedCount: count(queue.result?.queueSummary?.queued),
         operations: Object.fromEntries(Object.entries(statuses).map(([name, status]) => [name, status_compact(status)])),
         concurrency: concurrency.result?.summary || concurrency.result || null,
         appServerStatus: app.result?.status ?? null, health: health.result?.overallStatus ?? null,
       });
       sampleCount++;
       if (samples.length > 20) samples.shift();
-      if (activeTurnSlots > 4) run.finding("codex_get_queue_status", "parallel stress global slot limit",
+      if (activeTurnSlots === null || activeTurnSlots > 4) run.finding("codex_get_queue_status", "parallel stress global slot limit",
         "at most 4 active turn slots", "activeTurnSlots=" + activeTurnSlots, evidence(queue.result?.queueSummary ?? {}), "S1");
     },
   });
@@ -329,15 +325,6 @@ async function lifecycle_action(run: LiveRun, name: string, scenario: string, ar
   return { response, statuses };
 }
 
-function action_id_from_statuses(statuses: Payload[]): string | null {
-  for (const status of statuses.toReversed()) {
-    const data = status.result;
-    const id = data?.result?.actionId || data?.result?.action_id || data?.actionId || data?.action_id;
-    if (id) return String(id);
-  }
-  return null;
-}
-
 export async function run_lifecycle_scenario(run: LiveRun): Promise<Payload> {
   run.start("lifecycle scenario");
   const project = await sandbox(run, "TestProject2", "lifecycle");
@@ -367,7 +354,7 @@ export async function run_lifecycle_scenario(run: LiveRun): Promise<Payload> {
   const { response, statuses } = await lifecycle_action(run, "codex_start_thread_compaction", "compact completed test thread", scope, 180);
   result.compactionStart = response;
   result.compactionCommandStatuses = statuses;
-  const actionId = response.result?.actionId || response.result?.action_id || action_id_from_statuses(statuses);
+  const actionId = response.result?.actionId ?? statuses.at(-1)?.result?.result?.actionId ?? null;
   if (actionId) {
     const terminal = new Set([...TERMINAL_COMMAND_STATUSES, "partial_success", "ambiguous_after_timeout", "unknown_after_app_server_exit"]);
     result.compactionStatuses = [];

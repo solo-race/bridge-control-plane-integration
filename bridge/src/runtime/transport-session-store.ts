@@ -1,37 +1,24 @@
-export type ClosableTransport = {
-  close(): Promise<void>;
-};
+import type { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 
-export type SessionReservation<T extends ClosableTransport> = {
-  commit(sessionId: string, transport: T): void;
+export type SessionReservation = {
+  commit(sessionId: string, transport: StreamableHTTPServerTransport): void;
   release(): void;
 };
 
-type SessionEntry<T> = {
-  transport: T;
+type SessionEntry = {
+  transport: StreamableHTTPServerTransport;
   lastAccessedAt: number;
 };
 
-export class TransportSessionStore<T extends ClosableTransport> {
-  private readonly sessions = new Map<string, SessionEntry<T>>();
-  private readonly maxSessions: number;
-  private readonly idleTtlMs: number;
-  private readonly now: () => number;
+export class TransportSessionStore {
+  private readonly sessions = new Map<string, SessionEntry>();
   private reservations = 0;
 
-  constructor(options: { maxSessions: number; idleTtlMs: number; now?: () => number }) {
-    this.maxSessions = options.maxSessions;
-    this.idleTtlMs = options.idleTtlMs;
-    this.now = options.now ?? Date.now;
-  }
+  constructor(private readonly options: { maxSessions: number; idleTtlMs: number }) {}
 
-  get size(): number {
-    return this.sessions.size;
-  }
-
-  async reserve(): Promise<SessionReservation<T> | undefined> {
+  async reserve(): Promise<SessionReservation | undefined> {
     await this.sweepExpired();
-    if (this.sessions.size + this.reservations >= this.maxSessions) {
+    if (this.sessions.size + this.reservations >= this.options.maxSessions) {
       return undefined;
     }
     this.reservations += 1;
@@ -47,51 +34,49 @@ export class TransportSessionStore<T extends ClosableTransport> {
           throw new Error("Session reservation is no longer active.");
         }
         release();
-        this.sessions.set(sessionId, { transport, lastAccessedAt: this.now() });
+        this.sessions.set(sessionId, { transport, lastAccessedAt: Date.now() });
       },
       release
     };
   }
 
-  get(sessionId: string): T | undefined {
+  get(sessionId: string): StreamableHTTPServerTransport | undefined {
     const entry = this.sessions.get(sessionId);
     if (!entry) return undefined;
-    entry.lastAccessedAt = this.now();
+    entry.lastAccessedAt = Date.now();
     return entry.transport;
   }
 
-  remove(sessionId: string): boolean {
-    return this.sessions.delete(sessionId);
+  remove(sessionId: string): void {
+    this.sessions.delete(sessionId);
   }
 
-  async sweepExpired(): Promise<{ expired: number; close_failures: number }> {
-    const deadline = this.now() - this.idleTtlMs;
+  async sweepExpired(): Promise<void> {
+    const deadline = Date.now() - this.options.idleTtlMs;
     const expired = [...this.sessions.entries()].filter(([, entry]) => entry.lastAccessedAt <= deadline);
     for (const [sessionId] of expired) {
       this.sessions.delete(sessionId);
     }
-    const closeFailures = await closeTransports(expired.map(([, entry]) => entry.transport));
-    return { expired: expired.length, close_failures: closeFailures };
+    await closeTransports(expired.map(([, entry]) => entry));
   }
 
-  async close(sessionId: string): Promise<boolean> {
+  async close(sessionId: string): Promise<void> {
     const entry = this.sessions.get(sessionId);
-    if (!entry) return false;
+    if (!entry) return;
     this.sessions.delete(sessionId);
     await entry.transport.close();
-    return true;
   }
 
-  async closeAll(): Promise<{ closed: number; close_failures: number }> {
+  async closeAll(): Promise<void> {
     const entries = [...this.sessions.values()];
     this.sessions.clear();
     this.reservations = 0;
-    const closeFailures = await closeTransports(entries.map((entry) => entry.transport));
-    return { closed: entries.length, close_failures: closeFailures };
+    await closeTransports(entries);
   }
 }
 
-async function closeTransports<T extends ClosableTransport>(transports: T[]): Promise<number> {
-  const results = await Promise.allSettled(transports.map((transport) => transport.close()));
-  return results.filter((result) => result.status === "rejected").length;
+async function closeTransports(entries: SessionEntry[]): Promise<void> {
+  const results = await Promise.allSettled(entries.map(({ transport }) => transport.close()));
+  const failures = results.filter((result) => result.status === "rejected").length;
+  if (failures) console.error(`Failed to close ${failures} MCP session transport(s).`);
 }

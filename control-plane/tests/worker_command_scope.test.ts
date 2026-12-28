@@ -132,7 +132,8 @@ it.each(["codex_archive_thread", "codex_unarchive_thread", "codex_start_thread_c
       command_id: "legacy", command_type: tool, status: "completed", created_at: now_iso(), updated_at: now_iso(),
       request: { toolName: tool, arguments: { thread_id, project_id: "own" } },
     });
-    storage.update_worker_command("legacy", { result_json: storage.get_worker_command(commandId)!.result_json });
+    storage.run("UPDATE codex_worker_commands SET result_json = ? WHERE command_id = 'legacy'",
+      [storage.get_worker_command(commandId)!.result_json]);
     turn({ turn_id: "later", project_path: other, updated_at: future_iso(10) });
     expect(await poll(commandId, { include_result: false })).toMatchObject({ status: "completed" });
     expect(await poll("legacy", { include_result: false })).toMatchObject({ status: "completed" });

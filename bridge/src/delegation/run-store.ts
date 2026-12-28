@@ -225,7 +225,7 @@ function normalizeLegacyStatus(
     updated_at: status.updated_at,
     completed_at: status.completed_at,
     prompt_path: status.prompt_path,
-    ...(manifestVersion === 3 || !run.legacy_result_path ? {} : { legacy_result_path: run.legacy_result_path }),
+    ...(!run.legacy_result_path ? {} : { legacy_result_path: run.legacy_result_path }),
     result_json_path: run.result_json_path,
     result_found: status.result_found,
     head_before: status.head_before,

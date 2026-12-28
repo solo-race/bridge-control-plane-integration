@@ -23,12 +23,9 @@ import { progressAdmittedRun, type AdmittedRun, type RunProgressOutcome } from "
 import { admissionCandidates, independentCheckouts, resolveCheckouts } from "./runner-admission.js";
 import { sleepUntil } from "./runner-sleep.js";
 
-export { sleepUntil } from "./runner-sleep.js";
-
 export type RunnerDaemonStopReason = "signal" | "requested";
 
 type RunnerDaemonIo = {
-  stdout?: (line: string) => void;
   stderr?: (line: string) => void;
 };
 
@@ -56,10 +53,9 @@ export type RunnerDaemonResult = {
 type RunnerDaemonSnapshot = {
   status: "starting" | "ready" | "running" | "degraded" | "stopping" | "stopped";
   admission: "idle" | "active" | "parked";
-  /** Oldest admission, retained for single-run callers. */
+  /** Oldest active admission (including parked runs). */
   activeRunId: string | null;
   activeRuns: Array<Pick<AdmittedRun, "repoId" | "runId" | "parked">>;
-  lastClaimedRunId: string | null;
   lastScanAt: string | null;
   lastHeartbeatAt: string | null;
   upstreamStatus: "unknown" | "healthy" | "degraded";
@@ -133,11 +129,8 @@ export class DelegationRunnerDaemon {
   private readonly admitted = new Map<string, Slot>();
   private checkouts: Awaited<ReturnType<typeof resolveCheckouts>> = new Map();
   private readonly maxConcurrentTasks: number;
-  private lastClaimedRunId: string | null = null;
   /** Last claim per repository, so one repository never reports another's work. */
   private readonly lastClaimedByRepo = new Map<string, string>();
-  private lastScanAt: string | null = null;
-  private lastHeartbeatAt: string | null = null;
   private lastHeartbeatAtMs: number | null = null;
   private readonly upstream = new Map<string, RunnerDaemonSnapshot["upstreamStatus"]>();
   /**
@@ -190,25 +183,20 @@ export class DelegationRunnerDaemon {
     for (const slot of this.admitted.values()) slot.controller.abort();
   }
 
+  /** In-flight state includes unpublished admissions and foreign publisher refusals. */
   snapshot(): RunnerDaemonSnapshot {
+    const published = [...this.repoWarnings.values()].flat();
     const activeRuns = [...this.admitted.values()].map(({ repoId, runId, parked }) => ({ repoId, runId, parked }));
     return {
       status: this.statusFor(null),
       admission: !activeRuns.length ? "idle" : activeRuns.every((run) => run.parked) ? "parked" : "active",
       activeRunId: activeRuns[0]?.runId ?? null,
       activeRuns,
-      lastClaimedRunId: this.lastClaimedRunId,
-      lastScanAt: this.lastScanAt,
-      lastHeartbeatAt: this.lastHeartbeatAt,
+      lastScanAt: this.lastPass?.scannedAt ?? null,
+      lastHeartbeatAt: this.lastHeartbeatAtMs === null ? null : new Date(this.lastHeartbeatAtMs).toISOString(),
       upstreamStatus: this.upstreamFor(null),
-      warnings: this.boundedWarnings()
+      warnings: [...new Set([...this.warnings, ...published])].slice(0, MAX_WARNINGS)
     };
-  }
-
-  /** Daemon codes plus every repository's outstanding publication codes. */
-  private boundedWarnings(): string[] {
-    const published = [...this.repoWarnings.values()].flat();
-    return [...new Set([...this.warnings, ...published])].slice(0, MAX_WARNINGS);
   }
 
   async run(): Promise<RunnerDaemonResult> {
@@ -288,7 +276,6 @@ export class DelegationRunnerDaemon {
     this.passes += 1;
     const pass = await this.discovery.scan();
     this.lastPass = pass;
-    this.lastScanAt = pass.scannedAt;
     return pass;
   }
 
@@ -348,8 +335,8 @@ export class DelegationRunnerDaemon {
           // the entire turn. Keep discovery current without admitting work or
           // letting an advisory scan failure unwind the upstream operation.
           if (this.maxConcurrentTasks === 1) {
-            if (!slot.controller.signal.aborted && this.lastScanAt !== null
-              && Date.now() - Date.parse(this.lastScanAt) >= this.options.startup.settings.scanIntervalMs) {
+            if (!slot.controller.signal.aborted && this.lastPass !== null
+              && Date.now() - Date.parse(this.lastPass.scannedAt) >= this.options.startup.settings.scanIntervalMs) {
               await this.scan().catch((error) => this.recordPassFailure(error));
             }
             await this.heartbeat();
@@ -431,7 +418,6 @@ export class DelegationRunnerDaemon {
    * view and the ordinary ownership rules decide what happens next.
    */
   private async seedAdmissionBlocks(): Promise<void> {
-    if (this.supervisors.size === 0) return;
     await Promise.all([...this.supervisors].map(async ([repoId, store]) => {
       const owner = await store.readOwnership().catch(ignoreArtifactReadError);
       if (owner === undefined) return;
@@ -505,10 +491,7 @@ export class DelegationRunnerDaemon {
         runner: run.runner.requested_runner ?? this.options.startup.settings.provider,
         controller: new AbortController(), refreshedAt: 0, nextPollAt: 0
       });
-      if (kind === "queued") {
-        this.lastClaimedRunId = runId;
-        this.lastClaimedByRepo.set(repoId, runId);
-      }
+      if (kind === "queued") this.lastClaimedByRepo.set(repoId, runId);
     }
   }
 
@@ -588,8 +571,7 @@ export class DelegationRunnerDaemon {
     for (const slot of this.admitted.values()) {
       if (!slot.inFlight) await this.refreshLease(slot);
     }
-    this.lastHeartbeatAt = new Date().toISOString();
-    this.lastHeartbeatAtMs = Date.parse(this.lastHeartbeatAt);
+    this.lastHeartbeatAtMs = Date.now();
     // The durable supervisor heartbeat rides the same cadence, so a long
     // upstream poll cannot leave a live daemon observable as stale: the write
     // is bounded by `heartbeatIntervalMs`, never by the poll's wait slices.
@@ -641,7 +623,6 @@ export class DelegationRunnerDaemon {
    * acquisition or a due heartbeat writes.
    */
   private async refreshOwnership(): Promise<void> {
-    if (this.supervisors.size === 0) return;
     const at = new Date().toISOString();
     await Promise.all([...this.supervisors].map(async ([repoId, store]) => {
       const holder = await store.readOwnership().catch(ignoreArtifactReadError);
@@ -685,7 +666,6 @@ export class DelegationRunnerDaemon {
    * repositories, and it never writes a run artifact or touches a lease.
    */
   private async publishSupervisor(): Promise<void> {
-    if (this.supervisors.size === 0) return;
     const at = new Date().toISOString();
     await Promise.all([...this.supervisors].map(([repoId, store]) => this.publishRepo(repoId, store, at)));
   }
@@ -743,7 +723,7 @@ export class DelegationRunnerDaemon {
       status: this.statusFor(repoId),
       heartbeat_at: at,
       updated_at: at,
-      last_scan_at: this.lastScanAt,
+      last_scan_at: this.lastPass?.scannedAt ?? null,
       last_claimed_run_id: this.lastClaimedByRepo.get(repoId) ?? null,
       active_run_id: admitted?.runId ?? null,
       stale_after_ms: this.options.startup.settings.supervisorStaleAfterMs,

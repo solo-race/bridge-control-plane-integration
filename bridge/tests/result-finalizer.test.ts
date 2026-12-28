@@ -9,8 +9,8 @@ import {
 } from "../src/delegation/artifact-contracts.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import {
-  inspectDelegationResult,
-  ResultFinalizer
+  finalizeDelegationResult,
+  inspectDelegationResult
 } from "../src/runner/result-finalizer.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { RootRegistry } from "../src/services/root-registry.js";
@@ -192,11 +192,11 @@ describe("Delegation v3 result finalizer", () => {
     const before = await snapshotArtifacts(fixture);
 
     const direct = await inspectDelegationResult(fixture.input());
-    const wrapped = await new ResultFinalizer(fixture.root).inspect(fixture.run);
+    const decision = await finalizeDelegationResult(fixture.input());
     const after = await snapshotArtifacts(fixture);
 
     expect(direct).toEqual({ status: "valid", result, warnings: [] });
-    expect(wrapped).toEqual(direct);
+    expect(decision).toEqual({ status: "completion_eligible", result, warnings: [] });
     expect(after).toHaveLength(before.length);
     for (let index = 0; index < before.length; index += 1) {
       expect(Buffer.compare(after[index]!, before[index]!)).toBe(0);

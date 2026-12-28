@@ -5,7 +5,7 @@ import { DelegationAttemptStore as AgentRunnerAttemptStore } from "../src/delega
 import { DelegationInteractionStore as AgentRunnerInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationRunStore as AgentRunnerRunStore } from "../src/delegation/run-store.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
-import { DelegationSupervisorStore as AgentRunnerSupervisorStore } from "../src/delegation/supervisor-store.js";
+import { DelegationSupervisorStore as AgentRunnerSupervisorStore, type SupervisorPublishInput } from "../src/delegation/supervisor-store.js";
 import { AgentRunsInputSchema, AgentRunsResultSchema } from "../src/contracts/agent-runs.contract.js";
 import { RepoReaderError } from "../src/runtime/errors.js";
 import { AgentReplyService } from "../src/services/agent-reply-service.js";
@@ -17,6 +17,24 @@ import { runnerStatusBinding, writeQueuedV3Run } from "./fixtures/delegation-v3-
 const RUN_A = "2026-07-13T090000Z-manual-task";
 const RUN_B = "2026-07-13T100000Z-queued-task";
 const RUN_C = "2026-07-13T110000Z-latest-task";
+
+function supervisorInput(lastClaimedRunId: string | null = null): SupervisorPublishInput {
+  const at = "2026-07-13T10:03:00.000Z";
+  return {
+    repo_id: "fixture",
+    publisher_id: "agent-runs-test",
+    runner: "codex_sdk",
+    status: "ready",
+    heartbeat_at: at,
+    updated_at: at,
+    last_scan_at: at,
+    last_claimed_run_id: lastClaimedRunId,
+    active_run_id: null,
+    stale_after_ms: 30_000,
+    upstream_status: "unknown",
+    warnings: []
+  };
+}
 
 describe("AgentRunsService", () => {
   test("does not present an old running artifact as live without a Plane binding", async () => {
@@ -152,17 +170,7 @@ describe("AgentRunsService", () => {
 
   test("returns the supervisor-bound list revision even before a runs directory exists", async () => {
     const fixture = await createRepoFixture();
-    await new AgentRunnerSupervisorStore(fixture.root).write({
-      repo_id: "fixture",
-      runner: "codex_sdk",
-      status: "ready",
-      heartbeat_at: "2026-07-13T10:03:00.000Z",
-      last_scan_at: "2026-07-13T10:03:00.000Z",
-      last_claimed_run_id: null,
-      active_run_id: null,
-      stale_after_ms: 30_000,
-      warnings: []
-    });
+    await new AgentRunnerSupervisorStore(fixture.root).publish(supervisorInput());
 
     const result = await service(fixture.root).read({ repo_id: "fixture" });
 
@@ -187,18 +195,9 @@ describe("AgentRunsService", () => {
   test("projects the durable admission block as bounded run ids", async () => {
     const fixture = await createRepoFixture();
     const blockedRunId = "2026-07-13T100400Z-blocked-admission";
-    await new AgentRunnerSupervisorStore(fixture.root).write({
-      repo_id: "fixture",
-      runner: "codex_sdk",
-      status: "ready",
-      heartbeat_at: "2026-07-13T10:03:00.000Z",
-      last_scan_at: "2026-07-13T10:03:00.000Z",
-      last_claimed_run_id: null,
-      active_run_id: null,
-      stale_after_ms: 30_000,
-      warnings: [],
-      blocked_run_ids: [blockedRunId]
-    });
+    const supervisor = new AgentRunnerSupervisorStore(fixture.root);
+    await supervisor.publish(supervisorInput());
+    await supervisor.addAdmissionBlock(blockedRunId);
 
     const result = await service(fixture.root).read({ repo_id: "fixture" });
 
@@ -539,17 +538,7 @@ describe("AgentRunsService", () => {
     const fixture = await createRepoFixture();
     await writeRun(fixture.root, RUN_B, { mode: "queued", requested_runner: "codex_sdk" });
     await writeStatus(fixture.root, RUN_B, "fixture", "completed", 7);
-    await new AgentRunnerSupervisorStore(fixture.root).write({
-      repo_id: "fixture",
-      runner: "codex_sdk",
-      status: "ready",
-      heartbeat_at: "2026-07-13T10:03:00.000Z",
-      last_scan_at: "2026-07-13T10:03:00.000Z",
-      last_claimed_run_id: RUN_B,
-      active_run_id: null,
-      stale_after_ms: 30_000,
-      warnings: []
-    });
+    await new AgentRunnerSupervisorStore(fixture.root).publish(supervisorInput(RUN_B));
 
     const result = await new AgentRunsService(fixture.root, new PathSandbox(fixture.root), {
       sleep: async () => { throw new Error("wait should not be entered"); }
@@ -583,17 +572,7 @@ describe("AgentRunsService", () => {
     await writeStatus(fixture.root, RUN_B, "fixture", "completed", 1);
     const supervisor = new AgentRunnerSupervisorStore(fixture.root);
     for (let revision = 0; revision < 5; revision += 1) {
-      await supervisor.write({
-        repo_id: "fixture",
-        runner: "codex_sdk",
-        status: "ready",
-        heartbeat_at: "2026-07-13T10:03:00.000Z",
-        last_scan_at: "2026-07-13T10:03:00.000Z",
-        last_claimed_run_id: RUN_B,
-        active_run_id: null,
-        stale_after_ms: 30_000,
-        warnings: []
-      });
+      await supervisor.publish(supervisorInput(RUN_B));
     }
     const initial = await service(fixture.root).read({ repo_id: "fixture" });
     const initialRevision = initial.revision!;

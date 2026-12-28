@@ -254,8 +254,9 @@ CODEX_MCP_MAX_APP_SERVER_PENDING_REQUESTS=8
 
 Для write-turns в одном проекте передавайте `resource_keys` в
 `codex_submit_task`. Без них `workspace-write` и `danger-full-access` берут
-широкий project write lock. Если ключи не пересекаются, worker может запустить
-несколько write-turns параллельно.
+широкий project write lock. Для параллельной записи задайте
+`CODEX_MCP_MAX_ACTIVE_WRITE_TURNS_PER_PROJECT` больше 1 и используйте
+непересекающиеся ключи. Каждый write-turn занимает один слот независимо от числа ключей.
 
 Новые status tools:
 
@@ -704,7 +705,7 @@ Compatibility и read tools:
 
 Read и diagnostic вызовы ограничены так, чтобы их можно было безопасно вызывать
 из agent loop. `codex_list_projects` по умолчанию отдает compact cached output,
-`codex_search_chats` может вернуть `timeBudgetExhausted=true` вместо долгого
+`codex_search_chats` может вернуть `index_status.time_budget_exhausted=true` вместо долгого
 полного refresh, а чтение чатов сначала использует tracked turn и hook history, и
 только потом legacy KB fallback. Diagnostics теперь scoped-first:
 `scopedFindings` определяют следующий шаг, а `backgroundFindings` остаются
@@ -781,7 +782,7 @@ idempotency, признак passive read и `mayStartTurn`. Если клиен�
 - `CODEX_MCP_MAX_IMAGE_INPUT_ITEMS`: максимум image attachments на `codex_submit_task`. По умолчанию `10`.
 - `CODEX_MCP_MAX_IMAGE_INPUT_BYTES`: максимум bytes для одного local image input. По умолчанию `20000000`.
 - `CODEX_MCP_TURN_STALL_TIMEOUT_SECONDS`: порог неактивности для stalled-turn отчетов. По умолчанию `900`.
-- `CODEX_MCP_STALLED_TURN_ACTION`: политика stalled-turn. По умолчанию `diagnose_only`.
+- `CODEX_MCP_STALLED_TURN_ACTION`: режим для диагностики (по умолчанию `diagnose_only`); `interrupt` не включает автоматическое прерывание.
 - `CODEX_MCP_APPROVAL_RESPONSE_TIMEOUT_SECONDS`: timeout pending interactions.
 - `CODEX_MCP_INSTRUCTIONS_FILE`: опциональный UTF-8 текстовый файл, который
   возвращается MCP-клиентам как `instructions` в ответе `initialize`. По умолчанию

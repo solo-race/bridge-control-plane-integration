@@ -34,7 +34,7 @@ it("announces the exact startup contract without collecting runtime capabilities
   const { service } = fixture();
   const health = await service.call("codex_health_summary");
   expect(health).toMatchObject({
-    ok: true, runtimeCapabilities: { status: "not_collected" },
+    ok: true, runtimeCapabilities: { status: "not_collected" }, configHints: { startAppServerForReadTools: false },
     version: {
       serverName: "codex-control-plane-mcp", contractVersion: "1", toolSurfaceHash: tool_surface_hash(),
       generatedAt: health.generatedAt, guideHash: expect.stringMatching(/^[a-f0-9]{64}$/),
@@ -47,8 +47,9 @@ it("announces the exact startup contract without collecting runtime capabilities
   expect(service.app_server).toBeNull();
 });
 
-it("reports stalled turns but neither interrupts nor treats blocked approvals as stalls", () => {
+it.each(["diagnose_only", "interrupt"])("reports stalls without interrupting or including blocked approvals in %s mode", mode => {
   const { diagnostics, register, storage, service } = fixture();
+  service.config.stalled_turn_action = mode;
   register();
   register({ turn_id: "other", thread_id: "other" });
   storage.upsert_pending_interaction({
@@ -57,7 +58,7 @@ it("reports stalled turns but neither interrupts nor treats blocked approvals as
   });
   expect(diagnostics.codex_health_summary({})).toMatchObject({
     stallSupervisor: {
-      mode: "diagnose_only", timeoutSeconds: 900, automaticInterruptEnabled: false, stalledTurnCount: 1,
+      mode, timeoutSeconds: 900, automaticInterruptEnabled: false, stalledTurnCount: 1,
       stalledTurns: [{ turnId: "other" }], nextRecommendedAction: "inspect_diagnostics",
     },
     nextRecommendedAction: "answer_pending_interaction", activeWork: { pendingInteractionCount: 1, activeTurnCount: 2 },

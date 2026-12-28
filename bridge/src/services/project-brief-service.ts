@@ -22,6 +22,21 @@ const MAX_ENTRYPOINTS = 12;
 const MAX_SCRIPTS = 20;
 const MAX_TREE_ENTRIES = 500;
 
+const PREFERRED_ENTRYPOINTS = new Set([
+  "src/index.ts",
+  "src/index.js",
+  "src/server.ts",
+  "src/server.js",
+  "src/main.ts",
+  "src/main.js",
+  "src/app.ts",
+  "src/app.js",
+  "index.ts",
+  "index.js",
+  "server.ts",
+  "server.js"
+]);
+
 const KNOWN_PROJECT_PATHS = [
   "package.json",
   "package-lock.json",
@@ -39,18 +54,7 @@ const KNOWN_PROJECT_PATHS = [
   "docs/DESIGN.md",
   "docs/OVERVIEW.md",
   "docs/ROADMAP.md",
-  "src/index.ts",
-  "src/index.js",
-  "src/server.ts",
-  "src/server.js",
-  "src/main.ts",
-  "src/main.js",
-  "src/app.ts",
-  "src/app.js",
-  "index.ts",
-  "index.js",
-  "server.ts",
-  "server.js"
+  ...PREFERRED_ENTRYPOINTS
 ] as const;
 
 type ProjectBriefOptions = Omit<ProjectBriefInput, "repo_id">;
@@ -256,13 +260,9 @@ function detectPackageManagers(filePaths: string[], packageJson: PackageJson | u
 }
 
 function detectEntrypoints(filePaths: string[], packageJson: PackageJson | undefined): string[] {
-  const preferredNames = new Set([
-    "src/index.ts", "src/index.js", "src/server.ts", "src/server.js", "src/main.ts", "src/main.js",
-    "src/app.ts", "src/app.js", "index.ts", "index.js", "server.ts", "server.js"
-  ]);
-  const entrypoints = filePaths.filter((path) => preferredNames.has(path));
+  const entrypoints = filePaths.filter((path) => PREFERRED_ENTRYPOINTS.has(path));
   if (packageJson) entrypoints.unshift("package.json");
-  return [...new Set(entrypoints)].slice(0, MAX_ENTRYPOINTS);
+  return entrypoints.slice(0, MAX_ENTRYPOINTS);
 }
 
 function directEntrypointSignals(entrypoints: readonly string[]): ContextMapEntryPoint[] {

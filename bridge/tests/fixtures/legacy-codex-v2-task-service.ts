@@ -1,5 +1,6 @@
+import { z } from "zod";
 import { sha256 } from "../../src/runtime/sha256.js";
-import { CodexTaskInputSchema, CodexTaskWriteInputSchema, type CodexTask, type CodexTaskInput, type CodexTaskResult, type CodexTaskWrite, type CodexTaskWriteInput, type CodexTaskWriteResult } from "../../src/contracts/codex-task.contract.js";
+import { CodexTaskInputSchema, type CodexTask } from "../../src/contracts/codex-task.contract.js";
 import { FileWriter } from "../../src/services/file-writer.js";
 import { GitService } from "../../src/services/git-service.js";
 import { globCovers } from "../../src/services/glob-service.js";
@@ -15,11 +16,18 @@ import {
 import { renderCodexPrompt } from "../../src/legacy/codex-v2/renderer.js";
 import { WritePolicy } from "../../src/services/write-policy.js";
 import { RepoReaderError } from "../../src/runtime/errors.js";
-import { reviewLoopMetadata } from "../../src/services/codex-lineage-service.js";
-import { parseCodexRunManifest, type CodexRunManifestV2 } from "../../src/services/codex-run-manifest.js";
-import { readSafeRunArtifact } from "../../src/delegation/safe-artifact.js";
+import { reviewLoopContext } from "../../src/services/codex-lineage-service.js";
+import { readCodexRunManifest, type CodexRunManifestV2 } from "../../src/services/codex-run-manifest.js";
 import { createRunLock } from "../../src/services/run-lock.js";
 
+const CodexTaskWriteInputSchema = CodexTaskInputSchema.extend({
+  dry_run: z.boolean().optional().describe("For repo_write_codex_task only: render and validate without writing files."),
+  include_prompt: z.boolean().optional().describe("Include prompt_markdown in write output. Defaults to false for compact responses."),
+  reason: z.string().min(1).max(500).refine((value) => !value.includes("\0"), "NUL characters are not allowed.").optional()
+    .describe("Short audit reason for writing the task locally.")
+});
+
+type CodexTaskWrite = z.output<typeof CodexTaskWriteInputSchema>;
 type CodexCorrectiveLineage = NonNullable<CodexRunManifestV2["lineage"]>;
 const withCorrectiveLineageLock = createRunLock();
 
@@ -37,17 +45,17 @@ export class LegacyCodexV2TaskFixture {
     this.git = new GitService(root);
   }
 
-  prepare(rawInput: CodexTaskInput): CodexTaskResult {
-    const input = CodexTaskInputSchema.parse(rawInput) as CodexTask;
+  prepare(rawInput: z.input<typeof CodexTaskInputSchema>) {
+    const input = CodexTaskInputSchema.parse(rawInput);
     if (input.parent_run_id) {
       throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "Corrective child tasks require repo_write_codex_task so the parent and fresh baseline can be verified.");
     }
     return this.prepareTask(input);
   }
 
-  private prepareTask(input: CodexTask, lineage?: CodexCorrectiveLineage): CodexTaskResult {
+  private prepareTask(input: CodexTask, lineage?: CodexCorrectiveLineage) {
     if (input.runner.mode === "queued" && input.runner.requested_runner !== "codex_sdk") {
-      throw new RepoReaderError("RUNNER_PROVIDER_UNAVAILABLE", "New queued tasks may select only adapters runnable in this installation.");
+      throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "New queued tasks may select only adapters runnable in this installation.");
     }
     const runId = input.run_id ?? createCodexRunId(input.title, this.now());
     const paths = codexRunPaths(runId);
@@ -73,19 +81,19 @@ export class LegacyCodexV2TaskFixture {
     };
   }
 
-  async write(rawInput: CodexTaskWriteInput): Promise<CodexTaskWriteResult> {
-    const input = CodexTaskWriteInputSchema.parse(rawInput) as CodexTaskWrite;
+  async write(rawInput: z.input<typeof CodexTaskWriteInputSchema>) {
+    const input = CodexTaskWriteInputSchema.parse(rawInput);
     const parentRunId = input.parent_run_id;
     if (!parentRunId) return this.writeTask(input);
     return withCorrectiveLineageLock(this.root, parentRunId, async () => {
       const path = codexRunPaths(parentRunId).manifestPath;
       const resolved = await this.sandbox.resolve(path);
-      if (!resolved.stat.isFile() || resolved.stat.isSymbolicLink()) throw lineageError("Parent run manifest is unavailable.");
-      const parent = parseCodexRunManifest(JSON.parse(await readSafeRunArtifact(this.root, path, 512 * 1024) ?? ""));
-      if (parent.schema_version !== 2 || parent.repo_id !== input.repo_id || parent.run_id !== parentRunId) {
+      if (!resolved.stat.isFile()) throw lineageError("Parent run manifest is unavailable.");
+      const parent = await readCodexRunManifest(this.root, parentRunId);
+      if (parent?.schema_version !== 2 || parent.repo_id !== input.repo_id || parent.run_id !== parentRunId) {
         throw lineageError("Corrective children require a matching v2 parent run.");
       }
-      const loop = await reviewLoopMetadata(this.root, input.repo_id, parent);
+      const { metadata: loop } = await reviewLoopContext(this.root, this.sandbox, input.repo_id, parent);
       if (loop.status !== "eligible" || loop.next_child_index === null) {
         throw lineageError("Parent run is not eligible for a corrective child.");
       }
@@ -102,12 +110,12 @@ export class LegacyCodexV2TaskFixture {
   private async writeTask(
     input: CodexTaskWrite,
     lineage?: CodexCorrectiveLineage
-  ): Promise<CodexTaskWriteResult> {
+  ) {
     const basePrepared = this.prepareTask(input, lineage);
     const dryRun = input.dry_run ?? false;
     const baseline = await this.captureBaseline();
     const promptMarkdown = bindPromptToBaseline(basePrepared.prompt_markdown, baseline);
-    const prepared: CodexTaskResult = {
+    const prepared = {
       ...basePrepared,
       prompt_markdown: promptMarkdown,
       prompt_sha256: sha256(promptMarkdown),
@@ -211,7 +219,7 @@ function lineageError(message: string, diagnostics: Record<string, unknown> = {}
 
 export function renderCodexManifest(
   input: CodexTaskWrite,
-  prepared: CodexTaskResult,
+  prepared: ReturnType<LegacyCodexV2TaskFixture["prepare"]>,
   baseline: CodexBaseline,
   lineage?: CodexCorrectiveLineage
 ): string {

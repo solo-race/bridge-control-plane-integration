@@ -5,7 +5,7 @@ import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.
 import { DelegationRunStore, runPaths } from "../delegation/run-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import type { RootRegistry } from "../services/root-registry.js";
-import { SecretScanner } from "../services/secret-scanner.js";
+import { hasSecretValue } from "../policies/secret-patterns.js";
 import { WritePolicy } from "../services/write-policy.js";
 import { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
 import { readSteeringRuntime, STEERING_WRITE_FAILED } from "./steering-runtime.js";
@@ -25,7 +25,7 @@ export async function steerCodexRun(
   new WritePolicy(repo.writes).assertAllowed({
     path: runPaths(runId).prompt_path, bytes: Buffer.byteLength(message, "utf8"), action: "write"
   });
-  if (new SecretScanner().hasSecretValue(message)) {
+  if (hasSecretValue(message)) {
     throw new RepoReaderError("SECRET_CANDIDATE_BLOCKED", "Secret content blocked in the steering message.");
   }
   const runner = registry.delegationRunner;

@@ -10,25 +10,20 @@ import {
   type DelegationGateRunDecision,
   type DelegationReviewGate
 } from "../contracts/delegation-gate.contract.js";
-import {
-  CodexReviewAttestationAnySchema,
-  type CodexReviewAttestationAny
-} from "../contracts/codex-review-attestation.contract.js";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { isArtifactReadError, RepoReaderError } from "../runtime/errors.js";
 import { readRunEntries, readSafeRunArtifact, writeSafeRunJson } from "../delegation/safe-artifact.js";
-import { parseCodexRunManifest } from "./codex-run-manifest.js";
+import { isMatchingV3Manifest, readCodexRunManifest } from "./codex-run-manifest.js";
 import { codexRunPaths } from "./codex-run-paths.js";
 import { parseDelegationResultV3 } from "./delegation-v3-normalizer.js";
 import { hashCanonical } from "./product-contract-service.js";
 import { matchesGlob } from "./glob-service.js";
-import { GitService, type GitPathState } from "./git-service.js";
-import { codexReviewAttestationAnySha256 } from "./codex-review-state.js";
+import { GitService, gitPathStateChanged } from "./git-service.js";
+import { readReviewAttestation } from "./codex-review-state.js";
 import type { WritePolicy } from "./write-policy.js";
 import { uniqueSorted } from "./unique.js";
 
 const MAX_DISCOVERED_RUNS = 1_000;
-const MAX_MANIFEST_BYTES = 512 * 1024;
 const MAX_GATE_BYTES = 128 * 1024;
 const MAX_REVIEW_BYTES = 128 * 1024;
 const MAX_RESULT_BYTES = 256 * 1024;
@@ -221,12 +216,9 @@ export class DelegationGateService {
   }
 
   private async loadManifest(repoId: string, runId: string, warnings: string[]): Promise<DelegationRunManifestV3 | undefined> {
-    const text = await readSafeRunArtifact(this.root, codexRunPaths(runId).manifestPath, MAX_MANIFEST_BYTES);
-    if (text === undefined) return undefined;
     try {
-      const manifest = parseCodexRunManifest(JSON.parse(text) as unknown);
-      if (manifest.schema_version !== 3 || manifest.repo_id !== repoId || manifest.run_id !== runId) return undefined;
-      return manifest;
+      const manifest = await readCodexRunManifest(this.root, runId);
+      return manifest && isMatchingV3Manifest(manifest, repoId, runId) ? manifest : undefined;
     } catch (error) {
       if (!(error instanceof SyntaxError || error instanceof ZodError
         || (error instanceof RepoReaderError && error.code === "VALIDATION_ERROR"))) throw error;
@@ -261,7 +253,7 @@ export class DelegationGateService {
     );
     const governedPaths = authorized.filter((path) =>
       !baselineChanged.has(path)
-      || pathStateChanged(baselineStates.get(path), currentStates.get(path), indexed)
+      || gitPathStateChanged(baselineStates.get(path), currentStates.get(path), indexed)
     );
     return {
       governed_paths: governedPaths,
@@ -347,20 +339,17 @@ export class DelegationGateService {
       return runDecision(input, mode, "invalid_gate", "tampered", ["DELEGATION_REVIEW_GATE_INVALID"]);
     }
 
-    const reviewText = await readSafeRunArtifact(this.root, paths.reviewPath, MAX_REVIEW_BYTES);
-    if (reviewText === undefined) {
+    const review = await readReviewAttestation({
+      root: this.root, reviewPath: paths.reviewPath,
+      repoId: input.manifest.repo_id, runId: input.manifest.run_id
+    }, MAX_REVIEW_BYTES);
+    if (!review) {
       return runDecision(input, mode, "open", "missing", ["DELEGATION_REVIEW_ATTESTATION_MISSING"]);
     }
-    let attestation: CodexReviewAttestationAny;
-    try {
-      attestation = CodexReviewAttestationAnySchema.parse(JSON.parse(reviewText) as unknown);
-    } catch (error) {
-      if (!(error instanceof SyntaxError || error instanceof ZodError)) throw error;
+    if ("error" in review) {
       return runDecision(input, mode, "tampered", "tampered", ["DELEGATION_REVIEW_ATTESTATION_TAMPERED"]);
     }
-    if (attestation.review_sha256 !== codexReviewAttestationAnySha256(attestation)) {
-      return runDecision(input, mode, "tampered", "tampered", ["DELEGATION_REVIEW_ATTESTATION_TAMPERED"]);
-    }
+    const { attestation } = review;
     if (attestation.schema_version !== 2 || attestation.review_gate_sha256 !== gate.gate_sha256) {
       return runDecision(input, mode, "stale", "stale", ["DELEGATION_REVIEW_GATE_BINDING_MISSING"], attestation.product_verdict);
     }
@@ -381,8 +370,7 @@ export class DelegationGateService {
       promptText !== undefined
       && resultText !== undefined
       && (!input.manifest.result_mode || (terminal?.status === "completed" && receiptMatches(terminal, resultText)))
-      && attestation.repo_id === input.manifest.repo_id
-      && attestation.run_id === input.manifest.run_id
+      && review.identityMatches
       && attestation.binding.manifest_sha256 === gate.manifest_sha256
       && attestation.binding.prompt_sha256 === sha256(promptText)
       && attestation.binding.result_sha256 === sha256(resultText)
@@ -450,18 +438,6 @@ function runDecision(
     ...(productVerdict ? { product_verdict: productVerdict } : {}),
     reasons
   };
-}
-
-function pathStateChanged(
-  baseline: GitPathState | undefined,
-  current: GitPathState | undefined,
-  indexed: boolean
-): boolean {
-  if (!baseline || !current) return false;
-  return baseline.exists !== current.exists
-    || baseline.kind !== current.kind
-    || baseline.content_sha256 !== current.content_sha256
-    || (indexed && (baseline.index_sha256 !== current.index_sha256 || baseline.executable !== current.executable));
 }
 
 function emptyDecision(paths: string[]): DelegationGateDecision {

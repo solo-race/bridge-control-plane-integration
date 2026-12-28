@@ -33,16 +33,16 @@ it("never creates or migrates the read-only Codex state database", () => {
   const db = new DatabaseSync(file);
   db.exec(`
     CREATE TABLE threads(id, rollout_path, cwd, title, preview, created_at_ms, updated_at_ms,
-                         archived, source, thread_source, model, reasoning_effort, sandbox_policy, approval_mode);
-    INSERT INTO threads VALUES('a', 'a.jsonl', 'a', NULL, NULL, 0, 1700000000000, 0, NULL, NULL, NULL, NULL, '{}', NULL);
+                         archived, sandbox_policy, approval_mode);
+    INSERT INTO threads VALUES('a', 'a.jsonl', 'a', NULL, NULL, 0, 1700000000000, 0, '{}', NULL);
     INSERT INTO threads VALUES('b', 'b.jsonl', 'b', 'Title', 'ok', 'invalid', 1700000000001, 1,
-      'vscode', 'user', 'mock', 'low', 'bad JSON', 'never');
+      'bad JSON', 'never');
   `);
   db.close();
   const bytes = readFileSync(file);
   expect(reader.list_threads()).toMatchObject([
     { thread_id: "b", archived: true, created_at: null, updated_at: "2023-11-14T22:13:20.001000+00:00",
-      source: "vscode", model: "mock", sandbox_policy: { raw: "bad JSON" }, approval_mode: "never" },
+      title: "Title", preview: "ok", sandbox_policy: { raw: "bad JSON" }, approval_mode: "never" },
     { thread_id: "a", archived: false, created_at: null, updated_at: "2023-11-14T22:13:20+00:00", title: "", sandbox_policy: {} },
   ]);
   expect(readFileSync(file)).toEqual(bytes);

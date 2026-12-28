@@ -68,6 +68,25 @@ it("queues idempotent plan starts with the selected runtime policy and does not 
   expect(service.app_server).toBeNull();
 });
 
+it("reports the same scheduling action in the queue, operation and workflow", async () => {
+  const { service, storage, project_id } = service_fixture({ execution_mode: "client" });
+  const { workflowId, planOperationId } = await service.workflows.codex_start_plan_workflow({ project_id, message: "plan" });
+  for (const [queued_reason, nextRecommendedAction] of [
+    ["waiting_for_worker", "wait_for_worker_slot"],
+    ["write_project_slot_limit", "wait_for_worker_slot"],
+    ["app_server_backpressure", "inspect_worker_health"],
+    ["config_fingerprint_mismatch", "inspect_worker_health"],
+    ["resource_lock_conflict", "wait_for_resource_lock"],
+  ]) {
+    storage.update_operation_scheduling(planOperationId, { queue_status: "queued", queued_reason, updated_at: now_iso() });
+    expect(await service.call("codex_get_queue_status", {})).toMatchObject({
+      nextRecommendedAction, queueSummary: { blockedByLocks: queued_reason === "resource_lock_conflict" ? 1 : 0 },
+    });
+    expect(await service.call("codex_get_operation_status", { operation_id: planOperationId })).toMatchObject({ nextRecommendedAction });
+    expect(await service.call("codex_get_workflow_status", { workflow_id: workflowId })).toMatchObject({ nextRecommendedAction });
+  }
+});
+
 it("does not leak explicit permissions into an inherited-permission plan", async () => {
   const { service, storage, project_id } = service_fixture({ execution_mode: "client", inherit_permissions: true });
   const result = await service.workflows.codex_start_plan_workflow({
@@ -190,6 +209,31 @@ it("rejects a stale official plan before status, approval or forced execution", 
   }
   expect(storage.list_operation_scheduling()).toEqual([]);
   expect(storage.list_prompt_submissions()).toEqual([]);
+});
+
+it("picks the same completed plan as approval without reordering plan history", () => {
+  const { storage, turn, status, artifact } = fixture({ latest_plan_hash: "stale", latest_plan_item_id: "first" });
+  turn("official");
+  artifact("official", "first", { item_id: "first" });
+  artifact("official", plan, { item_id: "second" });
+  artifact("official", "late preview", { item_id: "third", status: "in_progress", completed_at: null, updated_at: now_iso() });
+  artifact("official", "other thread", { item_id: "fourth", thread_id: "elsewhere" });
+  artifact("candidate", "stale candidate", { item_id: "old" });
+  artifact("candidate", plan, { item_id: "new" });
+  expect(status()).toMatchObject({
+    latestPlan: { itemId: "second" }, latestPlanItemId: "second", latestPlanHash: plan_hash_for_text(plan),
+    workflowObservation: { candidatePlans: [{ turnId: "candidate", planHash: plan_hash_for_text(plan) }] },
+    plans: [{ itemId: "first" }, { itemId: "second" }, { itemId: "third" }],
+  });
+  expect(storage.get_latest_plan_for_turn("official")?.item_id).toBe("second");
+
+  // Completion order need not match the order in which previews appeared.
+  artifact("official", plan, { item_id: "first", completed_at: "2026-06-02T13:00:00+00:00" });
+  expect(status()).toMatchObject({
+    latestPlan: { itemId: "first" }, planTurn: { latestPlan: { itemId: "first" } },
+    plans: [{ itemId: "first" }, { itemId: "second" }, { itemId: "third" }],
+  });
+  expect(storage.get_latest_plan_for_turn("official")?.item_id).toBe("first");
 });
 
 it("keeps untruncated assistant fallback and plan identity despite tiny display budgets", () => {

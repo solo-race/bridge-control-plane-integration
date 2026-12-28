@@ -18,13 +18,13 @@ it("attributes only non-empty matching assistant messages and deduplicates event
   db.record_tracked_turn_message({ ...message, event_hash: "d", text: "other", created_at: "c" }, { attributed: false });
   db.record_tracked_turn_message({ ...message, event_hash: "e", text: "wrong", thread_id: "other", created_at: "d" });
   expect(db.get_running_tracked_turns()).toMatchObject([{
-    ...ids, last_assistant_message: "answer", first_message_at: "b", accepted_at: "a", updated_at: "c",
+    ...ids, last_assistant_message: "answer", updated_at: "c",
   }]);
   expect(db.count_tracked_turn_messages("turn")).toBe(5);
   expect(db.get_last_tracked_turn_messages("turn", 2).map(m => m.text)).toEqual(["other", "wrong"]);
   db.upsert_tracked_turn({ ...ids, status: "started", started_at: "e", updated_at: "e", last_event_seq: 1 });
   const row = db.get_latest_tracked_turn_for_thread("thread");
-  expect(row).toMatchObject({ started_at: "a", accepted_at: "a", first_message_at: "b", last_error: "temporary" });
+  expect(row).toMatchObject({ started_at: "a", last_error: "temporary" });
   expect(row?.last_event_seq).toBeGreaterThan(1);
   db.update_tracked_turn_status("turn", {
     status: "completed", updated_at: "f", final_message: "answer", completed_at: "f", clear_last_error: true,
@@ -33,6 +33,13 @@ it("attributes only non-empty matching assistant messages and deduplicates event
   expect(db.list_tracked_turns_for_thread("thread", { limit: 1 })).toMatchObject([{
     status: "completed", last_assistant_message: "answer", final_message: "answer", last_error: null,
   }]);
+});
+
+it("leaves legacy timing fields untouched when updating an existing receipt", () => {
+  db.run("UPDATE tracked_turns SET accepted_at = 'first', first_message_at = 'second' WHERE turn_id = 'turn'");
+  db.upsert_tracked_turn({ ...ids, status: "running", updated_at: "c" });
+  db.record_tracked_turn_message({ ...ids, event_hash: "e", created_at: "d", text: "reply", role: "assistant" });
+  expect(db.get_tracked_turn("turn")).toMatchObject({ accepted_at: "first", first_message_at: "second", updated_at: "d" });
 });
 
 it("keeps scoped progress events chronological and summarizes the latest token and reroute evidence", () => {
@@ -51,11 +58,18 @@ it("keeps scoped progress events chronological and summarizes the latest token a
   expect(db.count_tracked_turn_progress_events({ thread_id: "other" })).toBe(0);
   expect(db.list_tracked_turn_progress_events({ ...ids, categories: ["token_usage", "warning"], since: "t2" })
     .map(row => row.event_hash)).toEqual(["3", "4"]);
-  expect(db.tracked_turn_progress_summary("turn", { warning_limit: 1 })).toMatchObject({
+  expect(db.tracked_turn_progress_summary("turn", "thread")).toMatchObject({
     eventCount: 6, latestProgressAt: "t5", tokenUsageEvent: { event_hash: "4" },
-    warnings: [{ event_hash: "3" }], modelReroutes: [{ event_hash: "2" }],
+    warnings: [{ event_hash: "0" }, { event_hash: "3" }], modelReroutes: [{ event_hash: "2" }],
   });
   expect(db.get_tracked_turn("turn")).toMatchObject({ updated_at: "t5", result_source: "execution" });
+  for (let i = 0; i < 11; i++) {
+    db.record_tracked_turn_progress_event({
+      ...ids, category: "warning", event_type: "progress", event_hash: "w" + i, created_at: "u" + i,
+    });
+  }
+  expect(db.tracked_turn_progress_summary("turn").warnings.map((row: { event_hash: string }) => row.event_hash))
+    .toEqual(["w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8", "w9", "w10"]);
 });
 
 it("applies each plan delta once and never overwrites completed plans with replayed previews", () => {

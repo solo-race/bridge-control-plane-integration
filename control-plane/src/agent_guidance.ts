@@ -1,7 +1,7 @@
 import { canonical_json, isObject, now_iso, optional_string, parse_iso, sha256, type Payload } from "./common.js";
 import { redact_payload, redact_text } from "./diagnostics.js";
 
-const SCHEMA_VERSION = "agent-guidance/v1";
+export const SCHEMA_VERSION = "agent-guidance/v1";
 const TERMINAL_PROBLEM_STATUSES = new Set([
   "failed", "interrupted", "cancelled", "canceled", "orphaned",
   "orphaned_after_app_server_exit", "unknown_after_app_server_exit",

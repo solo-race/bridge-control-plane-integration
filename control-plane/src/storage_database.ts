@@ -49,7 +49,6 @@ export type StorageConstructor = new (...args: any[]) => StorageDatabase;
 
 export class StorageDatabase {
   private db?: DatabaseSync;
-  private pendingBatch = false;
 
   constructor(readonly path: string) {}
 
@@ -60,7 +59,7 @@ export class StorageDatabase {
     this.db = db;
     try {
       db.exec("PRAGMA busy_timeout=30000");
-      for (const pragma of ["journal_mode=WAL", "synchronous=NORMAL", "foreign_keys=ON"]) {
+      for (const pragma of ["journal_mode=WAL", "synchronous=NORMAL"]) {
         try {
           db.exec("PRAGMA " + pragma);
         } catch {
@@ -77,7 +76,6 @@ export class StorageDatabase {
   close(): void {
     this.db?.close();
     this.db = undefined;
-    this.pendingBatch = false;
   }
 
   get connection(): DatabaseSync {
@@ -99,13 +97,6 @@ export class StorageDatabase {
       if (db.isTransaction) db.exec("ROLLBACK");
       throw error;
     }
-  }
-
-  commit(): void {
-    // Journal flushes may run inside transaction(). Only the outer owner
-    // can commit that unit of work; this method ends explicit batches only.
-    if (this.pendingBatch && this.connection.isTransaction) this.connection.exec("COMMIT");
-    this.pendingBatch = false;
   }
 
   private statement(sql: string): StatementSync {
@@ -132,26 +123,8 @@ export class StorageDatabase {
     return Array.isArray(params) ? statement.run(...params) : statement.run(named(params));
   }
 
-  execute_write_with_retry(
-    sql: string, params: Parameters = [], { commit = true, attempts = 6 } = {},
-  ): StatementResultingChanges {
-    if (!commit && !this.connection.isTransaction) {
-      retry(() => this.connection.exec("BEGIN IMMEDIATE"), attempts);
-      this.pendingBatch = true;
-    }
-    try {
-      const result = retry(() => this.run(sql, params), attempts);
-      // Never commit a caller-owned transaction. Retry the commit separately
-      // so a busy commit cannot replay the write.
-      if (commit && this.pendingBatch) retry(() => this.commit(), attempts);
-      return result;
-    } catch (error) {
-      if (this.pendingBatch) {
-        if (this.connection.isTransaction) this.connection.exec("ROLLBACK");
-        this.pendingBatch = false;
-      }
-      throw error;
-    }
+  execute_write_with_retry(sql: string, params: Parameters = []): StatementResultingChanges {
+    return retry(() => this.run(sql, params));
   }
 
   // Table, key and allowed columns are constants from the storage methods.

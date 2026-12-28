@@ -106,13 +106,10 @@ export class ConsumerSession {
       return false;
     }
 
-    const lockHostname = hostname();
     const lease = await new RunnerLockStore(selected.root).acquire({
       repo_id: selected.repoId,
       run_id: selected.runId,
-      owner_id: `gpt-repo-runner:${process.pid}:${lockHostname}`.slice(0, 128),
-      pid: process.pid,
-      hostname: lockHostname
+      owner_id: `gpt-repo-runner:${process.pid}:${hostname()}`.slice(0, 128)
     });
     this.rememberLease(lease);
     return true;
@@ -374,9 +371,6 @@ function assertEligibleRun(
       "repository_identity_mismatch",
       "Delegation run repository identity does not match the requested repository."
     );
-  }
-  if (run.run_id !== input.runId) {
-    throw policyBlocked("run_identity_mismatch", "Delegation run identity does not match the requested run.");
   }
   if (run.manifest.schema_version !== 3) {
     throw policyBlocked(

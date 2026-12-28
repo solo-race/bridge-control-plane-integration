@@ -40,8 +40,7 @@ it("keeps lifecycle actions idempotent and restricts mutable fields", () => {
   });
   const action = db.get_thread_lifecycle_action("action");
   expect(action).toMatchObject({ thread_id: "thread", status: "completed", observed_event_id: 17, target_turn_id: "turn" });
-  expect(db.list_thread_lifecycle_actions({ status: "completed", thread_id: "thread" })).toEqual([action]);
-  expect(db.list_thread_lifecycle_actions({ status: "completed", thread_id: "other" })).toEqual([]);
+  expect(db.all("SELECT * FROM codex_thread_lifecycle_actions")).toEqual([action]);
 });
 
 it("guards lease claims, heartbeats and releases across processes sharing a database", () => {

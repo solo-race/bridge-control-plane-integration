@@ -220,7 +220,7 @@ it.each(["owner", "peer"])("prefers the durable Pi settlement at the %s command 
   await wait("settled-without-ack");
   await seen({ state: "terminal", currentStatus: "interrupted" });
   if (who === "peer") {
-    storage.update_worker_command(commandId, { updated_at: future_iso(-5) });
+    storage.run("UPDATE codex_worker_commands SET updated_at = ? WHERE command_id = ?", [future_iso(-5), commandId]);
     await new CentralWorker(connection("worker")).process_worker_commands();
   } else {
     await vi.advanceTimersByTimeAsync(1000);

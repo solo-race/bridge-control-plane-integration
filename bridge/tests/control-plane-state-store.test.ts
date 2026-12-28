@@ -46,7 +46,7 @@ describe("ControlPlaneStateStore", () => {
 
     await expect(store.read(REPO_ID, RUN_ID)).resolves.toBeUndefined();
 
-    const state = await store.write(baseInput());
+    const state = await store.create(baseInput());
 
     expect(AgentRunnerControlPlaneStateSchema.parse(state)).toEqual(state);
     expect(state).toMatchObject({
@@ -68,12 +68,12 @@ describe("ControlPlaneStateStore", () => {
   test("reloads a valid binding through a new store instance with the exact stable request id", async () => {
     const fixture = await createFixture();
     const clock = fakeClock();
-    const written = await createStore(fixture.root, clock).write(baseInput());
+    const written = await createStore(fixture.root, clock).create(baseInput());
     const reloaded = createStore(fixture.root, clock);
 
     await expect(reloaded.read(REPO_ID, RUN_ID)).resolves.toEqual(written);
     expect(written.client_request_id).toBe(`gpt-repo:${REPO_ID}:${RUN_ID}`);
-    await expect(reloaded.write({
+    await expect(reloaded.update({
       ...baseInput(),
       client_request_id: `gpt-repo:other:${RUN_ID}`
     })).rejects.toBeDefined();
@@ -83,10 +83,10 @@ describe("ControlPlaneStateStore", () => {
     const fixture = await createFixture();
     const clock = fakeClock();
     const store = createStore(fixture.root, clock);
-    const initial = await store.write(baseInput());
+    const initial = await store.create(baseInput());
     clock.advance(1_000);
 
-    const bound = await store.write({
+    const bound = await store.update({
       ...baseInput(),
       operation_id: "operation-a",
       project_id: "project-a",
@@ -102,7 +102,7 @@ describe("ControlPlaneStateStore", () => {
     });
 
     clock.advance(1_000);
-    const repeated = await store.write({
+    const repeated = await store.update({
       ...baseInput(),
       operation_id: "operation-a",
       project_id: "project-a",
@@ -120,7 +120,7 @@ describe("ControlPlaneStateStore", () => {
     const fixture = await createFixture();
     const clock = fakeClock();
     const store = createStore(fixture.root, clock);
-    const bound = await store.write({
+    const bound = await store.create({
       ...baseInput(),
       operation_id: "operation-a",
       project_id: "project-a",
@@ -129,13 +129,13 @@ describe("ControlPlaneStateStore", () => {
     const path = statePath(fixture.root, RUN_ID);
     const before = await readFile(path, "utf8");
 
-    await expect(store.write({
+    await expect(store.update({
       ...baseInput(),
       operation_id: "operation-b",
       project_id: "project-a",
       last_external_status: "running"
     })).rejects.toBeDefined();
-    await expect(store.write({
+    await expect(store.update({
       ...baseInput(),
       operation_id: null,
       project_id: "project-a",
@@ -150,20 +150,20 @@ describe("ControlPlaneStateStore", () => {
     const fixture = await createFixture();
     const clock = fakeClock();
     const store = createStore(fixture.root, clock);
-    await store.write({ ...baseInput(), project_id: "project-a" });
+    await store.create({ ...baseInput(), project_id: "project-a" });
 
-    await expect(store.write({ ...baseInput(), project_id: "project-a" })).resolves.toMatchObject({
+    await expect(store.update({ ...baseInput(), project_id: "project-a" })).resolves.toMatchObject({
       project_id: "project-a"
     });
-    await expect(store.write({ ...baseInput(), project_id: "project-b" })).rejects.toBeDefined();
-    await expect(store.write({ ...baseInput(), project_id: null })).rejects.toBeDefined();
+    await expect(store.update({ ...baseInput(), project_id: "project-b" })).rejects.toBeDefined();
+    await expect(store.update({ ...baseInput(), project_id: null })).rejects.toBeDefined();
   });
 
   test("binds a legacy provisional project only with a concrete operation", async () => {
     const fixture = await createFixture();
     const clock = fakeClock();
     const store = createStore(fixture.root, clock);
-    const initial = await store.write({ ...baseInput(), project_id: "legacy-project" });
+    const initial = await store.create({ ...baseInput(), project_id: "legacy-project" });
     clock.advance(1_000);
 
     const bound = await store.bindSubmission({
@@ -187,7 +187,7 @@ describe("ControlPlaneStateStore", () => {
     const fixture = await createFixture();
     const clock = fakeClock();
     const store = createStore(fixture.root, clock);
-    await store.write({ ...baseInput(), project_id: "legacy-project" });
+    await store.create({ ...baseInput(), project_id: "legacy-project" });
     await store.bindSubmission({
       ...baseInput(),
       operation_id: "operation-a",
@@ -245,21 +245,22 @@ describe("ControlPlaneStateStore", () => {
       "unknown_after_app_server_exit"
     ] as const;
 
+    await store.create(baseInput());
     for (const status of statuses) {
-      await expect(store.write({ ...baseInput(), last_external_status: status })).resolves.toMatchObject({ last_external_status: status });
+      await expect(store.update({ ...baseInput(), last_external_status: status })).resolves.toMatchObject({ last_external_status: status });
     }
-    await expect(store.write({ ...baseInput(), last_external_status: "not-a-status" as never })).rejects.toBeDefined();
-    await expect(store.write({ ...baseInput(), project_id: "x".repeat(1_025) })).rejects.toBeDefined();
+    await expect(store.update({ ...baseInput(), last_external_status: "not-a-status" as never })).rejects.toBeDefined();
+    await expect(store.update({ ...baseInput(), project_id: "x".repeat(1_025) })).rejects.toBeDefined();
   });
 
   test("rejects repository, run, client, provider, and operation identity mismatches", async () => {
     const fixture = await createFixture();
     const clock = fakeClock();
     const store = createStore(fixture.root, clock);
-    await store.write(baseInput());
+    await store.create(baseInput());
 
     await expect(store.read("other-repo", RUN_ID)).rejects.toBeDefined();
-    await expect(store.write({ ...baseInput(), client_request_id: "gpt-repo:fixture:other-run" })).rejects.toBeDefined();
+    await expect(store.update({ ...baseInput(), client_request_id: "gpt-repo:fixture:other-run" })).rejects.toBeDefined();
 
     const path = statePath(fixture.root, RUN_ID);
     const valid = await readState(path);
@@ -327,7 +328,7 @@ describe("ControlPlaneStateStore", () => {
     }
 
     await expect(store.read(REPO_ID, RUN_ID)).rejects.toBeDefined();
-    await expect(store.write(baseInput())).rejects.toBeDefined();
+    await expect(store.create(baseInput())).rejects.toBeDefined();
     expect(await readFile(outsidePath, "utf8")).toBe(outsideContent);
   });
 
@@ -335,10 +336,10 @@ describe("ControlPlaneStateStore", () => {
     const fixture = await createFixture();
     const clock = fakeClock();
     const store = createStore(fixture.root, clock);
-    const initial = await store.write(baseInput());
+    const initial = await store.create(baseInput());
     clock.advance(10_000);
 
-    const updated = await store.write({
+    const updated = await store.update({
       ...baseInput(),
       operation_id: "operation-a",
       project_id: "project-a",
@@ -380,13 +381,13 @@ describe("ControlPlaneStateStore", () => {
     ]);
   });
 
-  test("a fresh update mutex blocks updates and remains untouched", async () => {
+  test.each([1, 2])("a fresh v%i update mutex blocks updates and remains untouched", async (version) => {
     const fixture = await createFixture();
     const clock = fakeClock();
     const store = createStore(fixture.root, clock);
-    await store.write(baseInput());
+    await store.create(baseInput());
     const path = mutexPath(fixture.root);
-    const marker = updateMutexMarker(INITIAL_TIME);
+    const marker = updateMutexMarker(INITIAL_TIME, version);
     await writeFile(path, `${JSON.stringify(marker)}\n`, "utf8");
     const before = await readFile(path, "utf8");
 
@@ -399,7 +400,7 @@ describe("ControlPlaneStateStore", () => {
   test("a mutex with reversed timestamps is not a stale claim", async () => {
     const { root } = await createFixture();
     const store = createStore(root, fakeClock());
-    await store.write(baseInput());
+    await store.create(baseInput());
     const marker = { ...updateMutexMarker(INITIAL_TIME), updated_at: staleTimestamp() };
     await writeFile(mutexPath(root), JSON.stringify(marker));
 
@@ -411,7 +412,7 @@ describe("ControlPlaneStateStore", () => {
 
   test("restores a mutex that was refreshed between observation and quarantine", async () => {
     const { root } = await createFixture();
-    await createStore(root, fakeClock()).write(baseInput());
+    await createStore(root, fakeClock()).create(baseInput());
     const stale = updateMutexMarker(staleTimestamp());
     const refreshed = { ...stale, updated_at: INITIAL_TIME };
     const path = mutexPath(root);
@@ -432,12 +433,12 @@ describe("ControlPlaneStateStore", () => {
     await expect(store.read(REPO_ID, RUN_ID)).resolves.toMatchObject({ operation_id: null });
   });
 
-  test("a stale update mutex is recovered before applying an update", async () => {
+  test.each([1, 2])("a stale v%i update mutex is recovered before applying an update", async (version) => {
     const fixture = await createFixture();
     const clock = fakeClock();
     const store = createStore(fixture.root, clock);
-    await store.write(baseInput());
-    await writeFile(mutexPath(fixture.root), `${JSON.stringify(updateMutexMarker(staleTimestamp()))}\n`, "utf8");
+    await store.create(baseInput());
+    await writeFile(mutexPath(fixture.root), `${JSON.stringify(updateMutexMarker(staleTimestamp(), version))}\n`, "utf8");
 
     await expect(store.update(REPO_ID, RUN_ID, { operation_id: "operation-a" })).resolves.toMatchObject({
       operation_id: "operation-a"
@@ -448,7 +449,7 @@ describe("ControlPlaneStateStore", () => {
   test("two stores contending after a crashed mutex leave one durable operation binding", async () => {
     const fixture = await createFixture();
     const clock = fakeClock();
-    await createStore(fixture.root, clock).write(baseInput());
+    await createStore(fixture.root, clock).create(baseInput());
     await writeFile(mutexPath(fixture.root), `${JSON.stringify(updateMutexMarker(staleTimestamp()))}\n`, "utf8");
 
     const results = await Promise.allSettled([
@@ -465,7 +466,7 @@ describe("ControlPlaneStateStore", () => {
   test("concurrent conflicting project bindings accept one winner", async () => {
     const fixture = await createFixture();
     const clock = fakeClock();
-    await createStore(fixture.root, clock).write(baseInput());
+    await createStore(fixture.root, clock).create(baseInput());
 
     const results = await Promise.allSettled([
       createStore(fixture.root, clock).update(REPO_ID, RUN_ID, { project_id: "project-a" }),
@@ -481,7 +482,7 @@ describe("ControlPlaneStateStore", () => {
   test("concurrent identical bindings remain idempotent", async () => {
     const fixture = await createFixture();
     const clock = fakeClock();
-    await createStore(fixture.root, clock).write(baseInput());
+    await createStore(fixture.root, clock).create(baseInput());
 
     const results = await Promise.allSettled([
       createStore(fixture.root, clock).update(REPO_ID, RUN_ID, { operation_id: "operation-a", project_id: "project-a" }),
@@ -500,7 +501,7 @@ describe("ControlPlaneStateStore", () => {
     const fixture = await createFixture();
     const clock = fakeClock();
     const staleWriter = createStore(fixture.root, clock);
-    await staleWriter.write(baseInput());
+    await staleWriter.create(baseInput());
     await staleWriter.read(REPO_ID, RUN_ID);
     await createStore(fixture.root, clock).update(REPO_ID, RUN_ID, { operation_id: "operation-b" });
 
@@ -511,7 +512,7 @@ describe("ControlPlaneStateStore", () => {
   test("concurrent status updates preserve the established operation and project identities", async () => {
     const fixture = await createFixture();
     const clock = fakeClock();
-    await createStore(fixture.root, clock).write({
+    await createStore(fixture.root, clock).create({
       ...baseInput(),
       operation_id: "operation-a",
       project_id: "project-a"
@@ -539,7 +540,7 @@ describe("ControlPlaneStateStore", () => {
   test("fails closed on malformed or unsafe update mutex artifacts", async ({ skip }) => {
     const fixture = await createFixture();
     const store = createStore(fixture.root, fakeClock());
-    await store.write(baseInput());
+    await store.create(baseInput());
     const path = mutexPath(fixture.root);
 
     await writeFile(path, "{ malformed\n", "utf8");
@@ -617,7 +618,15 @@ function mutexPath(root: string, runId = RUN_ID): string {
   return join(root, controlPlaneUpdateMutexPath(runId));
 }
 
-function updateMutexMarker(timestamp: string): Record<string, unknown> {
+function updateMutexMarker(timestamp: string, version = 1): Record<string, unknown> {
+  if (version === 2) {
+    return {
+      schema_version: 2,
+      token: "00000000-0000-4000-8000-000000000003",
+      created_at: timestamp,
+      updated_at: timestamp
+    };
+  }
   return {
     schema_version: 1,
     owner_id: "00000000-0000-4000-8000-000000000001",

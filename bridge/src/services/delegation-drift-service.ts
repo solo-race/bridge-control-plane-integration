@@ -1,6 +1,5 @@
 import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
 import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
-import { CodexReviewAttestationAnySchema } from "../contracts/codex-review-attestation.contract.js";
 import {
   DelegationDriftSummarySchema,
   type DelegationCheckpoint,
@@ -11,7 +10,7 @@ import { isArtifactReadError } from "../runtime/errors.js";
 import type { ProductContract, ProductContractLoadResult } from "../contracts/product-contract.contract.js";
 import type { PathSandbox } from "./path-sandbox.js";
 import { ProductContractService } from "./product-contract-service.js";
-import { codexReviewAttestationAnySha256 } from "./codex-review-state.js";
+import { readReviewAttestation } from "./codex-review-state.js";
 import { codexRunPaths } from "./codex-run-paths.js";
 import { readObservedTerminal, receiptMatches } from "./runner-receipt.js";
 import { parseDelegationResultV3 } from "./delegation-v3-normalizer.js";
@@ -148,16 +147,14 @@ export class DelegationDriftService {
 
   private async readReview(manifest: DelegationRunManifestV3, warnings: string[]): Promise<Observation["review"]> {
     try {
-      const text = await readSafeRunArtifact(this.root, codexRunPaths(manifest.run_id).reviewPath, MAX_REVIEW_BYTES);
-      if (text === undefined) return undefined;
-      const review = CodexReviewAttestationAnySchema.parse(JSON.parse(text) as unknown);
-      if (
-        review.repo_id === manifest.repo_id
-        && review.run_id === manifest.run_id
-        && review.review_requirement === manifest.review_requirement
-        && review.review_sha256 === codexReviewAttestationAnySha256(review)
-      ) {
-        return { product_verdict: review.product_verdict, reviewed_at: review.reviewed_at };
+      const review = await readReviewAttestation({
+        root: this.root, reviewPath: codexRunPaths(manifest.run_id).reviewPath,
+        repoId: manifest.repo_id, runId: manifest.run_id
+      }, MAX_REVIEW_BYTES);
+      if (!review) return undefined;
+      if ("attestation" in review && review.identityMatches && review.attestation.review_requirement === manifest.review_requirement) {
+        const { product_verdict, reviewed_at } = review.attestation;
+        return { product_verdict, reviewed_at };
       }
     } catch (error) {
       if (!isArtifactReadError(error)) throw error;

@@ -5,8 +5,6 @@ import { FailureDiagnoseResultSchema } from "./failure-diagnose.contract.js";
 import { GitReviewResultSchema, ReviewDetailSchema } from "./git-review.contract.js";
 import { SemanticReviewInputSchema, SemanticReviewResultSchema } from "./semantic-review.contract.js";
 
-export const ShipReviewInputSchema = SemanticReviewInputSchema;
-
 export const ShipReviewToolInputSchema = SemanticReviewInputSchema.extend({
   run_id: AgentRunnerRunIdSchema.optional().describe("Optional Delegation v3 run identity. When supplied, the applicable gate set must include this run."),
   detail: ReviewDetailSchema.optional().describe("Response detail. Compact is the default; full retains duplicated gate guidance and granular Git payloads for expert diagnosis.")
@@ -79,7 +77,6 @@ export const ShipReviewResultSchema = z.object({
   warnings: z.array(z.string())
 });
 
-export type ShipReviewInput = z.infer<typeof ShipReviewInputSchema>;
 export type ShipReviewToolInput = z.infer<typeof ShipReviewToolInputSchema>;
 export type ShipReviewResult = z.infer<typeof ShipReviewResultSchema>;
 export type ShipReviewReason = z.infer<typeof ShipReviewReasonSchema>;

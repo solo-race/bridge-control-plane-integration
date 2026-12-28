@@ -19,12 +19,6 @@ interface InteractionEvent {
   created_at: string;
 }
 
-interface GuidanceFilter extends Limit {
-  scope_type?: string | null;
-  scope_id?: string | null;
-  action?: string | null;
-}
-
 interface GuidanceAttempt {
   guard_key: string;
   scope_type: string;
@@ -215,11 +209,6 @@ export function withDiagnostics<T extends StorageConstructor>(Base: T) {
         VALUES(?, ?, ?, ?, ?)`, [interaction_id, event.event_type, event.status, JSON.stringify(event.details ?? {}), event.created_at]);
     }
 
-    list_pending_interaction_events(interaction_id: string, limit = 50): Payload[] {
-      return this.all(`SELECT * FROM pending_interaction_events WHERE interaction_id = ?
-        ORDER BY id DESC LIMIT ?`, [interaction_id, limit]);
-    }
-
     record_diagnostic_run(run: {
       diagnosis_id: string; problem_text: string | null; context: Payload; summary: Payload; created_at: string;
     }): void {
@@ -252,14 +241,6 @@ export function withDiagnostics<T extends StorageConstructor>(Base: T) {
 
     get_agent_guidance_attempt(guard_key: string): Payload | null {
       return this.get("SELECT * FROM agent_guidance_attempts WHERE guard_key = ?", [guard_key]);
-    }
-
-    list_agent_guidance_attempts({ scope_type, scope_id, action, limit = 50 }: GuidanceFilter = {}): Payload[] {
-      return this.all(`SELECT * FROM agent_guidance_attempts WHERE 1=1
-        ${scope_type ? "AND scope_type = :scope_type" : ""}
-        ${scope_id ? "AND scope_id = :scope_id" : ""}
-        ${action ? "AND action = :action" : ""}
-        ORDER BY COALESCE(last_attempt_at, first_seen_at) DESC LIMIT :limit`, { scope_type, scope_id, action, limit });
     }
 
     record_agent_guidance_attempt(attempt: GuidanceAttempt): Payload {

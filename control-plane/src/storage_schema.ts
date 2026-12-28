@@ -31,58 +31,6 @@ CREATE TABLE IF NOT EXISTS chats(
   updated_at_local TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS transcript_files(
-  path TEXT PRIMARY KEY,
-  thread_id TEXT,
-  project_path TEXT,
-  archived INTEGER NOT NULL DEFAULT 0,
-  size INTEGER NOT NULL,
-  mtime TEXT NOT NULL,
-  indexed_offset INTEGER NOT NULL DEFAULT 0,
-  indexed_line INTEGER NOT NULL DEFAULT 0,
-  parse_error_count INTEGER NOT NULL DEFAULT 0,
-  first_seen_at TEXT NOT NULL,
-  last_indexed_at TEXT
-);
-
-CREATE TABLE IF NOT EXISTS turns(
-  turn_id TEXT PRIMARY KEY,
-  thread_id TEXT NOT NULL,
-  started_at TEXT,
-  completed_at TEXT,
-  status TEXT NOT NULL,
-  model TEXT,
-  approval_policy TEXT,
-  sandbox_policy_json TEXT,
-  source_line_start INTEGER,
-  source_line_end INTEGER
-);
-
-CREATE TABLE IF NOT EXISTS messages(
-  message_id TEXT PRIMARY KEY,
-  thread_id TEXT NOT NULL,
-  turn_id TEXT,
-  role TEXT NOT NULL,
-  created_at TEXT,
-  text_preview TEXT,
-  full_text_ref TEXT,
-  source_line_start INTEGER,
-  source_line_end INTEGER,
-  metadata_json TEXT
-);
-
-CREATE TABLE IF NOT EXISTS active_state(
-  thread_id TEXT PRIMARY KEY,
-  turn_id TEXT,
-  status TEXT NOT NULL,
-  pending_approval_json TEXT,
-  pending_question TEXT,
-  confidence TEXT NOT NULL,
-  evidence_json TEXT NOT NULL,
-  last_activity_at TEXT,
-  updated_at TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS app_server_events(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   direction TEXT NOT NULL,
@@ -450,11 +398,6 @@ CREATE TABLE IF NOT EXISTS pending_interaction_events(
 CREATE INDEX IF NOT EXISTS idx_pending_interaction_events_interaction
 ON pending_interaction_events(interaction_id, id);
 
-CREATE TABLE IF NOT EXISTS schema_migrations(
-  name TEXT PRIMARY KEY,
-  applied_at TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS summary_cache(
   cache_key TEXT PRIMARY KEY,
   thread_id TEXT NOT NULL,
@@ -744,43 +687,6 @@ CREATE TABLE IF NOT EXISTS codex_worker_commands(
 
 CREATE INDEX IF NOT EXISTS idx_codex_worker_commands_status
 ON codex_worker_commands(status, updated_at);
-
-CREATE TABLE IF NOT EXISTS codex_thread_index(
-  thread_id TEXT PRIMARY KEY,
-  canonical_thread_id TEXT NOT NULL,
-  project_id TEXT,
-  project_path_key TEXT,
-  title TEXT,
-  archived INTEGER NOT NULL DEFAULT 0,
-  source TEXT NOT NULL,
-  source_priority INTEGER NOT NULL DEFAULT 100,
-  alias_of_thread_id TEXT,
-  created_at TEXT,
-  updated_at TEXT NOT NULL,
-  metadata_json TEXT NOT NULL DEFAULT '{}'
-);
-
-CREATE INDEX IF NOT EXISTS idx_codex_thread_index_project
-ON codex_thread_index(project_id, updated_at);
-
-CREATE TABLE IF NOT EXISTS codex_turn_state(
-  turn_id TEXT PRIMARY KEY,
-  canonical_turn_id TEXT NOT NULL,
-  thread_id TEXT NOT NULL,
-  status TEXT NOT NULL,
-  terminal_trusted INTEGER NOT NULL DEFAULT 0,
-  terminal_source TEXT,
-  terminal_observed_at TEXT,
-  latest_message_ref TEXT,
-  final_message_ref TEXT,
-  token_usage_json TEXT,
-  created_at TEXT,
-  updated_at TEXT NOT NULL,
-  metadata_json TEXT NOT NULL DEFAULT '{}'
-);
-
-CREATE INDEX IF NOT EXISTS idx_codex_turn_state_thread
-ON codex_turn_state(thread_id, updated_at);
 
 CREATE TABLE IF NOT EXISTS codex_status_snapshots(
   snapshot_key TEXT PRIMARY KEY,

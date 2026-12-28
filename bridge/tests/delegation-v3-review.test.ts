@@ -348,11 +348,14 @@ describe("Delegation v3 review compatibility", () => {
     expect(review.technical_readiness.status).toBe("passed");
   });
 
-  test("requires RESULT.json for v3 and does not use legacy RESULT.md fallback", async () => {
+  test.each([
+    { kind: "text", legacy: "# Legacy-looking result\nstatus: completed\n" },
+    { kind: "oversized binary", legacy: Buffer.alloc(2_000_000) }
+  ])("requires RESULT.json for v3 without reading $kind legacy RESULT.md", async ({ legacy }) => {
     const fixture = await reviewFixture(false);
     const task = await taskService(fixture.root).write(technicalTask());
     const legacyResultPath = codexRunPaths(task.run_id).resultPath;
-    await writeFile(join(fixture.root, legacyResultPath), "# Legacy-looking result\nstatus: completed\n");
+    await writeFile(join(fixture.root, legacyResultPath), legacy);
 
     const review = await reviewService(fixture.root).review({ repo_id: "fixture", run_id: task.run_id });
 
@@ -362,6 +365,16 @@ describe("Delegation v3 review compatibility", () => {
     expect(review).not.toHaveProperty("legacy_result_path");
     expect(review.warnings).toContain("DELEGATION_V3_RESULT_JSON_REQUIRED");
     expect(review.warnings).toContain("CODEX_RESULT_MISSING");
+  });
+
+  test("a v3 manifest cannot accept a well-formed v2 RESULT.json", async () => {
+    const { root } = await reviewFixture(false);
+    const { run_id } = await taskService(root).write(technicalTask());
+    await writeFile(join(root, codexRunPaths(run_id).resultJsonPath), JSON.stringify({
+      schema_version: 2, repo_id: "fixture", run_id, status: "completed", summary: "All done",
+      changed_files: [], commands_run: [], tests: [], acceptance_criteria: [], blockers: [], followups: []
+    }));
+    await expect(reviewService(root).review({ repo_id: "fixture", run_id })).rejects.toThrow(/schema_version/);
   });
 
   test("rejects unsupported manifest versions instead of treating them as v1", () => {

@@ -15,6 +15,7 @@ import {
 } from "../src/delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
+import { DelegationSupervisorStore } from "../src/delegation/supervisor-store.js";
 import { runPaths } from "../src/delegation/run-store.js";
 import { POLL_IDLE_SLICE_MS } from "../src/runner/delegation-polling.js";
 import { DelegationRunnerDaemon, type RunnerDaemonResult } from "../src/runner/runner-daemon.js";
@@ -85,7 +86,6 @@ describe("runner daemon consumer loop", () => {
       status: "ready",
       admission: "idle",
       activeRunId: null,
-      lastClaimedRunId: runId,
       upstreamStatus: "healthy"
     });
     expectDaemonWarnings(daemon, []);
@@ -103,6 +103,7 @@ describe("runner daemon consumer loop", () => {
     });
     expect(daemon.snapshot()).toMatchObject({ status: "stopped", activeRunId: null });
     expect(daemon.snapshot().lastHeartbeatAt).toEqual(expect.any(String));
+    expect(await new DelegationSupervisorStore(root).read()).toMatchObject({ last_claimed_run_id: runId });
     // The lease is released on a clean stop, so a restart can recover the run.
     await expectMissingArtifact(join(root, runPaths(runId).lock_path));
     expect((await new ControlPlaneStateStore(root).read("fixture", runId))?.operation_id).not.toBeNull();
@@ -135,7 +136,7 @@ describe("runner daemon consumer loop", () => {
     await waitFor("the second submission", async () => (await submitIdentities(fixture)).length === 2);
     await waitFor(
       "the second run to complete",
-      async () => daemon.snapshot().lastClaimedRunId === secondRun && daemon.snapshot().activeRunId === null
+      async () => daemon.snapshot().activeRunId === null
     );
 
     daemon.requestStop("requested");
@@ -148,6 +149,7 @@ describe("runner daemon consumer loop", () => {
     await expectNoInterrupts(fixture);
     expect(await readStatus(root, firstRun)).toMatchObject({ status: "completed" });
     expect(await readStatus(root, secondRun)).toMatchObject({ status: "completed" });
+    expect(await new DelegationSupervisorStore(root).read()).toMatchObject({ last_claimed_run_id: secondRun });
   }, TEST_TIMEOUT_MS);
 
   test("refills a lost slot during a long poll and recovers both bindings ahead of queued work", async () => {
@@ -285,7 +287,6 @@ describe("runner daemon consumer loop", () => {
     expect(daemon.snapshot()).toMatchObject({
       status: "ready",
       activeRunId: null,
-      lastClaimedRunId: null,
       upstreamStatus: "unknown"
     });
     expectDaemonWarnings(daemon, []);
@@ -371,7 +372,6 @@ describe("runner daemon consumer loop", () => {
     await waitFor("further passes after recovery", async () => second.daemon.snapshot().lastScanAt !== scansAfterRecovery);
 
     // Recovery inspects the existing binding and never claims or submits again.
-    expect(second.daemon.snapshot().lastClaimedRunId).toBeNull();
     expect(await submitIdentities(fixture)).toEqual([`gpt-repo:fixture:${runId}`]);
 
     await fixture.controlPlane.setScenario("operation-status-completed");
@@ -379,6 +379,7 @@ describe("runner daemon consumer loop", () => {
     second.daemon.requestStop("requested");
     await second.result;
 
+    expect(await new DelegationSupervisorStore(root).read()).toMatchObject({ last_claimed_run_id: null });
     expect(await submitIdentities(fixture)).toEqual([`gpt-repo:fixture:${runId}`]);
     expect((await new ControlPlaneStateStore(root).read("fixture", runId))?.operation_id).toBe(binding?.operation_id);
     expect(await readStatus(root, runId)).toMatchObject({ status: "completed" });
@@ -633,7 +634,6 @@ describe("runner daemon consumer loop", () => {
       status: "degraded",
       admission: "active",
       activeRunId: runId,
-      lastClaimedRunId: runId,
       warnings: ["RUNNER_CONTROL_PLANE_CALL_FAILED"]
     });
 
@@ -654,6 +654,7 @@ describe("runner daemon consumer loop", () => {
 
     expect(finished.stopReason).toBe("requested");
     expect(daemon.snapshot().status).toBe("stopped");
+    expect(await new DelegationSupervisorStore(root).read()).toMatchObject({ last_claimed_run_id: runId });
     expect(await readStatus(root, runId)).toMatchObject({ status: "running" });
     await expectNoInterrupts(fixture);
   }, TEST_TIMEOUT_MS);
@@ -754,7 +755,7 @@ function startDaemon(
       ...overrides
     }
   };
-  const daemon = new DelegationRunnerDaemon({ startup, io: { stdout: () => undefined, stderr } });
+  const daemon = new DelegationRunnerDaemon({ startup, io: { stderr } });
   const started = { daemon, result: daemon.run() };
   startedDaemons.push(started);
   return started;

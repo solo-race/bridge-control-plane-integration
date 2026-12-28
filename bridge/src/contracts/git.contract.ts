@@ -24,6 +24,7 @@ export const GitDiffInputSchema = RepoInputSchema.extend({
   max_files: z.number().int().positive().optional().describe("Limit the actual changed paths loaded from Git before diff content is produced."),
   context_lines: z.number().int().min(0).max(20).optional().describe("Second-pass refinement for hunk context when the default diff needs more or less context. Omit on the first diff call.")
 });
+export type GitDiffInput = z.infer<typeof GitDiffInputSchema>;
 
 export const GitStatusResultSchema = z.object({
   branch: z.string(),

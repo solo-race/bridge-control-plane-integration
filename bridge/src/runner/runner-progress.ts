@@ -2,6 +2,12 @@ import { TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus } from "../delegation/
 import { CANCEL_UNRESOLVED_WARNING } from "../delegation/cancel-intent-store.js";
 import { RUNNER_RECOVERY_GUIDANCE_REJECTED } from "../delegation/recovery-policy.js";
 import type { DelegationConsumer } from "./delegation-consumer.js";
+import type {
+  DelegationPollOptions,
+  DelegationSubmissionStop,
+  EligibleDelegationRun,
+  PolledDelegationRun
+} from "./delegation-consumer-types.js";
 import type { DiscoveredRunKind } from "./runner-discovery.js";
 import { finalizeCompleted } from "./git-evidence-finalizer.js";
 
@@ -10,34 +16,44 @@ import { finalizeCompleted } from "./git-evidence-finalizer.js";
  * outside this set describes an artifact or a policy decision that is already
  * recorded where it happened, so it is not republished from a pass outcome.
  */
-const PASS_THROUGH_WARNINGS: Readonly<Partial<Record<string, true>>> = {
-  [CANCEL_UNRESOLVED_WARNING]: true,
-  [RUNNER_RECOVERY_GUIDANCE_REJECTED]: true
-};
+const PASS_THROUGH_WARNINGS = new Set<string>([CANCEL_UNRESOLVED_WARNING, RUNNER_RECOVERY_GUIDANCE_REJECTED]);
 
-/** Every bounded pass-outcome code of one observation, deduplicated in order. */
-function passThroughWarnings(warnings: string[] | undefined): string[] {
-  if (warnings === undefined) return [];
-  const seen: Partial<Record<string, true>> = {};
-  const codes: string[] = [];
-  for (const code of warnings) {
-    if (PASS_THROUGH_WARNINGS[code] !== true || seen[code] === true) continue;
-    seen[code] = true;
-    codes.push(code);
+/**
+ * Progress an owned, nonterminal run. The caller handles existing terminal
+ * evidence: only an explicit single-run invocation may repair missing events.
+ */
+export async function driveOwnedRun(
+  consumer: DelegationConsumer,
+  selected: EligibleDelegationRun,
+  options?: DelegationPollOptions
+): Promise<DelegationSubmissionStop | PolledDelegationRun> {
+  const input = { repoId: selected.repoId, runId: selected.runId };
+  let submitted;
+  if (selected.existingStatus === undefined || selected.existingStatus.status === "pending") {
+    await consumer.claim(input);
+    submitted = await consumer.submitClaimed(input);
+  } else {
+    submitted = await consumer.reconcileSubmission(input);
   }
-  return codes;
-}
+  if ("submissionStopReason" in submitted) return submitted;
 
-/** Two deduplicated code lists merged in order, without duplicates. */
-function mergeWarnings(first: string[], second: string[]): string[] {
-  const seen: Partial<Record<string, true>> = {};
-  const merged: string[] = [];
-  for (const code of [...first, ...second]) {
-    if (seen[code] === true) continue;
-    seen[code] = true;
-    merged.push(code);
+  // An observation made during recovery counts once. A parked run must
+  // wait for an answer, not enter another poll or submit replacement work.
+  const stopReason = submitted.recoveryStopReason
+    ?? (submitted.status.status === "awaiting_input" ? "awaiting_input" : undefined);
+  let result: PolledDelegationRun;
+  if (stopReason !== undefined) {
+    result = { ...submitted, stopReason, observations: 1 };
+  } else {
+    await consumer.refreshOwned(input);
+    result = await consumer.pollSubmitted(input, options);
+    if (submitted.warnings?.length) {
+      result = { ...result, warnings: [...submitted.warnings, ...(result.warnings ?? [])] };
+    }
   }
-  return merged;
+  return result.stopReason === "completed_observed"
+    ? { ...result, status: await finalizeCompleted(result) }
+    : result;
 }
 
 /** One logical operation admitted by the daemon, with its slot state. */
@@ -109,43 +125,17 @@ export async function progressAdmittedRun(
     return { kind: "stopped" };
   }
 
-  let submitted;
-  if (existingStatus === undefined || existingStatus.status === "pending") {
-    await consumer.claim(input);
-    submitted = await consumer.submitClaimed(input);
-  } else {
-    submitted = await consumer.reconcileSubmission(input);
+  const result = await driveOwnedRun(consumer, selected, options);
+  if ("submissionStopReason" in result) {
+    return { kind: "terminal", status: result.status.status };
   }
-  let passedWarnings: string[] = [];
+  const warnings = [...new Set(result.warnings)].filter((code) => PASS_THROUGH_WARNINGS.has(code));
   const outcome = (value: RunProgressOutcome): RunProgressOutcome =>
-    passedWarnings.length === 0 ? value : { ...value, warnings: passedWarnings };
-
-  // Rejected or locally stopped submissions have no operation to observe.
-  if ("submissionStopReason" in submitted) {
-    return { kind: "terminal", status: submitted.status.status };
-  }
-  passedWarnings = passThroughWarnings(submitted.warnings);
-
-  if (submitted.recoveryStopReason === "completed_observed") {
-    return outcome({ kind: "terminal", status: (await finalizeCompleted(submitted)).status });
-  }
-  if (submitted.recoveryStopReason === "failed" || submitted.recoveryStopReason === "canceled") {
-    return outcome({ kind: "terminal", status: submitted.status.status });
-  }
-  // Interaction-wait state stays bounded: Stage 5 owns the answer round trip,
-  // so a parked run is reported instead of polled or replaced here.
-  if (submitted.status.status === "awaiting_input") {
-    return outcome({ kind: "parked", status: "awaiting_input" });
-  }
-
-  await consumer.refreshOwned(input);
-  const result = await consumer.pollSubmitted(input, { signal: options.signal, onIdle: options.onIdle });
-  passedWarnings = mergeWarnings(passedWarnings, passThroughWarnings(result.warnings));
+    warnings.length === 0 ? value : { ...value, warnings };
   switch (result.stopReason) {
-    case "completed_observed":
-      return outcome({ kind: "terminal", status: (await finalizeCompleted(result)).status });
     case "awaiting_input":
       return outcome({ kind: "parked", status: "awaiting_input" });
+    case "completed_observed":
     case "failed":
     case "canceled":
       return outcome({ kind: "terminal", status: result.status.status });

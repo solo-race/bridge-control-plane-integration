@@ -1,3 +1,5 @@
+import { sha256 } from "../runtime/sha256.js";
+
 type SecretValueMatch = {
   start: number;
   end: number;
@@ -101,4 +103,25 @@ function isPlaceholderSecret(value: string): boolean {
     /^\$\{[a-z0-9_]+\}$/.test(normalized) ||
     /^<[^>]*(?:key|token|secret|password)[^>]*>$/.test(normalized)
   );
+}
+
+export function hasNewSecretValue(oldText: string, nextText: string): boolean {
+  const oldSecrets = countSecretFingerprints(oldText);
+  const nextSecrets = countSecretFingerprints(nextText);
+
+  for (const [fingerprint, nextCount] of nextSecrets) {
+    if (nextCount > (oldSecrets.get(fingerprint) ?? 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function countSecretFingerprints(text: string): Map<string, number> {
+  const fingerprints = new Map<string, number>();
+  for (const match of findSecretValues(text)) {
+    const fingerprint = sha256(match.value);
+    fingerprints.set(fingerprint, (fingerprints.get(fingerprint) ?? 0) + 1);
+  }
+  return fingerprints;
 }

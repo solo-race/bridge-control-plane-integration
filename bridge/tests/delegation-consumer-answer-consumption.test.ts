@@ -17,7 +17,7 @@ import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
-import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
 import { AgentRunRuntimeReader } from "../src/services/agent-run-runtime-reader.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";

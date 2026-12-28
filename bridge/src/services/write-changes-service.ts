@@ -1,6 +1,6 @@
 import { lstat, readFile, rmdir, unlink } from "node:fs/promises";
 import { join, posix } from "node:path";
-import type { WriteChange, WriteChangesInput, WriteChangesResult, WriteSimpleChange } from "../contracts/write.contract.js";
+import type { WriteChange, WriteChangesInput, WriteChangesResult } from "../contracts/write.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { atomicWriteFile, isNotFoundError } from "../runtime/fs-helpers.js";
 import { FileWriter } from "./file-writer.js";
@@ -112,14 +112,10 @@ export class WriteChangesService {
         ? { expected_missing: true }
         : { expected_old_sha256: preview.old_sha256 }
       : {};
-    return change.type === "edit"
-      ? this.writer.writeGroupedEdit({
-          path: change.path,
-          edits: change.edits,
-          dry_run: dryRun,
-          ...transactionGuard
-        })
-      : this.writer.write(toWriteFileInput(change, dryRun, transactionGuard));
+    const input = change.type === "edit"
+      ? { ...change, action: change.type }
+      : { ...change, action: change.type, create_dirs: change.type === "write" };
+    return this.writer.write({ ...input, dry_run: dryRun, ...transactionGuard });
   }
 
   private async captureSnapshot(path: string): Promise<TargetSnapshot> {
@@ -146,7 +142,7 @@ export class WriteChangesService {
   }
 }
 
-function toFileResult(result: Awaited<ReturnType<FileWriter["write"]>> | Awaited<ReturnType<FileWriter["writeGroupedEdit"]>>) {
+function toFileResult(result: Awaited<ReturnType<FileWriter["write"]>>) {
   return {
     path: result.path,
     type: result.action,
@@ -156,25 +152,6 @@ function toFileResult(result: Awaited<ReturnType<FileWriter["write"]>> | Awaited
     ...(result.old_sha256 ? { old_sha256: result.old_sha256 } : {}),
     ...(result.new_sha256 ? { new_sha256: result.new_sha256 } : {}),
     summary: result.summary
-  };
-}
-
-function toWriteFileInput(
-  change: WriteSimpleChange,
-  dryRun: boolean,
-  transactionGuard: { expected_old_sha256?: string; expected_missing?: boolean } = {}
-) {
-  return {
-    path: change.path,
-    action: change.type,
-    ...(typeof change.content === "string" ? { content: change.content } : {}),
-    ...(typeof change.find === "string" ? { find: change.find } : {}),
-    ...(typeof change.replace === "string" ? { replace: change.replace } : {}),
-    ...(typeof change.expected_old_sha256 === "string" ? { expected_old_sha256: change.expected_old_sha256 } : {}),
-    ...(typeof change.expected_missing === "boolean" ? { expected_missing: change.expected_missing } : {}),
-    create_dirs: change.type === "write" ? true : undefined,
-    dry_run: dryRun,
-    ...transactionGuard
   };
 }
 

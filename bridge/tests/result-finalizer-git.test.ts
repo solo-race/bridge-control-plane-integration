@@ -12,8 +12,7 @@ import {
 import type { DelegationRunManifestV3 } from "../src/contracts/delegation-v3.contract.js";
 import { DelegationRunStore, runPaths, type DelegationRunRecord } from "../src/delegation/run-store.js";
 import { persistFinalizationDecision } from "../src/runner/git-evidence-finalizer.js";
-import { ResultFinalizer } from "../src/runner/result-finalizer.js";
-import { mapResultInspection, type ResultFinalizationDecision } from "../src/runner/status-mapper.js";
+import { finalizeDelegationResult, mapResultInspection, type ResultFinalizationDecision } from "../src/runner/result-finalizer.js";
 import { GitService } from "../src/services/git-service.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import {
@@ -327,7 +326,7 @@ describe("Delegation v3 Git evidence finalization", () => {
     await writeV3Result(fixture.root, fixture.runId);
     await writeTerminalStatus(fixture, "completed");
     const before = await snapshotLifecycle(fixture);
-    const decision = await new ResultFinalizer(fixture.root).finalize(fixture.run);
+    const decision = await finalizeDelegationResult(fixture);
 
     await expect(persistFinalizationDecision({ root: fixture.root, run: fixture.run, decision })).rejects.toMatchObject({
       code: "RUNNER_POLICY_BLOCKED",
@@ -485,7 +484,7 @@ async function resultDecision(
   status: "completed" | "blocked" = "completed"
 ): Promise<{ decision: ResultFinalizationDecision }> {
   await writeV3Result(fixture.root, fixture.runId, { changed_files: changedFiles, status });
-  const decision = await new ResultFinalizer(fixture.root).finalize(fixture.run);
+  const decision = await finalizeDelegationResult(fixture);
   return { decision };
 }
 

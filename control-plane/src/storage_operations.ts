@@ -17,13 +17,30 @@ const active = [...OPERATION_ACTIVE_STATUSES].sort();
 const terminal = [...PROMPT_SUBMISSION_CLEANUP_STATUSES].sort();
 const placeholders = (values: string[]) => values.map(() => "?").join(",");
 const available = "(lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)";
+const compatible = "AND (NULLIF(submitter_config_fingerprint, '') IS NULL OR submitter_config_fingerprint = ?)";
 const exhausted = `status IN (${placeholders(startable)}) AND ${available}
   AND COALESCE(attempt_count, 0) >= COALESCE(max_attempts, 3)`;
 const canStart = `status IN (${placeholders(startable)})
   AND COALESCE(attempt_count, 0) < COALESCE(max_attempts, 3)
   AND (attempt_count = 0 OR request_json ->> 'runner' IS NOT 'pi_rpc')
   AND (next_attempt_at IS NULL OR next_attempt_at <= ?)`;
+const operationFields = [
+  "status", "phase", "project_id", "chat_id", "thread_id", "turn_id", "workflow_id", "cwd", "title",
+  "request_json", "result_json", "last_error", "attempt_count", "updated_at", "started_at", "completed_at",
+  "app_server_generation", "latest_report_hash", "final_report_json", "lease_owner", "lease_expires_at",
+  "next_attempt_at", "max_attempts", "last_heartbeat_at", "submitter_config_fingerprint", "worker_config_fingerprint", "execution_json",
+];
+const operationColumns = ["operation_id", "client_request_id", "operation_type", "created_at", ...operationFields];
+const actionFields = [
+  "status", "project_id", "updated_at", "completed_at", "request_json", "result_json", "last_error",
+  "app_server_generation", "observed_event_id", "target_turn_id",
+];
+const actionColumns = ["action_id", "action_type", "thread_id", "created_at", ...actionFields];
 const promptLinks = ["chat_id", "thread_id", "turn_id", "workflow_id", "status", "updated_at"];
+const promptFields = [...promptLinks, "project_id", "operation_type", "operation_id", "duplicate_of_submission_id", "similarity"];
+const promptColumns = [
+  "prompt_submission_id", "project_path_key", "prompt_hash", "prompt_normalized", "prompt_preview", "created_at", ...promptFields,
+];
 
 // A steer carries the existing target from submission onwards. Both the
 // legacy and Node writers persist result_json only after turn/steer succeeds.
@@ -59,63 +76,25 @@ function recovery_ids(rows: Payload[], recover: (row: Payload) => string) {
 export function withOperations<T extends StorageConstructor>(Base: T) {
   return class extends Base {
     create_thread_lifecycle_action(row: Payload): boolean {
-      return this.run(`
-        INSERT OR IGNORE INTO codex_thread_lifecycle_actions(
-          action_id, action_type, thread_id, project_id, status, created_at, updated_at, completed_at,
-          request_json, result_json, last_error, app_server_generation, observed_event_id, target_turn_id
-        ) VALUES(
-          :action_id, :action_type, :thread_id, :project_id, :status, :created_at, :updated_at, :completed_at,
-          :request_json, :result_json, :last_error, :app_server_generation, :observed_event_id, :target_turn_id
-        )`, row).changes > 0;
+      return this.run(`INSERT OR IGNORE INTO codex_thread_lifecycle_actions(${actionColumns.join(",")})
+        VALUES(:${actionColumns.join(",:")})`, row).changes > 0;
     }
 
     update_thread_lifecycle_action(action_id: string, fields: Payload): void {
-      this.update("codex_thread_lifecycle_actions", "action_id", action_id, fields, [
-        "status", "project_id", "updated_at", "completed_at", "request_json", "result_json", "last_error",
-        "app_server_generation", "observed_event_id", "target_turn_id",
-      ]);
+      this.update("codex_thread_lifecycle_actions", "action_id", action_id, fields, actionFields);
     }
 
     get_thread_lifecycle_action(action_id: string): Payload | null {
       return this.get("SELECT * FROM codex_thread_lifecycle_actions WHERE action_id = ?", [action_id]);
     }
 
-    list_thread_lifecycle_actions({ thread_id, status, limit = 50 }: StatusFilter & { thread_id?: string | null } = {}): Payload[] {
-      return this.all(`
-        SELECT * FROM codex_thread_lifecycle_actions
-        WHERE (:thread_id IS NULL OR thread_id = :thread_id) AND (:status IS NULL OR status = :status)
-        ORDER BY updated_at DESC LIMIT :limit`, { thread_id: thread_id || null, status: status || null, limit });
-    }
-
     create_operation(row: Payload): boolean {
-      return this.run(`
-        INSERT OR IGNORE INTO codex_operations(
-          operation_id, client_request_id, operation_type, status, phase,
-          project_id, chat_id, thread_id, turn_id, workflow_id, cwd, title,
-          request_json, result_json, last_error, attempt_count,
-          created_at, updated_at, started_at, completed_at, app_server_generation,
-          latest_report_hash, final_report_json,
-          lease_owner, lease_expires_at, next_attempt_at, max_attempts, last_heartbeat_at,
-          submitter_config_fingerprint, worker_config_fingerprint, worker_config_summary_json
-        ) VALUES(
-          :operation_id, :client_request_id, :operation_type, :status, :phase,
-          :project_id, :chat_id, :thread_id, :turn_id, :workflow_id, :cwd, :title,
-          :request_json, :result_json, :last_error, :attempt_count,
-          :created_at, :updated_at, :started_at, :completed_at, :app_server_generation,
-          :latest_report_hash, :final_report_json,
-          :lease_owner, :lease_expires_at, :next_attempt_at, :max_attempts, :last_heartbeat_at,
-          :submitter_config_fingerprint, :worker_config_fingerprint, :worker_config_summary_json
-        )`, { attempt_count: 0, max_attempts: 3, ...row }).changes > 0;
+      return this.run(`INSERT OR IGNORE INTO codex_operations(${operationColumns.join(",")})
+        VALUES(:${operationColumns.join(",:")})`, { attempt_count: 0, max_attempts: 3, ...row }).changes > 0;
     }
 
     update_operation(operation_id: string, fields: Payload): void {
-      this.update("codex_operations", "operation_id", operation_id, fields, [
-        "status", "phase", "project_id", "chat_id", "thread_id", "turn_id", "workflow_id", "cwd", "title",
-        "request_json", "result_json", "last_error", "attempt_count", "updated_at", "started_at", "completed_at",
-        "app_server_generation", "latest_report_hash", "final_report_json", "lease_owner", "lease_expires_at",
-        "next_attempt_at", "max_attempts", "last_heartbeat_at", "submitter_config_fingerprint",
-        "worker_config_fingerprint", "worker_config_summary_json", "execution_json",
-      ]);
+      this.update("codex_operations", "operation_id", operation_id, fields, operationFields);
     }
 
     // For durable dispatches only: no await may carry ownership across
@@ -142,7 +121,7 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
 
     acquire_operation_lease(operation_id: string, {
       lease_owner, now, lease_expires_at, worker_config_fingerprint = null, allow_cross_config_recovery = false,
-    }: Lease & WorkerConfig & { config_mismatch_message?: string | null }): Payload | null {
+    }: Lease & WorkerConfig): Payload | null {
       // Do the eligibility check, claim and read-back in one SQLite statement.
       // Another worker must never see a lease candidate between these steps.
       const check = !allow_cross_config_recovery && worker_config_fingerprint;
@@ -150,7 +129,7 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
         UPDATE codex_operations SET lease_owner = ?, lease_expires_at = ?, last_heartbeat_at = ?,
           updated_at = ?, worker_config_fingerprint = ?
         WHERE operation_id = ? AND ${canStart} AND (lease_owner = ? OR ${available})
-          ${check ? "AND (NULLIF(submitter_config_fingerprint, '') IS NULL OR submitter_config_fingerprint = ?)" : ""}
+          ${check ? compatible : ""}
         RETURNING *`, [
         lease_owner, lease_expires_at, now, now, worker_config_fingerprint,
         operation_id, ...startable, now, lease_owner, now, ...(check ? [worker_config_fingerprint] : []),
@@ -194,10 +173,12 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
         ORDER BY updated_at ASC LIMIT ?`, [...startable, now, now, ...params, limit]);
     }
 
-    private release_terminal_claim(operation_id: string, status: string, now: string): void {
+    // Run in the transaction that established the terminal status.
+    release_terminal_claim(operation_id: string, status: string, now: string, worker_id: string | null = null): void {
       this.run("DELETE FROM codex_resource_locks WHERE operation_id = ?", [operation_id]);
       this.run(`UPDATE codex_operation_scheduling SET queue_status = ?, queued_reason = NULL,
-        slot_claim_json = NULL, updated_at = ? WHERE operation_id = ?`, [status, now, operation_id]);
+        slot_claim_json = NULL, updated_at = ?, worker_id = COALESCE(?, worker_id) WHERE operation_id = ?`,
+      [status, now, worker_id, operation_id]);
     }
 
     recover_expired_pi_operations({ now }: { now: string }): void {
@@ -236,12 +217,13 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
       });
     }
 
-    mark_operation_failed_if_attempts_exhausted(operation_id: string, { updated_at, message }: {
-      updated_at: string; message: string;
-    }): boolean {
+    mark_operation_failed_if_attempts_exhausted(operation_id: string, {
+      updated_at, message, worker_config_fingerprint, allow_cross_config_recovery,
+    }: WorkerConfig & { updated_at: string; message: string }): boolean {
+      const check = !allow_cross_config_recovery && worker_config_fingerprint;
       return this.transaction(() => {
-        const row = this.get(`SELECT * FROM codex_operations WHERE operation_id = ? AND ${exhausted}`,
-          [operation_id, ...startable, updated_at]);
+        const row = this.get(`SELECT * FROM codex_operations WHERE operation_id = ? AND ${exhausted} ${check ? compatible : ""}`,
+          [operation_id, ...startable, updated_at, ...(check ? [worker_config_fingerprint] : [])]);
         return !!row && this.recover_unleased(row, updated_at, { message }) === "failed";
       });
     }
@@ -357,23 +339,12 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
     }
 
     create_prompt_submission(row: Payload): boolean {
-      return this.run(`
-        INSERT OR IGNORE INTO codex_prompt_submissions(
-          prompt_submission_id, project_id, project_path_key, operation_type,
-          prompt_hash, prompt_normalized, prompt_preview, operation_id,
-          chat_id, thread_id, turn_id, workflow_id, status,
-          duplicate_of_submission_id, similarity, created_at, updated_at
-        ) VALUES(
-          :prompt_submission_id, :project_id, :project_path_key, :operation_type,
-          :prompt_hash, :prompt_normalized, :prompt_preview, :operation_id,
-          :chat_id, :thread_id, :turn_id, :workflow_id, :status,
-          :duplicate_of_submission_id, :similarity, :created_at, :updated_at
-        )`, row).changes > 0;
+      return this.run(`INSERT OR IGNORE INTO codex_prompt_submissions(${promptColumns.join(",")})
+        VALUES(:${promptColumns.join(",:")})`, row).changes > 0;
     }
 
     update_prompt_submission(prompt_submission_id: string, fields: Payload): void {
-      this.update("codex_prompt_submissions", "prompt_submission_id", prompt_submission_id, fields,
-        [...promptLinks, "project_id", "operation_type", "operation_id", "duplicate_of_submission_id", "similarity"]);
+      this.update("codex_prompt_submissions", "prompt_submission_id", prompt_submission_id, fields, promptFields);
     }
 
     update_prompt_submission_by_operation(operation_id: string, fields: Payload): void {

@@ -21,16 +21,12 @@ beforeEach(() => {
 });
 afterEach(() => storage.close());
 
-it("resolves every waiter once and mirrors only visible messages to the hook journal", async () => {
+it("stores a visible first message once and mirrors only visible messages to the hook journal", () => {
   tracker.register_turn({ ...ids, user_message: "prompt password=SECRETSECRET" });
-  const first = tracker.wait_first_message("turn", 1);
-  const second = tracker.wait_first_message("turn", 1);
   event("mcpServer/startupStatus/updated", { status: "ready" });
   event("item/created", { item: { type: "agentMessage", text: "first assistant" } });
   event("item/created", { item: { type: "agentMessage", text: "first assistant" } });
-  for (const wait of [first, second, tracker.wait_first_message("turn", 1)]) {
-    expect(await wait).toMatchObject([{ text: "first assistant" }, false]);
-  }
+  expect(status().latestMessages).toMatchObject([{ text: "first assistant" }]);
   expect(status()).toMatchObject({ status: "first_message_received", completionObserved: false, finalMessage: null });
   expect(status()).not.toHaveProperty("sessionResult");
   event("item/completed", { item: { type: "agentMessage", text: "   " } });
@@ -138,18 +134,17 @@ it("redacts progress before storage, summarizes usage and preserves delivery wit
   expect(status("turn", { progress_events: 0 }).sessionResult.source).toBe("artifact");
 });
 
-it("clears obsolete waiting indicators and does not resolve other generations", async () => {
+it("clears obsolete waiting indicators and does not resolve other generations", () => {
   tracker.mark_pending_interaction("item/tool/requestUserInput", { threadId: "thread" });
   expect(status()).toMatchObject({ status: "waiting_for_user_input", lastError: "Waiting for MCP client response." });
   tracker.mark_interaction_resolved(params);
   expect(status()).toMatchObject({ status: "running", lastError: null });
   expect(visible_turn_last_error({ status: "completed", last_error: "Waiting for OpenClaw response." })).toBeNull();
-  expect(await tracker.wait_first_message("turn", 0.001)).toEqual([null, true]);
-  const waiter = tracker.wait_first_message("turn", 1);
+  expect(status().latestMessages).toEqual([]);
   tracker.mark_active_turns_unknown({ process_generation: 2, reason: "other" });
   expect(status().status).toBe("running");
   tracker.mark_active_turns_unknown({ process_generation: 1, reason: "exit" });
-  expect(await waiter).toEqual([null, false]);
+  expect(status().latestMessages).toEqual([]);
   expect(status()).toMatchObject({ status: "unknown_after_app_server_exit", lastError: "exit", completionObserved: false });
 });
 

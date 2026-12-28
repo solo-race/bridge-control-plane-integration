@@ -11,6 +11,11 @@ const projectWhere = `AND t.project_id = ? AND t.project_path = ?${process.platf
 // receipt exists, a plan from another thread must never become its latest plan.
 const turnPlans = `FROM tracked_plan_items p LEFT JOIN tracked_turns t ON t.turn_id = p.turn_id
   WHERE p.turn_id = ? AND (t.turn_id IS NULL OR p.thread_id = t.thread_id)`;
+// A late preview must never replace a completed plan. The list and approval
+// query use the same tie-breaker, even for items completed in one event.
+const latestPlanOrder = `CASE p.status WHEN 'completed' THEN 1 ELSE 0 END DESC,
+  COALESCE(p.completed_at, p.updated_at, p.created_at) DESC, p.id DESC`;
+const rankedPlans = `SELECT p.*, ROW_NUMBER() OVER (PARTITION BY p.turn_id ORDER BY ${latestPlanOrder}) = 1 AS is_latest`;
 
 interface TurnStatus {
   status: string;
@@ -48,14 +53,14 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
       this.run(`
         INSERT INTO tracked_turns(
           turn_id, thread_id, chat_id, project_id, project_path, status,
-          started_at, updated_at, completed_at, first_message_at,
-          final_message, last_assistant_message, result_source, last_error, accepted_at, request_id,
+          started_at, updated_at, completed_at,
+          final_message, last_assistant_message, result_source, last_error, request_id,
           process_generation, last_event_seq, source, execution_json
         )
         VALUES(
           :turn_id, :thread_id, :chat_id, :project_id, :project_path, :status,
-          :started_at, :updated_at, :completed_at, :first_message_at,
-          :final_message, :last_assistant_message, :result_source, :last_error, :accepted_at, :request_id,
+          :started_at, :updated_at, :completed_at,
+          :final_message, :last_assistant_message, :result_source, :last_error, :request_id,
           :process_generation, :last_event_seq, :source, :execution_json
         )
         ON CONFLICT(turn_id) DO UPDATE SET
@@ -67,11 +72,9 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
           started_at=COALESCE(tracked_turns.started_at, excluded.started_at),
           updated_at=excluded.updated_at,
           completed_at=COALESCE(excluded.completed_at, tracked_turns.completed_at),
-          first_message_at=COALESCE(tracked_turns.first_message_at, excluded.first_message_at),
           final_message=COALESCE(excluded.final_message, tracked_turns.final_message),
           last_assistant_message=COALESCE(excluded.last_assistant_message, tracked_turns.last_assistant_message),
           result_source=COALESCE(excluded.result_source, tracked_turns.result_source),
-          accepted_at=COALESCE(tracked_turns.accepted_at, excluded.accepted_at),
           request_id=COALESCE(excluded.request_id, tracked_turns.request_id),
           process_generation=COALESCE(excluded.process_generation, tracked_turns.process_generation),
           execution_json=COALESCE(excluded.execution_json, tracked_turns.execution_json),
@@ -81,7 +84,7 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
             ELSE COALESCE(excluded.last_error, tracked_turns.last_error)
           END,
           source=excluded.source`, {
-        accepted_at: row.started_at, last_event_seq: 0, clear_last_error: false, source: "app_server", ...row,
+        last_event_seq: 0, clear_last_error: false, source: "app_server", ...row,
       });
     }
 
@@ -113,7 +116,6 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
         this.run(`
           UPDATE tracked_turns SET
             updated_at = COALESCE(:created_at, updated_at),
-            first_message_at = COALESCE(first_message_at, :created_at),
             last_assistant_message = COALESCE(:assistant, last_assistant_message),
             last_event_seq = MAX(last_event_seq, :event_id)
           WHERE turn_id = :turn_id AND thread_id = :thread_id`, { ...row, event_id: lastInsertRowid, assistant });
@@ -185,9 +187,7 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
       return this.get(`SELECT COUNT(*) AS count FROM tracked_turn_progress_events ${where}`, params)!.count;
     }
 
-    tracked_turn_progress_summary(turn_id: string, { thread_id, warning_limit = 10, model_reroute_limit = 10 }: {
-      thread_id?: string; warning_limit?: number; model_reroute_limit?: number;
-    } = {}): Payload {
+    tracked_turn_progress_summary(turn_id: string, thread_id?: string): Payload {
       const { where, params } = journalWhere({ turn_id, thread_id });
       const latest = this.get(`SELECT created_at FROM tracked_turn_progress_events
         ${where} ORDER BY id DESC LIMIT 1`, params);
@@ -197,8 +197,8 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
         eventCount: this.count_tracked_turn_progress_events({ turn_id, thread_id }),
         latestProgressAt: latest?.created_at ?? null,
         tokenUsageEvent: group("token_usage", 1)[0] ?? null,
-        warnings: group("warning", warning_limit),
-        modelReroutes: group("model_reroute", model_reroute_limit),
+        warnings: group("warning", 10),
+        modelReroutes: group("model_reroute", 10),
       };
     }
 
@@ -257,27 +257,20 @@ export function withTurns<T extends StorageConstructor>(Base: T) {
     }
 
     get_tracked_turn_plans(turn_id: string, thread_id: string): Payload[] {
-      return this.all(`SELECT p.* ${turnPlans} AND p.thread_id = ? ORDER BY p.id ASC`, [turn_id, thread_id]);
+      return this.all(`${rankedPlans} ${turnPlans} AND p.thread_id = ? ORDER BY p.id ASC`, [turn_id, thread_id]);
     }
 
     get_thread_plans(thread_id: string, limit = 50, project?: Project | null): Payload[] {
-      if (project) return this.all(`
-        SELECT p.* FROM tracked_plan_items p
-        JOIN tracked_turns t ON t.turn_id = p.turn_id AND t.thread_id = p.thread_id
-        WHERE p.thread_id = ? ${projectWhere}
-        ORDER BY p.id DESC LIMIT ?`, [thread_id, project.project_id, project.path, limit]).reverse();
-      return this.all("SELECT * FROM tracked_plan_items WHERE thread_id = ? ORDER BY id DESC LIMIT ?",
-        [thread_id, limit]).reverse();
+      const join = project ? "JOIN tracked_turns t ON t.turn_id = p.turn_id AND t.thread_id = p.thread_id" : "";
+      return this.all(`${rankedPlans} FROM (
+        SELECT p.* FROM tracked_plan_items p ${join}
+        WHERE p.thread_id = ? ${project ? projectWhere : ""}
+        ORDER BY p.id DESC LIMIT ?
+      ) p ORDER BY p.id ASC`, project ? [thread_id, project.project_id, project.path, limit] : [thread_id, limit]);
     }
 
     get_latest_plan_for_turn(turn_id: string): Payload | null {
-      return this.get(`
-        SELECT p.* ${turnPlans}
-        ORDER BY
-          CASE p.status WHEN 'completed' THEN 1 ELSE 0 END DESC,
-          COALESCE(p.completed_at, p.updated_at, p.created_at) DESC,
-          p.id DESC
-        LIMIT 1`, [turn_id]);
+      return this.get(`SELECT p.* ${turnPlans} ORDER BY ${latestPlanOrder} LIMIT 1`, [turn_id]);
     }
   };
 }

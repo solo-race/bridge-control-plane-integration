@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import {
-  filter_meaningful_messages_for_summary, redact_sensitive_text, split_before_latest_user, summarize_chat_history,
+  filter_meaningful_messages_for_summary, split_before_latest_user, summarize_chat_history,
 } from "../src/chat_summarizer.js";
 import { ServerConfig } from "../src/config.js";
 import { type CompletionMessage, DeepSeekClientError } from "../src/deepseek_client.js";
@@ -115,7 +115,16 @@ test("summary rendering truncates long messages without splitting code points", 
   expect(prompt.endsWith(text + "\n[message truncated before summarization]")).toBe(true);
 });
 
-test("common credentials are removed", () => {
-  expect(redact_sensitive_text("api_key=abc123 Authorization: Bearer value+xyz/ sk-" + "123456789012"))
-    .toBe("api_key=[redacted] Authorization: Bearer [redacted] sk-[redacted]");
+test("common credentials are removed from outgoing summary prompts", async () => {
+  const raw = 'api_key="abc 123" Authorization: Bearer value+xyz/ prefixsk-' + "123456789012";
+  await summarize_chat_history([
+    message("user", raw),
+    message("user", "password=O'Brien token='foo CANARY'"),
+    message("user", "password='abc\\' secret='foo CANARY'"),
+    message("user", 'db_password=\n  "token": "CANARY"'),
+  ], config, { client });
+  const prompt = client.chat_completion.mock.calls[0][0][1].content;
+  expect(prompt).toContain("api_key=[redacted] Authorization=[redacted] prefixsk-[redacted]");
+  expect(prompt).toContain("password=[redacted] token=[redacted]");
+  expect(prompt).not.toContain("CANARY");
 });

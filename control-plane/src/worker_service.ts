@@ -7,7 +7,7 @@ import { invalid_argument } from "./errors.js";
 import { operation_consumes_turn_slot } from "./lock_planner.js";
 import { get_logger } from "./logging_utils.js";
 import {
-  ACTIVE_QUEUE_STATUSES, OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES,
+  ACTIVE_QUEUE_STATUSES, OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES, queued_reason_action, TURN_ACTIVE_STATUSES,
 } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
 import type { ToolService } from "./tools.js";
@@ -15,7 +15,6 @@ import type { ToolService } from "./tools.js";
 const log = get_logger("worker_service");
 const SLOT_STARTING_STATUSES = [...OPERATION_STARTABLE_STATUSES].filter(status => status !== "queued");
 const isLiveWorker = (worker: Payload) => worker.role === "worker" && worker.effectiveStatus === "running";
-const isBlockedByLock = (reason: string) => reason === "resource_lock_conflict" || reason === "write_project_slot_limit";
 
 // Internal cancellation is not part of the public JSON contract. A symbol
 // cannot be forged by a client or included in persisted request payloads.
@@ -76,19 +75,24 @@ export class WorkerService {
     const status = optional_string(args.status);
     const { storage } = this.ctx;
     const fingerprints = live_worker_fingerprints(storage.list_workers({ limit }).map(worker_row_to_tool));
-    const operations = storage.list_operation_scheduling({ limit }).map(operation_scheduling_row_to_tool)
-      .filter(entry => (args.include_terminal || queue_entry_should_be_visible(entry, storage)) && (!status || entry.queueStatus === status));
+    const operations: Payload[] = [], queuedOperations: Payload[] = [];
+    const runningOperations: Payload[] = [], auxiliaryOperations: Payload[] = [];
     const queueReasons: Record<string, number> = Object.create(null);
-    for (const entry of operations) {
+    for (const row of storage.list_operation_scheduling({ limit })) {
+      if (status && row.queue_status !== status) continue;
+      const consumes = operation_consumes_turn_slot(row, json_loads_dict(row.request_json));
+      const entry = operation_scheduling_row_to_tool(row, consumes);
+      if (!args.include_terminal && !queue_entry_should_be_visible(entry, storage)) continue;
       annotate_worker_compatibility(entry, fingerprints);
+      operations.push(entry);
       const reason = entry.queuedReason || "none";
       queueReasons[reason] = (queueReasons[reason] ?? 0) + 1;
+      if (entry.queueStatus === "queued") queuedOperations.push(entry);
+      if (ACTIVE_QUEUE_STATUSES.has(entry.queueStatus)) {
+        (consumes ? runningOperations : auxiliaryOperations).push(entry);
+      }
     }
-    const queuedOperations = operations.filter(entry => entry.queueStatus === "queued");
-    const running = operations.filter(entry => ACTIVE_QUEUE_STATUSES.has(entry.queueStatus));
-    const runningOperations = running.filter(queue_entry_consumes_turn_slot);
-    const auxiliaryOperations = running.filter(entry => !queue_entry_consumes_turn_slot(entry));
-    const blockedByLocks = queuedOperations.filter(entry => isBlockedByLock(entry.queuedReason));
+    const blockedByLocks = queuedOperations.filter(entry => queued_reason_action(entry.queuedReason) === "wait_for_resource_lock");
     return {
       ok: true, executionMode: this.ctx.config.execution_mode, count: operations.length,
       queueSummary: {
@@ -178,24 +182,25 @@ function operation_summary(row: Payload): Payload {
   };
 }
 
-function operation_scheduling_row_to_tool(row: Payload): Payload {
-  let slotClaim = json_loads_dict(row.slot_claim_json);
-  if (!Object.keys(slotClaim).length && ACTIVE_QUEUE_STATUSES.has(row.queue_status) && operation_consumes_turn_slot(row, json_loads_dict(row.request_json))) {
-    slotClaim = {
-      claimed: true, workerId: row.worker_id, threadId: row.thread_id, turnId: row.turn_id,
-      claimedAt: row.scheduled_at, source: "derived_from_running_operation",
-    };
-  }
+export function operation_slot_claim(operation: Payload, schedule: Payload, consumes: boolean): Payload {
+  if (OPERATION_TERMINAL_STATUSES.has(schedule.queue_status)) return { claimed: false };
+  const stored = json_loads_dict(schedule.slot_claim_json);
+  if (Object.keys(stored).length || !consumes || !ACTIVE_QUEUE_STATUSES.has(schedule.queue_status)) return stored;
   return {
-    ...operation_summary(row), operationStatus: row.operation_status, queueStatus: row.queue_status,
-    queuedReason: row.queued_reason, submitterConfigFingerprint: row.submitter_config_fingerprint,
-    priority: row.priority, estimatedCostClass: row.estimated_cost_class, slotClaim,
-    workerId: row.worker_id, scheduledAt: row.scheduled_at, updatedAt: row.updated_at,
+    claimed: true, workerId: optional_string(schedule.worker_id),
+    projectKey: optional_string(operation.project_id) || (operation.cwd ? path_key(operation.cwd) : null),
+    threadId: optional_string(operation.thread_id), turnId: optional_string(operation.turn_id),
+    claimedAt: schedule.scheduled_at, source: "derived_from_running_operation",
   };
 }
 
-function queue_entry_consumes_turn_slot(entry: Payload): boolean {
-  return entry.operationType !== "steer_turn" && !(entry.operationType === "fork_thread" && !entry.turnId && !entry.slotClaim.claimed);
+function operation_scheduling_row_to_tool(row: Payload, consumes: boolean): Payload {
+  return {
+    ...operation_summary(row), operationStatus: row.operation_status, queueStatus: row.queue_status,
+    queuedReason: row.queued_reason, submitterConfigFingerprint: row.submitter_config_fingerprint,
+    priority: row.priority, estimatedCostClass: row.estimated_cost_class, slotClaim: operation_slot_claim(row, row, consumes),
+    workerId: row.worker_id, scheduledAt: row.scheduled_at, updatedAt: row.updated_at,
+  };
 }
 
 function resource_lock_row_to_tool(row: Payload): Payload {
@@ -279,15 +284,8 @@ function queue_entry_should_be_visible(entry: Payload, storage: McpStorage): boo
 
 function queue_next_action(queued: Payload[]): string {
   if (!queued.length) return "none";
-  const reasons = queued.map(entry => entry.queuedReason);
-  if (reasons.some(isBlockedByLock)) return "wait_for_resource_lock";
-  if (reasons.some(reason => ["worker_health_degraded", "app_server_backpressure", "config_fingerprint_mismatch"].includes(reason))) {
-    return "inspect_worker_health";
-  }
-  if (reasons.some(reason => ["global_slot_limit", "project_slot_limit", "agent_slot_limit", "thread_slot_limit", "waiting_for_worker"].includes(reason))) {
-    return "wait_for_worker_slot";
-  }
-  return "poll_queue";
+  const actions = new Set(queued.map(entry => queued_reason_action(entry.queuedReason)));
+  return ["wait_for_resource_lock", "inspect_worker_health", "wait_for_worker_slot"].find(action => actions.has(action)) ?? "poll_queue";
 }
 
 function compact_worker_payload(payload: Payload): unknown {

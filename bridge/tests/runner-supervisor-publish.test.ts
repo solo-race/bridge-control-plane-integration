@@ -23,6 +23,7 @@ import {
 import { runPaths } from "../src/delegation/run-store.js";
 import { AgentRunsResultSchema } from "../src/contracts/agent-runs.contract.js";
 import { RepoReaderError } from "../src/runtime/errors.js";
+import { atomicWriteJson } from "../src/runtime/fs-helpers.js";
 import { DelegationRunnerDaemon, type RunnerDaemonResult } from "../src/runner/runner-daemon.js";
 import type { DelegationRunnerSettings, RunnerStartupEnabled } from "../src/runner/runner-config.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
@@ -322,7 +323,7 @@ describe("runner supervisor publication", () => {
       publishInput(PREDECESSOR_PUBLISHER, { status: "stopped", publisher_pid: deadPid, stale_after_ms: 60_000 }),
       publishInput(PREDECESSOR_PUBLISHER, { status: "running", publisher_pid: deadPid, stale_after_ms: 60_000 })
     ]) {
-      await store.write(predecessor);
+      await store.publish(predecessor);
       const { daemon, result } = startDaemon(fixture);
 
       const adopted = await waitForValue("the adopted supervisor record", async () => {
@@ -352,7 +353,7 @@ describe("runner supervisor publication", () => {
     });
     const store = new DelegationSupervisorStore(repoOf(fixture, "fixture").root);
     // A genuinely live foreign publisher: this test process stands in for it.
-    await store.write(publishInput(PREDECESSOR_PUBLISHER, {
+    await store.publish(publishInput(PREDECESSOR_PUBLISHER, {
       status: "running",
       publisher_pid: process.pid,
       stale_after_ms: 60_000
@@ -367,7 +368,7 @@ describe("runner supervisor publication", () => {
 
     // The predecessor stops: from the next publication on the record is ours,
     // and the conflict it reported is no longer true.
-    await store.write(publishInput(PREDECESSOR_PUBLISHER, {
+    await store.publish(publishInput(PREDECESSOR_PUBLISHER, {
       status: "stopped",
       publisher_pid: process.pid,
       stale_after_ms: 60_000
@@ -420,8 +421,7 @@ describe("runner supervisor publication", () => {
     await waitFor("a further fenced pass", async () => fenced.daemon.snapshot().lastScanAt !== scannedAt);
     expect(fenced.daemon.snapshot()).toMatchObject({
       admission: "idle",
-      activeRunId: null,
-      lastClaimedRunId: null
+      activeRunId: null
     });
     expect(await statusFor(fixture, "fixture", fencedRun)).toBeUndefined();
     // The owner's run advances through claim to running inside its own pass, so
@@ -461,11 +461,10 @@ describe("runner supervisor publication", () => {
     const daemon = startDaemon(fixture, { heartbeatIntervalMs: 200 }, PUBLISHER_A);
 
     await waitFor("the long upstream poll wait", async () => (await fixture.controlPlane.readLaunches()).length === 2);
-    const store = new DelegationSupervisorStore(repoOf(fixture, "fixture").root);
-    // Publisher-less writes model an external owner replacing the durable
-    // supervisor evidence; the owning daemon must observe the live identity at
-    // its next heartbeat safe point.
-    await store.write(publishInput(PREDECESSOR_PUBLISHER, {
+    const root = repoOf(fixture, "fixture").root;
+    // Model an external owner replacing the durable supervisor evidence:
+    // the owning daemon must observe the live identity at its next heartbeat safe point.
+    await plantSupervisor(root, publishInput(PREDECESSOR_PUBLISHER, {
       status: "running",
       publisher_pid: process.pid,
       stale_after_ms: 60_000
@@ -546,19 +545,19 @@ describe("supervisor publisher ownership", () => {
     await expect(store.readPublisher()).resolves.toEqual({ publisher_id: PUBLISHER_A, live: true });
 
     // A stale publisher no longer owns the repository.
-    await store.write(publishInput(PUBLISHER_B, { status: "running", heartbeat_at: staleHeartbeat(), publisher_id: PUBLISHER_B }));
+    await plantSupervisor(root, publishInput(PUBLISHER_B, { status: "running", heartbeat_at: staleHeartbeat(), publisher_id: PUBLISHER_B }));
     await expect(store.readPublisher()).resolves.toEqual({ publisher_id: PUBLISHER_B, live: false });
     const takenOver = await store.publish(publishInput(PUBLISHER_A, { status: "running" }));
     expect(takenOver).toMatchObject({ publisher_id: PUBLISHER_A, status: "running" });
 
     // A fresh publisher-less (legacy) artifact is live evidence: only its
     // heartbeat can release the repository.
-    await store.write({ ...publishInput(PUBLISHER_A, { status: "ready" }), publisher_id: undefined });
+    await plantSupervisor(root, { ...publishInput(PUBLISHER_A, { status: "ready" }), publisher_id: undefined });
     await expect(store.readPublisher()).resolves.toEqual({ publisher_id: null, live: false });
     await expect(store.publish(publishInput(PUBLISHER_B, { status: "ready" }))).rejects.toMatchObject({
       code: "RUNNER_DAEMON_ACTIVE"
     } satisfies Partial<RepoReaderError>);
-    await store.write({
+    await plantSupervisor(root, {
       ...publishInput(PUBLISHER_A, { status: "ready", heartbeat_at: staleHeartbeat() }),
       publisher_id: undefined
     });
@@ -566,9 +565,11 @@ describe("supervisor publisher ownership", () => {
       publisher_id: PUBLISHER_B
     });
 
-    // Publisher-less writes stay the historical path: no identity, no refusal.
-    await expect(store.write({ ...publishInput(PUBLISHER_A, { status: "stopped" }), publisher_id: undefined }))
-      .resolves.toMatchObject({ status: "stopped", publisher_id: undefined });
+    // Historical publisher-less records remain readable.
+    await plantSupervisor(root, { ...publishInput(PUBLISHER_A, { status: "stopped" }), publisher_id: undefined });
+    const legacy = await store.read();
+    expect(legacy?.status).toBe("stopped");
+    expect(legacy?.publisher_id).toBeUndefined();
   });
 
   test("lets only one of two concurrent stores acquire a fresh repository", async () => {
@@ -676,7 +677,7 @@ describe("supervisor publisher ownership", () => {
 
     // A clean stop declares the exit, so the successor never waits out the
     // staleness window of a predecessor that is already gone.
-    await store.write(publishInput(PUBLISHER_A, {
+    await store.publish(publishInput(PUBLISHER_A, {
       status: "stopped",
       publisher_pid: deadPid,
       stale_after_ms: 60_000
@@ -686,7 +687,7 @@ describe("supervisor publisher ownership", () => {
       .resolves.toMatchObject({ publisher_id: PUBLISHER_B, status: "running" });
 
     // A crash leaves a fresh heartbeat and a dead process behind.
-    await store.write(publishInput(PUBLISHER_A, {
+    await plantSupervisor(root, publishInput(PUBLISHER_A, {
       status: "running",
       publisher_pid: deadPid,
       stale_after_ms: 60_000
@@ -696,14 +697,14 @@ describe("supervisor publisher ownership", () => {
       .resolves.toMatchObject({ publisher_id: PUBLISHER_B });
 
     // A record that names no process cannot be proven dead, so it stays live.
-    await store.write(publishInput(PUBLISHER_A, { status: "running", stale_after_ms: 60_000 }));
+    await plantSupervisor(root, publishInput(PUBLISHER_A, { status: "running", stale_after_ms: 60_000 }));
     await expect(store.readPublisher()).resolves.toEqual({ publisher_id: PUBLISHER_A, live: true });
     await expect(store.publish(publishInput(PUBLISHER_B, { stale_after_ms: 60_000 }))).rejects.toMatchObject({
       code: "RUNNER_DAEMON_ACTIVE"
     } satisfies Partial<RepoReaderError>);
 
     // A live process keeps its ownership.
-    await store.write(publishInput(PUBLISHER_A, {
+    await store.publish(publishInput(PUBLISHER_A, {
       status: "running",
       publisher_pid: process.pid,
       stale_after_ms: 60_000
@@ -912,7 +913,6 @@ function startDaemon(
   };
   const daemon = new DelegationRunnerDaemon({
     startup,
-    io: { stdout: () => undefined, stderr: () => undefined },
     ...(publisherId === undefined ? {} : { publisherId })
   });
   const started = { daemon, result: daemon.run() };
@@ -997,6 +997,14 @@ function recordPublications(): PublicationRecord[] {
 
 function publicationsFor(published: PublicationRecord[], repoId: string): PublicationRecord[] {
   return published.filter((record) => record.input.repo_id === repoId);
+}
+
+/** Model foreign takeovers and pre-publisher artifacts without bypassing production ownership. */
+async function plantSupervisor(
+  root: string,
+  input: Omit<SupervisorPublishInput, "publisher_id"> & { publisher_id?: string }
+): Promise<void> {
+  await atomicWriteJson(join(root, AGENT_RUNNER_SUPERVISOR_STATE_PATH), AgentRunnerSupervisorStateSchema.parse(input));
 }
 
 function publishInput(

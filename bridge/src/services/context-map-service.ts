@@ -2,6 +2,7 @@ import { dirname, join, normalize, parse } from "node:path";
 import { z } from "zod";
 import { isArtifactReadError } from "../runtime/errors.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
+import { isDependencyPath, isGeneratedPath, isTestDirectory, isTestPath } from "./file-classifier.js";
 import { RepoTreeService } from "./repo-tree-service.js";
 import { readFilePrefix } from "./bounded-read.js";
 import type { PathSandbox } from "./path-sandbox.js";
@@ -22,7 +23,6 @@ type ContextMapLimits = {
 };
 
 const SOURCE_EXTENSIONS = /\.(ts|tsx|js|jsx|mjs|cjs)$/;
-const TEST_PATH_PATTERN = /(^|\/)(__tests__|tests)(\/|$)|\.(test|spec)\.(ts|tsx|js|jsx)$/;
 const MAX_IMPORT_FILE_BYTES = 96_000;
 
 const PackageJsonSchema = z.object({
@@ -81,13 +81,13 @@ export class ContextMapService {
     const filePaths = tree.entries.filter((entry) => entry.type === "file").map((entry) => entry.path);
     const fileSet = new Set(filePaths);
     const generatedPaths = filePaths.filter(isGeneratedPath).sort();
-    const dependencyPaths = filePaths.filter(isDependencyPath).sort();
+    const dependencyPaths = filePaths.filter(isContextDependency).sort();
     const packageJson = knownPackage === undefined && fileSet.has("package.json")
       ? await readPackageJson(this.sandbox, warnings)
       : knownPackage ?? undefined;
     const sourceCandidates = filePaths
       .filter((path) => SOURCE_EXTENSIONS.test(path))
-      .filter((path) => !isGeneratedPath(path) && !isDependencyPath(path))
+      .filter((path) => !isGeneratedPath(path) && !isContextDependency(path))
       .sort();
     const maxFiles = Math.min(options.max_files ?? this.limits.maxFiles, this.limits.maxTreeEntries);
     const sourceFiles = sourceCandidates.slice(0, maxFiles);
@@ -251,7 +251,7 @@ function hasTestAffinity(testPath: string, focusPath: string): boolean {
   const testName = parse(testPath).name.replace(/\.(test|spec)$/i, "");
   const focusName = parse(focusPath).name;
   return testName === focusName
-    || (/(^|\/)(__tests__|tests)(\/|$)/.test(testPath) && testPath.toLowerCase().includes(focusName.toLowerCase()));
+    || (isTestDirectory(testPath) && testPath.toLowerCase().includes(focusName.toLowerCase()));
 }
 
 function detectEntrypoints(filePaths: string[], packageJson: PackageJson | undefined): ContextMapEntryPoint[] {
@@ -331,14 +331,7 @@ export function goalTerms(goal: string): string[] {
     .slice(0, 12);
 }
 
-function isTestPath(path: string): boolean {
-  return TEST_PATH_PATTERN.test(path);
-}
-
-function isGeneratedPath(path: string): boolean {
-  return /(^|\/)(dist|build|out|coverage|\.next|\.nuxt|\.svelte-kit|\.astro|\.cache|\.turbo|playwright-report|test-results)(\/|$)/.test(path);
-}
-
-function isDependencyPath(path: string): boolean {
-  return /(^|\/)(node_modules|vendor|third_party)(\/|$)/.test(path);
+// Vendored code is visible in the tree, but not a source candidate for import scanning.
+function isContextDependency(path: string): boolean {
+  return isDependencyPath(path) || /(^|\/)(vendor|third_party)(\/|$)/.test(path);
 }

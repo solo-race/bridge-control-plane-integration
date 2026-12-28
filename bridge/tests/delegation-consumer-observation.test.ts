@@ -10,7 +10,7 @@ import {
   type AgentRunnerStatus
 } from "../src/delegation/artifact-contracts.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
-import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";

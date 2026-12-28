@@ -34,8 +34,7 @@ it("updates worker heartbeats without resetting worker start or queue claims", (
     config_fingerprint: "fp", started_at: "t1", last_heartbeat_at: "t1",
   };
   storage.upsert_worker(worker);
-  storage.upsert_worker({ ...worker, started_at: "t2", pid: 13 });
-  storage.update_worker_status("w", { status: "running", last_heartbeat_at: "t3", active_turn_count: 2 });
+  storage.upsert_worker({ ...worker, started_at: "t2", pid: 13, status: "running", last_heartbeat_at: "t3", active_turn_count: 2 });
   expect(storage.get_worker("w")).toMatchObject({
     pid: 13, started_at: "t1", last_heartbeat_at: "t3", status: "running", active_turn_count: 2, active_operation_count: 0,
   });
@@ -84,19 +83,18 @@ it("atomically replaces resource locks and never steals another operation's acti
   expect(storage.cleanup_resource_locks({ now: "t3" })).toBe(1);
 });
 
-it("queues commands once in FIFO order, and resolves status snapshots by scope", () => {
+it("queues commands once in FIFO order and returns the latest snapshot of each type", () => {
   for (const id of ["2", "1"]) {
     const command = {
       command_id: id, command_type: "steer", status: "queued", request: { z: true, a: "测试" }, created_at: id, updated_at: id,
     };
     expect(storage.create_worker_command(command)).toBe(true);
     expect(storage.create_worker_command(command)).toBe(false);
-    storage.upsert_status_snapshot({ snapshot_key: id, snapshot_type: "worker", scope_id: id, payload: { id }, created_at: id });
+    storage.upsert_status_snapshot({ snapshot_key: id, snapshot_type: "worker", payload: { id }, created_at: id });
   }
   expect(storage.list_worker_commands().map(row => row.command_id)).toEqual(["2", "1"]);
   expect(storage.list_worker_commands({ status: "queued" }).map(row => row.command_id)).toEqual(["1", "2"]);
-  storage.update_worker_command("1", { status: "done", request_json: "cannot-change" });
-  expect(storage.get_worker_command("1")).toMatchObject({ status: "done", request_json: '{"a": "测试", "z": true}' });
-  expect(storage.get_latest_status_snapshot("worker")?.scope_id).toBe("2");
-  expect(storage.get_latest_status_snapshot("worker", { scope_id: "1" })?.scope_id).toBe("1");
+  expect(storage.get_worker_command("1")).toMatchObject({ status: "queued", request_json: '{"a": "测试", "z": true}' });
+  expect(storage.get_latest_status_snapshot("worker")?.snapshot_key).toBe("2");
+  expect(storage.get_latest_status_snapshot("other")).toBeNull();
 });

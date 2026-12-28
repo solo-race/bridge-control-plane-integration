@@ -1,10 +1,11 @@
 import { sha256 } from "../runtime/sha256.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { FileClassifier } from "./file-classifier.js";
-import { IgnoreEngine, isPublicEnvTemplatePath } from "./ignore-engine.js";
+import { classifyFile } from "./file-classifier.js";
+import { isPublicEnvTemplatePath } from "./ignore-engine.js";
+import { resolveReviewableFile } from "./reviewable-file.js";
 import { PathSandbox } from "./path-sandbox.js";
-import { SecretScanner } from "./secret-scanner.js";
+import { hasSecretValue, redactSecretValues } from "../policies/secret-patterns.js";
 import { readFilePrefix } from "./bounded-read.js";
 import { rangeOutputLimit, readFileRange } from "./file-range-reader.js";
 
@@ -17,32 +18,11 @@ export type FetchFileOptions = {
 };
 
 export class FileReader {
-  private readonly ignoreEngine = new IgnoreEngine();
-  private readonly classifier = new FileClassifier(this.ignoreEngine);
-  private readonly secretScanner = new SecretScanner();
-
   constructor(private readonly sandbox: PathSandbox) {}
 
   async read(options: FetchFileOptions) {
-    const resolved = await this.sandbox.resolve(options.path);
-    if (!resolved.stat.isFile()) {
-      throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Not a regular file: ${resolved.repoPath}`);
-    }
-
-    const warnings: string[] = [];
-    if (this.ignoreEngine.isIgnored(resolved.repoPath) && !options.override_default_excludes) {
-      throw new RepoReaderError("DEFAULT_EXCLUDE_BLOCKED", `Path is excluded by default: ${resolved.repoPath}`);
-    }
-    if (this.ignoreEngine.isIgnored(resolved.repoPath) && options.override_default_excludes) {
-      warnings.push(`Read default-excluded path with override: ${resolved.repoPath}`);
-    }
-    if (this.ignoreEngine.isInternalArtifact(resolved.repoPath)) {
-      throw new RepoReaderError("INTERNAL_ARTIFACT_BLOCKED", "Internal delegation control artifact blocked.");
-    }
-    if (this.ignoreEngine.isSensitiveCandidate(resolved.repoPath)) {
-      throw new RepoReaderError("SECRET_CANDIDATE_BLOCKED", `Secret candidate blocked: ${resolved.repoPath}`);
-    }
-
+    const resolved = await resolveReviewableFile(this.sandbox, options.path, options.override_default_excludes);
+    const { warnings } = resolved;
     const maxBytes = Math.min(options.max_bytes ?? DEFAULT_LIMITS.max_bytes_per_file, DEFAULT_LIMITS.max_bytes_per_file);
     const ranged = options.start_line !== undefined || options.end_line !== undefined;
     const publicEnvTemplate = isPublicEnvTemplatePath(resolved.repoPath);
@@ -59,7 +39,7 @@ export class FileReader {
       const range = await readFileRange(resolved.absolutePath, resolved.repoPath, sizeBytes, startLine, endLine, maxBytes);
       totalLines = range.totalLines;
       digest = range.sha256;
-      text = this.secretScanner.redact(range.text);
+      text = redactSecretValues(range.text);
       if (!range.complete) {
         warnings.push("Full-file SHA-256 and line count unavailable for this range.");
       }
@@ -74,10 +54,10 @@ export class FileReader {
       }
       language = await this.readTextLanguage(resolved.repoPath, resolved.absolutePath);
       const rawText = content.toString("utf8");
-      if (publicEnvTemplate && this.secretScanner.hasSecretValue(rawText)) {
+      if (publicEnvTemplate && hasSecretValue(rawText)) {
         throw new RepoReaderError("SECRET_CANDIDATE_BLOCKED", `Secret candidate blocked: ${resolved.repoPath}`);
       }
-      const lines = this.secretScanner.redact(rawText).split(/\r?\n/);
+      const lines = redactSecretValues(rawText).split(/\r?\n/);
       sizeBytes = content.byteLength;
       totalLines = lines.length;
       digest = sha256(content);
@@ -101,7 +81,7 @@ export class FileReader {
   }
 
   private async readTextLanguage(path: string, absolutePath: string) {
-    const { language, is_binary } = await this.classifier.classify(path, absolutePath);
+    const { language, is_binary } = await classifyFile(path, absolutePath);
     if (is_binary) {
       throw new RepoReaderError("BINARY_FILE_REJECTED", `Binary file blocked: ${path}`);
     }

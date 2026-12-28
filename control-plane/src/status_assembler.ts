@@ -2,6 +2,7 @@ import { isObject, parse_iso, sha256, type Payload } from "./common.js";
 
 const REF_KEYS = ["operationId", "operation_id", "workflowId", "workflow_id", "threadId", "thread_id", "turnId", "turn_id"];
 const PUBLIC_CONTEXT_KEYS = [...REF_KEYS, "actionId", "action_id"];
+// Nested runtime and worker payloads also cross this redaction boundary.
 const REQUEST_KEYS = ["request", "requestPayload", "request_json", "requestJson"];
 const TEXT_KEYS = ["instructions", "prompt", "message", "title"];
 
@@ -80,30 +81,30 @@ function nonempty(value: unknown): boolean {
 
 function request_summary(request: Payload): Payload {
   const summary: Payload = {
-    operationType: request.operation_type || request.operationType,
-    targetType: request.target_type || request.targetType,
-    threadMode: request.thread_mode || request.threadMode,
-    dedupPolicy: request.dedup_policy || request.dedupPolicy,
-    allowHistoricalContinuation: Boolean(request.allow_historical_continuation || request.allowHistoricalContinuation),
+    operationType: request.operation_type,
+    targetType: request.target_type,
+    threadMode: request.thread_mode,
+    dedupPolicy: request.dedup_policy,
+    allowHistoricalContinuation: Boolean(request.allow_historical_continuation),
     delivery: request.delivery,
     runtimePolicy: runtime_policy_summary(request),
   };
   for (const key of ["thread", "source_thread", "project", "workflow"]) {
     const name = key === "source_thread" ? "sourceThread" : key;
-    const id = request[key + "_id"] || request[name + "Id"];
+    const id = request[key + "_id"];
     if (id != null && id !== "") summary[name + "Ref"] = String(id);
   }
   for (const key of ["message", "instructions", "title", "commit_title", "goal"]) {
     const text = request[key];
     if (typeof text === "string" && text.trim()) summary[(key === "commit_title" ? "commitTitle" : key) + "Summary"] = text_summary(text);
   }
-  const state = nonempty(request._input_item_state) ? request._input_item_state : request.inputItemState;
+  const state = request._input_item_state;
   if (isObject(state)) summary.inputItemState = state;
   else if (Array.isArray(request.input_items)) summary.inputItemState = { count: request.input_items.length };
   const schema = request._output_schema_state;
   if (isObject(schema)) summary.outputSchemaHash = schema.schemaHash || schema.schema_hash;
   else if (request.output_schema_hash) summary.outputSchemaHash = request.output_schema_hash;
-  const resources = nonempty(request.resource_keys) ? request.resource_keys : request.resourceKeys;
+  const resources = request.resource_keys;
   if (Array.isArray(resources)) summary.resourceKeys = resources.slice(0, 20).map(item => Array.from(String(item)).slice(0, 120).join(""));
   return Object.fromEntries(Object.entries(summary).filter(([, value]) => nonempty(value)));
 }
@@ -120,7 +121,7 @@ function target_summary(target: Payload): Payload {
 function runtime_policy_summary(request: Payload): Payload {
   const policy = request._runtime_policy;
   if (isObject(policy)) return pick(policy, ["requestedSandbox", "effectiveSandbox", "approvalPolicy", "runtimePolicyAdjusted", "source"]);
-  const fallback = { sandbox: request.sandbox, approvalPolicy: request.approval_policy || request.approvalPolicy, model: request.model };
+  const fallback = { sandbox: request.sandbox, approvalPolicy: request.approval_policy, model: request.model };
   return Object.fromEntries(Object.entries(fallback).filter(([, value]) => value != null && value !== ""));
 }
 

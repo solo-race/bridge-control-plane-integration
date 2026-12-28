@@ -351,16 +351,11 @@ describe("DelegationRunDiscovery", () => {
 
   test("bounds per-pass work and covers every run across passes", async () => {
     const { registry, roots } = await createRegistry(["fixture"]);
-    const runIds = Array.from({ length: 5 }, (_, index) => `2026-08-28T1210${index}0Z-discovery-bounded-${index}`);
+    const runIds = Array.from({ length: 51 }, (_, index) => `2026-08-28T121000Z-discovery-bounded-${index}`);
     for (const runId of runIds) {
       await writeQueuedV3Run(roots.fixture, runId, { runner: "codex_app_server" });
     }
-    const discovery = new DelegationRunDiscovery({
-      registry,
-      repoIds: ["fixture"],
-      maxRunsPerRepo: 2,
-      now: () => new Date(SCAN_AT)
-    });
+    const discovery = discover(registry, ["fixture"]);
 
     const inspected = [
       await discovery.scan(),
@@ -368,7 +363,7 @@ describe("DelegationRunDiscovery", () => {
       await discovery.scan()
     ].map((pass) => pass.repos[0]!.candidates.map((candidate) => candidate.runId));
 
-    expect(inspected.map((ids) => ids.length)).toEqual([2, 2, 2]);
+    expect(inspected.map((ids) => ids.length)).toEqual([50, 50, 50]);
     for (const ids of inspected) {
       expect(new Set(ids).size).toBe(ids.length);
     }
@@ -490,9 +485,7 @@ async function acquireLease(root: string, runId: string, updatedAt: string): Pro
   await new RunnerLockStore(root, { now: () => new Date(updatedAt) }).acquire({
     repo_id: "fixture",
     run_id: runId,
-    owner_id: "other-runner",
-    pid: 4242,
-    hostname: "other-host"
+    owner_id: "other-runner"
   });
 }
 

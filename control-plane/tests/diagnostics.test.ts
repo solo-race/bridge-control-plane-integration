@@ -21,6 +21,46 @@ test("logs and nested diagnostic payloads strip credentials before bounding text
     .toEqual({ token: "[redacted]", nested: [{ password: "[redacted]", apiKey: "[redacted]", safe: "ok" }] });
 });
 
+test("quoted, escaped and incomplete assignments are masked before truncation or public output", () => {
+  const examples = [
+    'api_key="hunter2"', "password='two words'", JSON.stringify({ apiKey: 'escaped " hunter2' }),
+    'SECRET="unterminated value', "token=abc,def;ghi", 'token=one,secret="two words"',
+    "Authorization: Bearer short", "Authorization: Basic abc", 'password="x"hunter2',
+    'token=one&secret="two words"', 'api_key=one;part=hunter2',
+    JSON.stringify({ message: JSON.stringify({ password: "hunter2" }) }),
+  ];
+  for (const input of examples) {
+    const safe = redact_text(input);
+    expect(safe).toContain("[redacted]");
+    expect(safe).not.toMatch(/hunter2|two words|unterminated|def|ghi|short|abc/);
+    expect(new AgentSafeRedactor().redact(input)).toEqual(safe);
+  }
+});
+
+test("adjacent assignments cannot consume the next credential name and expose its value", () => {
+  for (const input of [
+    "token=x;password= ZEBRACANARY", 'token=x,api_key: "ZEBRACANARY"', "token=x&db_secret = ZEBRACANARY",
+    'password="x";"token" : ZEBRACANARY', "secret=x;Authorization: Bearer ZEBRACANARY",
+    "secret=x;Bearer " + "ZEBRACANARY".repeat(2), "token=one;password=two,secret: Basic ZEBRACANARY",
+    "password=O'Brien token='foo ZEBRACANARY'", "password=O'Brien\ntoken='foo ZEBRACANARY'",
+    'password=a"b;api_key="foo ZEBRACANARY"', String.raw`token=\"foo ZEBRACANARY\"`,
+    "password='abc\\' secret='foo ZEBRACANARY'", 'db_password=\n  "token": "ZEBRACANARY"',
+    'password="incomplete\ntoken="foo ZEBRACANARY"', 'api_key="foo\\";token="bar ZEBRACANARY"',
+  ]) {
+    expect(redact_text(input)).not.toContain("ZEBRACANARY");
+    expect(new AgentSafeRedactor().redact(input)).not.toContain("ZEBRACANARY");
+  }
+  expect(redact_text('password="x;token=abc words" tail')).toBe("password=[redacted] tail");
+  expect(redact_text("token=x;part=abc,def&ghi tail")).toBe("token=[redacted] tail");
+  expect(redact_text("password=secret=")).toBe("password=[redacted]");
+});
+
+test("embedded history keys do not turn arbitrary public IDs into credentials", () => {
+  const id = "task-" + "1".repeat(12);
+  expect(new AgentSafeRedactor().redact({ operationId: id })).toEqual({ operationId: id });
+  expect(redact_text(id, { embedded_keys: true })).toBe("task-[redacted]");
+});
+
 test("images retain hashes, never source paths, URLs, or credentials", () => {
   const url = "https://example.com/private.png?token=secret";
   const path = "C:\\Secret\\screenshot.PNG";
@@ -75,6 +115,13 @@ test("classifier correlates redacted events, ranks severe causes and disallows a
   expect(sandbox.nextDiagnosticSteps[0]).toContain("codex_preflight_project_run");
 });
 
+test("empty direct results fall back to the app-server interaction snapshot", () => {
+  const result = analyze_context(null, {
+    pendingInteractions: [], activeWork: { pendingInteractions: [{ method: "item/tool/requestUserInput" }] },
+  });
+  expect(result.findings).toMatchObject([{ category: "pending_user_input", evidence: [{ pendingInteractionCount: 1 }] }]);
+});
+
 test("workflow drift, staleness and duplicates yield scoped findings, not duplicate repair actions", () => {
   const diagnostics = {
     checks: [check("mcp_log", "warning", "ignored"), check("part", "warning", "late", { details: { category: "stale_operation" } })],
@@ -110,6 +157,12 @@ test("rotated log tails are chronological, filtered, bounded and secret-redacted
     writeFileSync(path, "INFO first\nERROR password=value\nWARNING last\n");
     expect(read_log_files(path, { severity: "error", limit: 2 }).map(row => row.message)).toEqual(["ERROR old", "ERROR password=[redacted]"]);
     expect(read_log_files(path, { limit: 1 })).toEqual([{ path, severity: "warning", message: "WARNING last", raw: "WARNING last" }]);
+    const prefix = "INFO " + "x".repeat(4500);
+    writeFileSync(path, prefix + ' api_key="value to hide" visible tail');
+    expect(read_log_files(path, { limit: 1, max_line_chars: 5000 })[0].message)
+      .toBe(prefix + " api_key=[redacted] visible tail");
+    expect(read_log_files(path, { limit: 1, max_line_chars: 4520 })[0].raw)
+      .toBe(prefix + " api_key=[re...");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

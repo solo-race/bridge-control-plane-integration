@@ -75,33 +75,48 @@ export function buildCodexReviewState(input: {
   };
 }
 
-export async function inspectCodexReviewAttestation(input: {
+type ReviewArtifact = {
   root: string;
   reviewPath: string;
   repoId: string;
   runId: string;
-  currentState: CodexReviewState;
-}): Promise<CodexReviewAttestationStatus> {
-  const text = await readSafeRunArtifact(input.root, input.reviewPath, MAX_REVIEW_BYTES);
-  if (text === undefined) {
-    return input.currentState.status === "available"
-      ? { status: "missing", review_path: input.reviewPath, reasons: ["REVIEW_ATTESTATION_MISSING"] }
-      : { status: "unavailable", review_path: input.reviewPath, reasons: ["REVIEW_STATE_UNAVAILABLE"] };
-  }
+};
 
+export async function readReviewAttestation(input: ReviewArtifact, maxBytes: number): Promise<
+  | { attestation: CodexReviewAttestationAny; identityMatches: boolean }
+  | { error: string }
+  | undefined
+> {
+  const text = await readSafeRunArtifact(input.root, input.reviewPath, maxBytes);
+  if (text === undefined) return undefined;
   let attestation: CodexReviewAttestationAny;
   try {
     attestation = CodexReviewAttestationAnySchema.parse(JSON.parse(text) as unknown);
   } catch (error) {
     if (!(error instanceof SyntaxError || error instanceof ZodError)) throw error;
-    return { status: "tampered", review_path: input.reviewPath, reasons: ["REVIEW_ATTESTATION_INVALID"] };
+    return { error: "REVIEW_ATTESTATION_INVALID" };
   }
-  if (attestation.repo_id !== input.repoId || attestation.run_id !== input.runId) {
-    return { status: "tampered", review_path: input.reviewPath, reasons: ["REVIEW_ATTESTATION_IDENTITY_MISMATCH"] };
-  }
+  const identityMatches = attestation.repo_id === input.repoId && attestation.run_id === input.runId;
   if (attestation.review_sha256 !== codexReviewAttestationAnySha256(attestation)) {
-    return { status: "tampered", review_path: input.reviewPath, reasons: ["REVIEW_ATTESTATION_HASH_MISMATCH"] };
+    return { error: identityMatches ? "REVIEW_ATTESTATION_HASH_MISMATCH" : "REVIEW_ATTESTATION_IDENTITY_MISMATCH" };
   }
+  return { attestation, identityMatches };
+}
+
+export async function inspectCodexReviewAttestation(
+  input: ReviewArtifact & { currentState: CodexReviewState }
+): Promise<CodexReviewAttestationStatus> {
+  const review = await readReviewAttestation(input, MAX_REVIEW_BYTES);
+  if (!review) {
+    return input.currentState.status === "available"
+      ? { status: "missing", review_path: input.reviewPath, reasons: ["REVIEW_ATTESTATION_MISSING"] }
+      : { status: "unavailable", review_path: input.reviewPath, reasons: ["REVIEW_STATE_UNAVAILABLE"] };
+  }
+  if ("error" in review || !review.identityMatches) {
+    const reason = "error" in review ? review.error : "REVIEW_ATTESTATION_IDENTITY_MISMATCH";
+    return { status: "tampered", review_path: input.reviewPath, reasons: [reason] };
+  }
+  const { attestation } = review;
   const summary = {
     review_path: input.reviewPath,
     verdict: attestation.product_verdict,

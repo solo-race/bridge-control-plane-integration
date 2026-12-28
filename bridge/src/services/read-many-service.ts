@@ -2,7 +2,7 @@ import { RootRegistry } from "./root-registry.js";
 import { PathSandbox } from "./path-sandbox.js";
 import { FileReader } from "./file-reader.js";
 import { RepoTreeService } from "./repo-tree-service.js";
-import { isExcludedByGlob, matchesGlob } from "./glob-service.js";
+import { isExcludedByGlob, isIncludedByGlob } from "./glob-service.js";
 import { parseOffsetCursor } from "./offset-cursor.js";
 import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
 
@@ -84,13 +84,11 @@ export class ReadManyService {
     const tree = options.include_globs?.length
       ? await new RepoTreeService(this.sandbox).tree({ include_files: true, respect_default_excludes: true })
       : { entries: [] };
-    const globPaths = (options.include_globs ?? []).flatMap((glob) =>
-      tree.entries
-        .filter((entry) => entry.type === "file" && matchesGlob(entry.path, glob))
-        .map((entry) => entry.path)
-    );
+    const globPaths = tree.entries
+      .filter((entry) => entry.type === "file" && isIncludedByGlob(entry.path, options.include_globs))
+      .map((entry) => entry.path)
+      .sort((a, b) => a.localeCompare(b));
     return [...new Set([...explicitPaths, ...globPaths])]
-      .filter((path) => !isExcludedByGlob(path, options.exclude_globs))
-      .sort((a, b) => explicitPaths.includes(a) && explicitPaths.includes(b) ? 0 : a.localeCompare(b));
+      .filter((path) => !isExcludedByGlob(path, options.exclude_globs));
   }
 }

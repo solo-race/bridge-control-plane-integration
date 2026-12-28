@@ -20,8 +20,9 @@ import { DelegationInteractionStore } from "../src/delegation/interaction-store.
 import { runCodexTaskCli } from "../src/cli/run-codex-task.js";
 import { createMcpServer } from "../src/register.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
-import { ResultFinalizer } from "../src/runner/result-finalizer.js";
+import * as resultFinalizer from "../src/runner/result-finalizer.js";
 import { RunnerLockStore } from "../src/delegation/runner-lock-store.js";
+import { progressAdmittedRun } from "../src/runner/runner-progress.js";
 import { runSingleDelegation } from "../src/runner/single-run-entrypoint.js";
 import { GitService } from "../src/services/git-service.js";
 import { RootRegistry } from "../src/services/root-registry.js";
@@ -728,7 +729,7 @@ describe("single-run entrypoint", () => {
     });
     const runId = "2026-08-31T090019Z-entrypoint-finalization-restart";
     await prepareRun(fixture, runId, { result: {} });
-    const finalizeSpy = vi.spyOn(ResultFinalizer.prototype, "finalize").mockImplementationOnce(async () => {
+    const finalizeSpy = vi.spyOn(resultFinalizer, "finalizeDelegationResult").mockImplementationOnce(async () => {
       throw new Error("simulated finalization interruption");
     });
 
@@ -764,6 +765,17 @@ describe("single-run entrypoint", () => {
       "utf8"
     );
     const beforeCalls = await readCalls(fixture.callLogPath);
+
+    const daemon = new DelegationConsumer({ registry: fixture.registry });
+    try {
+      await expect(progressAdmittedRun(daemon, { repoId: "fixture", runId }, {
+        signal: new AbortController().signal,
+        onIdle: async () => {}
+      })).resolves.toEqual({ kind: "terminal", status: "completed" });
+      expect((await readEvents(fixture.root, runId)).some(({ event_type }) => event_type === "completed")).toBe(false);
+    } finally {
+      await daemon.close();
+    }
 
     const repaired = await runSingle(fixture, runId);
     const afterRepairEvents = await readEvents(fixture.root, runId);
@@ -1185,6 +1197,13 @@ describe("single-run entrypoint", () => {
     const fixture = await createFixture("valid");
     const runId = "2026-08-31T090005Z-cli-arguments";
     const cases = [
+      { args: [], message: "Missing required option: --repo." },
+      { args: ["--repo=fixture", "--repo", "fixture"], message: "Duplicate option: --repo" },
+      { args: ["--repo=fixture\nother"], message: "Invalid value for --repo." },
+      {
+        args: [...cliArgs(fixture, runId), "--clear-admission-block"],
+        message: "Unknown option: --clear-admission-block"
+      },
       {
         args: [...cliArgs(fixture, runId), "--cwd", fixture.root],
         message: "Unknown option: --cwd"

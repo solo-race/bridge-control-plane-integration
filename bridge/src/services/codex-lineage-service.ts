@@ -6,7 +6,8 @@ import { RepoReaderError } from "../runtime/errors.js";
 import { countLineageChildren, MAX_LINEAGE_CHILDREN } from "./lineage-children.js";
 import type { CodexRunManifest, CodexRunManifestV2 } from "./codex-run-manifest.js";
 import type { PathSandbox } from "./path-sandbox.js";
-import { parseLegacyCodexResult, parseStructuredCodexResult } from "./codex-result-parser.js";
+import { parseLegacyCodexResult } from "../legacy/codex-v2/result.js";
+import { parseStructuredCodexResult } from "./codex-result-parser.js";
 import type { DelegationTaskV3ToolOutput } from "../contracts/delegation-v3.contract.js";
 import {
   DelegationV3LineageService,
@@ -36,7 +37,7 @@ type ReviewLoopContextResult = {
   next_task_payload?: DelegationTaskV3ToolOutput;
 };
 
-export async function reviewLoopMetadata(
+async function reviewLoopMetadata(
   root: string | undefined,
   repoId: string,
   manifest: CodexRunManifest | undefined

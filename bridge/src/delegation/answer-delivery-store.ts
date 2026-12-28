@@ -1,31 +1,13 @@
+import type { z } from "zod";
 import { runDirectory } from "../services/codex-run-paths.js";
-import { isRecord } from "../runtime/is-record.js";
-import { writeExclusiveJson, isAlreadyExistsError } from "../runtime/fs-helpers.js";
+import { AgentRunnerAnswerDeliverySchema, BoundedControlPlaneRepositoryIdSchema } from "./artifact-contracts.js";
 import { clockDate, nextTimestamp } from "./clock.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { assertSafeRunDirectory, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
+import { assertSafeRunDirectory, createExclusiveRunJson, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 
 const MAX_ANSWER_DELIVERY_BYTES = 16 * 1024;
 
-const ANSWER_DELIVERY_STATES = ["intent", "acknowledged", "consumed", "uncertain"] as const;
-export type AnswerDeliveryState = typeof ANSWER_DELIVERY_STATES[number];
-
-export type AnswerDeliveryRecord = {
-  schema_version: 1;
-  repo_id: string;
-  run_id: string;
-  turn_index: number;
-  question_sha256: string;
-  operation_id: string;
-  thread_id: string;
-  turn_id: string;
-  interaction_id: string;
-  worker_command_id?: string;
-  state: AnswerDeliveryState;
-  created_at: string;
-  updated_at: string;
-  diagnostic?: string;
-};
+export type AnswerDeliveryRecord = z.infer<typeof AgentRunnerAnswerDeliverySchema>;
 
 type AnswerDeliveryIntentInput = Omit<AnswerDeliveryRecord, "schema_version" | "state" | "created_at" | "updated_at" | "worker_command_id"> & {
   created_at?: string;
@@ -37,7 +19,9 @@ export class AnswerDeliveryStore {
   constructor(private readonly root: string, private readonly now: () => Date = () => new Date()) {}
 
   async read(repoId: string, runId: string): Promise<AnswerDeliveryRecord | undefined> {
-    validateRepoId(repoId);
+    if (!BoundedControlPlaneRepositoryIdSchema.safeParse(repoId).success) {
+      throw invalidDelivery("Invalid answer delivery repository identity.");
+    }
     const raw = await readSafeRunArtifact(this.root, answerDeliveryPath(runId), MAX_ANSWER_DELIVERY_BYTES);
     if (raw === undefined) return undefined;
     let value: unknown;
@@ -53,7 +37,6 @@ export class AnswerDeliveryStore {
 
   /** Create the immutable target intent before any upstream answer call. */
   async createIntent(input: AnswerDeliveryIntentInput): Promise<AnswerDeliveryRecord> {
-    validateRepoId(input.repo_id);
     const timestamp = input.created_at ?? input.updated_at ?? clockDate(this.now, invalidDelivery).toISOString();
     const updatedAt = input.updated_at ?? timestamp;
     if (timestamp !== updatedAt) {
@@ -66,30 +49,25 @@ export class AnswerDeliveryStore {
       created_at: timestamp,
       updated_at: updatedAt
     });
+    assertSize(record);
     await assertSafeRunDirectory(this.root, runDirectory(record.run_id));
     const path = answerDeliveryPath(record.run_id);
-    try {
-      await writeExclusiveJson(`${this.root}/${path}`, record);
-      return record;
-    } catch (error) {
-      if (!isAlreadyExistsError(error)) throw error;
-      const existing = await this.read(record.repo_id, record.run_id);
-      if (existing === undefined) {
-        throw invalidDelivery("Answer delivery intent already exists with unreadable content.");
-      }
-      if (sameTarget(existing, record)) {
-        return existing;
-      }
-      if (
-        existing.state !== "consumed"
-        || record.turn_index !== existing.turn_index + 1
-        || record.operation_id !== existing.operation_id
-      ) {
-        throw invalidDelivery("Answer delivery intent already exists for a different interaction.");
-      }
-      await writeSafeRunJson(this.root, path, record);
-      return record;
+    if (await createExclusiveRunJson(this.root, path, record)) return record;
+
+    const existing = await this.read(record.repo_id, record.run_id);
+    if (existing === undefined) {
+      throw invalidDelivery("Answer delivery intent already exists with unreadable content.");
     }
+    if (sameTarget(existing, record)) return existing;
+    if (
+      existing.state !== "consumed"
+      || record.turn_index !== existing.turn_index + 1
+      || record.operation_id !== existing.operation_id
+    ) {
+      throw invalidDelivery("Answer delivery intent already exists for a different interaction.");
+    }
+    await writeSafeRunJson(this.root, path, record);
+    return record;
   }
 
   /** A queue receipt identifies what to poll after restart, not proof of delivery. */
@@ -116,9 +94,6 @@ export class AnswerDeliveryStore {
     const current = await this.require(repoId, runId);
     if (current.state === "consumed") return current;
     if (current.state === "uncertain") return current;
-    if (diagnostic.length < 1 || diagnostic.length > 500 || /[\0\r\n]/.test(diagnostic)) {
-      throw invalidDelivery("Answer delivery diagnostic is invalid.");
-    }
     return this.write({
       ...current,
       state: "uncertain",
@@ -126,7 +101,7 @@ export class AnswerDeliveryStore {
     });
   }
 
-  private async transition(repoId: string, runId: string, nextState: Exclude<AnswerDeliveryState, "intent" | "uncertain">): Promise<AnswerDeliveryRecord> {
+  private async transition(repoId: string, runId: string, nextState: "acknowledged" | "consumed"): Promise<AnswerDeliveryRecord> {
     const current = await this.require(repoId, runId);
     if (current.state === nextState || current.state === "consumed" && nextState === "acknowledged") return current;
     if (current.state === "uncertain") return current;
@@ -156,10 +131,7 @@ export class AnswerDeliveryStore {
       ...record,
       updated_at: nextTimestamp(record.updated_at, clockDate(this.now, invalidDelivery))
     });
-    const serialized = `${JSON.stringify(next, null, 2)}\n`;
-    if (Buffer.byteLength(serialized, "utf8") > MAX_ANSWER_DELIVERY_BYTES) {
-      throw invalidDelivery("Answer delivery artifact exceeds its size limit.");
-    }
+    assertSize(next);
     await writeSafeRunJson(this.root, answerDeliveryPath(next.run_id), next);
     return next;
   }
@@ -170,33 +142,15 @@ function answerDeliveryPath(runId: string): string {
 }
 
 function parseRecord(value: unknown): AnswerDeliveryRecord {
-  if (!isRecord(value)
-    || value.schema_version !== 1
-    || typeof value.repo_id !== "string"
-    || typeof value.run_id !== "string"
-    || typeof value.turn_index !== "number"
-    || !Number.isInteger(value.turn_index)
-    || value.turn_index < 1
-    || value.turn_index > 32
-    || typeof value.question_sha256 !== "string"
-    || !/^[a-f0-9]{64}$/.test(value.question_sha256)
-    || !isControlPlaneId(value.operation_id)
-    || !isControlPlaneId(value.thread_id)
-    || !isControlPlaneId(value.turn_id)
-    || !isControlPlaneId(value.interaction_id)
-    || value.worker_command_id !== undefined && !isControlPlaneId(value.worker_command_id)
-    || !isAnswerDeliveryState(value.state)
-    || !isTimestamp(value.created_at)
-    || !isTimestamp(value.updated_at)
-    || Date.parse(value.updated_at) < Date.parse(value.created_at)
-    || value.diagnostic !== undefined
-      && (typeof value.diagnostic !== "string" || value.diagnostic.length < 1 || value.diagnostic.length > 500 || /[\0\r\n]/.test(value.diagnostic))
-    || Object.keys(value).some((key) => ![
-      "schema_version", "repo_id", "run_id", "turn_index", "question_sha256", "operation_id", "thread_id", "turn_id", "interaction_id", "worker_command_id", "state", "created_at", "updated_at", "diagnostic"
-    ].includes(key))) {
-    throw invalidDelivery("Answer delivery artifact is malformed.");
+  const parsed = AgentRunnerAnswerDeliverySchema.safeParse(value);
+  if (!parsed.success) throw invalidDelivery("Answer delivery artifact is malformed.");
+  return parsed.data;
+}
+
+function assertSize(record: AnswerDeliveryRecord): void {
+  if (Buffer.byteLength(JSON.stringify(record, null, 2)) + 1 > MAX_ANSWER_DELIVERY_BYTES) {
+    throw invalidDelivery("Answer delivery artifact exceeds its size limit.");
   }
-  return value as unknown as AnswerDeliveryRecord;
 }
 
 function assertRecordIdentity(record: AnswerDeliveryRecord, repoId: string, runId: string): void {
@@ -214,24 +168,6 @@ function sameTarget(left: AnswerDeliveryRecord, right: AnswerDeliveryRecord): bo
     && left.thread_id === right.thread_id
     && left.turn_id === right.turn_id
     && left.interaction_id === right.interaction_id;
-}
-
-function validateRepoId(repoId: string): void {
-  if (typeof repoId !== "string" || repoId.length < 1 || repoId.length > 200 || /[\0\r\n]/.test(repoId)) {
-    throw invalidDelivery("Invalid answer delivery repository identity.");
-  }
-}
-
-function isControlPlaneId(value: unknown): value is string {
-  return typeof value === "string" && value.length >= 1 && value.length <= 1_024 && !/[\0\r\n]/.test(value);
-}
-
-function isAnswerDeliveryState(value: unknown): value is AnswerDeliveryState {
-  return typeof value === "string" && (ANSWER_DELIVERY_STATES as readonly string[]).includes(value);
-}
-
-function isTimestamp(value: unknown): value is string {
-  return typeof value === "string" && value.length <= 64 && !Number.isNaN(Date.parse(value));
 }
 
 function invalidDelivery(message: string): RepoReaderError {

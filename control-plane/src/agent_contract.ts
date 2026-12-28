@@ -250,6 +250,7 @@ const TOOL_CONTRACT = {
   },
   codex_repair_issue: {
     role: "diagnostics",
+    passiveRead: false,
     description: "Run an allowlisted repair action with dry-run first by default. Use this only when diagnostics or agentGuidance recommends a specific action. Stop when loopGuard.allowed is false.",
     nextTools: ["codex_get_operation_status", "codex_get_workflow_status", "codex_collect_diagnostics"],
     idempotency: "recommended",
@@ -267,7 +268,7 @@ export function tool_metadata(name: ToolName) {
     nextTools: [...meta.nextTools],
     avoidWhen: [...(meta.avoidWhen ?? [])],
     idempotency: meta.idempotency ?? "not_applicable",
-    passiveRead: meta.passiveRead ?? ["read_only", "poll_status", "diagnostics"].includes(meta.role),
+    passiveRead: meta.passiveRead ?? false,
     mayStartTurn: meta.mayStartTurn ?? false,
   };
 }

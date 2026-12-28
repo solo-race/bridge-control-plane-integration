@@ -133,9 +133,9 @@ describe("configuration", () => {
       default_model: "configured", default_summary: "detailed", default_effort: "low",
       default_sandbox_policy: { type: "dangerFullAccess" }, default_approval_policy: "never",
       inherit_permissions: true, bound_projects: { other: home },
-      deepseek_summary_enabled: true, deepseek_summary_required: true, deepseek_temperature: 0,
+      deepseek_summary_enabled: true, deepseek_temperature: 0,
       hook_history_max_text_chars: 0, deepseek_max_summary_tokens: 800, max_image_input_items: 1,
-      max_active_turns_per_project: 7, start_app_server_for_read_tools: true,
+      max_active_turns_per_project: 7,
     });
     const env = {
       CODEX_ALLOWED_ROOTS: "one; ;two;", CODEX_MCP_DEFAULT_MODEL: "override", CODEX_MCP_DEFAULT_APPROVAL_POLICY: "untrusted",
@@ -151,10 +151,10 @@ describe("configuration", () => {
       projects_root: join(home, "public"), allowed_roots: ["one", "two"], default_model: "override",
       default_summary: "detailed", default_effort: "low", default_sandbox_policy: { type: "workspaceWrite" },
       default_approval_policy: "untrusted", inherit_permissions: false, bound_projects: null,
-      deepseek_summary_enabled: false, deepseek_summary_required: true, deepseek_temperature: 0,
+      deepseek_summary_enabled: false, deepseek_temperature: 0,
       deepseek_max_summary_tokens: 2000, hook_history_enabled: false, hook_history_max_text_chars: 20_000,
       max_image_input_items: 6, max_active_turns_per_project: 7, max_active_turns_global: 4, default_tail_max_messages: 12,
-      rolling_summary_enabled: true, start_app_server_for_read_tools: true, execution_mode: "worker",
+      rolling_summary_enabled: true, execution_mode: "worker",
       stalled_turn_action: "interrupt", turn_stall_timeout_seconds: 900, pi_binary_path: join(home, "pi"),
     });
     vi.stubEnv("CODEX_MCP_PERMISSION_MODE", "inherit");

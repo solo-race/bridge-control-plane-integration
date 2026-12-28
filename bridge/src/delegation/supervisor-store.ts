@@ -10,7 +10,7 @@ import {
   type AgentRunnerSupervisorState
 } from "./artifact-contracts.js";
 import { atomicWriteJson, hasFsErrorCode } from "../runtime/fs-helpers.js";
-import { removeClaimedMarker } from "./marker.js";
+import { recoverStaleMarker, removeClaimedMarker } from "./marker.js";
 import { assertSafeRunDirectory, createExclusiveRunJson, readSafeRunArtifact, resolveRunsDirectory } from "./safe-artifact.js";
 import { RepoReaderError } from "../runtime/errors.js";
 
@@ -61,37 +61,11 @@ const SupervisorMutexSchema = z.object({
 
 type SupervisorMutex = z.infer<typeof SupervisorMutexSchema>;
 
-/**
- * Publisher-less write input. `publisher_id` and `upstream_status` stay
- * optional, so historical callers (tests and other tools) keep working
- * unchanged while an owning daemon publishes the full evidence.
- */
-type SupervisorWriteInput = Omit<
-  AgentRunnerSupervisorState,
-  "revision" | "updated_at" | "schema_version" | "publisher_id" | "upstream_status" | "blocked_run_ids"
-> & {
-  revision?: number;
-  updated_at?: string;
-  publisher_id?: string;
-  upstream_status?: AgentRunnerSupervisorState["upstream_status"];
-  /**
-   * Optional so every historical caller keeps working; an omitted value parses
-   * to the schema default, exactly like an artifact written before the field
-   * existed.
-   */
-  blocked_run_ids?: AgentRunnerSupervisorState["blocked_run_ids"];
-};
-
-/** Owning-writer input: the publisher identity is required, everything else is `SupervisorWriteInput`. */
+/** Publication preserves the record's admission block and advances its revision. */
 export type SupervisorPublishInput = Omit<
   AgentRunnerSupervisorState,
-  "revision" | "updated_at" | "schema_version" | "publisher_id" | "blocked_run_ids"
-> & {
-  publisher_id: string;
-  revision?: number;
-  updated_at?: string;
-  blocked_run_ids?: AgentRunnerSupervisorState["blocked_run_ids"];
-};
+  "revision" | "schema_version" | "publisher_id" | "blocked_run_ids"
+> & { publisher_id: string };
 
 /** Bounded publisher evidence: who owns the artifact and whether they are still live. */
 type SupervisorPublisher = {
@@ -129,13 +103,8 @@ type SupervisorAdmissionBlockClear = {
  * in per-run `RunnerLockStore` leases, which serialize execution of individual
  * runs and say nothing about which daemon may publish repository-level state.
  *
- * `write` stays the publisher-less path for callers that do not own a
- * repository (tests and other tools): it is deliberately unguarded against a
- * foreign owner - an operator-level repair must never be blocked by a durable
- * ownership claim, and any `publisher_id` it carries is recorded verbatim.
- * `publish` is the owning path and refuses to overwrite a live foreign
- * publisher. Both serialize through one internal write, so there is exactly one
- * writer implementation and one revision sequence.
+ * `publish` refuses to overwrite a live foreign publisher. Operators clear
+ * individual admission blocks without claiming ownership.
  *
  * Every write runs inside a cross-process acquisition mutex, so the ownership
  * decision (read the record, then replace it) is a real compare-and-set: two
@@ -158,11 +127,6 @@ export class DelegationSupervisorStore {
     }
   }
 
-  /** Publish state without claiming repository ownership. */
-  write(input: SupervisorWriteInput): Promise<AgentRunnerSupervisorState> {
-    return this.enqueue(() => this.writeNow(input, undefined));
-  }
-
   /**
    * Publish state as the owning writer. A foreign record owns the repository
    * only while it is genuinely live: a fresh heartbeat, no declared exit, and -
@@ -170,7 +134,7 @@ export class DelegationSupervisorStore {
    * record names no process, so its heartbeat is the only evidence it can offer.
    */
   publish(input: SupervisorPublishInput): Promise<AgentRunnerSupervisorState> {
-    return this.enqueue(() => this.writeNow(input, input.publisher_id));
+    return this.enqueue(() => this.publishNow(input));
   }
 
   /** Read-only publisher evidence plus the durable admission block it carries. */
@@ -209,7 +173,8 @@ export class DelegationSupervisorStore {
    * and it is idempotent: a run that is not blocked leaves the record alone.
    */
   async clearAdmissionBlock(runId: string): Promise<SupervisorAdmissionBlockClear> {
-    return this.enqueue(() => this.clearAdmissionBlockNow(runId));
+    const { state, changed } = await this.enqueue(() => this.mutateAdmissionBlock(runId, "clear"));
+    return { state, cleared: changed };
   }
 
   /**
@@ -224,43 +189,27 @@ export class DelegationSupervisorStore {
    * closed instead of dropping an older one.
    */
   async addAdmissionBlock(runId: string): Promise<AgentRunnerSupervisorState | undefined> {
-    return this.enqueue(() => this.addAdmissionBlockNow(runId));
+    return (await this.enqueue(() => this.mutateAdmissionBlock(runId, "add"))).state;
   }
 
-  private async addAdmissionBlockNow(runId: string): Promise<AgentRunnerSupervisorState | undefined> {
-    const held = await this.acquireMutex(undefined, MUTEX_WRITE_WAIT_BUDGET_MS);
+  private async mutateAdmissionBlock(runId: string, action: "add" | "clear") {
+    const adding = action === "add";
+    const held = await this.acquireMutex(undefined, adding ? MUTEX_WRITE_WAIT_BUDGET_MS : MUTEX_RECONCILE_WAIT_BUDGET_MS);
     try {
       const current = await this.read();
-      if (current === undefined || current.blocked_run_ids.includes(runId)) return current;
-      if (current.blocked_run_ids.length >= MAX_BLOCKED_ADMISSION_RUNS) throw admissionBlockFullError();
-      const state = AgentRunnerSupervisorStateSchema.parse({
-        ...current,
-        blocked_run_ids: [...current.blocked_run_ids, runId],
-        revision: current.revision + 1,
-        updated_at: new Date().toISOString()
-      });
-      await this.writeState(state);
-      return state;
-    } finally {
-      await this.releaseMutex(held);
-    }
-  }
-
-  private async clearAdmissionBlockNow(runId: string): Promise<SupervisorAdmissionBlockClear> {
-    const held = await this.acquireMutex(undefined, MUTEX_RECONCILE_WAIT_BUDGET_MS);
-    try {
-      const current = await this.read();
-      if (current === undefined || !current.blocked_run_ids.includes(runId)) {
-        return { state: current, cleared: false };
+      if (current === undefined || current.blocked_run_ids.includes(runId) === adding) {
+        return { state: current, changed: false };
       }
+      const ids = current.blocked_run_ids;
+      if (adding && ids.length >= MAX_BLOCKED_ADMISSION_RUNS) throw admissionBlockFullError();
       const state = AgentRunnerSupervisorStateSchema.parse({
         ...current,
-        blocked_run_ids: current.blocked_run_ids.filter((id) => id !== runId),
+        blocked_run_ids: adding ? [...ids, runId] : ids.filter((id) => id !== runId),
         revision: current.revision + 1,
         updated_at: new Date().toISOString()
       });
       await this.writeState(state);
-      return { state, cleared: true };
+      return { state, changed: true };
     } finally {
       await this.releaseMutex(held);
     }
@@ -277,28 +226,17 @@ export class DelegationSupervisorStore {
    * acquisition mutex, so two daemons racing for first ownership cannot both
    * observe an absent record and both write themselves in.
    */
-  private async writeNow(
-    input: SupervisorWriteInput,
-    publisherId: string | undefined
-  ): Promise<AgentRunnerSupervisorState> {
-    const held = await this.acquireMutex(publisherId, MUTEX_WRITE_WAIT_BUDGET_MS);
+  private async publishNow(input: SupervisorPublishInput): Promise<AgentRunnerSupervisorState> {
+    const held = await this.acquireMutex(input.publisher_id, MUTEX_WRITE_WAIT_BUDGET_MS);
     try {
       const current = await this.read();
-      // Only an owning write claims ownership; a publisher-less write never does.
-      if (publisherId !== undefined && current !== undefined && isForeignPublisherLive(current, publisherId, Date.now())) {
+      if (current !== undefined && isForeignPublisherLive(current, input.publisher_id, Date.now())) {
         throw publisherActiveError();
       }
-      const now = input.updated_at ?? new Date().toISOString();
       const state = AgentRunnerSupervisorStateSchema.parse({
-        schema_version: 1,
         ...input,
-        // An omitted block preserves the record's own: the block is evidence
-        // about a possibly live upstream operation, so no publication and no
-        // legacy writer may drop it by accident. Only an explicit value - an
-        // operator reconciliation - can change it.
-        blocked_run_ids: input.blocked_run_ids ?? current?.blocked_run_ids ?? [],
-        revision: input.revision ?? (current?.revision ?? 0) + 1,
-        updated_at: now
+        blocked_run_ids: current?.blocked_run_ids ?? [],
+        revision: (current?.revision ?? 0) + 1
       });
       await this.writeState(state);
       return state;
@@ -351,12 +289,9 @@ export class DelegationSupervisorStore {
       if (attempt > 0 && Date.now() >= deadline) throw mutexContendedError();
       if (await this.createMutex(record)) return record;
 
-      const observed = await this.readMutexFile(SUPERVISOR_MUTEX_RELATIVE_PATH);
-      if (observed && isStaleMutex(observed)) {
-        await removeClaimedMarker(this.root, SUPERVISOR_MUTEX_RELATIVE_PATH, observed,
-          (path) => this.readMutexFile(path), isStaleMutex);
-        continue;
-      }
+      const holder = await recoverStaleMarker(this.root, SUPERVISOR_MUTEX_RELATIVE_PATH,
+        (path) => this.readMutexFile(path), isStaleMutex);
+      if (holder === "recovered" || holder === "changed") continue;
       await delay(Math.min(retryDelayMs, Math.max(0, deadline - Date.now())));
       retryDelayMs = Math.min(retryDelayMs * 2, MUTEX_RETRY_DELAY_MAX_MS);
     }

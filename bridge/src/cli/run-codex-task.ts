@@ -1,24 +1,18 @@
 #!/usr/bin/env node
 
 import { isAbsolute, resolve } from "node:path";
-import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
 import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
 import { resolveRunnerStartup } from "../runner/runner-config.js";
 import { runSingleDelegation } from "../runner/single-run-entrypoint.js";
 import { isDirectCliEntry } from "./entrypoint.js";
+import { CliUsageError, parseRunOptions, requiredValue, runIdentity, type RunCodexCliIo } from "./run-options.js";
 
 const MAX_CALL_TIMEOUT_MS = 300_000;
 const USAGE = "Usage: run-codex-task --repo <repo_id> --run <run_id> --control-plane <absolute-path> --config <path> [--call-timeout-ms <1..300000>]";
 
-type RunCodexTaskCliIo = {
-  cwd?: string;
-  stdout?: (line: string) => void;
-  stderr?: (line: string) => void;
-};
-
 export async function runCodexTaskCli(
   argv: string[],
-  io: RunCodexTaskCliIo = {}
+  io: RunCodexCliIo = {}
 ): Promise<number> {
   const stdout = io.stdout ?? ((line: string) => process.stdout.write(`${line}\n`));
   const stderr = io.stderr ?? ((line: string) => process.stderr.write(`${line}\n`));
@@ -61,50 +55,8 @@ export async function runCodexTaskCli(
 }
 
 function parseArguments(argv: string[], cwd: string) {
-  const values = new Map<string, string>();
-  const valueOptions = new Set(["--repo", "--run", "--control-plane", "--config", "--call-timeout-ms"]);
-
-  for (let index = 0; index < argv.length; index += 1) {
-    const argument = argv[index]!;
-    if (!argument.startsWith("--")) {
-      throw new CliUsageError(`Unexpected positional argument: ${argument}`);
-    }
-
-    const separator = argument.indexOf("=");
-    const name = separator < 0 ? argument : argument.slice(0, separator);
-    if (!valueOptions.has(name)) {
-      throw new CliUsageError(`Unknown option: ${name}`);
-    }
-    if (values.has(name)) {
-      throw new CliUsageError(`Duplicate option: ${name}`);
-    }
-
-    let value: string;
-    if (separator >= 0) {
-      value = argument.slice(separator + 1);
-    } else {
-      const next = argv[index + 1];
-      if (next === undefined || next.startsWith("-")) {
-        throw new CliUsageError(`Missing value for ${name}.`);
-      }
-      value = next;
-      index += 1;
-    }
-    if (!value || /[\0\r\n]/.test(value)) {
-      throw new CliUsageError(`Invalid value for ${name}.`);
-    }
-    values.set(name, value);
-  }
-
-  const repoId = requiredValue(values, "--repo");
-  if (repoId.length > 200) {
-    throw new CliUsageError("Invalid value for --repo.");
-  }
-
-  const runId = requiredValue(values, "--run");
-  if (!AgentRunnerRunIdSchema.safeParse(runId).success) {
-    throw new CliUsageError("Invalid value for --run.");
-  }
+  const { values } = parseRunOptions(argv, { valueOptions: ["--control-plane", "--call-timeout-ms"] });
+  const { repoId, runId } = runIdentity(values);
 
   const executablePath = values.get("--control-plane");
   if (executablePath !== undefined && !isAbsolute(executablePath)) {
@@ -124,14 +76,6 @@ function parseArguments(argv: string[], cwd: string) {
   };
 }
 
-function requiredValue(values: Map<string, string>, name: string): string {
-  const value = values.get(name);
-  if (value === undefined) {
-    throw new CliUsageError(`Missing required option: ${name}.`);
-  }
-  return value;
-}
-
 function parseCallTimeout(value: string): number {
   if (!/^\d+$/.test(value)) {
     throw new CliUsageError("Invalid value for --call-timeout-ms; use an integer from 1 to 300000.");
@@ -142,8 +86,6 @@ function parseCallTimeout(value: string): number {
   }
   return parsed;
 }
-
-class CliUsageError extends Error {}
 
 if (isDirectCliEntry(import.meta.url, process.argv[1])) {
   const code = await runCodexTaskCli(process.argv.slice(2));

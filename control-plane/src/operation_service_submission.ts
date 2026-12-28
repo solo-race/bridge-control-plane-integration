@@ -328,7 +328,7 @@ export function submit_task(ctx: ToolService, input: Payload): Payload {
       workflow_id, cwd, title: optional_string(args.title), request_json: canonical_json(request, true),
       result_json: null, last_error: null, attempt_count: 0, max_attempts: is_pi ? 1 : 3,
       created_at: now, updated_at: now, started_at: null, completed_at: null, app_server_generation: null,
-      submitter_config_fingerprint: ctx.config_fingerprint, worker_config_summary_json: ctx.config_summary_json,
+      submitter_config_fingerprint: ctx.config_fingerprint,
     });
     const operation = created ? storage.get_operation(operation_id) : storage.get_operation_by_client_request_id(client_request_id);
     if (!operation) throw send_failed("Failed to create Codex operation.");

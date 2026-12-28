@@ -10,22 +10,19 @@ import type {
 } from "../contracts/git-operations.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
+import { isDependencyPath, isGeneratedPath } from "./file-classifier.js";
+import { isHardSecretPath, isPublicEnvTemplatePath } from "./ignore-engine.js";
 import { CleanupService } from "./cleanup-service.js";
-import { validateRepoPath } from "./path-sandbox.js";
+import { assertRealPathWithinRoot, PathSandbox, validateRepoPath } from "./path-sandbox.js";
 import { OperationsPolicy } from "./operations-policy.js";
-import { SecretScanner } from "./secret-scanner.js";
+import { hasSecretValue } from "../policies/secret-patterns.js";
 import { DelegationGateService } from "./delegation-gate-service.js";
 import { IntegrationReviewService } from "./integration-review-service.js";
-import { PathSandbox } from "./path-sandbox.js";
 import { runGitBounded } from "./git-exec.js";
 import {
   assertExistingParentWithinRoot,
   assertNoDuplicateDeletionPaths,
-  assertRealPathWithinRoot,
   gitOperationEnv,
-  isAllowedEnvTemplatePath,
-  isGeneratedOrDependencyPath,
-  isHardSecretPath,
   samePathSet
 } from "./git-operation-safety.js";
 
@@ -65,8 +62,6 @@ type RecoverInput = {
 };
 
 export class GitOperationsService {
-  private readonly secretScanner = new SecretScanner();
-
   constructor(
     private readonly root: string,
     private readonly policy: OperationsPolicy,
@@ -385,7 +380,7 @@ export class GitOperationsService {
     const normalized = await this.validateExplicitPaths(paths, { scanEnvTemplateContent: false });
     const discarded: Array<{ path: string; type: "file" | "directory" }> = [];
     for (const path of normalized) {
-      if (isGeneratedOrDependencyPath(path)) {
+      if (isGeneratedPath(path) || isDependencyPath(path)) {
         throw new RepoReaderError("DISCARD_PATH_NOT_ALLOWED", `Discard path is generated, cached, or dependency-owned: ${path}`);
       }
       const tracked = (await this.git(["ls-files", "--", path])).trim();
@@ -415,19 +410,19 @@ export class GitOperationsService {
     if (normalized === ".git" || normalized.startsWith(".git/")) {
       throw new RepoReaderError("GIT_OPERATION_UNSAFE_PATHSPEC", `Git internals cannot be staged: ${path}`);
     }
-    if (isHardSecretPath(normalized) && !isAllowedEnvTemplatePath(normalized)) {
+    if (isHardSecretPath(normalized)) {
       throw new RepoReaderError("SECRET_CANDIDATE_BLOCKED", `Secret candidate blocked: ${normalized}`);
     }
     return normalized;
   }
 
   private async assertSafeEnvTemplateContent(repoPath: string): Promise<void> {
-    if (!isAllowedEnvTemplatePath(repoPath)) {
+    if (!isPublicEnvTemplatePath(repoPath)) {
       return;
     }
 
     const content = await readFile(join(this.root, repoPath), "utf8");
-    if (this.secretScanner.hasSecretValue(content)) {
+    if (hasSecretValue(content)) {
       throw new RepoReaderError("SECRET_CANDIDATE_BLOCKED", `Secret content blocked: ${repoPath}`);
     }
   }

@@ -30,9 +30,6 @@ export class OperationService extends OperationStatus {
   readonly writes = new OperationWrites(this.ctx);
 
   codex_submit_task(args: Payload): Payload { return submit_task(this.ctx, args); }
-  codex_send_message(args: Payload): Promise<Payload> { return this.writes.codex_send_message(args); }
-  codex_start_chat(args: Payload): Promise<Payload> { return this.writes.codex_start_chat(args); }
-  codex_execute_plan(args: Payload): Promise<Payload> { return this.writes.codex_execute_plan(args); }
 
   ensure_operation_scheduling(operation: Payload, {
     agent_id = null, priority = "normal", estimated_cost_class = "normal", resource_keys = [], queued_reason = null,
@@ -85,15 +82,10 @@ export class OperationService extends OperationStatus {
   }
 
   private fail_if_exhausted(operation_id: string): void {
-    const { storage } = this.ctx;
-    storage.transaction(() => {
-      // A competing worker may already be executing the final attempt.
-      const current = storage.get_operation(operation_id);
-      const now = now_iso();
-      if (!current || this.operation_config_mismatch(current) || (current.lease_owner && current.lease_expires_at > now)) return;
-      storage.mark_operation_failed_if_attempts_exhausted(operation_id, {
-        updated_at: now, message: "Operation exhausted max attempts before acquiring a worker lease.",
-      });
+    const { storage, config_fingerprint, allow_cross_config_recovery } = this.ctx;
+    storage.mark_operation_failed_if_attempts_exhausted(operation_id, {
+      updated_at: now_iso(), message: "Operation exhausted max attempts before acquiring a worker lease.",
+      worker_config_fingerprint: config_fingerprint, allow_cross_config_recovery,
     });
   }
 
@@ -130,7 +122,7 @@ export class OperationService extends OperationStatus {
       }
     }, OPERATION_HEARTBEAT_SECONDS * 1000);
     try {
-      if (!OPERATION_STARTABLE_STATUSES.has(operation.status) || (is_pi && !this.ctx.pi_runner)) return;
+      if (is_pi && !this.ctx.pi_runner) return;
       if (!is_pi && has_turn_receipt(operation)) {
         this.transition(operation_id, "running", { next_attempt_at: null });
         return;
@@ -170,7 +162,7 @@ export class OperationService extends OperationStatus {
         try {
           await this.run_codex_operation(operation, payload, signal);
         } catch (error) {
-          storage.transaction(() => this.handle_codex_error(storage.get_operation(operation_id) || operation, error, signal.aborted));
+          storage.transaction(() => this.handle_codex_error(storage.get_operation(operation_id)!, error, signal.aborted));
         }
       }
     } finally {
@@ -188,11 +180,13 @@ export class OperationService extends OperationStatus {
     const latest = storage.get_operation(operation_id);
     if (!latest || latest.lease_owner !== worker_id) return;
     const { status } = latest;
+    if (OPERATION_TERMINAL_STATUSES.has(status)) {
+      storage.release_terminal_claim(operation_id, status, now_iso(), worker_id);
+      return;
+    }
     if (!retainLocks.has(status)) storage.release_resource_locks_for_operation(operation_id);
     let queue_status = "running", queued_reason = null;
-    if (OPERATION_TERMINAL_STATUSES.has(status)) {
-      queue_status = status;
-    } else if (OPERATION_STARTABLE_STATUSES.has(status)) {
+    if (OPERATION_STARTABLE_STATUSES.has(status)) {
       queue_status = "queued";
       queued_reason = latest.last_error ? "retry_after_worker_error" : "waiting_for_worker";
     }
@@ -246,9 +240,9 @@ export class OperationService extends OperationStatus {
       return;
     } else {
       if (!this.transition(operation_id, "starting_thread")) return;
-      if (kind === "start_chat") result = await this.codex_start_chat(args);
-      else if (kind === "send_message") result = await this.codex_send_message(args);
-      else if (kind === "execute_plan") result = await this.codex_execute_plan(args);
+      if (kind === "start_chat") result = await this.writes.codex_start_chat(args);
+      else if (kind === "send_message") result = await this.writes.codex_send_message(args);
+      else if (kind === "execute_plan") result = await this.writes.codex_execute_plan(args);
       else throw invalid_argument("Unsupported operation_type", { operation_type: kind });
     }
     this.record_accepted(operation, kind, payload, result);
@@ -364,8 +358,7 @@ export class OperationService extends OperationStatus {
             ? execution_json(row, { kind: "progress", method: "agent_settled" }, state.settledAt) : row.execution_json,
           completed_at, ...report,
         }, row.lease_owner);
-        storage.update_operation_scheduling(operation_id, { queue_status: status, queued_reason: null, updated_at: completed_at });
-        storage.release_resource_locks_for_operation(operation_id);
+        storage.release_terminal_claim(operation_id, status, completed_at);
       });
     };
     let result;

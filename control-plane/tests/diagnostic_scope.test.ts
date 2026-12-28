@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { future_iso, now_iso, type Payload } from "../src/common.js";
 import { path_key } from "../src/config.js";
 import { service_fixture } from "./service_fixture.js";
+import { interaction_events } from "./storage_fixture.js";
 
 afterEach(() => vi.unstubAllEnvs());
 
@@ -224,7 +225,7 @@ it("keeps prompt and interaction maintenance inside the active grants, including
   expect(await service.call("codex_repair_issue", { action: "expire_stale_pending_interactions", dry_run: false }))
     .toMatchObject({ result: { expiredInteractions: 1 } });
   expect(storage.get_pending_interaction("allowed-int")?.status).toBe("expired");
-  expect(storage.list_pending_interaction_events("allowed-int")).toMatchObject([{ event_type: "expired" }]);
+  expect(interaction_events(storage, "allowed-int")).toMatchObject([{ event_type: "expired" }]);
   expect(storage.get_pending_interaction("private-receipt-int")?.status).toBe("pending");
   expect(JSON.stringify(storage.all("SELECT * FROM repair_runs"))).not.toContain("private-receipt");
 });

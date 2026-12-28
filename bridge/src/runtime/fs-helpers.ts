@@ -24,11 +24,6 @@ export async function atomicWriteFile(path: string, content: Buffer | string, ex
   }
 }
 
-export async function writeExclusiveJson(path: string, value: unknown): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", flag: "wx" });
-}
-
 export function isNotFoundError(error: unknown): boolean {
   return hasFsErrorCode(error, "ENOENT");
 }

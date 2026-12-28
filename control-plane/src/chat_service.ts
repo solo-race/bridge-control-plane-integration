@@ -13,14 +13,13 @@ import { invalid_argument, project_not_found, thread_not_found, transcript_not_f
 import { HOOK_HISTORY_PREFIX } from "./hook_history.js";
 import { get_logger } from "./logging_utils.js";
 import { type Chat, type Project, TranscriptMessage, TranscriptSummary, TranscriptTurn } from "./models.js";
-import { plan_row_to_tool, stable_mtime_ns } from "./operation_payloads.js";
+import { plans_to_tool, stable_mtime_ns } from "./operation_payloads.js";
 import { interaction_row_to_tool } from "./pending_interactions.js";
 import { SearchIndex, SearchIndexStatus } from "./search.js";
 import type { McpStorage } from "./storage.js";
 import { type ThreadResolver, TRACKED_TURN_HISTORY_PREFIX } from "./thread_resolver.js";
 import { import_transcript_to_tracking } from "./transcript_importer.js";
 import { mtime_iso, type ParseOptions, parse_transcript } from "./transcripts.js";
-import { latest_plan_item } from "./turn_tracker.js";
 
 const LOG = get_logger("tools");
 const ACTIVE = new Set(["running", "waiting_for_approval", "waiting_for_user", "waiting_for_user_input", "failed"]);
@@ -71,7 +70,8 @@ export class ChatService {
     if (!Array.isArray(roots)) throw invalid_argument("roots must be an array");
     const filters = roots.filter(item => String(item || "").trim()).map(item => path_key(String(item)));
     const started = performance.now();
-    const time_budget_seconds = bounded_int(args.time_budget_seconds ?? 5, 1, 60);
+    // A diagnostic threshold, not an interruptible catalog refresh deadline.
+    const time_budget_seconds = 5;
     const skip_refresh = refresh && compact && filters.length > 0 && !include_private_details;
     let cache_hit = false;
     let projects: Project[];
@@ -237,8 +237,7 @@ export class ChatService {
     const [status] = catalog.infer_chat_status(chat);
     const [title, title_meta] = output_title(chat.title || summary.title);
     const project = config.bound_projects === null ? undefined : catalog.require_recorded_project(chat.project_id, chat.project_path);
-    const plans = storage.get_thread_plans(chat.thread_id, 50, project)
-      .map(row => plan_row_to_tool(row, Math.min(response_budget, 50_000)));
+    const { plans, latestPlan } = plans_to_tool(storage.get_thread_plans(chat.thread_id, 50, project), Math.min(response_budget, 50_000));
     const summary_chars = Array.from(String(history.text || "")).length;
     const lower = filter_output_messages(split.lower, { include_operational: !!args.include_tool_calls });
     const [messages, tail_info] = limit_tail(lower, {
@@ -250,7 +249,7 @@ export class ChatService {
       chat_id: chat.chat_id, thread_id: chat.thread_id, project_id: chat.project_id, title, ...title_meta,
       status, history_summary: history, pagination,
       source: source.source + (history.status === "ok" ? "+deepseek_summary" : "+summary_warning"),
-      plans, latestPlan: latest_plan_item(plans), ...tail_info,
+      plans, latestPlan, ...tail_info,
     };
     const truncated_fields = ["title", "messages"];
     if (args.format === "compact") result.messages = messages.map(compact_message);
@@ -398,7 +397,7 @@ export class ChatService {
     truncated_fields: string[]): Payload {
     result.budget = budget_for_result(result, tool_name, history_summary, truncated_fields);
     try { this.ctx.storage.record_budget_audit(tool_name, thread_id, result.budget, now_iso()); }
-    catch { LOG.exception("budget audit failed tool=%s", tool_name); }
+    catch { LOG.error("budget audit failed tool=%s", tool_name); }
     return result;
   }
 }

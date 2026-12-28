@@ -1,4 +1,4 @@
-import { rm, symlink, writeFile } from "node:fs/promises";
+import { rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import type { ProductContract } from "../src/contracts/product-contract.contract.js";
@@ -125,6 +125,15 @@ describe("ProductContractService", () => {
     await rm(join(fixture.root, PRODUCT_CONTRACT_PATH));
     await symlink(target, join(fixture.root, PRODUCT_CONTRACT_PATH));
     await expect(service.load()).resolves.toMatchObject({ status: "invalid", diagnostic: { code: "PRODUCT_CONTRACT_UNSUPPORTED" } });
+  });
+
+  test("checks the real product contract path when docs is a directory alias", async () => {
+    const { root } = await createRepoFixture();
+    await writeContract(root, validContract());
+    await rename(join(root, "docs"), join(root, "credentials"));
+    await symlink(join(root, "credentials"), join(root, "docs"), "dir");
+    const result = await new ProductContractService(new PathSandbox(root)).load();
+    expect(result).toMatchObject({ status: "invalid", diagnostic: { code: "PRODUCT_CONTRACT_SECRET_BLOCKED" } });
   });
 
   test("rejects unknown selected user or job IDs and exposes explicit governance mode", async () => {

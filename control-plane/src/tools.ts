@@ -2,15 +2,15 @@ import { dirname, join } from "node:path";
 import type { ToolName } from "./agent_contract.js";
 import {
   attempt_scope_from_args, build_guidance_for_error, build_guidance_for_payload,
-  cooldown_after_attempt, guard_key_for, guidance_text, loop_guard_state,
+  cooldown_after_attempt, guard_key_for, guidance_text, loop_guard_state, SCHEMA_VERSION,
 } from "./agent_guidance.js";
 import { AgentSafeRedactor } from "./agent_safe_redactor.js";
 import { ProjectChatCatalog } from "./catalog.js";
 import { ChatService } from "./chat_service.js";
 import { CodexAppServerClient } from "./codex_app_server.js";
-import { canonical_json, isObject, new_id, now_iso, optional_string, type Payload } from "./common.js";
+import { isObject, new_id, now_iso, optional_string, type Payload } from "./common.js";
 import { ServerConfig } from "./config.js";
-import { config_fingerprint, config_fingerprint_summary } from "./diagnostic_payloads.js";
+import { config_fingerprint } from "./diagnostic_payloads.js";
 import { DiagnosticService } from "./diagnostic_service.js";
 import { redact_payload } from "./diagnostics.js";
 import { CodexMcpError, invalid_argument, send_failed } from "./errors.js";
@@ -45,7 +45,6 @@ export class ToolService {
   readonly storage: McpStorage;
   readonly worker_owner = new_id("mcp:" + process.pid + ":");
   readonly config_fingerprint: string;
-  readonly config_summary_json: string;
   readonly allow_cross_config_recovery: boolean;
   readonly startup_recovery: Payload;
   readonly catalog: ProjectChatCatalog;
@@ -68,7 +67,6 @@ export class ToolService {
 
   constructor(readonly config = ServerConfig.load(join(import.meta.dirname, ".."))) {
     this.config_fingerprint = config_fingerprint(config);
-    this.config_summary_json = canonical_json(config_fingerprint_summary(config), true);
     // Standalone emergency recovery must never override a Bridge runner grant.
     this.allow_cross_config_recovery = config.bridge_project_ids === null
       && process.env.CODEX_MCP_ALLOW_CROSS_CONFIG_RECOVERY === "1";
@@ -105,7 +103,7 @@ export class ToolService {
     this.storage.close();
   }
 
-  delegated_compatibility_write_payload(name: string, args: Payload): Payload {
+  private delegated_compatibility_write_payload(name: string, args: Payload): Payload {
     const approve = name === "codex_execute_plan" && optional_string(args.workflow_id) && !args.force;
     const payload = { ...args };
     if (name === "codex_start_chat") payload.operation_type = "start_chat";
@@ -137,7 +135,7 @@ export class ToolService {
       ok: true, commandId, commandType: tool_name, status: "queued", executionMode: this.config.execution_mode,
       nextRecommendedAction: "poll_worker_command", recommendedPollAfterSeconds: 2, pollRecommended: true,
       agentGuidance: {
-        schemaVersion: "agent-guidance/v1", problemState: "wait",
+        schemaVersion: SCHEMA_VERSION, problemState: "wait",
         summary: "Control action was delegated to the central MCP worker.",
         instructions: [{
           kind: "poll", toolName: "codex_get_worker_command_status", arguments: { command_id: commandId },
@@ -214,10 +212,10 @@ export class ToolService {
     codex_search_chats: args => this.chats.codex_search_chats(args),
     codex_get_chat_status: args => this.chats.codex_get_chat_status(args),
     codex_get_chat: args => this.chats.codex_get_chat(args),
-    codex_send_message: args => this.operations.codex_send_message(args),
-    codex_start_chat: args => this.operations.codex_start_chat(args),
+    codex_send_message: args => this.operations.writes.codex_send_message(args),
+    codex_start_chat: args => this.operations.writes.codex_start_chat(args),
     codex_get_turn_status: args => this.operations.codex_get_turn_status(args),
-    codex_execute_plan: args => this.operations.codex_execute_plan(args),
+    codex_execute_plan: args => this.operations.writes.codex_execute_plan(args),
     codex_submit_task: args => this.operations.codex_submit_task(args),
     codex_get_operation_status: args => this.operations.codex_get_operation_status(args),
     codex_start_plan_workflow: args => this.workflows.codex_start_plan_workflow(args),
@@ -269,6 +267,13 @@ export class ToolService {
     try {
       const result = await this.dispatch(name, args ?? {});
       log.info("call done name=%s elapsed_ms=%d", name, Math.trunc(performance.now() - start));
+      // These poll builders also serve internal readers and already normalize
+      // their payload. Review workflows and live goal refreshes can still
+      // contain unprocessed events. Never skip public redaction.
+      if (name === "codex_get_operation_status" || name === "codex_get_turn_status" ||
+          (name === "codex_get_workflow_status" && result.workflowKind !== "code_review" && !args?.refresh_live_goal)) {
+        return this.agent_safe_redactor.redact(result);
+      }
       return this.finalize_public_result(name, result);
     } catch (error) {
       const failure = error instanceof CodexMcpError

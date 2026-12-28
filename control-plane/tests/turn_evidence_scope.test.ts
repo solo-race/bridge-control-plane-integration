@@ -47,7 +47,8 @@ it.each(["stored", "live"])("scopes %s turn and operation evidence before paging
       warnings: [{ text: "ours" }], modelReroutes: [{ reason: "ours" }],
     });
   }
-  if (client) expect((await client.tracker.wait_first_message(turn_id, 1))[0]?.text).toBe("ours");
+  if (client) expect(client.tracker.get_turn_status(turn_id, { ...limits, message_max_chars: 8000 })?.latestMessages)
+    .toMatchObject([{ text: "ours" }]);
 });
 
 it.each(["stored", "live"])("uses the checked %s receipt for message paging and terminal evidence", async source => {

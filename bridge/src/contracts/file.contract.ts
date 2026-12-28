@@ -30,6 +30,7 @@ export const ReadManyInputSchema = RepoInputSchema.extend({
   message: "repo_read_many requires paths or include_globs.",
   path: ["paths"]
 });
+export type ReadManyInput = z.infer<typeof ReadManyInputSchema>;
 
 export const FileSummarySchema = z.object({
   path: z.string(),

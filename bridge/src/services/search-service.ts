@@ -2,9 +2,8 @@ import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { FileClassifier } from "./file-classifier.js";
+import { classifyFile } from "./file-classifier.js";
 import { isExcludedByGlob, isIncludedByGlob } from "./glob-service.js";
-import { IgnoreEngine } from "./ignore-engine.js";
 import { PathSandbox } from "./path-sandbox.js";
 import { encodeTreeCursor, RepoTreeService } from "./repo-tree-service.js";
 
@@ -26,9 +25,6 @@ const ScanCursorSchema = z.object({
 type ScanCursor = z.infer<typeof ScanCursorSchema>;
 
 export class SearchService {
-  private readonly ignoreEngine = new IgnoreEngine();
-  private readonly classifier = new FileClassifier(this.ignoreEngine);
-
   constructor(private readonly sandbox: PathSandbox) {}
 
   async search(options: SearchOptions) {
@@ -66,11 +62,8 @@ export class SearchService {
       if (!isIncludedByGlob(entry.path, options.include_globs) || isExcludedByGlob(entry.path, options.exclude_globs)) {
         continue;
       }
-      if (this.ignoreEngine.isSensitiveCandidate(entry.path)) {
-        continue;
-      }
       const resolved = await this.sandbox.resolve(entry.path);
-      const classification = await this.classifier.classify(entry.path, resolved.absolutePath);
+      const classification = await classifyFile(entry.path, resolved.absolutePath);
       if (classification.is_binary) {
         continue;
       }

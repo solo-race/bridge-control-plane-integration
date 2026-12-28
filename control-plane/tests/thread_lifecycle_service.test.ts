@@ -3,6 +3,7 @@ import { now_iso, type Payload } from "../src/common.js";
 import { COMMAND_APPROVAL_METHOD } from "../src/pending_interactions.js";
 import { TurnTracker } from "../src/turn_tracker.js";
 import { service_fixture } from "./service_fixture.js";
+import { lifecycle_actions } from "./storage_fixture.js";
 
 function fixture(status = "completed") {
   const fixture = service_fixture({ execution_mode: "worker" });
@@ -139,7 +140,7 @@ it("rejects missing, active and pending threads before performing a lifecycle wr
     params: { threadId: "thread", turnId: "turn" }, timeout_seconds: 10,
   });
   expect((await service.call("codex_start_thread_compaction", { thread_id: "thread" })).error.code).toBe("CODEX_BUSY");
-  expect(storage.list_thread_lifecycle_actions()).toEqual([]);
+  expect(lifecycle_actions(storage)).toEqual([]);
 });
 
 it("does not override recorded thread ownership through the lifecycle fallback", async () => {
@@ -149,7 +150,7 @@ it("does not override recorded thread ownership through the lifecycle fallback",
     const response = await service.call("codex_archive_thread", { thread_id, project_id: "other" });
     expect(response.error.code).toBe("CODEX_THREAD_NOT_FOUND");
   }
-  expect(storage.list_thread_lifecycle_actions()).toEqual([]);
+  expect(lifecycle_actions(storage)).toEqual([]);
   expect(service.app_server).toBeNull();
 });
 
@@ -164,7 +165,7 @@ it("archives, unarchives and audits a managed thread with a catalog refresh", as
     });
   }
   expect(refresh.mock.calls.length).toBeGreaterThanOrEqual(2);
-  expect(storage.list_thread_lifecycle_actions().map(row => row.status)).toEqual(["completed", "completed"]);
+  expect(lifecycle_actions(storage).map(row => row.status)).toEqual(["completed", "completed"]);
 });
 
 it("retains the completed archive receipt if optional catalog refresh fails unexpectedly", async () => {
@@ -175,7 +176,7 @@ it("retains the completed archive receipt if optional catalog refresh fails unex
     return { method: "thread/archive" };
   });
   await expect(service.lifecycle.codex_archive_thread({ thread_id: "thread" })).rejects.toThrow("broken projection");
-  expect(storage.list_thread_lifecycle_actions()).toMatchObject([{ status: "completed", thread_id: "thread" }]);
+  expect(lifecycle_actions(storage)).toMatchObject([{ status: "completed", thread_id: "thread" }]);
 });
 
 it("supports operation-only fork threads and masks raw paths in the returned result", async () => {
@@ -195,7 +196,7 @@ it("stores lifecycle failures without retaining credentials", async () => {
   const client = await service.app();
   vi.spyOn(client, "thread_archive").mockRejectedValue(new Error("failure: sk-" + "test-secret-000000"));
   expect((await service.call("codex_archive_thread", { thread_id: "thread" })).error.code).toBe("CODEX_SEND_FAILED");
-  const [row] = storage.list_thread_lifecycle_actions();
+  const [row] = lifecycle_actions(storage);
   expect(row.status).toBe("failed");
   expect(row.last_error).not.toContain("test-secret");
 });

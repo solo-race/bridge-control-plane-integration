@@ -32,6 +32,18 @@ afterEach(async () => {
 });
 
 describe("supervisor admission-block clear under publication contention", () => {
+  test("changes the revision only when the persisted set changes", async () => {
+    const store = new DelegationSupervisorStore(await createRoot());
+    await expect(store.addAdmissionBlock(BLOCKED_RUN_ID)).resolves.toBeUndefined();
+    await expect(store.clearAdmissionBlock(BLOCKED_RUN_ID)).resolves.toEqual({ state: undefined, cleared: false });
+    await store.publish(publishInput());
+    const first = await store.addAdmissionBlock(BLOCKED_RUN_ID);
+    expect(first).toMatchObject({ revision: 2, blocked_run_ids: [BLOCKED_RUN_ID] });
+    await expect(store.addAdmissionBlock(BLOCKED_RUN_ID)).resolves.toEqual(first);
+    await expect(store.clearAdmissionBlock(OTHER_BLOCKED_RUN_ID)).resolves.toEqual({ state: first, cleared: false });
+    await expect(store.read()).resolves.toEqual(first);
+  });
+
   test("clears the operator's target after a publication hold that outlasts a quick retry", async () => {
     const root = await createRoot();
     const mutexPath = join(root, SUPERVISOR_MUTEX_RELATIVE_PATH);
@@ -88,15 +100,15 @@ describe("supervisor admission-block clear under publication contention", () => 
         await expect(clear).resolves.toMatchObject({ cleared: true });
       }
 
-      // Neither write was lost - the two writes above are revisions 2 and 3 on
-      // top of the state write - and the record carries the publication's own
-      // fields AND the operator's cleared block. A publication that had written
+      // Neither write was lost - the two writes above are revisions 4 and 5 on
+      // top of the state and two block writes - and the record carries the
+      // publication AND the operator's cleared block. A publication that had written
       // a stale in-memory block back would have re-added the cleared id; a
       // clear that had written a stale record back would have dropped the
       // publication's fields.
       await expect(publisher.read()).resolves.toMatchObject({
         repo_id: REPO_ID,
-        revision: 3,
+        revision: 5,
         status: "running",
         publisher_id: PUBLISHER,
         blocked_run_ids: [OTHER_BLOCKED_RUN_ID]
@@ -145,10 +157,9 @@ async function createRoot(): Promise<string> {
 
 /** A durable record of this repository with two blocked runs to reconcile. */
 async function writeBlockedState(store: DelegationSupervisorStore): Promise<void> {
-  await store.write({
-    ...publishInput(),
-    blocked_run_ids: [BLOCKED_RUN_ID, OTHER_BLOCKED_RUN_ID]
-  });
+  await store.publish(publishInput());
+  await store.addAdmissionBlock(BLOCKED_RUN_ID);
+  await store.addAdmissionBlock(OTHER_BLOCKED_RUN_ID);
 }
 
 /**

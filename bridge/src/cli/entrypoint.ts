@@ -37,16 +37,7 @@ export function isDirectCliEntry(moduleUrl: string, entryPath?: string): boolean
 
 function canonicalizePath(path: string): string | undefined {
   try {
-    const nativeRealpath = realpathSync.native;
-    if (typeof nativeRealpath === "function") {
-      return nativeRealpath(path);
-    }
-  } catch {
-    // Fall back to the portable implementation below.
-  }
-
-  try {
-    return realpathSync(path);
+    return realpathSync.native(path);
   } catch {
     return undefined;
   }

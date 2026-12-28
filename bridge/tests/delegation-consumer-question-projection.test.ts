@@ -7,7 +7,7 @@ import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-st
 import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
 import { runPaths } from "../src/delegation/run-store.js";
-import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
 import { normalizePendingInteractionProjection } from "../src/runner/question-artifact-projection.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
 import { CancelIntentStore } from "../src/delegation/cancel-intent-store.js";

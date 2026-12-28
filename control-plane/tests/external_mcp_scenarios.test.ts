@@ -37,7 +37,7 @@ function scenario(override?: (tool: string, args: Payload) => Payload | undefine
       if (name === "codex_list_project_chats") result.chats = [{ title: "chat" }];
       if (name === "codex_submit_task") result.operationId = "op-" + args.client_request_id;
       if (name === "codex_get_operation_status") Object.assign(result, { status: "completed", threadId: "thread", turnId: "turn" });
-      if (name === "codex_get_queue_status") result.queueSummary = { activeTurnSlots: [] };
+      if (name === "codex_get_queue_status") result.queueSummary = { activeTurnSlots: 0, queued: 0 };
       return { ok: true, tool: name, result };
     },
   });
@@ -94,10 +94,21 @@ it("runs baseline and read in sequence with compact results, bounded refresh and
 });
 
 it("does not submit a durable matrix against an active queue", async () => {
-  const { run, calls, output } = scenario(name => name === "codex_get_queue_status" ? { queueSummary: { activeTurnSlots: [{}] } } : undefined);
+  const { run, calls, output } = scenario(name => name === "codex_get_queue_status" ? { queueSummary: { activeTurnSlots: 1 } } : undefined);
   await run_durable_matrix_scenario(run);
   expect(calls).toHaveLength(2);
   expect(output[0]).toMatchObject({ ok: false, reason: "active work present", findings: 1 });
+});
+
+it("does not mistake missing or malformed queue evidence for zero active slots", async () => {
+  for (const start of [run_durable_matrix_scenario, run_parallel_stress_scenario]) {
+    for (const result of [{}, { queueSummary: { activeTurnSlots: [{}] } }, { _mcpIsError: true, queueSummary: { activeTurnSlots: 0 } }]) {
+      const { run, calls, output } = scenario(name => name === "codex_get_queue_status" ? result : undefined);
+      await start(run);
+      expect(calls).toHaveLength(2);
+      expect(output[0]).toMatchObject({ ok: false, reason: "unknown active slots", findings: 1 });
+    }
+  }
 });
 
 it("submits scoped durable requests, tracks terminal errors and uses only dry-run repairs", async () => {
@@ -134,7 +145,7 @@ it("applies the stress gate before submission and only cleans up accepted operat
 it("samples five parallel operations with distinct keys and counts global slot overruns", async () => {
   let queues = 0;
   const { run, calls, output } = scenario(name => {
-    if (name === "codex_get_queue_status" && queues++ === 1) return { queueSummary: { activeTurnSlots: 5, queuedOperations: ["queued"] } };
+    if (name === "codex_get_queue_status" && queues++ === 1) return { queueSummary: { activeTurnSlots: 5, queued: 1 } };
   }, { stress_sleep_seconds: 31, stress_sleep_count: 4 });
   const stress = await run_parallel_stress_scenario(run);
   expect(stress.samples).toHaveLength(1);
@@ -185,6 +196,16 @@ it("only approves a ready plan with a schema and aborts before review on approva
   }
 });
 
+it("polls the action returned by direct compaction", async () => {
+  const { run, calls } = scenario(name => {
+    if (name === "codex_start_thread_compaction") return { actionId: "direct" };
+    if (name === "codex_get_thread_compaction_status") return { status: "completed" };
+  });
+  const result = await run_lifecycle_scenario(run);
+  expect(result.compactionStatuses).toEqual([{ status: "completed" }]);
+  expect(calls.at(-2)?.arguments).toEqual({ action_id: "direct", include_events: false });
+});
+
 it("polls delegated lifecycle commands and extracts nested action IDs and errors", async () => {
   const { run, calls, output, report } = scenario((name, args) => {
     if (name === "codex_archive_thread" || name === "codex_unarchive_thread" || name === "codex_start_thread_compaction") {
@@ -193,7 +214,7 @@ it("polls delegated lifecycle commands and extracts nested action IDs and errors
     if (name === "codex_get_worker_command_status") {
       if (args.command_id === "codex_archive_thread") return { status: "failed", lastError: "archive failed" };
       if (args.command_id === "codex_unarchive_thread") return { status: "completed", result: { ok: false, error: "nested" } };
-      return { status: "completed", result: { action_id: "compact" } };
+      return { status: "completed", result: { actionId: "compact" } };
     }
     if (name === "codex_get_thread_compaction_status") return { status: "ambiguous_after_timeout" };
   });

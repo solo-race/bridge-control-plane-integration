@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmod, readFile, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { FileWriter } from "../src/services/file-writer.js";
@@ -61,7 +61,7 @@ describe("FileWriter", () => {
 
     await writer.write({ path, content: "#!/bin/sh\nprintf old\\n\n" });
     expect((await stat(absolute)).mode & 0o777).toBe(0o710);
-    await writer.writeGroupedEdit({ path, edits: [{ type: "replace", find: "printf old", replace: "printf new" }] });
+    await writer.write({ action: "edit", path, edits: [{ type: "replace", find: "printf old", replace: "printf new" }] });
     expect((await stat(absolute)).mode & 0o777).toBe(0o710);
   });
 
@@ -198,6 +198,26 @@ describe("FileWriter", () => {
     await expect(readFile(join(fixture.root, "docs", "guide.md"), "utf8")).resolves.toBe("# Guide\nUpdated docs\n");
   });
 
+  test("single and grouped replacements use literal text, not JavaScript substitution patterns", async () => {
+    const { root } = await createRepoFixture();
+    const writer = createWriter(root, { enabled: true });
+    const path = "docs/guide.md";
+    await writer.write({ path, action: "replace", find: "Guide", replace: "$&" });
+    await writer.write({ path, action: "edit", edits: [{ type: "replace", find: "Searchable", replace: "$$" }] });
+    await expect(readFile(join(root, path), "utf8")).resolves.toBe("# $&\n$$ docs\n");
+  });
+
+  test("overlapping matches are ambiguous and abort the entire grouped edit", async () => {
+    const { root } = await createRepoFixture();
+    const writer = createWriter(root, { enabled: true });
+    const path = "docs/guide.md";
+    await expect(writer.write({ path, action: "edit", edits: [
+      { type: "replace", find: "Guide", replace: "aaaa" },
+      { type: "replace", find: "aaa", replace: "b" }
+    ] })).rejects.toMatchObject({ code: "WRITE_FIND_NOT_UNIQUE" });
+    await expect(readFile(join(root, path), "utf8")).resolves.toBe("# Guide\nSearchable docs\n");
+  });
+
   test("replace requires find", async () => {
     const fixture = await createRepoFixture();
     const writer = createWriter(fixture.root, { enabled: true });
@@ -209,14 +229,14 @@ describe("FileWriter", () => {
     })).rejects.toMatchObject({ code: "WRITE_FIND_REQUIRED" });
   });
 
-  test("replace requires replacement content", async () => {
+  test.each(["Searchable docs", "absent"])("replace requires replacement content before looking up %s", async (find) => {
     const fixture = await createRepoFixture();
     const writer = createWriter(fixture.root, { enabled: true });
 
     await expect(writer.write({
       path: "docs/guide.md",
       action: "replace",
-      find: "Searchable docs"
+      find
     })).rejects.toMatchObject({ code: "WRITE_CONTENT_REQUIRED" });
   });
 
@@ -343,7 +363,8 @@ describe("FileWriter", () => {
     const existingSecret = "OPENAI_API_KEY=sk-existingSecretValue123";
     await writeFile(join(fixture.root, "docs", "guide.md"), `${existingSecret}\nfirst=old\nsecond=old\n`);
 
-    await writer.writeGroupedEdit({
+    await writer.write({
+      action: "edit",
       path: "docs/guide.md",
       edits: [
         { type: "replace", find: "first=old", replace: "first=new" },
@@ -524,6 +545,45 @@ describe("FileWriter", () => {
       path: "docs/outside-dir/escape.md",
       content: "escape\n"
     })).rejects.toMatchObject({ code: "SYMLINK_ESCAPE_REJECTED" });
+  });
+
+  test.each(["secrets", ".git", ".chatgpt/codex-runs/test"])("write globs cannot reach %s through parent aliases", async (target) => {
+    const { root } = await createRepoFixture();
+    const writer = createWriter(root, { enabled: true });
+    const parent = join(root, target);
+    await mkdir(parent, { recursive: true });
+    await symlink(parent, join(root, "docs", "alias"), "dir");
+    await writeFile(join(parent, "existing.txt"), "original");
+    await expect(writer.write({ path: "docs/alias/existing.txt", action: "edit", edits: [
+      { type: "replace", find: "original", replace: "changed" }
+    ] })).rejects.toMatchObject({ code: "SYMLINK_ESCAPE_REJECTED" });
+    await expect(writer.write({ path: "docs/alias/runner.lock.json", content: "{}", create_dirs: true }))
+      .rejects.toMatchObject({ code: "SYMLINK_ESCAPE_REJECTED" });
+    await expect(readFile(join(parent, "existing.txt"), "utf8")).resolves.toBe("original");
+    await expect(stat(join(parent, "runner.lock.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  test("runner artifacts retain their specific rejection even through an alias", async () => {
+    const { root } = await createRepoFixture();
+    const writer = createWriter(root, { enabled: true });
+    const run = join(root, ".chatgpt/codex-runs/test");
+    await mkdir(run, { recursive: true });
+    await symlink(run, join(root, "docs", "alias"), "dir");
+    await writeFile(join(run, "runner.lock.json"), "{}");
+    for (const name of ["runner.lock.json", "runner.status.json"]) {
+      await expect(writer.write({ path: `docs/alias/${name}`, content: "{}" }))
+        .rejects.toMatchObject({ code: "INTERNAL_ARTIFACT_BLOCKED" });
+    }
+  });
+
+  test("broad write globs still stop at nested repositories and submodules", async () => {
+    const { root } = await createRepoFixture();
+    const writer = createWriter(root, { enabled: true, allowed_globs: ["**"] });
+    for (const path of ["vendor/nested/index.ts", "vendor/submodule/new/file.ts"]) {
+      await expect(writer.write({ path, content: "data", create_dirs: true }))
+        .rejects.toMatchObject({ code: "UNSUPPORTED_FILE_TYPE" });
+    }
+    await expect(stat(join(root, "vendor/submodule/new"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   test("invalid UTF-8 edit target is rejected", async () => {

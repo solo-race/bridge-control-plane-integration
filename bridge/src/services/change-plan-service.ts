@@ -1,6 +1,5 @@
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { isIncludedByGlob } from "./glob-service.js";
-import { IgnoreEngine } from "./ignore-engine.js";
 import { PathSandbox } from "./path-sandbox.js";
 import { RepoTreeService } from "./repo-tree-service.js";
 import { ContextMapService, goalTerms } from "./context-map-service.js";
@@ -22,7 +21,6 @@ type RelevantFile = {
 const IMPLEMENTATION_EXTENSIONS = /\.(ts|tsx|js|jsx|py|go|rs|java|css|html|json|md)$/;
 
 export class ChangePlanService {
-  private readonly ignoreEngine = new IgnoreEngine();
   private readonly limits: ChangePlanLimits;
 
   constructor(
@@ -94,12 +92,6 @@ export class ChangePlanService {
           continue;
         }
         if (!IMPLEMENTATION_EXTENSIONS.test(entry.path)) {
-          continue;
-        }
-        if (this.ignoreEngine.isSensitiveCandidate(entry.path)) {
-          continue;
-        }
-        if (entry.path.startsWith(".chatgpt/") || this.ignoreEngine.isInternalArtifact(entry.path)) {
           continue;
         }
         if (!isIncludedByGlob(entry.path, options.include_globs)) {

@@ -6,8 +6,8 @@ import { parseArgs } from "node:util";
 import { isObject, type Payload } from "./common.js";
 import { is_absolute_path, ServerConfig } from "./config.js";
 import { absolute_path, doctor_hooks, hook_status, install_hooks } from "./hook_installer.js";
+import { SERVER_NAME } from "./tool_schemas.js";
 
-const SERVER_NAME = "codex-control-plane-mcp";
 const installedServer = join(import.meta.dirname, "server.js");
 
 interface ServerEntry {

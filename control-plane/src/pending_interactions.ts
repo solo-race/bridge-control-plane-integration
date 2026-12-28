@@ -140,10 +140,6 @@ export class PendingInteractionManager {
     return this.storage.list_pending_interactions(options).map(interaction_row_to_tool);
   }
 
-  pending_count(): number {
-    return this.storage.count_pending_interactions();
-  }
-
   orphan_live({ process_generation, reason }: { process_generation: number | null; reason: string }): void {
     for (const [interaction_id, live] of this.live) {
       if (process_generation != null && live.process_generation !== process_generation) continue;
@@ -188,7 +184,7 @@ export function build_response_for_answer(method: string, params: Payload, args:
   switch (interaction_kind(method)) {
     case "approval": {
       const available = params.availableDecisions;
-      const payload = args.decision_payload ?? args.decisionPayload ?? args.decision;
+      const payload = args.decision_payload ?? args.decision;
       if (isObject(payload)) {
         validate_decision_payload(available, payload);
         return { decision: payload };
@@ -231,7 +227,7 @@ export function build_response_for_answer(method: string, params: Payload, args:
       }
       const content = args.content ?? null;
       if (content != null && !isObject(content)) throw invalid_argument("content must be an object or null");
-      return { action, content, _meta: "_meta" in args ? args._meta : args.meta ?? null };
+      return { action, content, _meta: args._meta ?? null };
     }
     default: throw invalid_argument("Unsupported interaction method", { method });
   }

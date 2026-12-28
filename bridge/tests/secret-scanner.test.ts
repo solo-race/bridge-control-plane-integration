@@ -1,8 +1,7 @@
 import { describe, expect, test } from "vitest";
-import { SecretScanner } from "../src/services/secret-scanner.js";
+import { hasNewSecretValue, hasSecretValue, redactSecretValues } from "../src/policies/secret-patterns.js";
 import { redactSensitiveText as redactResultText } from "../src/runtime/result-envelope.js";
 
-const scanner = new SecretScanner();
 const joined = (...parts: string[]): string => parts.join("");
 const fakeGitHubPat = joined("ghp_", "0123456789", "abcdefghijklmnopqrstuvwxyz");
 const fakeBearer = joined("bearer-token-", "0123456789");
@@ -23,7 +22,7 @@ describe("credential detection and redaction", () => {
       "-----BEGIN PRIVATE KEY-----\nZmFrZS1wcml2YXRlLWtleQ==\n-----END PRIVATE KEY-----"
     ]
   ])("detects %s", (_label, value) => {
-    expect(scanner.hasSecretValue(value)).toBe(true);
+    expect(hasSecretValue(value)).toBe(true);
   });
 
   test.each([
@@ -35,14 +34,14 @@ describe("credential detection and redaction", () => {
     "Use sk-... only as a placeholder.",
     "Authorization: Bearer"
   ])("does not flag placeholder or non-secret text: %s", (value) => {
-    expect(scanner.hasSecretValue(value)).toBe(false);
+    expect(hasSecretValue(value)).toBe(false);
   });
 
   test("redacts only credential values while preserving useful labels", () => {
     const input = `request failed: ${JSON.stringify({ access_token: fakeGitHubPat })}`;
     const expected = "request failed: {\"access_token\":\"[REDACTED_SECRET]\"}";
 
-    expect(scanner.redact(input)).toBe(expected);
+    expect(redactSecretValues(input)).toBe(expected);
     expect(redactResultText(input)).toBe(expected);
   });
 
@@ -50,13 +49,13 @@ describe("credential detection and redaction", () => {
     "retains the entire %s label when scanning a large hyphenated line", (label) => {
       const prefix = "1-".repeat(32_768);
       const value = `${prefix}${label}=fixture-value`;
-      expect(scanner.hasSecretValue(value)).toBe(true);
-      expect(scanner.redact(value)).toBe(`${prefix}${label}=[REDACTED_SECRET]`);
+      expect(hasSecretValue(value)).toBe(true);
+      expect(redactSecretValues(value)).toBe(`${prefix}${label}=[REDACTED_SECRET]`);
     }
   );
 
   test("handles long underscore-delimited file contents without recursive backtracking", () => {
-    expect(scanner.hasSecretValue("a_".repeat(4 * 1024 * 1024) + "color=blue")).toBe(false);
+    expect(hasSecretValue("a_".repeat(4 * 1024 * 1024) + "color=blue")).toBe(false);
   });
 
   test("redacts bearer values and complete private key blocks", () => {
@@ -66,7 +65,7 @@ describe("credential detection and redaction", () => {
       "ZmFrZS1wcml2YXRlLWtleQ==",
       "-----END PRIVATE KEY-----"
     ].join("\n");
-    const redacted = scanner.redact(input);
+    const redacted = redactSecretValues(input);
 
     expect(redacted).toContain("Authorization: Bearer [REDACTED_SECRET]");
     expect(redacted).not.toContain(fakeBearer);
@@ -76,8 +75,8 @@ describe("credential detection and redaction", () => {
   test("detects only newly introduced credential values", () => {
     const existing = `Authorization: Bearer ${fakeBearer}`;
 
-    expect(scanner.hasNewSecretValue(existing, existing)).toBe(false);
-    expect(scanner.hasNewSecretValue(
+    expect(hasNewSecretValue(existing, existing)).toBe(false);
+    expect(hasNewSecretValue(
       existing,
       `Authorization: Bearer ${joined("different-token-", "9876543210")}`
     )).toBe(true);

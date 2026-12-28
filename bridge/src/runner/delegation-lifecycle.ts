@@ -18,7 +18,7 @@ import {
   withSubmittedObservation,
   buildObservedLifecycleStatus,
   controlPlaneStateSummary,
-  lifecycleEvidenceInvalid
+  lifecycleEventIndex
 } from "./delegation-observation.js";
 import { projectWaitingForUserInput } from "./delegation-interactions.js";
 import { STOP_INTENT_STATUS, loadStopIntent } from "./delegation-recovery.js";
@@ -134,25 +134,18 @@ export async function mapObservedOperation(
       }
       const timestamp = new Date().toISOString();
       const store = new DelegationRunStore(reconciled.root);
-      const completionEvents = (await store.readEvents(reconciled.runId, reconciled.repoId)).filter((event) =>
-        event.event_type === "adapter_event"
-        && event.summary === controlPlaneStateSummary(reconciled.operation)
-      );
-      if (completionEvents.length > 1) {
-        throw lifecycleEvidenceInvalid("Duplicate completed control-plane observations were recorded.");
+      const events = await store.readEvents(reconciled.runId, reconciled.repoId);
+      const summary = controlPlaneStateSummary(reconciled.operation);
+      if (lifecycleEventIndex(events, "adapter_event", summary) === -1) {
+        if (recoveringWaiting) await consumer.refreshOwnedLease(reconciled);
+        await store.appendEvent({
+          repo_id: reconciled.repoId,
+          run_id: reconciled.runId,
+          event_type: "adapter_event",
+          timestamp,
+          summary
+        });
       }
-      if (completionEvents.length === 1) {
-        binding.completionRecorded = true;
-        return { observed: reconciled, stopReason: "completed_observed" };
-      }
-      if (recoveringWaiting) await consumer.refreshOwnedLease(reconciled);
-      await store.appendEvent({
-        repo_id: reconciled.repoId,
-        run_id: reconciled.runId,
-        event_type: "adapter_event",
-        timestamp,
-        summary: controlPlaneStateSummary(reconciled.operation)
-      });
       binding.completionRecorded = true;
       return { observed: reconciled, stopReason: "completed_observed" };
     }

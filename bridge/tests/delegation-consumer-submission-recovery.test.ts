@@ -16,7 +16,7 @@ import {
 import { DelegationAttemptStore, attemptPath } from "../src/delegation/attempt-store.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
-import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
 import type { DelegationSubmissionResult, SubmittedDelegationRun } from "../src/runner/delegation-consumer-types.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
@@ -392,6 +392,23 @@ describe("DelegationConsumer submission recovery", () => {
     expect(second.status.status).toBe("awaiting_input");
     expect((await readEvents(fixture.root, runId)).filter(({ event_type }) => event_type === "input_requested")).toHaveLength(1);
     expect((await readStatus(fixture.root, runId)).revision).toBe(first.status.revision);
+  });
+
+  test("rejects duplicate matching input events before mutating projection artifacts", async () => {
+    const fixture = await createFixture("operation-status-waiting_for_user_input");
+    const runId = "2026-08-28T140028Z-input-duplicate";
+    const owner = await submitOnce(fixture, runId);
+    const store = new DelegationRunStore(fixture.root);
+    const requested = { repo_id: "fixture", run_id: runId, event_type: "input_requested", summary: "awaiting_input turn 1" } as const;
+    await store.appendEvent(requested);
+    await store.appendEvent(requested);
+    const before = await readStatus(fixture.root, runId);
+    await expect(owner.observeAndMapSubmitted({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "AGENT_RUN_ARTIFACT_INVALID",
+      diagnostics: { category: "lifecycle_evidence" }
+    });
+    expect(await readStatus(fixture.root, runId)).toEqual(before);
+    expect((await new ControlPlaneStateStore(fixture.root).read("fixture", runId))?.projection).toBeUndefined();
   });
 
   test.each([false, true])("fails closed for awaiting_input with no durable operation binding (checkpoint: %s)", async (checkpoint) => {

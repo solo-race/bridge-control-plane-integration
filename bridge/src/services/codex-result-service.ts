@@ -20,14 +20,15 @@ import {
   readReviewPathStates
 } from "./codex-review-evidence.js";
 import { applyCodexReviewReadiness, evaluateCodexTechnicalReadiness } from "./codex-review-readiness.js";
-import { parseJson, parseLegacyCodexResult, parseStructuredCodexResult } from "./codex-result-parser.js";
-import { delegationConnectedChangePaths, parseDelegationResultV3 } from "./delegation-v3-normalizer.js";
+import { parseLegacyCodexResult } from "../legacy/codex-v2/result.js";
+import { parseJson, parseStructuredCodexResult } from "./codex-result-parser.js";
+import { delegationConnectedChangePaths } from "./delegation-v3-normalizer.js";
 import type { DelegationResultV3 } from "../contracts/delegation-v3.contract.js";
 import { parseCodexRunManifest, type CodexRunManifest } from "./codex-run-manifest.js";
 import { evaluateCodexRunIntegrity } from "./codex-run-integrity.js";
 import type { GitReviewService } from "./git-review-service.js";
 import { PathSandbox } from "./path-sandbox.js";
-import { SecretScanner } from "./secret-scanner.js";
+import { redactSecretValues } from "../policies/secret-patterns.js";
 import { readUserAcceptance } from "./user-acceptance.js";
 import { codexRunPaths } from "./codex-run-paths.js";
 import { reviewLoopContext } from "./codex-lineage-service.js";
@@ -53,8 +54,6 @@ const EMPTY_RESULT: CodexParsedResult = {
 };
 
 export class CodexResultService {
-  private readonly secretScanner = new SecretScanner();
-
   constructor(
     private readonly sandbox: PathSandbox,
     private readonly gitReviewService: GitReviewService,
@@ -87,12 +86,12 @@ export class CodexResultService {
       : await this.readOptionalText(paths.resultJsonPath, false);
     const unbound = observed && rawResult !== undefined && !receiptMatches(terminal, rawResult);
     if (unbound) warnings.push("RUNNER_RECEIPT_MISMATCH");
-    const structuredText = rawResult === undefined || unbound ? undefined : this.secretScanner.redact(rawResult);
+    const structuredText = rawResult === undefined || unbound ? undefined : redactSecretValues(rawResult);
     const legacyText = structuredText === undefined && manifest?.schema_version !== 3
       ? await this.readOptionalText(paths.resultPath)
       : undefined;
     if (!observed && structuredText === undefined && manifest?.schema_version === 3) {
-      if (await this.readOptionalText(paths.resultPath) !== undefined) warnings.push("DELEGATION_V3_RESULT_JSON_REQUIRED");
+      if (await this.resolveOptionalFile(paths.resultPath)) warnings.push("DELEGATION_V3_RESULT_JSON_REQUIRED");
     }
     if (structuredText === undefined && legacyText === undefined) {
       const reviewLoop = await reviewLoopContext(this.root, this.sandbox, input.repo_id, manifest);
@@ -183,10 +182,9 @@ export class CodexResultService {
     let delegationResultV3: DelegationResultV3 | undefined;
     if (structuredText !== undefined) {
       resultSource = "RESULT.json";
-      if (manifest?.schema_version === 3) {
-        delegationResultV3 = parseDelegationResultV3(structuredText, input.repo_id, input.run_id);
-      }
-      const parsed = parseStructuredCodexResult(structuredText, input.repo_id, input.run_id);
+      const requireV3 = manifest?.schema_version === 3;
+      const parsed = parseStructuredCodexResult(structuredText, input.repo_id, input.run_id, requireV3);
+      if (requireV3) delegationResultV3 = parsed.delegationResult;
       codexResult = parsed.result;
       warnings.push(...parsed.warnings);
     } else {
@@ -407,20 +405,26 @@ export class CodexResultService {
     return manifest;
   }
 
-  private async readOptionalText(repoPath: string, redact = true, maxBytes: number = DEFAULT_LIMITS.max_bytes_per_file): Promise<string | undefined> {
+  private async resolveOptionalFile(repoPath: string) {
     try {
       const resolved = await this.sandbox.resolve(repoPath);
       if (!resolved.stat.isFile()) {
         throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Not a regular file: ${resolved.repoPath}`);
       }
-      const { buffer, truncated } = await readFilePrefix(resolved.absolutePath, maxBytes);
-      if (truncated) throw new RepoReaderError("SIZE_LIMIT_EXCEEDED", `File exceeds max_bytes: ${resolved.repoPath}`);
-      const text = decodeSafeText(buffer, resolved.repoPath);
-      return redact ? this.secretScanner.redact(text) : text;
+      return resolved;
     } catch (error) {
       if (isNotFoundError(error)) return undefined;
       throw error;
     }
+  }
+
+  private async readOptionalText(repoPath: string, redact = true, maxBytes: number = DEFAULT_LIMITS.max_bytes_per_file): Promise<string | undefined> {
+    const resolved = await this.resolveOptionalFile(repoPath);
+    if (!resolved) return undefined;
+    const { buffer, truncated } = await readFilePrefix(resolved.absolutePath, maxBytes);
+    if (truncated) throw new RepoReaderError("SIZE_LIMIT_EXCEEDED", `File exceeds max_bytes: ${resolved.repoPath}`);
+    const text = decodeSafeText(buffer, resolved.repoPath);
+    return redact ? redactSecretValues(text) : text;
   }
 }
 

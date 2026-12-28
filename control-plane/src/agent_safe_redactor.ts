@@ -1,24 +1,20 @@
 import { isObject, sha256, type Payload } from "./common.js";
+import { redact_text } from "./diagnostics.js";
 
 const WINDOWS_PATH_RE = /(?:[a-z]:[\\/][^\s"'<>|)\]]+|\\\\[^\s"'<>|)\]]+)/gi;
 const POSIX_PATH_RE = /(?<![:/\p{L}\p{N}_])\/[^\s"'<>|)\]]+/gu;
-const EMAIL_RE = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
-const TOKEN_RE = /(?:\b(?:sk|sess|tok|key)[-_][A-Za-z0-9._-]{12,}\b|\bbearer\s+[A-Za-z0-9._~+/=-]{12,})/gi;
+const TOKEN_RE = /\b(?:sk_|(?:sess|tok|key)[-_])[A-Za-z0-9._-]{12,}\b/gi;
 const SECRET_KEYS = new Set(["email", "accountid", "userid", "apikey", "bearer"]);
 const PATH_KEY = /path|dir|file|codexhome|sessions|statedb|logsdb|binary|transcript/;
 const TOKEN_BANDS = new Set(["unknown", "0", "<1k", "1k-10k", "10k-100k", "100k+", "100k-1m", "1m+"]);
 
 function redact_secrets(text: string): string {
-  return text.replace(EMAIL_RE, "[redacted-email]").replace(TOKEN_RE, "[redacted-token]");
+  return redact_text(text).replace(TOKEN_RE, "[redacted-token]");
 }
 
 function path_ref(text: string): string {
   const name = text.trim().replace(/[.,;:]+$/, "").split(/[\\/]+/).filter(Boolean).at(-1) || "path";
   return `[redacted-path:${name}:${sha256(text).slice(0, 10)}]`;
-}
-
-function redact_text(text: string): string {
-  return redact_secrets(text).replace(WINDOWS_PATH_RE, path_ref).replace(POSIX_PATH_RE, path_ref);
 }
 
 function coarse_token_usage(value: Payload): Payload {
@@ -57,7 +53,10 @@ export class AgentSafeRedactor {
     if (isObject(value)) {
       return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, this.redact_key_value(key, item)]));
     }
-    if (typeof value === "string") return options.mode === "raw_audit" ? redact_secrets(value) : redact_text(value);
+    if (typeof value === "string") {
+      const text = redact_secrets(value);
+      return options.mode === "raw_audit" ? text : text.replace(WINDOWS_PATH_RE, path_ref).replace(POSIX_PATH_RE, path_ref);
+    }
     return value;
   }
 

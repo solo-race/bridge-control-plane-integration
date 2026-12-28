@@ -1,8 +1,7 @@
 import { DEFAULT_LIMITS } from "../policies/limits.js";
-import { FileClassifier } from "./file-classifier.js";
+import { classifyFile } from "./file-classifier.js";
 import { isExcludedByGlob, isIncludedByGlob } from "./glob-service.js";
 import { parseOffsetCursor } from "./offset-cursor.js";
-import { IgnoreEngine } from "./ignore-engine.js";
 import { PathSandbox } from "./path-sandbox.js";
 import { RepoTreeService } from "./repo-tree-service.js";
 import { readFilePrefix } from "./bounded-read.js";
@@ -29,8 +28,6 @@ type TaskInventoryItem = {
 };
 
 export class TaskInventoryService {
-  private readonly ignoreEngine = new IgnoreEngine();
-  private readonly classifier = new FileClassifier(this.ignoreEngine);
   private readonly limits: TaskInventoryLimits;
 
   constructor(
@@ -75,19 +72,13 @@ export class TaskInventoryService {
         if (!isIncludedByGlob(entry.path, options.include_globs) || isExcludedByGlob(entry.path, options.exclude_globs)) {
           continue;
         }
-        if (this.ignoreEngine.isSensitiveCandidate(entry.path)) {
-          continue;
-        }
-        if (entry.path.startsWith(".chatgpt/") || this.ignoreEngine.isInternalArtifact(entry.path)) {
-          continue;
-        }
         if (scannedFileCount >= this.limits.maxFiles) {
           scanComplete = false;
           addWarning(warnings, "SCAN_FILE_LIMIT_REACHED");
           break;
         }
         const resolved = await this.sandbox.resolve(entry.path);
-        const classification = await this.classifier.classify(entry.path, resolved.absolutePath);
+        const classification = await classifyFile(entry.path, resolved.absolutePath);
         if (classification.is_binary) {
           continue;
         }

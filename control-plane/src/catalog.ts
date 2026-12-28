@@ -267,10 +267,6 @@ export class ProjectChatCatalog {
     return this.resolve_project_ref(project_id);
   }
 
-  resolve_project_id(ref?: string | null): string | null {
-    return ref ? this.get_project(ref)?.project_id ?? null : null;
-  }
-
   history_project_id(path: string): string {
     return this.projects_by_path_key.get(path_key(path))?.project_id ?? project_id_for_path(path);
   }

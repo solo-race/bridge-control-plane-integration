@@ -10,7 +10,7 @@ import type { McpRequestErrorCategory } from "./telemetry.js";
 type AuditError = (category: McpRequestErrorCategory, status: number) => void;
 
 export function createStatefulMcpHttp(context: RuntimeContext, maxSessions: number, idleTtlMs: number) {
-  const transports = new TransportSessionStore<StreamableHTTPServerTransport>({ maxSessions, idleTtlMs });
+  const transports = new TransportSessionStore({ maxSessions, idleTtlMs });
   const cleanupTimer = setInterval(() => { void transports.sweepExpired(); }, Math.min(idleTtlMs, 60_000));
   cleanupTimer.unref();
 
@@ -18,7 +18,7 @@ export function createStatefulMcpHttp(context: RuntimeContext, maxSessions: numb
     async post(req: Request, res: Response, auditError: AuditError): Promise<void> {
       const sessionId = req.headers["mcp-session-id"];
       let transport: StreamableHTTPServerTransport | undefined;
-      let reservation: SessionReservation<StreamableHTTPServerTransport> | undefined;
+      let reservation: SessionReservation | undefined;
       let errorCategory: McpRequestErrorCategory = "internal";
       try {
         if (typeof sessionId === "string") {

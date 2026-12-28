@@ -535,7 +535,6 @@ describe("runner daemon integration closure", () => {
     );
     // Recovery adopts the existing binding instead of claiming the run again,
     // and the upstream never sees a second logical operation.
-    expect(second.daemon.snapshot().lastClaimedRunId).toBeNull();
     expect(second.daemon.snapshot().warnings).not.toContain("RUNNER_DAEMON_ACTIVE");
     expect(await submitIdentities(fixture)).toEqual([`gpt-repo:${REPO_A}:${parked}`]);
     expect((await new ControlPlaneStateStore(ownerRoot).read(REPO_A, parked))?.operation_id).toBe(binding?.operation_id);
@@ -579,6 +578,7 @@ describe("runner daemon integration closure", () => {
     const secondFinished = await second.result;
 
     expect(secondFinished.stopReason).toBe("requested");
+    expect(await new DelegationSupervisorStore(ownerRoot).read()).toMatchObject({ last_claimed_run_id: null });
     await expectCleanShutdown(fixture, published);
     await expectNoWorkerStartup(fixture);
     await expectNoInterrupts(fixture);
@@ -696,7 +696,7 @@ function startDaemon(
       ...overrides
     }
   };
-  const daemon = new DelegationRunnerDaemon({ startup, io: { stdout: () => undefined, stderr: () => undefined } });
+  const daemon = new DelegationRunnerDaemon({ startup });
   const started = { daemon, result: daemon.run() };
   startedDaemons.push(started);
   return started;

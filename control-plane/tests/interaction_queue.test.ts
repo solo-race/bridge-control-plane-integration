@@ -8,6 +8,7 @@ import {
 import { ToolService } from "../src/tools.js";
 import { CentralWorker } from "../src/worker.js";
 import { service_fixture } from "./service_fixture.js";
+import { interaction_events } from "./storage_fixture.js";
 
 const tool = "codex_answer_pending_interaction";
 const marker = "private answer not for persistence";
@@ -100,5 +101,5 @@ it("keeps a secret answer in memory only when the owning runtime handles it dire
   expect(await app.interactions.wait_for_response(interaction_id, request)).toEqual(raw_response);
   expect(storage.list_worker_commands()).toEqual([]);
   expect(JSON.stringify([result, storage.get_pending_interaction(interaction_id),
-    storage.list_pending_interaction_events(interaction_id)])).not.toContain(marker);
+    interaction_events(storage, interaction_id)])).not.toContain(marker);
 });

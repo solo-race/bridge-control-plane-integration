@@ -4,9 +4,9 @@ import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-
 import { RootRegistry } from "../services/root-registry.js";
 import { publicAgentRunObservation } from "../services/agent-run-observation.js";
 import { DelegationConsumer } from "./delegation-consumer.js";
-import type { DelegationPollStopReason, DelegationSubmissionResult } from "./delegation-consumer-types.js";
+import type { DelegationPollStopReason } from "./delegation-consumer-types.js";
 import { controlPlaneObservation, type ControlPlaneOperation } from "./control-plane-contracts.js";
-import { finalizeCompleted } from "./git-evidence-finalizer.js";
+import { driveOwnedRun } from "./runner-progress.js";
 import { RepoReaderError } from "../runtime/errors.js";
 
 type SingleRunOptions = {
@@ -71,74 +71,19 @@ export async function runSingleDelegation(options: SingleRunOptions, registry?: 
       };
     }
 
-    let submitted: DelegationSubmissionResult;
-    if (existingStatus === undefined || existingStatus.status === "pending") {
-      await consumer.claim(input);
-      submitted = await consumer.submitClaimed(input);
-    } else {
-      submitted = await consumer.reconcileSubmission(input);
-    }
-
-    // Rejected or locally stopped submissions have no operation to observe.
-    if ("submissionStopReason" in submitted) {
+    const result = await driveOwnedRun(consumer, selected);
+    if ("submissionStopReason" in result) {
       return {
-        repoId: submitted.repoId,
-        runId: submitted.runId,
-        status: submitted.status.status,
-        stopReason: submitted.submissionStopReason,
+        ...input,
+        status: result.status.status,
+        stopReason: result.submissionStopReason,
         observations: 0,
         upstreamStatus: null
       };
     }
-
-    if (submitted.recoveryStopReason === "completed_observed") {
-      const finalizedStatus = await finalizeCompleted(submitted);
-      return {
-        repoId: submitted.repoId,
-        runId: submitted.runId,
-        status: finalizedStatus.status,
-        stopReason: "completed_observed",
-        observations: 1,
-        ...operationSummary(submitted.operation)
-      };
-    }
-    if (submitted.recoveryStopReason === "failed" || submitted.recoveryStopReason === "canceled") {
-      return {
-        repoId: submitted.repoId,
-        runId: submitted.runId,
-        status: submitted.status.status,
-        stopReason: submitted.recoveryStopReason,
-        observations: 1,
-        ...operationSummary(submitted.operation)
-      };
-    }
-
-    // Interaction-wait state is deliberately bounded here. Stage 5 owns the
-    // answer/approval round trip, so do not poll or submit replacement work.
-    if (submitted.status.status === "awaiting_input") {
-      return {
-        repoId: submitted.repoId,
-        runId: submitted.runId,
-        status: submitted.status.status,
-        stopReason: "awaiting_input",
-        observations: 1,
-        ...operationSummary(submitted.operation)
-      };
-    }
-
-    await consumer.refreshOwned(input);
-    const result = await consumer.pollSubmitted(input);
-    let status = result.status.status;
-
-    if (result.stopReason === "completed_observed") {
-      const finalizedStatus = await finalizeCompleted(result);
-      status = finalizedStatus.status;
-    }
-
     return {
-      repoId: result.repoId,
-      runId: result.runId,
-      status,
+      ...input,
+      status: result.status.status,
       stopReason: result.stopReason,
       observations: result.observations,
       ...operationSummary(result.operation)

@@ -6,15 +6,15 @@ import {
   contract_version_block, tool_surface_hash, tools_list_payload,
 } from "../src/tool_schemas.js";
 
-// Reference values published by the 0.2.1 server, not calculated from the TS definitions.
-const surfaceHash = "f6e45651edc6c50fbf2fe12039e706f066bfec69a4315f13e24e60633a79eb62";
-const compactHash = "d36f3083917ee2b5430a33f8696d2cac21358f223e6d6903aa1a0b92ea149b5b";
+// Pin the public contract, including the non-passive repair annotation.
+const surfaceHash = "2455924af1668e86f04b004d9d3310901ec2713e1fa2f81c8ec5e68b00a8c622";
+const compactHash = "2326690e0eee1103dcd62179cd449b5a37f556a0b423884c99224c5082707710";
 
 describe("MCP tool surface", () => {
   it("preserves every tool description, input/output schema, annotation, guide field and the listing order", () => {
     expect(tool_surface_hash()).toBe(surfaceHash);
     expect(sha256(canonical_json(tools_list_payload()))).toBe(
-      "894b76950283f63f86db4d289b48b81444bb67b5e0ffa703d18d61d0c7176d6c",
+      "bac38da73a3fd71a5bd4bb841e2e34c3b64e50d80b160c90a8874c0d1a34764a",
     );
     expect([...STABLE_TOOLS].some(name => COMPATIBILITY_TOOLS.has(name))).toBe(false);
     expect(new Set(TOOLS.map(tool => tool.name))).toEqual(new Set([...STABLE_TOOLS, ...COMPATIBILITY_TOOLS]));
@@ -40,6 +40,7 @@ describe("MCP tool surface", () => {
     expect(submit.annotations.codexMcp).toMatchObject({ preferred: true, mayStartTurn: true, idempotency: "required" });
     expect(byName.codex_start_chat.annotations.codexMcp.preferred).toBe(false);
     expect(byName.codex_repair_issue.inputSchema.properties.dry_run.default).toBe(true);
+    expect(byName.codex_repair_issue.annotations.codexMcp.passiveRead).toBe(false);
     expect(byName.codex_get_agent_contract.annotations.codexMcp).toMatchObject({ passiveRead: true, mayStartTurn: false });
   });
 
@@ -60,10 +61,10 @@ describe("MCP tool surface", () => {
 
   it("includes examples and client identity in the guide hash, not the surface hash", () => {
     const full = codex_get_agent_contract({ detail: "full" });
-    expect(full.guideHash).toBe("68e154cf39bc38f8748e2f04625d24c56eadc189db14a0593ea5cb6dc944afad");
+    expect(full.guideHash).toBe("609e270a14cde83c42abbcc901c757f39cba8991e6ae26515fb79bbb2b701c04");
     expect(full.agentContract.examples?.safeRecovery.repairDryRun.arguments.dry_run).toBe(true);
     const compact = codex_get_agent_contract({ include_examples: true });
-    expect(compact.guideHash).toBe("e3268a671d458e845157f3866a4830b9ce2942ec50f99b8f085ebfccc413d2a3");
+    expect(compact.guideHash).toBe("fddb0a7e61644bfc3f3907643191e1b4dfc3bf5120675b8b3cc0b56a4d08290c");
     expect(compact.agentContract.examples).toEqual(full.agentContract.examples);
     const custom = codex_get_agent_contract({ client_type: " bridge " }).agentContract;
     expect(custom.clientType).toBe("bridge");

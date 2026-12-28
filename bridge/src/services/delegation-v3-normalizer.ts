@@ -155,6 +155,12 @@ export function parseDelegationManifestV3(value: unknown): DelegationRunManifest
   return manifest;
 }
 
+export function flattenConnectedChanges(entries: DelegationResultV3["connected_changes"]): Array<{ path: string; reason: string }> {
+  return entries.flatMap((entry) => "path" in entry
+    ? [entry]
+    : entry.paths.map((path) => ({ path, reason: entry.reason })));
+}
+
 export function delegationConnectedChangePaths(result: Pick<DelegationResultV3, "connected_changes">): string[] {
   return result.connected_changes.flatMap((entry) => "path" in entry ? [entry.path] : entry.paths);
 }
@@ -174,6 +180,14 @@ export function parseDelegationResultV3WithWarnings(
   } catch {
     throw validationError("Invalid JSON in Delegation v3 RESULT.json.");
   }
+  return normalizeDelegationResultV3(value, repoId, runId);
+}
+
+export function normalizeDelegationResultV3(
+  value: unknown,
+  repoId: string,
+  runId: string
+): { result: DelegationResultV3; warnings: string[] } {
   const compatible = normalizeDelegationResultV3Compatibility(value);
   const result = DelegationResultV3Schema.parse(compatible.value);
   if (result.repo_id !== repoId || result.run_id !== runId) {

@@ -318,7 +318,7 @@ export class GitReviewService {
     if (this.ignoreEngine.isSensitiveCandidate(path.path)) {
       return "SECRET_CANDIDATE_REQUIRES_MANUAL_REVIEW";
     }
-    if (this.ignoreEngine.isIgnored(path.path) || isGeneratedPath(path.path)) {
+    if (this.ignoreEngine.isIgnored(path.path)) {
       return "GENERATED_PATH_EXCLUDED";
     }
     if (path.status === "deleted") {
@@ -384,10 +384,6 @@ function classifyStatus(index: string, worktree: string): StatusFile["status"] {
     return "modified";
   }
   return "unknown";
-}
-
-function isGeneratedPath(path: string): boolean {
-  return /^(dist|coverage|test-results|node_modules)\//.test(path);
 }
 
 function isLocalCodexArtifactPath(path: string): boolean {

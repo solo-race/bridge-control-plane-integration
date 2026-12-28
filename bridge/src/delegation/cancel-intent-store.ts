@@ -1,13 +1,11 @@
 import { z } from "zod";
 import { runDirectory } from "../services/codex-run-paths.js";
-import { writeExclusiveJson, isAlreadyExistsError } from "../runtime/fs-helpers.js";
 import { clockDate } from "./clock.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { AgentRunnerRunIdSchema } from "./artifact-contracts.js";
-import { assertSafeRunDirectory, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
+import { AgentRunnerRunIdSchema, BoundedControlPlaneIdentitySchema, BoundedControlPlaneRepositoryIdSchema } from "./artifact-contracts.js";
+import { assertSafeRunDirectory, createExclusiveRunJson, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 
 const MAX_CANCEL_INTENT_BYTES = 16 * 1024;
-const MAX_CONTROL_PLANE_ID_LENGTH = 1_024;
 
 /**
  * Upstream interrupt attempts one stop intent may spend. The bound is durable
@@ -22,8 +20,6 @@ export const MAX_INTERRUPT_ATTEMPTS = 3;
  */
 export const CANCEL_UNRESOLVED_WARNING = "RUNNER_CANCEL_UNRESOLVED";
 
-const ControlPlaneIdSchema = z.string().min(1).max(MAX_CONTROL_PLANE_ID_LENGTH).regex(/^[^\0\r\n]+$/);
-const RepoIdSchema = z.string().min(1).max(200).regex(/^[^\0\r\n]+$/);
 export const CancelIntentStateSchema = z.enum(["requested", "acked", "unresolved"]);
 export const CancelIntentReasonSchema = z.enum(["cancel_requested", "runtime_budget_exhausted"]);
 
@@ -31,14 +27,14 @@ export type CancelIntentReason = z.infer<typeof CancelIntentReasonSchema>;
 
 const CancelIntentRecordSchema = z.object({
   schema_version: z.literal(1),
-  repo_id: RepoIdSchema,
+  repo_id: BoundedControlPlaneRepositoryIdSchema,
   run_id: AgentRunnerRunIdSchema,
   state: CancelIntentStateSchema,
   reason: CancelIntentReasonSchema,
   requested_at: z.string().max(64).datetime(),
   updated_at: z.string().max(64).datetime(),
-  operation_id: ControlPlaneIdSchema.nullable(),
-  command_id: ControlPlaneIdSchema.nullable(),
+  operation_id: BoundedControlPlaneIdentitySchema.nullable(),
+  command_id: BoundedControlPlaneIdentitySchema.nullable(),
   // Automatic budget expiry sends at most one interrupt, even across restart.
   single_attempt: z.literal(true).optional(),
   // Delivered-attempt evidence. Both fields are defaulted so every artifact
@@ -129,7 +125,7 @@ export class CancelIntentStore {
       throw invalidCancelIntent("Cancel intent reason is not part of the recorded vocabulary.");
     }
     const operationId = input.operationId ?? null;
-    if (operationId !== null && !ControlPlaneIdSchema.safeParse(operationId).success) {
+    if (operationId !== null && !BoundedControlPlaneIdentitySchema.safeParse(operationId).success) {
       throw invalidCancelIntent("Cancel intent operation identity is invalid.");
     }
     const timestamp = clockDate(this.now, invalidCancelIntent).toISOString();
@@ -162,17 +158,12 @@ export class CancelIntentStore {
   }
 
   private async createOrRead(record: CancelIntentRecord, path: string): Promise<CancelIntentRecord> {
-    try {
-      await writeExclusiveJson(`${this.root}/${path}`, record);
-      return record;
-    } catch (error) {
-      if (!isAlreadyExistsError(error)) throw error;
-      const existing = await this.readAt(record.repo_id, record.run_id, path);
-      if (existing === undefined) {
-        throw invalidCancelIntent("Cancel intent already exists with unreadable content.");
-      }
-      return existing;
+    if (await createExclusiveRunJson(this.root, path, record)) return record;
+    const existing = await this.readAt(record.repo_id, record.run_id, path);
+    if (existing === undefined) {
+      throw invalidCancelIntent("Cancel intent already exists with unreadable content.");
     }
+    return existing;
   }
 
   /**
@@ -203,7 +194,7 @@ export class CancelIntentStore {
   ): Promise<CancelIntentRecord> {
     const { path, record: current } = await this.readRequired(repoId, runId);
     if (current.state !== "requested") return current;
-    if (!ControlPlaneIdSchema.safeParse(acknowledgement.commandId).success) {
+    if (!BoundedControlPlaneIdentitySchema.safeParse(acknowledgement.commandId).success) {
       throw invalidCancelIntent("Cancel intent command identity is invalid.");
     }
     const timestamp = this.monotonicTimestamp(current);
@@ -267,7 +258,7 @@ function parseRecord(value: unknown): CancelIntentRecord {
 }
 
 function validateRepoId(repoId: string): void {
-  if (!RepoIdSchema.safeParse(repoId).success) {
+  if (!BoundedControlPlaneRepositoryIdSchema.safeParse(repoId).success) {
     throw invalidCancelIntent("Invalid cancel intent repository identity.");
   }
 }

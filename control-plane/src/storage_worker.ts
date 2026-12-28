@@ -2,15 +2,13 @@ import { canonical_json, type Payload } from "./common.js";
 import { OPERATION_TERMINAL_STATUSES } from "./statuses.js";
 import { retry, type Limit, type StorageConstructor } from "./storage_database.js";
 
-interface WorkerStatus {
+interface Worker {
   status: string;
   last_heartbeat_at: string;
   active_operation_count?: number;
   active_turn_count?: number;
   app_server_generation?: number | null;
   last_error?: string | null;
-}
-interface Worker extends WorkerStatus {
   worker_id: string;
   role: string;
   pid: number;
@@ -54,7 +52,6 @@ interface Command {
 interface Snapshot {
   snapshot_key: string;
   snapshot_type: string;
-  scope_id: string | null;
   payload: Payload;
   created_at: string;
   expires_at?: string | null;
@@ -76,16 +73,6 @@ export function withWorkers<T extends StorageConstructor>(Base: T) {
           active_operation_count=excluded.active_operation_count, active_turn_count=excluded.active_turn_count,
           app_server_generation=excluded.app_server_generation, last_error=excluded.last_error
       `, { active_operation_count: 0, active_turn_count: 0, ...worker });
-    }
-
-    update_worker_status(worker_id: string, status: WorkerStatus): void {
-      this.execute_write_with_retry(`
-        UPDATE codex_workers SET
-          status=:status, last_heartbeat_at=:last_heartbeat_at,
-          active_operation_count=:active_operation_count, active_turn_count=:active_turn_count,
-          app_server_generation=:app_server_generation, last_error=:last_error
-        WHERE worker_id=:worker_id
-      `, { active_operation_count: 0, active_turn_count: 0, ...status, worker_id });
     }
 
     list_workers({ limit = 50 }: Limit = {}): Payload[] {
@@ -214,26 +201,18 @@ export function withWorkers<T extends StorageConstructor>(Base: T) {
         : this.all("SELECT * FROM codex_worker_commands ORDER BY updated_at DESC LIMIT ?", [limit]);
     }
 
-    update_worker_command(command_id: string, fields: Payload): void {
-      retry(() => this.update("codex_worker_commands", "command_id", command_id, fields,
-        ["status", "result_json", "worker_id", "updated_at", "completed_at", "last_error"]));
-    }
-
     upsert_status_snapshot({ payload, ...snapshot }: Snapshot): void {
       this.execute_write_with_retry(`
-        INSERT INTO codex_status_snapshots(snapshot_key, snapshot_type, scope_id, payload_json, created_at, expires_at)
-        VALUES (:snapshot_key, :snapshot_type, :scope_id, :payload_json, :created_at, :expires_at)
+        INSERT INTO codex_status_snapshots(snapshot_key, snapshot_type, payload_json, created_at, expires_at)
+        VALUES (:snapshot_key, :snapshot_type, :payload_json, :created_at, :expires_at)
         ON CONFLICT(snapshot_key) DO UPDATE SET
-          snapshot_type=excluded.snapshot_type, scope_id=excluded.scope_id,
+          snapshot_type=excluded.snapshot_type,
           payload_json=excluded.payload_json, created_at=excluded.created_at, expires_at=excluded.expires_at
       `, { ...snapshot, payload_json: canonical_json(payload, true) });
     }
 
-    get_latest_status_snapshot(snapshot_type: string, { scope_id }: { scope_id?: string | null } = {}): Payload | null {
-      const sql = "SELECT * FROM codex_status_snapshots WHERE snapshot_type = ?";
-      return scope_id == null
-        ? this.get(sql + " ORDER BY created_at DESC LIMIT 1", [snapshot_type])
-        : this.get(sql + " AND scope_id = ? ORDER BY created_at DESC LIMIT 1", [snapshot_type, scope_id]);
+    get_latest_status_snapshot(snapshot_type: string): Payload | null {
+      return this.get("SELECT * FROM codex_status_snapshots WHERE snapshot_type = ? ORDER BY created_at DESC LIMIT 1", [snapshot_type]);
     }
   };
 }

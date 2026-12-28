@@ -12,7 +12,7 @@ import { operation_consumes_turn_slot, operation_is_write_turn, operation_thread
 import { configure_logging, get_logger } from "./logging_utils.js";
 import { operation_request_from_row } from "./operation_payloads.js";
 import { ACTIVE_QUEUE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES } from "./statuses.js";
-import { OPERATION_LEASE_TTL_SECONDS } from "./tool_inputs.js";
+import { apply_plan_mode_runtime_policy, OPERATION_LEASE_TTL_SECONDS, sandbox_value_from_policy } from "./tool_inputs.js";
 import { WORKER_COMMAND_TOOLS } from "./tool_schemas.js";
 import { ToolService } from "./tools.js";
 import { active_turn_operations, command_signal } from "./worker_service.js";
@@ -242,7 +242,7 @@ export class CentralWorker {
     if (command_type !== "codex_get_runtime_capabilities") return;
     try {
       this.service.storage.upsert_status_snapshot({
-        snapshot_key: "runtime_capabilities:latest", snapshot_type: "runtime_capabilities", scope_id: null,
+        snapshot_key: "runtime_capabilities:latest", snapshot_type: "runtime_capabilities",
         payload: redact_payload(result), created_at: now_iso(), expires_at: future_iso(15 * 60),
       });
     } catch (error) { log.warning("could not save runtime snapshot: %s", message(error)); }
@@ -342,27 +342,42 @@ export class CentralWorker {
     // Retrying a scheduled record with an expired lease must not count itself.
     const active = this.active_operations().filter(row => row.operation_id !== operation.operation_id);
     if (active.length >= config.max_active_turns_global) return deny("global_slot_limit");
-    if (active.filter(row => project_key(row) === projectKey).length >= config.max_active_turns_per_project) {
-      return deny("project_slot_limit");
-    }
+    const inProject = active.filter(row => project_key(row) === projectKey);
+    if (inProject.length >= config.max_active_turns_per_project) return deny("project_slot_limit");
     if (active.filter(row => (row.agent_id || "unknown") === agentId).length >= config.max_active_turns_per_agent) {
       return deny("agent_slot_limit");
     }
     if (threadId && active.filter(row => operation_thread_id(row, json_loads_dict(row.request_json)) === threadId).length
         >= config.max_active_turns_per_thread) return deny("thread_slot_limit");
 
+    // Inherited submissions have no stored sandbox. During recovery, plan
+    // locks for the policy this worker will actually apply at turn start.
+    if (!config.inherit_permissions && request.runner !== "pi_rpc") {
+      request.sandbox ||= sandbox_value_from_policy(config.default_sandbox_policy);
+      apply_plan_mode_runtime_policy(request, { config });
+    }
     const locks = this.locks_for_operation(operation, request, scheduling);
     const existing = storage.list_resource_locks({ limit: -1 }).filter(row => row.operation_id !== operation.operation_id);
     const writing = locks.some(lock => lock.lock_key.endsWith(":write"));
+    let activeWriters = 0;
     if (writing) {
       // A turn can outlive its lock TTL or have been scheduled before its
       // permissions were classified as writable. Recover its scope from the
       // active receipt, not from an expired lock or the next request.
       const owners = new Set(existing.filter(row => row.lock_key.endsWith(":write")).map(row => row.operation_id));
-      for (const row of active) {
-        if (owners.has(row.operation_id) || project_key(row) !== projectKey) continue;
-        const planned = this.locks_for_operation(row, operation_request_from_row(row), row);
-        existing.push(...planned.filter(lock => lock.lock_key.endsWith(":write")));
+      for (const row of inProject) {
+        if (!owners.has(row.operation_id)) {
+          // Inherited submissions omit sandbox. A cross-config recovery
+          // worker may also have ignored the submitter's sandbox override.
+          const prior = operation_request_from_row(row);
+          const inherited = prior.sandbox == null || (row.worker_config_fingerprint != null
+            && row.worker_config_fingerprint !== row.submitter_config_fingerprint);
+          const planned = this.locks_for_operation(row, prior, row, inherited)
+            .filter(lock => lock.lock_key.endsWith(":write"));
+          if (!planned.length) continue;
+          existing.push(...planned);
+        }
+        activeWriters++; // One slot per operation, not per resource key.
       }
     }
     const keys = new Set(locks.map(lock => lock.lock_key));
@@ -380,18 +395,21 @@ export class CentralWorker {
         if (owner === projectKey) return deny("resource_lock_conflict");
       }
     }
+    if (writing && activeWriters >= config.max_active_write_turns_per_project) return deny("write_project_slot_limit");
     return {
       allowed: true, reason: null, locks,
       slotClaim: { claimed: true, ...identity, lockKeys: [...keys], claimedAt: now_iso() },
     };
   }
 
-  locks_for_operation(operation: Payload, request: Payload, scheduling: Payload): Payload[] {
+  locks_for_operation(
+    operation: Payload, request: Payload, scheduling: Payload, inherit_permissions = this.service.config.inherit_permissions,
+  ): Payload[] {
     const project = project_key(operation);
     const thread_id = operation_thread_id(operation, request);
     const keys = new Set<string>();
     if (thread_id) keys.add(`thread:${thread_id}:active-turn`);
-    if (operation_is_write_turn(operation, request, { inherit_permissions: this.service.config.inherit_permissions })) {
+    if (operation_is_write_turn(operation, request, { inherit_permissions })) {
       const pi = request.runner === "pi_rpc";
       const resources = pi ? [] : stored_resource_keys(scheduling.resource_keys_json).map(path_key);
       if (resources.length && resources.every(Boolean)) {
@@ -455,9 +473,12 @@ export class CentralWorker {
       WHERE ops.status IN (${terminal.map(() => "?")}) AND sched.queue_status IN (${unsettled_queue.map(() => "?")})
       LIMIT 100`, [...terminal, ...unsettled_queue]);
     const updated_at = now_iso();
-    for (const row of rows) {
-      storage.update_operation_scheduling(row.operation_id, { queue_status: row.status, queued_reason: null, updated_at });
-    }
+    if (rows.length) storage.transaction(() => {
+      for (const { operation_id, status } of rows) {
+        // The latest poll may have corrected a premature terminal status.
+        if (storage.get_operation(operation_id)?.status === status) storage.release_terminal_claim(operation_id, status, updated_at);
+      }
+    });
   }
 }
 

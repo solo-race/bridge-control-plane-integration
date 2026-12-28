@@ -107,6 +107,9 @@ describe("RNV-03B review attestation", () => {
       review_sha256: artifact.review_sha256,
       reasons: []
     });
+    expect(CodexReviewResultSchema.safeParse({
+      ...after, review_attestation: { ...after.review_attestation, review_sha256: undefined }
+    }).success).toBe(false);
     expect(after.warnings).toContain("DELEGATION_V3_REVIEW_ATTESTED");
     expect(after.warnings).not.toContain("DELEGATION_V3_GIT_GATE_NOT_ENABLED");
     expect(after.warnings).not.toContain("DELEGATION_V3_REVIEW_ATTESTATION_REQUIRED");
@@ -173,6 +176,31 @@ describe("RNV-03B review attestation", () => {
     const after = await reviewService(fixture.root).review({ repo_id: "fixture", run_id: TECHNICAL_RUN });
     expect(after.review_attestation).toMatchObject({ status: "valid", verdict: "not_applicable" });
     expectNoHappyPathPayloads(after);
+  });
+
+  test("does not publish a gate or review if the manifest changes during Git inspection", async () => {
+    const { root } = await attestationFixture();
+    await technicalRun(root, TECHNICAL_RUN, "passed");
+    const input = { repo_id: "fixture", run_id: TECHNICAL_RUN };
+    const { review_state } = await reviewService(root).review(input);
+    if (review_state.status !== "available") throw new Error("Expected available review state.");
+    const paths = codexRunPaths(TECHNICAL_RUN);
+    const manifestPath = join(root, paths.manifestPath);
+    const git = new GitReviewService(root);
+    const inspect = git.review.bind(git);
+    git.review = async (args) => {
+      const result = await inspect(args);
+      const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+      await writeFile(manifestPath, JSON.stringify({ ...manifest, created_at: REVIEWED_AT.toISOString() }));
+      return result;
+    };
+    await expect(writeService(root, git).write({
+      ...input, expected_review_state_sha256: review_state.state_sha256,
+      product_verdict: "not_applicable", rationale: "Check the original manifest binding."
+    })).rejects.toMatchObject({ code: "CODEX_REVIEW_STATE_MISMATCH", message: expect.stringContaining("manifest changed") });
+    for (const path of [paths.reviewGatePath, paths.reviewPath]) {
+      await expect(readFile(join(root, path))).rejects.toMatchObject({ code: "ENOENT" });
+    }
   });
 
   test("rejects attestation when technical readiness is not passed", async () => {
@@ -246,6 +274,16 @@ describe("RNV-03B review attestation", () => {
       reasons: ["REVIEW_ATTESTATION_HASH_MISMATCH"]
     });
     expect(review.warnings).toContain("DELEGATION_V3_REVIEW_ATTESTATION_TAMPERED");
+
+    const foreign = CodexReviewAttestationV2Schema.parse({ ...artifact, repo_id: "another" });
+    foreign.review_sha256 = codexReviewAttestationAnySha256(foreign);
+    await writeFile(path, JSON.stringify(foreign));
+    const mismatched = await reviewService(fixture.root).review({ repo_id: "fixture", run_id: PRODUCT_RUN });
+    expect(mismatched.review_attestation).toMatchObject({
+      status: "tampered", reasons: ["REVIEW_ATTESTATION_IDENTITY_MISMATCH"]
+    });
+    const drift = await new DelegationDriftService(fixture.root, new PathSandbox(fixture.root)).analyze("fixture");
+    expect(drift.warnings).toContain(`DELEGATION_DRIFT_REVIEW_INVALID:${PRODUCT_RUN}`);
   });
 
   test("redacts sensitive evidence and dry-run writes no artifact", async () => {
@@ -338,11 +376,11 @@ function reviewService(root: string) {
   return new CodexResultService(new PathSandbox(root), new GitReviewService(root), root);
 }
 
-function writeService(root: string) {
+function writeService(root: string, git = new GitReviewService(root)) {
   return new CodexReviewAttestationService(
     root,
     new PathSandbox(root),
-    new GitReviewService(root),
+    git,
     new WritePolicy({ enabled: true, allowed_globs: [".chatgpt/codex-runs/**"] }),
     () => REVIEWED_AT
   );

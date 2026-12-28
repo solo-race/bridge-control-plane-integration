@@ -49,8 +49,7 @@ const PatchsetFileInputSchema = z.discriminatedUnion("operation", [
 
 const PatchsetManifestFileSchema = PatchsetFileInputSchema.and(z.object({
   old_sha256: Sha256Schema.optional().describe("SHA-256 of the original file content when captured during prepare."),
-  new_sha256: Sha256Schema.describe("SHA-256 of the proposed resulting file content.")
-    .optional()
+  new_sha256: Sha256Schema.optional()
     .describe("SHA-256 of the proposed resulting file content for write, edit, and rename operations."),
   hunk_count: z.number().int().nonnegative().optional().describe("Number of structured hunks for edit operations.")
 })).describe("Normalized patchset manifest file entry.");
@@ -62,7 +61,7 @@ export const PatchsetManifestSchema = z.object({
   created_at: z.string().datetime().describe("UTC timestamp when the patchset manifest was prepared."),
   intent: z.string().min(1).describe("Short content-free intent for the patchset."),
   base_head_sha: GitHeadShaSchema.optional().describe("Git HEAD SHA the patchset was prepared from when available."),
-  work_session_id: z.string().optional().describe("Optional future work-session id linked to this patchset."),
+  work_session_id: z.string().optional().describe("Caller-provided work-session reference returned with the prepared and reviewed manifest."),
   files: z.array(PatchsetManifestFileSchema).min(1).max(25).describe("Normalized create, full-file modify, delete, rename, and edit entries."),
   counts: z.object({
     files: z.number().int().nonnegative().describe("Number of files in the patchset."),
@@ -77,7 +76,7 @@ export const PatchsetManifestSchema = z.object({
 export const PatchsetPrepareInputSchema = RepoInputSchema.extend({
   intent: z.string().min(1).describe("Short content-free intent for the patchset."),
   base_head_sha: GitHeadShaSchema.optional().describe("Optional Git HEAD SHA the patchset was prepared from."),
-  work_session_id: z.string().optional().describe("Optional future work-session id linked to this patchset."),
+  work_session_id: z.string().optional().describe("Caller-provided work-session reference returned with the prepared and reviewed manifest."),
   files: z.array(PatchsetFileInputSchema).min(1).max(25).describe("Create/full-file modify/delete/rename/edit entries to normalize into a patchset manifest.")
 });
 

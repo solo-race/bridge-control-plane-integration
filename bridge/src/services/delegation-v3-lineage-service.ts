@@ -18,7 +18,7 @@ import {
 } from "../contracts/delegation-v3.contract.js";
 import { isArtifactReadError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
-import { parseCodexRunManifest } from "./codex-run-manifest.js";
+import { isMatchingV3Manifest, readCodexRunManifest, type CodexRunManifest } from "./codex-run-manifest.js";
 import { GitService } from "./git-service.js";
 import { globCovers } from "./glob-service.js";
 import { readDelegationHeadEvidence } from "./delegation-v3-commits.js";
@@ -401,11 +401,8 @@ export class DelegationV3LineageService {
   ): Promise<void> {
     await this.assertRunIntegrity(root);
     if (manifest.run_id !== root.run_id) await this.assertRunIntegrity(manifest);
-    if (!manifest.task.lineage) {
-      if (manifest.run_id !== root.run_id) throw lineageError("Root lineage identity is inconsistent.");
-      return;
-    }
     const lineage = manifest.task.lineage;
+    if (!lineage) return;
     if (lineage.root_run_id !== root.run_id || lineage.root_manifest_sha256 !== delegationManifestSha256V3(root)) {
       throw lineageError("Stored child lineage does not match the root manifest binding.");
     }
@@ -497,29 +494,19 @@ export class DelegationV3LineageService {
 
   private async readManifest(repoId: string, runId: string): Promise<DelegationRunManifestV3> {
     const path = codexRunPaths(runId).manifestPath;
-    let text: string | undefined;
+    let manifest: CodexRunManifest | undefined;
     try {
       const resolved = await this.sandbox.resolve(path);
-      if (!resolved.stat.isFile() || resolved.stat.isSymbolicLink()) {
+      if (!resolved.stat.isFile()) {
         throw lineageError("Delegation v3 parent manifest is unavailable or unsafe.");
       }
-      text = await readSafeRunArtifact(this.rootPath, path, MAX_MANIFEST_BYTES);
+      manifest = await readCodexRunManifest(this.rootPath, runId);
     } catch (error) {
-      if (isNotFoundError(error)) {
-        throw lineageError("Delegation v3 parent manifest is unavailable.", { parent_run_id: runId });
-      }
-      throw error;
+      if (error instanceof SyntaxError) throw lineageError("Delegation v3 parent manifest contains invalid JSON.");
+      if (!isNotFoundError(error)) throw error;
     }
-    if (text === undefined) throw lineageError("Delegation v3 parent manifest is unavailable.", { parent_run_id: runId });
-    let value: unknown;
-    try {
-      value = JSON.parse(text) as unknown;
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-      throw lineageError("Delegation v3 parent manifest contains invalid JSON.");
-    }
-    const manifest = parseCodexRunManifest(value);
-    if (manifest.schema_version !== 3 || manifest.repo_id !== repoId || manifest.run_id !== runId) {
+    if (!manifest) throw lineageError("Delegation v3 parent manifest is unavailable.", { parent_run_id: runId });
+    if (!isMatchingV3Manifest(manifest, repoId, runId)) {
       throw lineageError("Delegation v3 children require a matching schema-version 3 parent run.");
     }
     return manifest;

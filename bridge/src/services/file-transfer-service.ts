@@ -5,10 +5,10 @@ import {
 } from "../contracts/file-transfer.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
-import { checkParents, readTransferSnapshot, transferPath } from "./file-transfer-io.js";
+import { readTransferSnapshot, transferPath } from "./file-transfer-io.js";
 import { withUploadStore } from "./file-upload-store.js";
 import { checkUploadTarget, publishUpload } from "./file-upload-target.js";
-import { PathSandbox } from "./path-sandbox.js";
+import { checkParents, PathSandbox } from "./path-sandbox.js";
 import { resolveReviewableFile } from "./reviewable-file.js";
 import type { RootRegistry } from "./root-registry.js";
 import { WritePolicy } from "./write-policy.js";

@@ -254,8 +254,9 @@ CODEX_MCP_MAX_APP_SERVER_PENDING_REQUESTS=8
 
 For write turns in the same project, pass `resource_keys` to
 `codex_submit_task`. Without them, `workspace-write` and `danger-full-access`
-turns take a broad project write lock. With disjoint keys, the worker may run
-several write turns in parallel.
+turns take a broad project write lock. To run concurrent writers, set
+`CODEX_MCP_MAX_ACTIVE_WRITE_TURNS_PER_PROJECT` above 1 and use disjoint keys.
+Each active writer counts once, regardless of the number of keys.
 
 New status tools:
 
@@ -714,7 +715,7 @@ stay available for compatibility.
 
 Read and diagnostic calls are bounded for agent loops. `codex_list_projects`
 defaults to compact cached output, `codex_search_chats` can return
-`timeBudgetExhausted=true` instead of blocking on a full refresh, and chat reads
+`index_status.time_budget_exhausted=true` instead of blocking on a full refresh, and chat reads
 prefer tracked turn plus hook history before legacy KB fallback. Diagnostics are
 scoped-first: `scopedFindings` drive the next action, while
 `backgroundFindings` are historical context.
@@ -792,7 +793,7 @@ Common variables:
 - `CODEX_MCP_MAX_IMAGE_INPUT_ITEMS`: max image attachments per `codex_submit_task`. Defaults to `10`.
 - `CODEX_MCP_MAX_IMAGE_INPUT_BYTES`: max bytes for one local image input. Defaults to `20000000`.
 - `CODEX_MCP_TURN_STALL_TIMEOUT_SECONDS`: inactivity threshold for stalled-turn reporting. Defaults to `900`.
-- `CODEX_MCP_STALLED_TURN_ACTION`: stalled-turn policy. Defaults to `diagnose_only`.
+- `CODEX_MCP_STALLED_TURN_ACTION`: reported mode only (default `diagnose_only`); `interrupt` does not enable automatic interruption.
 - `CODEX_MCP_APPROVAL_RESPONSE_TIMEOUT_SECONDS`: pending interaction timeout.
 - `CODEX_MCP_INSTRUCTIONS_FILE`: optional UTF-8 text file returned to MCP clients as
   `instructions` in the `initialize` response. Defaults to

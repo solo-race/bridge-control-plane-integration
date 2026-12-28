@@ -81,7 +81,7 @@ it("starts the local fixture and interrupts a specific active turn without doubl
     postRepairGuidance: { instructions: [{ toolName: "codex_collect_diagnostics" }] },
   });
   expect(storage.get_tracked_turn("turn")?.status).toBe("interrupted");
-  expect(storage.list_agent_guidance_attempts()).toHaveLength(2);
+  expect(storage.all("SELECT guard_key FROM agent_guidance_attempts")).toHaveLength(2);
 });
 
 it("previews stale recovery and respects foreign leases, scope, and existing acceptance receipts", async () => {

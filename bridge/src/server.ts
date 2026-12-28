@@ -69,8 +69,8 @@ function attachMcpRequestAuditing(res: Response, context: RequestTelemetryContex
     requestAudit({
       event: "mcp_request_finish",
       request_id: context.request_id,
-      http_method: context.http_method ?? "UNKNOWN",
-      route: context.route ?? "/mcp",
+      http_method: context.http_method,
+      route: context.route,
       status_code: res.statusCode,
       duration_ms: Date.now() - startedAt,
       mcp_session: context.mcp_session,
@@ -103,7 +103,7 @@ function mcpRoute(handler: McpRouteHandler) {
       event: "mcp_request_start",
       request_id: requestContext.request_id,
       http_method: req.method,
-      route: requestContext.route ?? "/mcp",
+      route: requestContext.route,
       mcp_session: requestContext.mcp_session,
       mcp_method: requestContext.mcp_method,
       mcp_tool: requestContext.mcp_tool
@@ -184,8 +184,8 @@ function auditMcpRequestError(
   requestAudit({
     event: "mcp_request_error",
     request_id: context.request_id,
-    http_method: context.http_method ?? "UNKNOWN",
-    route: context.route ?? "/mcp",
+    http_method: context.http_method,
+    route: context.route,
     status_code: statusCode,
     duration_ms: Date.now() - startedAt,
     error_category: errorCategory,

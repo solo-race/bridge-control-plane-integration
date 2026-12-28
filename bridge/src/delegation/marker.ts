@@ -4,6 +4,19 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 
+/** Only stale, unchanged holders may be removed; retry budgets belong to each writer. */
+export async function recoverStaleMarker<T>(
+  root: string,
+  path: string,
+  read: (path: string) => Promise<T | undefined>,
+  isStale: (marker: T) => boolean
+): Promise<"missing" | "active" | "changed" | "recovered"> {
+  const observed = await read(path);
+  if (observed === undefined) return "missing";
+  if (!isStale(observed)) return "active";
+  return await removeClaimedMarker(root, path, observed, read, isStale) ? "recovered" : "changed";
+}
+
 /**
  * Claim a marker by rename before removing it. Recovery has already observed a
  * stale record; release first checks ownership so it won't move a foreign one.

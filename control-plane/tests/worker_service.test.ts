@@ -80,6 +80,20 @@ it("hides terminal operations and stale tracked turns and separates auxiliary op
   });
 });
 
+it("classifies forks by initial message, not a stale turn id or absent slot claim", () => {
+  const { service, storage } = service_fixture();
+  addEntry(storage, "fork-only", "running", { operation_type: "fork_thread", turn_id: "parent" });
+  addEntry(storage, "fork-turn", "scheduled", { operation_type: "fork_thread", request_json: '{"message":"go"}' });
+  const queue = service.worker.codex_get_queue_status({});
+  expect(queue).toMatchObject({
+    queueSummary: { activeTurnSlots: 1, auxiliaryOperations: 1 },
+    runningOperations: [{ operationId: "fork-turn", slotClaim: { claimed: true, projectKey: "project" } }],
+    auxiliaryOperations: [{ operationId: "fork-only" }],
+  });
+  const status = service.operations.codex_get_operation_status({ operation_id: "fork-turn" });
+  expect(status.slotState).toEqual(queue.runningOperations[0].slotClaim);
+});
+
 it("counts scheduled and launching turns, but not stale running records, and can omit planned locks", () => {
   const { storage, service } = service_fixture({ max_active_turns_global: 3 });
   addEntry(storage, "scheduled", "scheduled", { status: "queued" });
@@ -101,7 +115,7 @@ it("bounds command results by Unicode character count and redacts raw paths and 
   const read = (options: Payload = {}) => service.worker.codex_get_worker_command_status({ command_id: commandId, ...options });
   expect(read()).toMatchObject({ status: "queued", pollRecommended: true, resultAvailable: false, result: null });
   const result_json = JSON.stringify({ path: "/secret", nested: [{ sessionPath: "/s", transcriptPath: "/t" }], appServerResult: { secret: "yes" }, text: "🔥" });
-  storage.update_worker_command(commandId, { status: "completed", result_json });
+  storage.run("UPDATE codex_worker_commands SET status = 'completed', result_json = ? WHERE command_id = ?", [result_json, commandId]);
   const storedChars = Array.from(result_json).length;
   expect(read()).toMatchObject({
     status: "completed", resultAvailable: true, resultIncluded: true, resultTruncated: false, resultStoredChars: storedChars,
@@ -123,13 +137,15 @@ it("bounds command results by Unicode character count and redacts raw paths and 
 it("makes timed out and unparseable commands unambiguous, and rejects bad lookups", async () => {
   const { storage, service } = service_fixture({ execution_mode: "client" });
   const { commandId: command_id } = service.enqueue_worker_command("codex_restart_app_server", {});
-  storage.update_worker_command(command_id, { status: "running", last_error: "Timed out", result_json: "{" });
+  storage.run("UPDATE codex_worker_commands SET status = 'running', last_error = 'Timed out', result_json = '{' WHERE command_id = ?",
+    [command_id]);
   expect(service.worker.codex_get_worker_command_status({ command_id })).toMatchObject({
     ok: true, status: "timed_out", commandTimedOut: true, nextRecommendedAction: "inspect_worker_command",
     recommendedPollAfterSeconds: 0, pollRecommended: false, resultIncluded: true,
     resultWarning: "invalid_result_json", result: { parseError: "invalid_result_json", available: true },
   });
-  storage.update_worker_command(command_id, { status: "completed", last_error: null, result_json: "42" });
+  storage.run("UPDATE codex_worker_commands SET status = 'completed', last_error = NULL, result_json = '42' WHERE command_id = ?",
+    [command_id]);
   expect(service.worker.codex_get_worker_command_status({ command_id }).result).toEqual({ value: 42 });
   for (const args of [{ command_id: "unknown" }, {}, { command_id, max_result_chars: 200001 }]) {
     expect((await service.call("codex_get_worker_command_status", args)).error.code).toBe("INVALID_ARGUMENT");

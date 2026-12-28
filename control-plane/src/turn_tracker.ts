@@ -3,10 +3,11 @@ import {
   staleness_seconds, type Payload,
 } from "./common.js";
 import { path_key } from "./config.js";
+import { redact_text } from "./diagnostics.js";
 import { observed_action, type ObservedAction } from "./execution_evidence.js";
 import { execution_json } from "./execution_observation.js";
 import { interaction_row_to_tool } from "./pending_interactions.js";
-import { normalize_turn_status, plan_row_to_tool } from "./operation_payloads.js";
+import { normalize_turn_status, plans_to_tool } from "./operation_payloads.js";
 import { assistant_text, execution_output_source, keep_settled_turn, nonblank, tracked_result } from "./session_result.js";
 import {
   TURN_ACTIVE_STATUSES as ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES as COMPLETION_OBSERVED_STATUSES,
@@ -113,11 +114,7 @@ function truncate(text: string | null | undefined, max_chars: number, marker = "
 
 function journal_text(raw: unknown, max_chars: number): string | null {
   if (raw == null || raw === "") return null;
-  const text = String(raw)
-    .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "[redacted]")
-    .replace(/\bBearer\s+[A-Za-z0-9._-]{12,}\b/gi, "[redacted]")
-    .replace(/\b(api[_-]?key|token|password|secret)\s*[:=]\s*\S+/gi, "$1=[redacted]");
-  return truncate(text, max_chars, "\n[message truncated by hook history]");
+  return truncate(redact_text(raw), max_chars, "\n[message truncated by hook history]");
 }
 
 function safe_metadata(value: unknown): unknown {
@@ -255,7 +252,7 @@ export function turn_progress_status_fields(storage: McpStorage, turn_id: string
   { progress_events = 10, progress_max_chars = 2000, thread_id }: ProgressOptions & { thread_id?: string } = {}): Payload {
   if (progress_events <= 0) return {};
   const rows = storage.list_tracked_turn_progress_events({ turn_id, thread_id, limit: progress_events });
-  const summary = storage.tracked_turn_progress_summary(turn_id, { thread_id });
+  const summary = storage.tracked_turn_progress_summary(turn_id, thread_id);
   const token = json_loads_dict(summary.tokenUsageEvent?.metadata_json);
   const convert = (row: Payload) => progress_event_to_tool(row, progress_max_chars);
   return {
@@ -274,10 +271,6 @@ export function visible_turn_last_error(turn: Payload): string | null {
   // Older rows retain a stale wait indicator after successful completion.
   return turn.status === "completed" && [WAITING_FOR_CLIENT_ERROR, "Waiting for OpenClaw response."].includes(turn.last_error)
     ? null : turn.last_error ?? null;
-}
-
-export function latest_plan_item(plans: Payload[]): Payload | null {
-  return plans.findLast(plan => plan.status === "completed") ?? plans.at(-1) ?? null;
 }
 
 type TurnStatusOptions = ProgressOptions & { last_messages: number; message_max_chars: number };
@@ -300,7 +293,7 @@ export function tracked_turn_status(storage: McpStorage, turn: Payload, options:
   const final_message = trusted && status === "completed" ? truncate(assistant_text(turn), message_max_chars) : null;
   const pending = storage.pending_for_turn(turn).map(interaction_row_to_tool);
   const raw_plans = storage.get_tracked_turn_plans(turn_id, turn.thread_id);
-  const plans = raw_plans.map(row => plan_row_to_tool(row, message_max_chars));
+  const { plans, latestPlan } = plans_to_tool(raw_plans, message_max_chars);
   return {
     ok: true, thread_id: turn.thread_id, threadId: turn.thread_id, turn_id, turnId: turn_id,
     chat_id: turn.chat_id, chatId: turn.chat_id, project_id: turn.project_id, projectId: turn.project_id,
@@ -314,7 +307,7 @@ export function tracked_turn_status(storage: McpStorage, turn: Payload, options:
     last_messages: messages, latestMessages: messages,
     hasMore: storage.count_tracked_turn_messages(turn_id, turn.thread_id) > rows.length,
     lastEventSeq: turn.last_event_seq || 0, requestId: turn.request_id, processGeneration: turn.process_generation,
-    lastError: visible_turn_last_error(turn), final_message, finalMessage: final_message, plans, latestPlan: latest_plan_item(plans),
+    lastError: visible_turn_last_error(turn), final_message, finalMessage: final_message, plans, latestPlan,
     pending_interactions: pending, pendingInteractions: pending, source: turn.source || "storage",
     appServerGeneration: turn.process_generation, stalenessSeconds: staleness_seconds(turn.updated_at),
     ...(trusted ? { sessionResult: tracked_result(turn, raw_plans) } : {}),
@@ -330,12 +323,10 @@ export interface RegisterTurn {
 interface EventContext {
   turn_id: string; thread_id: string; received_at: string; payload: Payload; params: Payload; method: string; attributed: boolean;
 }
-type Waiter = (message: Payload | null) => void;
 
 export class TurnTracker {
   readonly hook_history_enabled: boolean;
   readonly hook_history_max_text_chars: number;
-  private readonly waiters = new Map<string, Set<Waiter>>();
   private readonly active = new Map<string, string>();
 
   constructor(readonly storage: McpStorage, { hook_history_enabled = true, hook_history_max_text_chars = 20_000 } = {},
@@ -357,7 +348,7 @@ export class TurnTracker {
     this.storage.upsert_tracked_turn({
       ...current, turn_id, thread_id, chat_id, project_id, project_path, status, started_at, updated_at,
       execution_json: current?.execution_json ?? execution_json(current, { kind: "progress", method: "turn/start" }, updated_at),
-      source: "app_server", accepted_at: current?.accepted_at || started_at, request_id: options.request_id || current?.request_id,
+      source: "app_server", request_id: options.request_id || current?.request_id,
       process_generation: generation ?? current?.process_generation,
       last_event_seq: current?.last_event_seq || 0,
     });
@@ -497,7 +488,7 @@ export class TurnTracker {
         execution_json: (current || actions.length) ? execution_json(current, { kind: "probe", method, actions }, received_at) : null,
         final_message: status === "completed" ? last_assistant_message : current?.final_message,
         last_assistant_message, result_source, last_error: error || current?.last_error,
-        clear_last_error: TERMINAL_STATUSES.has(status) && !error, source: "app_server", accepted_at: current?.accepted_at || received_at,
+        clear_last_error: TERMINAL_STATUSES.has(status) && !error, source: "app_server",
       };
       this.storage.upsert_tracked_turn(row);
       this.mirror_turn_status(row);
@@ -609,41 +600,14 @@ export class TurnTracker {
         event_hash: message.event_hash, thread_id, turn_id, project_path: prior?.project_path, role: "assistant", text: item.text,
         created_at: message.created_at, sequence: message.sequence, hook_event_name: item.type, text_kind: "assistant_visible",
       });
-      this.storage.commit();
     }
     if (attributed && ["accepted", "started", "running", ""].includes(prior?.status || "")) {
       this.storage.update_tracked_turn_status(turn_id, { status: "first_message_received", updated_at: received_at });
     }
-    this.resolve_first_message(turn_id, message);
-  }
-
-  async wait_first_message(turn_id: string, timeout_seconds: number): Promise<[Payload | null, boolean]> {
-    const turn = this.storage.get_tracked_turn(turn_id);
-    const message = this.storage.get_last_tracked_turn_messages(turn_id, 1, turn?.thread_id).at(-1);
-    if (message) return [message, false];
-    if (TERMINAL_STATUSES.has(turn?.status)) return [null, false];
-    return new Promise(resolve => {
-      const waiters = this.waiters.get(turn_id) ?? new Set<Waiter>();
-      this.waiters.set(turn_id, waiters);
-      const waiter = (message: Payload | null) => { clearTimeout(timer); resolve([message, false]); };
-      const timer = setTimeout(() => {
-        waiters.delete(waiter);
-        if (!waiters.size) this.waiters.delete(turn_id);
-        resolve([null, true]);
-      }, timeout_seconds * 1000);
-      waiters.add(waiter);
-    });
-  }
-
-  private resolve_first_message(turn_id: string, message: Payload | null) {
-    const waiters = this.waiters.get(turn_id);
-    this.waiters.delete(turn_id);
-    waiters?.forEach(resolve => resolve(message));
   }
 
   private finish(turn_id: string, thread_id: string) {
     if (this.active.get(thread_id) === turn_id) this.active.delete(thread_id);
-    this.resolve_first_message(turn_id, null);
   }
 
   get_turn_status(turn_id: string, options: TurnStatusOptions): Payload | null {
@@ -684,10 +648,7 @@ export class TurnTracker {
         });
         if (disconnected) continue;
         storage.update_prompt_submission_by_operation(operation_id, { status, updated_at: at });
-        storage.update_operation_scheduling(operation_id, {
-          queue_status: status, queued_reason: null, updated_at: at, slot_claim: { claimed: false },
-        });
-        storage.release_resource_locks_for_operation(operation_id);
+        storage.release_terminal_claim(operation_id, status, at);
       }
       return active;
     });
@@ -741,7 +702,6 @@ export class TurnTracker {
         created_at: timestamp, sequence: 0, hook_event_name: "AppServerTurnStart", text_kind: "prompt",
       });
     }
-    this.storage.commit();
   }
 
   private mirror_turn_status(row: Payload) {
@@ -756,7 +716,6 @@ export class TurnTracker {
       model: current?.model, permission_mode: current?.permission_mode, last_assistant_message: row.final_message,
       last_error: row.last_error, clear_last_error: row.clear_last_error,
     });
-    this.storage.commit();
   }
 
   private record_hook_message(message: Payload) {

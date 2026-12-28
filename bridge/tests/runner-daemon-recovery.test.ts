@@ -734,7 +734,7 @@ function startDaemon(
       ...overrides
     }
   };
-  const daemon = new DelegationRunnerDaemon({ startup, io: { stdout: () => undefined, stderr: () => undefined } });
+  const daemon = new DelegationRunnerDaemon({ startup });
   const started = { daemon, result: daemon.run() };
   startedDaemons.push(started);
   return started;

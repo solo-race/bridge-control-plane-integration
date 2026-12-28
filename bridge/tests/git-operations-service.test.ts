@@ -710,6 +710,19 @@ describe("GitOperationsService", () => {
     await expect(worktreePaths(fixture.root)).resolves.toEqual([]);
   });
 
+  test("discard cannot bypass cleanup policy for generated, cached, or dependency files", async () => {
+    const fixture = await createRecoverFixture();
+    const service = createService(fixture.root);
+    for (const dir of ["build", "out", ".cache", ".next", "test-results", "node_modules"]) {
+      await mkdir(join(fixture.root, "nested", dir), { recursive: true });
+      const path = `nested/${dir}/artifact.js`;
+      await writeFile(join(fixture.root, path), "generated\n");
+      await expect(service.recover({ discard_paths: [path], expected_head_sha: fixture.head }))
+        .rejects.toMatchObject({ code: "DISCARD_PATH_NOT_ALLOWED" });
+      await expect(readFile(join(fixture.root, path), "utf8")).resolves.toBe("generated\n");
+    }
+  });
+
   test("actual recover cleans up allowed generated artifact", async () => {
     const fixture = await createRecoverFixture({ changedPath: undefined, cleanupArtifact: true });
     const service = createService(fixture.root);

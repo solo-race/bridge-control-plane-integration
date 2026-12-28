@@ -5,10 +5,11 @@ import {
 import { redact_text } from "./diagnostics.js";
 import { invalid_argument, project_not_found, send_failed } from "./errors.js";
 import type { Project } from "./models.js";
-import { operation_request_from_row, plan_row_to_tool } from "./operation_payloads.js";
+import { operation_request_from_row, plans_to_tool } from "./operation_payloads.js";
 import { turn_unavailable } from "./operation_service_turns.js";
 import { classify_plan_artifact, classify_plan_text, plan_candidate_payload, plan_hash_for_text } from "./plan_quality.js";
 import { normalize_public_status_payload } from "./status_assembler.js";
+import { queued_reason_action } from "./statuses.js";
 import {
   DEFAULT_TOOL_START_TIMEOUT_SECONDS, GOAL_COMPLETION_ACTIONS, report_for_status, runtime_policy_public_fields,
   stored_final_report_json,
@@ -36,15 +37,6 @@ export interface WorkflowStatusOptions extends Limits {
   read_only?: boolean;
 }
 
-// Match get_latest_plan_for_turn: completed items first, then completion
-// time, breaking ties by insertion order. Late previews are not replacements.
-function newer_plan(row: Payload, previous?: Payload): boolean {
-  if (!previous) return true;
-  if ((row.status === "completed") !== (previous.status === "completed")) return row.status === "completed";
-  const time = (item: Payload) => item.completed_at ?? item.updated_at ?? item.created_at ?? "";
-  return time(row) >= time(previous);
-}
-
 export function workflow_operation_queue_state(operation: Payload | null): Payload {
   if (!operation) return { available: false };
   const queue = isObject(operation.queueState) ? operation.queueState : {};
@@ -58,10 +50,7 @@ export function workflow_operation_queue_state(operation: Payload | null): Paylo
 
 export function workflow_action_with_queue_pressure(action: string, queue: Payload): string {
   if (!queue.available || queue.queueStatus !== "queued") return action;
-  if (["resource_lock_conflict", "write_project_slot_limit"].includes(queue.queuedReason)) return "wait_for_resource_lock";
-  if (["global_slot_limit", "project_slot_limit", "agent_slot_limit", "thread_slot_limit", "waiting_for_worker",
-    "app_server_backpressure", "worker_unavailable"].includes(queue.queuedReason)) return "wait_for_worker_slot";
-  return action;
+  return queued_reason_action(queue.queuedReason) ?? action;
 }
 export class WorkflowService {
   constructor(readonly ctx: ToolService) {}
@@ -534,9 +523,7 @@ export class WorkflowService {
       this.capture_fallback_plan(plan_turn_id, thread_id, plan_turn);
       planRows = readPlans();
     }
-    const plans = planRows.map(row => plan_row_to_tool(row, message_max_chars));
-    const latestIndex = planRows.reduce((index, row, i) => newer_plan(row, planRows[index]) ? i : index, -1);
-    const latest_plan = plans[latestIndex] ?? null;
+    const { plans, latestPlan: latest_plan, latestIndex } = plans_to_tool(planRows, message_max_chars);
     const planUpdates: Payload = {};
     if (plan_operation) delete plan_operation.finalReport;
     if (latest_plan) {
@@ -617,8 +604,8 @@ export class WorkflowService {
       createdAt: workflow.created_at, updatedAt: workflow.updated_at, completedAt, timestampSource,
       workflowTimestampSource: timestampSource, timestampCorrected,
       clientRequestId: workflow.client_request_id, executionClientRequestId: workflow.execution_client_request_id,
-      latestPlanItemId: workflow.latest_plan_item_id || planUpdates.latest_plan_item_id || null,
-      latestPlanHash: workflow.latest_plan_hash || planUpdates.latest_plan_hash || null,
+      latestPlanItemId: planUpdates.latest_plan_item_id || workflow.latest_plan_item_id || null,
+      latestPlanHash: planUpdates.latest_plan_hash || workflow.latest_plan_hash || null,
       latestReportHash: report ? report.hash || execution_operation?.latestReportHash || null : null,
       workflowRetryState: {
         replacesWorkflowId: metadata.replacesWorkflowId ?? null, replacedByWorkflowId: metadata.replacedByWorkflowId ?? null,
@@ -655,12 +642,8 @@ export class WorkflowService {
     const officialQuality = latest_plan
       ? latest_plan.planQuality || latest_plan.quality || classify_plan_text(latest_plan.markdown || latest_plan.text) : null;
     const candidatePlans: Payload[] = [];
-    const latestByTurn = new Map<string, Payload>();
     for (const row of storage.get_thread_plans(thread_id, 100, project)) {
-      if (row.status !== "completed" || row.turn_id === official_plan_turn_id) continue;
-      if (newer_plan(row, latestByTurn.get(row.turn_id))) latestByTurn.set(row.turn_id, row);
-    }
-    for (const row of latestByTurn.values()) {
+      if (!row.is_latest || row.status !== "completed" || row.turn_id === official_plan_turn_id) continue;
       const turn_id = String(row.turn_id || "");
       const text = String(row.text || "");
       const quality = classify_plan_artifact(text, row.payload_json);

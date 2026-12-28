@@ -13,7 +13,7 @@ import {
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
-import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";

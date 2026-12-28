@@ -1,6 +1,7 @@
 import { readdir } from "node:fs/promises";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { isBuildOutputPath, isDependencyPath } from "./file-classifier.js";
 import { IgnoreEngine } from "./ignore-engine.js";
 import { PathSandbox, validateRepoPath } from "./path-sandbox.js";
 
@@ -103,7 +104,7 @@ export class RepoTreeService {
             continue;
           }
           const isDependency = isDependencyPath(childRepoPath);
-          const isGenerated = isGeneratedPath(childRepoPath);
+          const isGenerated = isBuildOutputPath(childRepoPath);
           if (isDependency && !options.include_dependencies) {
             excludedSummary.dependencies = (excludedSummary.dependencies ?? 0) + 1;
             excludedSummary.default_excludes = (excludedSummary.default_excludes ?? 0) + 1;
@@ -217,12 +218,4 @@ function isExcludedPrefix(repoPath: string, prefixes: string[]): boolean {
   return prefixes.some((prefix) =>
     prefix === "." || repoPath === prefix || repoPath.startsWith(`${prefix}/`)
   );
-}
-
-function isGeneratedPath(repoPath: string): boolean {
-  return /(^|\/)(dist|build|out|coverage)(\/|$)/.test(repoPath);
-}
-
-function isDependencyPath(repoPath: string): boolean {
-  return /(^|\/)node_modules(\/|$)/.test(repoPath);
 }

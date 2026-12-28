@@ -1,9 +1,9 @@
 import type { Stats } from "node:fs";
-import { lstat, realpath } from "node:fs/promises";
+import { lstat, mkdir, realpath } from "node:fs/promises";
 import { isAbsolute, join, posix, relative, sep } from "node:path";
 import { isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { hasFsErrorCode } from "../runtime/fs-helpers.js";
+import { hasFsErrorCode, isNotFoundError } from "../runtime/fs-helpers.js";
 import { normalizeRepoPath } from "./ignore-engine.js";
 
 type BoundaryClassification =
@@ -46,12 +46,7 @@ export class PathSandbox {
 
     try {
       const dotGit = await lstat(join(absolutePath, ".git"));
-      if (dotGit.isDirectory()) {
-        return { kind: "nested_repo", path: normalized };
-      }
-      if (dotGit.isFile()) {
-        return { kind: "submodule", path: normalized };
-      }
+      return { kind: dotGit.isFile() ? "submodule" : "nested_repo", path: normalized };
     } catch (error) {
       if (!hasFsErrorCode(error, "ENOENT", "ENOTDIR")) throw error;
     }
@@ -85,6 +80,43 @@ export function isNormalizedRepoPath(path: string): boolean {
   } catch (error) {
     if (error instanceof RepoReaderError) return false;
     throw error;
+  }
+}
+
+// Check each parent before creating anything. Never follow an alias into a
+// different write glob, an internal run directory or a nested repository.
+export async function checkParents(root: string, path: string, mode: "existing" | "allow_missing" | "create") {
+  if (await realpath(root) !== root) {
+    throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "The approved repository root has moved.");
+  }
+  const sandbox = new PathSandbox(root);
+  let parent = "";
+  for (const part of path.split("/").slice(0, -1)) {
+    parent = parent ? `${parent}/${part}` : part;
+    const absolute = join(root, parent);
+    const stat = await lstat(absolute).catch((error) => {
+      if (!isNotFoundError(error)) throw error;
+    });
+    if (!stat) {
+      if (mode === "allow_missing") return;
+      if (mode !== "create") {
+        throw new RepoReaderError("WRITE_PARENT_MISSING", `Parent directory does not exist: ${parent}`);
+      }
+      await mkdir(absolute);
+    }
+    if (stat?.isSymbolicLink() || await realpath(absolute) !== absolute) {
+      throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "Symbolic link parents are not allowed.");
+    }
+    if ((stat && !stat.isDirectory()) || (await sandbox.classifyBoundary(parent)).kind !== "normal") {
+      throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Not a directory in this repository: ${parent}`);
+    }
+  }
+}
+
+export async function assertRealPathWithinRoot(root: string, target: string): Promise<void> {
+  const [rootReal, targetReal] = await Promise.all([realpath(root), realpath(target)]);
+  if (!isPathWithinRoot(rootReal, targetReal)) {
+    throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "Path escapes approved repository.");
   }
 }
 

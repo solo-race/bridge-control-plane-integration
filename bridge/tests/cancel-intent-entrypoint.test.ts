@@ -439,6 +439,8 @@ describe("cancel entrypoint", () => {
       ["Missing required option: --run.", ["--config", fixture.configPath, "--repo", REPO_ID]],
       ["Invalid value for --run.", [...cliArgs(fixture, "not-a-run-id")]],
       ["Unknown option: --force", ["--config", fixture.configPath, "--repo", REPO_ID, "--run", RUN_ID, "--force"]],
+      ["Unknown option: --control-plane", [...cliArgs(fixture, RUN_ID), "--control-plane=/ignored"]],
+      ["Unknown option: --call-timeout-ms", [...cliArgs(fixture, RUN_ID), "--call-timeout-ms=5"]],
       ["Duplicate option: --repo", [...cliArgs(fixture, RUN_ID), "--repo", REPO_ID]],
       ["Unexpected positional argument: positional", [...cliArgs(fixture, RUN_ID), "positional"]]
     ];
@@ -637,18 +639,23 @@ describe("cancel entrypoint", () => {
     const blockedRunId = "2026-09-16T090003Z-blocked-run";
     const otherBlockedRunId = "2026-09-16T090004Z-other-blocked-run";
     const supervisor = new DelegationSupervisorStore(fixture.root);
-    await supervisor.write({
+    const now = new Date().toISOString();
+    await supervisor.publish({
+      publisher_id: "cancel-intent-test",
+      upstream_status: "unknown",
+      updated_at: now,
       repo_id: REPO_ID,
       runner: "codex_app_server",
       status: "ready",
-      heartbeat_at: new Date().toISOString(),
-      last_scan_at: new Date().toISOString(),
+      heartbeat_at: now,
+      last_scan_at: now,
       last_claimed_run_id: null,
       active_run_id: null,
       stale_after_ms: 120_000,
-      warnings: [],
-      blocked_run_ids: [blockedRunId, otherBlockedRunId]
+      warnings: []
     });
+    await supervisor.addAdmissionBlock(blockedRunId);
+    await supervisor.addAdmissionBlock(otherBlockedRunId);
 
     const result = await runCli(fixture, [...cliArgs(fixture, blockedRunId), "--clear-admission-block"]);
 

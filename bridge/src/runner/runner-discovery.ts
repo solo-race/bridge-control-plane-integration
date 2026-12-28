@@ -60,7 +60,6 @@ export type DiscoveryPass = { scannedAt: string; repos: RepoDiscoveryOutcome[] }
 type RunnerDiscoveryOptions = {
   registry: RootRegistry;
   repoIds: string[];
-  maxRunsPerRepo?: number;
   now?: () => Date;
 };
 
@@ -83,7 +82,6 @@ type RunClassification =
 export class DelegationRunDiscovery {
   private readonly registry: RootRegistry;
   private readonly repoIds: readonly string[];
-  private readonly maxRunsPerRepo: number;
   private readonly now: () => Date;
   private readonly runCursors = new Map<string, number>();
   private passIndex = 0;
@@ -91,12 +89,6 @@ export class DelegationRunDiscovery {
   constructor(options: RunnerDiscoveryOptions) {
     this.registry = options.registry;
     this.repoIds = [...options.repoIds];
-    // A non-positive or fractional bound would stall rotation, so fall back to
-    // the fixed per-pass bound instead of honouring it.
-    const maxRuns = options.maxRunsPerRepo;
-    this.maxRunsPerRepo = Number.isInteger(maxRuns) && (maxRuns as number) >= 1
-      ? maxRuns as number
-      : RUNNER_DISCOVERY_MAX_RUNS_PER_REPO;
     this.now = options.now ?? (() => new Date());
   }
 
@@ -157,7 +149,7 @@ export class DelegationRunDiscovery {
     if (total === 0) {
       return [0, 0];
     }
-    const inspected = Math.min(this.maxRunsPerRepo, total);
+    const inspected = Math.min(RUNNER_DISCOVERY_MAX_RUNS_PER_REPO, total);
     this.runCursors.set(repoId, cursor + inspected);
     return [cursor % total, inspected];
   }
@@ -280,15 +272,12 @@ export class DelegationRunDiscovery {
     const lockStore = new RunnerLockStore(root, { now: this.now });
     // Lease identity mirrors `DelegationConsumer.ensureRecoveryLease`, so
     // discovery and the consumer never fight over their own lease.
-    const lockHostname = hostname();
-    let lease: RunnerLockOwnership | undefined;
+    let lease: RunnerLockOwnership;
     try {
       lease = await lockStore.acquire({
         repo_id: repoId,
         run_id: runId,
-        owner_id: `gpt-repo-runner:${process.pid}:${lockHostname}`.slice(0, 128),
-        pid: process.pid,
-        hostname: lockHostname
+        owner_id: `gpt-repo-runner:${process.pid}:${hostname()}`.slice(0, 128)
       });
     } catch (error) {
       if (isRunnerLockActive(error)) {
@@ -331,12 +320,9 @@ export class DelegationRunDiscovery {
 
   private async releaseLease(
     store: RunnerLockStore,
-    lease: RunnerLockOwnership | undefined,
+    lease: RunnerLockOwnership,
     outcome: RepoDiscoveryOutcome
   ): Promise<void> {
-    if (lease === undefined) {
-      return;
-    }
     try {
       await store.release(lease);
     } catch (error) {

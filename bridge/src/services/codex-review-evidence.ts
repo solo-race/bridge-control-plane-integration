@@ -2,7 +2,7 @@ import type { CodexParsedResult, CodexReviewResult } from "../contracts/codex-ta
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
 import { isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
-import type { GitPathState, GitService } from "./git-service.js";
+import { gitPathStateChanged, type GitPathState, type GitService } from "./git-service.js";
 import type { CodexRunManifest } from "./codex-run-manifest.js";
 import { effectiveForbiddenPatterns, matchesAnyPattern } from "./codex-task-policy.js";
 import { uniqueSorted } from "./unique.js";
@@ -32,7 +32,7 @@ export function indexedBaselineDrift(manifest: DelegationRunManifestV3, currentP
   const baselineStates = new Map(manifest.baseline.initial_path_states!.map((state) => [state.path, state]));
   const currentStates = new Map(currentPathStates.map((state) => [state.path, state]));
   const paths = initialReviewPaths(manifest, manifest.run_id);
-  return paths.filter((path) => stateChanged(baselineStates.get(path), currentStates.get(path)));
+  return paths.filter((path) => gitPathStateChanged(baselineStates.get(path), currentStates.get(path), true));
 }
 
 export function emptyScopeEvidence(): CodexReviewResult["scope_evidence"] {
@@ -110,7 +110,7 @@ export function correlateCodexReviewPaths(input: {
     ? new Map(input.currentPathStates.map((state) => [state.path, state]))
     : undefined;
   const dirtyBaselineAttributed = baselineStates && currentStates
-    ? preExisting.filter((path) => claimedSet.has(path) && stateChanged(baselineStates.get(path), currentStates.get(path)))
+    ? preExisting.filter((path) => claimedSet.has(path) && gitPathStateChanged(baselineStates.get(path), currentStates.get(path), false))
     : [];
   const dirtySet = new Set(dirtyBaselineAttributed);
   const ambiguous = preExisting.filter((path) => claimedSet.has(path) && !dirtySet.has(path));
@@ -215,15 +215,6 @@ function correlateAcceptance(
     complete,
     all_passed: allPassed
   };
-}
-
-function stateChanged(baseline: GitPathState | undefined, current: GitPathState | undefined): boolean {
-  if (!baseline || !current) return false;
-  return baseline.exists !== current.exists
-    || baseline.kind !== current.kind
-    || baseline.content_sha256 !== current.content_sha256
-    || baseline.index_sha256 !== current.index_sha256
-    || baseline.executable !== current.executable;
 }
 
 export function isReviewOperationalArtifact(path: string, runId: string): boolean {

@@ -192,7 +192,8 @@ it("does not expose answers through legacy worker command requests or after a gr
     command_id, command_type: answer, status: "completed", created_at: now_iso(), updated_at: now_iso(),
     request: { toolName: answer, arguments: { interaction_id, answers: { q: marker } } },
   });
-  storage.update_worker_command(command_id, { result_json: JSON.stringify({ ok: true, answered: true, interaction: { interaction_id } }) });
+  storage.run("UPDATE codex_worker_commands SET result_json = ? WHERE command_id = ?",
+    [JSON.stringify({ ok: true, answered: true, interaction: { interaction_id } }), command_id]);
   const poll = () => service.call("codex_get_worker_command_status", { command_id });
   const recent = async () => (await service.call("codex_get_worker_status", { include_recent_commands: true })).recentCommands;
   expect(await poll()).toMatchObject({ result: { answered: true, interaction: { interaction_id } } });

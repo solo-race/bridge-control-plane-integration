@@ -4,6 +4,7 @@ import {
   canonical_json, isObject, optional_string, sha256, truncate_text, type Payload,
 } from "./common.js";
 import { canonical_existing_path, is_allowed_path, path_key, type ServerConfig } from "./config.js";
+import { redact_text } from "./diagnostics.js";
 import { invalid_argument } from "./errors.js";
 import { prompt_hash } from "./prompt_dedup.js";
 
@@ -242,10 +243,7 @@ export function report_for_status(stored: Payload, { message_max_chars }: { mess
 }
 
 export function redacted_preview(value: string, limit = 120): string {
-  const text = value.replace(/[\r\n]/g, " ")
-    .replace(/(api[_-]?key|token|password|secret)\s*[:=]\s*\S+/gi, "$1=[redacted]")
-    .replace(/sk-[A-Za-z0-9_-]{12,}/g, "sk-[redacted]")
-    .replace(/\b\d{8,}:[A-Za-z0-9_-]{20,}\b/g, "[telegram-token-redacted]");
+  const text = redact_text(value, { embedded_keys: true }).replace(/[\r\n]/g, " ");
   const chars = Array.from(text);
   return chars.length > limit ? chars.slice(0, limit).join("") + "..." : text;
 }

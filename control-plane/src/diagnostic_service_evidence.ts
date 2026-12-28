@@ -130,8 +130,7 @@ export class DiagnosticEvidence {
   }
 
   stall_supervisor_snapshot(active_turns: Payload[], pending: Payload[]): Payload {
-    const timeoutSeconds = this.ctx.config.turn_stall_timeout_seconds || 900;
-    const mode = this.ctx.config.stalled_turn_action || "diagnose_only";
+    const { turn_stall_timeout_seconds: timeoutSeconds, stalled_turn_action: mode } = this.ctx.config;
     const pendingTurns = new Set(pending.map(turnId));
     const pendingThreads = new Set(pending.map(threadId));
     const stalledTurns: Payload[] = [];

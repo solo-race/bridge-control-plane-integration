@@ -144,10 +144,12 @@ export async function run_durable_matrix_scenario(run: LiveRun): Promise<Payload
   run.start("durable matrix scenario");
   const queue = await run.tool("codex_get_queue_status", {}, 10);
   const result: Payload = { initialQueue: queue, initialConcurrency: await run.tool("codex_get_concurrency_status", {}, 10) };
-  if (active_slots(queue)) {
+  const initialSlots = active_slots(queue);
+  if (initialSlots !== 0) {
+    const reason = initialSlots === null ? "unknown active slots" : "active work present";
     run.finding("codex_get_queue_status", "durable matrix safety gate", "no active turn slots before starting durable matrix",
-      "active turn slots present", evidence(queue.result || {}), "S1");
-    return run.finish(result, { ok: false, reason: "active work present" }, "Durable Matrix", 30_000);
+      reason, evidence(queue.result || {}), "S1");
+    return run.finish(result, { ok: false, reason }, "Durable Matrix", 30_000);
   }
   const ids = await run.project_ids();
   result.resolvedSandboxProjectIds = ids;

@@ -1,4 +1,4 @@
-import { TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
+import { TERMINAL_RUNNER_STATUSES, type AgentRunnerEvent, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import type { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
 import { matchesBoundOperation } from "./delegation-binding.js";
@@ -93,10 +93,23 @@ export function controlPlaneOperationIdentityInvalid(): RepoReaderError {
   );
 }
 
-export function lifecycleEvidenceInvalid(message: string): RepoReaderError {
-  return new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", message, {
-    diagnostics: { category: "lifecycle_evidence" }
-  });
+/** A single lifecycle observation may be replayed, never recorded twice. */
+export function lifecycleEventIndex(
+  events: AgentRunnerEvent[],
+  type: "input_received" | "input_requested" | "adapter_event",
+  summary: string
+): number {
+  let match = -1;
+  for (const [index, event] of events.entries()) {
+    if (event.event_type !== type || event.summary !== summary) continue;
+    if (match !== -1) {
+      throw new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", `Duplicate ${type} lifecycle evidence was recorded.`, {
+        diagnostics: { category: "lifecycle_evidence" }
+      });
+    }
+    match = index;
+  }
+  return match;
 }
 
 export async function observeSubmitted(

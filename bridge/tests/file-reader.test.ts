@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, open, writeFile, type FileHandle } from "node:fs/promises";
+import { mkdir, open, symlink, writeFile, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test, vi } from "vitest";
 import { invokeTool } from "../src/runtime/direct-invoker.js";
@@ -52,6 +52,10 @@ describe("FileReader", () => {
     await writeFile(join(fixture.root, "secrets", "foo.txt"), "not secret\n");
 
     await expect(reader.read({ path: "secrets/foo.txt" })).rejects.toMatchObject({
+      code: "SECRET_CANDIDATE_BLOCKED"
+    });
+    await symlink(join(fixture.root, "secrets"), join(fixture.root, "alias"), "dir");
+    await expect(reader.read({ path: "alias/foo.txt", override_default_excludes: true })).rejects.toMatchObject({
       code: "SECRET_CANDIDATE_BLOCKED"
     });
   });

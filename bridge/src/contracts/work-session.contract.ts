@@ -1,11 +1,12 @@
 import { z } from "zod";
+import { isRepoRelativeFilePath } from "../policies/repo-relative-file-path.js";
 import { RepoInputSchema } from "./repo.contract.js";
 import { ValidationProfileSchema, ValidationCommandStatusSchema } from "./validation.contract.js";
 
 const NonEmptyStringSchema = z.string().min(1);
 const WorkSessionIdSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,120}$/)
   .refine((id) => id !== "current", "The id current is reserved for the work-session pointer.");
-const RepoRelativePathSchema = z.string().refine(isRepoRelativePathLiteral, {
+const RepoRelativePathSchema = z.string().refine(isRepoRelativeFilePath, {
   message: "Expected a safe repo-relative POSIX path."
 });
 
@@ -112,10 +113,3 @@ export type CurrentWorkSessionInput = z.infer<typeof CurrentWorkSessionInputSche
 export type StartWorkSessionResult = z.infer<typeof StartWorkSessionResultSchema>;
 export type UpdateWorkSessionResult = z.infer<typeof UpdateWorkSessionResultSchema>;
 export type CurrentWorkSessionResult = z.infer<typeof CurrentWorkSessionResultSchema>;
-
-function isRepoRelativePathLiteral(value: string): boolean {
-  if (value.length === 0 || value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value) || value.includes("\\")) {
-    return false;
-  }
-  return value.split("/").every((part) => part.length > 0 && part !== "." && part !== "..");
-}

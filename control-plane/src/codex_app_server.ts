@@ -453,8 +453,8 @@ export class CodexAppServerClient {
         completed_at: failed ? updated_at : null, last_error: failed ? "Codex rejected " + (row.operation_type === "review_start" ? "review/start." : "turn/start.") : null,
       });
       storage.update_prompt_submission_by_operation(operation_id, { status, turn_id: failed ? null : turn_id, updated_at });
-      storage.update_operation_scheduling(operation_id, { queue_status: status, queued_reason: null, updated_at });
-      if (failed) storage.release_resource_locks_for_operation(operation_id);
+      if (failed) storage.release_terminal_claim(operation_id, status, updated_at);
+      else storage.update_operation_scheduling(operation_id, { queue_status: status, queued_reason: null, updated_at });
     });
   }
 
@@ -522,8 +522,6 @@ export class CodexAppServerClient {
     return this.call("thread/fork", params, timeout_seconds);
   }
 
-  thread_list(cwd: string) { return this.call("thread/list", { cwd }, 60); }
-  thread_read(thread_id: string) { return this.call("thread/read", { threadId: thread_id }, 60); }
   thread_name_set(thread_id: string, name: string) { return this.call("thread/name/set", { threadId: thread_id, name }, 30); }
   thread_archive(thread_id: string, timeout_seconds: Timeout = 30) {
     return this.call("thread/archive", { threadId: thread_id }, timeout_seconds);

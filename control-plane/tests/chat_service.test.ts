@@ -67,7 +67,7 @@ it("lists projects compactly by default, honors scoped refresh, aliases, paging 
   const id = project_id_for_path(project);
   expect(initial).toMatchObject({
     totalCount: 1, projects: [{ name: "Project", project_id: id, projectId: id }], compact: true,
-    cacheState: { source: "catalog_refresh", hit: false }, budget: { deepseek_calls: 0 },
+    cacheState: { source: "catalog_refresh", hit: false, timeBudgetSeconds: 5 }, budget: { deepseek_calls: 0 },
   });
   expect(initial.projects[0]).not.toHaveProperty("path");
   const refresh = vi.spyOn(catalog, "refresh");
@@ -133,6 +133,14 @@ it("serves lightweight status, raw tail and plan metadata with persisted budgets
     item_id: "p", turn_id: "thread-2", thread_id: chat_id, status: "completed", text: "chat plan",
     created_at: timestamp, updated_at: timestamp, completed_at: timestamp, sequence: 1, payload_json: "{}",
   });
+  storage.upsert_tracked_plan_item({
+    item_id: "older", turn_id: "thread-2", thread_id: chat_id, status: "completed", text: "earlier plan",
+    created_at: timestamp, updated_at: timestamp, completed_at: "2025-12-31T23:59:59Z", sequence: 2, payload_json: "{}",
+  });
+  storage.upsert_tracked_plan_item({
+    item_id: "preview", turn_id: "thread-3", thread_id: chat_id, status: "in_progress", text: "latest preview",
+    created_at: timestamp, updated_at: timestamp, sequence: 1, payload_json: "{}",
+  });
   const status = service.codex_get_chat_status({ chat_id });
   expect(status).toMatchObject({
     latest_turn: { turn_id: "thread-2", status: "completed" }, last_user_preview: "new user",
@@ -142,6 +150,7 @@ it("serves lightweight status, raw tail and plan metadata with persisted budgets
   expect(status).not.toHaveProperty("messages");
   const chat = await service.codex_get_chat({ chat_id, range: { mode: "all" } });
   expect(chat).toMatchObject({
+    plans: [{ itemId: "p" }, { itemId: "older" }, { itemId: "preview" }],
     latestPlan: { markdown: "chat plan" }, history_summary: { status: "skipped_small_history", messages_summarized: 2 },
     messages: [{ text: "new user", items: [], items_available: true }, { text: "new assistant", items: [], items_available: true }],
     budget: { tool_name: "codex_get_chat", deepseek_calls: 0 },

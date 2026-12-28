@@ -62,6 +62,22 @@ describe("repo_read_many", () => {
     expect(result.skipped).toEqual([]);
   });
 
+  test("paginates explicit paths first, then sorted glob matches without duplicates", async () => {
+    const { context } = await createContext();
+    const input = {
+      repo_id: "fixture",
+      paths: ["src/users.controller.ts", "src/app.ts"],
+      include_globs: ["src/controllers.ts", "src/*.ts"],
+      max_files: 2
+    };
+    const first = await callReadMany(input, context);
+    expect(first.files.map((file) => file.path)).toEqual(input.paths);
+    expect(first).toMatchObject({ matched_count: 4, next_cursor: "2" });
+    const second = await callReadMany({ ...input, cursor: first.next_cursor }, context);
+    expect(second.files.map((file) => file.path)).toEqual(["src/admin.controller.ts", "src/controllers.ts"]);
+    expect(second.truncated).toBe(false);
+  });
+
   test("enforces max_files with a resumable cursor", async () => {
     const { context } = await createContext();
 

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, expect, test, vi } from "vitest";
 import { SearchResponseSchema } from "../src/contracts/search.contract.js";
 import { invokeTool } from "../src/runtime/direct-invoker.js";
-import { FileClassifier } from "../src/services/file-classifier.js";
+import * as fileClassifier from "../src/services/file-classifier.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { RepoTreeService } from "../src/services/repo-tree-service.js";
 import { RootRegistry } from "../src/services/root-registry.js";
@@ -105,7 +105,7 @@ describe("SearchService", () => {
 
   test("repo_search resumes an empty directory page and paginates later matches without rescanning earlier files", async ({ onTestFinished }) => {
     const root = await mkdtemp(join(tmpdir(), "repo-search-pagination-"));
-    const classify = vi.spyOn(FileClassifier.prototype, "classify");
+    const classify = vi.spyOn(fileClassifier, "classifyFile");
     const tree = RepoTreeService.prototype.tree;
     const paginate = vi.spyOn(RepoTreeService.prototype, "tree").mockImplementation(function (this: RepoTreeService, options) {
       return tree.call(this, { ...options, page_size: 3 });

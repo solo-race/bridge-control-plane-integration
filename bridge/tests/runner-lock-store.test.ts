@@ -9,8 +9,7 @@ import {
 } from "../src/delegation/artifact-contracts.js";
 import {
   RUNNER_LOCK_STALE_AFTER_MS,
-  RunnerLockStore,
-  type RunnerLockOwnerInput
+  RunnerLockStore
 } from "../src/delegation/runner-lock-store.js";
 import { runPaths } from "../src/delegation/run-store.js";
 
@@ -48,11 +47,11 @@ describe("RunnerLockStore", () => {
       repo_id: REPO_ID,
       run_id: fixture.runId,
       owner_id: "owner-a",
-      pid: null,
-      hostname: null,
       acquired_at: INITIAL_TIME,
       updated_at: INITIAL_TIME
     });
+    expect(lock).not.toHaveProperty("pid");
+    expect(lock).not.toHaveProperty("hostname");
     expect(lock.lease_token).toEqual(expect.any(String));
     expect(await store.read(REPO_ID, fixture.runId)).toEqual(lock);
   });
@@ -72,7 +71,7 @@ describe("RunnerLockStore", () => {
     const fixture = await createFixture();
     const clock = fakeClock();
     const store = createStore(fixture.root, clock);
-    const first = await acquire(store, fixture.runId, "owner-a", { pid: 41, hostname: "host-a" });
+    const first = await acquire(store, fixture.runId, "owner-a");
     clock.advance(5_000);
 
     const refreshed = await store.refresh({
@@ -137,16 +136,15 @@ describe("RunnerLockStore", () => {
     const fixture = await createFixture();
     const clock = fakeClock();
     const store = createStore(fixture.root, clock);
-    const first = await acquire(store, fixture.runId, "owner-a", {
+    const first = makeLock({
+      owner_id: "owner-a",
       pid: 999_999_999,
       hostname: "host-that-is-not-running"
     });
+    writeLockSync(lockPath(fixture.root, fixture.runId), first);
     clock.advance(1_000);
 
-    await expect(acquire(store, fixture.runId, "owner-b", {
-      pid: process.pid,
-      hostname: "another-host"
-    })).rejects.toBeDefined();
+    await expect(acquire(store, fixture.runId, "owner-b")).rejects.toBeDefined();
     expect(await store.read(REPO_ID, fixture.runId)).toEqual(first);
   });
 
@@ -154,16 +152,15 @@ describe("RunnerLockStore", () => {
     const fixture = await createFixture();
     const clock = fakeClock();
     const store = createStore(fixture.root, clock);
-    const first = await acquire(store, fixture.runId, "owner-a", {
+    const first = makeLock({
+      owner_id: "owner-a",
       pid: process.pid,
       hostname: "current-host"
     });
+    writeLockSync(lockPath(fixture.root, fixture.runId), first);
     clock.advance(RUNNER_LOCK_STALE_AFTER_MS + 1);
 
-    const replacement = await acquire(store, fixture.runId, "owner-b", {
-      pid: 999_999_999,
-      hostname: "host-that-is-not-running"
-    });
+    const replacement = await acquire(store, fixture.runId, "owner-b");
 
     expect(replacement.lease_token).not.toBe(first.lease_token);
     expect(replacement).toMatchObject({
@@ -569,26 +566,8 @@ function createStore(
   return new RunnerLockStore(root, { now: clock.now, ...options });
 }
 
-function ownerInput(
-  runId: string,
-  ownerId: string,
-  metadata: Pick<RunnerLockOwnerInput, "pid" | "hostname"> = {}
-): RunnerLockOwnerInput {
-  return {
-    repo_id: REPO_ID,
-    run_id: runId,
-    owner_id: ownerId,
-    ...metadata
-  };
-}
-
-function acquire(
-  store: RunnerLockStore,
-  runId: string,
-  ownerId: string,
-  metadata: Pick<RunnerLockOwnerInput, "pid" | "hostname"> = {}
-): Promise<AgentRunnerLock> {
-  return store.acquire(ownerInput(runId, ownerId, metadata));
+function acquire(store: RunnerLockStore, runId: string, ownerId: string): Promise<AgentRunnerLock> {
+  return store.acquire({ repo_id: REPO_ID, run_id: runId, owner_id: ownerId });
 }
 
 function lockPath(root: string, runId: string): string {

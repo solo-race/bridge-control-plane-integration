@@ -13,10 +13,6 @@ export interface CodexThreadRow {
   created_at: string | null;
   updated_at: string | null;
   archived: boolean;
-  source: string | null;
-  thread_source: string | null;
-  model: string | null;
-  reasoning_effort: string | null;
   sandbox_policy: Payload | null;
   approval_mode: string | null;
 }
@@ -36,7 +32,6 @@ function thread_row(row: Payload): CodexThreadRow {
     thread_id: String(row.id), rollout_path: clean_windows_path(row.rollout_path),
     cwd: clean_windows_path(row.cwd), title: String(row.title || ""), preview: String(row.preview || ""),
     created_at: ms_to_iso(row.created_at_ms), updated_at: ms_to_iso(row.updated_at_ms), archived: !!row.archived,
-    source: row.source, thread_source: row.thread_source, model: row.model, reasoning_effort: row.reasoning_effort,
     sandbox_policy, approval_mode: row.approval_mode,
   };
 }
@@ -55,7 +50,7 @@ export class CodexStateReader {
       connection.exec("PRAGMA query_only=ON");
       rows = connection.prepare(`
         SELECT id, rollout_path, cwd, title, preview, created_at_ms, updated_at_ms,
-               archived, source, thread_source, model, reasoning_effort, sandbox_policy, approval_mode
+               archived, sandbox_policy, approval_mode
         FROM threads ORDER BY updated_at_ms DESC
       `).all();
     } catch (error) {

@@ -62,7 +62,7 @@ export async function runGitBounded(input: {
       };
       if (code !== 0) {
         reject(new RepoReaderError("GIT_ERROR", result.stderr.trim() || `Git exited with ${code ?? signal ?? "unknown"}.`, {
-          diagnostics: { exit_code: code, signal, stderr_truncated: stderrTruncated }
+          diagnostics: { exit_code: code, signal, stdout_bytes: stdoutBytes, stderr_truncated: stderrTruncated }
         }));
         return;
       }

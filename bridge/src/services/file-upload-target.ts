@@ -4,7 +4,8 @@ import { dirname, join } from "node:path";
 import type { UploadFileInput } from "../contracts/file-transfer.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isAlreadyExistsError, isNotFoundError } from "../runtime/fs-helpers.js";
-import { checkParents, readTransferSnapshot } from "./file-transfer-io.js";
+import { readTransferSnapshot } from "./file-transfer-io.js";
+import { checkParents } from "./path-sandbox.js";
 
 type Target = { complete: true; bytes: Buffer } | { complete: false; mode?: number };
 

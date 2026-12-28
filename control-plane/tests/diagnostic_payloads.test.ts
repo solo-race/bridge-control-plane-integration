@@ -88,7 +88,7 @@ test("file-only logging interoperates with severity filtering and rotates withou
     const log = get_logger("test");
     expect(configure_logging(root)).toBe(path);
     expect(diagnostic_log_path()).toBe(path);
-    log.warning("task %d failed %s", 11, "token=secret-value");
+    log.warning("task %d failed %s", 11, 'token="secret-value"');
     expect(readFileSync(path, "utf8")).not.toContain("secret-value");
     expect(read_log_files(path, { limit: 2, severity: "warning" })).toEqual([
       expect.objectContaining({ message: expect.stringContaining("codex_control_plane_mcp.test: task 11 failed") }),

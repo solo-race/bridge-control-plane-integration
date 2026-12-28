@@ -1,9 +1,8 @@
 import { ZodError } from "zod";
-import { AgentRunnerRunIdSchema, MAX_HANDOFF_BYTES } from "../delegation/artifact-contracts.js";
-import { readRunEntries, readSafeRunArtifact } from "../delegation/safe-artifact.js";
+import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
+import { readRunEntries } from "../delegation/safe-artifact.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { parseCodexRunManifest } from "./codex-run-manifest.js";
-import { codexRunPaths } from "./codex-run-paths.js";
+import { readCodexRunManifest } from "./codex-run-manifest.js";
 
 export const MAX_LINEAGE_CHILDREN = 2 as const;
 const MAX_LINEAGE_SCAN_ENTRIES = 1_000;
@@ -15,10 +14,8 @@ export async function countLineageChildren(root: string, version: 2 | 3, runId: 
   for (const entry of entries) {
     if (!entry.isDirectory() || !AgentRunnerRunIdSchema.safeParse(entry.name).success) continue;
     try {
-      const raw = await readSafeRunArtifact(root, codexRunPaths(entry.name).manifestPath, MAX_HANDOFF_BYTES);
-      if (!raw) continue;
-      const manifest = parseCodexRunManifest(JSON.parse(raw));
-      if (manifest.schema_version !== version) continue;
+      const manifest = await readCodexRunManifest(root, entry.name);
+      if (manifest?.schema_version !== version) continue;
       const ancestor = manifest.schema_version === 2
         ? manifest.lineage?.parent_run_id
         : manifest.task.lineage?.root_run_id;

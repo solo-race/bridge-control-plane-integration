@@ -10,11 +10,11 @@ import {
 } from "../src/delegation/artifact-contracts.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import {
+  finalizeDelegationResult,
   inspectDelegationResult,
-  ResultFinalizer,
+  mapResultInspection,
   type ResultInspection
 } from "../src/runner/result-finalizer.js";
-import { mapResultInspection } from "../src/runner/status-mapper.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import {
@@ -35,7 +35,7 @@ describe("Delegation v3 result-finalizer decision", () => {
     const fixture = await createRun("2026-08-31T130000Z-decision-immediate");
     const result = await writeV3Result(fixture.root, fixture.runId);
 
-    await expect(new ResultFinalizer(fixture.root).finalize(fixture.run)).resolves.toEqual({
+    await expect(finalizeDelegationResult(fixture.input())).resolves.toEqual({
       status: "completion_eligible",
       result,
       warnings: []
@@ -48,7 +48,7 @@ describe("Delegation v3 result-finalizer decision", () => {
     const result = { ...original, summary: "已完成。\n".repeat(8_000) };
     await writeResultBytes(fixture, JSON.stringify(result));
 
-    await expect(new ResultFinalizer(fixture.root).finalize(fixture.run)).resolves.toEqual({
+    await expect(finalizeDelegationResult(fixture.input())).resolves.toEqual({
       status: "completion_eligible",
       result,
       warnings: []
@@ -60,7 +60,7 @@ describe("Delegation v3 result-finalizer decision", () => {
     const original = await writeV3Result(fixture.root, fixture.runId);
     await writeResultBytes(fixture, JSON.stringify({ ...original, summary: "界".repeat(45_000) }));
 
-    await expect(new ResultFinalizer(fixture.root).finalize(fixture.run)).resolves.toEqual({
+    await expect(finalizeDelegationResult(fixture.input())).resolves.toEqual({
       status: "verification_blocked",
       reason: "artifact_invalid",
       warnings: []
@@ -75,7 +75,7 @@ describe("Delegation v3 result-finalizer decision", () => {
       }, 150);
     });
 
-    const decision = await new ResultFinalizer(fixture.root).finalize(fixture.run);
+    const decision = await finalizeDelegationResult(fixture.input());
     const result = await resultPromise;
 
     expect(decision).toEqual({
@@ -89,7 +89,7 @@ describe("Delegation v3 result-finalizer decision", () => {
     const fixture = await createRun("2026-08-31T130002Z-decision-missing");
     const startedAt = Date.now();
 
-    const decision = await new ResultFinalizer(fixture.root).finalize(fixture.run);
+    const decision = await finalizeDelegationResult(fixture.input());
 
     expect(decision).toEqual({
       status: "verification_blocked",
@@ -106,7 +106,7 @@ describe("Delegation v3 result-finalizer decision", () => {
     const resultBytes = await readFile(resultPath);
     await unlink(resultPath);
 
-    const finalization = new ResultFinalizer(fixture.root).finalize(fixture.run);
+    const finalization = finalizeDelegationResult(fixture.input());
     const publication = new Promise<void>((resolve, reject) => {
       setTimeout(() => {
         try {
@@ -136,7 +136,7 @@ describe("Delegation v3 result-finalizer decision", () => {
       }, 150);
     });
 
-    const decision = await new ResultFinalizer(fixture.root).finalize(fixture.run);
+    const decision = await finalizeDelegationResult(fixture.input());
 
     expect(decision).toEqual({
       status: "verification_blocked",
@@ -151,7 +151,7 @@ describe("Delegation v3 result-finalizer decision", () => {
     const fixture = await createRun("2026-08-31T130004Z-decision-acceptance-mismatch");
     await writeV3Result(fixture.root, fixture.runId, { omit_technical_ids: ["TAC-1"] });
 
-    await expect(new ResultFinalizer(fixture.root).finalize(fixture.run)).resolves.toEqual({
+    await expect(finalizeDelegationResult(fixture.input())).resolves.toEqual({
       status: "verification_blocked",
       reason: "acceptance_mismatch",
       warnings: []
@@ -165,7 +165,7 @@ describe("Delegation v3 result-finalizer decision", () => {
       omit_product_ids: ["PAC-2"]
     });
 
-    await expect(new ResultFinalizer(fixture.root).finalize(fixture.run)).resolves.toEqual({
+    await expect(finalizeDelegationResult(fixture.input())).resolves.toEqual({
       status: "agent_blocked",
       result,
       warnings: []
@@ -180,7 +180,7 @@ describe("Delegation v3 result-finalizer decision", () => {
       .replaceAll('"status": "passed"', '"status": "verified"');
     await writeFile(resultPath, verified, "utf8");
 
-    const decision = await new ResultFinalizer(fixture.root).finalize(fixture.run);
+    const decision = await finalizeDelegationResult(fixture.input());
 
     expect(decision.status).toBe("completion_eligible");
     if (decision.status !== "completion_eligible") throw new Error("Expected completion eligibility.");
@@ -232,7 +232,7 @@ describe("Delegation v3 result-finalizer decision", () => {
     await writeLifecycleSnapshot(fixture, "running");
     const before = await snapshotArtifacts(fixture);
 
-    await expect(new ResultFinalizer(fixture.root).finalize(fixture.run)).resolves.toEqual({
+    await expect(finalizeDelegationResult(fixture.input())).resolves.toEqual({
       status: "completion_eligible",
       result,
       warnings: []
@@ -251,7 +251,7 @@ describe("Delegation v3 result-finalizer decision", () => {
     await writeLifecycleSnapshot(fixture, "failed");
     const before = await snapshotArtifacts(fixture);
 
-    await expect(new ResultFinalizer(fixture.root).finalize(fixture.run)).resolves.toEqual({
+    await expect(finalizeDelegationResult(fixture.input())).resolves.toEqual({
       status: "completion_eligible",
       result,
       warnings: []

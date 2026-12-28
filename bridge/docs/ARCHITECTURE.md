@@ -86,7 +86,7 @@ ChatGPT calls a tool with `repo_id` and repo-relative POSIX paths or globs. The 
 Read filesystem access goes through shared safety layers:
 
 ```text
-PathSandbox -> IgnoreEngine -> FileClassifier -> SecretScanner/FileReader
+PathSandbox -> IgnoreEngine -> classifyFile -> secret-patterns/FileReader
 ```
 
 Write filesystem access stays separate from read services:

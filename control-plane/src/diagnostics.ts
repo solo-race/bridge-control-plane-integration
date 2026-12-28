@@ -10,12 +10,47 @@ const ACCOUNT_PRIVATE_FIELDS = new Set([
 
 const SEVERITY_SCORE: Record<string, number> = { error: 3, warning: 2, info: 1, ok: 0 };
 
-export function redact_text(value: unknown, { max_chars }: { max_chars?: number | null } = {}): string {
-  const text = String(value ?? "")
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, "Bearer [redacted]")
+const SECRET_HEADER = /(api[_-]?key|token|password|secret|authorization)(?:\\?["'])?\s*[:=]\s*(?:(?:Bearer|Basic)\s+)?/gi;
+const EMBEDDED_KEY = /sk-[A-Za-z0-9._-]{12,}/gi;
+const STANDALONE_KEY = new RegExp("\\b" + EMBEDDED_KEY.source, EMBEDDED_KEY.flags);
+
+// Find headers independently of values. In mixed shell/JSON logs an escaped
+// or missing quote can make one value overlap the next credential's header.
+function redact_assignments(text: string): string {
+  const single = /(?:\\[\s\S]|[^'\\])*'?/y;
+  const double = /(?:\\[\s\S]|[^"\\])*"?/y;
+  const suffix = /(?:(?![,;&|:]["'][\w-]+["']\s*[:=])\S)*/y;
+  let safe = "", end = 0;
+  for (const header of text.matchAll(SECRET_HEADER)) {
+    if (header.index >= end) safe += text.slice(end, header.index) + header[1] + "=[redacted]";
+    let start = header.index + header[0].length;
+    const quote = text[start] === "\\" ? start + 1 : start;
+    const quoted = text[quote] === "'" ? single : text[quote] === '"' ? double : null;
+    if (quoted) {
+      // A nested opener before the same closing quote is already covered.
+      if (quote + 1 < quoted.lastIndex) continue;
+      quoted.lastIndex = quote + 1;
+      quoted.test(text);
+      start = quoted.lastIndex;
+    }
+    if (start >= end) {
+      suffix.lastIndex = start;
+      suffix.test(text);
+      end = suffix.lastIndex;
+    }
+    if (end === text.length) break;
+  }
+  return safe + text.slice(end);
+}
+
+// History and prompts must catch embedded keys too; a public ID with
+// a task- prefix is not a credential.
+export function redact_text(value: unknown, { max_chars, embedded_keys = false }: {
+  max_chars?: number | null; embedded_keys?: boolean;
+} = {}): string {
+  const text = redact_assignments(String(value ?? "").replace(/Bearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, "Bearer [redacted]"))
     .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[redacted-email]")
-    .replace(/(api[_-]?key|token|password|secret|authorization)\s*[:=]\s*([^\s,;"']+)/gi, "$1=[redacted]")
-    .replace(/\bsk-[A-Za-z0-9_-]{12,}/g, "sk-[redacted]")
+    .replace(embedded_keys ? EMBEDDED_KEY : STANDALONE_KEY, "sk-[redacted]")
     .replace(/\b\d{8,}:[A-Za-z0-9_-]{20,}\b/g, "[telegram-token-redacted]");
   if (max_chars != null && text.length > max_chars) {
     const chars = Array.from(text);
@@ -278,11 +313,11 @@ export function analyze_context(problem_text: string | null, diagnostics: Payloa
     }
   }
 
-  const direct = diagnostics.pendingInteractions;
-  const pending = (Array.isArray(direct) ? direct.length : direct) ? direct : diagnostics.activeWork?.pendingInteractions;
-  const count = typeof pending === "number" ? pending : pending?.length;
+  const pending: Payload[] = diagnostics.pendingInteractions?.length
+    ? diagnostics.pendingInteractions : diagnostics.activeWork?.pendingInteractions ?? [];
+  const count = pending.length;
   if (count) {
-    const methods = Array.isArray(pending) ? pending.map(item => item.method).join(" ").toLowerCase() : "";
+    const methods = pending.map(item => item.method).join(" ").toLowerCase();
     const category = methods.includes("approval") ? "pending_approval" :
       /userinput|elicitation/.test(methods) ? "pending_user_input" : "pending_interaction_stale";
     findings.push(finding(category, "warning", `There are ${count} pending Codex interactions waiting for the MCP client.`,
@@ -342,8 +377,8 @@ function next_steps_for_findings(findings: Payload[]): string[] {
   return steps;
 }
 
-function parse_log_line(line: string): Payload {
-  const text = redact_text(line.replace(/\n+$/, ""), { max_chars: 4000 });
+function parse_log_line(line: string, max_chars: number): Payload {
+  const text = redact_text(line, { max_chars });
   const severity = ["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"].find(level => (" " + text + " ").includes(" " + level + " "));
   return { severity: severity?.toLowerCase() ?? "info", message: text, raw: text };
 }
@@ -359,7 +394,7 @@ export function read_log_files(log_path: string, { limit, severity, max_line_cha
     const parts = content.split(/\r\n|[\r\n]/);
     if (parts.at(-1) === "") parts.pop();
     for (const line of parts) {
-      const entry = parse_log_line(redact_text(line, { max_chars: max_line_chars }));
+      const entry = parse_log_line(line, max_line_chars);
       if (!severity || entry.severity === severity) lines.push({ ...entry, path });
     }
     if (limit > 0 && lines.length > limit) lines.splice(0, lines.length - limit);

@@ -12,11 +12,7 @@ describe("result envelope", () => {
   });
 
   test("redacts sensitive and absolute-path details from errors", () => {
-    const result = createErrorEnvelope({
-      code: "INTERNAL_ERROR",
-      message: "Failed reading /Users/example/repo/.env with token sk-secret",
-      retryable: false
-    });
+    const result = createErrorEnvelope(new Error("Failed reading /Users/example/repo/.env with token sk-secret"));
 
     expect(result.isError).toBe(true);
     expect(result.structuredContent.error.message).not.toContain("/Users/example");

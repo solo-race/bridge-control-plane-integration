@@ -22,7 +22,7 @@ import {
 import { normalizePendingInteractionProjection } from "./question-artifact-projection.js";
 import type { ConsumerSession } from "./delegation-session.js";
 import type { SubmittedDelegationRun } from "./delegation-consumer-types.js";
-import { buildObservedLifecycleStatus, lifecycleEvidenceInvalid } from "./delegation-observation.js";
+import { buildObservedLifecycleStatus, lifecycleEventIndex } from "./delegation-observation.js";
 
 export function answerDeliveryInvalid(reason: string): RepoReaderError {
   return new RepoReaderError(
@@ -225,8 +225,11 @@ async function projectInteraction(
   }
   assertProjectionSessionCompatibility(existingSession, normalized.projection);
   const summary = `awaiting_input turn ${localTurnIndex}`;
-  // Reject duplicate evidence before mutating any artifacts, then check again at append.
-  await hasProjectedInputEvent(observed, summary);
+  // Only the lease holder appends events. Reject duplicate evidence before
+  // mutating artifacts and keep the result for this projection.
+  const store = new DelegationRunStore(observed.root);
+  const events = await store.readEvents(observed.runId, observed.repoId);
+  const alreadyProjected = lifecycleEventIndex(events, "input_requested", summary) !== -1;
 
   if (!sameBinding) {
     await consumer.refreshOwnedLease(observed);
@@ -253,14 +256,14 @@ async function projectInteraction(
   let mapped = observed;
   if (observed.status.status !== "awaiting_input") {
     await consumer.refreshOwnedLease(observed);
-    const status = await new DelegationRunStore(observed.root).writeStatus(
+    const status = await store.writeStatus(
       buildObservedLifecycleStatus(observed.status, "awaiting_input", new Date().toISOString())
     );
     mapped = { ...observed, status };
   }
-  if (!await hasProjectedInputEvent(mapped, summary)) {
+  if (!alreadyProjected) {
     await consumer.refreshOwnedLease(mapped);
-    await new DelegationRunStore(mapped.root).appendEvent({
+    await store.appendEvent({
       repo_id: mapped.repoId,
       run_id: mapped.runId,
       event_type: "input_requested",
@@ -382,27 +385,13 @@ async function ensureProjectionSession(
   });
 }
 
-async function hasProjectedInputEvent(observed: SubmittedDelegationRun, summary: string): Promise<boolean> {
-  const store = new DelegationRunStore(observed.root);
-  const events = await store.readEvents(observed.runId, observed.repoId);
-  const matching = events.filter((event) => event.event_type === "input_requested" && event.summary === summary);
-  if (matching.length > 1) {
-    throw lifecycleEvidenceInvalid("Duplicate input_requested lifecycle evidence was recorded.");
-  }
-  return matching.length === 1;
-}
-
 async function hasResumeEvidence(
   observed: SubmittedDelegationRun,
   turnIndex: number
 ): Promise<boolean> {
   const events = await new DelegationRunStore(observed.root).readEvents(observed.runId, observed.repoId);
   const requestedSummary = `awaiting_input turn ${turnIndex}`;
-  let requestIndex = -1;
-  for (let index = 0; index < events.length; index += 1) {
-    const event = events[index]!;
-    if (event.event_type === "input_requested" && event.summary === requestedSummary) requestIndex = index;
-  }
+  const requestIndex = lifecycleEventIndex(events, "input_requested", requestedSummary);
   return requestIndex >= 0
     && events.slice(requestIndex + 1).some((event) => event.event_type === "thread_resumed");
 }

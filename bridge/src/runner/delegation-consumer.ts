@@ -1,4 +1,3 @@
-import type { PendingInteractionsObservation } from "./pending-interaction-observation.js";
 import { ignoreArtifactReadError } from "../runtime/errors.js";
 import { TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
@@ -12,21 +11,18 @@ import type {
   DelegationRunSelectionInput,
   DelegationSubmissionResult,
   EligibleDelegationRun,
-  PolledDelegationRun,
-  SubmittedDelegationRun
+  PolledDelegationRun
 } from "./delegation-consumer-types.js";
 import { runnerFor } from "./delegation-binding.js";
 import { ConsumerSession, policyBlocked } from "./delegation-session.js";
-import { observeSubmitted, withSubmittedObservation } from "./delegation-observation.js";
 import { hasPendingAnswerRecovery, consumePendingReply } from "./delegation-answers.js";
-import { projectWaitingForUserInput, readValidatedPendingInteractions } from "./delegation-interactions.js";
 import { reconcileOwnedSubmission } from "./delegation-submission.js";
 import { pollSubmitted } from "./delegation-polling.js";
-import { observeAndMapSubmitted, applyLifecycleStatus } from "./delegation-lifecycle.js";
+import { applyLifecycleStatus } from "./delegation-lifecycle.js";
 import { recordRecoveryFailure, settleRecoveryEpisode, loadStopIntent } from "./delegation-recovery.js";
 
 export class DelegationConsumer {
-  private readonly session: ConsumerSession;
+  protected readonly session: ConsumerSession;
 
   constructor(options: DelegationConsumerOptions) {
     this.session = new ConsumerSession(options);
@@ -34,16 +30,13 @@ export class DelegationConsumer {
 
   async claim(input: DelegationRunSelectionInput): Promise<ClaimedDelegationRun> {
     const selected = await this.session.selectStatic(input);
-    // Reject duplicate claims before a heartbeat so a no-op leaves the
-    // lifecycle artifacts byte-identical. Reread after refresh before mutation.
-    if (this.session.hasOwnedLease(selected)) {
-      const observed = await this.session.readSelectedStatus(selected, true);
-      assertClaimable(observed.existingStatus);
-    }
-    const acquiredLease = await this.session.ensureRecoveryLease(selected);
+    const acquiredLease = !this.session.hasOwnedLease(selected) && await this.session.ensureRecoveryLease(selected);
     try {
       const current = await this.session.readSelectedStatus(selected, true);
       assertClaimable(current.existingStatus);
+      // Refresh an existing lease before mutation, but not for a duplicate
+      // claim: rejection must leave every lifecycle artifact byte-identical.
+      if (!acquiredLease) await this.session.refreshOwnedLease(current);
 
       const timestamp = new Date().toISOString();
       const store = new DelegationRunStore(current.root);
@@ -116,10 +109,6 @@ export class DelegationConsumer {
       if (TERMINAL_RUNNER_STATUSES.has(existingStatus.status)) {
         throw policyBlocked("terminal_status", "Delegation run is not eligible for submission reconciliation.");
       }
-      if (!["claimed", "running", "awaiting_input"].includes(existingStatus.status)) {
-        throw lockActive("existing_active_state", "Delegation run is not eligible for submission reconciliation.");
-      }
-
       return await this.reconcileAndConsume(current, existingStatus);
     } catch (error) {
       if (acquiredLease) await this.session.releaseLeaseQuietly(selected);
@@ -150,7 +139,7 @@ export class DelegationConsumer {
         submitted = await reconcileOwnedSubmission(this.session, selected, status);
         if ("submissionStopReason" in submitted) return submitted;
       }
-      const observed = await this.consumePendingReply(selected, submitted);
+      const observed = await consumePendingReply(this.session, selected, submitted);
       // A status read alone cannot establish recovery if the subsequent
       // interaction lookup or answer delivery is still failing.
       await settleRecoveryEpisode(this.session, selected, observed.operation.status);
@@ -238,48 +227,6 @@ export class DelegationConsumer {
 
   async close(): Promise<void> {
     return this.session.close();
-  }
-
-  async select(input: DelegationRunSelectionInput): Promise<EligibleDelegationRun> {
-    return this.session.select(input);
-  }
-
-  async observeSubmitted(input: DelegationRunSelectionInput): Promise<SubmittedDelegationRun> {
-    return observeSubmitted(this.session, input);
-  }
-
-  async observeAndMapSubmitted(input: DelegationRunSelectionInput): Promise<SubmittedDelegationRun> {
-    return observeAndMapSubmitted(this.session, input);
-  }
-
-  /**
-   * Observe only pending interactions for the operation bound to this run.
-   * Provider extensions are discarded by the validator and this method never
-   * writes runner lifecycle, interaction, or control-plane state.
-   */
-  async observePendingInteractions(input: DelegationRunSelectionInput): Promise<PendingInteractionsObservation> {
-    return withSubmittedObservation(this.session, input, "read_only", (observed, adapter) =>
-      readValidatedPendingInteractions(adapter, observed.operation)
-    );
-  }
-
-  async projectPendingInteractions(input: DelegationRunSelectionInput): Promise<SubmittedDelegationRun> {
-    return withSubmittedObservation(this.session, input, "cache_status", (observed, adapter) =>
-      projectWaitingForUserInput(this.session, observed, adapter)
-    );
-  }
-
-  /**
-   * Consume the immutable public reply for the currently projected question.
-   * The private delivery checkpoint is written before the upstream call and
-   * is only advanced after the upstream reports the exact interaction as
-   * answered. No answer text is copied into runner metadata.
-   */
-  async consumePendingReply(
-    input: DelegationRunSelectionInput,
-    fallback?: SubmittedDelegationRun
-  ): Promise<SubmittedDelegationRun> {
-    return consumePendingReply(this.session, input, fallback);
   }
 
   async pollSubmitted(

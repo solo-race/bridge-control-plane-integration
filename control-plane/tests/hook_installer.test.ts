@@ -45,14 +45,22 @@ test("installer preserves other handlers, migrates old commands, and stores abso
   expect(handler.commandWindows).not.toContain("python");
   expect(installed.SessionStart[0].matcher).toBe("startup|resume|clear|compact");
   expect(installed.PostCompact[0].matcher).toBe("manual|auto");
-  expect(install_hooks(options)).toMatchObject({ changed: false, changedEvents: [] });
+  const formatted = JSON.stringify(read(hooks_json));
+  writeFileSync(hooks_json, formatted);
+  expect(install_hooks({ ...options, max_text_chars: 2000 })).toMatchObject({
+    changed: false, changedEvents: [], backupPath: null,
+  });
+  expect(readFileSync(hooks_json, "utf8")).toBe(formatted);
+  expect(read(result.configPath).maxTextChars).toBe(2000);
   expect(hook_status(options)).toMatchObject({ installed: true, configExists: true, stateDb: state_db, stateDbExists: false });
   expect(doctor_hooks({ codex_home }).doctor).toEqual({ dbWritable: true, dbError: null, allEventsInstalled: true });
   expect(hook_status(options).stateDbExists).toBe(true);
   expect(uninstall_hooks(options)).toMatchObject({ installed: false, removedHandlers: 5 });
   original.hooks.Stop[0].hooks.shift();
   expect(read(hooks_json)).toEqual(original);
-  expect(uninstall_hooks(options).removedHandlers).toBe(0);
+  writeFileSync(hooks_json, JSON.stringify(original));
+  expect(uninstall_hooks(options)).toMatchObject({ removedHandlers: 0, backupPath: null });
+  expect(readFileSync(hooks_json, "utf8")).toBe(JSON.stringify(original));
 });
 
 test("a malformed hooks file cannot be silently overwritten by install or uninstall", () => {
@@ -68,19 +76,19 @@ test("journal idempotency, stable legacy IDs, redaction, turn metadata and corre
   const options = { state_db };
   const user = {
     hook_event_name: "UserPromptSubmit", session_id: "hook-thread", turn_id: "hook-turn", cwd: root,
-    prompt: "Find hook needle with api_key=SECRETSECRET", model: "gpt-5.5", permission_mode: "never",
+    prompt: "Find hook needle with api_key='two words'", model: "gpt-5.5", permission_mode: "never",
     timestamp: "2026-01-01T00:00:00Z",
   };
   expect(record_payload(user, options)).toMatchObject({ recorded: true, insertedMessages: 1 });
   expect(record_payload(user, options).insertedMessages).toBe(0);
   const stop = {
-    ...user, hook_event_name: "Stop", last_assistant_message: "draft", error: "error token=SECRETSECRET",
+    ...user, hook_event_name: "Stop", last_assistant_message: "draft", error: "error token='test'",
     timestamp: "2026-01-01T00:00:01Z",
   };
   expect(record_payload(stop, options).insertedMessages).toBe(1);
   const storage = new McpStorage(state_db);
   try {
-    expect(storage.get_hook_turn("hook-turn")).toMatchObject({ status: "failed", last_error: "error token=[REDACTED]" });
+    expect(storage.get_hook_turn("hook-turn")).toMatchObject({ status: "failed", last_error: "error token=[redacted]" });
     expect(record_payload({
       ...stop, error: null, last_assistant_message: [{ text: "Final" }, { content: "Bearer " + "abcdefghijklmnop" }],
     }, options).insertedMessages).toBe(0);
@@ -88,10 +96,10 @@ test("journal idempotency, stable legacy IDs, redaction, turn metadata and corre
     const messages = storage.list_hook_messages({ thread_id: "hook-thread" });
     expect(messages[0]).toMatchObject({
       message_id: "hook_a601c5366ec169f9d1e0d2b99780599d488adcf3b9b1c257564a38035e4a3a50",
-      event_hash: "76f1f2b11d584ed091e034007e00d940cc48903a32e81ed0ae1c0cfb19b7f5f4",
-      text: "Find hook needle with api_key=[REDACTED]",
+      event_hash: "2b80005622e0fe26326d459004d91e8227bf1fcbb0c4d01683fd8e299543d008",
+      text: "Find hook needle with api_key=[redacted]",
     });
-    expect(messages[1].text).toBe("Final\nBearer [REDACTED]");
+    expect(messages[1].text).toBe("Final\nBearer [redacted]");
     expect(storage.get_hook_thread("hook-thread")).toMatchObject({ title: messages[0].text, project_path: root });
     expect(storage.get_hook_turn("hook-turn")).toMatchObject({
       status: "completed", last_assistant_message: messages[1].text, completed_at: "2026-01-01T00:00:01+00:00",

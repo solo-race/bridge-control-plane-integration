@@ -5,6 +5,7 @@ import type {
 } from "../contracts/codex-task.contract.js";
 import type { DelegationResultV3, DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
+import { flattenConnectedChanges } from "./delegation-v3-normalizer.js";
 import type { CodexRunManifest } from "./codex-run-manifest.js";
 
 type GitReview = NonNullable<CodexReviewResult["git_review"]>;
@@ -61,11 +62,7 @@ export function buildDelegationV3ProductEvidence(input: {
   );
   const changedPaths = input.scope.newly_observed_paths.slice(0, 100);
   const changedSet = new Set(changedPaths);
-  const flattenedConnectedChanges = (input.result?.connected_changes ?? []).flatMap((entry) =>
-    "path" in entry
-      ? [{ path: entry.path, reason: entry.reason }]
-      : entry.paths.map((path) => ({ path, reason: entry.reason, category: entry.category }))
-  );
+  const flattenedConnectedChanges = flattenConnectedChanges(input.result?.connected_changes ?? []);
   const connectedChanges = flattenedConnectedChanges
     .filter(({ path }) => changedSet.has(path))
     .slice(0, 100)

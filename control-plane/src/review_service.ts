@@ -75,7 +75,7 @@ export class ReviewService {
     const model = optional_string(args.model);
     const approval_policy = config.inherit_permissions ? null : approval_policy_for_start(args.approval_policy, config.default_approval_policy);
     const sandbox = config.inherit_permissions ? null : sandbox_policy(args.sandbox) || config.default_sandbox_policy;
-    const signal = operation_id ? this.ctx.operation_tasks.get(operation_id)?.controller.signal : undefined;
+    const signal = this.ctx.operation_tasks.get(operation_id)?.controller.signal;
     signal?.throwIfAborted();
     const client = await this.ctx.app();
     signal?.throwIfAborted();
@@ -261,7 +261,7 @@ export class ReviewService {
       if (!storage.create_operation({
         ...queued, operation_id, client_request_id: "workflow:" + workflow_id + ":review",
         operation_type: "review_start", chat_id: source, request_json: canonical_json(request, true), cwd,
-        submitter_config_fingerprint: this.ctx.config_fingerprint, worker_config_summary_json: this.ctx.config_summary_json,
+        submitter_config_fingerprint: this.ctx.config_fingerprint,
       })) throw send_failed("Could not queue the review operation.");
       storage.create_workflow({
         ...queued, workflow_kind: "code_review", client_request_id, current_operation_id: operation_id,

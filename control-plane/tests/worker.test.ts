@@ -7,6 +7,7 @@ import { LocalWorktree } from "../src/local_workspace.js";
 import { ToolService } from "../src/tools.js";
 import { CentralWorker, worker_command_timeout_seconds } from "../src/worker.js";
 import { service_fixture } from "./service_fixture.js";
+import { lifecycle_actions } from "./storage_fixture.js";
 
 function setup(options: ConstructorParameters<typeof ServerConfig>[0] = {}) {
   const fixture = service_fixture({ execution_mode: "client", ...options });
@@ -317,8 +318,77 @@ it("retains the project lock when stored resource hints are malformed or unresol
   }
 });
 
+it("counts scheduled writers once per project even if locks are lost and excludes the retrying operation", () => {
+  const { worker, add, storage, makeWorker } = setup();
+  const write = { sandbox: "workspace-write" };
+  const first = add("first", {}, write, ["one", "two"]);
+  const second = add("second", {}, write, ["three"]);
+  const markScheduled = (row: Payload, scheduler: CentralWorker) => {
+    const decision = scheduler.can_start_operation(row);
+    expect(decision.allowed).toBe(true);
+    storage.replace_resource_locks_for_operation({ operation_id: row.operation_id, locks: decision.locks });
+    storage.update_operation_scheduling(row.operation_id, {
+      queue_status: "scheduled", queued_reason: null, updated_at: now_iso(), slot_claim: decision.slotClaim,
+    });
+  };
+  markScheduled(first, worker);
+  expect(worker.can_start_operation(first).allowed).toBe(true);
+  expect(worker.can_start_operation(second).reason).toBe("write_project_slot_limit");
+  expect(worker.can_start_operation(add("read", {}, { sandbox: "read-only" })).allowed).toBe(true);
+  expect(worker.can_start_operation(add("other", { project_id: "other" }, write)).allowed).toBe(true);
+  const two = makeWorker({ max_active_write_turns_per_project: 2 });
+  markScheduled(second, two);
+  storage.release_resource_locks_for_operation("first");
+  expect(worker.can_start_operation(second).reason).toBe("write_project_slot_limit");
+  expect(two.can_start_operation(second).allowed).toBe(true);
+  expect(two.can_start_operation(add("third", {}, write, ["four"])).reason).toBe("write_project_slot_limit");
+  expect(two.can_start_operation(add("overlap", {}, write, ["one"])).reason).toBe("resource_lock_conflict");
+});
+
+it.each([true, false])("recovers a scheduled turn's permissions after changing workers (inherited: %s)", inherit_permissions => {
+  const { submit, storage, add, makeWorker } = setup({ inherit_permissions });
+  const first = submit("work in the first scope", { sandbox: "read-only", resource_keys: ["one"] });
+  storage.update_operation_scheduling(first, { queue_status: "scheduled", queued_reason: null, updated_at: now_iso() });
+  const peer = makeWorker({ inherit_permissions: !inherit_permissions });
+  const same = add("same", {}, { sandbox: "workspace-write" }, ["one"]);
+  const disjoint = add("disjoint", {}, { sandbox: "workspace-write" }, ["two"]);
+  expect(peer.can_start_operation(same).reason).toBe(inherit_permissions ? "resource_lock_conflict" : null);
+  expect(peer.can_start_operation(disjoint).reason).toBe(inherit_permissions ? "write_project_slot_limit" : null);
+});
+
+it.each([
+  ["workspaceWrite", "default", true],
+  ["readOnly", "plan", true],
+  ["readOnly", "default", false],
+] as const)("uses the recovering worker's %s policy for %s requests without a sandbox", (type, mode, writes) => {
+  const { submit, storage, makeWorker } = setup({ inherit_permissions: true });
+  const peer = makeWorker({ inherit_permissions: false, default_sandbox_policy: { type } });
+  const first = submit("active writer", { resource_keys: ["one"] });
+  storage.update_operation_scheduling(first, { queue_status: "scheduled", queued_reason: null, updated_at: now_iso() });
+  for (const [key, reason] of [["one", "resource_lock_conflict"], ["two", "write_project_slot_limit"]]) {
+    const id = submit("queued " + key, { resource_keys: [key], collaboration_mode: mode });
+    const operation = storage.get_operation(id)!;
+    expect(JSON.parse(operation.request_json)).not.toHaveProperty("sandbox");
+    expect(peer.can_start_operation(operation).reason).toBe(writes ? reason : null);
+  }
+});
+
+it("does not assume a read-only override was applied during cross-config recovery", () => {
+  const { worker, submit, storage, add, makeWorker } = setup();
+  const first = submit("recovered by an inheriting worker", { sandbox: "read-only", resource_keys: ["one"] });
+  const peer = makeWorker({ inherit_permissions: true });
+  const now = now_iso();
+  expect(storage.acquire_operation_lease(first, {
+    lease_owner: peer.worker_id, now, lease_expires_at: future_iso(60), allow_cross_config_recovery: true,
+    worker_config_fingerprint: peer.service.config_fingerprint,
+  })).not.toBeNull();
+  storage.update_operation_scheduling(first, { queue_status: "scheduled", queued_reason: null, updated_at: now });
+  expect(worker.can_start_operation(add("same", {}, { sandbox: "workspace-write" }, ["one"])).reason)
+    .toBe("resource_lock_conflict");
+});
+
 it("keeps a live writer's scope exclusive after its lock TTL or a worker upgrade", () => {
-  const { worker, add, storage } = setup();
+  const { worker, add, storage } = setup({ max_active_write_turns_per_project: 2 });
   const write = { sandbox: "workspace-write" };
   const row = add("old", { operation_type: "send_message", thread_id: "existing", turn_id: "live", status: "running" },
     { sandbox: "respect_existing" }, ["one"]);
@@ -415,6 +485,7 @@ it("releases locks and scheduling for terminal, non-slot and inactive turns, not
     storage.update_operation_scheduling(queue_status, { queue_status, queued_reason: null, updated_at: now_iso() });
   }
   worker.cleanup_terminal_scheduling();
+  expect(storage.list_resource_locks({ operation_id: "terminal" })).toEqual([]);
   worker.cleanup_terminal_locks();
   expect(storage.list_resource_locks().map(row => row.operation_id).sort()).toEqual(["live", "pi"]);
   for (const operation_id of ["terminal", "scheduled", "running"]) {
@@ -525,7 +596,8 @@ it("expires a lost owner's queued or claimed interruption without replaying it o
   const call = vi.spyOn(worker.service.app_server!, "turn_interrupt");
   for (const status of ["queued", "running"]) {
     const { commandId } = await client.call("codex_interrupt_turn", { operation_id, timeout_seconds: 1 });
-    storage.update_worker_command(commandId, { status, updated_at: future_iso(-5), worker_id: status === "running" ? worker.worker_id : null });
+    storage.run("UPDATE codex_worker_commands SET status = ?, updated_at = ?, worker_id = ? WHERE command_id = ?",
+      [status, future_iso(-5), status === "running" ? worker.worker_id : null, commandId]);
     await peer.process_worker_commands();
     await worker.process_worker_commands();
     expect(client.worker.codex_get_worker_command_status({ command_id: commandId })).toMatchObject({
@@ -578,7 +650,7 @@ it("does not start compaction when a resume completes after the command deadline
     late.resolve({});
     await vi.advanceTimersByTimeAsync(0);
     expect(compact).not.toHaveBeenCalled();
-    expect(storage.list_thread_lifecycle_actions()[0]?.status).toBe("failed");
+    expect(lifecycle_actions(storage)[0]?.status).toBe("failed");
   } finally { vi.useRealTimers(); }
 });
 

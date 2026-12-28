@@ -71,13 +71,6 @@ export class ControlPlaneClient {
   private closePromise: Promise<void> | undefined;
 
   constructor(options: ControlPlaneClientOptions) {
-    if (options.callTimeoutMs !== undefined
-      && (!Number.isInteger(options.callTimeoutMs) || options.callTimeoutMs < 1 || options.callTimeoutMs > 300_000)) {
-      throw new RepoReaderError(
-        "RUNNER_CONTROL_PLANE_INVALID_REQUEST",
-        "Codex control-plane call timeout is invalid."
-      );
-    }
     this.executablePath = options.executablePath;
     this.runner = options.runner;
     this.routing = options.routing;
@@ -85,7 +78,7 @@ export class ControlPlaneClient {
   }
 
   async connect(): Promise<void> {
-    if (this.connectionState() === "connected") return;
+    if (this.state === "connected") return;
     if (this.connectPromise) return this.connectPromise;
     if (this.closePromise) await this.closePromise;
     if (this.connectionState() === "connected") return;
@@ -207,6 +200,7 @@ export class ControlPlaneClient {
     }
   }
 
+  // TypeScript retains pre-await narrowing even when a transport callback can change state.
   private connectionState(): ConnectionState {
     return this.state;
   }

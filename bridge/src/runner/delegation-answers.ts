@@ -26,7 +26,7 @@ import {
   TERMINAL_OPERATION_STATUSES,
   buildSubmittedObservation,
   connectHealthyAdapter,
-  lifecycleEvidenceInvalid,
+  lifecycleEventIndex,
   observeSubmitted,
   withSubmittedObservation
 } from "./delegation-observation.js";
@@ -516,13 +516,7 @@ async function persistConsumedReply(
 
   const inputReceivedSummary = `input_received turn ${turnIndex}`;
   const events = await runStore.readEvents(observed.runId, observed.repoId);
-  const inputReceived = events.filter(
-    (event) => event.event_type === "input_received" && event.summary === inputReceivedSummary
-  );
-  if (inputReceived.length > 1) {
-    throw lifecycleEvidenceInvalid("Duplicate input_received lifecycle evidence was recorded.");
-  }
-  if (inputReceived.length === 0) {
+  if (lifecycleEventIndex(events, "input_received", inputReceivedSummary) === -1) {
     await consumer.refreshOwnedLease(observed);
     await runStore.appendEvent({
       repo_id: observed.repoId,

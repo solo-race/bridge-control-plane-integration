@@ -62,7 +62,7 @@ it("combines allowed state rows, rollouts and archived flags without touching ex
   const chats = catalog.list_project_chats("Example");
   expect(chats).toMatchObject([{ chat_id: "visible", title: "UI title", source: "mixed", last_message_preview: "preview" }]);
   expect(catalog.list_project_chats(project, true)).toHaveLength(2);
-  expect(catalog.get_thread_row("visible")?.model).toBe("test");
+  expect(catalog.get_thread_row("visible")).toMatchObject({ approval_mode: "never", sandbox_policy: {} });
   expect(catalog.get_thread_row("outside")).toBeNull();
   expect(catalog.get_chat("foreign")).toBeNull();
   expect(catalog.locate_transcript(chats[0])).toBe(path);
@@ -85,8 +85,8 @@ it("filters stale cache rows and resolves old project IDs, names and canonical p
   }
   const expected = project_id_for_path(project);
   expect(catalog.load_cached_projects().map(p => p.project_id)).toEqual([expected]);
-  for (const ref of [project, "Example", "EXAMPLE", "old", expected]) expect(catalog.resolve_project_id(ref)).toBe(expected);
-  expect(catalog.resolve_project_id("foreign")).toBeNull();
+  for (const ref of [project, "Example", "EXAMPLE", "old", expected]) expect(catalog.get_project(ref)?.project_id).toBe(expected);
+  expect(catalog.get_project("foreign")).toBeNull();
   expect(catalog.get_registered_project(expected)).toBeNull();
 });
 

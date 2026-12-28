@@ -102,41 +102,6 @@ export const CodexTaskInputSchema = RepoInputSchema.extend({
   run_id: CodexRunIdSchema.optional()
 });
 
-export const CodexTaskWriteInputSchema = CodexTaskInputSchema.extend({
-  dry_run: z.boolean().optional().describe("For repo_write_codex_task only: render and validate without writing files."),
-  include_prompt: z.boolean().optional().describe("Include prompt_markdown in write output. Defaults to false for compact responses."),
-  reason: z.string().min(1).max(500).refine((value) => !value.includes("\0"), "NUL characters are not allowed.").optional()
-    .describe("Short audit reason for writing the task locally.")
-});
-
-export const CodexTaskResultSchema = z.object({
-  ok: z.literal(true),
-  repo_id: z.string(),
-  run_id: CodexRunIdSchema,
-  prompt_path: z.string(),
-  result_path: z.string(),
-  result_json_path: z.string(),
-  manifest_path: z.string(),
-  prompt_sha256: z.string().regex(/^[a-f0-9]{64}$/),
-  prompt_byte_count: z.number().int().nonnegative(),
-  prompt_markdown: z.string(),
-  codex_user_prompt: z.string(),
-  next_steps: z.array(z.string()),
-  warnings: z.array(z.string())
-});
-
-export const CodexTaskWriteResultSchema = CodexTaskResultSchema.omit({ prompt_markdown: true }).extend({
-  prompt_markdown: z.string().optional(),
-  dry_run: z.boolean(),
-  written_paths: z.array(z.string()),
-  next_tool_payloads: z.object({
-    repo_agent_runs: z.object({
-      repo_id: z.string().min(1),
-      run_id: CodexRunIdSchema
-    }).strict()
-  }).strict().optional()
-});
-
 export const CodexReviewInputSchema = RepoInputSchema.extend({
   run_id: CodexRunIdSchema.describe("Codex run id under .chatgpt/codex-runs."),
   max_files: z.number().int().positive().optional().describe("Maximum git diff files to summarize.")
@@ -194,8 +159,7 @@ const CodexReviewIntegritySchema = z.object({
   prompt_hash_matches: z.boolean().optional(),
   prompt_byte_count_matches: z.boolean().optional(),
   prompt_content_matches: z.boolean().optional(),
-  baseline_matches: z.boolean().optional()
-,
+  baseline_matches: z.boolean().optional(),
   task_binding_matches: z.boolean().optional(),
   product_binding_matches: z.boolean().optional(),
   authorization_matches: z.boolean().optional()
@@ -358,8 +322,7 @@ export const CodexReviewAttestedEvidenceSchema = z.object({
   evidence: z.string().min(1).max(2_000).refine((value) => !value.includes("\0"), "NUL characters are not allowed.")
 }).strict();
 
-export const CodexReviewAttestationStatusSchema = z.object({
-  status: z.enum(["missing", "valid", "stale", "tampered", "unavailable"]),
+const ReviewAttestationSummary = z.object({
   review_path: z.string(),
   verdict: z.enum(["passed", "failed", "not_applicable"]).optional(),
   reviewed_at: z.string().datetime().optional(),
@@ -368,6 +331,11 @@ export const CodexReviewAttestationStatusSchema = z.object({
   evidence: z.array(CodexReviewAttestedEvidenceSchema).max(20).optional(),
   reasons: z.array(z.string().min(1).max(160)).max(20)
 }).strict();
+
+export const CodexReviewAttestationStatusSchema = z.discriminatedUnion("status", [
+  ReviewAttestationSummary.extend({ status: z.literal("valid") }).required({ review_sha256: true }),
+  ReviewAttestationSummary.extend({ status: z.enum(["missing", "stale", "tampered", "unavailable"]) })
+]);
 
 const CodexReviewScopeSchema = z.object({
   newly_observed_paths: z.array(z.string()),
@@ -443,11 +411,6 @@ export type CodexReviewState = z.infer<typeof CodexReviewStateSchema>;
 export type CodexReviewAttestationStatus = z.infer<typeof CodexReviewAttestationStatusSchema>;
 
 export type CodexTask = z.output<typeof CodexTaskInputSchema>;
-export type CodexTaskInput = z.input<typeof CodexTaskInputSchema>;
-export type CodexTaskWrite = z.output<typeof CodexTaskWriteInputSchema>;
-export type CodexTaskWriteInput = z.input<typeof CodexTaskWriteInputSchema>;
-export type CodexTaskResult = z.infer<typeof CodexTaskResultSchema>;
-export type CodexTaskWriteResult = z.infer<typeof CodexTaskWriteResultSchema>;
 export type CodexReviewInput = z.infer<typeof CodexReviewInputSchema>;
 export type CodexParsedResult = z.infer<typeof CodexParsedResultSchema>;
 export type CodexReviewResult = z.infer<typeof CodexReviewResultSchema>;

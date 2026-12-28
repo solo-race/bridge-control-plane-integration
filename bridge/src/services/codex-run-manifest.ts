@@ -1,11 +1,10 @@
 import { z } from "zod";
 import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
-import {
-  CodexCorrectiveLineageSchema,
-  CodexRunManifestV2Schema,
-  type CodexRunManifestV2
-} from "../legacy/codex-v2/manifest.js";
+import { MAX_HANDOFF_BYTES } from "../delegation/artifact-contracts.js";
+import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
+import { CodexRunManifestV2Schema, type CodexRunManifestV2 } from "../legacy/codex-v2/manifest.js";
 import { RepoReaderError } from "../runtime/errors.js";
+import { codexRunPaths } from "./codex-run-paths.js";
 import { parseDelegationManifestV3 } from "./delegation-v3-normalizer.js";
 
 const CodexRunManifestV1Schema = z.object({
@@ -18,14 +17,23 @@ const CodexRunManifestV1Schema = z.object({
   forbidden_paths: z.array(z.string()).default([])
 }).passthrough();
 
-export {
-  CodexCorrectiveLineageSchema,
-  CodexRunManifestV2Schema
-};
 export type { CodexRunManifestV2 };
 
 export type CodexRunManifestV1 = z.infer<typeof CodexRunManifestV1Schema>;
 export type CodexRunManifest = CodexRunManifestV1 | CodexRunManifestV2 | DelegationRunManifestV3;
+
+export async function readCodexRunManifest(root: string, runId: string): Promise<CodexRunManifest | undefined> {
+  const text = await readSafeRunArtifact(root, codexRunPaths(runId).manifestPath, MAX_HANDOFF_BYTES);
+  return text === undefined ? undefined : parseCodexRunManifest(JSON.parse(text));
+}
+
+export function isMatchingV3Manifest(
+  manifest: CodexRunManifest,
+  repoId: string,
+  runId: string
+): manifest is DelegationRunManifestV3 {
+  return manifest.schema_version === 3 && manifest.repo_id === repoId && manifest.run_id === runId;
+}
 
 export function parseCodexRunManifest(value: unknown): CodexRunManifest {
   if (typeof value !== "object" || value === null || !("schema_version" in value)) {

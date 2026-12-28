@@ -1,23 +1,14 @@
 #!/usr/bin/env node
 
 import { resolve } from "node:path";
-import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
 import { AGENT_RUNNER_SUPERVISOR_STATE_PATH, DelegationSupervisorStore } from "../delegation/supervisor-store.js";
 import { cancelCodexRun, cancellationPolicy, requestLocalCancellation } from "../runner/cancel-codex-run.js";
 import { RootRegistry } from "../services/root-registry.js";
 import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
 import { isDirectCliEntry } from "./entrypoint.js";
+import { CliUsageError, parseRunOptions, requiredValue, runIdentity, type RunCodexCliIo } from "./run-options.js";
 
 const USAGE = "Usage: run-codex-cancel --config <path> --repo <repo_id> --run <run_id> [--clear-admission-block]";
-const VALUE_OPTIONS: Record<string, true> = { "--config": true, "--repo": true, "--run": true };
-/** Bounded, explicit operator actions that carry no value of their own. */
-const FLAG_OPTIONS: Record<string, true> = { "--clear-admission-block": true };
-
-type RunCodexCancelCliIo = {
-  cwd?: string;
-  stdout?: (line: string) => void;
-  stderr?: (line: string) => void;
-};
 
 /**
  * Record durable stop intent for one approved run. This is a local,
@@ -34,7 +25,7 @@ type RunCodexCancelCliIo = {
  */
 export async function runCodexCancelCli(
   argv: string[],
-  io: RunCodexCancelCliIo = {}
+  io: RunCodexCliIo = {}
 ): Promise<number> {
   const stdout = io.stdout ?? ((line: string) => process.stdout.write(`${line}\n`));
   const stderr = io.stderr ?? ((line: string) => process.stderr.write(`${line}\n`));
@@ -95,81 +86,11 @@ export async function runCodexCancelCli(
   }
 }
 
-function parseArguments(
-  argv: string[],
-  cwd: string
-): { configPath: string; repoId: string; runId: string; clearAdmissionBlock: boolean } {
-  const values = new Map<string, string>();
-  const flags = new Set<string>();
-
-  for (let index = 0; index < argv.length; index += 1) {
-    const argument = argv[index]!;
-    if (!argument.startsWith("--")) {
-      throw new CliUsageError(`Unexpected positional argument: ${argument}`);
-    }
-
-    const separator = argument.indexOf("=");
-    const name = separator < 0 ? argument : argument.slice(0, separator);
-
-    if (Object.hasOwn(FLAG_OPTIONS, name)) {
-      if (separator >= 0) {
-        throw new CliUsageError(`Option ${name} takes no value.`);
-      }
-      if (flags.has(name)) {
-        throw new CliUsageError(`Duplicate option: ${name}`);
-      }
-      flags.add(name);
-      continue;
-    }
-
-    if (!Object.hasOwn(VALUE_OPTIONS, name)) {
-      throw new CliUsageError(`Unknown option: ${name}`);
-    }
-    if (values.has(name)) {
-      throw new CliUsageError(`Duplicate option: ${name}`);
-    }
-
-    let value: string;
-    if (separator >= 0) {
-      value = argument.slice(separator + 1);
-    } else {
-      const next = argv[index + 1];
-      if (next === undefined || next.startsWith("-")) {
-        throw new CliUsageError(`Missing value for ${name}.`);
-      }
-      value = next;
-      index += 1;
-    }
-    if (!value || /[\0\r\n]/.test(value)) {
-      throw new CliUsageError(`Invalid value for ${name}.`);
-    }
-    values.set(name, value);
-  }
-
+function parseArguments(argv: string[], cwd: string) {
+  const { values, flags } = parseRunOptions(argv, { flagOptions: ["--clear-admission-block"] });
   const configPath = resolve(cwd, requiredValue(values, "--config"));
-
-  const repoId = requiredValue(values, "--repo");
-  if (repoId.length > 200) {
-    throw new CliUsageError("Invalid value for --repo.");
-  }
-
-  const runId = requiredValue(values, "--run");
-  if (!AgentRunnerRunIdSchema.safeParse(runId).success) {
-    throw new CliUsageError("Invalid value for --run.");
-  }
-
-  return { configPath, repoId, runId, clearAdmissionBlock: flags.has("--clear-admission-block") };
+  return { configPath, ...runIdentity(values), clearAdmissionBlock: flags.has("--clear-admission-block") };
 }
-
-function requiredValue(values: Map<string, string>, name: string): string {
-  const value = values.get(name);
-  if (value === undefined) {
-    throw new CliUsageError(`Missing required option: ${name}.`);
-  }
-  return value;
-}
-
-class CliUsageError extends Error {}
 
 if (isDirectCliEntry(import.meta.url, process.argv[1])) {
   const code = await runCodexCancelCli(process.argv.slice(2));

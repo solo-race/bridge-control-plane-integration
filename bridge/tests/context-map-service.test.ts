@@ -34,7 +34,10 @@ describe("ContextMapService", () => {
     const fixture = await createRepoFixture();
     await mkdir(join(fixture.root, "src", "__tests__"), { recursive: true });
     await mkdir(join(fixture.root, "tests"), { recursive: true });
+    await mkdir(join(fixture.root, "spec"), { recursive: true });
     await writeFile(join(fixture.root, "src", "billing.ts"), "export const billing = true;\n");
+    await writeFile(join(fixture.root, "spec", "billing.ts"), "import '../src/billing';\n");
+    await writeFile(join(fixture.root, "src", "api.test.mjs"), "import './billing';\n");
     await writeFile(join(fixture.root, "src", "billing.test.ts"), "test('billing', () => {});\n");
     await writeFile(join(fixture.root, "src", "__tests__", "billing.spec.ts"), "test('billing', () => {});\n");
     await writeFile(join(fixture.root, "tests", "billing.test.ts"), "test('billing', () => {});\n");
@@ -44,7 +47,9 @@ describe("ContextMapService", () => {
     });
 
     expect(result.affected_tests).toEqual([
+      "spec/billing.ts",
       "src/__tests__/billing.spec.ts",
+      "src/api.test.mjs",
       "src/billing.test.ts",
       "tests/billing.test.ts"
     ]);
@@ -53,10 +58,16 @@ describe("ContextMapService", () => {
   test("classifies generated and dependency paths without scanning their imports", async () => {
     const fixture = await createRepoFixture();
     await writeFile(join(fixture.root, "src", "uses-dist.ts"), "import '../dist/bundle.js';\n");
+    await writeFile(join(fixture.root, "vendor", "lib.js"), "import '../dist/bundle.js';\n");
+    await mkdir(join(fixture.root, ".cache"), { recursive: true });
+    await writeFile(join(fixture.root, ".cache", "lib.js"), "import '../dist/bundle.js';\n");
 
     const result = await new ContextMapService(new PathSandbox(fixture.root)).map();
 
     expect(result.generated_paths).toContain("dist/bundle.js");
+    expect(result.generated_paths).not.toContain(".cache/lib.js");
+    expect(result.dependency_paths).toContain("vendor/lib.js");
+    expect(result.import_edges.some((edge) => edge.from === "vendor/lib.js")).toBe(false);
     expect(result.dependency_paths).toContain("node_modules/pkg/index.js");
     expect(result.import_edges.some((edge) => edge.from.startsWith("node_modules/"))).toBe(false);
     expect(result.import_edges.some((edge) => edge.from.startsWith("dist/"))).toBe(false);

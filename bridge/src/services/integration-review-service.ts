@@ -72,9 +72,6 @@ export class IntegrationReviewService {
       ) {
         throw new RepoReaderError("DELEGATION_REVIEW_GATE_BLOCKED", `Run ${runId} has unresolved scope or attribution evidence.`);
       }
-      if (!review.review_attestation.review_sha256) {
-        throw new RepoReaderError("DELEGATION_REVIEW_GATE_BLOCKED", `Run ${runId} review hash is unavailable.`);
-      }
       runBindings.push({
         run_id: runId,
         review_sha256: review.review_attestation.review_sha256,

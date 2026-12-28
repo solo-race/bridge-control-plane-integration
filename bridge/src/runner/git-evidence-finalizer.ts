@@ -11,8 +11,7 @@ import { GitService, isGitEvidenceError } from "../services/git-service.js";
 import { statusBindingMismatch } from "./delegation-binding.js";
 import type { DelegationV3RunRecord, SubmittedDelegationRun } from "./delegation-consumer-types.js";
 import { boundedStatusPaths, recordObservedExecution } from "./observed-execution.js";
-import { ResultFinalizer } from "./result-finalizer.js";
-import type { ResultFinalizationDecision } from "./status-mapper.js";
+import { finalizeDelegationResult, type ResultFinalizationDecision } from "./result-finalizer.js";
 
 type PersistFinalizationDecisionInput = {
   root: string;
@@ -67,7 +66,7 @@ export async function terminalEvidence({ root, run, operation }: SubmittedDelega
 export async function finalizeCompleted(subject: SubmittedDelegationRun): Promise<AgentRunnerStatus> {
   const { root, run } = subject;
   if (!run.manifest.result_mode) {
-    const decision = await new ResultFinalizer(root).finalize(run);
+    const decision = await finalizeDelegationResult({ root, run });
     return persistFinalizationDecision({ root, run, decision });
   }
   const store = new DelegationRunStore(root);
@@ -298,11 +297,11 @@ function gitEvidenceWarnings(reasons: readonly GitEvidenceGateReason[]): string[
   if (reasons.includes("baseline_head_mismatch")) warnings.push("CODEX_BASELINE_HEAD_MISMATCH");
   if (reasons.includes("out_of_scope_paths")) warnings.push("CODEX_SCOPE_OUT_OF_SCOPE_PATHS");
   if (reasons.includes("forbidden_paths")) warnings.push("CODEX_SCOPE_FORBIDDEN_PATHS");
-  if (reasons.includes("claimed_but_not_observed") || reasons.includes("observed_but_unreported")) {
+  if (reasons.includes("claimed_but_not_observed") || reasons.includes("observed_but_unreported")
+    || reasons.includes("unattributed_paths")) {
     warnings.push("CODEX_RESULT_CLAIM_MISMATCH");
   }
   if (reasons.includes("attribution_ambiguous_paths")) warnings.push("CODEX_PREEXISTING_PATH_ATTRIBUTION_AMBIGUOUS");
-  if (reasons.includes("unattributed_paths")) warnings.push("CODEX_RESULT_CLAIM_MISMATCH");
   if (reasons.includes("git_unavailable")) warnings.push("CODEX_GIT_EVIDENCE_UNAVAILABLE");
   return warnings;
 }

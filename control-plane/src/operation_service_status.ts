@@ -2,7 +2,6 @@ import {
   future_iso, isObject, json_loads_dict, now_iso, optional_string, parse_iso, required_string, sha256,
   staleness_seconds, stored_resource_keys, type Payload,
 } from "./common.js";
-import { path_key } from "./config.js";
 import { DiagnosticScope } from "./diagnostic_scope.js";
 import { event_to_tool } from "./diagnostics.js";
 import { CodexMcpError, invalid_argument } from "./errors.js";
@@ -16,7 +15,7 @@ import { turn_options, turn_status_with_history_text, turn_unavailable } from ".
 import { assistant_text, NO_SESSION_RESULT } from "./session_result.js";
 import { normalize_public_status_payload } from "./status_assembler.js";
 import {
-  ACTIVE_QUEUE_STATUSES, OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES,
+  OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES, queued_reason_action,
   TURN_FAILURE_STATUSES, TURN_TERMINAL_STATUSES,
 } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
@@ -24,7 +23,7 @@ import { is_sqlite_busy } from "./storage_database.js";
 import { has_turn_receipt, UNKNOWN_STEER } from "./storage_operations.js";
 import { report_for_status, stored_final_report_json } from "./tool_inputs.js";
 import type { ToolService } from "./tools.js";
-import { annotate_worker_compatibility, live_worker_fingerprints, worker_row_to_tool } from "./worker_service.js";
+import { annotate_worker_compatibility, live_worker_fingerprints, operation_slot_claim, worker_row_to_tool } from "./worker_service.js";
 
 interface StatusOptions {
   last_messages: number;
@@ -50,10 +49,7 @@ function queue_state(storage: McpStorage, operation: Payload): Payload {
   if (schedule && terminal && schedule.queue_status !== status) {
     storage.transaction(() => {
       if (storage.get_operation(operation_id)?.status !== status) return;
-      storage.update_operation_scheduling(operation_id, {
-        queue_status: status, queued_reason: null, updated_at: now_iso(), slot_claim: { claimed: false },
-      });
-      storage.release_resource_locks_for_operation(operation_id);
+      storage.release_terminal_claim(operation_id, status, now_iso());
     });
     schedule = storage.get_operation_scheduling(operation_id);
   }
@@ -74,14 +70,7 @@ function queue_state(storage: McpStorage, operation: Payload): Payload {
       });
     } catch (error) { if (!is_sqlite_busy(error)) throw error; }
   }
-  let slot = json_loads_dict(schedule.slot_claim_json);
-  if (!Object.keys(slot).length && !terminal && consumes && ACTIVE_QUEUE_STATUSES.has(schedule.queue_status)) {
-    slot = {
-      claimed: true, workerId: worker_id, projectKey: project_id || (operation.cwd ? path_key(operation.cwd) : null),
-      threadId: thread_id, turnId: optional_string(operation.turn_id), claimedAt: schedule.scheduled_at,
-      source: "derived_from_running_operation",
-    };
-  }
+  const slot = operation_slot_claim(operation, schedule, consumes);
   const queueState = {
     queueStatus: schedule.queue_status, queuedReason: schedule.queued_reason, priority: schedule.priority,
     estimatedCostClass: schedule.estimated_cost_class, agentId: schedule.agent_id, workerId: worker_id,
@@ -129,12 +118,8 @@ function attach_dedup(response: Payload, prompt: Payload | null): void {
 function attach_recommendations(response: Payload): void {
   const reason = response.queueState.queuedReason;
   const mismatch = response.configRecoveryState?.state === "mismatch";
-  let action = operation_next_action(response);
-  if (mismatch || response.phase === "recovery_pending") action = "inspect_diagnostics";
-  else if (["resource_lock_conflict", "write_project_slot_limit"].includes(reason)) action = "wait_for_resource_lock";
-  else if (["global_slot_limit", "project_slot_limit", "agent_slot_limit", "thread_slot_limit"].includes(reason)) action = "wait_for_worker_slot";
-  else if (["worker_health_degraded", "app_server_backpressure", "config_fingerprint_mismatch"].includes(reason)) action = "inspect_worker_health";
-  response.nextRecommendedAction = action;
+  response.nextRecommendedAction = mismatch || response.phase === "recovery_pending"
+    ? "inspect_diagnostics" : queued_reason_action(reason) ?? operation_next_action(response);
   response.recommendedPollAfterSeconds = mismatch ? 0 : operation_poll_after(response);
   response.pollRecommended = !mismatch && !OPERATION_TERMINAL_STATUSES.has(response.status);
 }
@@ -402,12 +387,7 @@ export class OperationStatus {
         (receipt.completed_at && receipt.status !== state && !(receipt.status === "completed" && last_error === NO_SESSION_RESULT)))) return fresh;
       storage.update_operation(operation_id, { ...changes, updated_at });
       storage.update_prompt_submission_by_operation(operation_id, { status, updated_at });
-      if (OPERATION_TERMINAL_STATUSES.has(status)) {
-        storage.update_operation_scheduling(operation_id, {
-          queue_status: status, queued_reason: null, updated_at, slot_claim: { claimed: false },
-        });
-        storage.release_resource_locks_for_operation(operation_id);
-      }
+      if (OPERATION_TERMINAL_STATUSES.has(status)) storage.release_terminal_claim(operation_id, status, updated_at);
       const updated = storage.get_operation(operation_id)!;
       return corrected ? { ...updated, _status_corrected: true } : updated;
     });

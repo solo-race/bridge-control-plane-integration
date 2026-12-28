@@ -1,13 +1,13 @@
 import { mkdtemp, readdir, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createExclusiveRunJson } from "../src/delegation/safe-artifact.js";
 import { describe, expect, test } from "vitest";
 import {
   atomicWriteFile,
   atomicWriteJson,
   isAlreadyExistsError,
-  isNotFoundError,
-  writeExclusiveJson
+  isNotFoundError
 } from "../src/runtime/fs-helpers.js";
 
 describe("fs helpers", () => {
@@ -34,10 +34,11 @@ describe("fs helpers", () => {
     const jsonPath = join(root, "nested", "lock.json");
 
     await atomicWriteFile(filePath, Buffer.from("content"));
-    await writeExclusiveJson(jsonPath, { owner: "first" });
+    expect(await createExclusiveRunJson(root, "nested/lock.json", { owner: "first" })).toBe(true);
 
     await expect(readFile(filePath, "utf8")).resolves.toBe("content");
     await expect(readFile(jsonPath, "utf8")).resolves.toBe(`${JSON.stringify({ owner: "first" }, null, 2)}\n`);
-    await expect(writeExclusiveJson(jsonPath, { owner: "second" })).rejects.toSatisfy(isAlreadyExistsError);
+    expect(await createExclusiveRunJson(root, "nested/lock.json", { owner: "second" })).toBe(false);
+    expect(JSON.parse(await readFile(jsonPath, "utf8"))).toEqual({ owner: "first" });
   });
 });

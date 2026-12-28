@@ -3,11 +3,12 @@ import { isDeepStrictEqual } from "node:util";
 import { z, ZodError } from "zod";
 import {
   AgentRunnerControlPlaneStateSchema,
+  BoundedControlPlaneRepositoryIdSchema,
   formatClientRequestId,
   type AgentRunnerControlPlaneProjection,
   type AgentRunnerControlPlaneState
 } from "./artifact-contracts.js";
-import { removeClaimedMarker } from "./marker.js";
+import { recoverStaleMarker, removeClaimedMarker } from "./marker.js";
 import { assertSafeRunDirectory, createExclusiveRunJson, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 import { runPaths } from "../services/codex-run-paths.js";
 import { clockDate, nextTimestamp } from "./clock.js";
@@ -22,13 +23,15 @@ export const CONTROL_PLANE_UPDATE_MUTEX_STALE_AFTER_MS = 5 * 60 * 1_000;
 const MAX_CONTROL_PLANE_UPDATE_MUTEX_BYTES = 8 * 1024;
 const CONTROL_PLANE_UPDATE_MUTEX_ATTEMPTS = 4;
 
-const ControlPlaneUpdateMutexSchema = z.object({
-  schema_version: z.literal(1),
-  owner_id: z.string().uuid(),
-  lease_token: z.string().uuid(),
+const MutexTimes = {
   created_at: z.string().max(64).datetime(),
   updated_at: z.string().max(64).datetime()
-}).strict();
+};
+const ControlPlaneUpdateMutexSchema = z.discriminatedUnion("schema_version", [
+  // A previous process may have crashed holding a v1 marker. Recover it only after full validation.
+  z.strictObject({ schema_version: z.literal(1), owner_id: z.string().uuid(), lease_token: z.string().uuid(), ...MutexTimes }),
+  z.strictObject({ schema_version: z.literal(2), token: z.string().uuid(), ...MutexTimes })
+]);
 
 type ControlPlaneUpdateMutex = z.infer<typeof ControlPlaneUpdateMutexSchema>;
 
@@ -115,15 +118,6 @@ export class ControlPlaneStateStore {
     return this.mutate(input, assertSubmissionBindingTransition);
   }
 
-  /** Create on first write, otherwise apply an identity-bound update. */
-  async write(input: ControlPlaneStateCreateInput): Promise<AgentRunnerControlPlaneState> {
-    const existing = await this.read(input.repo_id, input.run_id);
-    if (existing === undefined) {
-      return this.create(input);
-    }
-    return this.update(input);
-  }
-
   private makeInitialState(input: ControlPlaneStateCreateInput): AgentRunnerControlPlaneState {
     validateStateInput(input);
     const createdAt = input.created_at ?? input.updated_at ?? clockDate(this.now).toISOString();
@@ -190,14 +184,12 @@ async function acquireControlPlaneUpdateMutex(
     const marker = newControlPlaneUpdateMutex(now);
     if (await createExclusiveRunJson(root, relativePath, marker)) return { relative_path: relativePath, marker };
 
-    const observed = await readControlPlaneUpdateMutex(root, relativePath);
-    if (observed === undefined) continue;
-    if (!isControlPlaneUpdateMutexStale(observed, now)) {
+    const holder = await recoverStaleMarker(root, relativePath,
+      (path) => readControlPlaneUpdateMutex(root, path), (value) => isControlPlaneUpdateMutexStale(value, now));
+    if (holder === "active") {
       throw mutexBusy(relativePath, "Runner control-plane state is being updated.");
     }
-    const recovered = await removeClaimedMarker(root, relativePath, observed,
-      (path) => readControlPlaneUpdateMutex(root, path), (value) => isControlPlaneUpdateMutexStale(value, now));
-    if (!recovered) throw mutexBusy(relativePath, "Runner control-plane update mutex changed during recovery.");
+    if (holder === "changed") throw mutexBusy(relativePath, "Runner control-plane update mutex changed during recovery.");
   }
   throw mutexBusy(relativePath, "Runner control-plane state update contention did not settle.");
 }
@@ -205,9 +197,8 @@ async function acquireControlPlaneUpdateMutex(
 function newControlPlaneUpdateMutex(now: () => Date): ControlPlaneUpdateMutex {
   const timestamp = clockDate(now).toISOString();
   return {
-    schema_version: 1,
-    owner_id: randomUUID(),
-    lease_token: randomUUID(),
+    schema_version: 2,
+    token: randomUUID(),
     created_at: timestamp,
     updated_at: timestamp
   };
@@ -250,7 +241,7 @@ function parseState(raw: string, path: string): AgentRunnerControlPlaneState {
 }
 
 function validateRepoId(repoId: string): void {
-  if (!AgentRunnerControlPlaneStateSchema.shape.repo_id.safeParse(repoId).success) {
+  if (!BoundedControlPlaneRepositoryIdSchema.safeParse(repoId).success) {
     throw invalidState("Invalid control-plane repository identity.");
   }
 }

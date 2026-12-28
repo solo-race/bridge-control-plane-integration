@@ -5,7 +5,6 @@ import {
 } from "../delegation/artifact-contracts.js";
 import {
   CANCEL_UNRESOLVED_WARNING,
-  CancelIntentStore,
   type CancelIntentRecord
 } from "../delegation/cancel-intent-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
@@ -109,7 +108,7 @@ function assertSubmittedOperation(
     || projectMismatch
   ) {
     throw projectMismatch
-      ? controlPlaneResponseInvalid("project_identity")
+      ? controlPlaneResponseInvalid()
       : controlPlaneOperationIdentityInvalid();
   }
 }
@@ -121,11 +120,11 @@ function inconsistentStartAttempt(): RepoReaderError {
   );
 }
 
-function controlPlaneResponseInvalid(category: "project_identity"): RepoReaderError {
+function controlPlaneResponseInvalid(): RepoReaderError {
   return new RepoReaderError(
     "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
     "Codex control plane returned a project identity that does not match preflight.",
-    { diagnostics: { category } }
+    { diagnostics: { category: "project_identity" } }
   );
 }
 
@@ -313,7 +312,7 @@ export async function reconcileOwnedSubmission(
         });
       }
       if (state.project_id !== projectId || state.resume_thread_id === undefined) {
-        throw controlPlaneResponseInvalid("project_identity");
+        throw controlPlaneResponseInvalid();
       }
     }
     // A request can arrive while health, preflight or the resume lookup is
@@ -453,15 +452,6 @@ async function closeStoppedUnboundRun(
   intent: CancelIntentRecord
 ): Promise<DelegationSubmissionStop> {
   const statusValue = STOP_INTENT_STATUS[intent.reason];
-  // First writer wins: this repairs an artifact that vanished between the read
-  // and this write, and is a byte-identical no-op for the one already read.
-  await new CancelIntentStore(selected.root, consumer.now).requestCancel({
-    repoId: selected.repoId,
-    runId: selected.runId,
-    reason: intent.reason,
-    operationId: intent.operation_id,
-    singleAttempt: intent.single_attempt
-  });
   const written = await applyLifecycleStatus(
     consumer,
     {

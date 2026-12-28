@@ -5,6 +5,7 @@ import {
   PERMISSIONS_APPROVAL_METHOD, PendingInteractionManager, TOOL_USER_INPUT_METHOD, build_response_for_answer,
   default_response_for_method, interaction_row_to_tool,
 } from "../src/pending_interactions.js";
+import { interaction_events } from "./storage_fixture.js";
 
 let storage: McpStorage;
 let manager: PendingInteractionManager;
@@ -87,9 +88,9 @@ it("delivers secrets only to the live waiter and redacts public responses and pe
     answered: true, responseRedacted: true, interaction: { status: "answered", terminal: true },
     response: { answers: { s: { answers: ["[redacted]"] } } },
   });
-  expect(JSON.stringify([result, storage.get_pending_interaction(id), storage.list_pending_interaction_events(id)])).not.toContain("fixture-secret");
+  expect(JSON.stringify([result, storage.get_pending_interaction(id), interaction_events(storage, id)])).not.toContain("fixture-secret");
   expect(() => manager.answer(id, {}, generation)).toThrow(/no longer answerable/);
-  expect(manager.pending_count()).toBe(0);
+  expect(storage.count_pending_interactions()).toBe(0);
 });
 
 it("rejects a stale or non-owning process and preserves generation-matched orphan evidence", async () => {
@@ -99,11 +100,11 @@ it("rejects a stale or non-owning process and preserves generation-matched orpha
   expect(() => manager.answer(id, {}, { current_process_generation: 4 })).toThrow(/previous/);
   const waiter = manager.wait_for_response(id, request);
   manager.orphan_live({ process_generation: 4, reason: "other" });
-  expect(manager.pending_count()).toBe(1);
+  expect(storage.count_pending_interactions()).toBe(1);
   manager.orphan_live({ process_generation: 3, reason: "exit" });
   await expect(waiter).rejects.toThrow("exit");
   expect(manager.list_interactions()[0]).toMatchObject({ status: "orphaned_after_app_server_exit", lastError: "exit" });
-  expect(storage.list_pending_interaction_events(id).map(e => e.event_type)).toEqual(["orphaned", "created"]);
+  expect(interaction_events(storage, id).map(e => e.event_type)).toEqual(["orphaned", "created"]);
 });
 
 it("auto-declines on timeout and never accepts an answer after expiry", async () => {
@@ -113,7 +114,7 @@ it("auto-declines on timeout and never accepts an answer after expiry", async ()
   await vi.advanceTimersByTimeAsync(1000);
   expect(await waiter).toEqual({ decision: "decline" });
   expect(manager.list_interactions()[0]).toMatchObject({ status: "auto_declined", autoResolved: true });
-  expect(storage.list_pending_interaction_events(id).map(e => e.event_type)).toEqual(["auto_declined", "created"]);
+  expect(interaction_events(storage, id).map(e => e.event_type)).toEqual(["auto_declined", "created"]);
   const expired = manager.create(request);
   await vi.advanceTimersByTimeAsync(1000);
   expect(() => manager.answer(expired.interactionId, { decision: "accept" }, generation)).toThrow(/expired/);

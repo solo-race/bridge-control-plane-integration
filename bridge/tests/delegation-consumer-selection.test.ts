@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import type { AgentRunnerStatus, AgentRunnerStatusInput } from "../src/delegation/artifact-contracts.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
-import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { ConsumerSession } from "../src/runner/delegation-session.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import {
@@ -24,14 +24,14 @@ const TERMINAL_STATUSES: AgentRunnerStatus["status"][] = [
   "committed"
 ];
 
-describe("DelegationConsumer selection", () => {
+describe("ConsumerSession selection", () => {
   test("T1 selects one eligible queued codex_app_server v3 run", async () => {
     const fixture = await createFixture("fixture");
     const runId = "2026-08-28T120000Z-selection-eligible";
     const manifest = await writeAppServerRun(fixture.root, runId);
     const before = await snapshotArtifacts(fixture.root, runId);
 
-    const selected = await new DelegationConsumer({ registry: fixture.registry }).select({
+    const selected = await new ConsumerSession({ registry: fixture.registry }).select({
       repoId: "fixture",
       runId
     });
@@ -63,7 +63,7 @@ describe("DelegationConsumer selection", () => {
     const before = await snapshotArtifacts(fixture.root, runId);
 
     await expectCode(
-      new DelegationConsumer({ registry: fixture.registry }).select({ repoId: "missing", runId }),
+      new ConsumerSession({ registry: fixture.registry }).select({ repoId: "missing", runId }),
       "UNKNOWN_REPO"
     );
     await expectArtifactsUnchanged(fixture.root, runId, before);
@@ -76,7 +76,7 @@ describe("DelegationConsumer selection", () => {
     const before = await snapshotArtifacts(fixture.root, runId);
 
     await expectCode(
-      new DelegationConsumer({ registry: fixture.registry }).select({ repoId: "other", runId }),
+      new ConsumerSession({ registry: fixture.registry }).select({ repoId: "other", runId }),
       "RUNNER_POLICY_BLOCKED"
     );
     await expectArtifactsUnchanged(fixture.root, runId, before);
@@ -91,7 +91,7 @@ describe("DelegationConsumer selection", () => {
     const before = await snapshotArtifacts(fixture.root, requestedRunId);
 
     await expectCode(
-      new DelegationConsumer({ registry: fixture.registry }).select({ repoId: "fixture", runId: requestedRunId }),
+      new ConsumerSession({ registry: fixture.registry }).select({ repoId: "fixture", runId: requestedRunId }),
       "RUNNER_RUN_ID_INVALID"
     );
     await expectArtifactsUnchanged(fixture.root, requestedRunId, before);
@@ -107,7 +107,7 @@ describe("DelegationConsumer selection", () => {
     const before = await snapshotArtifacts(fixture.root, runId);
 
     await expectCode(
-      new DelegationConsumer({ registry: fixture.registry }).select({ repoId: "fixture", runId }),
+      new ConsumerSession({ registry: fixture.registry }).select({ repoId: "fixture", runId }),
       "RUNNER_POLICY_BLOCKED"
     );
     await expectArtifactsUnchanged(fixture.root, runId, before);
@@ -122,7 +122,7 @@ describe("DelegationConsumer selection", () => {
       const before = await snapshotArtifacts(fixture.root, runId);
 
       await expectCode(
-        new DelegationConsumer({ registry: fixture.registry }).select({ repoId: "fixture", runId }),
+        new ConsumerSession({ registry: fixture.registry }).select({ repoId: "fixture", runId }),
         "RUNNER_POLICY_BLOCKED"
       );
       await expectArtifactsUnchanged(fixture.root, runId, before);
@@ -137,7 +137,7 @@ describe("DelegationConsumer selection", () => {
       const before = await snapshotArtifacts(fixture.root, runId);
 
       await expectCode(
-        new DelegationConsumer({ registry: fixture.registry }).select({ repoId: "fixture", runId }),
+        new ConsumerSession({ registry: fixture.registry }).select({ repoId: "fixture", runId }),
         "RUNNER_POLICY_BLOCKED"
       );
       await expectArtifactsUnchanged(fixture.root, runId, before);
@@ -157,7 +157,7 @@ describe("DelegationConsumer selection", () => {
       const before = await snapshotArtifacts(fixture.root, runId);
 
       await expectCode(
-        new DelegationConsumer({ registry: fixture.registry }).select({ repoId: "fixture", runId }),
+        new ConsumerSession({ registry: fixture.registry }).select({ repoId: "fixture", runId }),
         "RUNNER_POLICY_BLOCKED"
       );
       expect(written).toMatchObject({
@@ -190,7 +190,7 @@ describe("DelegationConsumer selection", () => {
       await writeFile(statusPath, `${JSON.stringify(status, null, 2)}\n`, "utf8");
 
       await expect(
-        new DelegationConsumer({ registry: fixture.registry }).select({ repoId: "fixture", runId })
+        new ConsumerSession({ registry: fixture.registry }).select({ repoId: "fixture", runId })
       ).rejects.toMatchObject({
         code: "RUNNER_POLICY_BLOCKED",
         diagnostics: { reason: "status_identity_mismatch" }
@@ -221,7 +221,7 @@ describe("DelegationConsumer selection", () => {
       await writeStatus(fixture.root, runId, mismatch.overrides);
 
       await expect(
-        new DelegationConsumer({ registry: fixture.registry }).select({ repoId: "fixture", runId })
+        new ConsumerSession({ registry: fixture.registry }).select({ repoId: "fixture", runId })
       ).rejects.toMatchObject({
         code: "RUNNER_POLICY_BLOCKED",
         diagnostics: { reason: "status_binding_mismatch" }
@@ -235,7 +235,7 @@ describe("DelegationConsumer selection", () => {
     const manifest = await writeAppServerRun(fixture.root, runId);
     const expected = await writeStatus(fixture.root, runId, { status: "pending" });
 
-    const selected = await new DelegationConsumer({ registry: fixture.registry }).select({
+    const selected = await new ConsumerSession({ registry: fixture.registry }).select({
       repoId: "fixture",
       runId
     });
@@ -252,7 +252,7 @@ describe("DelegationConsumer selection", () => {
     await writeFile(manifestPath, "{ malformed\n", "utf8");
 
     await expectCode(
-      new DelegationConsumer({ registry: fixture.registry }).select({ repoId: "fixture", runId }),
+      new ConsumerSession({ registry: fixture.registry }).select({ repoId: "fixture", runId }),
       "AGENT_RUN_ARTIFACT_INVALID"
     );
   });
@@ -270,7 +270,7 @@ describe("DelegationConsumer selection", () => {
     const before = await snapshotArtifacts(fixture.root, runId);
 
     await expectCode(
-      new DelegationConsumer({ registry: fixture.registry }).select({ repoId: "fixture", runId }),
+      new ConsumerSession({ registry: fixture.registry }).select({ repoId: "fixture", runId }),
       "RUNNER_RUN_ID_INVALID"
     );
     await expectArtifactsUnchanged(fixture.root, runId, before);
@@ -279,7 +279,7 @@ describe("DelegationConsumer selection", () => {
     const eligibleRunId = "2026-08-28T120205Z-selection-no-side-effects";
     await writeAppServerRun(eligibleFixture.root, eligibleRunId);
     const eligibleBefore = await snapshotArtifacts(eligibleFixture.root, eligibleRunId);
-    await new DelegationConsumer({ registry: eligibleFixture.registry }).select({
+    await new ConsumerSession({ registry: eligibleFixture.registry }).select({
       repoId: "fixture",
       runId: eligibleRunId
     });

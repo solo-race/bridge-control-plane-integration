@@ -170,6 +170,7 @@ export function select_messages(messages: TranscriptMessage[], range_args: Paylo
   return [selected, {
     range_used: Object.keys(range_args).length ? range_args : { mode: "last_messages", limit },
     has_more_before: first > 0, has_more_after: last < messages.length - 1,
+    // Compatibility keys: chat history uses ranges, not list cursors.
     next_cursor: null, prev_cursor: null,
   }];
 }

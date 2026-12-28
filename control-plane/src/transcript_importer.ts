@@ -36,7 +36,6 @@ export function import_transcript_summary_to_tracking(storage: McpStorage, summa
         turn_id, thread_id, chat_id: thread_id, project_id: null, project_path: summary.project_path,
         status: turn.status || "unknown", started_at: turn.started_at, completed_at: turn.completed_at,
         updated_at: turn.completed_at || summary.updated_at || turn.started_at,
-        first_message_at: messages.length ? messages[0].created_at : turn.started_at,
         final_message: turn.status === "completed" ? last : null, last_assistant_message: last,
         result_source: last ? "assistant" : turn.result_source, last_error: null, source: "transcript",
         last_event_seq: turn.source_line_end || turn.source_line_start || 0, clear_last_error: true,

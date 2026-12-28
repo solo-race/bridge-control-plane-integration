@@ -1,7 +1,5 @@
-import { SecretScanner } from "./secret-scanner.js";
-
-const scanner = new SecretScanner();
+import { redactSecretValues } from "../policies/secret-patterns.js";
 
 export function redactCodexReviewText(value: string): string {
-  return scanner.redact(value.trim());
+  return redactSecretValues(value.trim());
 }

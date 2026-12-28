@@ -68,7 +68,7 @@ export class DiagnosticReads extends DiagnosticEvidence {
       defaultModel: config.default_model,
       defaultApprovalPolicy: config.inherit_permissions ? null : config.default_approval_policy,
       defaultSandboxPolicy: config.inherit_permissions ? null : config.default_sandbox_policy,
-      startAppServerForReadTools: config.start_app_server_for_read_tools,
+      startAppServerForReadTools: false, // Passive reads do not start the app server.
     };
   }
 

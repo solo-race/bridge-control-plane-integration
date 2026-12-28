@@ -7,14 +7,16 @@ import {
 
 describe("audit redaction", () => {
   test("redacts absolute paths and secret-looking values from audit event fields", () => {
-    const event = createAuditEvent({
+    const input = {
       tool: "repo_fetch_file",
       repo_id: "example",
       paths: ["/Users/example/project/.env"],
       globs: ["/tmp/private/**/*.ts"],
       warnings: ["Failed with OPENAI_API_KEY=sk-secret and /Users/example/project/.env"]
-    });
+    };
+    const event = createAuditEvent(input);
 
+    expect(event).not.toHaveProperty("globs");
     const serialized = JSON.stringify(event);
 
     expect(serialized).not.toContain("/Users/example");

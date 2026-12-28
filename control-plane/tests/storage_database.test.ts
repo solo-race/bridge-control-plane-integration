@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { McpStorage } from "../src/storage.js";
 import { is_sqlite_busy } from "../src/storage_database.js";
 
@@ -29,6 +29,14 @@ it("initializes WAL, foreign keys, Unicode full-text search and 64-bit checkpoin
     ["transcript", "thread", 112, ns, "now"]);
   storage.close();
   expect(storage.get("SELECT size, mtime_ns FROM chat_search_transcripts")).toEqual({ size: 112, mtime_ns: ns });
+});
+
+it("does not provision retired tables or remove data from older databases", () => {
+  const tables = ["transcript_files", "turns", "messages", "active_state", "codex_thread_index", "codex_turn_state", "schema_migrations"];
+  expect(storage.all("SELECT name FROM sqlite_schema WHERE type='table'").filter(row => tables.includes(row.name))).toEqual([]);
+  storage.connection.exec("CREATE TABLE messages(text TEXT); INSERT INTO messages VALUES ('legacy')");
+  storage.close();
+  expect(storage.get("SELECT * FROM messages")).toEqual({ text: "legacy" });
 });
 
 it("migrates legacy columns, indices and transcript output exactly once", () => {
@@ -96,24 +104,25 @@ it("retains existing project identity and creation time during a catalog refresh
 });
 
 it("rolls back failures and distinguishes lock contention from permanent errors", () => {
+  storage.run("CREATE TABLE scratch(name TEXT PRIMARY KEY, applied_at TEXT)");
   const other = new McpStorage(storage.path);
   try {
     other.connect();
     other.connection.exec("PRAGMA busy_timeout=0");
     expect(() => storage.transaction(() => {
-      storage.run("INSERT INTO schema_migrations VALUES ('test','now')");
-      expect(other.get("SELECT * FROM schema_migrations")).toBeNull();
+      storage.run("INSERT INTO scratch VALUES ('test','now')");
+      expect(other.get("SELECT * FROM scratch")).toBeNull();
       let error: unknown;
       try {
-        other.execute_write_with_retry("DELETE FROM schema_migrations", [], { attempts: 2 });
+        other.execute_write_with_retry("DELETE FROM scratch");
       } catch (cause) {
         error = cause;
       }
       expect(is_sqlite_busy(error)).toBe(true);
-      storage.run("INSERT INTO schema_migrations VALUES ('test','later')");
+      storage.run("INSERT INTO scratch VALUES ('test','later')");
     })).toThrow(/UNIQUE/);
     expect(storage.connection.isTransaction).toBe(false);
-    expect(storage.get("SELECT * FROM schema_migrations")).toBeNull();
+    expect(storage.get("SELECT * FROM scratch")).toBeNull();
     expect(is_sqlite_busy(new Error("database table is locked"))).toBe(true);
     expect(is_sqlite_busy({ errcode: 517 })).toBe(true);
     expect(is_sqlite_busy(new Error("no such column"))).toBe(false);
@@ -123,27 +132,24 @@ it("rolls back failures and distinguishes lock contention from permanent errors"
   }
 });
 
-it("commits explicit batches once and leaves outer transactions in control of worker writes", () => {
+it("retries busy writes without replaying committed data and leaves outer transactions in control", () => {
   const peer = new McpStorage(storage.path);
   try {
     peer.connect();
-    const insert = "INSERT INTO schema_migrations VALUES (?, 'now')";
-    storage.execute_write_with_retry(insert, ["a"], { commit: false });
-    expect(peer.all("SELECT * FROM schema_migrations")).toEqual([]);
-    storage.commit();
-    expect(peer.get("SELECT name FROM schema_migrations")).toEqual({ name: "a" });
-    storage.execute_write_with_retry(insert, ["b"]);
-    expect(peer.all("SELECT name FROM schema_migrations ORDER BY name")).toEqual([{ name: "a" }, { name: "b" }]);
-    storage.execute_write_with_retry(insert, ["c"], { commit: false });
+    storage.run("CREATE TABLE scratch(name TEXT PRIMARY KEY)");
+    const run = vi.spyOn(storage, "run").mockImplementationOnce(() => { throw new Error("database is locked"); });
+    const insert = "INSERT INTO scratch VALUES (?)";
+    storage.execute_write_with_retry(insert, ["a"]);
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(peer.all("SELECT * FROM scratch")).toEqual([{ name: "a" }]);
     expect(() => storage.execute_write_with_retry(insert, ["a"])).toThrow(/UNIQUE/);
-    expect(storage.connection.isTransaction).toBe(false);
-    expect(storage.get("SELECT name FROM schema_migrations WHERE name = 'c'")).toBeNull();
+    expect(run).toHaveBeenCalledTimes(3);
+    run.mockRestore();
     expect(() => storage.transaction(() => {
       storage.create_worker_command({
         command_id: "cmd", command_type: "start", status: "queued", request: {}, created_at: "a", updated_at: "a",
       });
       storage.record_app_server_event("out", { id: "id" }, "a");
-      storage.commit();
       expect(peer.get_worker_command("cmd")).toBeNull();
       throw new Error("abort");
     })).toThrow("abort");

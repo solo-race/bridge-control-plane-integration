@@ -1,17 +1,15 @@
-import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { posix } from "node:path";
+import { readFile } from "node:fs/promises";
+import { join, posix } from "node:path";
 import { sha256 } from "../runtime/sha256.js";
-import type { WriteFileActionSchema, WriteFileInput, WriteFileResult, WriteGroupedEditChange } from "../contracts/write.contract.js";
+import type { WriteChange, WriteFileInput, WriteFileResult, WriteGroupedEditChange } from "../contracts/write.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { atomicWriteFile, isNotFoundError } from "../runtime/fs-helpers.js";
-import { normalizeRepoPath } from "./ignore-engine.js";
-import { isPathWithinRoot, PathSandbox, validateRepoPath } from "./path-sandbox.js";
-import { SecretScanner } from "./secret-scanner.js";
+import { checkParents, PathSandbox, validateRepoPath } from "./path-sandbox.js";
+import { hasNewSecretValue, hasSecretValue } from "../policies/secret-patterns.js";
 import { WritePolicy } from "./write-policy.js";
-import type { z } from "zod";
 
-type WriteAction = z.infer<typeof WriteFileActionSchema>;
+type WriteInput = Omit<WriteFileInput, "repo_id"> | (Omit<WriteGroupedEditChange, "type"> & { action: "edit"; dry_run?: boolean });
+type WriteResult = Omit<WriteFileResult, "action"> & { action: WriteChange["type"] };
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 
 type ExistingTarget = {
@@ -32,186 +30,59 @@ type NewTarget = {
 
 type WriteTarget = ExistingTarget | NewTarget;
 
-type ComputedWrite = {
-  action: WriteAction;
-  nextText: string;
-  nextContent: Buffer;
-};
-
-type WriteGroupedEditResult = Omit<WriteFileResult, "action" | "summary"> & {
-  action: "edit";
-  summary: string;
-};
-
 export class FileWriter {
-  private readonly secretScanner = new SecretScanner();
-
   constructor(
     private readonly root: string,
     private readonly sandbox: PathSandbox,
     private readonly policy: WritePolicy
   ) {}
 
-  async checkPreconditions(input: {
-    path: string;
-    create_dirs?: boolean;
-    expected_old_sha256?: string;
-    expected_missing?: boolean;
-  }): Promise<void> {
-    if (!input.expected_old_sha256 && !input.expected_missing) {
-      return;
-    }
-    const repoPath = validateRepoPath(input.path);
-    const target = await this.resolveTarget(repoPath, Boolean(input.create_dirs), true);
-    assertPreconditions(target, input);
-  }
-
-  async write(input: Omit<WriteFileInput, "repo_id">): Promise<WriteFileResult> {
+  async write(input: WriteInput): Promise<WriteResult> {
     const action = input.action ?? "write";
     const repoPath = validateRepoPath(input.path);
     const dryRun = input.dry_run ?? false;
-
     this.policy.assertAllowed({ path: repoPath, bytes: 0, action });
 
-    const target = await this.resolveTarget(repoPath, Boolean(input.create_dirs), dryRun);
+    const createDirs = input.action !== "edit" && Boolean(input.create_dirs);
+    const target = await this.resolveTarget(repoPath, createDirs, dryRun);
     assertPreconditions(target, input);
-    const computed = this.computeNextContent(action, input, target);
-
-    const hasBlockedSecret = action === "write"
-      ? this.secretScanner.hasSecretValue(computed.nextText)
-      : this.secretScanner.hasNewSecretValue(target.exists ? target.oldText : "", computed.nextText);
+    const nextText = computeNextText(input, target);
+    const hasBlockedSecret = target.exists && action !== "write"
+      ? hasNewSecretValue(target.oldText, nextText)
+      : hasSecretValue(nextText);
     if (hasBlockedSecret) {
       throw new RepoReaderError("SECRET_CANDIDATE_BLOCKED", `Secret content blocked: ${repoPath}`);
     }
-    this.policy.assertAllowed({ path: repoPath, bytes: computed.nextContent.byteLength, action });
+    const nextContent = Buffer.from(nextText, "utf8");
+    this.policy.assertAllowed({ path: repoPath, bytes: nextContent.byteLength, action });
 
-    const oldSha256 = target.exists ? target.oldSha256 : undefined;
-    const newSha256 = sha256(computed.nextContent);
-    const created = !target.exists;
-    const changed = !target.exists || oldSha256 !== newSha256;
-    const bytesWritten = dryRun || !changed ? 0 : computed.nextContent.byteLength;
-
-    const result: WriteFileResult = {
+    const newSha256 = sha256(nextContent);
+    const changed = !target.exists || target.oldSha256 !== newSha256;
+    if (!dryRun && changed) {
+      await atomicWriteFile(target.absolutePath, nextContent, target.exists ? target.mode : undefined);
+    }
+    return {
       ok: true,
       path: repoPath,
       action,
       dry_run: dryRun,
       changed,
-      created,
-      bytes_written: bytesWritten,
-      ...(oldSha256 ? { old_sha256: oldSha256 } : {}),
+      created: !target.exists,
+      bytes_written: dryRun || !changed ? 0 : nextContent.byteLength,
+      ...(target.exists ? { old_sha256: target.oldSha256 } : {}),
       new_sha256: newSha256,
-      summary: summarize(repoPath, action, created, changed, dryRun),
+      summary: summarize(input, repoPath, !target.exists, changed),
       warnings: []
     };
-
-    if (dryRun || !changed) {
-      return result;
-    }
-
-    await atomicWriteFile(target.absolutePath, computed.nextContent, target.exists ? target.mode : undefined);
-    return result;
   }
 
-  async writeGroupedEdit(input: Omit<WriteGroupedEditChange, "type"> & { dry_run?: boolean }): Promise<WriteGroupedEditResult> {
-    const repoPath = validateRepoPath(input.path);
-
-    this.policy.assertAllowed({ path: repoPath, bytes: 0, action: "edit" });
-
-    const target = await this.resolveTarget(repoPath, false);
-    assertPreconditions(target, input);
-    if (!target.exists) {
-      throw new RepoReaderError("WRITE_TARGET_MISSING", `File does not exist: ${target.repoPath}`);
-    }
-    if (target.oldContent.includes(0)) {
-      throw new RepoReaderError("BINARY_FILE_REJECTED", `Binary file cannot be edited: ${target.repoPath}`);
-    }
-
-    const nextText = applyGroupedEdits(target.oldText, input.edits, target.repoPath);
-    if (this.secretScanner.hasNewSecretValue(target.oldText, nextText)) {
-      throw new RepoReaderError("SECRET_CANDIDATE_BLOCKED", `Secret content blocked: ${repoPath}`);
-    }
-    const nextContent = Buffer.from(nextText, "utf8");
-    this.policy.assertAllowed({ path: repoPath, bytes: nextContent.byteLength, action: "edit" });
-
-    const oldSha256 = target.oldSha256;
-    const newSha256 = sha256(nextContent);
-    const changed = oldSha256 !== newSha256;
-    const dryRun = input.dry_run ?? false;
-    const bytesWritten = dryRun || !changed ? 0 : nextContent.byteLength;
-
-    const result: WriteGroupedEditResult = {
-      ok: true,
-      path: repoPath,
-      action: "edit",
-      dry_run: dryRun,
-      changed,
-      created: false,
-      bytes_written: bytesWritten,
-      old_sha256: oldSha256,
-      new_sha256: newSha256,
-      summary: summarizeGroupedEdit(repoPath, input.edits.length, changed, dryRun),
-      warnings: []
-    };
-
-    if (dryRun || !changed) {
-      return result;
-    }
-
-    await atomicWriteFile(target.absolutePath, nextContent, target.mode);
-    return result;
-  }
-
-  private computeNextContent(
-    action: WriteAction,
-    input: Omit<WriteFileInput, "repo_id">,
-    target: WriteTarget
-  ): ComputedWrite {
-    if (action === "write") {
-      return {
-        action,
-        nextText: requireContent(input, action),
-        nextContent: Buffer.from(requireContent(input, action), "utf8")
-      };
-    }
-
-    if (!target.exists) {
-      throw new RepoReaderError("WRITE_TARGET_MISSING", `File does not exist: ${target.repoPath}`);
-    }
-    if (target.oldContent.includes(0)) {
-      throw new RepoReaderError("BINARY_FILE_REJECTED", `Binary file cannot be edited: ${target.repoPath}`);
-    }
-
-    const oldText = target.oldText;
-    let nextText: string;
-    if (action === "append") {
-      nextText = oldText + requireContent(input, action);
-    } else if (action === "prepend") {
-      nextText = requireContent(input, action) + oldText;
-    } else if (action === "replace") {
-      const find = requireFind(input, action);
-      const replace = requireReplace(input, action);
-      assertFindAppearsExactlyOnce(oldText, find, target.repoPath);
-      nextText = oldText.replace(find, replace);
-    } else if (action === "insert_before") {
-      const find = requireFind(input, action);
-      assertFindAppearsExactlyOnce(oldText, find, target.repoPath);
-      const index = oldText.indexOf(find);
-      nextText = oldText.slice(0, index) + requireContent(input, action) + oldText.slice(index);
-    } else {
-      const find = requireFind(input, action);
-      assertFindAppearsExactlyOnce(oldText, find, target.repoPath);
-      const index = oldText.indexOf(find) + find.length;
-      nextText = oldText.slice(0, index) + requireContent(input, action) + oldText.slice(index);
-    }
-
-    return { action, nextText, nextContent: Buffer.from(nextText, "utf8") };
-  }
-
-  private async resolveTarget(repoPath: string, createDirs: boolean, dryRun = false): Promise<WriteTarget> {
-    try {
-      const resolved = await this.sandbox.resolve(repoPath);
+  private async resolveTarget(repoPath: string, createDirs: boolean, dryRun: boolean): Promise<WriteTarget> {
+    const resolved = await this.sandbox.resolve(repoPath).catch((error) => {
+      if (!isNotFoundError(error)) throw error;
+    });
+    if (resolved) {
       assertNotRunnerStatus(resolved.realRepoPath);
+      await checkParents(this.root, repoPath, "existing");
       if (!resolved.stat.isFile()) {
         throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Not a regular file: ${resolved.repoPath}`);
       }
@@ -226,59 +97,21 @@ export class FileWriter {
         oldSha256: sha256(oldContent),
         mode: resolved.stat.mode
       };
-    } catch (error) {
-      if (!isNotFoundError(error)) {
-        throw error;
-      }
     }
 
     assertNotRunnerStatus(repoPath);
-    await this.ensureParentDirectory(repoPath, createDirs, dryRun);
-    if (!dryRun && posix.basename(repoPath).toLowerCase() === "runner.status.json") {
-      const parent = await this.sandbox.resolve(posix.dirname(repoPath));
-      assertNotRunnerStatus(posix.join(parent.realRepoPath, "runner.status.json"));
+    if (posix.basename(repoPath).toLowerCase() === "runner.status.json") {
+      const parent = await this.sandbox.resolve(posix.dirname(repoPath)).catch((error) => {
+        if (!isNotFoundError(error)) throw error;
+      });
+      if (parent) assertNotRunnerStatus(posix.join(parent.realRepoPath, "runner.status.json"));
     }
+    await checkParents(this.root, repoPath, createDirs ? (dryRun ? "allow_missing" : "create") : "existing");
     return {
       exists: false,
       repoPath,
       absolutePath: join(this.root, repoPath)
     };
-  }
-
-  private async ensureParentDirectory(repoPath: string, createDirs: boolean, dryRun: boolean): Promise<void> {
-    const parentPath = posix.dirname(repoPath);
-    if (parentPath === ".") {
-      await assertWithinRoot(this.root, this.root);
-      return;
-    }
-
-    const segments = normalizeRepoPath(parentPath).split("/").filter(Boolean);
-    let currentRepoPath = "";
-    for (const segment of segments) {
-      currentRepoPath = currentRepoPath ? `${currentRepoPath}/${segment}` : segment;
-      const absolutePath = join(this.root, currentRepoPath);
-      try {
-        const stat = await lstat(absolutePath);
-        if (stat.isBlockDevice() || stat.isCharacterDevice() || stat.isFIFO() || stat.isSocket()) {
-          throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Unsupported file type: ${currentRepoPath}`);
-        }
-        if (!stat.isDirectory() && !stat.isSymbolicLink()) {
-          throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Parent is not a directory: ${currentRepoPath}`);
-        }
-        await assertWithinRoot(this.root, absolutePath);
-      } catch (error) {
-        if (!isNotFoundError(error)) {
-          throw error;
-        }
-        if (!createDirs) {
-          throw new RepoReaderError("WRITE_PARENT_MISSING", `Parent directory does not exist: ${parentPath}`);
-        }
-        if (!dryRun) {
-          await mkdir(absolutePath);
-          await assertWithinRoot(this.root, absolutePath);
-        }
-      }
-    }
   }
 }
 
@@ -328,105 +161,76 @@ function decodeUtf8(content: Buffer, repoPath: string): string {
   }
 }
 
-function requireContent(input: Omit<WriteFileInput, "repo_id">, action: WriteAction): string {
-  if (typeof input.content !== "string") {
+function computeNextText(input: WriteInput, target: WriteTarget): string {
+  if (input.action === undefined || input.action === "write") {
+    return requireContent(input.content, "write");
+  }
+  if (!target.exists) {
+    throw new RepoReaderError("WRITE_TARGET_MISSING", `File does not exist: ${target.repoPath}`);
+  }
+  if (target.oldContent.includes(0)) {
+    throw new RepoReaderError("BINARY_FILE_REJECTED", `Binary file cannot be edited: ${target.repoPath}`);
+  }
+
+  const { oldText, repoPath } = target;
+  switch (input.action) {
+    case "append":
+      return oldText + requireContent(input.content, input.action);
+    case "prepend":
+      return requireContent(input.content, input.action) + oldText;
+    case "edit":
+      return input.edits.reduce((text, edit) => applyFindEdit(text, edit, repoPath), oldText);
+    default:
+      return applyFindEdit(oldText, { ...input, type: input.action }, repoPath);
+  }
+}
+
+function requireContent(content: string | undefined, action: string): string {
+  if (typeof content !== "string") {
     throw new RepoReaderError("WRITE_CONTENT_REQUIRED", `content is required for ${action}.`);
   }
-  return input.content;
+  return content;
 }
 
-function requireFind(input: Omit<WriteFileInput, "repo_id">, action: WriteAction): string {
-  if (typeof input.find !== "string" || input.find.length === 0) {
-    throw new RepoReaderError("WRITE_FIND_REQUIRED", `find is required for ${action}.`);
-  }
-  return input.find;
-}
-
-function requireReplace(input: Omit<WriteFileInput, "repo_id">, action: WriteAction): string {
-  if (typeof input.replace !== "string") {
-    throw new RepoReaderError("WRITE_CONTENT_REQUIRED", `replace is required for ${action}.`);
-  }
-  return input.replace;
-}
-
-function assertFindAppearsExactlyOnce(text: string, find: string, repoPath: string): void {
-  const first = text.indexOf(find);
-  if (first === -1) {
+function applyFindEdit(text: string, edit: WriteGroupedEditChange["edits"][number], repoPath: string): string {
+  const result = matchEdit(text, edit);
+  if (result.status === "not_found") {
     throw new RepoReaderError("WRITE_FIND_NOT_FOUND", `find text was not found in ${repoPath}.`);
   }
-  if (text.indexOf(find, first + find.length) !== -1) {
+  if (result.status === "not_unique") {
     throw new RepoReaderError("WRITE_FIND_NOT_UNIQUE", `find text appears more than once in ${repoPath}.`);
   }
+  return result.text;
 }
 
-function applyGroupedEdits(text: string, edits: WriteGroupedEditChange["edits"], repoPath: string): string {
-  let nextText = text;
-  for (const edit of edits) {
-    const find = requireGroupedFind(edit, repoPath);
-    assertFindAppearsExactlyOnce(nextText, find, repoPath);
-    if (edit.type === "replace") {
-      nextText = nextText.replace(find, requireGroupedReplace(edit));
-    } else if (edit.type === "insert_before") {
-      const index = nextText.indexOf(find);
-      nextText = nextText.slice(0, index) + requireGroupedContent(edit) + nextText.slice(index);
-    } else {
-      const index = nextText.indexOf(find) + find.length;
-      nextText = nextText.slice(0, index) + requireGroupedContent(edit) + nextText.slice(index);
-    }
+export function matchEdit(text: string, edit: WriteGroupedEditChange["edits"][number]) {
+  const { find, type } = edit;
+  if (typeof find !== "string" || find.length === 0) {
+    throw new RepoReaderError("WRITE_FIND_REQUIRED", `find is required for ${type}.`);
   }
-  return nextText;
-}
-
-function requireGroupedFind(edit: WriteGroupedEditChange["edits"][number], repoPath: string): string {
-  if (typeof edit.find !== "string" || edit.find.length === 0) {
-    throw new RepoReaderError("WRITE_FIND_REQUIRED", `find is required for grouped edit in ${repoPath}.`);
+  if (type === "replace" && typeof edit.replace !== "string") {
+    throw new RepoReaderError("WRITE_CONTENT_REQUIRED", "replace is required for replace.");
   }
-  return edit.find;
-}
-
-function requireGroupedReplace(edit: WriteGroupedEditChange["edits"][number]): string {
-  if (typeof edit.replace !== "string") {
-    throw new RepoReaderError("WRITE_CONTENT_REQUIRED", "replace is required for grouped replace.");
+  const first = text.indexOf(find);
+  if (first === -1) return { status: "not_found" } as const;
+  if (text.indexOf(find, first + 1) !== -1) return { status: "not_unique" } as const;
+  if (type === "replace") {
+    return { status: "matched", text: text.slice(0, first) + edit.replace + text.slice(first + find.length) } as const;
   }
-  return edit.replace;
+  const index = type === "insert_before" ? first : first + find.length;
+  return { status: "matched", text: text.slice(0, index) + requireContent(edit.content, type) + text.slice(index) } as const;
 }
 
-function requireGroupedContent(edit: WriteGroupedEditChange["edits"][number]): string {
-  if (typeof edit.content !== "string") {
-    throw new RepoReaderError("WRITE_CONTENT_REQUIRED", `content is required for grouped ${edit.type}.`);
-  }
-  return edit.content;
-}
-
-function summarize(repoPath: string, action: WriteAction, created: boolean, changed: boolean, dryRun: boolean): string {
+function summarize(input: WriteInput, repoPath: string, created: boolean, changed: boolean): string {
   if (!changed) {
     return `No changes for ${repoPath}.`;
   }
-  if (dryRun) {
-    return `Dry run would ${created ? "create" : action} ${repoPath}.`;
+  if (input.action === "edit") {
+    const count = input.edits.length;
+    return `${input.dry_run ? "Dry run would apply" : "Applied"} ${count} ${count === 1 ? "edit" : "edits"} to ${repoPath}.`;
   }
-  if (created) {
-    return `Created ${repoPath}.`;
+  if (input.dry_run) {
+    return `Dry run would ${created ? "create" : input.action ?? "write"} ${repoPath}.`;
   }
-  return `Updated ${repoPath}.`;
-}
-
-function summarizeGroupedEdit(repoPath: string, editCount: number, changed: boolean, dryRun: boolean): string {
-  if (!changed) {
-    return `No changes for ${repoPath}.`;
-  }
-  if (dryRun) {
-    return `Dry run would apply ${editCount} ${editCount === 1 ? "edit" : "edits"} to ${repoPath}.`;
-  }
-  return `Applied ${editCount} ${editCount === 1 ? "edit" : "edits"} to ${repoPath}.`;
-}
-
-async function assertWithinRoot(root: string, target: string): Promise<void> {
-  const [rootReal, targetReal] = await Promise.all([
-    realpath(root),
-    realpath(target)
-  ]);
-  if (!isPathWithinRoot(rootReal, targetReal)) {
-    throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", `Path escapes approved repository: ${dirname(target)}`);
-  }
+  return `${created ? "Created" : "Updated"} ${repoPath}.`;
 }

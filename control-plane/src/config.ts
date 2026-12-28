@@ -72,11 +72,9 @@ export class ServerConfig {
   default_model = "gpt-5.5";
   default_effort = "xhigh";
   default_summary = "auto";
-  start_app_server_for_read_tools = false;
   approval_response_timeout_seconds = 900;
   deepseek_env_path = DEFAULT_DEEPSEEK_ENV;
   deepseek_summary_enabled = true;
-  deepseek_summary_required = false;
   deepseek_max_input_chars_per_chunk = 60_000;
   deepseek_recent_messages_limit = 60;
   deepseek_small_history_message_limit = 5;
@@ -169,27 +167,26 @@ export class ServerConfig {
       allowed_roots: typeof allowed === "string" ? allowed.split(";").filter(item => item.trim())
         : Array.isArray(allowed) ? allowed.map(String) : [root],
       inherit_permissions: env.CODEX_MCP_PERMISSION_MODE === "inherit",
-      default_approval_policy: choice(
-        env.CODEX_MCP_DEFAULT_APPROVAL_POLICY || payload.default_approval_policy || "on-request",
-        ["never", "on-request", "on-failure", "untrusted"], "default approval policy",
-      ),
       default_sandbox_policy: sandbox_policy(
         env.CODEX_MCP_DEFAULT_SANDBOX || env.CODEX_MCP_DEFAULT_SANDBOX_POLICY || payload.default_sandbox_policy,
       ),
-      default_model: String(env.CODEX_MCP_DEFAULT_MODEL || payload.default_model || "gpt-5.5"),
-      default_effort: String(env.CODEX_MCP_DEFAULT_EFFORT || payload.default_effort || "xhigh"),
-      default_summary: String(payload.default_summary || "auto"),
-      start_app_server_for_read_tools: Boolean(payload.start_app_server_for_read_tools),
       deepseek_env_path: env.DEEPSEEK_ENV_PATH || payload.deepseek_env_path || DEFAULT_DEEPSEEK_ENV,
-      stalled_turn_action: choice(
-        env.CODEX_MCP_STALLED_TURN_ACTION || payload.stalled_turn_action || "diagnose_only",
-        ["diagnose_only", "interrupt"], "stalled turn action",
-      ),
-      execution_mode: choice(
-        String(env.CODEX_MCP_EXECUTION_MODE || payload.execution_mode || "inline").toLowerCase(),
-        ["inline", "client", "worker", "observe"], "execution mode",
-      ),
     });
+    config.default_approval_policy = choice(
+      env.CODEX_MCP_DEFAULT_APPROVAL_POLICY || payload.default_approval_policy || config.default_approval_policy,
+      ["never", "on-request", "on-failure", "untrusted"], "default approval policy",
+    );
+    config.default_model = String(env.CODEX_MCP_DEFAULT_MODEL || payload.default_model || config.default_model);
+    config.default_effort = String(env.CODEX_MCP_DEFAULT_EFFORT || payload.default_effort || config.default_effort);
+    config.default_summary = String(payload.default_summary || config.default_summary);
+    config.stalled_turn_action = choice(
+      env.CODEX_MCP_STALLED_TURN_ACTION || payload.stalled_turn_action || config.stalled_turn_action,
+      ["diagnose_only", "interrupt"], "stalled turn action",
+    );
+    config.execution_mode = choice(
+      String(env.CODEX_MCP_EXECUTION_MODE || payload.execution_mode || config.execution_mode).toLowerCase(),
+      ["inline", "client", "worker", "observe"], "execution mode",
+    );
     for (const key of [
       "approval_response_timeout_seconds", "deepseek_max_input_chars_per_chunk", "deepseek_recent_messages_limit",
       "deepseek_small_history_message_limit", "deepseek_small_history_chars", "deepseek_max_summary_tokens",
@@ -206,7 +203,7 @@ export class ServerConfig {
       }
     }
     for (const key of [
-      "deepseek_summary_enabled", "deepseek_summary_required", "rolling_summary_enabled", "hook_history_enabled",
+      "deepseek_summary_enabled", "rolling_summary_enabled", "hook_history_enabled",
     ] as const) {
       const value = env[env_key(key)] ?? (Object.hasOwn(payload, key) ? payload[key] : config[key]);
       config[key] = ["1", "true", "yes", "on"].includes(String(value).trim().toLowerCase());
@@ -474,6 +471,7 @@ export function discover_codex_binary(payload: Payload = {}): string {
   if (desktop) return desktop;
   const from_path = which("codex.exe") || which("codex");
   if (from_path) return from_path;
+  // The executable itself can be accessible even when the bin directory cannot be listed.
   if (existsSync(DEFAULT_REAL_CODEX)) return DEFAULT_REAL_CODEX;
   if (existsSync(DEFAULT_SANDBOX_CODEX)) return DEFAULT_SANDBOX_CODEX;
   return configured || DEFAULT_REAL_CODEX;

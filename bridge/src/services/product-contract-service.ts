@@ -15,10 +15,10 @@ import {
 import { RepoReaderError } from "../runtime/errors.js";
 import { isFileReadError, isNotFoundError } from "../runtime/fs-helpers.js";
 import { readFilePrefix } from "./bounded-read.js";
-import { FileClassifier } from "./file-classifier.js";
-import { IgnoreEngine } from "./ignore-engine.js";
+import { classifyFile } from "./file-classifier.js";
+import { resolveReviewableFile } from "./reviewable-file.js";
 import { PathSandbox } from "./path-sandbox.js";
-import { SecretScanner } from "./secret-scanner.js";
+import { hasSecretValue } from "../policies/secret-patterns.js";
 
 export const PRODUCT_CONTRACT_PATH = "docs/product-contract.json";
 export const MAX_PRODUCT_CONTRACT_BYTES = 64 * 1024;
@@ -30,29 +30,16 @@ type Diagnostic = {
 };
 
 export class ProductContractService {
-  private readonly ignoreEngine = new IgnoreEngine();
-  private readonly classifier = new FileClassifier(this.ignoreEngine);
-
   constructor(private readonly sandbox: PathSandbox) {}
 
   async load(): Promise<ProductContractLoadResult> {
     try {
-      const resolved = await this.sandbox.resolve(PRODUCT_CONTRACT_PATH);
-      if (!resolved.stat.isFile()) {
-        return this.invalid(diagnostic("PRODUCT_CONTRACT_UNSUPPORTED"));
-      }
-      if (this.ignoreEngine.isInternalArtifact(resolved.repoPath) || this.ignoreEngine.isIgnored(resolved.repoPath)) {
-        return this.invalid(diagnostic("PRODUCT_CONTRACT_UNSAFE"));
-      }
-      if (this.ignoreEngine.isSensitiveCandidate(resolved.repoPath)) {
-        return this.invalid(diagnostic("PRODUCT_CONTRACT_SECRET_BLOCKED"));
-      }
-
+      const resolved = await resolveReviewableFile(this.sandbox, PRODUCT_CONTRACT_PATH);
       const { buffer, truncated } = await readFilePrefix(resolved.absolutePath, MAX_PRODUCT_CONTRACT_BYTES);
       if (truncated) {
         return this.invalid(diagnostic("PRODUCT_CONTRACT_TRUNCATED"));
       }
-      const classification = await this.classifier.classify(resolved.repoPath, resolved.absolutePath);
+      const classification = await classifyFile(resolved.repoPath, resolved.absolutePath);
       if (classification.is_binary) {
         return this.invalid(diagnostic("PRODUCT_CONTRACT_UNSUPPORTED"));
       }
@@ -63,7 +50,7 @@ export class ProductContractService {
       } catch {
         return this.invalid(diagnostic("PRODUCT_CONTRACT_UNSUPPORTED"));
       }
-      if (new SecretScanner().hasSecretValue(text)) {
+      if (hasSecretValue(text)) {
         return this.invalid(diagnostic("PRODUCT_CONTRACT_SECRET_BLOCKED"));
       }
 
@@ -121,18 +108,8 @@ export class ProductContractService {
   private async validateCanonicalDocuments(contract: ProductContract): Promise<ProductContractConfigured["canonical_documents"] | undefined> {
     const documents: Array<{ path: string; size_bytes: number }> = [];
     for (const path of contract.canonical_docs) {
-      if (
-        this.ignoreEngine.isInternalArtifact(path)
-        || this.ignoreEngine.isIgnored(path)
-        || this.ignoreEngine.isSensitiveCandidate(path)
-      ) {
-        return undefined;
-      }
       try {
-        const resolved = await this.sandbox.resolve(path);
-        if (!resolved.stat.isFile()) {
-          return undefined;
-        }
+        const resolved = await resolveReviewableFile(this.sandbox, path);
         documents.push({ path: resolved.repoPath, size_bytes: Number(resolved.stat.size) });
       } catch (error) {
         if (error instanceof RepoReaderError || isFileReadError(error)) return undefined;
@@ -242,8 +219,7 @@ function uniqueIssuePaths(issues: readonly { path: PropertyKey[] }[]): string[] 
 
 function mapRepoError(error: RepoReaderError): ProductContractDiagnosticCode {
   if (error.code === "SECRET_CANDIDATE_BLOCKED") return "PRODUCT_CONTRACT_SECRET_BLOCKED";
-  if (error.code === "SIZE_LIMIT_EXCEEDED") return "PRODUCT_CONTRACT_TRUNCATED";
-  if (error.code === "UNSUPPORTED_FILE_TYPE" || error.code === "BINARY_FILE_REJECTED") return "PRODUCT_CONTRACT_UNSUPPORTED";
+  if (error.code === "UNSUPPORTED_FILE_TYPE") return "PRODUCT_CONTRACT_UNSUPPORTED";
   return "PRODUCT_CONTRACT_UNSAFE";
 }
 

@@ -33,16 +33,15 @@ All tool errors return:
 | `UNKNOWN_REPO` | The requested `repo_id` is not registered as an approved repository root. |
 | `ABSOLUTE_PATH_REJECTED` | A repo-relative path field received an absolute path. |
 | `PATH_TRAVERSAL_REJECTED` | A path attempted to traverse outside the approved repository root. |
-| `SYMLINK_ESCAPE_REJECTED` | A symlink resolved outside the approved repository root. |
+| `SYMLINK_ESCAPE_REJECTED` | A path escaped the approved repository root, the root moved, or a write, patchset, cleanup or transfer path used a symlinked parent. |
 | `UNSUPPORTED_FILE_TYPE` | The resolved path is not a supported regular file. |
 | `BINARY_FILE_REJECTED` | A file read was blocked because the target appears to be binary. |
-| `SECRET_CANDIDATE_BLOCKED` | A file read was blocked because the path looks secret-sensitive, or a public environment template contains a secret-looking value. |
+| `SECRET_CANDIDATE_BLOCKED` | An operation encountered a protected path or secret-looking content. Recursive cleanup also checks descendants before deleting anything. |
 | `DEFAULT_EXCLUDE_BLOCKED` | A file read was blocked by default exclude policy. |
-| `SIZE_LIMIT_EXCEEDED` | A file read exceeded the requested or configured byte limit. |
+| `SIZE_LIMIT_EXCEEDED` | A file read or bounded Git inspection exceeded its byte limit. Cleanup stops without deleting when the tracked-path listing exceeds 128 KiB. |
 | `WRITE_DISABLED` | A write was requested for a repo that has not enabled `writes.enabled`. |
 | `WRITE_DENIED_GLOB` | A write target matched a configured denied glob or secret-sensitive path. |
 | `WRITE_NOT_ALLOWED_GLOB` | A write target did not match the repo's configured allowed write globs. |
-| `WRITE_EXPECTED_SHA_REQUIRED` | Compatibility code for older clients; current write tools do not require a user-supplied expected SHA. |
 | `WRITE_STALE_EXPECTED_SHA` | Supplied `expected_old_sha256` did not match the current file SHA-256. |
 | `WRITE_PARENT_MISSING` | The target parent directory does not exist and `create_dirs` was not enabled. |
 | `WRITE_TARGET_EXISTS` | Supplied `expected_missing` required a missing target, but the path already exists. |
@@ -64,7 +63,8 @@ All tool errors return:
 | `GIT_COMMIT_MESSAGE_INVALID` | Commit message was empty or looked like command syntax rather than a local commit message. |
 | `CLEANUP_DISABLED` | Cleanup was requested without both `operations.enabled` and `operations.cleanup_enabled`. |
 | `CLEANUP_PATHS_REQUIRED` | Cleanup received an empty path list. |
-| `CLEANUP_UNSAFE_PATH` | Cleanup target was absolute, traversal, broad, `.git`, `.env`, secret-looking, a symlink escape, or an unsupported file type. |
+| `CLEANUP_UNSAFE_PATH` | Cleanup target was broad, unsafe, Git-internal, or would remove a nested repository. |
+| `CLEANUP_TRACKED_PATH` | Git tracks the cleanup target or one of its descendants. If Git cannot reliably determine tracking, cleanup stops with `GIT_ERROR` or `SIZE_LIMIT_EXCEEDED`. |
 | `CLEANUP_NOT_ALLOWED_GLOB` | Cleanup target did not match `operations.cleanup_allowed_globs`. |
 | `VALIDATION_ERROR` | Tool input failed validation, such as invalid regex syntax or missing required read targets. |
 | `VALIDATION_DISABLED` | Repository validation is disabled because operations validation has not been explicitly enabled. |
