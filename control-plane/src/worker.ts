@@ -21,6 +21,22 @@ const log = get_logger("worker");
 const RESOURCE_LOCK_TTL_SECONDS = 6 * 60 * 60;
 const message = (error: unknown) => redact_text(error instanceof Error ? error.message : String(error));
 
+// Never tee the general diagnostic log (paths, error text, request metadata)
+// to a journal, nor write on behalf of an importing MCP process.
+const journald = import.meta.main && process.platform === "linux" && !!process.env.JOURNAL_STREAM;
+function journal(event: "started" | "stopped" | "degraded" | "claimed" | "startup_failed" | "failed", run_id?: string): void {
+  if (journald) console.error(JSON.stringify({ event: "worker_" + event, run_id }));
+}
+
+function log_claim(client_request_id: unknown): void {
+  if (typeof client_request_id !== "string") return;
+  // Only the Delegation run suffix is public. The repo label may contain colons.
+  const run_id = /^gpt-repo:[^\0\r\n]{1,200}:(\d{4}-\d{2}-\d{2}T\d{6}Z-[a-z0-9][a-z0-9-]{0,79})$/.exec(client_request_id)?.[1];
+  if (!run_id || redact_text(run_id) !== run_id) return;
+  log.info("operation claimed run_id=%s", run_id);
+  journal("claimed", run_id);
+}
+
 interface Decision {
   allowed: boolean;
   reason: string | null;
@@ -81,6 +97,7 @@ export class CentralWorker {
   private degraded(role: string, error: unknown): void {
     const last_error = message(error);
     log.error("central worker failed role=%s error=%s", role, last_error);
+    journal("degraded");
     try { this.heartbeat({ status: "degraded", role, last_error }); }
     catch { /* A busy DB may have caused the original failure. Retry at the next heartbeat. */ }
   }
@@ -102,6 +119,7 @@ export class CentralWorker {
     try {
       this.heartbeat(running);
       log.info("central worker started worker_id=%s role=%s", this.worker_id, role);
+      journal("started");
       heartbeat = setInterval(() => {
         try { this.heartbeat(running); }
         catch (error) { log.warning("heartbeat failed: %s", message(error)); }
@@ -128,6 +146,7 @@ export class CentralWorker {
       } finally {
         await this.service.close();
         log.info("central worker stopped worker_id=%s", this.worker_id);
+        journal("stopped");
       }
     }
   }
@@ -290,6 +309,7 @@ export class CentralWorker {
         return leased;
       });
       if (!claimed) continue;
+      log_claim(claimed.client_request_id);
       // The executor starts on a microtask. close() may abort it before its
       // own lease cleanup is installed; don't strand the slot for a full TTL.
       try { operations.schedule_operation_if_needed(claimed); }
@@ -507,7 +527,8 @@ async function async_main(argv = process.argv.slice(2)): Promise<number> {
     configure_logging(root);
     worker = new CentralWorker(new ToolService(config), { observe: values.observe, interval_seconds: Math.max(0.25, interval) });
   } catch (error) {
-    console.error("codex-control-plane-mcp-worker: " + message(error));
+    if (journald) journal("startup_failed");
+    else console.error("codex-control-plane-mcp-worker: " + message(error));
     return 2;
   }
   const stop = () => worker.stop();
@@ -524,5 +545,9 @@ async function async_main(argv = process.argv.slice(2)): Promise<number> {
 
 if (import.meta.main) {
   try { process.exitCode = await async_main(); }
-  catch (error) { console.error(message(error)); process.exitCode = 1; }
+  catch (error) {
+    if (journald) journal("failed");
+    else console.error(message(error));
+    process.exitCode = 1;
+  }
 }

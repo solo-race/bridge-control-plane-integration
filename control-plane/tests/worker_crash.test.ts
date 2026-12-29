@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -35,9 +35,9 @@ function setup() {
     onTestFinished(() => client.close());
     return client;
   };
-  const start = async () => {
+  const start = async (env: NodeJS.ProcessEnv = {}) => {
     const worker = spawn(process.execPath, [join(build, "worker.js"), "--interval-seconds", "0.25"], {
-      cwd: root, env: { PATH: process.env.PATH, HOME: root, CODEX_CONTROL_PLANE_MCP_CONFIG: file },
+      cwd: root, env: { PATH: process.env.PATH, HOME: root, CODEX_CONTROL_PLANE_MCP_CONFIG: file, ...env },
       stdio: ["ignore", "ignore", "pipe"],
     });
     let errors = "";
@@ -49,13 +49,58 @@ function setup() {
     });
     const row = () => storage.list_workers().find(w => w.pid === worker.pid && w.status === "running");
     await vi.waitFor(() => expect(row(), errors).toBeDefined(), { timeout: 5000 });
-    return { workerId: row()!.worker_id, crash: async () => {
-      worker.kill("SIGKILL");
-      expect(await exited).toEqual([null, "SIGKILL"]);
-    } };
+    return {
+      workerId: row()!.worker_id,
+      crash: async () => {
+        worker.kill("SIGKILL");
+        expect(await exited).toEqual([null, "SIGKILL"]);
+      },
+      stop: async () => {
+        const closed = once(worker, "close");
+        worker.kill("SIGTERM");
+        expect(await closed).toEqual([0, null]);
+        return errors;
+      },
+    };
   };
   return { storage, root, project, start, connect };
 }
+
+const runId = "2026-12-29T153000Z-one-run";
+it.skipIf(process.platform === "win32").each([
+  { journal: true, id: `gpt-repo:private:repo:${runId}`, claimed: true },
+  { journal: false, id: `gpt-repo:private:repo:${runId}`, claimed: true },
+  { journal: true, id: `gpt-repo:private:repo:${runId}/other`, claimed: false },
+  { journal: true, id: `private:${runId}`, claimed: false },
+])("logs only the validated run ID on claim (journal=$journal, id=$id)", async ({ journal, id, claimed }) => {
+  const { root, start, connect, storage } = setup();
+  const { operationId } = connect().operations.codex_submit_task({
+    operation_type: "start_chat", project_id: "own", message: "private prompt", client_request_id: id,
+  });
+  const log = join(root, "worker.log");
+  const worker = await start({ CODEX_CONTROL_PLANE_MCP_LOG: log, JOURNAL_STREAM: journal ? "8:123" : undefined });
+  await vi.waitFor(() => expect(storage.get_operation(operationId)?.turn_id).toBeTruthy(), { timeout: 5000 });
+  const stderr = await worker.stop();
+  const file = readFileSync(log, "utf8");
+  expect(file + stderr).not.toMatch(/private:|private prompt/);
+  expect(Array.from(file.matchAll(/operation claimed run_id=(.*)$/gm), match => match[1])).toEqual(claimed ? [runId] : []);
+  expect(stderr).not.toContain(root);
+  const events = stderr.split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line));
+  expect(events).toEqual(journal && process.platform === "linux" ? [
+    { event: "worker_started" },
+    ...(claimed ? [{ event: "worker_claimed", run_id: runId }] : []),
+    { event: "worker_stopped" },
+  ] : []);
+});
+
+it.skipIf(process.platform !== "linux")("keeps rejected worker arguments out of the journal", () => {
+  const { status, stderr } = spawnSync(process.execPath, [join(build, "worker.js"), "--private-argument"], {
+    env: { JOURNAL_STREAM: "8:123" }, encoding: "utf8",
+  });
+  expect(status).toBe(2);
+  expect(stderr).toContain('{"event":"worker_startup_failed"}');
+  expect(stderr).not.toContain("private-argument");
+});
 
 it.skipIf(process.platform === "win32").each([
   ["codex_app_server", "render", "observation_stale"],
