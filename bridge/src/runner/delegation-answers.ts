@@ -36,7 +36,7 @@ import {
   projectNextPendingInteraction
 } from "./delegation-interactions.js";
 import { observeAndMapSubmitted, mapAwaitingInputToRunning, mapObservedOperation } from "./delegation-lifecycle.js";
-import { loadStopIntent } from "./delegation-recovery.js";
+import { loadStopIntent, recordLastFailure } from "./delegation-recovery.js";
 
 type AnswerDeliveryEvidence =
   | "answered_exact"
@@ -430,6 +430,11 @@ async function deliverAnswer(
     // A checkpointed command can be polled again, even after a transport
     // outage. Keep the intent instead of poisoning a still-pending delivery.
     if (commandId !== undefined && error.retryable) throw error;
+    // A schema-valid acknowledgement can still identify the wrong answer.
+    await recordLastFailure(consumer, observed, {
+      tool: commandId === undefined ? "codex_answer_pending_interaction" : "codex_get_worker_command_status",
+      ...error.diagnostics
+    });
   }
 
   // The acknowledgement may have been lost after the upstream answer was
@@ -439,6 +444,7 @@ async function deliverAnswer(
     await connectHealthyAdapter(adapter);
     evidence = await observeAnswerDeliveryEvidence(adapter, operation, projection, answers);
   } catch (error) {
+    if (isControlPlaneError(error)) await recordLastFailure(consumer, observed, error.diagnostics);
     return markAnswerDeliveryUncertain(
       consumer, deliveryStore, "answer_delivery_unresolved", observed, isControlPlaneError(error) ? undefined : error
     );

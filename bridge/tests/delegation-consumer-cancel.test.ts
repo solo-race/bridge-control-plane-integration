@@ -18,6 +18,7 @@ import {
   type CancelIntentReason
 } from "../src/delegation/cancel-intent-store.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
+import { DelegationFailureStore } from "../src/delegation/failure-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
@@ -228,6 +229,8 @@ describe("DelegationConsumer stop delivery", () => {
         "adapter_event"
       ]);
       expect(await interruptCalls(fixture)).toHaveLength(MAX_INTERRUPT_ATTEMPTS);
+      expect((await new DelegationFailureStore(fixture.root).read(REPO_ID, runId))?.last_failure)
+        .toMatchObject({ tool: "codex_interrupt_turn", retry_count: MAX_INTERRUPT_ATTEMPTS - 1 });
       expect(await readIntent(fixture.root, runId)).toMatchObject({
         state: "unresolved",
         interrupt_attempts: MAX_INTERRUPT_ATTEMPTS,
@@ -282,6 +285,8 @@ describe("DelegationConsumer stop delivery", () => {
     expect(polled.stopReason).toBe("canceled");
     expect(polled.status.status).toBe("canceled");
     expect(await interruptCalls(fixture)).toHaveLength(2);
+    expect((await new DelegationFailureStore(fixture.root).read(REPO_ID, runId))?.last_failure)
+      .toMatchObject({ tool: "codex_interrupt_turn", category: "interrupt_failed", retry_count: 0 });
     expect(await readIntent(fixture.root, runId)).toMatchObject({
       state: "acked",
       interrupt_attempts: 2,
@@ -419,6 +424,10 @@ describe("DelegationConsumer stop interlock", () => {
     const events = await readEvents(fixture.root, runId);
     expect(events.map(event => event.event_type)).toEqual(["claimed", expectedStatus]);
     if (expectedStatus === "failed") expect(events.at(-1)?.summary).toBe("CODEX_PROJECT_NOT_FOUND");
+    expect((await new DelegationFailureStore(fixture.root).read(REPO_ID, runId))?.last_failure).toEqual({
+      tool: "codex_submit_task", category: "not_found", upstream_code: "CODEX_PROJECT_NOT_FOUND",
+      occurred_at: expect.any(String), retry_count: 0
+    });
     expect((await new ControlPlaneStateStore(fixture.root).read(REPO_ID, runId))?.operation_id).toBeNull();
     expect((await readCalls(fixture.controlPlane.callLogPath)).filter(call => call.name === "codex_submit_task")).toHaveLength(1);
     expect(await interruptCalls(fixture)).toHaveLength(0);
@@ -438,6 +447,10 @@ describe("DelegationConsumer stop interlock", () => {
     expect((await readEvents(fixture.root, runId)).at(-1)).toMatchObject({
       event_type: "failed", summary: "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
     });
+    expect((await new DelegationFailureStore(fixture.root).read(REPO_ID, runId))?.last_failure).toMatchObject({
+      tool: "codex_preflight_project_run", category: "invalid_request", upstream_code: "INVALID_ARGUMENT", retry_count: 0
+    });
+    expect(await new DelegationAttemptStore(fixture.root).read(REPO_ID, runId)).toBeUndefined();
     expect((await readCalls(fixture.controlPlane.callLogPath)).some(call => call.name === "codex_submit_task")).toBe(false);
   });
 

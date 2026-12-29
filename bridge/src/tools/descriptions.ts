@@ -37,7 +37,7 @@ export const descriptions = {
   repo_change_plan: "Use this when the user and ChatGPT have already chosen an implementation goal. It plans how to execute that goal but never selects alternative work.",
   repo_prepare_codex_task: "Use this when previewing a scoped prompt or structured Delegation v3 task before writing it.",
   repo_write_codex_task: "Use this when asked for durable Codex or Pi delegation. Supply prompt, authorization_scope and runner. No runner starts here.",
-  repo_agent_runs: "Use this when checking live activity, stale observations, runtime, questions or results.",
+  repo_agent_runs: "Use this when checking live activity, last failure, stale observations, runtime, questions or results.",
   repo_write_agent_reply: "Use this when answering current structured questions. Replies must be complete.",
   repo_steer_codex_turn: "Use this when the user approves steering the bound Codex or Pi RPC turn within scope. Accepted is not delivered.",
   repo_cancel_codex_task: "Use this when canceling queued or active work. Confirm via repo_agent_runs.",

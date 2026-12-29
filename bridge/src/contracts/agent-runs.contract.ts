@@ -11,6 +11,7 @@ import { RepoInputSchema } from "./repo.contract.js";
 import { DelegationDriftSummarySchema } from "./delegation-drift.contract.js";
 import { ControlPlaneOperationStatusValueSchema } from "../runner/control-plane-contracts.js";
 import { CancelIntentReasonSchema, CancelIntentStateSchema } from "../delegation/cancel-intent-store.js";
+import { AgentRunFailureSchema } from "../delegation/failure-store.js";
 
 export const AgentRunEffectiveStatusSchema = z.enum([
   "manual",
@@ -121,6 +122,9 @@ export const AgentRunSummarySchema = z.object({
   control_plane_status: ControlPlaneOperationStatusValueSchema.optional()
     .describe("Last recorded Control Plane operation status, separate from the local lifecycle and verification verdict."),
   control_plane: AgentRunControlPlaneSchema.optional(),
+  last_failure: AgentRunFailureSchema.nullable().describe(
+    "Most recent control-plane call failure, retained after recovery. Null if none recorded. Retry count excludes the initial attempt."
+  ),
   cancel: z.object({
     state: CancelIntentStateSchema,
     reason: CancelIntentReasonSchema,

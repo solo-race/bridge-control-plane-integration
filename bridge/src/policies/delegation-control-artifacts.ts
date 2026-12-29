@@ -6,6 +6,7 @@ const AGENT_RUN_PREFIX = `${AGENT_RUNNER_RUNS_DIR}/`;
 const INTERNAL_RUN_FILES = new Set([
   "runner.session.json",
   "runner.attempt.json",
+  "runner.failure.json",
   "runner.lock.json",
   "runner.lock.json.replace",
   "runner.control-plane.json",

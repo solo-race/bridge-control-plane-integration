@@ -2299,7 +2299,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": true,
           },
-          "description": "Use this when checking live activity, stale observations, runtime, questions or results.",
+          "description": "Use this when checking live activity, last failure, stale observations, runtime, questions or results.",
           "inputKeys": [
             "cursor",
             "events_after",

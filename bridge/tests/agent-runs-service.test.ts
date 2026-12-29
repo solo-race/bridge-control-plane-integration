@@ -5,6 +5,7 @@ import { DelegationAttemptStore as AgentRunnerAttemptStore } from "../src/delega
 import { DelegationInteractionStore as AgentRunnerInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationRunStore as AgentRunnerRunStore } from "../src/delegation/run-store.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
+import { DelegationFailureStore } from "../src/delegation/failure-store.js";
 import { DelegationSupervisorStore as AgentRunnerSupervisorStore, type SupervisorPublishInput } from "../src/delegation/supervisor-store.js";
 import { AgentRunsInputSchema, AgentRunsResultSchema } from "../src/contracts/agent-runs.contract.js";
 import { RepoReaderError } from "../src/runtime/errors.js";
@@ -37,6 +38,64 @@ function supervisorInput(lastClaimedRunId: string | null = null): SupervisorPubl
 }
 
 describe("AgentRunsService", () => {
+  test("lists the same last failure as detail and wakes both waits on a failure-only change", async () => {
+    const { root } = await createRepoFixture();
+    await writeQueuedV3Run(root, RUN_B, { runner: "codex_app_server" });
+    const input = { repo_id: "fixture", run_id: RUN_B };
+    const runs = new AgentRunsService(root, new PathSandbox(root), {
+      sleep: async () => { throw new Error("Missed the failure revision"); }
+    });
+    const before = await runs.read({ repo_id: "fixture" });
+    expect(before.runs?.[0]?.last_failure).toBeNull();
+    const failure = {
+      tool: "codex_get_operation_status", category: "upstream_error", upstream_code: "CODEX_BUSY",
+      occurred_at: "2026-07-13T10:00:00.000Z", retry_count: 0
+    } as const;
+    const store = new DelegationFailureStore(root);
+    await store.write({ ...input, provider: "codex_app_server", last_failure: failure });
+    const detail = await runs.read({ ...input, wait_after_revision: 0 });
+    expect(AgentRunsResultSchema.parse(detail).run?.last_failure).toEqual(failure);
+    const list = await runs.read({ repo_id: "fixture", wait_after_revision: before.revision });
+    expect(AgentRunsResultSchema.parse(list).runs?.[0]?.last_failure).toEqual(failure);
+    expect(list.revision).not.toBe(before.revision);
+
+    const retry = { ...failure, retry_count: 1, occurred_at: "2026-07-13T10:00:02.000Z" };
+    await store.write({ ...input, provider: "codex_app_server", last_failure: retry });
+    const changed = await runs.read({ ...input, wait_after_revision: detail.revision });
+    expect(changed.run?.last_failure).toEqual(retry);
+    expect(changed.revision).toBeGreaterThan(detail.revision!);
+  });
+
+  test("rejects mismatched, malformed or secret-bearing failure artifacts without hiding the run", async () => {
+    const { root } = await createRepoFixture();
+    await writeQueuedV3Run(root, RUN_B, {
+      runner: "pi_rpc",
+      baseline: { head_sha: "a".repeat(40), worktree_fingerprint: "clean", initial_changed_paths: [], initial_path_states: [] }
+    });
+    const input = { repo_id: "fixture", run_id: RUN_B };
+    const path = join(root, ".chatgpt/codex-runs", RUN_B, "runner.failure.json");
+    const failure = {
+      tool: "codex_submit_task", category: "upstream_error", upstream_code: "CODEX_BUSY",
+      occurred_at: "2026-07-13T10:00:00.000Z", retry_count: 0
+    };
+    const record = { ...input, provider: "pi_rpc", revision: 1, schema_version: 1, last_failure: failure };
+    const secret = "AKIA" + "Z".repeat(16);
+    for (const override of [
+      { run_id: RUN_C }, { repo_id: "another" }, { provider: "codex_app_server" },
+      { last_failure: { ...failure, upstream_code: secret } },
+      { last_failure: { ...failure, tool: "/private/path" } },
+      { last_failure: { ...failure, category: "/private/path" } },
+      { last_failure: { ...failure, message: "/private/path" } }
+    ]) {
+      await writeFile(path, JSON.stringify({ ...record, ...override }));
+      const result = await service(root).read(input);
+      expect(result.run?.last_failure).toBeNull();
+      expect(result.warnings).toContain("AGENT_RUN_FAILURE_INVALID");
+      expect(JSON.stringify(result)).not.toContain(secret);
+      expect(JSON.stringify(result)).not.toContain("/private/path");
+    }
+  });
+
   test("does not present an old running artifact as live without a Plane binding", async () => {
     const { root } = await createRepoFixture();
     await writeQueuedV3Run(root, RUN_B, { runner: "codex_app_server" });

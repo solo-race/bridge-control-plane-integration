@@ -95,7 +95,7 @@ export class ControlPlaneClient {
   }
 
   async call(tool: ControlPlaneToolName, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-    if (this.state === "exited") throw processExitedError(false);
+    if (this.state === "exited") throw processExitedError(tool, false);
     if (this.state !== "connected" || !this.client) {
       throw new RepoReaderError(
         "RUNNER_CONTROL_PLANE_CALL_FAILED",
@@ -111,7 +111,7 @@ export class ControlPlaneClient {
         { timeout: this.callTimeoutMs }
       );
       if (result.isError === true) {
-        const payload = extractToolPayload(result, false);
+        const payload = extractToolPayload(result, tool, false);
         // The fork marks an unsuccessful readiness report as an MCP tool error,
         // even when it supplies the complete preflight report.
         if (tool === "codex_preflight_project_run" && payload.ok === false
@@ -120,10 +120,10 @@ export class ControlPlaneClient {
         }
         throw upstreamCallError(tool, payload);
       }
-      return extractToolPayload(result, true);
+      return extractToolPayload(result, tool, true);
     } catch (error) {
       if (error instanceof RepoReaderError) throw error;
-      if (this.connectionState() === "exited") throw processExitedError();
+      if (this.connectionState() === "exited") throw processExitedError(tool);
       const timedOut = isMcpTimeout(error);
       const protocolError = error instanceof McpError || error instanceof ZodError;
       throw new RepoReaderError(
@@ -260,7 +260,7 @@ async function validateExecutable(executablePath: string) {
   return command;
 }
 
-function extractToolPayload(result: Record<string, unknown>, requirePayload: boolean): Record<string, unknown> {
+function extractToolPayload(result: Record<string, unknown>, tool: ControlPlaneToolName, requirePayload: boolean): Record<string, unknown> {
   if (isRecord(result.structuredContent)) return result.structuredContent;
   const text = firstMcpText(result.content);
   if (text !== undefined) {
@@ -275,7 +275,7 @@ function extractToolPayload(result: Record<string, unknown>, requirePayload: boo
   throw new RepoReaderError(
     "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
     "Codex control plane returned a malformed MCP tool result.",
-    { diagnostics: { category: "tool_result" } }
+    { diagnostics: { category: "tool_result", tool } }
   );
 }
 
@@ -322,11 +322,11 @@ function upstreamCallError(tool: ControlPlaneToolName, payload: Record<string, u
   );
 }
 
-function processExitedError(dispatched?: false): RepoReaderError {
+function processExitedError(tool?: ControlPlaneToolName, dispatched?: false): RepoReaderError {
   return new RepoReaderError(
     "RUNNER_CONTROL_PLANE_PROCESS_EXITED",
     "The Codex control-plane MCP process exited unexpectedly.",
-    { retryable: true, diagnostics: { category: "process_exit", ...(dispatched === false ? { dispatched } : {}) } }
+    { retryable: true, diagnostics: { category: "process_exit", tool, ...(dispatched === false ? { dispatched } : {}) } }
   );
 }
 

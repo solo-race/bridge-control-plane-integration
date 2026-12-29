@@ -520,6 +520,15 @@ exit information, Git and artifact hashes, and the agent’s bounded prose repor
 See [observations and outcomes](DELEGATION_ARTIFACTS.md#observations-and-outcomes).
 `runtime.active_runtime_ms` records active budget time, not liveness; terminal
 totals no longer advance.
+
+Both `runs[].last_failure` and `run.last_failure` report the most recent
+runner-to-Plane failure, or `null` when no failure was recorded (including
+older runs). The object contains `tool` (null before a tool call), `category`,
+`upstream_code` (null if unavailable or unsafe), `occurred_at` (UTC) and
+`retry_count` (retries already made in this episode; zero on the first failure).
+Recovery does not erase it. A successful status call reporting a failed
+operation is not a tool failure. Use the lifecycle fields for the current state.
+
 When a local runner daemon publishes
 supervisor evidence for the repository, the same response reports its readiness,
 liveness, upstream worker status, heartbeat, last scan, and active run. It does

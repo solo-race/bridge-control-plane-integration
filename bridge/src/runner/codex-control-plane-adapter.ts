@@ -272,7 +272,9 @@ export class CodexControlPlaneAdapter {
         return parseResponse(tool, command.result, ControlPlaneAnswerAcknowledgementSchema);
       }
       if (command.status !== "queued" && command.status !== "running") {
-        throw new RepoReaderError("RUNNER_CONTROL_PLANE_CALL_FAILED", "The worker could not deliver the answer.");
+        throw new RepoReaderError("RUNNER_CONTROL_PLANE_CALL_FAILED", "The worker could not deliver the answer.", {
+          diagnostics: { category: "answer_command_failed", tool }
+        });
       }
       if (!command.pollRecommended || remaining === 1) break;
       await delay(Math.max(100, Math.min(2_000, command.recommendedPollAfterSeconds * 1_000)));
@@ -280,7 +282,7 @@ export class CodexControlPlaneAdapter {
     throw new RepoReaderError(
       "RUNNER_CONTROL_PLANE_CALL_FAILED",
       "The worker has not finished delivering the answer.",
-      { retryable: true, diagnostics: { category: "answer_command_pending" } }
+      { retryable: true, diagnostics: { category: "answer_command_pending", tool } }
     );
   }
 

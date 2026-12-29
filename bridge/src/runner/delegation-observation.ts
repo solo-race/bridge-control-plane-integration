@@ -53,7 +53,7 @@ export async function readBoundOperation(
 ): Promise<ControlPlaneOperation> {
   const operation = await adapter.getStatus(binding.operationId);
   if (!matchesBoundOperation(operation, binding)) {
-    throw controlPlaneOperationIdentityInvalid();
+    throw controlPlaneOperationIdentityInvalid("codex_get_operation_status");
   }
   return operation;
 }
@@ -81,15 +81,15 @@ export function controlPlaneStateSummary(operation: ControlPlaneOperation): stri
 export function controlPlaneCallFailed(category: "health" | "preflight", message: string): RepoReaderError {
   return new RepoReaderError("RUNNER_CONTROL_PLANE_CALL_FAILED", message, {
     retryable: true,
-    diagnostics: { category }
+    diagnostics: { category, tool: category === "health" ? "codex_health_summary" : "codex_preflight_project_run" }
   });
 }
 
-export function controlPlaneOperationIdentityInvalid(): RepoReaderError {
+export function controlPlaneOperationIdentityInvalid(tool?: "codex_submit_task" | "codex_get_operation_status"): RepoReaderError {
   return new RepoReaderError(
     "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
     "Codex control plane returned an operation identity that does not match its bound submission.",
-    { diagnostics: { category: "operation_identity" } }
+    { diagnostics: { category: "operation_identity", tool } }
   );
 }
 

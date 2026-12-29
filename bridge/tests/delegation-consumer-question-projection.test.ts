@@ -110,6 +110,8 @@ describe("DelegationConsumer question projection", () => {
     const input = { repoId: "fixture", runId };
     const consumer = await submit(fixture, runId);
     const attempts = new DelegationAttemptStore(fixture.root);
+    const runs = new AgentRunsService(fixture.root, new PathSandbox(fixture.root));
+    const readFailure = async () => (await runs.read({ repo_id: "fixture", run_id: runId })).run?.last_failure;
     const failure = {
       code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
       diagnostics: { tool: "codex_list_pending_interactions", upstream_code: "CODEX_STATE_BUSY" }
@@ -117,16 +119,28 @@ describe("DelegationConsumer question projection", () => {
     await expect(consumer.pollSubmitted(input)).rejects.toMatchObject(failure);
     const first = await attempts.read("fixture", runId);
     expect(first).toMatchObject({ recovery_attempts: 1, recovery_deadline_at: expect.any(String) });
+    expect(await readFailure()).toEqual({
+      tool: "codex_list_pending_interactions", category: "upstream_error", upstream_code: "CODEX_STATE_BUSY",
+      occurred_at: expect.stringMatching(/Z$/), retry_count: 0
+    });
     await expect(consumer.pollSubmitted(input)).rejects.toMatchObject(failure);
     await expect(consumer.reconcileSubmission(input)).rejects.toMatchObject(failure);
     expect(await attempts.read("fixture", runId)).toMatchObject({
       recovery_attempts: 3,
       recovery_deadline_at: first?.recovery_deadline_at
     });
+    const latest = await readFailure();
+    expect(latest?.retry_count).toBe(2);
 
     await fixture.setScenario("projection-valid");
     expect((await consumer.reconcileSubmission(input)).status.status).toBe("awaiting_input");
     expect((await attempts.read("fixture", runId))?.recovery_attempts).toBe(0);
+    expect((await runs.read({ repo_id: "fixture" })).runs?.[0]?.last_failure).toEqual(latest);
+    await fixture.setScenario("broken-health");
+    await expect(consumer.reconcileSubmission(input)).rejects.toMatchObject({ diagnostics: { category: "health" } });
+    expect(await readFailure()).toMatchObject({
+      tool: "codex_health_summary", category: "health", upstream_code: null, retry_count: 0
+    });
   }, 15_000);
 
   test("repeated projection preserves question bytes and lifecycle evidence", async () => {

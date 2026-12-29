@@ -57,6 +57,7 @@ The current v3 contract uses:
 | `run.json` | Server-owned task manifest, identity, baseline, authorization, and contract hashes. |
 | `review-gate.json` | Server-owned gate binding protected paths to the run and required review. |
 | `runner.status.json` | Runner lifecycle and, for new queued runs, observed execution, test outcomes, artifact hashes and the redacted report. |
+| `runner.failure.json` | Private latest runner-to-Plane failure, tied to the repository, run and provider. Not a submission checkpoint or a retry budget. |
 | `runner.diff.json` | Private, bounded index and worktree diff against baseline HEAD, with file states. |
 | `RESULT.json` | Runner-generated review receipt for new queued runs. Its exact bytes must match the digest in terminal status. |
 | `review.json` | Server-written qualitative attestation bound to the reviewed repository state. |
@@ -90,7 +91,7 @@ identity, upstream operation, thread, or turn identifiers.
 
 Delegation artifacts are local working state under `.chatgpt/` and should not
 be committed or published. Generic read, search, tree, status, and diff views
-hide the control artifacts (session, attempt, lease, replacement, control-plane,
+hide the control artifacts (session, attempt, failure, lease, replacement, control-plane,
 answer-delivery, cancel-intent, diff snapshot, operator decision, review, review-gate, and the runs-root
 supervisor record), including their atomic-write temporaries and symlink
 aliases. Hiding them from the review views does not make an explicit
@@ -102,7 +103,7 @@ history.
 ## Visibility and privacy
 
 Generic tree, read, batch-read, search, and diff workflows do not expose
-internal session, attempt, lock, replacement-lock, or reply artifacts.
+internal session, attempt, failure, lock, replacement-lock, or reply artifacts.
 Configuration overrides and explicit paths cannot reopen those files.
 
 `repo_agent_runs` is the public inspection boundary. It returns only bounded,

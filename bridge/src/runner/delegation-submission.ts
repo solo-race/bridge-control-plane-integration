@@ -51,6 +51,7 @@ import {
   STOP_INTENT_STATUS,
   guidanceWarning,
   loadStopIntent,
+  recordLastFailure,
   requestRuntimeStop,
   attemptStopIntent
 } from "./delegation-recovery.js";
@@ -108,8 +109,8 @@ function assertSubmittedOperation(
     || projectMismatch
   ) {
     throw projectMismatch
-      ? controlPlaneResponseInvalid()
-      : controlPlaneOperationIdentityInvalid();
+      ? controlPlaneResponseInvalid("codex_submit_task")
+      : controlPlaneOperationIdentityInvalid("codex_submit_task");
   }
 }
 
@@ -120,11 +121,11 @@ function inconsistentStartAttempt(): RepoReaderError {
   );
 }
 
-function controlPlaneResponseInvalid(): RepoReaderError {
+function controlPlaneResponseInvalid(tool?: "codex_submit_task"): RepoReaderError {
   return new RepoReaderError(
     "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
     "Codex control plane returned a project identity that does not match preflight.",
-    { diagnostics: { category: "project_identity" } }
+    { diagnostics: { category: "project_identity", tool } }
   );
 }
 
@@ -251,6 +252,7 @@ export async function reconcileOwnedSubmission(
         || error.diagnostics.tool !== "codex_preflight_project_run"
         || error.diagnostics.upstream_code !== "INVALID_ARGUMENT"
       ) throw error;
+      await recordLastFailure(consumer, selected, error.diagnostics);
       return await closeRejectedSubmission(consumer, selected, status, error.code);
     }
     if (manifest.result_mode) {
@@ -353,6 +355,7 @@ export async function reconcileOwnedSubmission(
       if (status.status !== "claimed" || !(error instanceof RepoReaderError)) throw error;
       const code = conclusiveSubmitRejection(error, runner, mayHaveSubmitted);
       if (code === undefined) throw error;
+      await recordLastFailure(consumer, selected, error.diagnostics);
       const detail = error.diagnostics.upstream_message;
       return await closeRejectedSubmission(consumer, selected, status, code, pi && typeof detail === "string" ? detail : undefined);
     }

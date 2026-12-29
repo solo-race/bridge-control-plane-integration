@@ -14,6 +14,7 @@ import {
 } from "../src/delegation/artifact-contracts.js";
 import { AnswerDeliveryStore } from "../src/delegation/answer-delivery-store.js";
 import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
+import { DelegationFailureStore } from "../src/delegation/failure-store.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
@@ -211,6 +212,8 @@ describe("DelegationConsumer answer consumption", () => {
     const consumed = await consumer.consumePendingReply({ repoId: "fixture", runId });
     expect(consumed.status.status).toBe("running");
     expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({ state: "consumed" });
+    expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure)
+      .toMatchObject({ tool: "codex_get_worker_command_status", category: "schema", upstream_code: null });
     const calls = await readCalls(fixture.callLogPath);
     expect(calls.filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
     expect(calls.slice(calls.findIndex(({ name }) => name === "codex_get_worker_command_status")))
@@ -234,6 +237,9 @@ describe("DelegationConsumer answer consumption", () => {
       expect(calls.filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
       expect(calls.filter(({ name }) => name === "codex_get_worker_command_status"))
         .toHaveLength(scenario === "wrong-receipt" ? 0 : 1);
+      const failure = (await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure;
+      expect(failure?.tool).toBe(scenario === "wrong-receipt" ? "codex_answer_pending_interaction" : "codex_get_worker_command_status");
+      if (scenario === "failed") expect(failure?.category).toBe("answer_command_failed");
     }
   );
 
@@ -327,6 +333,8 @@ describe("DelegationConsumer answer consumption", () => {
     expect(calls.filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
     expect(calls.filter(({ name, args }) => name === "codex_list_pending_interactions" && args.status === "answered").length).toBeGreaterThan(0);
     expect(durable.answers).toHaveLength(1);
+    expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure)
+      .toMatchObject({ tool: "codex_answer_pending_interaction", upstream_code: null });
     expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({ state: "consumed" });
     expect(await new DelegationInteractionStore(fixture.root).readSession("fixture", runId)).toMatchObject({
       last_consumed_reply_turn_index: 1
@@ -356,6 +364,7 @@ describe("DelegationConsumer answer consumption", () => {
       state: "uncertain",
       diagnostic: "answered_response_conflict"
     });
+    expect(await new DelegationFailureStore(fixture.root).read("fixture", runId)).toBeUndefined();
     expect(await new DelegationInteractionStore(fixture.root).readSession("fixture", runId)).toMatchObject({
       last_consumed_reply_turn_index: null
     });
@@ -410,6 +419,8 @@ describe("DelegationConsumer answer consumption", () => {
       state: "uncertain",
       diagnostic: "answered_response_conflict"
     });
+    expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure)
+      .toMatchObject({ tool: "codex_answer_pending_interaction", category: "answer_delivery" });
     expect(await new DelegationInteractionStore(fixture.root).readSession("fixture", runId)).toMatchObject({
       last_consumed_reply_turn_index: null
     });
