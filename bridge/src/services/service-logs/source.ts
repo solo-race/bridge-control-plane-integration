@@ -20,7 +20,7 @@ export type LogQuery = {
 export type LogPage = {
   lines: LogLine[];
   /** Last consumed position, including skipped lines. Retain at EOF for polling. */
-  position?: string;
+  position: string;
   truncated: boolean;
   warnings: string[];
 };

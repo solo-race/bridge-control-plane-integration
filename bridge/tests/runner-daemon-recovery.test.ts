@@ -113,14 +113,19 @@ describe("runner daemon bounded recovery", () => {
     const runId = "2026-09-16T122000Z-recovery-release";
     const fixture = await expiredFixture(runId);
     const release = vi.spyOn(DelegationConsumer.prototype, "releaseOwned").mockRejectedValueOnce(new TypeError("release"));
+    const events: string[] = [];
     try {
-      const { daemon, result } = startDaemon(fixture);
+      const { daemon, result } = startDaemon(fixture, {}, (line) => events.push(line));
       await waitFor("release after exhaustion", async () => release.mock.calls.length > 0);
       daemon.requestStop("requested");
       await result;
       expect(daemonWarnings(daemon)).toEqual(expect.arrayContaining(["RUNNER_DAEMON_PASS_FAILED", RUNNER_RECOVERY_EXHAUSTED]));
       expect((await readSupervisor(fixture))?.blocked_run_ids).toContain(runId);
       expect((await readStatus(repoOf(fixture).root, runId))?.status).toBe("failed");
+      expect(events.map(line => JSON.parse(line))).toEqual([
+        { timestamp: expect.any(String), event: "runner_admitted", run_id: runId, kind: "recoverable" },
+        { timestamp: expect.any(String), event: "runner_terminal", run_id: runId, status: "failed", code: RUNNER_RECOVERY_EXHAUSTED }
+      ]);
       expect(await fixture.controlPlane.readLaunches()).toEqual([]);
       expect(release).toHaveBeenCalledOnce();
     } finally {
@@ -714,7 +719,8 @@ async function createGitRepo(tempRoot: string, repoId: string): Promise<RepoEntr
 
 function startDaemon(
   fixture: Fixture,
-  overrides: Partial<DelegationRunnerSettings> = {}
+  overrides: Partial<DelegationRunnerSettings> = {},
+  stderr?: (line: string) => void
 ): { daemon: ObservingDaemon; result: Promise<RunnerDaemonResult> } {
   const startup: RunnerStartupEnabled = {
     enabled: true,
@@ -735,7 +741,7 @@ function startDaemon(
       ...overrides
     }
   };
-  const daemon = new ObservingDaemon({ startup });
+  const daemon = new ObservingDaemon({ startup, io: { stderr } });
   const started = { daemon, result: daemon.run() };
   startedDaemons.push(started);
   return started;

@@ -13,14 +13,17 @@ export async function safeTool<TInput extends Record<string, unknown>>(
   input: unknown,
   run: (args: TInput) => Promise<CallToolResult>
 ): Promise<CallToolResult> {
+  let args: TInput | undefined;
   try {
-    const args = toolContracts[tool].input.parse(input) as TInput;
+    args = toolContracts[tool].input.parse(input) as TInput;
     return await run(args);
   } catch (error) {
     const normalized = legacyDelegationMigrationError(tool, input) ?? toRepoReaderError(error);
     audit({
       tool,
-      repo_id: typeof input === "object" && input && "repo_id" in input ? String(input.repo_id) : undefined,
+      repo_id: typeof args?.repo_id === "string" ? args.repo_id : undefined,
+      // Only correlate validated repository actions, not service log filters.
+      run_id: args?.repo_id && typeof args.run_id === "string" ? args.run_id : undefined,
       warnings: [normalized.code]
     });
     return createErrorEnvelope(normalized);

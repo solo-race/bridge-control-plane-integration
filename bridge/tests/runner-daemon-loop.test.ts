@@ -41,6 +41,7 @@ const execFileAsync = promisify(execFile);
 const tempRoots: string[] = [];
 const startedDaemons: Array<{ daemon: ObservingDaemon; result: Promise<RunnerDaemonResult> }> = [];
 const TEST_TIMEOUT_MS = 90_000;
+const utcTimestamp = expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
 /** A stop request must land long before this window in the responsiveness tests. */
 const STOP_WINDOW_MS = 5_000;
 /**
@@ -66,7 +67,8 @@ describe("runner daemon consumer loop", () => {
     const runId = "2026-09-15T100000Z-daemon-complete";
     await prepareRun(fixture, "fixture", runId);
     const { root } = repoOf(fixture, "fixture");
-    const { daemon, result } = startDaemon(fixture);
+    const events: string[] = [];
+    const { daemon, result } = startDaemon(fixture, {}, (line) => events.push(line));
 
     // The daemon owns the run from the first pass, and the slot is released
     // only after the shared finalizer persisted the terminal status. Every
@@ -97,6 +99,10 @@ describe("runner daemon consumer loop", () => {
 
     expect(finished.stopReason).toBe("requested");
     expect(finished.passes).toBeGreaterThanOrEqual(2);
+    expect(events.map(line => JSON.parse(line))).toEqual([
+      { timestamp: utcTimestamp, event: "runner_admitted", run_id: runId, kind: "queued" },
+      { timestamp: utcTimestamp, event: "runner_terminal", run_id: runId, status: "completed" }
+    ]);
     expect(finished.lastPass?.repos.map((repo) => repo.repoId)).toEqual(["fixture"]);
     expect(await readStatus(root, runId)).toMatchObject({
       status: "completed",
@@ -598,26 +604,33 @@ describe("runner daemon consumer loop", () => {
     daemon.requestStop("requested");
     await result;
 
-    expect(errors.map((line) => JSON.parse(line))).toEqual([{
-      code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
-      run_id: runId,
-      tool: "codex_health_summary",
-      category: "upstream_error",
-      upstream_code: "CODEX_STATE_BUSY"
-    }]);
+    expect(errors.map((line) => JSON.parse(line))).toEqual([
+      { timestamp: utcTimestamp, event: "runner_admitted", run_id: runId, kind: "queued" },
+      {
+        timestamp: utcTimestamp,
+        event: "runner_failure",
+        code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
+        run_id: runId,
+        tool: "codex_health_summary",
+        category: "upstream_error",
+        upstream_code: "CODEX_STATE_BUSY"
+      }
+    ]);
     expect(await submitIdentities(fixture)).toEqual([]);
   }, TEST_TIMEOUT_MS);
 
   test("preserves the scheduler error code when a detached poll's diagnostic sink fails", async () => {
     const fixture = await createFixture(["fixture"], { scenario: "health-tool-error" });
     await prepareRun(fixture, "fixture", "2026-09-15T107000Z-sink-error");
-    const { daemon, result } = startDaemon(fixture, { maxConcurrentTasks: 2 }, () => {
+    const { daemon, result } = startDaemon(fixture, { maxConcurrentTasks: 2 }, (line) => {
+      if (JSON.parse(line).event !== "runner_failure") return;
       throw new RepoReaderError("INTERNAL_ERROR", "diagnostic sink failed");
     });
 
     await waitFor("the scheduler warning", async () => daemon.snapshot().warnings.includes("INTERNAL_ERROR"));
     daemon.requestStop("requested");
     await result;
+    expect(daemon.snapshot().warnings).toContain("RUNNER_CONTROL_PLANE_CALL_FAILED");
     expect(daemon.snapshot().warnings).not.toContain("RUNNER_DAEMON_PASS_FAILED");
   }, TEST_TIMEOUT_MS);
 
