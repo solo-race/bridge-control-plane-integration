@@ -35,6 +35,7 @@ import { ProjectBriefInputSchema, ProjectBriefResultSchema } from "../contracts/
 import { RepoInputSchema, RepoListResultSchema, RepoTreeInputSchema } from "../contracts/repo.contract.js";
 import { SearchInputSchema, SearchResponseSchema } from "../contracts/search.contract.js";
 import { SemanticReviewInputSchema, SemanticReviewResultSchema } from "../contracts/semantic-review.contract.js";
+import { ServiceLogsInputSchema, ServiceLogsResultSchema } from "../contracts/service-logs.contract.js";
 import { ShipReviewResultSchema, ShipReviewToolInputSchema } from "../contracts/ship-review.contract.js";
 import { SymbolContextInputSchema, SymbolContextResultSchema } from "../contracts/symbol-context.contract.js";
 import { TaskInventoryInputSchema, TaskInventoryResultSchema } from "../contracts/task.contract.js";
@@ -112,6 +113,10 @@ export const toolContracts = {
   repo_failure_diagnose: {
     input: FailureDiagnoseInputSchema,
     output: FailureDiagnoseResultSchema
+  },
+  repo_service_logs: {
+    input: ServiceLogsInputSchema,
+    output: ServiceLogsResultSchema
   },
   repo_semantic_review: {
     input: SemanticReviewInputSchema,

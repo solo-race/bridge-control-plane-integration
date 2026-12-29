@@ -1,6 +1,7 @@
 import { CodeIntelligenceService } from "../services/code-intelligence-service.js";
 import { createCodebaseMemoryClientFactory } from "../services/codebase-memory-client.js";
 import { RootRegistry } from "../services/root-registry.js";
+import { ServiceLogsService } from "../services/service-logs-service.js";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { RuntimeContext } from "./context.js";
@@ -24,7 +25,9 @@ export async function createRuntimeContext(configPath?: string): Promise<Runtime
         codeIntelligenceConfig.index_timeout_ms
       )
     : undefined;
-  return { registry, codeIntelligence };
+  // Service logs span repositories. Only the host operator can grant access.
+  const serviceLogs = process.env.GPT_REPO_SERVICE_LOGS === "1" ? new ServiceLogsService() : undefined;
+  return { registry, codeIntelligence, serviceLogs };
 }
 
 export function resolveServerConfigPath(env: NodeJS.ProcessEnv): string | undefined {

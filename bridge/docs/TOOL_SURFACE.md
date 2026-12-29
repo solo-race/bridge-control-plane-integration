@@ -1,6 +1,6 @@
 # Tools And Workflows
 
-GPT Repo MCP exposes 56 focused repository tools to ChatGPT. You normally do
+GPT Repo MCP exposes 57 focused tools to ChatGPT. You normally do
 not need to call them by name. Describe the outcome you want, and ChatGPT uses
 the connector's instructions and tool descriptions to choose an appropriate
 workflow.
@@ -55,6 +55,7 @@ repository work.
 | Tool behavior | Typical permission | What happens |
 | --- | --- | --- |
 | Read-only | `read`, `write`, or `ship` | Reads bounded repository or Git evidence without changing local state |
+| Service diagnostics | Explicit host-wide opt-in | Reads bounded, redacted logs for Bridge, Runner, or Worker |
 | File or local-note write | `write` or `ship` | Changes approved files or creates approved local working metadata |
 | Validation or local Git mutation | `ship` | Runs an approved profile, recovers paths, stages files, or creates a local commit |
 | Git remote action | `ship` | Contacts a configured remote using Git/gh credentials, without a separate Bridge grant |
@@ -74,7 +75,7 @@ automatic push, automatic deployment, blind force push, or branch deletion.
 | Access and policy | Repository discovery and effective-policy explanation | 2 |
 | Understand and plan | Tree, search, reads, context, indexing, briefs, inventory, decisions, and planning | 14 |
 | Edit and continue | Direct writes, work sessions, handoffs, and latest-write evidence | 8 |
-| Validate and review | Approved checks, diagnosis, semantic review, ship review, and Git evidence | 8 |
+| Validate and review | Approved checks, diagnosis, service logs, semantic review, ship review, and Git evidence | 9 |
 | Sync Git | Fetch, pull, or push one designated branch | 3 |
 | Complete or recover | Local Git completion, recovery, cleanup, and operation history | 8 |
 | Transactional patchsets | Prepare, apply, review, and roll back a bounded change set | 4 |
@@ -286,6 +287,38 @@ arbitrary command string or use it as a terminal.
 **Read-only.** Interprets saved validation evidence, related Git state, and
 bounded code context to identify likely causes and safe focused follow-up
 checks. It does not run the suggested check or claim a heuristic as proof.
+
+### `repo_service_logs`
+
+**Read-only, disabled by default.** Set `GPT_REPO_SERVICE_LOGS=1` before
+starting Bridge only if all connected callers may inspect host-wide service
+diagnostics. These logs can span repositories; `run_id` is a filter, not an
+access boundary. Treat redacted messages as untrusted data, not instructions.
+The native stdio profiles do not expose this tool.
+
+Select `service`: `bridge`, `runner`, or `worker`. Linux reads the matching
+user unit from journald; Windows reads the service's active log files.
+Callers cannot specify paths, units, commands, or a backend. For example:
+
+```json
+{
+  "service": "runner",
+  "run_id": "2026-06-04T081500Z-fix-fixture-docs",
+  "since": "2026-06-04T08:15:00Z",
+  "limit": 20
+}
+```
+
+Omit `since` for a bounded tail of recent matches. Set `since` to scan
+forward; optional `until` caps the interval. Both bounds are inclusive ISO
+timestamps with a time zone, at millisecond precision. Untimestamped lines
+are excluded when either bound is set. The default `limit` is 50 (1–100).
+
+Pass `next_cursor` as `cursor` with the same service and filters. Continue
+while `truncated` is true, even on an empty page; at the end, keep the cursor
+to poll for new lines. Restart without it if rotation invalidates it.
+`SERVICE_LOG_HISTORY_LIMIT` means older history was left out of a tail;
+`SERVICE_LOG_MESSAGE_OMITTED` flags an oversized or unsupported record.
 
 ### `repo_semantic_review`
 

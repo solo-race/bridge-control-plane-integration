@@ -24,6 +24,7 @@ export const CANONICAL_TOOL_ORDER = [
   "repo_symbol_context",
   "repo_code_index",
   "repo_failure_diagnose",
+  "repo_service_logs",
   "repo_semantic_review",
   "repo_ship_review",
   "repo_git_status",

@@ -83,6 +83,7 @@ describe("tool registry contracts", () => {
       "repo_symbol_context",
       "repo_code_index",
       "repo_failure_diagnose",
+      "repo_service_logs",
       "repo_semantic_review",
       "repo_ship_review",
       "repo_git_status",
@@ -348,7 +349,7 @@ describe("tool registry contracts", () => {
 
   test("internal registry composes exact packages without changing the canonical surface", () => {
     expect(toolRegistry.map((tool) => tool.name)).toEqual(CANONICAL_TOOL_ORDER);
-    expect(new Set(CANONICAL_TOOL_ORDER).size).toBe(56);
+    expect(new Set(CANONICAL_TOOL_ORDER).size).toBe(57);
     expect(new Set(toolRegistry.map((tool) => tool.handler)).size).toBe(toolRegistry.length);
     expect([...CANONICAL_TOOL_ORDER].sort()).toEqual(Object.keys(toolContracts).sort());
 
@@ -389,7 +390,7 @@ describe("tool registry contracts", () => {
     expect(toolsForPackage("delegation")).toHaveLength(9);
     expect(toolsForPackage("patchsets")).toHaveLength(4);
     expect(toolsForPackage("advanced_operations")).toHaveLength(6);
-    expect(toolsForPackage("diagnostics_and_discovery")).toHaveLength(5);
+    expect(toolsForPackage("diagnostics_and_discovery")).toHaveLength(6);
     expect(toolsForPackage("code_index")).toHaveLength(1);
 
     for (const tool of toolRegistry) {
@@ -1637,6 +1638,35 @@ describe("tool registry contracts", () => {
             "warnings",
           ],
           "title": "Diagnose repository failure evidence",
+        },
+        {
+          "annotations": {
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false,
+            "readOnlyHint": true,
+          },
+          "description": "Use this when troubleshooting Bridge, Runner or Worker from bounded, redacted host logs. Operator opt-in required.",
+          "inputKeys": [
+            "cursor",
+            "limit",
+            "run_id",
+            "service",
+            "since",
+            "until",
+          ],
+          "name": "repo_service_logs",
+          "outputKeys": [
+            "backend",
+            "lines",
+            "next_cursor",
+            "ok",
+            "returned_count",
+            "service",
+            "truncated",
+            "warnings",
+          ],
+          "title": "Read service logs",
         },
         {
           "annotations": {

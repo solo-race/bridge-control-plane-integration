@@ -5,12 +5,14 @@ import { OperationsPolicy } from "../../services/operations-policy.js";
 import { PathSandbox } from "../../services/path-sandbox.js";
 import { SemanticReviewService } from "../../services/semantic-review-service.js";
 import { TaskInventoryService } from "../../services/task-inventory-service.js";
+import { RepoReaderError } from "../../runtime/errors.js";
 import { createSuccessEnvelope } from "../../runtime/result-envelope.js";
 import { audit } from "../../runtime/telemetry.js";
 import type { DecisionLogInput } from "../../contracts/decision.contract.js";
 import type { FailureDiagnoseInput } from "../../contracts/failure-diagnose.contract.js";
 import type { GitAheadBehindInput } from "../../contracts/git.contract.js";
 import type { SemanticReviewInput } from "../../contracts/semantic-review.contract.js";
+import type { ServiceLogsInput } from "../../contracts/service-logs.contract.js";
 import type { TaskInventoryInput } from "../../contracts/task.contract.js";
 import { safeTool, type ToolHandler } from "../handler-support.js";
 
@@ -19,6 +21,15 @@ export const failureDiagnoseHandler: ToolHandler = async (input, context) => saf
   const result = await new FailureDiagnoseService(repo.root, new PathSandbox(repo.root), new OperationsPolicy(repo.operations)).diagnose(args);
   audit({ tool: "repo_failure_diagnose", repo_id: args.repo_id, paths: args.scope_paths, counts: { diagnostics: result.diagnostics.length, candidates: result.candidates.length }, truncated: result.truncated, warnings: result.warnings });
   return createSuccessEnvelope(result, `Normalized ${result.diagnostics.length} diagnostics into ${result.candidates.length} evidence-ranked candidates.`);
+});
+
+export const serviceLogsHandler: ToolHandler = async (input, context) => safeTool<ServiceLogsInput>("repo_service_logs", input, async (args) => {
+  if (!context.serviceLogs) {
+    throw new RepoReaderError("SERVICE_LOGS_DISABLED", "The Bridge operator has not enabled host-wide service logs.");
+  }
+  const result = await context.serviceLogs.read(args);
+  audit({ tool: "repo_service_logs", counts: { returned: result.returned_count }, warnings: result.warnings });
+  return createSuccessEnvelope(result, `Read ${result.returned_count} ${result.service} log lines.`, { warnings: result.warnings, truncated: result.truncated });
 });
 
 export const semanticReviewHandler: ToolHandler = async (input, context) => safeTool<SemanticReviewInput>("repo_semantic_review", input, async (args) => {
