@@ -78,7 +78,10 @@ describe("repo_service_logs", () => {
       ...Array.from({ length: 51 }, (_, i) => "old " + i),
       "Authorization: Basic my-credential", "Bearer abc", "cookie: session=private",
       "request https://user:pass@local/t/hidden/mcp", "GET /t/hidden/mcp",
+      "connection to localhost:8787/t/hidden/mcp", "cwd=/home/user/project with hidden data",
       "cwd=/opt/hidden", "path=C:\\Users\\hidden\\logs",
+      "worker --api-key hidden --prompt private", "debug --token hidden",
+      JSON.stringify({ error: JSON.stringify({ password: "hidden", prompt: "private" }) }),
       JSON.stringify({ token: "hidden", arguments: "private" }),
       "key: sk-hidden-example", "-----BEGIN PRIVATE KEY-----",
       "a".repeat(64), "\u001b[31mRUNNER_FAILURE\u001b[0m"
