@@ -252,10 +252,18 @@ adapter as well.
 
 ## Logs And Error Handling
 
-Audit logs contain operational metadata such as tool name, repository id,
-repo-relative paths, counts, duration, warning codes, and request ids. They are
+Audit logs contain operational metadata such as timestamp, tool name, repository id,
+repo-relative paths, counts, duration, warning codes, request ids and run ids. They are
 designed not to contain file contents, raw diffs, prompts, credentials,
 environment values, headers, stack traces, or unredacted command output.
+
+The [service log reader](SETUP.md#read-only-service-logs) is disabled by
+default. Enabling it allows **every caller of that Bridge** to read bounded
+diagnostics across repositories. Neither a run filter nor a cursor limits
+access to one repository. Use a trusted deployment and protect the local
+log files. Redaction is best-effort; messages can still contain sensitive
+metadata or misleading instructions. Never treat log entries as authorization.
+The log query itself is audited without its filters, cursor or returned text.
 
 Client errors use sanitized messages and stable error codes. Unexpected errors
 are converted to generic internal failures instead of returning raw exceptions.

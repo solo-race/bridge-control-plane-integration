@@ -568,6 +568,50 @@ state database unless intentionally retiring that runtime. Resume needs the
 existing Codex home, control-plane database, and task working directory;
 restarting the runner does not recover an interrupted worker turn by itself.
 
+### Read-only service logs
+
+Start with [`repo_agent_runs`](TOOL_SURFACE.md#repo_agent_runs). Its
+`last_failure` identifies the latest failed runner call, even after recovery.
+For more context, enable [`repo_service_logs`](TOOL_SURFACE.md#repo_service_logs)
+by setting `GPT_REPO_SERVICE_LOGS=1` in the **Bridge** environment before
+startup. Leave it unset on shared endpoints: every connected caller can
+read these host-wide diagnostics. No repository permission or service
+configuration is changed. Native stdio MCP does not expose this tool.
+
+| `service` | Linux: systemd user unit | Windows: active log files |
+| --- | --- | --- |
+| `bridge` | `gpt-repo-bridge.service` | `bridge/.runtime/mcp.stderr.log` and `mcp.stdout.log` |
+| `runner` | `gpt-repo-plane-runner.service` | `bridge/.runtime/runner.stderr.log` |
+| `worker` | `gpt-repo-plane-worker.service` | `$HOME/.codex-control-plane/worker.log` |
+
+**Linux:** Bridge must be able to read the same user's journal with
+`journalctl --user`. The [service helper](#ubuntu-short-local-service-commands)
+installs the Runner and Worker units only. To read Bridge logs, run Bridge
+under the unit name above and send its output to journald. A foreground
+process outside a unit will not populate that unit's journal. The standalone
+Worker sends lifecycle and run-claim events to journald, not its entire
+diagnostic file.
+
+**Windows:** Use the [Bridge process helper](#optional-windows-process-helpers)
+with its runtime directory set to `.runtime` under the Bridge package. In
+the Worker environment, set `CODEX_CONTROL_PLANE_MCP_LOG` to the Worker
+path above as in the [Worker setup](../../control-plane/README.md). For a
+different location, set the same absolute path in both Worker and Bridge.
+For an already configured Runner, start it from `bridge/` with stderr
+redirected, instead of starting a second instance:
+
+```powershell
+New-Item -ItemType Directory -Force .runtime | Out-Null
+Start-Process node -ArgumentList 'dist/runner/main.js --config config.local.json' `
+  -RedirectStandardError .runtime/runner.stderr.log
+```
+
+The reader consumes complete lines in the active files, not rotated backups.
+An exact `run_id` matches only entries containing that ID, not all activity
+around a run. Without `since`, a tail scans up to 1,024 journal entries
+or 256 KiB per file. For earlier records, set `since` and continue with
+`next_cursor`; retain the cursor at the end to poll for newly written lines.
+
 ### Record A Stop Request For One Run
 
 Call `repo_cancel_codex_task` with `{"repo_id":"my-repo","run_id":"2026-09-16T090000Z-my-run"}`

@@ -298,7 +298,8 @@ The native stdio profiles do not expose this tool.
 
 Select `service`: `bridge`, `runner`, or `worker`. Linux reads the matching
 user unit from journald; Windows reads the service's active log files.
-Callers cannot specify paths, units, commands, or a backend. For example:
+Callers cannot specify paths, units, commands, or a backend. See
+[source configuration](SETUP.md#read-only-service-logs). For example:
 
 ```json
 {
@@ -314,6 +315,9 @@ forward; optional `until` caps the interval. Both bounds are inclusive ISO
 timestamps with a time zone, at millisecond precision. Untimestamped lines
 are excluded when either bound is set. The default `limit` is 50 (1–100).
 
+The response identifies the `service` and `backend`, and includes `lines`
+(`timestamp` in UTC or null, and a redacted `message`), `returned_count`,
+`warnings`, `truncated` and `next_cursor`. Pages read oldest first.
 Pass `next_cursor` as `cursor` with the same service and filters. Continue
 while `truncated` is true, even on an empty page; at the end, keep the cursor
 to poll for new lines. Restart without it if rotation invalidates it.
