@@ -28,9 +28,10 @@ for (const [service, unit] of Object.entries({
   }
   assert.equal(page.backend, "journald");
   assert.equal(page.lines.length, 1);
-  console.info("First journald match:", JSON.stringify(page.lines[0].message.replaceAll("fixture-value", "[REDACTED]")));
-  assert.ok(page.lines[0].message.startsWith(prefix + " first"));
-  assert.ok(!page.lines[0].message.includes("fixture-value"));
+  const first = page.lines[0].message;
+  process.stdout.write(`First journald match: ${JSON.stringify(first.replaceAll("fixture-value", "[REDACTED]"))}\n`);
+  assert.ok(first.startsWith(prefix + " first"));
+  assert.ok(!first.includes("fixture-value"));
   const next = await logs.read({ ...query, cursor: page.next_cursor });
   assert.deepEqual(next.lines.map(line => line.message), [prefix + " second"]);
   assert.equal(next.truncated, false);
