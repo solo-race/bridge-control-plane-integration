@@ -209,6 +209,24 @@ describe("DelegationRunDiscovery", () => {
     await expectArtifactsUnchanged(roots.fixture, runId, before);
   });
 
+  test("does not reopen a slot's artifacts but still checks other runs and repositories", async () => {
+    const { registry, roots } = await createRegistry(["alpha", "beta"]);
+    const runId = "2026-08-28T120500Z-admitted";
+    const other = "2026-08-28T120501Z-other";
+    await writeQueuedV3Run(roots.alpha, runId, { repo_id: "alpha", runner: "codex_app_server" });
+    await writeQueuedV3Run(roots.alpha, other, { repo_id: "alpha", runner: "codex_app_server" });
+    await writeQueuedV3Run(roots.beta, runId, { repo_id: "beta", runner: "codex_app_server" });
+    // Reading the in-flight lease would classify this run as malformed.
+    await writeFile(join(roots.alpha, runPaths(runId).lock_path), "{");
+    const discovery = discover(registry, ["alpha", "beta"]);
+    const pass = await discovery.scan(new Map([["alpha", { runId }]]));
+    expect(pass.repos[0]?.skipped).toEqual([{ runId, reason: "admitted" }]);
+    expect(pass.repos[0]?.candidates.map((run) => run.runId)).toEqual([other]);
+    expect(pass.repos[1]?.candidates.map((run) => run.runId)).toEqual([runId]);
+    expect((await discovery.scan()).repos.find((repo) => repo.repoId === "alpha")?.skipped)
+      .toEqual([{ runId, reason: "malformed" }]);
+  });
+
   test("skips a fresh run lease and still discovers a stale one", async () => {
     const { registry, roots } = await createRegistry(["fixture"]);
     const liveRunId = "2026-08-28T120600Z-discovery-live-lease";

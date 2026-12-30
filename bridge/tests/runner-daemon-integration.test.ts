@@ -1,7 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { access, chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, chmod, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -39,7 +38,7 @@ import {
   type FakeControlPlaneCall,
   type FakeControlPlaneOptions
 } from "./fixtures/fake-control-plane-executable.js";
-import { removeRepoFixture } from "./fixtures/repo-fixture.js";
+import { createTempDirectory, removeRepoFixture } from "./fixtures/repo-fixture.js";
 import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const execFileAsync = promisify(execFile);
@@ -355,8 +354,8 @@ describe("runner daemon integration closure", () => {
       answers: reply.question_ids.map((question_id) => ({ question_id, answer: "yes" }))
     });
     await waitFor("the second run to finalize", async () =>
-      (await readStatus(repoOf(fixture, REPO_B).root, replies))?.status === "completed"
-      && daemon.snapshot().activeRuns.length === 1);
+      daemon.snapshot().activeRuns.length === 1
+      && (await readStatus(repoOf(fixture, REPO_B).root, replies))?.status === "completed");
     expect(daemon.snapshot().activeRuns).toEqual([{ repoId: REPO_A, runId: long, parked: false }]);
     expect(daemon.snapshot().status).toBe("running");
     daemon.requestStop("requested");
@@ -611,7 +610,7 @@ type RepoState = {
 async function createFixture(
   controlPlaneOptions: Omit<FakeControlPlaneOptions, "directory" | "name">
 ): Promise<Fixture> {
-  const tempRoot = await mkdtemp(join(tmpdir(), "runner-daemon-integration-"));
+  const tempRoot = await createTempDirectory("runner-daemon-integration-");
   tempRoots.push(tempRoot);
 
   const repos = new Map<string, RepoEntry>();

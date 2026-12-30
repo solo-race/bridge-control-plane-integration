@@ -246,7 +246,7 @@ export class DelegationRunnerDaemon {
 
   private async scan(): Promise<DiscoveryPass> {
     this.passes += 1;
-    const pass = await this.discovery.scan();
+    const pass = await this.discovery.scan(this.admitted);
     this.lastPass = pass;
     return pass;
   }
@@ -445,7 +445,8 @@ export class DelegationRunnerDaemon {
   private admitCandidates(pass: DiscoveryPass, reserved: Set<string>): void {
     // A foreign lease or exhausted recovery can still have a live upstream
     // operation. Do not admit an alias of its checkout in another slot.
-    const occupied = new Set(this.admitted.keys());
+    // Keep the checkout reserved even if its slot finished during this scan.
+    const occupied = new Set(reserved);
     if (this.maxConcurrentTasks > 1) {
       for (const repo of pass.repos) {
         if (this.blockedRunIds.get(repo.repoId)?.size || this.ownership.get(repo.repoId) === "foreign"

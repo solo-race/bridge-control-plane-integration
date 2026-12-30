@@ -28,6 +28,7 @@ export type DiscoveredRun = {
 };
 
 type DiscoverySkipReason =
+  | "admitted"
   | "terminal"
   | "legacy_manifest"
   | "missing_binding"
@@ -81,7 +82,7 @@ export class DelegationRunDiscovery {
     this.now = options.now ?? (() => new Date());
   }
 
-  async scan(): Promise<DiscoveryPass> {
+  async scan(admitted?: ReadonlyMap<string, { runId: string }>): Promise<DiscoveryPass> {
     const scannedAt = clockDate(this.now).toISOString();
     const repos: RepoDiscoveryOutcome[] = [];
     const count = this.repoIds.length;
@@ -89,12 +90,13 @@ export class DelegationRunDiscovery {
     this.passIndex += 1;
 
     for (let step = 0; step < count; step += 1) {
-      repos.push(await this.scanRepo(this.repoIds[(offset + step) % count]!));
+      const repoId = this.repoIds[(offset + step) % count]!;
+      repos.push(await this.scanRepo(repoId, admitted?.get(repoId)?.runId));
     }
     return { scannedAt, repos };
   }
 
-  private async scanRepo(repoId: string): Promise<RepoDiscoveryOutcome> {
+  private async scanRepo(repoId: string, admittedRunId?: string): Promise<RepoDiscoveryOutcome> {
     const outcome: RepoDiscoveryOutcome = {
       repoId,
       root: "",
@@ -119,7 +121,14 @@ export class DelegationRunDiscovery {
       const runIds = await store.discoverRunIds();
       const [start, inspected] = this.reserveWindow(repoId, runIds.length);
       for (let offset = 0; offset < inspected; offset += 1) {
-        await this.inspectRun(outcome, repoId, root, store, runIds[(start + offset) % runIds.length]!);
+        const runId = runIds[(start + offset) % runIds.length]!;
+        // The slot already owns validation and lease refresh. Opening its
+        // artifacts here can block an atomic replacement on Windows.
+        if (runId === admittedRunId) {
+          outcome.skipped.push({ runId, reason: "admitted" });
+          continue;
+        }
+        await this.inspectRun(outcome, repoId, root, store, runId);
       }
     } catch {
       pushWarning(outcome, WARNING_REPO_SCAN_FAILED);
