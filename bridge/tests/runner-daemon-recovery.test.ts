@@ -69,6 +69,7 @@ const CONTROL_PLANE_TOOLS: Record<string, true> = {
 };
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const { daemon, result } of startedDaemons.splice(0)) {
     daemon.requestStop("requested");
     await result.catch(() => undefined);
@@ -324,23 +325,7 @@ describe("runner daemon bounded recovery", () => {
     expect((await fixture.controlPlane.readLaunches()).length).toBe(launchesWhileDeferred);
     expect(await readAttempt(fixture, runId)).toMatchObject({ recovery_attempts: episode.recovery_attempts });
 
-    // Simulate the elapsed window: the bounded episode is past its deadline.
-    const held = episode;
-    await new DelegationAttemptStore(root).write({
-      repo_id: REPO_ID,
-      run_id: runId,
-      provider: "codex_app_server",
-      operation: "start",
-      turn_index: 0,
-      state: held.state,
-      runtime_active_ms: held.runtime_active_ms,
-      ...(held.runtime_active_at === undefined ? {} : { runtime_active_at: held.runtime_active_at }),
-      started_at: held.started_at,
-      recovery_attempts: 3,
-      recovery_deadline_at: new Date(Date.now() - 60_000).toISOString(),
-      recovery_next_attempt_at: new Date(Date.now() - 30_000).toISOString(),
-      recovery_last_code: "RUNNER_CONTROL_PLANE_STARTUP_FAILED"
-    });
+    await expireOnNextRecoveryCheck(fixture, runId);
 
     const failed = await waitForValue("the exhausted run to become terminal", async () => {
       const status = await readStatus(root, runId);
@@ -413,9 +398,9 @@ describe("runner daemon bounded recovery", () => {
     const bindingAfter = await new ControlPlaneStateStore(root).read(REPO_ID, runId);
     expect(bindingAfter?.operation_id).toBe(bindingBefore?.operation_id);
     expect(await readAttempt(fixture, runId)).toMatchObject({
-      recovery_attempts: expired?.recovery_attempts,
-      recovery_deadline_at: expired?.recovery_deadline_at,
-      recovery_last_code: expired?.recovery_last_code
+      recovery_attempts: expired.recovery_attempts,
+      recovery_deadline_at: expired.recovery_deadline_at,
+      recovery_last_code: expired.recovery_last_code
     });
 
     // A terminal run is never resubmitted, and nothing was interrupted: the one
@@ -592,8 +577,8 @@ describe("runner daemon bounded recovery", () => {
     await waitFor("the first repository's outage", async () =>
       (await readSupervisor(fixture))?.upstream_status === "degraded");
 
+    await expireOnNextRecoveryCheck(fixture, failedRun);
     await fixture.controlPlane.setScenario("operation-status-running");
-    await expireRecoveryWindow(fixture, failedRun);
     await prepareRun(fixture, healthyRun, otherRepoId);
     await waitFor("the second repository's long poll", async () =>
       (await readSupervisor(fixture, otherRepoId))?.active_run_id === healthyRun);
@@ -761,30 +746,41 @@ async function expiredFixture(runId: string): Promise<Fixture> {
   return fixture;
 }
 
+// A live serial daemon reads the checkpoint every pass. Replace it just before
+// its next read so an open handle cannot block the atomic rename on Windows.
+async function expireOnNextRecoveryCheck(fixture: Fixture, runId: string): Promise<void> {
+  const read = DelegationAttemptStore.prototype.read;
+  let expiry: Promise<AgentRunnerAttempt> | undefined;
+  const check = vi.spyOn(DelegationAttemptStore.prototype, "read").mockImplementation(async function (
+    this: DelegationAttemptStore, repoId, id
+  ) {
+    if (repoId === REPO_ID && id === runId) {
+      check.mockRestore();
+      expiry = expireRecoveryWindow(fixture, runId);
+      await expiry;
+    }
+    return read.call(this, repoId, id);
+  });
+  // Surface fixture write failures here rather than as a daemon timeout.
+  await waitForValue("the next recovery check", async () => expiry);
+}
+
 /**
  * Simulate an elapsed recovery window: the bounded episode the runner recorded
  * is now past its deadline. Everything else about the run is untouched.
  */
-async function expireRecoveryWindow(fixture: Fixture, runId: string): Promise<AgentRunnerAttempt | undefined> {
-  const { root } = repoOf(fixture);
-  const attempt = await readAttempt(fixture, runId);
+async function expireRecoveryWindow(fixture: Fixture, runId: string): Promise<AgentRunnerAttempt> {
+  const store = new DelegationAttemptStore(repoOf(fixture).root);
+  const attempt = await store.read(REPO_ID, runId);
   if (attempt === undefined) throw new Error("Expected a durable attempt checkpoint.");
-  await new DelegationAttemptStore(root).write({
-    repo_id: REPO_ID,
-    run_id: runId,
-    provider: "codex_app_server",
-    operation: "start",
-    turn_index: 0,
-    state: attempt.state,
-    runtime_active_ms: attempt.runtime_active_ms,
-    ...(attempt.runtime_active_at === undefined ? {} : { runtime_active_at: attempt.runtime_active_at }),
-    started_at: attempt.started_at,
+  return store.write({
+    ...attempt,
+    updated_at: undefined,
     recovery_attempts: 3,
     recovery_deadline_at: new Date(Date.now() - 60_000).toISOString(),
     recovery_next_attempt_at: new Date(Date.now() - 30_000).toISOString(),
     recovery_last_code: "RUNNER_CONTROL_PLANE_STARTUP_FAILED"
   });
-  return await readAttempt(fixture, runId);
 }
 
 /**
