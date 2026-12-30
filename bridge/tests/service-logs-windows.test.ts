@@ -119,6 +119,20 @@ describe("Windows service logs", () => {
     });
   });
 
+  test("does not publish a later Bridge stream ahead of an earlier match beyond the scan window", async () => {
+    const { stderr, stdout, read } = await fixture();
+    await writeFile(stderr, `${since} match 1\n${"unrelated\n".repeat(30000)}2026-01-01T00:00:01Z match 2\n`);
+    await writeFile(stdout, "2026-01-01T00:00:02Z match 3\n");
+    const range = { since, matches: (line: { message: string }) => line.message.includes("match") };
+    const first = await read(range);
+    expect(first.truncated).toBe(true);
+    expect(first.lines.map(line => line.message.at(-1))).toEqual(["1"]);
+    const second = await read({ ...range, position: first.position });
+    expect(second.lines.map(line => line.message.at(-1))).toEqual(["2", "3"]);
+    expect(second.truncated).toBe(false);
+    expect((await read({ ...range, position: second.position })).lines).toEqual([]);
+  });
+
   test("omits binary and excessively long messages before filtering", async () => {
     const { stderr, read } = await fixture();
     await writeFile(stderr, "binary\0data\n" + "x".repeat(5000) + "\nusable\n");

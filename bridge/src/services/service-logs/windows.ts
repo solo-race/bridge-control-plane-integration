@@ -161,6 +161,9 @@ export function createWindowsSource(options: { runtimeDirectory?: string; worker
         const lines: LogLine[] = [];
         const tail = !query.position && !query.since;
         while (tail || lines.length < query.limit) {
+          // A sparse stream may still have an earlier match beyond this
+          // window. Resume its scan before advancing the other stream.
+          if (!tail && streams.some(stream => stream?.more && !stream.rows.length)) break;
           const a = first?.rows[0];
           const b = second?.rows[0];
           if (!a && !b) break;
