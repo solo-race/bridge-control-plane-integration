@@ -16,7 +16,9 @@ for (const [service, unit] of Object.entries({
   bridge: "gpt-repo-bridge", runner: "gpt-repo-plane-runner", worker: "gpt-repo-plane-worker"
 })) {
   const prefix = service + " " + run_id + " " + operation_id;
+  // Keep the correlation IDs out of systemd's default command-line description.
   execFileSync("systemd-run", ["--user", "--wait", "--collect", "--quiet", "--unit=" + unit,
+    "--description=Bridge journal smoke emitter",
     "/usr/bin/echo", [prefix + " first token=fixture-value", prefix + "-extra", prefix + " second"].join("\n")
   ], { timeout: 10_000 });
   const query = { service, run_id, operation_id, since, limit: 1 };
