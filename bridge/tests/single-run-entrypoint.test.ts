@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -33,7 +32,7 @@ import {
   runnerWrites
 } from "./fixtures/delegation-v3-run-fixture.js";
 import { createFakeControlPlane, type FakeControlPlane, type FakeControlPlaneOptions } from "./fixtures/fake-control-plane-executable.js";
-import { removeRepoFixture } from "./fixtures/repo-fixture.js";
+import { createTempDirectory, removeRepoFixture } from "./fixtures/repo-fixture.js";
 
 const execFileAsync = promisify(execFile);
 const tempRoots: string[] = [];
@@ -1126,7 +1125,7 @@ async function createFixture(
   scenario = "valid",
   options: Omit<FakeControlPlaneOptions, "directory" | "name" | "scenario"> = {}
 ): Promise<Fixture> {
-  const tempRoot = await mkdtemp(join(tmpdir(), "single-run-entrypoint-"));
+  const tempRoot = await createTempDirectory("single-run-entrypoint-");
   tempRoots.push(tempRoot);
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });

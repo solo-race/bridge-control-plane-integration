@@ -1,8 +1,8 @@
-import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import { RepoReaderError } from "../src/runtime/errors.js";
 import {
   CodexControlPlaneAdapter,
@@ -121,7 +121,7 @@ describe("CodexControlPlaneAdapter", () => {
   });
 
   it("rejects unavailable and non-directory approved roots before connecting", async () => {
-    const tempRoot = await mkdtemp(join(tmpdir(), "gpt-repo-control-plane-invalid-root-"));
+    const tempRoot = await createTempDirectory("gpt-repo-control-plane-invalid-root-");
     tempPaths.push(tempRoot);
     const missingRoot = join(tempRoot, "missing");
     const fileRoot = join(tempRoot, "not-a-directory");
@@ -416,7 +416,7 @@ async function createAdapter(
   environmentLogPath: string;
   callLogPath: string;
 }> {
-  const tempRoot = await mkdtemp(join(tmpdir(), "gpt-repo-control-plane-"));
+  const tempRoot = await createTempDirectory("gpt-repo-control-plane-");
   tempPaths.push(tempRoot);
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });

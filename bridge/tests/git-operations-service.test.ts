@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, rename, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import { GitOperationsService } from "../src/services/git-operations-service.js";
 import { OperationsPolicy } from "../src/services/operations-policy.js";
 
@@ -449,7 +449,7 @@ describe("GitOperationsService", () => {
 
   test("actual commit can use global identity from HOME when repo identity is not local", async () => {
     const fixture = await createGitFixtureWithoutLocalIdentity();
-    const home = await mkdtemp(join(tmpdir(), "repo-reader-git-home-"));
+    const home = await createTempDirectory("repo-reader-git-home-");
     await writeFile(join(home, ".gitconfig"), "[user]\n\tname = Global Test User\n\temail = global@example.com\n");
     const originalHome = process.env.HOME;
     process.env.HOME = home;
@@ -635,7 +635,7 @@ describe("GitOperationsService", () => {
 
   test("stageCommit does not push or mutate remote state", async () => {
     const fixture = await createGitFixture();
-    const remote = await mkdtemp(join(tmpdir(), "repo-reader-git-remote-"));
+    const remote = await createTempDirectory("repo-reader-git-remote-");
     await git(remote, ["init", "--bare"]);
     await git(fixture.root, ["remote", "add", "origin", remote]);
     const remoteBefore = await git(fixture.root, ["ls-remote", "origin", "HEAD"]);
@@ -948,7 +948,7 @@ function createService(root: string) {
 }
 
 async function createGitFixture(): Promise<{ root: string; head: string }> {
-  const root = await mkdtemp(join(tmpdir(), "repo-reader-git-ops-"));
+  const root = await createTempDirectory("repo-reader-git-ops-");
   await mkdir(join(root, "docs"), { recursive: true });
   await writeFile(join(root, "docs", "a.md"), "A\n");
   await writeFile(join(root, "docs", "b.md"), "B\n");
@@ -966,7 +966,7 @@ async function createGitFixture(): Promise<{ root: string; head: string }> {
 }
 
 async function createGitFixtureWithoutLocalIdentity(): Promise<{ root: string; head: string }> {
-  const root = await mkdtemp(join(tmpdir(), "repo-reader-git-ops-no-identity-"));
+  const root = await createTempDirectory("repo-reader-git-ops-no-identity-");
   await mkdir(join(root, "docs"), { recursive: true });
   await writeFile(join(root, "docs", "a.md"), "A\n");
   await git(root, ["init"]);
@@ -979,7 +979,7 @@ async function createGitFixtureWithoutLocalIdentity(): Promise<{ root: string; h
 }
 
 async function createRecoverFixture(options: { changedPath?: "docs/a.md" | undefined; cleanupArtifact?: boolean } = { changedPath: "docs/a.md" }): Promise<{ root: string; head: string }> {
-  const root = await mkdtemp(join(tmpdir(), "repo-reader-git-recover-"));
+  const root = await createTempDirectory("repo-reader-git-recover-");
   await mkdir(join(root, "docs"), { recursive: true });
   await mkdir(join(root, ".chatgpt", "tool-tests"), { recursive: true });
   await writeFile(join(root, "docs", "a.md"), "A\n");

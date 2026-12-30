@@ -1,8 +1,8 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import {
   AgentRunnerEventSchema,
   AgentRunnerLockSchema,
@@ -616,7 +616,7 @@ type CallLogEntry = {
 };
 
 async function createFixture(scenario = "valid"): Promise<Fixture> {
-  const tempRoot = await mkdtemp(join(tmpdir(), "delegation-consumer-submit-"));
+  const tempRoot = await createTempDirectory("delegation-consumer-submit-");
   tempRoots.push(tempRoot);
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });

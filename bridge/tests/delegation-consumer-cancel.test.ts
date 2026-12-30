@@ -1,7 +1,7 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import { AnswerDeliveryStore } from "../src/delegation/answer-delivery-store.js";
 import { DelegationAttemptStore, attemptPath } from "../src/delegation/attempt-store.js";
 import {
@@ -672,7 +672,7 @@ type Fixture = {
 };
 
 async function createFixture(options: Omit<FakeControlPlaneOptions, "directory"> = {}): Promise<Fixture> {
-  const tempRoot = await mkdtemp(join(tmpdir(), "delegation-consumer-cancel-"));
+  const tempRoot = await createTempDirectory("delegation-consumer-cancel-");
   tempRoots.push(tempRoot);
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });

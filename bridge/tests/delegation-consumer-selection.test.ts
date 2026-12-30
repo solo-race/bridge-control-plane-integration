@@ -1,7 +1,7 @@
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import type { AgentRunnerStatus, AgentRunnerStatusInput } from "../src/delegation/artifact-contracts.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { ConsumerSession } from "../src/runner/delegation-session.js";
@@ -287,7 +287,7 @@ describe("ConsumerSession selection", () => {
 });
 
 async function createFixture(repoId: string): Promise<{ root: string; registry: RootRegistry }> {
-  const root = await mkdtemp(join(tmpdir(), "delegation-consumer-selection-"));
+  const root = await createTempDirectory("delegation-consumer-selection-");
   const registry = await RootRegistry.fromConfig({
     repos: [{ repo_id: repoId, display_name: "Selection fixture", root, writes: runnerWrites }]
   });

@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
@@ -660,7 +660,7 @@ describe("DelegationConsumer question projection", () => {
 });
 
 async function createFixture(scenario: string) {
-  const tempRoot = await mkdtemp(join(tmpdir(), "delegation-consumer-projection-"));
+  const tempRoot = await createTempDirectory("delegation-consumer-projection-");
   tempRoots.push(tempRoot);
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });

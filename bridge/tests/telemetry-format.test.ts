@@ -1,7 +1,7 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import { audit, requestAudit } from "../src/runtime/telemetry.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { createWindowsSource } from "../src/services/service-logs/windows.js";
@@ -121,7 +121,7 @@ describe("telemetry log formatting", () => {
   test.for(["json", "pretty"])("run detail audit is queryable by time and run ID in %s mode", async (format, { onTestFinished }) => {
     process.env.GPT_REPO_LOG_FORMAT = format;
     process.env.GPT_REPO_LOG_COLOR = "never";
-    const root = await mkdtemp(join(tmpdir(), "bridge-audit-"));
+    const root = await createTempDirectory("bridge-audit-");
     onTestFinished(() => rm(root, { recursive: true, force: true }));
     const registry = await RootRegistry.fromConfig({ repos: [{ repo_id: "fixture", display_name: "Fixture", root }] });
     const run_id = "2026-07-13T090000Z-audit";

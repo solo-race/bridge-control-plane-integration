@@ -1,7 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -16,6 +15,7 @@ import {
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationSupervisorStore } from "../src/delegation/supervisor-store.js";
+import { createExclusiveRunJson } from "../src/delegation/safe-artifact.js";
 import { runPaths } from "../src/delegation/run-store.js";
 import { POLL_IDLE_SLICE_MS } from "../src/runner/delegation-polling.js";
 import type { RunnerDaemonResult } from "../src/runner/runner-daemon.js";
@@ -29,7 +29,7 @@ import {
   type FakeControlPlaneCall,
   type FakeControlPlaneOptions
 } from "./fixtures/fake-control-plane-executable.js";
-import { removeRepoFixture } from "./fixtures/repo-fixture.js";
+import { createTempDirectory, removeRepoFixture } from "./fixtures/repo-fixture.js";
 import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const execFileAsync = promisify(execFile);
@@ -181,7 +181,7 @@ describe("runner daemon consumer loop", () => {
     expect(await readStatus(repoOf(fixture, "alpha").root, queued)).toBeUndefined();
 
     const betaLease = await readLease(lock("beta"));
-    await installForeignLease(lock("alpha"), AgentRunnerLockSchema.parse({
+    await installForeignLease(repoOf(fixture, "alpha").root, AgentRunnerLockSchema.parse({
       ...await readLease(lock("alpha")), owner_id: "foreign", lease_token: randomUUID()
     }));
     await waitFor("gamma to fill only the lost slot", async () =>
@@ -410,7 +410,7 @@ describe("runner daemon consumer loop", () => {
 
     const lockPath = join(root, runPaths(runId).lock_path);
     const owned = await readLease(lockPath);
-    await installForeignLease(lockPath, AgentRunnerLockSchema.parse({
+    await installForeignLease(root, AgentRunnerLockSchema.parse({
       ...owned,
       owner_id: "foreign-runner",
       lease_token: randomUUID(),
@@ -562,7 +562,7 @@ describe("runner daemon consumer loop", () => {
     await waitFor("the long upstream poll wait", async () => (await fixture.controlPlane.readLaunches()).length === 2);
     const lockPath = join(root, runPaths(runId).lock_path);
     const owned = await readLease(lockPath);
-    await installForeignLease(lockPath, AgentRunnerLockSchema.parse({
+    await installForeignLease(root, AgentRunnerLockSchema.parse({
       ...owned,
       owner_id: "foreign-runner",
       lease_token: randomUUID(),
@@ -687,7 +687,7 @@ async function createFixture(
   repoIds: string[],
   controlPlaneOptions: Omit<FakeControlPlaneOptions, "directory" | "name">
 ): Promise<Fixture> {
-  const tempRoot = await mkdtemp(join(tmpdir(), "runner-daemon-loop-"));
+  const tempRoot = await createTempDirectory("runner-daemon-loop-");
   tempRoots.push(tempRoot);
 
   const repos = new Map<string, RepoEntry>();
@@ -793,40 +793,14 @@ async function readStatus(root: string, runId: string): Promise<AgentRunnerStatu
   return parsed.success ? parsed.data : undefined;
 }
 
-/**
- * Install a competing owner's lease and prove it is the one in place, retrying
- * if the daemon re-acquired its own lease in the window between the removal and
- * the replacement.
- */
-async function installForeignLease(path: string, lock: AgentRunnerLock): Promise<void> {
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    await takeOverLease(path, lock);
-    const installed = await readLease(path);
-    if (installed.owner_id === lock.owner_id && installed.lease_token === lock.lease_token) return;
-    await sleep(10);
-  }
-  throw new Error("The competing owner could not hold the lease.");
-}
-
-/**
- * Take the lease over the way a competing runner would: the previous lease is
- * removed and the replacement is created from a temporary file, so a concurrent
- * reader can never observe a partially written lease.
- */
-async function takeOverLease(path: string, lock: AgentRunnerLock): Promise<void> {
-  await rm(path, { force: true });
-  for (let attempt = 0; ; attempt += 1) {
-    const temporaryPath = `${path}.${randomUUID()}.tmp`;
-    await writeFile(temporaryPath, `${JSON.stringify(lock)}\n`, "utf8");
-    try {
-      await rename(temporaryPath, path);
-      return;
-    } catch (error) {
-      await rm(temporaryPath, { force: true }).catch(() => undefined);
-      if (attempt >= 2 || !isTransientWriteFailure(error)) throw error;
-      await sleep(25);
-    }
-  }
+// Use the same replacement mutex as RunnerLockStore.refresh. A direct rename
+// can be overwritten by a heartbeat that already verified the previous lease.
+async function installForeignLease(root: string, lock: AgentRunnerLock): Promise<void> {
+  const path = runPaths(lock.run_id).lock_path;
+  const marker = `${path}.replace`;
+  await waitFor("the lease replacement mutex", () => createExclusiveRunJson(root, marker, lock));
+  await rename(join(root, marker), join(root, path));
+  expect(await readLease(join(root, path))).toEqual(lock);
 }
 
 async function readLease(path: string): Promise<AgentRunnerLock> {
@@ -846,12 +820,6 @@ function isTransientReadFailure(error: unknown): boolean {
   return error instanceof Error
     && "code" in error
     && ["ENOENT", "EPERM", "EACCES", "EBUSY", "EIO"].includes(String(error.code));
-}
-
-function isTransientWriteFailure(error: unknown): boolean {
-  return error instanceof Error
-    && "code" in error
-    && ["EPERM", "EACCES", "EBUSY"].includes(String(error.code));
 }
 
 async function callsNamed(fixture: Fixture, name: string): Promise<FakeControlPlaneCall[]> {

@@ -1,7 +1,7 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import {
   AgentRunnerEventSchema,
   AgentRunnerLockSchema,
@@ -373,7 +373,7 @@ describe("DelegationConsumer claim", () => {
 });
 
 async function createFixture(): Promise<{ root: string; registry: RootRegistry }> {
-  const root = await mkdtemp(join(tmpdir(), "delegation-consumer-claim-"));
+  const root = await createTempDirectory("delegation-consumer-claim-");
   tempRoots.push(root);
   const registry = await RootRegistry.fromConfig({
     repos: [{ repo_id: "fixture", display_name: "Claim fixture", root, writes: runnerWrites }]

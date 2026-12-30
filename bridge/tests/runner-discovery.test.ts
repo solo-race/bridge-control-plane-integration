@@ -1,8 +1,8 @@
-import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, describe, expect, test } from "vitest";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import {
   AGENT_RUNNER_RUNS_DIR,
   type AgentRunnerStatus,
@@ -340,7 +340,7 @@ describe("DelegationRunDiscovery", () => {
   });
 
   test("scans every daemon pass read-only and exposes the last pass", async () => {
-    const sandbox = await mkdtemp(join(tmpdir(), "runner-discovery-daemon-"));
+    const sandbox = await createTempDirectory("runner-discovery-daemon-");
     tempRoots.push(sandbox);
     const root = join(sandbox, "approved repo");
     await mkdir(join(root, "src"), { recursive: true });
@@ -409,7 +409,7 @@ async function createRegistry(
 ): Promise<{ registry: RootRegistry; roots: Record<string, string> }> {
   const repos = [];
   for (const repoId of repoIds) {
-    const root = await mkdtemp(join(tmpdir(), `runner-discovery-${repoId}-`));
+    const root = await createTempDirectory(`runner-discovery-${repoId}-`);
     tempRoots.push(root);
     repos.push({ repo_id: repoId, display_name: "Discovery fixture", root });
   }

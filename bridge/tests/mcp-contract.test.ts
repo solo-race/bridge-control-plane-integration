@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { execFile } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -20,6 +20,7 @@ import { nonDestructiveMutationAnnotations, readOnlyAnnotations, safeMutationAnn
 import { toolRegistry } from "../src/tools/registry.js";
 import { MUTATING_TOOL_NAMES } from "../src/tools/mutating-tools.js";
 import { JPEG_FIXTURE, PNG_FIXTURE } from "./fixtures/bitmap-previews.js";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -2582,7 +2583,7 @@ async function connectFixtureServer(serviceLogs?: ServiceLogsService) {
 }
 
 async function createRepoRoot() {
-  const root = await mkdtemp(join(tmpdir(), "gpt-repo-mcp-contract-"));
+  const root = await createTempDirectory("gpt-repo-mcp-contract-");
   await mkdir(join(root, "src"), { recursive: true });
   await mkdir(join(root, "docs"), { recursive: true });
   await mkdir(join(root, ".chatgpt", "tool-tests"), { recursive: true });

@@ -1,7 +1,7 @@
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import { AgentRunnerLockSchema, type AgentRunnerStatus } from "../src/delegation/artifact-contracts.js";
 import { CancelIntentStore, cancelIntentPath, type CancelIntentReason } from "../src/delegation/cancel-intent-store.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
@@ -729,7 +729,7 @@ describe("cancel entrypoint", () => {
 });
 
 async function createFixture(): Promise<CancelFixture> {
-  const tempRoot = await mkdtemp(join(tmpdir(), "cancel-intent-entrypoint-"));
+  const tempRoot = await createTempDirectory("cancel-intent-entrypoint-");
   tempRoots.push(tempRoot);
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });

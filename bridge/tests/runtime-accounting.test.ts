@@ -1,7 +1,7 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import type { AgentRunnerAttempt, AgentRunnerStatus } from "../src/delegation/artifact-contracts.js";
 import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
@@ -292,7 +292,7 @@ type Fixture = {
 };
 
 async function createFixture(runId: string, maxRuntimeMs = FIXTURE_RUNTIME_BUDGET_MS): Promise<Fixture> {
-  const tempRoot = await mkdtemp(join(tmpdir(), "runtime-accounting-"));
+  const tempRoot = await createTempDirectory("runtime-accounting-");
   tempRoots.push(tempRoot);
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });
