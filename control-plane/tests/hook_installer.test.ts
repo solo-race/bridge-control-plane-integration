@@ -1,17 +1,17 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import {
   doctor_hooks, HOOK_EVENTS, HOOK_MARKER, hook_status, install_hooks, main, record_payload, uninstall_hooks,
 } from "../src/hook_installer.js";
 import { McpStorage } from "../src/storage.js";
+import { fixture_directory } from "./temp_fixture.js";
 
 let root: string, codex_home: string, state_db: string;
 const read = (path: string) => JSON.parse(readFileSync(path, "utf8"));
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), "plane-hooks-"));
+  root = fixture_directory("plane-hooks-");
   codex_home = join(root, "user's $Codex home");
   state_db = join(root, "state", "mcp.sqlite");
 });

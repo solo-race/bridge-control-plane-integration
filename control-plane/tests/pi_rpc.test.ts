@@ -1,16 +1,16 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PiRpcRunner, type PiRunOptions } from "../src/pi_rpc.js";
 import { fixture_executable, remove_fixture } from "./service_fixture.js";
+import { fixture_directory } from "./temp_fixture.js";
 import { windows_stdout_eof } from "./windows_stdout_fixture.js";
 
 let runner: PiRpcRunner, root: string, cwd: string;
 let count = 0;
 const on_accepted = vi.fn(), on_selection = vi.fn(), on_progress = vi.fn(), before_prompt = vi.fn();
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "pi rpc ")));
+  root = fixture_directory("pi rpc ");
   cwd = join(root, "Project");
   mkdirSync(cwd);
   runner = new PiRpcRunner(fixture_executable(root, "pi_rpc"), root, { capacity: 1 });

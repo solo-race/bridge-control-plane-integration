@@ -50,8 +50,8 @@ async function checkScopePath(root: string, pattern: string) {
     await checkParents(root, pattern.slice(0, wildcard) + "_", "allow_missing");
     return;
   }
-  await checkParents(root, pattern, "allow_missing");
-  const target = await lstat(join(root, pattern)).catch((error) => {
+  const canonical = await checkParents(root, pattern, "allow_missing");
+  const target = await lstat(join(canonical, pattern)).catch((error) => {
     if (!isNotFoundError(error)) throw error;
   });
   if (target?.isSymbolicLink()) {

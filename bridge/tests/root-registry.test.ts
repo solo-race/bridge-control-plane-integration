@@ -1,10 +1,10 @@
-import { mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { ZodError } from "zod";
 import { DEFAULT_LIMITS } from "../src/policies/limits.js";
 import { RootRegistry } from "../src/services/root-registry.js";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 
 const sandboxes: string[] = [];
 
@@ -14,7 +14,7 @@ afterEach(async () => {
 });
 
 async function createSandbox(): Promise<string> {
-  const sandbox = await mkdtemp(join(tmpdir(), "gpt-repo-root-registry-"));
+  const sandbox = await createTempDirectory("gpt-repo-root-registry-");
   sandboxes.push(sandbox);
   return sandbox;
 }
@@ -51,6 +51,16 @@ describe("RootRegistry", () => {
     for (const other of [{ ...repo, root: await createSandbox() }, { ...repo, repo_id: "alias", root: root + "/." }]) {
       await expect(RootRegistry.fromConfig({ repos: [repo, other] })).rejects.toThrow("unique repository IDs and roots");
     }
+  });
+
+  test("does not transfer an existing grant to a replacement directory at the same path", async () => {
+    const parent = await createSandbox();
+    const root = join(parent, "approved");
+    await mkdir(root);
+    const registry = await RootRegistry.fromConfig({ repos: [{ repo_id: "one", display_name: "One", root }] });
+    await rename(root, join(parent, "original"));
+    await mkdir(root);
+    expect(() => registry.get("one")).toThrow(expect.objectContaining({ code: "SYMLINK_ESCAPE_REJECTED" }));
   });
 
   test("resolves a valid root and preserves repository metadata and limits", async () => {

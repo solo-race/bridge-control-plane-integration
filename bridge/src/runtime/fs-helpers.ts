@@ -1,3 +1,4 @@
+import type { BigIntStats } from "node:fs";
 import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, parse } from "node:path";
 
@@ -5,6 +6,11 @@ import { dirname, isAbsolute, parse } from "node:path";
 // executable: the worker and the Bridge may start on different drives.
 export function isAbsoluteHostPath(path: string): boolean {
   return isAbsolute(path) && (process.platform !== "win32" || parse(path).root.length > 1);
+}
+
+// Use lstat to identify the directory entry, not the target of a link or junction.
+export function directoryId(entry: BigIntStats | undefined): string | undefined {
+  return entry?.isDirectory() ? `${entry.dev}:${entry.ino}:${entry.birthtimeNs}` : undefined;
 }
 
 export async function atomicWriteJson(path: string, value: unknown): Promise<void> {

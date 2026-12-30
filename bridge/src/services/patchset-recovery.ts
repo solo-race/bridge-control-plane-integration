@@ -83,15 +83,15 @@ async function ownsParent({ path, dev, ino }: CreatedParent): Promise<boolean> {
 
 async function matchesAppliedState(root: string, path: string, expected: string | undefined, parents: CreatedParent[]): Promise<boolean> {
   // A moved or redirected parent disowns this result, not the rest of the batch.
+  let absolute: string;
   try {
-    await checkParents(root, path, "existing");
+    absolute = join(await checkParents(root, path, "existing"), path);
   } catch (error) {
     if (error instanceof RepoReaderError && ["WRITE_PARENT_MISSING", "UNSUPPORTED_FILE_TYPE", "SYMLINK_ESCAPE_REJECTED"].includes(error.code)) {
       return false;
     }
     throw error;
   }
-  const absolute = join(root, path);
   // Matching bytes under a replacement directory do not belong to this apply.
   for (const parent of parents) {
     if (absolute.startsWith(parent.path + sep) && !await ownsParent(parent)) return false;

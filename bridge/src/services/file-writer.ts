@@ -106,11 +106,11 @@ export class FileWriter {
       });
       if (parent) assertNotRunnerStatus(posix.join(parent.realRepoPath, "runner.status.json"));
     }
-    await checkParents(this.root, repoPath, createDirs ? (dryRun ? "allow_missing" : "create") : "existing");
+    const root = await checkParents(this.root, repoPath, createDirs ? (dryRun ? "allow_missing" : "create") : "existing");
     return {
       exists: false,
       repoPath,
-      absolutePath: join(this.root, repoPath)
+      absolutePath: join(root, repoPath)
     };
   }
 }

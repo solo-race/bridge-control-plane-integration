@@ -3,7 +3,7 @@ import { basename, join } from "node:path";
 import { CodexStateReader, type CodexThreadRow } from "./codex_state.js";
 import { isObject, now_iso, type Payload } from "./common.js";
 import {
-  canonical_existing_path, is_absolute_path, is_allowed_path, is_directory, normcase,
+  canonical_existing_path, is_absolute_path, is_allowed_path, is_directory, matches_project_root,
   path_key, project_id_for_path, type ServerConfig,
 } from "./config.js";
 import { CodexMcpError, invalid_argument, project_not_found, thread_not_found } from "./errors.js";
@@ -352,11 +352,9 @@ export class ProjectChatCatalog {
   }
 
   private bound_project(project_id: string): Project | null {
-    const bound = this.config.bound_projects;
-    if (!bound || !Object.hasOwn(bound, project_id)) return null;
-    const root = bound[project_id];
     // Re-check at each use, including after runtime setup and before dispatch.
-    if (!is_directory(root) || normcase(canonical_existing_path(root)) !== normcase(root)) return null;
+    const root = this.config.bound_project_root(project_id);
+    if (!root) return null;
     const checkout = this.config.local_worktree;
     if (checkout && (checkout.root !== root || !checkout.is_current())) return null;
     return new Project({
@@ -380,7 +378,7 @@ export class ProjectChatCatalog {
     if (!ref) throw invalid_argument("A bound project_id or cwd is required.");
     const project = this.resolve_project_ref(ref);
     if (!project) throw project_not_found(ref);
-    if (cwd != null && normcase(cwd) !== normcase(project.path)) {
+    if (cwd != null && !matches_project_root(cwd, project.path)) {
       throw invalid_argument("Requested cwd does not match the bound project root.");
     }
     return project;
@@ -388,7 +386,7 @@ export class ProjectChatCatalog {
 
   recorded_project(project_id?: string | null, cwd?: string | null): Project | null {
     const project = project_id ? this.bound_project(project_id) : null;
-    return project && cwd && normcase(cwd) === normcase(project.path) ? project : null;
+    return project && cwd && matches_project_root(cwd, project.path) ? project : null;
   }
 
   require_recorded_project(project_id?: string | null, cwd?: string | null): Project {
@@ -418,10 +416,10 @@ export class ProjectChatCatalog {
   private resolve_project_ref(ref: string, allow_refresh = true): Project | null {
     const bound = this.config.bound_projects;
     if (bound !== null) {
-      // Compare exact strings, not resolved paths: no child/.., aliases or symlinks.
+      // Keep project IDs literal; only a path reference can match another spelling of a root.
       if (!Object.hasOwn(bound, ref) && is_absolute_path(ref)) {
         for (const [id, root] of Object.entries(bound)) {
-          if (normcase(ref) === normcase(root)) return this.bound_project(id);
+          if (matches_project_root(ref, root)) return this.bound_project(id);
         }
       }
       return this.bound_project(ref);

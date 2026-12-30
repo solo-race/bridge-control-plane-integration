@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { ProjectChatCatalog } from "./catalog.js";
 import { isObject, json_loads_dict, now_iso, parse_iso, VERSION, type Payload } from "./common.js";
-import { is_allowed_path, normcase, type ServerConfig } from "./config.js";
+import { is_allowed_path, matches_project_root, type ServerConfig } from "./config.js";
 import { app_server_busy, app_server_unavailable, CodexMcpError, send_failed, timeout } from "./errors.js";
 import { execution_json, PROBE_AFTER_MS, PROBE_TIMEOUT_MS } from "./execution_observation.js";
 import { worker_event } from "./logging_utils.js";
@@ -368,7 +368,7 @@ export class CodexAppServerClient {
       const at = now_iso();
       const thread = isObject(result) && result.thread;
       if (isObject(thread) && thread.id === turn.thread_id && Array.isArray(thread.turns)
-        && (thread.cwd == null || typeof thread.cwd === "string" && normcase(thread.cwd) === normcase(turn.project_path))) {
+        && (thread.cwd == null || typeof thread.cwd === "string" && matches_project_root(thread.cwd, turn.project_path))) {
         const turns = thread.turns.filter((t: unknown) => isObject(t) && t.id === turn.turn_id);
         if (turns.length === 1) {
           if (this.tracker.record_thread_snapshot({ id: turn.thread_id, turns }, { received_at: at, method: "thread/read" })) return;

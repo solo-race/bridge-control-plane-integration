@@ -1,10 +1,10 @@
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { onTestFinished } from "vitest";
 import { ServerConfig, project_id_for_path } from "../src/config.js";
 import { ToolService } from "../src/tools.js";
+import { fixture_directory } from "./temp_fixture.js";
 
 export function fixture_executable(root: string, name: "pi_rpc" | "codex_app_server"): string {
   const script = join(import.meta.dirname, "fixtures", name + ".ts");
@@ -21,7 +21,7 @@ export function remove_fixture(root: string) {
 
 /** Isolate even optional history, logging inputs and runtime executables. */
 export function service_fixture(options: ConstructorParameters<typeof ServerConfig>[0] = {}) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "plane-service-")));
+  const root = fixture_directory("plane-service-");
   const projects = join(root, "projects");
   const project = join(projects, "Project");
   const sessions_dir = join(root, "sessions");

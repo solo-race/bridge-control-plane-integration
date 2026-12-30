@@ -1,5 +1,4 @@
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ProjectChatCatalog } from "../src/catalog.js";
@@ -9,6 +8,7 @@ import { project_id_for_path, ServerConfig } from "../src/config.js";
 import { PendingInteractionManager, TOOL_USER_INPUT_METHOD } from "../src/pending_interactions.js";
 import { McpStorage } from "../src/storage.js";
 import { ThreadResolver } from "../src/thread_resolver.js";
+import { fixture_directory } from "./temp_fixture.js";
 
 let root: string;
 let project: string;
@@ -18,7 +18,7 @@ let catalog: ProjectChatCatalog;
 let service: ChatService;
 const timestamp = "2026-01-01T00:00:00Z";
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), "plane-chat-"));
+  root = fixture_directory("plane-chat-");
   const projects = join(root, "projects");
   project = join(projects, "Project");
   mkdirSync(project, { recursive: true });

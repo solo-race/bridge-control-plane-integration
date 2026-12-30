@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,6 +7,11 @@ type RepoFixture = {
   outside: string;
 };
 
+// Windows TEMP can contain a short name; use the same path as RootRegistry.
+export async function createTempDirectory(prefix: string, parent = tmpdir()): Promise<string> {
+  return realpath(await mkdtemp(join(parent, prefix)));
+}
+
 // On Windows a Git helper or batch launcher can hold the test cwd briefly
 // after the child exits. Retry transient removal failures, never ignore them.
 export function removeRepoFixture(root: string) {
@@ -14,8 +19,8 @@ export function removeRepoFixture(root: string) {
 }
 
 export async function createRepoFixture(): Promise<RepoFixture> {
-  const root = await mkdtemp(join(tmpdir(), "repo-reader-fixture-"));
-  const outside = await mkdtemp(join(tmpdir(), "repo-reader-outside-"));
+  const root = await createTempDirectory("repo-reader-fixture-");
+  const outside = await createTempDirectory("repo-reader-outside-");
 
   await mkdir(join(root, "src"), { recursive: true });
   await mkdir(join(root, "docs"), { recursive: true });
