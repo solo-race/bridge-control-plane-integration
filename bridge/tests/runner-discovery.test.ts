@@ -9,6 +9,7 @@ import {
   type AgentRunnerStatusInput
 } from "../src/delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
+import { DelegationFailureStore } from "../src/delegation/failure-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { RunnerLockStore } from "../src/delegation/runner-lock-store.js";
 import { resolveRunnerStartup } from "../src/runner/runner-config.js";
@@ -431,16 +432,20 @@ describe("DelegationRunDiscovery", () => {
     // The daemon pass adds only the claim checkpoints the consumer owns, plus
     // its own Stage 6D supervisor state, and the clean stop releases the lease,
     // so no lock artifact survives. A first-contact outage records its bounded
-    // recovery episode on the run's attempt checkpoint, which is part of the
-    // same claim.
+    // recovery episode and a separate last failure for the same claim.
     expect(await listRunArtifacts(approvedRoot)).toEqual([
       ".runner-supervisor.json",
       ...before,
       `${runId}/runner.attempt.json`,
       `${runId}/runner.control-plane.json`,
       `${runId}/runner.events.jsonl`,
+      `${runId}/runner.failure.json`,
       `${runId}/runner.status.json`
     ].sort());
+    const failure = await new DelegationFailureStore(approvedRoot).read("fixture", runId);
+    expect(failure?.last_failure).toEqual({
+      category: "spawn", tool: null, upstream_code: null, occurred_at: expect.any(String), retry_count: 0
+    });
   });
 });
 
