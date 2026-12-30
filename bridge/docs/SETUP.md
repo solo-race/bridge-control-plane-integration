@@ -293,14 +293,14 @@ for the same repo ID and checkout and [configure Pi](#queue-a-new-pi-task).
 Even a read-only review needs writes for task artifacts under
 `.chatgpt/codex-runs/`. Stdio uses that existing queue; only the separate
 runner and Control Plane execute work. The flag adds just
-`repo_prepare_codex_task`, `repo_write_codex_task`, `repo_agent_runs` and
-`repo_cancel_codex_task`
+`repo_prepare_codex_task`, `repo_write_codex_task`, `repo_agent_runs`,
+`repo_codex_review` and `repo_cancel_codex_task`
 to the default tools. It grants no permissions.
 
 Ubuntu acceptance, in one SpineCodex session:
 
 1. Stop the HTTP bridge and tunnel. Leave the local runner and Control Plane
-   worker running. Connect over stdio and check the four additional tools.
+   worker running. Connect over stdio and check the five additional tools.
 2. Preview a new review with `repo_prepare_codex_task` and
    `"runner":{"mode":"queued","requested_runner":"pi_rpc"}`. Name the files to
    inspect in the prompt, give a narrow `authorization_scope` and forbid edits.
@@ -309,7 +309,7 @@ Ubuntu acceptance, in one SpineCodex session:
 3. Poll `repo_agent_runs` using the returned payload. Check
    `run.status.runner` is `pi_rpc`, `run.effective_status` is `completed`, and
    `run.result_presence.reviewable` is true. Read `run.status.execution.report`
-   and the recorded actions. Return the actual findings in that session and
+   and use `repo_codex_review` for the frozen evidence. Return the actual findings in that session and
    verify the run ID and no source changes.
    A task ID or completion status alone is not a pass.
 
@@ -399,7 +399,7 @@ Behavior worth knowing before you start it:
   schedules a doubling retry delay, from two seconds up to one minute, and every
   later failure preserves both. The episode lives on that run's attempt record,
   so a restart resumes the same window instead of opening a new one. A window
-  that expires with no authoritative upstream answer ends the run as `failed`
+  that expires with no authoritative upstream answer ends the run as `unknown`
   with the bounded `RUNNER_RECOVERY_EXHAUSTED` diagnostic, published in the
   supervisor record: the operation binding and the episode stay in place, and
   nothing is resubmitted. That same window expiry blocks the repository durably:
@@ -430,7 +430,7 @@ or `danger-full-access` (no Codex sandbox). `approval_policy` accepts `on-reques
 `on-failure`, `untrusted`, or `never`. Omit either to use the runtime's defaults.
 With `CODEX_MCP_PERMISSION_MODE=inherit`, Codex resolves permissions from its own
 configuration and session instead of applying these overrides. Runtime permissions
-do not change the task's authorized paths or review requirements.
+do not change the task's authorized paths.
 
 ### Queue a new Pi task
 
@@ -460,7 +460,7 @@ Omit model options to keep Pi defaults. To override, add `provider` and
 `model_id` together, and/or `thinking_level` by itself. Bridge queues new Pi
 tasks without falling back to Codex. Use `repo_agent_runs` with
 the returned `run_id` to check execution. Use `repo_codex_review` over HTTP
-to inspect the runner-generated receipt, or [read the report over stdio](#local-pi-review-from-spinecodex);
+to inspect the frozen evidence, or [read the report over stdio](#local-pi-review-from-spinecodex);
 upstream completion alone is not acceptance.
 
 ### Manage Runner repositories
@@ -479,8 +479,8 @@ From a checkout, replace `gpt-repo` with `node dist/cli/connect-gpt.js`. Without
 `config.local.json` in the Bridge installation.
 
 Register the repository first (see [Add A Repository](#add-a-repository)). It
-must have `writes.enabled: true` and a write policy that allows the prompt,
-manifest, and review gate under `.chatgpt/codex-runs/<run_id>/`. The standard
+must have `writes.enabled: true` and a write policy that allows the prompt and
+manifest under `.chatgpt/codex-runs/<run_id>/`. The standard
 `write` mode permits those paths; `ship` mode is not required. `runner add`
 never changes repository write permissions.
 
@@ -589,8 +589,8 @@ configuration is changed. Native stdio MCP does not expose this tool.
 installs the Runner and Worker units only. To read Bridge logs, run Bridge
 under the unit name above and send its output to journald. A foreground
 process outside a unit will not populate that unit's journal. The standalone
-Worker sends lifecycle and run-claim events to journald, not its entire
-diagnostic file.
+Worker sends selected lifecycle, process, RPC and steer events to journald,
+not its entire diagnostic file.
 
 **Windows:** Use the [Bridge process helper](#optional-windows-process-helpers)
 with its runtime directory set to `.runtime` under the Bridge package. In
@@ -675,11 +675,11 @@ What the lease-holding runner does with a recorded intent:
   is not retried automatically, and the run still ends only on upstream evidence.
   An operator can still request manual cancellation after an unresolved
   automatic budget interrupt.
-- The terminal is the recorded reason's: an interrupted turn records `canceled`
+- The terminal is the recorded reason's: an interrupted turn records `interrupted`
   for `cancel_requested` and `timed_out` for `runtime_budget_exhausted`, while an
   observed upstream completion or failure keeps its existing mapping.
 - A run that provably never reached upstream - no operation binding and no
-  submission checkpoint - is closed locally as `canceled` or `timed_out`
+  submission checkpoint - is closed locally as `interrupted` or `timed_out`
   without any upstream call. A run whose submission may have reached upstream
   is instead re-converged onto its operation and ends only on upstream
   evidence, and a run with a recorded intent never consumes a public reply.

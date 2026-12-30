@@ -1,3 +1,4 @@
+import { serviceEvent } from "../runtime/telemetry.js";
 import { hostname } from "node:os";
 import type { RunnerStartupEnabled } from "./runner-config.js";
 import { DelegationConsumer } from "./delegation-consumer.js";
@@ -485,6 +486,7 @@ export class DelegationRunnerDaemon {
 
   private applyFailure(slot: Slot, error: unknown): void {
     const { repoId, runId } = slot;
+    serviceEvent("runner_exception", { repo_id: repoId, run_id: runId }, error);
     if (!(error instanceof RepoReaderError)) {
       this.recordRepoWarning(repoId, WARNING_PASS_FAILED);
       return;
@@ -714,6 +716,7 @@ export class DelegationRunnerDaemon {
   }
 
   private recordPassFailure(error: unknown): void {
+    serviceEvent("runner_pass_exception", {}, error);
     this.recordWarning(this.boundedCode(error) ?? WARNING_PASS_FAILED);
   }
 

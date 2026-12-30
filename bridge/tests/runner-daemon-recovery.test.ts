@@ -28,7 +28,6 @@ import {
 import type { RunnerDaemonResult } from "../src/runner/runner-daemon.js";
 import { ObservingDaemon } from "./fixtures/observing-daemon.js";
 import type { DelegationRunnerSettings, RunnerStartupEnabled } from "../src/runner/runner-config.js";
-import { GitService } from "../src/services/git-service.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import {
   createFakeControlPlane,
@@ -36,11 +35,7 @@ import {
   type FakeControlPlaneCall,
   type FakeControlPlaneOptions
 } from "./fixtures/fake-control-plane-executable.js";
-import {
-  writeQueuedV3Run,
-  writeV3Result,
-  type QueuedV3RunOptions
-} from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const execFileAsync = promisify(execFile);
 const tempRoots: string[] = [];
@@ -121,10 +116,10 @@ describe("runner daemon bounded recovery", () => {
       await result;
       expect(daemonWarnings(daemon)).toEqual(expect.arrayContaining(["RUNNER_DAEMON_PASS_FAILED", RUNNER_RECOVERY_EXHAUSTED]));
       expect((await readSupervisor(fixture))?.blocked_run_ids).toContain(runId);
-      expect((await readStatus(repoOf(fixture).root, runId))?.status).toBe("failed");
+      expect((await readStatus(repoOf(fixture).root, runId))?.status).toBe("unknown");
       expect(events.map(line => JSON.parse(line))).toEqual([
         { timestamp: expect.any(String), event: "runner_admitted", run_id: runId, kind: "recoverable" },
-        { timestamp: expect.any(String), event: "runner_terminal", run_id: runId, status: "failed", code: RUNNER_RECOVERY_EXHAUSTED }
+        { timestamp: expect.any(String), event: "runner_terminal", run_id: runId, status: "unknown", code: RUNNER_RECOVERY_EXHAUSTED }
       ]);
       expect(await fixture.controlPlane.readLaunches()).toEqual([]);
       expect(release).toHaveBeenCalledOnce();
@@ -349,7 +344,7 @@ describe("runner daemon bounded recovery", () => {
 
     const failed = await waitForValue("the exhausted run to become terminal", async () => {
       const status = await readStatus(root, runId);
-      return status?.status === "failed" ? status : undefined;
+      return status?.status === "unknown" ? status : undefined;
     }, WAIT_TIMEOUT_MS);
     expect(failed.completed_at).not.toBeNull();
 
@@ -358,7 +353,7 @@ describe("runner daemon bounded recovery", () => {
 
     // Exactly one terminal event, and its only payload is the bounded code. It
     // is asserted after the daemon stops, so the events artifact is stable.
-    const failedEvents = (await readEvents(fixture, runId)).filter((event) => event.event_type === "failed");
+    const failedEvents = (await readEvents(fixture, runId)).filter((event) => event.event_type === "unknown");
     expect(failedEvents).toHaveLength(1);
     expect(failedEvents[0]!.summary).toBe(RUNNER_RECOVERY_EXHAUSTED);
 
@@ -368,7 +363,7 @@ describe("runner daemon bounded recovery", () => {
     await expectNoInterrupts(fixture);
   }, TEST_TIMEOUT_MS);
 
-  test("ends an expired recovery window as failed without resubmitting or losing the binding", async () => {
+  test("ends an expired recovery window as unknown without resubmitting or losing the binding", async () => {
     const fixture = await createFixture({ scenario: "operation-status-running", pollRecommended: false });
     const runId = "2026-09-16T122000Z-recovery-exhausted";
     await prepareRun(fixture, runId);
@@ -399,10 +394,10 @@ describe("runner daemon bounded recovery", () => {
     const second = startDaemon(fixture, { scanIntervalMs: 25 });
     const failed = await waitForValue("the exhausted run to become terminal", async () => {
       const status = await readStatus(root, runId);
-      return status?.status === "failed" ? status : undefined;
+      return status?.status === "unknown" ? status : undefined;
     }, WAIT_TIMEOUT_MS);
 
-    expect(failed).toMatchObject({ status: "failed" });
+    expect(failed).toMatchObject({ status: "unknown" });
     expect(failed.revision).toBe(running.revision + 1);
     expect(failed.completed_at).not.toBeNull();
 
@@ -427,13 +422,13 @@ describe("runner daemon bounded recovery", () => {
     // logical operation the run already had is the only one it ever gets.
     await sleep(300);
     expect(await submitIdentities(fixture)).toEqual([`gpt-repo:${REPO_ID}:${runId}`]);
-    expect(await readStatus(root, runId)).toMatchObject({ status: "failed" });
+    expect(await readStatus(root, runId)).toMatchObject({ status: "unknown" });
 
     second.daemon.requestStop("requested");
     await second.result;
 
     // The status is written before its event. Read the completed event log after shutdown.
-    const failedEvents = (await readEvents(fixture, runId)).filter((event) => event.event_type === "failed");
+    const failedEvents = (await readEvents(fixture, runId)).filter((event) => event.event_type === "unknown");
     expect(failedEvents).toHaveLength(1);
     expect(failedEvents[0]!.summary).toBe(RUNNER_RECOVERY_EXHAUSTED);
     expect(await submitIdentities(fixture)).toEqual([`gpt-repo:${REPO_ID}:${runId}`]);
@@ -461,9 +456,9 @@ describe("runner daemon bounded recovery", () => {
     const second = startDaemon(fixture, { scanIntervalMs: 25 });
     const failed = await waitForValue("the exhausted run to become terminal", async () => {
       const status = await readStatus(root, exhaustedRunId);
-      return status?.status === "failed" ? status : undefined;
+      return status?.status === "unknown" ? status : undefined;
     }, WAIT_TIMEOUT_MS);
-    expect(failed).toMatchObject({ status: "failed" });
+    expect(failed).toMatchObject({ status: "unknown" });
 
     // The block is durable and names exactly the run whose window expired: its
     // upstream operation may still be live, so the repository stays closed.
@@ -473,7 +468,7 @@ describe("runner daemon bounded recovery", () => {
     }, WAIT_TIMEOUT_MS);
     expect(blocked.blocked_run_ids).toEqual([exhaustedRunId]);
     // Status is written before the event. Publishing the block waits for both writes.
-    const failedEvents = (await readEvents(fixture, exhaustedRunId)).filter((event) => event.event_type === "failed");
+    const failedEvents = (await readEvents(fixture, exhaustedRunId)).filter((event) => event.event_type === "unknown");
     expect(failedEvents.map((event) => event.summary)).toEqual([RUNNER_RECOVERY_EXHAUSTED]);
 
     // A second run of the same repository is queued while the block stands. The
@@ -521,7 +516,7 @@ describe("runner daemon bounded recovery", () => {
       `gpt-repo:${REPO_ID}:${exhaustedRunId}`,
       `gpt-repo:${REPO_ID}:${replacementRunId}`
     ]);
-    expect(await readStatus(root, exhaustedRunId)).toMatchObject({ status: "failed" });
+    expect(await readStatus(root, exhaustedRunId)).toMatchObject({ status: "unknown" });
     expect((await readSupervisor(fixture))?.blocked_run_ids).toEqual([]);
 
     third.daemon.requestStop("requested");
@@ -552,7 +547,7 @@ describe("runner daemon bounded recovery", () => {
     const second = startDaemon(fixture, { scanIntervalMs: 25 });
     await waitForValue("the exhausted run to become terminal", async () => {
       const status = await readStatus(repoOf(fixture).root, exhaustedRunId);
-      return status?.status === "failed" ? status : undefined;
+      return status?.status === "unknown" ? status : undefined;
     }, WAIT_TIMEOUT_MS);
     await waitFor(
       "the published admission block",
@@ -649,7 +644,6 @@ describe("runner daemon bounded recovery", () => {
 type RepoEntry = {
   repoId: string;
   root: string;
-  baseline: NonNullable<QueuedV3RunOptions["baseline"]>;
 };
 
 type Fixture = {
@@ -674,6 +668,7 @@ async function createFixture(
   const repoSections = [...repos.values()].map(({ repoId, root }) => ({
     repo_id: repoId,
     display_name: `${repoId} fixture`,
+    writes: runnerWrites,
     root
   }));
   const configPath = join(tempRoot, "config.json");
@@ -701,20 +696,7 @@ async function createGitRepo(tempRoot: string, repoId: string): Promise<RepoEntr
   await git(root, ["add", "."]);
   await git(root, ["commit", "--quiet", "-m", "initial fixture"]);
 
-  const gitService = new GitService(root);
-  const status = await gitService.status();
-  const changedPaths = [...new Set(status.files.flatMap((file) => [file.original_path, file.path]
-    .filter((path): path is string => Boolean(path))))].sort((left, right) => left.localeCompare(right));
-  return {
-    repoId,
-    root,
-    baseline: {
-      head_sha: status.head_sha,
-      worktree_fingerprint: await gitService.worktreeFingerprint(),
-      initial_changed_paths: changedPaths,
-      initial_path_states: await gitService.pathStates(changedPaths)
-    }
-  };
+  return { repoId, root };
 }
 
 function startDaemon(
@@ -748,17 +730,13 @@ function startDaemon(
 }
 
 async function prepareRun(fixture: Fixture, runId: string, repoId: string = REPO_ID): Promise<void> {
-  const { root, baseline } = repoOf(fixture, repoId);
+  const { root } = repoOf(fixture, repoId);
   await writeQueuedV3Run(root, runId, {
     runner: "codex_app_server",
-    validation: null,
-    baseline,
     // The fixture defaults to `fixture`; the manifest must name the repository
     // it actually lives in or the runner treats it as a foreign artifact.
     repo_id: repoId
   });
-  await writeFile(join(root, "src", "app.ts"), "export const app = 2;\n", "utf8");
-  await writeV3Result(root, runId, { changed_files: ["src/app.ts"] });
 }
 
 function repoOf(fixture: Fixture, repoId: string = REPO_ID): RepoEntry {

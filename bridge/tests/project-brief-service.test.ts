@@ -31,12 +31,7 @@ function productContract(): ProductContract {
     must_reduce: ["Manual comparison"],
     must_not_become: ["A technical workspace"],
     experience_principles: ["Action before internals"],
-    canonical_docs: ["README.md"],
-    governance: {
-      mode: "advisory",
-      product_review_required_for: ["product_slice", "product_correction"],
-      checkpoint_every_root_runs: 5
-    }
+    canonical_docs: ["README.md"]
   };
 }
 
@@ -130,7 +125,6 @@ describe("ProjectBriefService", () => {
       status: "configured",
       authority: "repository_product_contract",
       product: { name: "Demo App" },
-      governance: { mode: "advisory", checkpoint_every_root_runs: 5 },
       primary_users: [{ id: "coordinator" }],
       jobs_to_be_done: [{ id: "resolve-work" }],
       product_boundaries: {
@@ -255,19 +249,13 @@ describe("ProjectBriefService", () => {
     expect(result.product_brief).toMatchObject({
       status: "configured",
       product: { name: "GPT Repo MCP" },
-      governance: { mode: "advisory" },
-      delegation_checkpoint: {
-        governance_mode: "advisory",
-        threshold_root_runs: 5
-      },
       planning_readiness: "product_grounded"
     });
     if (result.product_brief.status !== "configured") throw new Error("Expected configured product brief.");
-    expect(["no_history", "current", "due"]).toContain(result.product_brief.delegation_checkpoint.status);
-    expect(result.product_brief.delegation_checkpoint.root_runs_since_last_product_checkpoint).toBeGreaterThanOrEqual(0);
     expect(result.product_brief.primary_users.map(({ id }) => id)).toEqual(expect.arrayContaining(["solo-developer", "repo-operator"]));
     expect(result.product_brief.jobs_to_be_done).toHaveLength(5);
-    expect(result.product_brief).not.toHaveProperty("drift_summary");
+    expect(result.product_brief).not.toHaveProperty("delegation_checkpoint");
+    expect(result.product_brief).not.toHaveProperty("governance");
     expect(result.product_brief).not.toHaveProperty("runs");
     expect(result.project_type).toBe("mcp-server");
     expect(result.languages).toContain("TypeScript");

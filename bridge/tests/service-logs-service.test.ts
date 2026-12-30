@@ -27,7 +27,7 @@ describe("repo_service_logs", () => {
     for (const patch of [
       { service: "ssh" }, { file: "worker.log" }, { path: "somewhere" }, { unit: "--help" },
       { command: "tail" }, { repo_id: "example" }, { limit: 0 }, { limit: 101 }, { limit: 1.1 },
-      { run_id: ".*" }, { since: "last week" }, { since: "2026-12-29T11:59:59" },
+      { run_id: ".*" }, { operation_id: ".*" }, { operation_id: "--unit" }, { operation_id: "x".repeat(129) }, { since: "last week" }, { since: "2026-12-29T11:59:59" },
       { until: "2026-12-29T12:00:59.999Z" }, { cursor: "" }, { cursor: "x".repeat(2049) }
     ]) {
       expect(ServiceLogsInputSchema.safeParse({ ...range, ...patch }).success).toBe(false);
@@ -56,6 +56,34 @@ describe("repo_service_logs", () => {
     expect(await service.read(poll)).toMatchObject({ lines: [], truncated: false, next_cursor: poll.cursor });
     await appendFile(path, "2026-12-29T12:02:00Z " + run_id + " later\n");
     expect((await service.read(poll)).lines).toEqual([{ timestamp: "2026-12-29T12:02:00.000Z", message: expect.stringContaining("later") }]);
+  });
+
+  test("combines complete operation and run IDs and never matches a hidden credential", async () => {
+    const operation_id = "op_82-3";
+    const { service } = await runnerLog([
+      JSON.stringify({ timestamp: range.until, run_id, operation_id: operation_id + "-4" }),
+      JSON.stringify({ timestamp: range.until, run_id, token: operation_id }),
+      JSON.stringify({ timestamp: range.until, operation_id }),
+      JSON.stringify({ timestamp: range.until, run_id, operation_id })
+    ]);
+    const result = await service.read({ ...range, operation_id });
+    expect(result.returned_count).toBe(1);
+    expect(result.lines[0].message).toContain(run_id);
+    expect((await service.read({ service: "runner", operation_id })).returned_count).toBe(2);
+    await expect(service.read({ ...range, cursor: result.next_cursor })).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+  });
+
+  test("bounds multibyte pages without losing incremental records", async () => {
+    const { service } = await runnerLog(Array.from({ length: 101 }, (_, i) =>
+      "2026-12-29T12:01:00Z " + i + " " + "字".repeat(650)));
+    const query = { service: "runner" as const, since: range.since, limit: 100 };
+    const page = await service.read(query);
+    expect(page.returned_count).toBe(100);
+    expect(page.warnings).toContain("SERVICE_LOG_MESSAGE_TRUNCATED");
+    expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(128 * 1024);
+    const next = await service.read({ ...query, cursor: page.next_cursor });
+    expect(next.lines).toHaveLength(1);
+    expect(next.lines[0].message).toContain(" 100 ");
   });
 
   test("binds cursors to the source and normalized filters, not the page size", async () => {

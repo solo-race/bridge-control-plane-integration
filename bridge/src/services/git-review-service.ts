@@ -1,4 +1,3 @@
-import ignore from "ignore";
 import { z } from "zod";
 import type { GitReviewInput, GitReviewResult } from "../contracts/git-review.contract.js";
 import { ValidationSummarySchema } from "../contracts/validation.contract.js";
@@ -8,9 +7,7 @@ import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { isArtifactReadError, RepoReaderError } from "../runtime/errors.js";
 import { IgnoreEngine } from "./ignore-engine.js";
 import { GitService } from "./git-service.js";
-import { OperationsPolicy } from "./operations-policy.js";
 import { validateRepoPath } from "./path-sandbox.js";
-import { DelegationGateService } from "./delegation-gate-service.js";
 
 type StatusFile = GitReviewResult["changed_paths"][number];
 
@@ -19,21 +16,10 @@ const LatestValidationSchema = ValidationSummarySchema.extend({
   artifact_path: z.string()
 }).refine((value) => value.artifact_path === `.chatgpt/validation/${value.validation_id}/result.json`);
 
-const STAGED_RECOVERY_WARNING = "STAGED_RECOVERY_REQUIRES_UNSTAGE_FIRST";
-const STAGED_RECOVERY_GUIDANCE = [
-  "Staged paths cannot be restored directly with repo_git_restore_paths because restore is worktree-only.",
-  "For bad staged changes, use repo_write_recover with the review-provided unstage_paths and restore_paths, or use repo_write_unstage first when granular control is needed.",
-  "If the staged diff is good, call repo_write_commit with the review-provided repo_write_commit_dry_run payload; it sets dry_run=true."
-];
-
 export class GitReviewService {
   private readonly ignoreEngine = new IgnoreEngine();
 
-  constructor(
-    private readonly root: string,
-    private readonly operationsPolicy: OperationsPolicy = new OperationsPolicy(),
-    private readonly delegationGate: DelegationGateService = new DelegationGateService(root)
-  ) {}
+  constructor(private readonly root: string) {}
 
   async review(input: GitReviewInput): Promise<GitReviewResult> {
     const git = new GitService(this.root);
@@ -82,12 +68,8 @@ export class GitReviewService {
     const excludedPaths: Array<{ path: string; reason: string }> = [];
     const recommendedStagePaths: string[] = [];
     const stagedPaths: string[] = [];
-    const cleanupPaths: string[] = [];
-    const discardPaths: string[] = [];
     let hasStagedExcludedPaths = false;
     let hasUntrackedExcludedPaths = false;
-    const policy = this.operationsPolicy.config;
-    const cleanup = policy.enabled && policy.cleanup_enabled ? ignore().add(policy.cleanup_allowed_globs) : undefined;
     for (const entry of changedPaths) {
       const { path, staged, unstaged, status } = entry;
       const exclusion = this.exclusionReason(entry);
@@ -100,130 +82,29 @@ export class GitReviewService {
       } else if (unstaged) {
         recommendedStagePaths.push(path);
       }
-      if (status === "untracked") {
-        if (cleanup && !this.ignoreEngine.isSensitiveCandidate(path)
-          && (cleanup.ignores(path) || cleanup.ignores(`${path}/placeholder`))) {
-          cleanupPaths.push(path);
-        } else if (!exclusion) {
-          discardPaths.push(path);
-        }
-      }
     }
     stagedPaths.sort();
-    cleanupPaths.sort();
-    discardPaths.sort();
     if (hasUntrackedExcludedPaths) warnings.push("UNTRACKED_PATHS_EXCLUDED");
-    const shipReadiness = await this.readShipReadiness(input.repo_id, status.head_sha, worktreeFingerprint);
-    if (shipReadiness.validation.status === "stale") {
+    const validation = await this.readValidation(input.repo_id, status.head_sha, worktreeFingerprint);
+    if (validation.status === "stale") {
       warnings.push("VALIDATION_STALE");
     }
-    if (shipReadiness.validation.status === "failed") {
+    if (validation.status === "failed") {
       warnings.push("VALIDATION_FAILED");
     }
-    if (shipReadiness.validation.status === "missing" && !status.clean) {
+    if (validation.status === "missing" && !status.clean) {
       warnings.push("VALIDATION_MISSING");
     }
-    if (shipReadiness.validation.focused) {
+    if (validation.focused) {
       warnings.push("VALIDATION_FOCUSED");
     }
 
-    const stagedRecoveryPaths = changedPaths
-      .filter((path) => path.staged && this.isRecoverableWorktreePath(path))
-      .map((path) => path.path)
-      .sort();
-    if (stagedRecoveryPaths.length > 0) {
-      warnings.push(STAGED_RECOVERY_WARNING);
-    }
-    const recoverableWorktreePaths = changedPaths
-      .filter((path) => path.unstaged && !path.staged && this.isRecoverableWorktreePath(path))
-      .map((path) => path.path)
-      .sort();
     const stagePaths = [...new Set(recommendedStagePaths)].sort();
     const expectedCommitPaths = [...new Set([...stagedPaths, ...stagePaths])].sort();
-    const delegationGate = await this.delegationGate.evaluate({
-      repo_id: input.repo_id,
-      // An attested run can include paths already committed by the agent.
-      // Check its full scope, but plan Git mutations only for remaining changes.
-      paths: input.run_id && scopePaths ? scopePaths : expectedCommitPaths,
-      operation: "review",
-      head_sha: status.head_sha,
-      review_state_fingerprint: worktreeFingerprint
-    });
-    const happyPathAllowed = delegationGate.status !== "blocked";
-    if (delegationGate.status === "blocked") {
-      warnings.push("DELEGATION_REVIEW_GATE_BLOCKED", ...delegationGate.blocking_reasons);
-    } else if (delegationGate.status === "advisory") {
-      warnings.push("DELEGATION_REVIEW_GATE_ADVISORY", ...delegationGate.warnings);
-    }
-    const recoverRestorePaths = [...new Set([...recoverableWorktreePaths, ...stagedRecoveryPaths])].sort();
     const suggestedCommitMessage = suggestCommitMessage(expectedCommitPaths);
     const nextToolPayloads: GitReviewResult["next_tool_payloads"] = {};
 
-    if (recoverableWorktreePaths.length > 0) {
-      nextToolPayloads.repo_git_restore_paths_dry_run = {
-        repo_id: input.repo_id,
-        paths: recoverableWorktreePaths,
-        expected_head_sha: status.head_sha,
-        dry_run: true
-      };
-      nextToolPayloads.repo_git_restore_paths_actual = {
-        repo_id: input.repo_id,
-        paths: recoverableWorktreePaths,
-        expected_head_sha: status.head_sha,
-        dry_run: false
-      };
-    }
-
-    if (cleanupPaths.length > 0) {
-      nextToolPayloads.repo_cleanup_paths_dry_run = {
-        repo_id: input.repo_id,
-        paths: cleanupPaths,
-        dry_run: true
-      };
-      nextToolPayloads.repo_cleanup_paths_actual = {
-        repo_id: input.repo_id,
-        paths: cleanupPaths,
-        dry_run: false
-      };
-    }
-
-    if (stagedPaths.length > 0) {
-      nextToolPayloads.repo_write_unstage_dry_run = {
-        repo_id: input.repo_id,
-        paths: stagedPaths,
-        expected_head_sha: status.head_sha,
-        dry_run: true
-      };
-      nextToolPayloads.repo_write_unstage_actual = {
-        repo_id: input.repo_id,
-        paths: stagedPaths,
-        expected_head_sha: status.head_sha,
-        dry_run: false
-      };
-    }
-
-    if (stagedRecoveryPaths.length > 0 || recoverRestorePaths.length > 0 || cleanupPaths.length > 0 || discardPaths.length > 0) {
-      nextToolPayloads.repo_write_recover_dry_run = {
-        repo_id: input.repo_id,
-        expected_head_sha: status.head_sha,
-        ...(stagedRecoveryPaths.length > 0 ? { unstage_paths: stagedRecoveryPaths } : {}),
-        ...(recoverRestorePaths.length > 0 ? { restore_paths: recoverRestorePaths } : {}),
-        ...(cleanupPaths.length > 0 ? { cleanup_paths: cleanupPaths } : {}),
-        ...(discardPaths.length > 0 ? { discard_paths: discardPaths } : {}),
-        dry_run: true
-      };
-      nextToolPayloads.repo_write_recover_actual = {
-        repo_id: input.repo_id,
-        expected_head_sha: status.head_sha,
-        ...(stagedRecoveryPaths.length > 0 ? { unstage_paths: stagedRecoveryPaths } : {}),
-        ...(recoverRestorePaths.length > 0 ? { restore_paths: recoverRestorePaths } : {}),
-        ...(cleanupPaths.length > 0 ? { cleanup_paths: cleanupPaths } : {}),
-        ...(discardPaths.length > 0 ? { discard_paths: discardPaths } : {}),
-        dry_run: false
-      };
-    }
-
-    if (stagePaths.length > 0 && happyPathAllowed) {
+    if (stagePaths.length > 0) {
       nextToolPayloads.repo_write_stage_dry_run = {
         repo_id: input.repo_id,
         paths: stagePaths,
@@ -254,7 +135,7 @@ export class GitReviewService {
       }
     }
 
-    if (expectedCommitPaths.length > 0 && happyPathAllowed) {
+    if (expectedCommitPaths.length > 0) {
       nextToolPayloads.repo_write_commit_dry_run = {
         repo_id: input.repo_id,
         message: suggestedCommitMessage,
@@ -268,10 +149,7 @@ export class GitReviewService {
     if (nextToolPayloads.repo_write_stage_commit_actual) {
       canonicalNextToolPayloads.repo_write_stage_commit = nextToolPayloads.repo_write_stage_commit_actual;
     }
-    if (nextToolPayloads.repo_write_recover_actual) {
-      canonicalNextToolPayloads.repo_write_recover = nextToolPayloads.repo_write_recover_actual;
-    }
-    if (stagePaths.length === 0 && stagedPaths.length > 0 && !hasStagedExcludedPaths && happyPathAllowed) {
+    if (stagePaths.length === 0 && stagedPaths.length > 0 && !hasStagedExcludedPaths) {
       canonicalNextToolPayloads.repo_write_commit = {
         repo_id: input.repo_id,
         message: suggestedCommitMessage,
@@ -297,17 +175,13 @@ export class GitReviewService {
         files: summarizeDiffFiles(stagedDiff, unstagedDiff)
       },
       recommendation: {
-        ready_to_stage: stagePaths.length > 0 && happyPathAllowed,
         recommended_stage_paths: stagePaths,
         excluded_paths: excludedPaths,
         suggested_commit_message: suggestedCommitMessage,
-        risk_level: riskLevel(warnings, excludedPaths),
-        warnings,
-        ...(stagedRecoveryPaths.length > 0 ? { recovery_guidance: STAGED_RECOVERY_GUIDANCE } : {})
+        warnings
       },
-      delegation_gate: delegationGate,
-      ship_readiness: shipReadiness,
-      next_tool_payloads: status.clean ? {} : selectedNextToolPayloads
+      validation,
+      next_tool_payloads: input.mode === "commit_plan" && !status.clean ? selectedNextToolPayloads : {}
     };
   }
 
@@ -330,18 +204,11 @@ export class GitReviewService {
     return undefined;
   }
 
-  private isRecoverableWorktreePath(path: StatusFile): boolean {
-    if (path.status === "untracked" || path.status === "renamed") {
-      return false;
-    }
-    return !this.ignoreEngine.isSensitiveCandidate(path.path);
-  }
-
-  private async readShipReadiness(repoId: string, headSha: string, worktreeFingerprint: string): Promise<GitReviewResult["ship_readiness"]> {
+  private async readValidation(repoId: string, headSha: string, worktreeFingerprint: string): Promise<GitReviewResult["validation"]> {
     let latest: z.infer<typeof LatestValidationSchema>;
     try {
       const raw = await readSafeRunArtifact(this.root, LATEST_VALIDATION_PATH, DEFAULT_LIMITS.max_bytes_per_file);
-      if (raw === undefined) return { validation: { status: "missing" } };
+      if (raw === undefined) return { status: "missing" };
       latest = LatestValidationSchema.parse(JSON.parse(raw));
     } catch (error) {
       if (!isArtifactReadError(error)) throw error;
@@ -352,17 +219,15 @@ export class GitReviewService {
     const stale = latest.repo_id !== repoId || latest.head_sha !== headSha
       || (latest.worktree_fingerprint ?? "clean") !== worktreeFingerprint;
     return {
-      validation: {
-        status: stale ? "stale" : latest.status === "skipped" ? "missing" : latest.status,
-        validation_status: latest.status,
-        validation_id: latest.validation_id,
-        profile: latest.profile,
-        ...(latest.focused ? { focused: true } : {}),
-        ...(latest.test_paths ? { test_paths: latest.test_paths } : {}),
-        ...(latest.head_sha ? { head_sha: latest.head_sha } : {}),
-        ...(latest.worktree_fingerprint ? { worktree_fingerprint: latest.worktree_fingerprint } : {}),
-        artifact_path: latest.artifact_path
-      }
+      status: stale ? "stale" : latest.status === "skipped" ? "missing" : latest.status,
+      validation_status: latest.status,
+      validation_id: latest.validation_id,
+      profile: latest.profile,
+      ...(latest.focused ? { focused: true } : {}),
+      ...(latest.test_paths ? { test_paths: latest.test_paths } : {}),
+      ...(latest.head_sha ? { head_sha: latest.head_sha } : {}),
+      ...(latest.worktree_fingerprint ? { worktree_fingerprint: latest.worktree_fingerprint } : {}),
+      artifact_path: latest.artifact_path
     };
   }
 }
@@ -428,17 +293,4 @@ function suggestCommitMessage(paths: string[]): string {
     return "Update tests";
   }
   return "Update reviewed files";
-}
-
-function riskLevel(warnings: string[], excludedPaths: Array<{ path: string; reason: string }>): "low" | "medium" | "high" {
-  if (excludedPaths.some((path) => path.reason.includes("SECRET"))) {
-    return "high";
-  }
-  if (warnings.length === 1 && warnings[0] === "NO_CHANGES") {
-    return "low";
-  }
-  if (warnings.length > 0 || excludedPaths.length > 0) {
-    return "medium";
-  }
-  return "low";
 }

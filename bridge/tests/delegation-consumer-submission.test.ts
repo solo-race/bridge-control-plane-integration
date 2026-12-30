@@ -20,7 +20,7 @@ import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { RepoReaderError } from "../src/runtime/errors.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { RootRegistry } from "../src/services/root-registry.js";
-import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const fixturePath = fileURLToPath(new URL("./fixtures/fake-control-plane-server.mjs", import.meta.url));
 const consumers: DelegationConsumer[] = [];
@@ -156,7 +156,13 @@ describe("DelegationConsumer submitClaimed", () => {
       revision: original.status.revision + 1
     });
     await first.close();
-    await writeQueuedV3Run(fixture.root, runId, { runner: "codex_app_server", resume_from_run_id: sourceId });
+    const createContinuation = () => writeQueuedV3Run(fixture.root, runId, { runner: "codex_app_server", resume_from_run_id: sourceId });
+    if (local === "running") {
+      await expect(createContinuation()).rejects.toMatchObject({ diagnostics: { reason: "invalid_resume_source" } });
+      expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_get_operation_status")).toHaveLength(0);
+      return;
+    }
+    await createContinuation();
     const consumer = createConsumer(fixture);
     await consumer.claim({ repoId, runId });
     await expect(consumer.submitClaimed({ repoId, runId })).rejects.toMatchObject({
@@ -265,7 +271,7 @@ describe("DelegationConsumer submitClaimed", () => {
     const canonicalRoot = fixture.registry.get("fixture").root;
     const promptPath = codexRunPaths(runId).promptPath;
     const prompt = await readFile(join(fixture.root, promptPath), "utf8");
-    const expectedMessage = `Read and execute ${promptPath} as the authoritative task contract. Do not broaden its authorization or completion contract.`;
+    const expectedMessage = `Read and execute ${promptPath}. Stay within the assigned permissions and exclusions.`;
 
     expect(calls.map(({ name }) => name)).toEqual([
       "codex_health_summary",
@@ -615,7 +621,7 @@ async function createFixture(scenario = "valid"): Promise<Fixture> {
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });
   const registry = await RootRegistry.fromConfig({
-    repos: [{ repo_id: "fixture", display_name: "Submission fixture", root }]
+    repos: [{ repo_id: "fixture", display_name: "Submission fixture", root, writes: runnerWrites }]
   });
   const executable = await createFakeExecutable(tempRoot, scenario);
   return { root, registry, ...executable };

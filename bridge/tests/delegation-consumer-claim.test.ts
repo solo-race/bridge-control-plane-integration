@@ -19,7 +19,7 @@ import { PathSandbox } from "../src/services/path-sandbox.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import {
   runnerStatusBinding,
-  writeQueuedV3Run
+  runnerWrites, writeQueuedV3Run
 } from "./fixtures/delegation-v3-run-fixture.js";
 
 const CLAIMED_AT = "2026-08-28T12:00:00.000Z";
@@ -62,7 +62,6 @@ describe("DelegationConsumer claim", () => {
     expect(AgentRunnerStatusSchema.parse(status)).toMatchObject({
       schema_version: 2,
       manifest_version: 3,
-      review_requirement: manifest.review_requirement,
       repo_id: "fixture",
       run_id: runId,
       runner: "codex_app_server",
@@ -77,8 +76,6 @@ describe("DelegationConsumer claim", () => {
       worktree_fingerprint_before: null,
       worktree_fingerprint_after: null,
       changed_paths: [],
-      validation: { status: "missing", profile: null, artifact_path: null },
-      commit: { attempted: false, allowed: false, status: "skipped", commit_sha: null },
       warnings: []
     });
   });
@@ -242,7 +239,7 @@ describe("DelegationConsumer claim", () => {
     expect(await readOptional(join(fixture.root, runPaths(runId).events_path))).toBeUndefined();
   });
 
-  test("B9 transitions pending to claimed with revision plus one and preserves fields", async () => {
+  test("B9 transitions pending to claimed without accepting prewritten result or commit claims", async () => {
     const fixture = await createFixture();
     const runId = "2026-08-28T120008Z-claim-pending-transition";
     const manifest = await writeAppServerRun(fixture.root, runId);
@@ -270,26 +267,15 @@ describe("DelegationConsumer claim", () => {
 
     const claimed = await new DelegationRunStore(fixture.root).readStatus(runId);
     expect(claimed).toBeDefined();
-    expect(claimed).toEqual({
-      ...pending,
-      status: "claimed",
-      revision: pending.revision + 1,
-      updated_at: claimed!.updated_at
-    });
     expect(claimed).toMatchObject({
-      prompt_path: manifest.prompt_path,
-      result_json_path: manifest.result_json_path,
-      started_at: pending.started_at,
-      completed_at: pending.completed_at,
-      head_before: pending.head_before,
-      head_after: pending.head_after,
-      worktree_fingerprint_before: pending.worktree_fingerprint_before,
-      worktree_fingerprint_after: pending.worktree_fingerprint_after,
-      changed_paths: pending.changed_paths,
-      validation: pending.validation,
-      commit: pending.commit,
-      warnings: pending.warnings
+      status: "claimed", revision: pending.revision + 1, updated_at: expect.any(String),
+      prompt_path: manifest.prompt_path, result_json_path: manifest.result_json_path,
+      started_at: pending.started_at, completed_at: null,
+      head_before: null, head_after: null, result_found: false, changed_paths: [],
+      worktree_fingerprint_before: null, worktree_fingerprint_after: null, warnings: pending.warnings
     });
+    expect(claimed).not.toHaveProperty("validation");
+    expect(claimed).not.toHaveProperty("commit");
   });
 
   test("B10 rejects existing claimed, running, and awaiting_input statuses with lock diagnostics", async () => {
@@ -390,7 +376,7 @@ async function createFixture(): Promise<{ root: string; registry: RootRegistry }
   const root = await mkdtemp(join(tmpdir(), "delegation-consumer-claim-"));
   tempRoots.push(root);
   const registry = await RootRegistry.fromConfig({
-    repos: [{ repo_id: "fixture", display_name: "Claim fixture", root }]
+    repos: [{ repo_id: "fixture", display_name: "Claim fixture", root, writes: runnerWrites }]
   });
   return { root, registry };
 }
@@ -409,7 +395,7 @@ async function writeStatus(
 ): Promise<AgentRunnerStatus> {
   const run = await new DelegationRunStore(root).readRun(runId);
   if (run.manifest.schema_version !== 3) throw new Error("Expected a v3 run for claim status fixture.");
-  const binding = runnerStatusBinding(runId, 3, run.manifest.review_requirement);
+  const binding = runnerStatusBinding(runId, 3);
   return new DelegationRunStore(root).writeStatus({
     ...binding,
     repo_id: run.repo_id,

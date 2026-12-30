@@ -17,14 +17,13 @@ All tool errors return:
     "retryable": false,
     "diagnostics": {
       "rolled_back_paths": ["docs/example.md"],
-      "failed_path": "src/example.ts",
-      "recovery_hint": "Run repo_git_review and use its repo_write_recover payload for paths whose rollback failed."
+      "failed_path": "src/example.ts"
     }
   }
 }
 ```
 
-`error.diagnostics` is optional. Some write and git-operation errors include safe machine-readable diagnostics such as repo-relative applied or rolled-back paths, HEAD SHAs, or recovery hints. Diagnostics never include file contents, snippets, raw diffs, secret values, absolute paths, environment values, raw command output, or stack traces.
+`error.diagnostics` is optional. Some write and git-operation errors include safe machine-readable diagnostics such as repo-relative applied or rolled-back paths, HEAD SHAs, or a bounded failure category. Diagnostics never include file contents, snippets, raw diffs, secret values, absolute paths, environment values, raw command output, or stack traces.
 
 ## Inventory
 

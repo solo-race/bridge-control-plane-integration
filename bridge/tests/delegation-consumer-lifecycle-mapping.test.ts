@@ -16,7 +16,7 @@ import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { RootRegistry } from "../src/services/root-registry.js";
-import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const fixturePath = fileURLToPath(new URL("./fixtures/fake-control-plane-server.mjs", import.meta.url));
 const consumers: DelegationConsumer[] = [];
@@ -34,21 +34,11 @@ const ACTIVE_STATUSES = [
   "first_message_received"
 ] as const;
 
-const FAILURE_STATUSES = [
-  "failed",
-  "aborted",
-  "orphaned",
-  "unknown_after_app_server_exit"
+const TERMINALS = [
+  ["completed", "completed"], ["failed", "failed"], ["aborted", "failed"], ["timed_out", "timed_out"],
+  ["orphaned", "unknown"], ["unknown_after_app_server_exit", "unknown"],
+  ["cancelled", "interrupted"], ["canceled", "interrupted"], ["interrupted", "interrupted"]
 ] as const;
-
-/**
- * Upstream terminal statuses that end the run as a cancellation. `interrupted`
- * moved here from the failure list: an interrupted turn was stopped rather than
- * broken, and with no recorded stop intent its honest local terminal is
- * `canceled`. A recorded intent selects `canceled` or `timed_out` by its
- * recorded reason, which `delegation-consumer-cancel.test.ts` covers.
- */
-const CANCELED_STATUSES = ["cancelled", "canceled", "interrupted"] as const;
 
 afterEach(async () => {
   await Promise.all(consumers.splice(0).map((consumer) => consumer.close()));
@@ -127,85 +117,26 @@ describe("DelegationConsumer lifecycle mapping", () => {
     expectNoInteractionCalls(await readCalls(fixture.callLogPath));
   });
 
-  test.each(FAILURE_STATUSES)("maps upstream %s to failed with a terminal timestamp", async (operationStatus) => {
+  test.each(TERMINALS)("maps upstream %s to %s and freezes evidence once", async (operationStatus, outcome) => {
     const fixture = await createFixture(`operation-status-${operationStatus}`);
-    const runId = runIdFor("failure", operationStatus);
+    const runId = runIdFor("terminal", operationStatus);
     const prepared = await prepareSubmitted(fixture, runId);
     const before = await readStatus(fixture.root, runId);
     const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
     const beforeCalls = await readCalls(fixture.callLogPath);
 
     const observed = await prepared.consumer.observeAndMapSubmitted({ repoId: "fixture", runId });
-
-    const after = await readStatus(fixture.root, runId);
     expect(observed.operation.status).toBe(operationStatus);
-    expect(after.status).toBe("failed");
-    expect(after.revision).toBe(before.revision + 1);
-    expect(after.completed_at).not.toBeNull();
-    expectPreservedStatusFields(after, before);
-    expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
-      "claimed",
-      "started",
-      "failed"
-    ]);
-    expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
-    expectObservationCalls(await readCalls(fixture.callLogPath), beforeCalls.length);
-    expectNoInteractionCalls(await readCalls(fixture.callLogPath));
-  });
-
-  test.each(CANCELED_STATUSES)("maps upstream %s to canceled with one canceled event", async (operationStatus) => {
-    const fixture = await createFixture(`operation-status-${operationStatus}`);
-    const runId = runIdFor("canceled", operationStatus);
-    const prepared = await prepareSubmitted(fixture, runId);
-    const before = await readStatus(fixture.root, runId);
-    const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
-    const beforeCalls = await readCalls(fixture.callLogPath);
-
-    const observed = await prepared.consumer.observeAndMapSubmitted({ repoId: "fixture", runId });
-
     const after = await readStatus(fixture.root, runId);
-    expect(observed.operation.status).toBe(operationStatus);
-    expect(after.status).toBe("canceled");
-    expect(after.revision).toBe(before.revision + 1);
-    expect(after.completed_at).not.toBeNull();
-    expectPreservedStatusFields(after, before);
+    expect(after).toMatchObject({
+      status: outcome, revision: before.revision + 1, completed_at: expect.any(String),
+      result_found: false, execution: { outcome, operation_status: operationStatus, git_diff: { changed_count: 0 } }
+    });
+    expect(after.head_before).toBe(after.head_after);
+    expect(after.worktree_fingerprint_before).toBe(after.worktree_fingerprint_after);
     expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
-      "claimed",
-      "started",
-      "canceled"
+      "claimed", "started", outcome
     ]);
-    expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
-    expectObservationCalls(await readCalls(fixture.callLogPath), beforeCalls.length);
-    expectNoInteractionCalls(await readCalls(fixture.callLogPath));
-  });
-
-  test("keeps a completed upstream operation locally running and records one adapter event", async () => {
-    const fixture = await createFixture("operation-status-completed");
-    const runId = "2026-08-28T150020Z-lifecycle-completed";
-    const prepared = await prepareSubmitted(fixture, runId);
-    const beforeStatus = await readStatus(fixture.root, runId);
-    const beforeLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
-    const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
-    const beforeCalls = await readCalls(fixture.callLogPath);
-
-    const observed = await prepared.consumer.observeAndMapSubmitted({ repoId: "fixture", runId });
-
-    const afterStatus = await readStatus(fixture.root, runId);
-    const afterEvents = await readEvents(fixture.root, runId);
-    expect(observed.operation.status).toBe("completed");
-    expect(afterStatus.status).toBe("running");
-    expect(afterStatus.revision).toBe(beforeStatus.revision);
-    expect(afterStatus.result_found).toBe(beforeStatus.result_found);
-    expect(afterStatus.completed_at).toBe(beforeStatus.completed_at);
-    expectPreservedStatusFields(afterStatus, beforeStatus);
-    expect((await snapshotLifecycleArtifacts(fixture.root, runId)).lock).toBe(beforeLifecycle.lock);
-    expect((await snapshotLifecycleArtifacts(fixture.root, runId)).status).toBe(beforeLifecycle.status);
-    expect(afterEvents.map(({ event_type }) => event_type)).toEqual([
-      "claimed",
-      "started",
-      "adapter_event"
-    ]);
-    expect(afterEvents.filter(({ event_type }) => event_type === "adapter_event")).toHaveLength(1);
     expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
     expectObservationCalls(await readCalls(fixture.callLogPath), beforeCalls.length);
     expectNoInteractionCalls(await readCalls(fixture.callLogPath));
@@ -222,12 +153,12 @@ describe("DelegationConsumer lifecycle mapping", () => {
     const callsAfterFirst = await readCalls(fixture.callLogPath);
     const eventsAfterFirst = await readEvents(fixture.root, runId);
 
-    const observed = await prepared.consumer.observeAndMapSubmitted({ repoId: "fixture", runId });
-
-    expect(observed.operation.status).toBe("completed");
+    await expect(prepared.consumer.observeAndMapSubmitted({ repoId: "fixture", runId })).rejects.toMatchObject({
+      diagnostics: { reason: "terminal_status" }
+    });
     expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toEqual(afterFirst);
     expect(await readEvents(fixture.root, runId)).toEqual(eventsAfterFirst);
-    expect((await readCalls(fixture.callLogPath)).length).toBe(callsAfterFirst.length + 2);
+    expect((await readCalls(fixture.callLogPath)).length).toBe(callsAfterFirst.length);
     expectNoInteractionCalls(await readCalls(fixture.callLogPath));
     expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
   });
@@ -257,7 +188,7 @@ async function createFixture(scenario = "valid"): Promise<Fixture> {
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });
   const registry = await RootRegistry.fromConfig({
-    repos: [{ repo_id: "fixture", display_name: "Lifecycle fixture", root }]
+    repos: [{ repo_id: "fixture", display_name: "Lifecycle fixture", root, writes: runnerWrites }]
   });
   const executable = await createFakeExecutable(tempRoot, scenario);
   return { root, registry, ...executable };
@@ -334,7 +265,6 @@ function expectPreservedStatusFields(after: AgentRunnerStatus, before: AgentRunn
   expect(after).toMatchObject({
     schema_version: before.schema_version,
     manifest_version: before.manifest_version,
-    review_requirement: before.review_requirement,
     repo_id: before.repo_id,
     run_id: before.run_id,
     runner: before.runner,
@@ -342,13 +272,11 @@ function expectPreservedStatusFields(after: AgentRunnerStatus, before: AgentRunn
     prompt_path: before.prompt_path,
     result_json_path: before.result_json_path,
     result_found: before.result_found,
-    head_before: before.head_before,
-    head_after: before.head_after,
-    worktree_fingerprint_before: before.worktree_fingerprint_before,
-    worktree_fingerprint_after: before.worktree_fingerprint_after,
+    head_before: after.execution ? expect.any(String) : before.head_before,
+    head_after: after.execution ? after.head_before : before.head_after,
+    worktree_fingerprint_before: after.execution ? expect.any(String) : before.worktree_fingerprint_before,
+    worktree_fingerprint_after: after.execution ? after.worktree_fingerprint_before : before.worktree_fingerprint_after,
     changed_paths: before.changed_paths,
-    validation: before.validation,
-    commit: before.commit,
     warnings: before.warnings
   });
 }

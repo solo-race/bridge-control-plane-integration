@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { exceptionSummary, redactDiagnostic } from "./diagnostics.js";
 import { redactSensitiveText } from "./result-envelope.js";
 
 export type RequestTelemetryContext = {
@@ -64,7 +65,7 @@ export function withRequestTelemetry<T>(
   return requestTelemetry.run(context, fn);
 }
 
-function getRequestTelemetry(): RequestTelemetryContext | undefined {
+export function getRequestTelemetry(): RequestTelemetryContext | undefined {
   return requestTelemetry.getStore();
 }
 
@@ -215,4 +216,37 @@ function withoutUndefinedAuditFields(event: AuditEvent): AuditEvent {
   return Object.fromEntries(
     Object.entries(event).filter(([, value]) => value !== undefined)
   ) as AuditEvent;
+}
+
+/** Never log a tool input, an upstream response, an environment, or a stack. */
+export function serviceEvent(
+  event: string,
+  fields: Record<string, string | number | boolean | null | undefined>,
+  error?: unknown
+): void {
+  try {
+    const labels = Object.fromEntries(Object.entries(fields).map(([key, value]) => [
+      key, typeof value === "string" ? redactDiagnostic(value).slice(0, 256) : value
+    ]));
+    console.error(JSON.stringify({
+      timestamp: new Date().toISOString(),
+      request_id: getRequestTelemetry()?.request_id,
+      event,
+      ...labels,
+      ...(error === undefined ? {} : exceptionSummary(error))
+    }));
+  } catch {
+    // Logging must not interrupt execution or replace a real RPC error.
+  }
+}
+
+export function requestFailure(category: McpRequestErrorCategory, error: unknown) {
+  const request_id = getRequestTelemetry()?.request_id ?? createRequestId();
+  const { exception, code, detail } = exceptionSummary(error);
+  serviceEvent("mcp_transport_failure", { request_id, category }, error);
+  return {
+    code: -32603,
+    message: `MCP ${category} failed (${code ?? exception}): ${detail} [request ${request_id}]`,
+    data: { request_id, category, exception, code }
+  };
 }

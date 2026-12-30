@@ -18,7 +18,7 @@ import { AgentRunsService } from "../src/services/agent-runs-service.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { RootRegistry } from "../src/services/root-registry.js";
-import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const fixturePath = fileURLToPath(new URL("./fixtures/fake-control-plane-server.mjs", import.meta.url));
 const consumers: DelegationConsumer[] = [];
@@ -131,23 +131,21 @@ describe("DelegationConsumer polling", () => {
     });
     expect(polled.stopReason).toBe("completed_observed");
     expect(polled.observations).toBe(3);
-    expect(polled.status.status).toBe("running");
+    expect(polled.status.status).toBe("completed");
     expect(await readStatus(fixture.root, runId)).toMatchObject({
-      status: "running",
-      revision: beforeLifecycle.status ? JSON.parse(beforeLifecycle.status).revision : 2,
-      completed_at: null
+      status: "completed",
+      revision: JSON.parse(beforeLifecycle.status!).revision + 1,
+      completed_at: expect.any(String)
     });
     expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
       "claimed",
       "started",
-      "adapter_event"
+      "completed"
     ]);
-    expect((await readEvents(fixture.root, runId)).filter(({ event_type }) => event_type === "adapter_event"))
+    expect((await readEvents(fixture.root, runId)).filter(({ event_type }) => event_type === "completed"))
       .toHaveLength(1);
     expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
     expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toMatchObject({
-      lock: beforeLifecycle.lock,
-      status: beforeLifecycle.status,
       events: expect.not.stringMatching(/operation-|gpt-repo:fixture:|canonical-project|thread-|turn-|workflow-/)
     });
     expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 3);
@@ -167,7 +165,7 @@ describe("DelegationConsumer polling", () => {
 
     expect(polled.stopReason).toBe("completed_observed");
     expect(polled.observations).toBe(2);
-    expect(polled.status.status).toBe("running");
+    expect(polled.status.status).toBe("completed");
     expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2);
   });
 
@@ -270,16 +268,16 @@ describe("DelegationConsumer polling", () => {
 
     const after = await readStatus(fixture.root, runId);
     expect(polled.operation.status).toBe("canceled");
-    expect(polled.stopReason).toBe("canceled");
+    expect(polled.stopReason).toBe("interrupted");
     expect(polled.observations).toBe(2);
-    expect(after.status).toBe("canceled");
+    expect(after.status).toBe("interrupted");
     expect(after.revision).toBe(before.revision + 1);
     expect(after.completed_at).not.toBeNull();
     expectPreservedStatusFields(after, before);
     expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
       "claimed",
       "started",
-      "canceled"
+      "interrupted"
     ]);
     expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
     expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2);
@@ -333,10 +331,9 @@ describe("DelegationConsumer polling", () => {
     expect(polled.stopReason).toBe("completed_observed");
     expect(polled.observations).toBe(2);
     const status = await readStatus(fixture.root, runId);
-    expect(status.status).toBe("running");
-    expect(await snapshotLifecycleArtifacts(fixture.root, runId)).toMatchObject({
-      lock: beforeLifecycle.lock,
-      status: beforeLifecycle.status
+    expect(status).toMatchObject({
+      status: "completed", revision: JSON.parse(beforeLifecycle.status!).revision + 1,
+      execution: { outcome: "completed" }
     });
     expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
     expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2);
@@ -367,7 +364,7 @@ describe("DelegationConsumer polling", () => {
     expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
       "claimed",
       "started",
-      "adapter_event"
+      "completed"
     ]);
     expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 2);
   });
@@ -451,7 +448,7 @@ describe("DelegationConsumer polling", () => {
       "started",
       "input_requested"
     ]);
-    expect((await readEvents(fixture.root, runId)).some(({ event_type }) => event_type === "adapter_event")).toBe(false);
+    expect((await readEvents(fixture.root, runId)).some(({ event_type }) => event_type === "completed")).toBe(false);
     const afterLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
     expect(JSON.parse(afterLifecycle.lock!).lease_token).toBe(JSON.parse(beforeLifecycle.lock!).lease_token);
     expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
@@ -481,17 +478,17 @@ describe("DelegationConsumer polling", () => {
       const afterStatus = await readStatus(fixture.root, runId);
       const afterLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
       expect(await snapshotTaskArtifacts(fixture.root, runId)).toEqual(beforeTask);
-      expect(afterLifecycle.lock).toBe(beforeLifecycle.lock);
+      expect(JSON.parse(afterLifecycle.lock!).lease_token).toBe(JSON.parse(beforeLifecycle.lock!).lease_token);
       expect(JSON.stringify(afterLifecycle)).not.toMatch(/operation-|gpt-repo:fixture:|canonical-project|thread-|turn-|workflow-/);
       expectPollCalls(await readCalls(fixture.callLogPath), beforeCalls.length, 1);
 
       if (terminalCase.status === "completed") {
         expect(polled.stopReason).toBe("completed_observed");
-        expect(afterStatus).toEqual(beforeStatus);
+        expect(afterStatus).toMatchObject({ status: "completed", revision: beforeStatus.revision + 1, execution: { outcome: "completed" } });
         expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
           "claimed",
           "started",
-          "adapter_event"
+          "completed"
         ]);
       } else {
         expect(polled.stopReason).toBe("failed");
@@ -555,7 +552,7 @@ async function createFixture(scenario = "valid", options: FakeExecutableOptions 
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });
   const registry = await RootRegistry.fromConfig({
-    repos: [{ repo_id: "fixture", display_name: "Polling fixture", root }]
+    repos: [{ repo_id: "fixture", display_name: "Polling fixture", root, writes: runnerWrites }]
   });
   const executable = await createFakeExecutable(tempRoot, scenario, options);
   return { root, registry, ...executable };
@@ -671,7 +668,6 @@ function expectPreservedStatusFields(after: AgentRunnerStatus, before: AgentRunn
   expect(after).toMatchObject({
     schema_version: before.schema_version,
     manifest_version: before.manifest_version,
-    review_requirement: before.review_requirement,
     repo_id: before.repo_id,
     run_id: before.run_id,
     runner: before.runner,
@@ -679,13 +675,11 @@ function expectPreservedStatusFields(after: AgentRunnerStatus, before: AgentRunn
     prompt_path: before.prompt_path,
     result_json_path: before.result_json_path,
     result_found: before.result_found,
-    head_before: before.head_before,
-    head_after: before.head_after,
-    worktree_fingerprint_before: before.worktree_fingerprint_before,
-    worktree_fingerprint_after: before.worktree_fingerprint_after,
+    head_before: after.execution ? expect.any(String) : before.head_before,
+    head_after: after.execution ? after.head_before : before.head_after,
+    worktree_fingerprint_before: after.execution ? expect.any(String) : before.worktree_fingerprint_before,
+    worktree_fingerprint_after: after.execution ? after.worktree_fingerprint_before : before.worktree_fingerprint_after,
     changed_paths: before.changed_paths,
-    validation: before.validation,
-    commit: before.commit,
     warnings: before.warnings
   });
 }

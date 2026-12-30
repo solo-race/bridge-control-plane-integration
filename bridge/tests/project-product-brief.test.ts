@@ -21,44 +21,21 @@ const configured: ProductContractLoadResult = {
     must_reduce: ["Manual comparison"],
     must_not_become: ["A technical workspace"],
     experience_principles: ["Decision before internals"],
-    canonical_docs: ["README.md"],
-    governance: {
-      mode: "advisory",
-      product_review_required_for: ["product_slice"],
-      checkpoint_every_root_runs: 5
-    }
+    canonical_docs: ["README.md"]
   },
   canonical_documents: [{ path: "README.md", size_bytes: 50 }],
   warnings: []
 };
 
-const unavailable = {
-  status: "unavailable",
-  governance_mode: "unavailable",
-  root_runs_since_last_product_checkpoint: 0
-} as const;
-
 describe("projectProductBrief", () => {
   test("projects configured repository product truth into a planning-ready contract", () => {
-    const result = projectProductBrief(configured, {
-      status: "due",
-      governance_mode: "advisory",
-      threshold_root_runs: 5,
-      root_runs_since_last_product_checkpoint: 6
-    });
+    const result = projectProductBrief(configured);
 
     expect(ProjectProductBriefSchema.safeParse(result).success).toBe(true);
     expect(result).toMatchObject({
       status: "configured",
       authority: "repository_product_contract",
       product: { name: "Demo" },
-      governance: { mode: "advisory" },
-      delegation_checkpoint: {
-        status: "due",
-        governance_mode: "advisory",
-        threshold_root_runs: 5,
-        root_runs_since_last_product_checkpoint: 6
-      },
       product_boundaries: { must_reduce: ["Manual comparison"] },
       canonical_evidence: [{ path: "README.md", size_bytes: 50, role: "canonical_reference" }],
       planning_readiness: "product_grounded",
@@ -75,7 +52,7 @@ describe("projectProductBrief", () => {
         message: "Repository product contract is not configured."
       },
       warnings: []
-    }, unavailable);
+    });
 
     expect(ProjectProductBriefSchema.safeParse(result).success).toBe(true);
     expect(result).toMatchObject({
@@ -91,8 +68,7 @@ describe("projectProductBrief", () => {
           "must_reduce",
           "must_not_become",
           "experience_principles",
-          "canonical_docs",
-          "governance"
+          "canonical_docs"
         ]
       }]
     });
@@ -109,7 +85,7 @@ describe("projectProductBrief", () => {
         fields: ["primary_users"]
       },
       warnings: []
-    }, unavailable);
+    });
 
     expect(ProjectProductBriefSchema.safeParse(result).success).toBe(true);
     expect(result).toMatchObject({

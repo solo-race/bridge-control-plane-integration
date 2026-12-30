@@ -4,7 +4,7 @@ import type { Request, Response } from "express";
 import { SERVER_INSTRUCTIONS } from "../instructions.js";
 import { MCP_SERVER_INFO, registerMcpTools } from "../tools/register-tools.js";
 import type { RuntimeContext } from "./context.js";
-import type { McpRequestErrorCategory } from "./telemetry.js";
+import { requestFailure, type McpRequestErrorCategory } from "./telemetry.js";
 
 export function createStatelessMcpHttp(context: RuntimeContext, maxRequestBodySize: number) {
   const handler = createMcpHandler(() => {
@@ -23,15 +23,16 @@ export function createStatelessMcpHttp(context: RuntimeContext, maxRequestBodySi
         await toNodeHandler({
           fetch: (request, requestOptions) => handler.fetch(request, { ...requestOptions, parsedBody })
         }, options)(req, res);
-      } catch {
+      } catch (error) {
         // Only exceptions escaping the adapter (e.g. writing the response).
         // SDK-generated HTTP rejections are already recorded at finish.
         auditError("transport_request", 500);
+        const failure = requestFailure("transport_request", error);
         if (!res.headersSent) {
           res.status(500).json({
             jsonrpc: "2.0",
-            error: { code: -32603, message: "Internal server error" },
-            id: null
+            error: failure,
+            id: req.body?.id ?? null
           });
         }
       }

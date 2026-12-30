@@ -42,6 +42,19 @@ jobs:
       - name: Check Bridge against the local control plane
         working-directory: bridge
         run: node --import tsx scripts/smoke-control-plane.mjs
+      - name: Restart the three services independently and verify run receipts and logs
+        working-directory: bridge
+        run: node --import tsx scripts/smoke-service-restarts.mjs
+      - name: Read native user journals from disposable log producers
+        if: runner.os == 'Linux'
+        working-directory: bridge
+        run: |
+          if ! systemd-run --user --wait --collect --quiet --unit=bridge-journal-probe /usr/bin/echo bridge-probe ||
+             ! journalctl --user -u bridge-journal-probe.service --no-pager -o cat | grep -q '^bridge-probe$'; then
+            echo "::warning::No readable systemd user journal on this runner; only journal fixtures were exercised."
+            exit 0
+          fi
+          node --import tsx scripts/smoke-journald.mjs
       - name: Check the built CLI in unregistered Git worktrees
         if: runner.os == 'Linux'
         working-directory: bridge

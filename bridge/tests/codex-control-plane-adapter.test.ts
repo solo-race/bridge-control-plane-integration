@@ -2,7 +2,7 @@ import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { RepoReaderError } from "../src/runtime/errors.js";
 import {
   CodexControlPlaneAdapter,
@@ -17,6 +17,7 @@ const adapters: CodexControlPlaneAdapter[] = [];
 const tempPaths: string[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(adapters.splice(0).map((adapter) => adapter.close()));
   await Promise.all(tempPaths.splice(0).map((path) => rm(path, { recursive: true, force: true })));
 });
@@ -237,12 +238,17 @@ describe("CodexControlPlaneAdapter", () => {
     const { adapter } = await createAdapter("valid");
     await adapter.connect();
 
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
     await expect(adapter.getStatus("busy")).rejects.toMatchObject({
       code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
       retryable: true,
       message: "Codex control-plane MCP call failed.",
       diagnostics: { category: "upstream_error" }
     } satisfies Partial<RepoReaderError>);
+    expect(JSON.parse(log.mock.calls.at(-1)![0])).toMatchObject({
+      event: "plane_rpc_failed", operation_id: "busy", tool: "codex_get_operation_status", upstream_code: "CODEX_STATE_BUSY"
+    });
+    expect(JSON.stringify(log.mock.calls)).not.toContain("State DB is busy.");
   });
 
   it("classifies executable startup failures without exposing process details", async () => {
@@ -382,6 +388,7 @@ describe("CodexControlPlaneAdapter", () => {
   });
 
   it("marks an unexpected child exit and keeps close safe", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const { adapter } = await createAdapter("unexpected-exit");
     await adapter.connect();
     await waitFor(300);
@@ -389,6 +396,9 @@ describe("CodexControlPlaneAdapter", () => {
     await expect(adapter.health()).rejects.toMatchObject({
       code: "RUNNER_CONTROL_PLANE_PROCESS_EXITED"
     } satisfies Partial<RepoReaderError>);
+    expect(log.mock.calls.map(([line]) => JSON.parse(line))).toContainEqual(
+      expect.objectContaining({ event: "plane_process_exit", phase: "connected" })
+    );
     await adapter.close();
     await adapter.close();
   });

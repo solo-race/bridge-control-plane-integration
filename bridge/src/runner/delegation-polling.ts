@@ -74,7 +74,10 @@ export async function pollSubmitted(
 
       const mapped = await mapObservedOperation(
         consumer,
-        buildSubmittedObservation(context.selected, status, operation),
+        {
+          ...buildSubmittedObservation(context.selected, status, operation),
+          ...(guidance ? { warnings: [guidance] } : {})
+        },
         adapter
       );
       // Mapping a waiting operation may itself require another upstream call.

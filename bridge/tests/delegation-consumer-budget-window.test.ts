@@ -7,7 +7,7 @@ import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
 import { DelegationRunStore } from "../src/delegation/run-store.js";
 import { runPaths } from "../src/delegation/run-store.js";
 import { createFakeControlPlane, type FakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
-import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 
@@ -34,7 +34,7 @@ async function createFixture(): Promise<Fixture> {
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });
   const registry = await RootRegistry.fromConfig({
-    repos: [{ repo_id: REPO_ID, display_name: "Budget window fixture", root }]
+    repos: [{ repo_id: REPO_ID, display_name: "Budget window fixture", root, writes: runnerWrites }]
   });
   const controlPlane = await createFakeControlPlane({
     scenario: "operation-status-running",
@@ -57,7 +57,7 @@ async function rewindToAckToBindingWindow(fixture: Fixture, runId: string): Prom
   if (state === undefined) throw new Error(`Missing control-plane state for ${runId}.`);
   await writeFile(
     join(fixture.root, runPaths(runId).control_plane_path),
-    `${JSON.stringify({ ...state, operation_id: null, project_id: null, last_external_status: null })}\n`,
+    `${JSON.stringify({ ...state, operation_id: null, last_external_status: null })}\n`,
     "utf8"
   );
   const attempts = new DelegationAttemptStore(fixture.root);

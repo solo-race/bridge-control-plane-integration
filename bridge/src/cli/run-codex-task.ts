@@ -41,7 +41,7 @@ export async function runCodexTaskCli(
     if (result.stopReason === "terminal") {
       return result.status === "completed" || result.status === "committed" ? 0 : 1;
     }
-    return result.stopReason === "failed" || result.stopReason === "canceled" ? 1 : 0;
+    return ["failed", "interrupted", "timed_out", "unknown"].includes(result.stopReason) ? 1 : 0;
   } catch (error) {
     if (error instanceof CliUsageError) {
       stderr(`Error: ${error.message}`);

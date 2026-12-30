@@ -5,7 +5,7 @@ import type { Request, Response } from "express";
 import { createMcpServer } from "../register.js";
 import type { RuntimeContext } from "./context.js";
 import { TransportSessionStore, type SessionReservation } from "./transport-session-store.js";
-import type { McpRequestErrorCategory } from "./telemetry.js";
+import { requestFailure, serviceEvent, type McpRequestErrorCategory } from "./telemetry.js";
 
 type AuditError = (category: McpRequestErrorCategory, status: number) => void;
 
@@ -66,16 +66,17 @@ export function createStatefulMcpHttp(context: RuntimeContext, maxSessions: numb
 
         errorCategory = "transport_request";
         await transport.handleRequest(req, res, req.body);
-      } catch {
+      } catch (error) {
         if (transport?.sessionId) {
-          await transports.close(transport.sessionId).catch(() => undefined);
+          await transports.close(transport.sessionId).catch(cause => serviceEvent("mcp_transport_close_failed", {}, cause));
         }
         auditError(errorCategory, 500);
+        const failure = requestFailure(errorCategory, error);
         if (!res.headersSent) {
           res.status(500).json({
             jsonrpc: "2.0",
-            error: { code: -32603, message: "Internal server error" },
-            id: null
+            error: failure,
+            id: req.body?.id ?? null
           });
         }
       } finally {
@@ -83,7 +84,7 @@ export function createStatefulMcpHttp(context: RuntimeContext, maxSessions: numb
         // creating a session. Return the unused slot in either case.
         if (reservation) {
           reservation.release();
-          await transport?.close().catch(() => undefined);
+          await transport?.close().catch(cause => serviceEvent("mcp_transport_close_failed", {}, cause));
         }
       }
     },
@@ -98,10 +99,11 @@ export function createStatefulMcpHttp(context: RuntimeContext, maxSessions: numb
           return;
         }
         await transport.handleRequest(req, res);
-      } catch {
+      } catch (error) {
         auditError("transport_request", 500);
+        const failure = requestFailure("transport_request", error);
         if (!res.headersSent) {
-          res.status(500).send("Internal server error");
+          res.status(500).json({ jsonrpc: "2.0", error: failure, id: null });
         }
       }
     },
@@ -117,10 +119,11 @@ export function createStatefulMcpHttp(context: RuntimeContext, maxSessions: numb
         }
         await transport.handleRequest(req, res);
         await transports.close(sessionId);
-      } catch {
+      } catch (error) {
         auditError("transport_close", 500);
+        const failure = requestFailure("transport_close", error);
         if (!res.headersSent) {
-          res.status(500).send("Internal server error");
+          res.status(500).json({ jsonrpc: "2.0", error: failure, id: null });
         }
       }
     },

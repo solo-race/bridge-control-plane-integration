@@ -2,7 +2,8 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { GitService, isGitEvidenceError } from "../services/git-service.js";
 import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
 import { createErrorEnvelope } from "../runtime/result-envelope.js";
-import { audit } from "../runtime/telemetry.js";
+import { exceptionSummary } from "../runtime/diagnostics.js";
+import { audit, getRequestTelemetry, serviceEvent } from "../runtime/telemetry.js";
 import type { RuntimeContext } from "../runtime/context.js";
 import { toolContracts, type ToolName } from "./contracts.js";
 
@@ -26,6 +27,17 @@ export async function safeTool<TInput extends Record<string, unknown>>(
       run_id: args?.repo_id && typeof args.run_id === "string" ? args.run_id : undefined,
       warnings: [normalized.code]
     });
+    if (normalized.code === "INTERNAL_ERROR") {
+      const { exception, code, detail } = exceptionSummary(error);
+      const request_id = getRequestTelemetry()?.request_id;
+      serviceEvent("tool_exception", {
+        tool,
+        run_id: args?.repo_id && typeof args.run_id === "string" ? args.run_id : undefined
+      }, error);
+      return createErrorEnvelope(new RepoReaderError(normalized.code,
+        `${tool} failed (${code ?? exception}): ${detail}${request_id ? " [request " + request_id + "]" : ""}`,
+        { diagnostics: { tool, request_id, exception, error_code: code } }));
+    }
     return createErrorEnvelope(normalized);
   }
 }
@@ -66,7 +78,7 @@ function legacyDelegationMigrationError(tool: ToolName, input: unknown): RepoRea
   if (legacyFields.length === 0) return undefined;
   return new RepoReaderError(
     "VALIDATION_ERROR",
-    "Codex Task v2 creation fields are no longer accepted. Use prompt, authorization_scope and runner, or a structured Delegation v3 task. Historical v1/v2 runs remain reviewable.",
+    "Codex Task v2 creation fields are no longer accepted. Use repo_id, prompt and runner. Historical runs remain readable.",
     { diagnostics: { recovery_hint: `Remove legacy fields: ${legacyFields.join(", ")}` } }
   );
 }

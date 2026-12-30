@@ -12,8 +12,8 @@ local completion, and optional external-agent workflows.
 | Delegation | An explicit handoff to an external implementation agent operated separately by the user. | Some compatibility-stable tool names retain `codex`. |
 | Agent run | One execution of a delegated task by an external worker. | The task is the assignment; the run is its execution. |
 | Review | An evidence-based assessment of current files, Git state, validation, or an external result. | `repo_codex_review` is the compatibility-stable name for delegated-result review. |
-| Ship review | The local readiness check that combines review evidence and can authorize a next step. | `repo_ship_review` never pushes or deploys. |
-| Ship mode | The repository preset for reviewed local completion and explicit Git remote actions. | [Git sync](TOOL_SURFACE.md#sync-git) is separate from ship review. |
+| Run evidence | Stored execution, report, tests, and Git observations. | `repo_codex_review` does not grade the work. |
+| Ship mode | The repository preset for reviewed local completion and explicit Git remote actions. | [Git sync](TOOL_SURFACE.md#sync-git) is separate from local review. |
 | Stage and commit | The normal composite local Git action after a successful review. | Exposed as `repo_write_stage_commit`. |
 | Granular Git operations | Separate stage, unstage, restore, cleanup, and commit actions. | Used when the composite workflow cannot express the intended action. |
 | Patchset | A separately reviewable prepare, apply, and rollback file transaction. | A specialist alternative to direct writes. |

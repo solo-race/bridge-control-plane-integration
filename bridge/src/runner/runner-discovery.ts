@@ -1,9 +1,8 @@
-import { hostname } from "node:os";
 import { ZodError } from "zod";
-import { TERMINAL_RUNNER_STATUSES, type AgentRunnerName, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
+import { TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
-import { isRunnerLockActive, isRunnerLockLost, RunnerLockStore, type RunnerLockOwnership } from "../delegation/runner-lock-store.js";
+import { RunnerLockStore } from "../delegation/runner-lock-store.js";
 import { clockDate } from "../delegation/clock.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
@@ -13,11 +12,8 @@ import type { RootRegistry } from "../services/root-registry.js";
 const RUNNER_DISCOVERY_MAX_RUNS_PER_REPO = 50;
 
 const MAX_REPO_WARNINGS = 20;
-const MAX_STATUS_WARNINGS = 20;
 const WARNING_REPO_SCAN_FAILED = "RUNNER_REPO_SCAN_FAILED";
 const WARNING_RUN_SCAN_FAILED = "RUNNER_RUN_SCAN_FAILED";
-const WARNING_LEASE_RELEASE_FAILED = "RUNNER_LEASE_RELEASE_FAILED";
-const WARNING_UNSUPPORTED_RUNNER = "RUNNER_UNSUPPORTED_REQUESTED_RUNNER";
 
 export type DiscoveredRunKind = "queued" | "recoverable";
 
@@ -33,15 +29,11 @@ export type DiscoveredRun = {
 
 type DiscoverySkipReason =
   | "terminal"
-  | "manual"
   | "legacy_manifest"
-  | "unsupported_recovery"
   | "missing_binding"
   | "live_lease"
   | "malformed"
   | "unreadable";
-
-type DiscoveredBlock = { runId: string; requestedRunner: AgentRunnerName };
 
 type DiscoverySkip = { runId: string; reason: DiscoverySkipReason };
 
@@ -49,7 +41,6 @@ export type RepoDiscoveryOutcome = {
   repoId: string;
   root: string;
   candidates: DiscoveredRun[];
-  blocked: DiscoveredBlock[];
   skipped: DiscoverySkip[];
   /** Bounded repo-level diagnostics: codes only, never paths or artifact values. */
   warnings: string[];
@@ -66,15 +57,13 @@ type RunnerDiscoveryOptions = {
 type RunClassification =
   | { kind: "queued"; status: AgentRunnerStatus | undefined }
   | { kind: "recoverable"; status: AgentRunnerStatus }
-  | { kind: "unsupported_queued"; requestedRunner: AgentRunnerName }
   | { kind: "skip"; reason: DiscoverySkipReason };
 
 /**
  * Bounded, read-only discovery of eligible Delegation v3 work.
  *
  * Discovery is advisory: it selects queued work and recoverable work that still
- * has a durable binding, records unsupported queued runner requests as
- * `blocked_policy`, and never claims, submits, or mutates an eligible run. A
+ * has a durable binding, and never claims, submits, or mutates a run. A
  * malformed artifact degrades that run to a bounded skip, and a failing
  * repository cannot terminate the pass. Cursors are in-memory only, so a fresh
  * instance re-discovers everything from disk after a restart.
@@ -110,7 +99,6 @@ export class DelegationRunDiscovery {
       repoId,
       root: "",
       candidates: [],
-      blocked: [],
       skipped: [],
       warnings: []
     };
@@ -191,10 +179,6 @@ export class DelegationRunDiscovery {
       outcome.skipped.push({ runId, reason: classification.reason });
       return;
     }
-    if (classification.kind === "unsupported_queued") {
-      await this.recordBlockedPolicy(outcome, repoId, root, runId);
-      return;
-    }
     // An existing live lease belongs to another owner: skip without stealing,
     // without mutating, and let the owning process finish or go stale.
     if (await this.hasLiveLease(root, repoId, runId)) {
@@ -211,34 +195,15 @@ export class DelegationRunDiscovery {
     run: DelegationRunRecord,
     status: AgentRunnerStatus | undefined
   ): Promise<RunClassification> {
-    if (run.manifest.schema_version !== 3) {
+    if (run.manifest.schema_version !== 3 || run.manifest.historical) {
       return { kind: "skip", reason: "legacy_manifest" };
-    }
-    if (run.runner.mode !== "queued") {
-      return { kind: "skip", reason: "manual" };
     }
     if (status !== undefined && TERMINAL_RUNNER_STATUSES.has(status.status)) {
       return { kind: "skip", reason: "terminal" };
     }
 
-    // Delegation v3 queued manifests always carry a requested runner; a queued
-    // run without one is not a request this runner may act on or record.
-    const requestedRunner = run.runner.requested_runner;
-    if (requestedRunner === undefined) {
-      return { kind: "skip", reason: "malformed" };
-    }
-    const supported = requestedRunner === "codex_app_server" || requestedRunner === "pi_rpc";
-
-    if (status === undefined || status.status === "pending") {
-      return supported
-        ? { kind: "queued", status }
-        : { kind: "unsupported_queued", requestedRunner };
-    }
-    if (!supported) {
-      // An existing operation stays bound to the runner it asked for. Never
-      // reroute it or rewrite its status from a foreign runner.
-      return { kind: "skip", reason: "unsupported_recovery" };
-    }
+    const requestedRunner = run.manifest.task.runner.requested_runner;
+    if (status === undefined || status.status === "pending") return { kind: "queued", status };
     if (status.status === "claimed") {
       // A claim is pre-binding by design, so recovery needs no operation yet.
       return { kind: "recoverable", status };
@@ -258,81 +223,6 @@ export class DelegationRunDiscovery {
     return lock !== undefined && !store.isStale(lock);
   }
 
-  /**
-   * Record an unsupported queued runner request as `blocked_policy` under the
-   * same lease ordering as a claim: acquire, re-derive, then mutate. The run is
-   * never rerouted and never left owned by discovery.
-   */
-  private async recordBlockedPolicy(
-    outcome: RepoDiscoveryOutcome,
-    repoId: string,
-    root: string,
-    runId: string
-  ): Promise<void> {
-    const lockStore = new RunnerLockStore(root, { now: this.now });
-    // Lease identity mirrors `DelegationConsumer.ensureRecoveryLease`, so
-    // discovery and the consumer never fight over their own lease.
-    let lease: RunnerLockOwnership;
-    try {
-      lease = await lockStore.acquire({
-        repo_id: repoId,
-        run_id: runId,
-        owner_id: `gpt-repo-runner:${process.pid}:${hostname()}`.slice(0, 128)
-      });
-    } catch (error) {
-      if (isRunnerLockActive(error)) {
-        outcome.skipped.push({ runId, reason: "live_lease" });
-        return;
-      }
-      throw error;
-    }
-
-    try {
-      const store = new DelegationRunStore(root, { now: this.now });
-      const run = await store.readRun(runId);
-      const status = await store.readStatus(runId);
-      const current = await this.classify(repoId, root, run, status);
-
-      if (current.kind === "skip") {
-        outcome.skipped.push({ runId, reason: current.reason });
-        return;
-      }
-      if (current.kind !== "unsupported_queued") {
-        // The request changed while the lease was being acquired. Report the
-        // run by its current classification; the consumer re-derives
-        // eligibility again before it mutates anything.
-        outcome.candidates.push(discoveredRun(repoId, runId, root, run, current.kind, current.status));
-        return;
-      }
-
-      await store.writeStatus(buildBlockedPolicyStatus(repoId, runId, run, status, current.requestedRunner));
-      await store.appendEventIfAbsent({
-        repo_id: repoId,
-        run_id: runId,
-        event_type: "policy_blocked"
-      });
-      outcome.blocked.push({ runId, requestedRunner: current.requestedRunner });
-      pushWarning(outcome, `${WARNING_UNSUPPORTED_RUNNER}:${current.requestedRunner}`);
-    } finally {
-      await this.releaseLease(lockStore, lease, outcome);
-    }
-  }
-
-  private async releaseLease(
-    store: RunnerLockStore,
-    lease: RunnerLockOwnership,
-    outcome: RepoDiscoveryOutcome
-  ): Promise<void> {
-    try {
-      await store.release(lease);
-    } catch (error) {
-      // Ownership already moved on, so this run is no longer discovery's to
-      // unblock; anything else leaves a stale lease that expires on its own.
-      if (!isRunnerLockLost(error)) {
-        pushWarning(outcome, WARNING_LEASE_RELEASE_FAILED);
-      }
-    }
-  }
 }
 
 function discoveredRun(
@@ -350,49 +240,6 @@ function discoveredRun(
     kind,
     run,
     ...(status === undefined ? {} : { status })
-  };
-}
-
-type RunnerStatusWriteInput = Parameters<DelegationRunStore["writeStatus"]>[0];
-
-/** Bounded `blocked_policy` status, built the way the consumer's claim status is. */
-function buildBlockedPolicyStatus(
-  repoId: string,
-  runId: string,
-  run: DelegationRunRecord,
-  existingStatus: AgentRunnerStatus | undefined,
-  requestedRunner: AgentRunnerName
-): RunnerStatusWriteInput {
-  const warning = `${WARNING_UNSUPPORTED_RUNNER}:${requestedRunner}`;
-  // Bound the retained history but never drop the code this write exists for.
-  const retained = [...new Set(existingStatus?.warnings ?? [])]
-    .filter((candidate) => candidate !== warning)
-    .slice(0, MAX_STATUS_WARNINGS - 1);
-
-  return {
-    schema_version: 2,
-    manifest_version: 3,
-    review_requirement: run.manifest.schema_version === 3
-      ? run.manifest.review_requirement
-      : "technical_only",
-    repo_id: repoId,
-    run_id: runId,
-    runner: requestedRunner,
-    status: "blocked_policy",
-    revision: existingStatus === undefined ? 1 : existingStatus.revision + 1,
-    started_at: null,
-    completed_at: null,
-    prompt_path: run.prompt_path,
-    result_json_path: run.result_json_path,
-    result_found: false,
-    head_before: null,
-    head_after: null,
-    worktree_fingerprint_before: null,
-    worktree_fingerprint_after: null,
-    changed_paths: [],
-    validation: { status: "missing", profile: null, artifact_path: null },
-    commit: { attempted: false, allowed: false, status: "skipped", commit_sha: null },
-    warnings: [...retained, warning]
   };
 }
 

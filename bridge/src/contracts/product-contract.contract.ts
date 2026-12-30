@@ -21,8 +21,6 @@ const ProductEntityIdSchema = z.string()
   .max(MAX_ID_LENGTH)
   .regex(/^[a-z0-9][a-z0-9-]*$/, "IDs must use lowercase letters, digits, and hyphens.");
 
-const ProductTaskKindSchema = z.enum(["product_slice", "product_correction"]);
-
 export const ProductCanonicalDocumentPathSchema = z.string()
   .min(1)
   .max(MAX_PATH_LENGTH)
@@ -64,16 +62,6 @@ export const ProductJobSchema = z.object({
 const ProductPrinciplesSchema = z.array(BoundedTextSchema(MAX_SHORT_TEXT)).min(1).max(MAX_PRINCIPLES);
 const CanonicalDocumentsSchema = z.array(ProductCanonicalDocumentPathSchema).min(1).max(MAX_CANONICAL_DOCS);
 
-export const ProductGovernanceSchema = z.object({
-  mode: z.enum(["advisory", "enforce"]),
-  product_review_required_for: z.array(ProductTaskKindSchema).max(2),
-  checkpoint_every_root_runs: z.number().int().min(1).max(100)
-}).strict().superRefine((value, context) => {
-  if (hasDuplicates(value.product_review_required_for)) {
-    context.addIssue({ code: "custom", path: ["product_review_required_for"], message: "Duplicate values are not allowed." });
-  }
-});
-
 export const ProductContractSchema = z.object({
   schema_version: z.literal(1),
   product: ProductDescriptorSchema,
@@ -82,8 +70,7 @@ export const ProductContractSchema = z.object({
   must_reduce: ProductPrinciplesSchema,
   must_not_become: ProductPrinciplesSchema,
   experience_principles: ProductPrinciplesSchema,
-  canonical_docs: CanonicalDocumentsSchema,
-  governance: ProductGovernanceSchema
+  canonical_docs: CanonicalDocumentsSchema
 }).strict().superRefine((value, context) => {
   const duplicateFields: Array<[string, readonly string[]]> = [
     ["primary_users", value.primary_users.map(({ id }) => id)],
@@ -107,8 +94,7 @@ export const ProductContractDiagnosticCodeSchema = z.enum([
   "PRODUCT_CONTRACT_UNSAFE",
   "PRODUCT_CONTRACT_UNSUPPORTED",
   "PRODUCT_CONTRACT_SECRET_BLOCKED",
-  "PRODUCT_CONTRACT_CANONICAL_DOC_INVALID",
-  "PRODUCT_CONTRACT_SELECTION_INVALID"
+  "PRODUCT_CONTRACT_CANONICAL_DOC_INVALID"
 ]);
 
 export const ProductContractDiagnosticSchema = z.object({
@@ -152,40 +138,10 @@ export const ProductContractLoadResultSchema = z.discriminatedUnion("status", [
   ProductContractInvalidSchema
 ]);
 
-export const ProductContextSelectionInputSchema = z.object({
-  primary_user_id: ProductEntityIdSchema,
-  job_ids: z.array(ProductEntityIdSchema).min(1).max(MAX_JOBS)
-}).strict().superRefine((value, context) => {
-  if (hasDuplicates(value.job_ids)) {
-    context.addIssue({ code: "custom", path: ["job_ids"], message: "Duplicate values are not allowed." });
-  }
-});
-
-export const ProductContextSnapshotSchema = z.object({
-  schema_version: z.literal(1),
-  product: ProductDescriptorSchema,
-  primary_user: ProductUserSchema,
-  jobs_to_be_done: z.array(ProductJobSchema).min(1).max(MAX_JOBS),
-  must_reduce: ProductPrinciplesSchema,
-  must_not_become: ProductPrinciplesSchema,
-  experience_principles: ProductPrinciplesSchema,
-  canonical_docs: CanonicalDocumentsSchema,
-  governance: ProductGovernanceSchema
-}).strict();
-
-export const ProductContextSelectionResultSchema = z.object({
-  source_path: ProductCanonicalDocumentPathSchema,
-  contract_sha256: z.string().regex(/^[a-f0-9]{64}$/),
-  snapshot_sha256: z.string().regex(/^[a-f0-9]{64}$/),
-  snapshot: ProductContextSnapshotSchema
-}).strict();
-
 export type ProductContract = z.infer<typeof ProductContractSchema>;
 export type ProductContractConfigured = z.infer<typeof ProductContractConfiguredSchema>;
 export type ProductContractLoadResult = z.infer<typeof ProductContractLoadResultSchema>;
 export type ProductContractDiagnosticCode = z.infer<typeof ProductContractDiagnosticCodeSchema>;
-export type ProductContextSelectionInput = z.infer<typeof ProductContextSelectionInputSchema>;
-export type ProductContextSelectionResult = z.infer<typeof ProductContextSelectionResultSchema>;
 
 function hasDuplicates(values: readonly string[]): boolean {
   return new Set(values).size !== values.length;

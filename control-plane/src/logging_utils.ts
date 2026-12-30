@@ -44,6 +44,7 @@ export class SafeRotatingFileHandler {
 }
 
 let handler: SafeRotatingFileHandler | undefined;
+let workerJournal = false;
 
 export function get_logger(name: string) {
   const logger = name ? "codex_control_plane_mcp." + name : "codex_control_plane_mcp";
@@ -58,7 +59,33 @@ export function get_logger(name: string) {
   };
 }
 
-export function configure_logging(base_dir = process.cwd()): string {
+// Only the standalone worker opts in to journald. Never tee general server
+// logs, argv, request frames, prompts, or child streams into the journal.
+export function worker_event(event: string, fields: Record<string, string | number | null | undefined> = {}, error?: unknown): void {
+  try {
+    const errorCode = error instanceof Error && "code" in error ? String(error.code) : undefined;
+    const code = errorCode && /^[A-Za-z_0-9-]{1,64}$/.test(errorCode) ? errorCode : undefined;
+    const detail = error instanceof Error && !code?.startsWith("ERR_PARSE_ARGS")
+      ? error.message.split(/[\r\n]/, 1)[0]
+        .replace(/(?:cookie|authorization|secret|token|password|api[_-]?key|prompt|arguments|private[_-]?key)(?:\\?["'])?\s*[:=].*/i, "[redacted]")
+        .replace(/\b(?:Basic|Bearer)\s+\S+|\b\w+:\/\/\S+|(?<!\w)(?:[A-Za-z]:[\\/]|\\\\|\/).*/gi, "[redacted]")
+      : undefined;
+    const line = JSON.stringify({
+      event: "worker_" + event, ...fields,
+      exception: error instanceof Error ? error.name : undefined,
+      code, detail: detail && redact_text(detail, { embedded_keys: true, max_chars: 512 }),
+    });
+    const logger = get_logger("worker");
+    if (error !== undefined) logger.error("%s", line);
+    else logger.info("%s", line);
+    if (workerJournal || event === "startup_failed" || event === "failed") console.error(line);
+  } catch {
+    // A diagnostic failure cannot change the RPC result.
+  }
+}
+
+export function configure_logging(base_dir = process.cwd(), { worker = false } = {}): string {
+  workerJournal = worker && process.platform === "linux" && !!process.env.JOURNAL_STREAM;
   const path = process.env.CODEX_CONTROL_PLANE_MCP_LOG || join(base_dir, "logs", "server.log");
   try {
     mkdirSync(dirname(path), { recursive: true });

@@ -27,7 +27,7 @@ path.
   a stdio transport; it starts no HTTP listener, session manager, or tunnel path.
 - `src/tools/stdio-tool-profile.ts` is a filtered view of the canonical registry
   for stdio consumers, selected by existing `tier` metadata and an optional
-  four-tool delegation allowlist. It is not a second registry or manifest.
+  five-tool delegation allowlist. It is not a second registry or manifest.
 - `src/instructions.ts` contains the server-wide MCP instructions for cross-tool
   workflows and the compact stdio cross-tool invariants.
 - `src/register.ts` creates the MCP server and registers the tool set an adapter
@@ -36,7 +36,7 @@ path.
 - `src/tools/contracts.ts` is the single tool-name to contract map; `ToolName` is derived from its keys.
 - `src/tools/tool-definition.ts` defines internal package, tier, capability, contract, annotation, and handler metadata.
 - `src/tools/packages/*` owns each tool definition exactly once in one of six internal packages.
-- `src/tools/registry.ts` validates package completeness and duplicates, then composes the canonical 57-tool order.
+- `src/tools/registry.ts` validates package completeness and duplicates, then composes the canonical 54-tool order.
 - `src/tools/define-tool.ts` converts registry contract objects to MCP SDK schemas and registers metadata.
 - `src/tools/handlers/*` contains package-scoped thin adapters from tool input to services.
 - `src/tools/handler-support.ts` centralizes input parsing, error envelopes, legacy delegation migration guidance, and HEAD guards shared by handlers.
@@ -71,8 +71,8 @@ result envelopes.
 
 Contracts define schemas. `toolContracts` assigns exactly one input and output contract to each tool and supplies the derived `ToolName` type. Package modules assign title, annotation, package, tier, optional capability requirements, and handler exactly once. The central registry rejects duplicate or missing definitions and restores the canonical public order before registration. `define-tool` is the only layer that turns Zod objects into MCP SDK `inputSchema` and `outputSchema` shapes. Package handlers resolve approved repos and call services.
 
-The HTTP runtime registers the complete 57-tool surface. The native stdio
-adapter registers the 31-tool default tier of that same registry, plus four
+The HTTP runtime registers the complete 54-tool surface. The native stdio
+adapter registers the 31-tool default tier of that same registry, plus five
 tools only with [`--enable-delegation`](SETUP.md#local-pi-review-from-spinecodex).
 Other specialist tools remain available through HTTP and `gpt-repo-local`. The
 registry keeps each definition unique, preserves a stable public order, and
@@ -118,9 +118,10 @@ invokes these actions automatically.
 
 Git recovery is separate from write tools. `repo_write_file` and `repo_write_changes` write files only. `repo_write_recover` is the reviewed composite recovery helper: after `expected_head_sha` verification it can unstage explicit paths, restore explicit tracked worktree paths, and clean explicit generated artifacts through cleanup policy in one approved call. `repo_git_restore_paths` remains the granular worktree-only restore tool with fixed `git restore -- <paths>` arguments; it does not unstage, stage, commit, reset, checkout, clean, stash, restore the whole repo, or run shell commands.
 
-`repo_git_review` remains read-only, but it is the workflow hub after write operations. It classifies changed paths and returns ready-to-run payloads for composite `repo_write_stage_commit` and `repo_write_recover` workflows, plus granular explicit worktree restore, cleanup-eligible generated untracked paths, unstage, stage, and commit operations without executing any of them. Safe untracked source, test, and documentation files can enter the same stage-and-commit happy path as tracked edits, while secret candidates, generated/cache/dependency paths, local ChatGPT/Codex artifacts, deleted paths, and renamed paths stay excluded. When staged paths exist, it adds guidance that granular restore is worktree-only while `repo_write_recover` can explicitly unstage and restore the same reviewed path in one approved call.
-
-The preferred high-level mutation flow is `repo_git_review` followed by the review-provided `repo_write_stage_commit` or `repo_write_recover` payload through the host approval UI. Granular tools remain available for specific requested operations, staged-only commits, troubleshooting, or cases where composite payloads are absent.
+`repo_git_review` reports current paths, diffs and validation evidence. Only
+`mode: "commit_plan"` requests commit payloads. Review never selects recovery
+targets or scores a run. Mutations require explicit paths, repository policy
+and current-state checks.
 
 ## Canonical Development Workflow
 
@@ -137,7 +138,7 @@ repo_write_file / repo_write_changes
         |
 repo_validate
         |
-repo_ship_review or repo_git_review
+repo_git_review
         |
 repo_write_stage_commit or repo_write_recover
 ```
@@ -149,44 +150,23 @@ Authority remains separated:
 - `repo_change_plan` analyzes how to implement an explicit caller-supplied goal.
 - `repo_task_inventory` discovers backlog markers only when explicitly requested.
 - `repo_decision_memory` supplies supporting historical evidence only.
-- `repo_git_review` and `repo_ship_review` own current-state and readiness decisions; no planning router sits between them and ChatGPT.
+- `repo_git_review` reports the current checkout, not historical execution.
 
 Patchsets, delegation, standalone semantic review, failure diagnosis, code indexing, and granular Git operations remain specialist workflows. They are not inserted into the normal path unless the request requires their distinct capability.
 
 ## Queued Delegation Runtime Boundary
 
-Delegation v3 artifacts remain the repository-owned source of truth for task identity, authorization, acceptance criteria, lineage, and review evidence. Queued execution does not move implementation-agent process control into the public MCP server. An optional local runner process consumes eligible queued runs and communicates with the [Codex control plane](../../control-plane/README.md) over MCP stdio through a narrow adapter. The control plane owns Codex operation, thread, turn, queue-slot, and app-server runtime state.
+Bridge writes the request and a bound baseline only after checking the
+repository write policy. The local runner rechecks this handoff before
+submission over MCP stdio to the [control plane](../../control-plane/README.md).
+It does not manage the worker process through public MCP handlers.
 
-The integration is intentionally asymmetric: GPT Repo MCP defines what work is authorized and later verifies repository evidence, while the external runtime decides only how to execute the authorized Codex turn. Runtime status is normalized back into bounded Delegation lifecycle artifacts. New queued runs capture action and Git evidence programmatically. The runner generates `RESULT.json` for existing review readers; a model-authored file cannot replace the receipt. Execution, observed tests, user acceptance and commit permission are [separate outcomes](DELEGATION_ARTIFACTS.md#observations-and-outcomes). The two modules share Git history but build and run independently.
-
-## Multi-Run Integration Review
-
-Modern Delegation v3 runs capture content fingerprints for paths already dirty at baseline. `repo_codex_review` scopes diff loading and state binding to the run's claimed and deterministically attributed paths. Unrelated work outside that pathset does not stale the run; HEAD drift or any content change inside it does. Older v3 artifacts without path states retain the conservative whole-worktree binding.
-
-`repo_write_integration_review` is a separate specialist authority boundary for an owner-selected set of currently attested runs. `IntegrationReviewService` requires exact coverage of the current project changes, current full validation, product verdicts, complete semantic evidence, path safety, and all applicable gates. It writes a hash-bound `.chatgpt/integration-reviews/**` artifact containing the exact HEAD, run review hashes, pathset, content fingerprint, validation hash, and commit message.
-
-The existing `repo_write_stage_commit` consumes either explicit paths for the normal flow or an opaque integration pathset id. The token path is resolved server-side and rechecked before and after staging; clients cannot add paths or change the reviewed message. See the stable [Delegation Artifact Protocol](DELEGATION_ARTIFACTS.md).
-
-## Delegation Drift Evidence
-
-`DelegationDriftService` is an internal read-only analysis service, not a public planning tool. It scans at most the latest 250 validated Delegation v3 runs and reads only strict `run.json`, strict `RESULT.json`, and hash-valid `review.json` artifacts through existing safe run-artifact boundaries.
-
-The service is projected in two bounded places:
-
-- `repo_agent_runs` list mode returns the complete aggregate `drift_summary`;
-- `repo_project_brief.product_brief` returns only `delegation_checkpoint`.
-
-`DelegationV3TaskService` may add drift signal codes to the task's normal
-`delegation_audit` warnings. These signals are advisory: they never block task
-creation, choose priorities, alter authorization, replace work-session
-direction, or create next-tool payloads. A passed product review already
-provides checkpoint evidence, so no separate checkpoint file, write tool,
-database, or dashboard is required.
-
-A dedicated workflow-drift regression suite protects the intentional 57-tool
-surface, canonical documentation, and the authority separation between work
-sessions, explicit-goal planning, run evidence, integration approval, and
-Git/ship review.
+Only the bound Plane terminal establishes the operation outcome. The runner
+stores bounded, redacted action, test, Git and artifact evidence at settlement.
+`repo_agent_runs` shows lifecycle and liveness; `repo_codex_review` reads
+the saved evidence without inspecting today's worktree. A later commit or
+edit to the same file cannot change the record. See the
+[Delegation Artifact Protocol](DELEGATION_ARTIFACTS.md).
 
 ## Adding a Tool
 

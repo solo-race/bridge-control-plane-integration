@@ -1,10 +1,12 @@
 import { TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
+import { CANCEL_UNRESOLVED_WARNING, type CancelIntentRecord } from "../delegation/cancel-intent-store.js";
 import { DelegationRunStore } from "../delegation/run-store.js";
 import { reanchorAttemptRuntime } from "../delegation/runtime-accounting.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { publicAgentRunObservation } from "../services/agent-run-observation.js";
 import type { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
-import { terminalEvidence } from "./git-evidence-finalizer.js";
+import { planeTerminalOutcome } from "./control-plane-contracts.js";
+import { terminalEvidence } from "./observed-execution.js";
 import type { ConsumerSession } from "./delegation-session.js";
 import type {
   ClaimedDelegationRun,
@@ -17,11 +19,10 @@ import {
   TERMINAL_OPERATION_STATUSES,
   withSubmittedObservation,
   buildObservedLifecycleStatus,
-  controlPlaneStateSummary,
-  lifecycleEventIndex
+  controlPlaneStateSummary
 } from "./delegation-observation.js";
 import { projectWaitingForUserInput } from "./delegation-interactions.js";
-import { STOP_INTENT_STATUS, loadStopIntent } from "./delegation-recovery.js";
+import { STOP_INTENT_STATUS, guidanceWarning, loadStopIntent } from "./delegation-recovery.js";
 
 type MappedObservation = {
   observed: SubmittedDelegationRun;
@@ -51,9 +52,12 @@ export async function observeAndMapSubmitted(
   consumer: ConsumerSession,
   input: DelegationRunSelectionInput
 ): Promise<SubmittedDelegationRun> {
-  return withSubmittedObservation(consumer, input, "cache_status", async (observed, adapter) =>
-    (await mapObservedOperation(consumer, observed, adapter)).observed
-  );
+  return withSubmittedObservation(consumer, input, "cache_status", async (observed, adapter) => {
+    const mapped = await mapObservedOperation(consumer, observed, adapter);
+    return mapped.stopReason === undefined
+      ? mapped.observed
+      : { ...mapped.observed, recoveryStopReason: mapped.stopReason };
+  });
 }
 
 export async function mapObservedOperation(
@@ -64,12 +68,10 @@ export async function mapObservedOperation(
   // Polling, a one-shot observation and answer recovery all converge here.
   // Snapshot the active charge before a lifecycle transition freezes it.
   const { status, reconciliationState } = observed.operation;
-  if (status !== "completed" || !consumer.bindingFor(observed).completionRecorded) {
-    const terminalAt = TERMINAL_OPERATION_STATUSES.has(status) && reconciliationState?.trustedTerminal
-      ? reconciliationState.terminalEventAt
-      : undefined;
-    await consumer.accrueRuntimeCharge(observed, observed.status, terminalAt);
-  }
+  const terminalAt = TERMINAL_OPERATION_STATUSES.has(status) && reconciliationState?.trustedTerminal
+    ? reconciliationState.terminalEventAt
+    : undefined;
+  await consumer.accrueRuntimeCharge(observed, observed.status, terminalAt);
   switch (status) {
     case "queued":
     case "starting_app_server":
@@ -100,84 +102,36 @@ export async function mapObservedOperation(
       const mapped = await projectWaitingForUserInput(consumer, observed, adapter);
       return { observed: mapped, stopReason: "awaiting_input" };
     }
-    case "failed":
-    case "aborted":
-    case "orphaned":
-    case "unknown_after_app_server_exit":
-      {
-        const mapped = await mapObservedLifecycle(consumer, observed, "failed");
-        return { observed: mapped, stopReason: "failed" };
-      }
-    case "interrupted": {
-      // The upstream turn was interrupted, so the recorded stop reason decides
-      // which terminal the run records. With no intent this stays the
-      // historical cancellation mapping.
+    default: {
+      if (!TERMINAL_OPERATION_STATUSES.has(status)) throw controlPlaneOperationStatusInvalid();
       const intent = await loadStopIntent(consumer, observed.repoId, observed.runId);
-      const statusValue = intent === undefined ? "canceled" : STOP_INTENT_STATUS[intent.reason];
-      const mapped = await mapObservedLifecycle(consumer, observed, statusValue);
-      return { observed: mapped, stopReason: "canceled" };
+      const outcome = terminalOutcome(observed, intent);
+      const evidence = await terminalEvidence(observed, outcome, () => consumer.refreshOwnedLease(observed));
+      const guidance = guidanceWarning(observed.operation.nextRecommendedAction);
+      if (guidance) evidence.warnings.push(guidance);
+      if (intent?.state === "unresolved") evidence.warnings.push(CANCEL_UNRESOLVED_WARNING);
+      if (observed.warnings) evidence.warnings.push(...observed.warnings);
+      const written = await applyLifecycleStatus(
+        consumer, { ...observed, summary: controlPlaneStateSummary(observed.operation) }, outcome, evidence
+      );
+      return {
+        observed: { ...observed, status: written },
+        stopReason: outcome === "completed" ? "completed_observed" : outcome
+      };
     }
-    case "cancelled":
-    case "canceled":
-      {
-        const mapped = await mapObservedLifecycle(consumer, observed, "canceled");
-        return { observed: mapped, stopReason: "canceled" };
-      }
-    case "completed": {
-      const recoveringWaiting = observed.status.status === "awaiting_input";
-      const reconciled = recoveringWaiting
-        ? await mapAwaitingInputToRunning(consumer, observed)
-        : observed;
-      const binding = consumer.bindingFor(reconciled);
-      if (binding.completionRecorded) {
-        return { observed: reconciled, stopReason: "completed_observed" };
-      }
-      const timestamp = new Date().toISOString();
-      const store = new DelegationRunStore(reconciled.root);
-      const events = await store.readEvents(reconciled.runId, reconciled.repoId);
-      const summary = controlPlaneStateSummary(reconciled.operation);
-      if (lifecycleEventIndex(events, "adapter_event", summary) === -1) {
-        if (recoveringWaiting) await consumer.refreshOwnedLease(reconciled);
-        await store.appendEvent({
-          repo_id: reconciled.repoId,
-          run_id: reconciled.runId,
-          event_type: "adapter_event",
-          timestamp,
-          summary
-        });
-      }
-      binding.completionRecorded = true;
-      return { observed: reconciled, stopReason: "completed_observed" };
-    }
-    default:
-      throw controlPlaneOperationStatusInvalid();
   }
 }
 
-async function mapObservedLifecycle(
-  consumer: ConsumerSession,
-  observed: SubmittedDelegationRun,
-  statusValue: TerminalTransition
-): Promise<SubmittedDelegationRun> {
-  const evidence = observed.run.manifest.result_mode || observed.operation.runner === "pi_rpc"
-    ? await terminalEvidence(observed)
-    : undefined;
-  if (evidence !== undefined) await consumer.refreshOwnedLease(observed);
-  const status = await applyLifecycleStatus(
-    consumer,
-    { ...observed, summary: controlPlaneStateSummary(observed.operation) },
-    statusValue,
-    evidence
-  );
-  return status === observed.status ? observed : { ...observed, status };
+// Only the bound status response establishes a turn outcome. Process exit,
+// an interrupt acknowledgement, tests and repository changes never do.
+function terminalOutcome(observed: SubmittedDelegationRun, intent?: CancelIntentRecord): TerminalTransition {
+  const { operation } = observed;
+  const interruption = intent && (intent.operation_id === null || intent.operation_id === operation.operationId)
+    ? STOP_INTENT_STATUS[intent.reason] : "interrupted";
+  return planeTerminalOutcome(operation.status, operation.reconciliationState?.trustedTerminal, interruption);
 }
 
-/**
- * The failure and stop transition writer: one status write at `revision + 1`
- * with its terminal timestamp, exactly one event, and a lease refresh on both
- * sides of the write when the run was parked. A terminal status is never
- * reopened and never earns a second event.
- */
+/** One lease-protected status write and event for every terminal transition. */
 export async function applyLifecycleStatus(
   consumer: ConsumerSession,
   subject: LifecycleSubject,
@@ -186,15 +140,19 @@ export async function applyLifecycleStatus(
 ): Promise<AgentRunnerStatus> {
   const store = new DelegationRunStore(subject.root);
   if (TERMINAL_RUNNER_STATUSES.has(subject.status.status)) return subject.status;
+  await consumer.refreshOwnedLease(subject);
+  const { existingStatus } = await consumer.readSelectedStatus(subject, false);
+  if (!existingStatus || existingStatus.revision !== subject.status.revision || existingStatus.status !== subject.status.status) {
+    throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "Runner status changed during terminal observation.");
+  }
   const timestamp = new Date().toISOString();
-  if (subject.status.status === "awaiting_input") await consumer.refreshOwnedLease(subject);
   const lifecycle = buildObservedLifecycleStatus(subject.status, statusValue, timestamp);
   const status = await store.writeStatus(evidence === undefined ? lifecycle : {
     ...lifecycle,
     ...evidence.fields,
     warnings: [...new Set([...lifecycle.warnings, ...evidence.warnings])]
   });
-  if (subject.status.status === "awaiting_input") await consumer.refreshOwnedLease(subject);
+  await consumer.refreshOwnedLease(subject);
   await store.appendEventIfAbsent({
     repo_id: subject.repoId,
     run_id: subject.runId,
@@ -214,11 +172,9 @@ export async function mapAwaitingInputToRunning(
   // A delivered answer and a stored "running" row are not proof of a resume.
   // Keep pre-observation v1 lifecycle compatibility, but never promote a
   // recovery-pending or stale observation, or start charging for parked time.
-  if (external !== "completed") {
-    const snapshot = publicAgentRunObservation(external, { executionObservation }, consumer.now());
-    if (phase === "recovery_pending" || (executionObservation !== undefined && snapshot.executionObservation?.state !== "current")) {
-      return observed;
-    }
+  const snapshot = publicAgentRunObservation(external, { executionObservation }, consumer.now());
+  if (phase === "recovery_pending" || (executionObservation !== undefined && snapshot.executionObservation?.state !== "current")) {
+    return observed;
   }
   const timestamp = new Date().toISOString();
   await consumer.refreshOwnedLease(observed);
@@ -236,15 +192,13 @@ export async function mapAwaitingInputToRunning(
     buildObservedLifecycleStatus(observed.status, "running", timestamp)
   );
   const mapped = { ...observed, status };
-  if (external !== "completed") {
-    await consumer.refreshOwnedLease(mapped);
-    await store.appendEventIfAbsent({
-      repo_id: observed.repoId,
-      run_id: observed.runId,
-      event_type: "thread_resumed",
-      timestamp,
-      summary: controlPlaneStateSummary(observed.operation)
-    });
-  }
+  await consumer.refreshOwnedLease(mapped);
+  await store.appendEventIfAbsent({
+    repo_id: observed.repoId,
+    run_id: observed.runId,
+    event_type: "thread_resumed",
+    timestamp,
+    summary: controlPlaneStateSummary(observed.operation)
+  });
   return mapped;
 }

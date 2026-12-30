@@ -8,7 +8,6 @@ import {
   MAX_BLOCKED_ADMISSION_RUNS
 } from "../delegation/artifact-contracts.js";
 import { RepoInputSchema } from "./repo.contract.js";
-import { DelegationDriftSummarySchema } from "./delegation-drift.contract.js";
 import { ControlPlaneOperationStatusValueSchema } from "../runner/control-plane-contracts.js";
 import { CancelIntentReasonSchema, CancelIntentStateSchema } from "../delegation/cancel-intent-store.js";
 import { AgentRunFailureSchema } from "../delegation/failure-store.js";
@@ -25,6 +24,8 @@ export const AgentRunEffectiveStatusSchema = z.enum([
   "blocked_policy",
   "blocked_verification",
   "timed_out",
+  "interrupted",
+  "unknown",
   "canceled",
   "committed"
 ]);
@@ -34,7 +35,7 @@ const CursorSchema = z.string().min(1).max(2_048);
 export const AgentRunsInputSchema = RepoInputSchema.extend({
   run_id: AgentRunnerRunIdSchema.optional()
     .describe("Optional exact run id. Omit for a newest-first paginated list."),
-  statuses: z.array(AgentRunEffectiveStatusSchema).min(1).max(12).optional()
+  statuses: z.array(AgentRunEffectiveStatusSchema).min(1).max(AgentRunEffectiveStatusSchema.options.length).optional()
     .describe("List-only effective lifecycle status filters."),
   page_size: z.number().int().min(1).max(50).optional()
     .describe("List-only page size, capped at 50."),
@@ -120,7 +121,7 @@ export const AgentRunSummarySchema = z.object({
   runner: AgentRunnerMetadataSchema,
   effective_status: AgentRunEffectiveStatusSchema.describe("Local lifecycle; running is not a liveness signal. See control_plane.activity."),
   control_plane_status: ControlPlaneOperationStatusValueSchema.optional()
-    .describe("Last recorded Control Plane operation status, separate from the local lifecycle and verification verdict."),
+    .describe("Last recorded Control Plane operation status, separate from the local lifecycle."),
   control_plane: AgentRunControlPlaneSchema.optional(),
   last_failure: AgentRunFailureSchema.nullable().describe(
     "Most recent control-plane call failure, retained after recovery. Null if none recorded. Retry count excludes the initial attempt."
@@ -177,8 +178,6 @@ export const AgentRunsResultSchema = z.object({
   mode: z.enum(["list", "detail"]),
   runs: z.array(AgentRunSummarySchema).optional(),
   run: AgentRunDetailSchema.optional(),
-  drift_summary: DelegationDriftSummarySchema.optional()
-    .describe("Repository-wide bounded Delegation v3 drift evidence returned only in list mode; advisory and independent of pagination/status filters."),
   matched_count: z.number().int().nonnegative(),
   returned_count: z.number().int().nonnegative(),
   truncated: z.boolean(),
@@ -187,10 +186,6 @@ export const AgentRunsResultSchema = z.object({
   next_cursor: z.string().optional(),
   next_tool_payloads: z.object({
     repo_codex_review: CodexReviewToolPayloadSchema.optional(),
-    repo_ship_review: z.object({
-      repo_id: z.string().min(1),
-      paths: z.array(z.string()).max(100)
-    }).strict().optional(),
     repo_write_agent_reply: z.object({
       repo_id: z.string().min(1),
       run_id: AgentRunnerRunIdSchema,

@@ -35,6 +35,9 @@ export async function createGitRemoteFixture(sandbox: string) {
   const base = await commitFile(peer, "base");
   await git(sandbox, "clone", "--bare", "--no-hardlinks", peer, remote);
   await git(sandbox, "clone", "--no-hardlinks", remote, root);
+  // Keep pushes to the temporary bare repo independent of hard-link support,
+  // just like the clones above. Git otherwise links quarantined objects.
+  await git(remote, "config", "core.createObject", "rename");
   // Both the fixture's Git commands and the service must see the same checkout
   // bytes, even when Git for Windows enables core.autocrlf in its system config.
   await writeFile(join(root, ".git", "info", "attributes"), "* text eol=lf\n");

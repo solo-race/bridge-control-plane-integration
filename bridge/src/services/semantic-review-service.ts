@@ -55,7 +55,6 @@ export class SemanticReviewService {
       .sort(compareFindings);
     const allFindingCount = findings.length;
     findings = findings.slice(0, maxFindings);
-    const blockingIds = findings.filter((finding) => finding.blocks_ship).map((finding) => finding.id);
     const validationStatus = validationEvidence.validation.status ?? (validationEvidence.invalid ? "invalid" : "missing");
     const warnings = [...validationEvidence.warnings];
     if (unstaged.truncated || staged.truncated) warnings.push("SEMANTIC_DIFF_TRUNCATED");
@@ -63,7 +62,6 @@ export class SemanticReviewService {
     if (allFindingCount > findings.length) warnings.push("SEMANTIC_FINDING_LIMIT_REACHED");
     if (status.files.some((file) => file.index === "?" && (!scope || scope.has(file.path)))) warnings.push("SEMANTIC_UNTRACKED_CONTENT_NOT_REVIEWED");
     if (findings.some((finding) => finding.confidence !== "high")) warnings.push("SEMANTIC_HEURISTIC_FINDINGS_PRESENT");
-    const reviewRequired = blockingIds.length > 0 || validationStatus === "failed" || validationStatus === "invalid";
 
     return {
       ok: true,
@@ -74,14 +72,9 @@ export class SemanticReviewService {
         total: findings.length,
         high: findings.filter((finding) => finding.priority === "high").length,
         medium: findings.filter((finding) => finding.priority === "medium").length,
-        low: findings.filter((finding) => finding.priority === "low").length,
-        blocking: blockingIds.length
+        low: findings.filter((finding) => finding.priority === "low").length
       },
-      ship_readiness: {
-        status: reviewRequired ? "review_required" : "ready",
-        blocking_finding_ids: blockingIds,
-        validation_status: validationStatus
-      },
+      validation_status: validationStatus,
       next_tool_payloads: {
         repo_git_review: { repo_id: input.repo_id, ...(scopedPaths ? { paths: scopedPaths } : {}) },
         ...(symbolPaths.length > 0 ? { repo_symbol_context: { repo_id: input.repo_id, paths: symbolPaths, direction: "both" as const, depth: 1 } } : {}),
@@ -116,8 +109,7 @@ function testGapFindings(
       evidence: ["The diff changes non-comment source lines.", "No symbol-affine test path is changed in the current worktree."],
       affected_symbols: [],
       related_paths: relatedTests,
-      recommended_check: relatedTests.length > 0 ? `Review or run the nearest affected tests: ${relatedTests.slice(0, 5).join(", ")}.` : "Add or identify a focused regression test for the changed behavior.",
-      blocks_ship: false
+      recommended_check: relatedTests.length > 0 ? `Review or run the nearest affected tests: ${relatedTests.slice(0, 5).join(", ")}.` : "Add or identify a focused regression test for the changed behavior."
     });
   }
   return findings;

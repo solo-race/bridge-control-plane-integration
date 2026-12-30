@@ -11,8 +11,10 @@ export const ServiceLogsInputSchema = z.object({
   since: Boundary.optional().describe("Inclusive ISO 8601 start with zone. Omit to tail recent matching lines."),
   until: Boundary.optional().describe("Inclusive ISO 8601 end with zone. Both boundaries use millisecond precision."),
   run_id: AgentRunnerRunIdSchema.optional().describe("Match an exact Delegation run ID in the message."),
+  operation_id: z.string().max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/).optional()
+    .describe("Match a complete Plane operation ID. If supplied with run_id, both must match."),
   limit: z.int().min(1).max(MAX_LINES).optional().describe("Maximum matching lines per page (default 50, max 100)."),
-  cursor: Cursor.optional().describe("Pass next_cursor with the same service, run ID and time filters to continue or poll.")
+  cursor: Cursor.optional().describe("Pass next_cursor with the same service, IDs and time filters to continue or poll.")
 }).strict().refine(input => !input.since || !input.until || Date.parse(input.since) <= Date.parse(input.until), {
   message: "since must not be later than until.", path: ["until"]
 });

@@ -11,10 +11,8 @@ import { createMcpServer } from "../src/register.js";
 import { matchesPlaneCwd } from "../src/runner/control-plane-cwd.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { RootRegistry } from "../src/services/root-registry.js";
-import type { WritePolicyConfig } from "../src/services/write-policy.js";
 import { steerCodexTurnHandler, writeCodexTaskHandler } from "../src/tools/handlers/delegation.js";
 import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
-import { technicalTaskInput } from "./fixtures/delegation-v3-fixtures.js";
 import { createFakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
 
 const repoId = "fixture";
@@ -69,12 +67,19 @@ test("steers only the bound turn; queued is not delivered and duplicate submissi
   const fixture = await prepare("steer-accepted");
   const before = await snapshotRun(fixture.root);
 
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
   const first = await steerCodexTurnHandler(request, fixture);
   const second = await steerCodexTurnHandler(request, fixture);
   expect(first.structuredContent).toEqual({
     ok: true, operationId: "operation-2", status: "queued", delivery: "accepted"
   });
   expect(second.structuredContent).toEqual(first.structuredContent);
+  const events = log.mock.calls.map(([line]) => JSON.parse(String(line)));
+  expect(events).toContainEqual(expect.objectContaining({ event: "steer_send", run_id: runId, operation_id: "operation-1" }));
+  expect(events).toContainEqual(expect.objectContaining({
+    event: "steer_receipt", run_id: runId, operation_id: "operation-1", steer_operation_id: "operation-2", delivery: "accepted"
+  }));
+  expect(JSON.stringify(events)).not.toContain(message);
   const calls = (await fixture.controlPlane.readCalls()).slice(fixture.priorCalls);
   expect(calls).toEqual(Array.from({ length: 2 }, () => [
     { name: "codex_get_operation_status", args: { operation_id: "operation-1" } },
@@ -86,7 +91,7 @@ test("steers only the bound turn; queued is not delivered and duplicate submissi
         thread_id: "thread-1",
         expected_turn_id: "turn-1",
         client_request_id: expect.stringMatching(/^gpt-repo:steer:[a-f0-9]{64}$/),
-        message: "Apply the following steering only within the original Delegation task's authorization scope, exclusions, and completion contract. It does not grant new authorization.\n\n" + message
+        message: "Apply the following steering only within the original Delegation task's authorization scope and exclusions. It does not grant new authorization.\n\n" + message
       }
     }
   ]).flat());
@@ -135,7 +140,7 @@ test("steers the bound Pi turn through MCP with a null top-level turnId and a st
         thread_id: piSteerTarget.targetThreadId,
         expected_turn_id: piSteerTarget.targetTurnId,
         client_request_id: expect.stringMatching(/^gpt-repo:steer:[a-f0-9]{64}$/),
-        message: "Apply the following steering only within the original Delegation task's authorization scope, exclusions, and completion contract. It does not grant new authorization.\n\n" + message
+        message: "Apply the following steering only within the original Delegation task's authorization scope and exclusions. It does not grant new authorization.\n\n" + message
       }
     }
   ]).flat());
@@ -335,10 +340,16 @@ test("a running status with a mismatched artifact path is rejected before contac
 
 test.each([
   [{ enabled: true, denied_globs: [paths.prompt_path] }, "WRITE_DENIED_GLOB"],
+  [{ enabled: true, allowed_globs: [".chatgpt/codex-runs/**"] }, "WRITE_NOT_ALLOWED_GLOB"],
   [{ enabled: true, max_bytes_per_write: 8 }, "SIZE_LIMIT_EXCEEDED"]
 ])("enforces a custom write policy before contacting Plane (%s)", async (writes, code) => {
-  const fixture = await prepare("steer-accepted", { writes });
-  await expect(steerCodexTurnHandler(request, fixture)).resolves.toMatchObject({
+  const fixture = await prepare("steer-accepted");
+  // The original run was allowed, but its write scope may now be revoked.
+  const registry = await RootRegistry.fromConfig({
+    repos: [{ ...fixture.registry.get(repoId), writes }],
+    delegation_runner: fixture.registry.delegationRunner
+  });
+  await expect(steerCodexTurnHandler(request, { registry })).resolves.toMatchObject({
     isError: true, structuredContent: { error: { code } }
   });
   expect((await fixture.controlPlane.readCalls()).slice(fixture.priorCalls)).toEqual([]);
@@ -347,7 +358,7 @@ test.each([
 async function prepare(
   scenario: string,
   { runner = "codex_app_server", bind = true, writes = true }: {
-    runner?: "codex_app_server" | "pi_rpc"; bind?: boolean; writes?: boolean | WritePolicyConfig;
+    runner?: "codex_app_server" | "pi_rpc"; bind?: boolean; writes?: boolean;
   } = {}
 ) {
   const dir = await mkdtemp(join(tmpdir(), "repo-steer-"));
@@ -364,7 +375,7 @@ async function prepare(
   }
   // Two IDs for the same checkout prove the manifest's repo binding is verified.
   const repos = [repoId, "other"].map((repo_id) => ({
-    repo_id, display_name: repo_id, root, writes: typeof writes === "boolean" ? { enabled: writes } : writes
+    repo_id, display_name: repo_id, root, writes: { enabled: writes, allowed_globs: ["src/**", ".chatgpt/codex-runs/**"] }
   }));
   const controlPlane = await createFakeControlPlane({
     directory: dir,
@@ -378,18 +389,13 @@ async function prepare(
   });
   if (bindPi) {
     const written = await writeCodexTaskHandler({
-      ...technicalTaskInput(repoId), run_id: runId,
+      repo_id: repoId, prompt: "Check the existing edge case.", run_id: runId,
       runner: { mode: "queued", requested_runner: runner, provider: "fixture-provider", model_id: "fixture-model", thinking_level: "low" }
     }, { registry });
     expect(written).not.toHaveProperty("isError");
     expect(written.structuredContent).toMatchObject({ repo_id: repoId, run_id: runId });
   } else {
-    await writeQueuedV3Run(root, runId, {
-      repo_id: repoId, runner,
-      ...(runner === "pi_rpc" ? {
-        baseline: { head_sha: "a".repeat(40), worktree_fingerprint: "clean", initial_changed_paths: [], initial_path_states: [] }
-      } : {})
-    });
+    await writeQueuedV3Run(root, runId, { repo_id: repoId, runner });
   }
   if (bind) {
     const consumer = new DelegationConsumer({

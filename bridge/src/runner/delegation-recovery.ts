@@ -37,8 +37,8 @@ type RecoveryEpisodeTarget = Pick<EligibleDelegationRun, "repoId" | "runId" | "r
  * as `interrupted`. The reason decides, so a budget stop never reads as an
  * operator cancellation and the reverse.
  */
-export const STOP_INTENT_STATUS: Record<CancelIntentReason, "canceled" | "timed_out"> = {
-  cancel_requested: "canceled",
+export const STOP_INTENT_STATUS: Record<CancelIntentReason, "interrupted" | "timed_out"> = {
+  cancel_requested: "interrupted",
   runtime_budget_exhausted: "timed_out"
 };
 

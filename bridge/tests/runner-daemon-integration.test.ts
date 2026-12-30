@@ -28,13 +28,11 @@ import {
   type AgentRunsResult
 } from "../src/contracts/agent-runs.contract.js";
 import { AgentReplyResultSchema, type AgentReplyInput, type AgentReplyResult } from "../src/contracts/agent-reply.contract.js";
-import { CodexReviewResultSchema, type CodexReviewInput, type CodexReviewResult } from "../src/contracts/codex-task.contract.js";
 import type { RunnerDaemonResult } from "../src/runner/runner-daemon.js";
 import { ObservingDaemon } from "./fixtures/observing-daemon.js";
 import type { DelegationRunnerSettings, RunnerStartupEnabled } from "../src/runner/runner-config.js";
-import { GitService } from "../src/services/git-service.js";
 import { RootRegistry } from "../src/services/root-registry.js";
-import { agentRunsHandler, codexReviewHandler, writeAgentReplyHandler } from "../src/tools/handlers/delegation.js";
+import { agentRunsHandler, writeAgentReplyHandler } from "../src/tools/handlers/delegation.js";
 import {
   createFakeControlPlane,
   type FakeControlPlane,
@@ -42,11 +40,7 @@ import {
   type FakeControlPlaneOptions
 } from "./fixtures/fake-control-plane-executable.js";
 import { removeRepoFixture } from "./fixtures/repo-fixture.js";
-import {
-  writeQueuedV3Run,
-  writeV3Result,
-  type QueuedV3RunOptions
-} from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const execFileAsync = promisify(execFile);
 const tempRoots: string[] = [];
@@ -188,7 +182,7 @@ describe("runner daemon integration closure", () => {
     expect(await submitIdentities(fixture)).toEqual([`gpt-repo:${REPO_A}:${completes}`]);
 
     // Lifecycle completion through the accepted finalization path: the first
-    // run terminalizes with its RESULT and Git evidence before the second
+    // run freezes Plane and Git evidence before the second
     // repository's run is admitted at all.
     await fixture.controlPlane.setScenario("operation-status-completed");
     await waitFor(
@@ -199,7 +193,7 @@ describe("runner daemon integration closure", () => {
     await waitFor("the second submission", async () => (await submitIdentities(fixture)).length === 2, WAIT_TIMEOUT_MS);
     expect(await readStatus(repoOf(fixture, REPO_A).root, completes)).toMatchObject({
       status: "completed",
-      result_found: true
+      result_found: false, execution: { outcome: "completed", trusted_terminal: true }
     });
     expect(await submitIdentities(fixture)).toEqual([
       `gpt-repo:${REPO_A}:${completes}`,
@@ -281,7 +275,7 @@ describe("runner daemon integration closure", () => {
     ]);
     expect(await readStatus(repoOf(fixture, REPO_B).root, replies)).toMatchObject({
       status: "completed",
-      result_found: true
+      result_found: false, execution: { outcome: "completed", trusted_terminal: true }
     });
 
     await waitFor("both repositories to release their slots", async () => {
@@ -289,15 +283,12 @@ describe("runner daemon integration closure", () => {
       return owner?.active_run_id === null && queued?.active_run_id === null;
     }, WAIT_TIMEOUT_MS);
 
-    // Final review of both completed runs stays on the public surface, and the
-    // worktree evidence stays unstaged: a completed run is not a commit.
-    const ownerReview = await codexReview(fixture, { repo_id: REPO_A, run_id: completes });
-    expect(ownerReview).toMatchObject({ repo_id: REPO_A, run_id: completes, result_found: true });
-    expect(ownerReview.git_review?.changed_paths.map(({ path }) => path)).toContain("src/app.ts");
-    expect(ownerReview.git_review?.changed_paths.filter(({ staged }) => staged)).toEqual([]);
-    const repliedReview = await codexReview(fixture, { repo_id: REPO_B, run_id: replies });
-    expect(repliedReview).toMatchObject({ repo_id: REPO_B, run_id: replies, result_found: true });
-    expect(repliedReview.git_review?.changed_paths.map(({ path }) => path)).toContain("src/app.ts");
+    for (const [repoId, runId] of [[REPO_A, completes], [REPO_B, replies]] as const) {
+      const { root } = repoOf(fixture, repoId);
+      const status = await readStatus(root, runId);
+      await expectMissingArtifact(join(root, runPaths(runId).result_json_path));
+      expect(status).toMatchObject({ status: "completed", execution: { trusted_terminal: true, git_diff: { changed_count: 0 } } });
+    }
 
     daemon.requestStop("requested");
     // The stop is truthful before it is durable: the daemon reports `stopping`
@@ -380,9 +371,8 @@ describe("runner daemon integration closure", () => {
     await restarted.result;
     expect(await submitIdentities(fixture)).toEqual([`gpt-repo:${REPO_A}:${long}`, `gpt-repo:${REPO_B}:${replies}`]);
     for (const [repo_id, run_id] of [[REPO_A, long], [REPO_B, replies]] as const) {
-      const review = await codexReview(fixture, { repo_id, run_id });
-      expect(review).toMatchObject({ repo_id, run_id, result_found: true });
-      expect(review.git_review?.changed_paths.map(({ path }) => path)).toEqual(["src/app.ts"]);
+      const status = await readStatus(repoOf(fixture, repo_id).root, run_id);
+      expect(status).toMatchObject({ status: "completed", execution: { trusted_terminal: true, git_diff: { changed_count: 0 } } });
     }
   }, TEST_TIMEOUT_MS);
 
@@ -461,7 +451,7 @@ describe("runner daemon integration closure", () => {
     expect(await submitIdentities(fixture)).toEqual([`gpt-repo:${REPO_A}:${runId}`]);
     expect(await readStatus(repoOf(fixture, REPO_A).root, runId)).toMatchObject({
       status: "completed",
-      result_found: true
+      result_found: false, execution: { outcome: "completed", trusted_terminal: true }
     });
 
     daemon.requestStop("requested");
@@ -585,7 +575,7 @@ describe("runner daemon integration closure", () => {
     await expectNoWorkerStartup(fixture);
     await expectNoInterrupts(fixture);
     await expectNoAutoCommit(fixture, gitBefore);
-    // The recovered run keeps its original prompt, manifest, RESULT and question
+    // The recovered run keeps its original prompt, manifest and question
     // artifacts: recovery rewrote nothing but its own lifecycle state.
     await expectArtifactsUnchanged(frozenTaskArtifacts);
   }, TEST_TIMEOUT_MS);
@@ -594,7 +584,6 @@ describe("runner daemon integration closure", () => {
 type RepoEntry = {
   repoId: string;
   root: string;
-  baseline: NonNullable<QueuedV3RunOptions["baseline"]>;
 };
 
 type Fixture = {
@@ -632,6 +621,7 @@ async function createFixture(
   const repoSections = [...repos.values()].map(({ repoId, root }) => ({
     repo_id: repoId,
     display_name: `${repoId} fixture`,
+    writes: runnerWrites,
     root
   }));
   const configPath = join(tempRoot, "config.json");
@@ -659,20 +649,7 @@ async function createGitRepo(tempRoot: string, repoId: string): Promise<RepoEntr
   await git(root, ["add", "."]);
   await git(root, ["commit", "--quiet", "-m", "initial fixture"]);
 
-  const gitService = new GitService(root);
-  const status = await gitService.status();
-  const changedPaths = [...new Set(status.files.flatMap((file) => [file.original_path, file.path]
-    .filter((path): path is string => Boolean(path))))].sort((left, right) => left.localeCompare(right));
-  return {
-    repoId,
-    root,
-    baseline: {
-      head_sha: status.head_sha,
-      worktree_fingerprint: await gitService.worktreeFingerprint(),
-      initial_changed_paths: changedPaths,
-      initial_path_states: await gitService.pathStates(changedPaths)
-    }
-  };
+  return { repoId, root };
 }
 
 function startDaemon(
@@ -705,15 +682,11 @@ function startDaemon(
 }
 
 async function prepareRun(fixture: Fixture, repoId: string, runId: string): Promise<void> {
-  const { root, baseline } = repoOf(fixture, repoId);
+  const { root } = repoOf(fixture, repoId);
   await writeQueuedV3Run(root, runId, {
     repo_id: repoId,
     runner: "codex_app_server",
-    validation: null,
-    baseline
   });
-  await writeFile(join(root, "src", "app.ts"), "export const app = 2;\n", "utf8");
-  await writeV3Result(root, runId, { changed_files: ["src/app.ts"] });
 }
 
 /**
@@ -721,8 +694,8 @@ async function prepareRun(fixture: Fixture, repoId: string, runId: string): Prom
  * skip, and it must never block the healthy runs that share its repository.
  */
 async function prepareMalformedRun(fixture: Fixture, repoId: string, runId: string): Promise<void> {
-  const { root, baseline } = repoOf(fixture, repoId);
-  await writeQueuedV3Run(root, runId, { repo_id: repoId, runner: "codex_app_server", validation: null, baseline });
+  const { root } = repoOf(fixture, repoId);
+  await writeQueuedV3Run(root, runId, { repo_id: repoId, runner: "codex_app_server" });
   await writeFile(join(root, runPaths(runId).manifest_path), "{ \"schema_version\": 3,\n", "utf8");
 }
 
@@ -742,10 +715,6 @@ async function writeAgentReply(fixture: Fixture, input: AgentReplyInput): Promis
   return payloadOf(AgentReplyResultSchema, result.structuredContent);
 }
 
-async function codexReview(fixture: Fixture, input: CodexReviewInput): Promise<CodexReviewResult> {
-  const result = await codexReviewHandler(input, { registry: fixture.registry });
-  return payloadOf(CodexReviewResultSchema, result.structuredContent);
-}
 
 /** A failing public tool call is a hard failure, never a silently empty payload. */
 function payloadOf<T>(schema: ZodType<T>, structuredContent: unknown): T {
@@ -803,8 +772,7 @@ function runArtifactPaths(fixture: Fixture, repoId: string, runId: string): stri
   const paths = runPaths(runId);
   return [
     join(root, paths.manifest_path),
-    join(root, paths.prompt_path),
-    join(root, paths.result_json_path)
+    join(root, paths.prompt_path)
   ];
 }
 

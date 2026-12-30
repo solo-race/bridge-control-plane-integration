@@ -3,6 +3,9 @@ import { describe, expect, test } from "vitest";
 import { toolRegistry } from "../src/tools/registry.js";
 
 const REMOVED_TOOLS = [
+  "repo_ship_review",
+  "repo_write_codex_review",
+  "repo_write_integration_review",
   "repo_plan_review",
   "repo_next_action",
   "repo_git_stage",
@@ -48,6 +51,10 @@ const PUBLIC_DOCUMENTS = [
 ] as const;
 
 const REMOVED_SOURCE_FILES = [
+  "src/services/delegation-drift-service.ts",
+  "src/services/delegation-gate-service.ts",
+  "src/runner/result-finalizer.ts",
+  "src/runner/git-evidence-finalizer.ts",
   "src/contracts/review.contract.ts",
   "src/services/review-planner.ts",
   "src/contracts/next-action.contract.ts",
@@ -55,8 +62,8 @@ const REMOVED_SOURCE_FILES = [
 ] as const;
 
 describe("canonical workflow drift guards", () => {
-  test("locks the intentional 57-tool surface and removed public names", () => {
-    expect(toolRegistry).toHaveLength(57);
+  test("locks the intentional 54-tool surface and removed public names", () => {
+    expect(toolRegistry).toHaveLength(54);
     const names = toolRegistry.map(({ name }) => name);
     for (const removed of REMOVED_TOOLS) expect(names).not.toContain(removed);
   });
@@ -113,12 +120,12 @@ describe("canonical workflow drift guards", () => {
     }
   });
 
-  test("prevents planning and drift services from becoming competing authority engines", async () => {
+  test("prevents planning and result services from becoming competing authority engines", async () => {
     const changePlan = await readFile("src/services/change-plan-service.ts", "utf8");
     expect(changePlan).not.toMatch(/TaskInventoryService|AgentRunsService|WorkSessionService|DecisionLogService/);
 
-    const drift = await readFile("src/services/delegation-drift-service.ts", "utf8");
-    expect(drift).not.toMatch(/recommendation|next_action|next_tool_payloads|priority/);
+    const result = await readFile("src/services/codex-result-service.ts", "utf8");
+    expect(result).not.toMatch(/GitService|GitReviewService|recommendation|next_action|next_tool_payloads|priority/);
 
     const instructions = await readFile("src/instructions.ts", "utf8");
     expect(instructions).toContain("The canonical direct-development path is");

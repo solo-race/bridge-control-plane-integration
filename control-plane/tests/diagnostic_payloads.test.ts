@@ -10,7 +10,7 @@ import {
   since_iso, timeline_entry, tracked_turn_summary_to_tool, unique_strings, workflow_summary_to_tool,
 } from "../src/diagnostic_payloads.js";
 import { read_log_files } from "../src/diagnostics.js";
-import { configure_logging, diagnostic_log_path, get_logger, rotated_log_paths, SafeRotatingFileHandler } from "../src/logging_utils.js";
+import { configure_logging, diagnostic_log_path, get_logger, rotated_log_paths, SafeRotatingFileHandler, worker_event } from "../src/logging_utils.js";
 
 afterEach(() => { vi.unstubAllEnvs(); vi.useRealTimers(); });
 
@@ -103,6 +103,24 @@ test("file-only logging interoperates with severity filtering and rotates withou
     mkdirSync(path + ".5");
     file.write("fallback\n");
     expect(readFileSync(join(root, "logs", "server-" + process.pid + ".log"), "utf8")).toBe("fallback\n");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("worker exception diagnostics redact credentials and private paths before writing", () => {
+  const root = mkdtempSync(join(tmpdir(), "worker-log-"));
+  try {
+    const path = join(root, "worker.log");
+    vi.stubEnv("CODEX_CONTROL_PLANE_MCP_LOG", path);
+    configure_logging(root, { worker: true });
+    worker_event("rpc_failed", { operation_id: "op-A" }, new Error("socket closed: Bearer test-header\nprivate trace"));
+    worker_event("failed_operation", {}, new Error("not found /home/private directory/file"));
+    worker_event("failed_operation", {}, new Error("rejected cookie=private-value"));
+    const text = readFileSync(path, "utf8");
+    expect(text).toContain("socket closed");
+    expect(text).toContain("op-A");
+    expect(text).not.toMatch(/test-header|private trace|private directory|private-value/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

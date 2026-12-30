@@ -13,7 +13,7 @@ import { AgentRunsService } from "../src/services/agent-runs-service.js";
 import { CancelIntentStore } from "../src/delegation/cancel-intent-store.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { RootRegistry } from "../src/services/root-registry.js";
-import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 import { createFakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
 
 const consumers: DelegationConsumer[] = [];
@@ -664,7 +664,7 @@ async function createFixture(scenario: string) {
   tempRoots.push(tempRoot);
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });
-  const registry = await RootRegistry.fromConfig({ repos: [{ repo_id: "fixture", display_name: "Projection fixture", root }] });
+  const registry = await RootRegistry.fromConfig({ repos: [{ repo_id: "fixture", display_name: "Projection fixture", root, writes: runnerWrites }] });
   const { executablePath, setScenario } = await createFakeControlPlane({ directory: tempRoot, scenario });
   return { root, registry, executablePath, setScenario };
 }

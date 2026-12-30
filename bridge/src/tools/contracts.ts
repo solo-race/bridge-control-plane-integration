@@ -7,7 +7,6 @@ import { CleanupPathsInputSchema, CleanupPathsResultSchema } from "../contracts/
 import { CodexReviewInputSchema, CodexReviewResultSchema } from "../contracts/codex-task.contract.js";
 import { CodexCancelInputSchema, CodexCancelResultSchema } from "../contracts/codex-cancel.contract.js";
 import { CodexSteerInputSchema, CodexSteerResultSchema } from "../contracts/codex-steer.contract.js";
-import { CodexReviewWriteInputSchema, CodexReviewWriteResultSchema } from "../contracts/codex-review-attestation.contract.js";
 import {
   DelegationPreparedResultV3Schema,
   DelegationTaskV3ToolInputSchema,
@@ -25,7 +24,6 @@ import { GitAheadBehindInputSchema, GitAheadBehindResultSchema, GitDiffInputSche
 import { GitFetchInputSchema, GitFetchResultSchema, GitPullInputSchema, GitPullResultSchema, GitPushInputSchema, GitPushResultSchema } from "../contracts/git-remote.contract.js";
 import { GitReviewInputSchema, GitReviewResultSchema } from "../contracts/git-review.contract.js";
 import { HandoffInputSchema, HandoffResultSchema } from "../contracts/handoff.contract.js";
-import { IntegrationReviewWriteInputSchema, IntegrationReviewWriteResultSchema } from "../contracts/integration-review.contract.js";
 import { ImagePreviewInputSchema, ImagePreviewResultSchema } from "../contracts/image-preview.contract.js";
 import { LastWriteInputSchema, LastWriteResultSchema } from "../contracts/operation-receipt.contract.js";
 import { OperationLedgerInputSchema, OperationLedgerResultSchema } from "../contracts/operation-ledger.contract.js";
@@ -36,7 +34,6 @@ import { RepoInputSchema, RepoListResultSchema, RepoTreeInputSchema } from "../c
 import { SearchInputSchema, SearchResponseSchema } from "../contracts/search.contract.js";
 import { SemanticReviewInputSchema, SemanticReviewResultSchema } from "../contracts/semantic-review.contract.js";
 import { ServiceLogsInputSchema, ServiceLogsResultSchema } from "../contracts/service-logs.contract.js";
-import { ShipReviewResultSchema, ShipReviewToolInputSchema } from "../contracts/ship-review.contract.js";
 import { SymbolContextInputSchema, SymbolContextResultSchema } from "../contracts/symbol-context.contract.js";
 import { TaskInventoryInputSchema, TaskInventoryResultSchema } from "../contracts/task.contract.js";
 import { RepoTreeResultSchema } from "../contracts/tree.contract.js";
@@ -121,10 +118,6 @@ export const toolContracts = {
   repo_semantic_review: {
     input: SemanticReviewInputSchema,
     output: SemanticReviewResultSchema
-  },
-  repo_ship_review: {
-    input: ShipReviewToolInputSchema,
-    output: ShipReviewResultSchema
   },
   repo_git_status: {
     input: GitStatusInputSchema,
@@ -225,14 +218,6 @@ export const toolContracts = {
   repo_codex_review: {
     input: CodexReviewInputSchema,
     output: CodexReviewResultSchema
-  },
-  repo_write_codex_review: {
-    input: CodexReviewWriteInputSchema,
-    output: CodexReviewWriteResultSchema
-  },
-  repo_write_integration_review: {
-    input: IntegrationReviewWriteInputSchema,
-    output: IntegrationReviewWriteResultSchema
   },
   repo_prepare_patchset: {
     input: PatchsetPrepareInputSchema,

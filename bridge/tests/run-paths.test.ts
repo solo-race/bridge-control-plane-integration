@@ -5,8 +5,6 @@ import { expect, onTestFinished, test } from "vitest";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { RunnerLockStore } from "../src/delegation/runner-lock-store.js";
 import { DelegationSupervisorStore } from "../src/delegation/supervisor-store.js";
-import { DelegationGateService } from "../src/services/delegation-gate-service.js";
-import { countLineageChildren } from "../src/services/lineage-children.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 
 const runId = "2026-08-28T120000Z-review";
@@ -64,10 +62,6 @@ test.each(["link", "dangling link", "file"])("discovery never follows a runs-roo
     await symlink(target, path, "dir");
   }
   await expect(store.discoverRunIds()).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
-  await expect(countLineageChildren(root, 3, runId)).rejects.toMatchObject({ code: "AGENT_RUN_ARTIFACT_INVALID" });
-  await expect(new DelegationGateService(root).evaluate({
-    repo_id: "fixture", paths: ["src/a.ts"], operation: "commit", head_sha: "a".repeat(40)
-  })).resolves.toMatchObject({ status: "blocked", warnings: ["DELEGATION_GATE_DISCOVERY_UNSAFE"] });
 });
 
 test("direct selection and ownership never use redirected run parents", async () => {

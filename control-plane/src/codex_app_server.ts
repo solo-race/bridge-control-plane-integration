@@ -6,6 +6,7 @@ import { isObject, json_loads_dict, now_iso, parse_iso, VERSION, type Payload } 
 import { is_allowed_path, normcase, type ServerConfig } from "./config.js";
 import { app_server_busy, app_server_unavailable, CodexMcpError, send_failed, timeout } from "./errors.js";
 import { execution_json, PROBE_AFTER_MS, PROBE_TIMEOUT_MS } from "./execution_observation.js";
+import { worker_event } from "./logging_utils.js";
 import { is_supported_interaction_method, PendingInteractionManager, redact_response_for_storage } from "./pending_interactions.js";
 import { force_stop_runtime, WINDOWS_CMD } from "./runtime_process.js";
 import { TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
@@ -120,6 +121,7 @@ export class CodexAppServerClient {
       // delay 'close' indefinitely. Drain final protocol bytes, not the tool.
       let timer: NodeJS.Timeout | undefined;
       this.last_exit = { exitCode, signal, exitedAt: now_iso() };
+      worker_event("process_exit", { runtime: "codex_app_server", generation: this.process_generation, exitCode, signal });
       const drained = () => {
         clearTimeout(timer);
         lines.off("close", drained);
@@ -286,6 +288,9 @@ export class CodexAppServerClient {
       const frame = { jsonrpc: "2.0", id, method, params };
       const [result] = await Promise.all([future.promise, this.send(frame, frame, before_write)]);
       return isObject(result) ? { ...result, _requestId: id, _processGeneration: generation } : result;
+    } catch (error) {
+      worker_event("rpc_failed", { runtime: "codex_app_server", method, request_id: id, generation }, error);
+      throw error;
     } finally {
       if (timer) clearTimeout(timer);
       this.pending.delete(id);

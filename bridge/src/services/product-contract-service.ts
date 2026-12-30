@@ -1,16 +1,12 @@
 import { sha256 } from "../runtime/sha256.js";
 import { isRecord } from "../runtime/is-record.js";
 import {
-  ProductContextSelectionInputSchema,
-  ProductContextSnapshotSchema,
   ProductContractLoadResultSchema,
   ProductContractSchema,
   type ProductContract,
   type ProductContractConfigured,
   type ProductContractDiagnosticCode,
   type ProductContractLoadResult,
-  type ProductContextSelectionInput,
-  type ProductContextSelectionResult
 } from "../contracts/product-contract.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isFileReadError, isNotFoundError } from "../runtime/fs-helpers.js";
@@ -64,6 +60,8 @@ export class ProductContractService {
         return this.invalid(diagnostic("PRODUCT_CONTRACT_UNSUPPORTED"));
       }
 
+      // Older project briefs may still include task governance. It no longer applies.
+      delete value.governance;
       const parsed = ProductContractSchema.safeParse(value);
       if (!parsed.success) {
         const fields = uniqueIssuePaths(parsed.error.issues);
@@ -129,46 +127,6 @@ export class ProductContractService {
   }
 }
 
-export function selectProductContext(
-  configured: ProductContractLoadResult,
-  rawInput: ProductContextSelectionInput
-): ProductContextSelectionResult {
-  if (configured.status !== "configured") {
-    throw new RepoReaderError(configured.diagnostic.code, configured.diagnostic.message, {
-      diagnostics: { failed_path: configured.source_path }
-    });
-  }
-  const input = ProductContextSelectionInputSchema.parse(rawInput);
-  const primaryUser = configured.contract.primary_users.find(({ id }) => id === input.primary_user_id);
-  const requestedJobs = new Set(input.job_ids);
-  const jobs = configured.contract.jobs_to_be_done.filter(({ id }) => requestedJobs.has(id));
-  if (!primaryUser || jobs.length !== requestedJobs.size) {
-    throw new RepoReaderError(
-      "PRODUCT_CONTRACT_SELECTION_INVALID",
-      diagnosticMessage("PRODUCT_CONTRACT_SELECTION_INVALID"),
-      { diagnostics: { failed_path: configured.source_path } }
-    );
-  }
-
-  const snapshot = ProductContextSnapshotSchema.parse({
-    schema_version: 1,
-    product: configured.contract.product,
-    primary_user: primaryUser,
-    jobs_to_be_done: jobs,
-    must_reduce: configured.contract.must_reduce,
-    must_not_become: configured.contract.must_not_become,
-    experience_principles: configured.contract.experience_principles,
-    canonical_docs: configured.contract.canonical_docs,
-    governance: configured.contract.governance
-  });
-  return {
-    source_path: configured.source_path,
-    contract_sha256: configured.contract_sha256,
-    snapshot_sha256: hashCanonical(snapshot),
-    snapshot
-  };
-}
-
 function normalizeProductContract(contract: ProductContract): ProductContract {
   return {
     schema_version: 1,
@@ -189,12 +147,7 @@ function normalizeProductContract(contract: ProductContract): ProductContract {
     must_reduce: contract.must_reduce.map((value) => value.trim()),
     must_not_become: contract.must_not_become.map((value) => value.trim()),
     experience_principles: contract.experience_principles.map((value) => value.trim()),
-    canonical_docs: [...contract.canonical_docs],
-    governance: {
-      mode: contract.governance.mode,
-      product_review_required_for: [...contract.governance.product_review_required_for],
-      checkpoint_every_root_runs: contract.governance.checkpoint_every_root_runs
-    }
+    canonical_docs: [...contract.canonical_docs]
   };
 }
 
@@ -243,7 +196,5 @@ function diagnosticMessage(code: ProductContractDiagnosticCode): string {
       return "Repository product contract contains credential-like content or uses a sensitive path.";
     case "PRODUCT_CONTRACT_CANONICAL_DOC_INVALID":
       return "Repository product contract references an unavailable or unsafe canonical document.";
-    case "PRODUCT_CONTRACT_SELECTION_INVALID":
-      return "Requested product user or job identifiers are not present in the configured product contract.";
   }
 }

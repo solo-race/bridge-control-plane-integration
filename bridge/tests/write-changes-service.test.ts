@@ -72,9 +72,7 @@ describe("WriteChangesService", () => {
       summary: "Applied 2 changes across 2 files.",
       warnings: [],
       next_steps: [
-        "Run repo_git_review to inspect the resulting diff.",
-        "If the edit pack is wrong, use the repo_write_recover payload returned by repo_git_review.",
-        "If the diff is good, use the repo_write_stage_commit payload returned by repo_git_review."
+        "Run repo_git_review to inspect the resulting diff."
       ]
     });
     expect(result.files.map((file) => ({

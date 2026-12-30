@@ -13,7 +13,7 @@ import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { RootRegistry } from "../src/services/root-registry.js";
-import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const fixturePath = fileURLToPath(new URL("./fixtures/fake-control-plane-server.mjs", import.meta.url));
 const consumers: DelegationConsumer[] = [];
@@ -119,9 +119,8 @@ describe("DelegationConsumer observeSubmitted", () => {
   test("D5 observes only valid pending interactions and strips provider extensions", async () => {
     const fixture = await createFixture("pending-valid");
     const runId = "2026-08-28T140006Z-observe-pending";
-    const manifest = await writeAppServerRun(fixture.root, runId);
-    await writeFile(join(fixture.root, manifest.result_json_path), "result fixture bytes\n", "utf8");
     const consumer = await claimAndSubmit(fixture, runId);
+    await writeFile(join(fixture.root, runPaths(runId).result_json_path), "result fixture bytes\n", "utf8");
     const beforeLifecycle = await snapshotLifecycleArtifacts(fixture.root, runId);
     const beforeTask = await snapshotTaskArtifacts(fixture.root, runId);
 
@@ -253,7 +252,7 @@ async function createFixture(scenario = "valid"): Promise<Fixture> {
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });
   const registry = await RootRegistry.fromConfig({
-    repos: [{ repo_id: "fixture", display_name: "Observation fixture", root }]
+    repos: [{ repo_id: "fixture", display_name: "Observation fixture", root, writes: runnerWrites }]
   });
   const executable = await createFakeExecutable(tempRoot, scenario);
   return { root, registry, ...executable };

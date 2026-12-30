@@ -22,7 +22,6 @@ import type { RunnerDaemonResult } from "../src/runner/runner-daemon.js";
 import { ObservingDaemon } from "./fixtures/observing-daemon.js";
 import type { DelegationRunnerSettings, RunnerStartupEnabled } from "../src/runner/runner-config.js";
 import { RepoReaderError } from "../src/runtime/errors.js";
-import { GitService } from "../src/services/git-service.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import {
   createFakeControlPlane,
@@ -31,11 +30,7 @@ import {
   type FakeControlPlaneOptions
 } from "./fixtures/fake-control-plane-executable.js";
 import { removeRepoFixture } from "./fixtures/repo-fixture.js";
-import {
-  writeQueuedV3Run,
-  writeV3Result,
-  type QueuedV3RunOptions
-} from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const execFileAsync = promisify(execFile);
 const tempRoots: string[] = [];
@@ -106,7 +101,7 @@ describe("runner daemon consumer loop", () => {
     expect(finished.lastPass?.repos.map((repo) => repo.repoId)).toEqual(["fixture"]);
     expect(await readStatus(root, runId)).toMatchObject({
       status: "completed",
-      result_found: true,
+      result_found: false, execution: { outcome: "completed", trusted_terminal: true },
       revision: 3
     });
     expect(daemon.snapshot()).toMatchObject({ status: "stopped", activeRunId: null });
@@ -278,7 +273,7 @@ describe("runner daemon consumer loop", () => {
     daemon.requestStop("requested");
     await result;
 
-    expect(await readStatus(root, parkedRun)).toMatchObject({ status: "completed", result_found: true });
+    expect(await readStatus(root, parkedRun)).toMatchObject({ status: "completed", result_found: false, execution: { outcome: "completed", trusted_terminal: true } });
     // The stop lands before the next pass can admit the other eligible run.
     expect(await readStatus(root, waitingRun)).toBeUndefined();
     await expectNoInterrupts(fixture);
@@ -322,7 +317,7 @@ describe("runner daemon consumer loop", () => {
       recommendedPollAfterSeconds: 30
     });
     const runId = "2026-09-15T104000Z-daemon-long-poll";
-    await prepareRun(fixture, "fixture", runId, { result: false });
+    await prepareRun(fixture, "fixture", runId);
     const { root } = repoOf(fixture, "fixture");
     const { daemon, result } = startDaemon(fixture);
 
@@ -522,7 +517,7 @@ describe("runner daemon consumer loop", () => {
       recommendedPollAfterSeconds: 3
     });
     const runId = "2026-09-15T109000Z-daemon-heartbeat-slices";
-    await prepareRun(fixture, "fixture", runId, { result: false });
+    await prepareRun(fixture, "fixture", runId);
     const { root } = repoOf(fixture, "fixture");
     const { daemon, result } = startDaemon(fixture, { heartbeatIntervalMs: 200 });
 
@@ -560,7 +555,7 @@ describe("runner daemon consumer loop", () => {
       recommendedPollAfterSeconds: 30
     });
     const runId = "2026-09-15T110000Z-daemon-takeover-slices";
-    await prepareRun(fixture, "fixture", runId, { result: false });
+    await prepareRun(fixture, "fixture", runId);
     const { root } = repoOf(fixture, "fixture");
     const { daemon, result } = startDaemon(fixture, { heartbeatIntervalMs: 200 });
 
@@ -678,7 +673,6 @@ describe("runner daemon consumer loop", () => {
 type RepoEntry = {
   repoId: string;
   root: string;
-  baseline: NonNullable<QueuedV3RunOptions["baseline"]>;
 };
 
 type Fixture = {
@@ -703,6 +697,7 @@ async function createFixture(
   const repoSections = [...repos.values()].map(({ repoId, root }) => ({
     repo_id: repoId,
     display_name: `${repoId} fixture`,
+    writes: runnerWrites,
     root
   }));
   const configPath = join(tempRoot, "config.json");
@@ -730,20 +725,7 @@ async function createGitRepo(tempRoot: string, repoId: string): Promise<RepoEntr
   await git(root, ["add", "."]);
   await git(root, ["commit", "--quiet", "-m", "initial fixture"]);
 
-  const gitService = new GitService(root);
-  const status = await gitService.status();
-  const changedPaths = [...new Set(status.files.flatMap((file) => [file.original_path, file.path]
-    .filter((path): path is string => Boolean(path))))].sort((left, right) => left.localeCompare(right));
-  return {
-    repoId,
-    root,
-    baseline: {
-      head_sha: status.head_sha,
-      worktree_fingerprint: await gitService.worktreeFingerprint(),
-      initial_changed_paths: changedPaths,
-      initial_path_states: await gitService.pathStates(changedPaths)
-    }
-  };
+  return { repoId, root };
 }
 
 function startDaemon(
@@ -779,20 +761,13 @@ function startDaemon(
 async function prepareRun(
   fixture: Fixture,
   repoId: string,
-  runId: string,
-  options: { result?: boolean } = {}
+  runId: string
 ): Promise<void> {
-  const { root, baseline } = repoOf(fixture, repoId);
+  const { root } = repoOf(fixture, repoId);
   await writeQueuedV3Run(root, runId, {
     repo_id: repoId,
     runner: "codex_app_server",
-    validation: null,
-    baseline
   });
-  await writeFile(join(root, "src", "app.ts"), "export const app = 2;\n", "utf8");
-  if (options.result ?? true) {
-    await writeV3Result(root, runId, { changed_files: ["src/app.ts"] });
-  }
 }
 
 function repoOf(fixture: Fixture, repoId: string): RepoEntry {

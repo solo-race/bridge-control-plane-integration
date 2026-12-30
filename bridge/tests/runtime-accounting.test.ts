@@ -335,7 +335,7 @@ async function writeStatus(
     runner: "codex_app_server",
     status,
     started_at: startedAt,
-    ...runnerStatusBinding(fixture.runId, 3, "technical_only"),
+    ...runnerStatusBinding(fixture.runId, 3),
     result_found: false,
     validation: { status: "missing" },
     commit: { attempted: false, allowed: false, status: "skipped" }

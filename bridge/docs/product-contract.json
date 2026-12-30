@@ -73,13 +73,5 @@
     "docs/DELEGATION_ARTIFACTS.md",
     "docs/SECURITY.md",
     "docs/WRITE_WORKFLOWS.md"
-  ],
-  "governance": {
-    "mode": "advisory",
-    "product_review_required_for": [
-      "product_slice",
-      "product_correction"
-    ],
-    "checkpoint_every_root_runs": 5
-  }
+  ]
 }

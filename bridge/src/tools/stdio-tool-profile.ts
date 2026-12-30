@@ -6,6 +6,7 @@ const delegationToolNames = new Set<ToolName>([
   "repo_prepare_codex_task",
   "repo_write_codex_task",
   "repo_agent_runs",
+  "repo_codex_review",
   "repo_cancel_codex_task"
 ]);
 

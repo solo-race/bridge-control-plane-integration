@@ -1,7 +1,6 @@
-import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
 import { type ServiceLogsInput, type ServiceLogsResult } from "../contracts/service-logs.contract.js";
-import { redactSensitiveText } from "../runtime/result-envelope.js";
+import { redactDiagnostic } from "../runtime/diagnostics.js";
 import { sha256 } from "../runtime/sha256.js";
 import { createJournaldSource } from "./service-logs/journald.js";
 import { invalidLogCursor, unavailableLogs, type LogSource } from "./service-logs/source.js";
@@ -27,52 +26,50 @@ function parsePosition(token: string, scope: string): string {
   throw invalidLogCursor();
 }
 
-// Service diagnostics can contain URLs, host paths, headers and data that
-// should never be forwarded, even if a service logged them by mistake.
-function publicMessage(raw: string): string {
-  const text = stripVTControlCharacters(raw).replace(/\p{Cf}/gu, "").replace(/[\p{Cc}\u2028\u2029]+/gu, " ");
-  if (/PRIVATE KEY-----|^[A-Za-z0-9+/]{48,}={0,2}$/.test(text)) return "[REDACTED_SECRET]";
-  // Cover quoted and JSON-escaped assignments as well as command-line flags.
-  // Remove complete host paths before the general redactor splits on spaces.
-  const safe = text
-    .replace(/(?:authorization|cookie|password|passwd|pwd|secret|token|api[_-]?key|prompt|arguments|private[_-]?key)(?:\\?["'])?\s*[:=].*/i, "[REDACTED]")
-    .replace(/--(?:[\w-]+-)?(?:authorization|cookie|password|passwd|pwd|secret|token|api[_-]?key|prompt|arguments|private[_-]?key)\s+.*/i, "[REDACTED]")
-    .replace(/\b(?:Bearer|Basic)\s+\S+/gi, "[REDACTED_SECRET]")
-    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"']+/gi, "[REDACTED_URL]")
-    .replace(/\/t\/[^\s/"'?#]+/g, "/t/[REDACTED]")
-    .replace(/(?<![\w.-])(?:[A-Za-z]:[\\/]|\\\\|\/)[^"']*/g, "[REDACTED_PATH]");
-  return redactSensitiveText(safe).slice(0, 4096);
-}
-
 export class ServiceLogsService {
   constructor(private readonly source: LogSource | undefined = platformSource()) {}
 
   async read(input: ServiceLogsInput): Promise<ServiceLogsResult> {
     if (!this.source) throw unavailableLogs();
-    const { service, run_id, limit = 50 } = input;
+    const { service, run_id, operation_id, limit = 50 } = input;
     const since = input.since && new Date(input.since).toISOString();
     const until = input.until && new Date(input.until).toISOString();
     const backend = this.source.backend;
-    const scope = sha256(JSON.stringify([backend, service, since, until, run_id]));
+    const scope = sha256(JSON.stringify([backend, service, since, until, run_id, operation_id]));
     const position = input.cursor ? parsePosition(input.cursor, scope) : undefined;
-    // The contract restricts run IDs to letters, digits and hyphens. Match
-    // whole IDs in JSON, key=value logs and Delegation artifact paths.
-    const run = run_id && new RegExp("(?<![A-Za-z0-9_-])" + run_id + "(?![A-Za-z0-9_-])");
+    // The strict input schema allows only literal ID characters, never regex
+    // syntax. Apply both filters locally; neither ID reaches journalctl.
+    const ids = [run_id, operation_id].flatMap(id => id ? [new RegExp("(?<![A-Za-z0-9_-])" + id + "(?![A-Za-z0-9_-])")] : []);
     const page = await this.source.read({
       service, since, until, run_id, limit, position,
       matches({ timestamp, message }) {
         if (since && (!timestamp || timestamp < since)) return false;
         if (until && (!timestamp || timestamp > until)) return false;
-        return !run || run.test(message);
+        if (!ids.length) return true;
+        const safe = redactDiagnostic(message);
+        return ids.every(id => id.test(safe));
       }
     });
-    const lines = page.lines.map(({ timestamp, message }) => ({ timestamp, message: publicMessage(message) }));
+    // Keep an entire page under 128 KiB, including JSON escaping. Bound
+    // individual messages, not the number consumed, so cursors never skip.
+    const warnings = new Set(page.warnings);
+    const budget = Math.floor(112 * 1024 / Math.max(page.lines.length, 1));
+    const lines = page.lines.map(({ timestamp, message }) => {
+      let safe = redactDiagnostic(message);
+      if (safe.length > 4096 || Buffer.byteLength(JSON.stringify(safe)) > budget) {
+        warnings.add("SERVICE_LOG_MESSAGE_TRUNCATED");
+        // Three bytes per UTF-16 unit covers escaped quotes and backslashes
+        // as well as ordinary Unicode (control characters were removed).
+        safe = safe.slice(0, Math.min(4095, Math.floor((budget - 5) / 3))) + "…";
+      }
+      return { timestamp, message: safe };
+    });
     const next = JSON.stringify({ v: 1, scope, position: page.position });
     return {
       ok: true, service, backend, lines, returned_count: lines.length,
       next_cursor: Buffer.from(next).toString("base64url"),
       truncated: page.truncated,
-      warnings: page.warnings
+      warnings: [...warnings]
     };
   }
 }

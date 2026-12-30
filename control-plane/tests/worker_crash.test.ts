@@ -72,7 +72,7 @@ it.skipIf(process.platform === "win32").each([
   { journal: false, id: `gpt-repo:private:repo:${runId}`, claimed: true },
   { journal: true, id: `gpt-repo:private:repo:${runId}/other`, claimed: false },
   { journal: true, id: `private:${runId}`, claimed: false },
-])("logs only the validated run ID on claim (journal=$journal, id=$id)", async ({ journal, id, claimed }) => {
+])("logs the operation and only a validated run ID on claim (journal=$journal, id=$id)", async ({ journal, id, claimed }) => {
   const { root, start, connect, storage } = setup();
   const { operationId } = connect().operations.codex_submit_task({
     operation_type: "start_chat", project_id: "own", message: "private prompt", client_request_id: id,
@@ -83,12 +83,16 @@ it.skipIf(process.platform === "win32").each([
   const stderr = await worker.stop();
   const file = readFileSync(log, "utf8");
   expect(file + stderr).not.toMatch(/private:|private prompt/);
-  expect(Array.from(file.matchAll(/operation claimed run_id=(.*)$/gm), match => match[1])).toEqual(claimed ? [runId] : []);
+  const claim = { event: "worker_claimed", operation_id: operationId, ...(claimed ? { run_id: runId } : {}) };
+  expect(file).toContain(JSON.stringify(claim));
+  expect(file).toContain('"event":"worker_process_exit"');
+  if (!claimed) expect(file + stderr).not.toContain(runId);
   expect(stderr).not.toContain(root);
   const events = stderr.split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line));
   expect(events).toEqual(journal && process.platform === "linux" ? [
     { event: "worker_started" },
-    ...(claimed ? [{ event: "worker_claimed", run_id: runId }] : []),
+    claim,
+    expect.objectContaining({ event: "worker_process_exit", runtime: "codex_app_server", generation: expect.any(Number) }),
     { event: "worker_stopped" },
   ] : []);
 });
@@ -98,8 +102,30 @@ it.skipIf(process.platform !== "linux")("keeps rejected worker arguments out of 
     env: { JOURNAL_STREAM: "8:123" }, encoding: "utf8",
   });
   expect(status).toBe(2);
-  expect(stderr).toContain('{"event":"worker_startup_failed"}');
+  expect(JSON.parse(stderr.split("\n").find(line => line.startsWith("{"))!)).toEqual(expect.objectContaining({
+    event: "worker_startup_failed", code: "ERR_PARSE_ARGS_UNKNOWN_OPTION",
+  }));
   expect(stderr).not.toContain("private-argument");
+});
+
+it.skipIf(process.platform === "win32")("keeps a failed RPC distinct from a normal worker shutdown", async () => {
+  const { root, start, connect, storage } = setup();
+  const { operationId } = connect().operations.codex_submit_task({
+    operation_type: "start_chat", project_id: "own", message: "reject start", client_request_id: "reject",
+  });
+  const log = join(root, "worker.log");
+  const worker = await start({ CODEX_CONTROL_PLANE_MCP_LOG: log, JOURNAL_STREAM: "8:123" });
+  await vi.waitFor(() => expect(storage.get_operation(operationId)?.status).toBe("failed"), { timeout: 5000 });
+  const stderr = await worker.stop();
+  for (const text of [readFileSync(log, "utf8"), ...(process.platform === "linux" ? [stderr] : [])]) {
+    expect(text).toContain('"event":"worker_rpc_failed"');
+    expect(text).toContain('"method":"turn/start"');
+    expect(text).toContain('"code":"CODEX_SEND_FAILED"');
+    expect(text).toContain('"detail":"Rejected prompt."');
+    expect(text).toContain('"event":"worker_operation_error","operation_id":"' + operationId + '"');
+    expect(text).not.toContain("reject start");
+  }
+  expect(storage.get_operation(operationId)?.status).toBe("failed");
 });
 
 it.skipIf(process.platform === "win32").each([

@@ -19,7 +19,7 @@ import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
 import type { DelegationSubmissionResult, SubmittedDelegationRun } from "../src/runner/delegation-consumer-types.js";
 import { RootRegistry } from "../src/services/root-registry.js";
-import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const fixturePath = fileURLToPath(new URL("./fixtures/fake-control-plane-server.mjs", import.meta.url));
 const consumers: DelegationConsumer[] = [];
@@ -252,7 +252,7 @@ describe("DelegationConsumer submission recovery", () => {
     if (state === undefined || attempt === undefined) throw new Error("Expected durable submission artifacts.");
     await writeFile(
       join(fixture.root, runPaths(runId).control_plane_path),
-      `${JSON.stringify({ ...state, operation_id: null, project_id: null, last_external_status: null })}\n`,
+      `${JSON.stringify({ ...state, operation_id: null, last_external_status: null })}\n`,
       "utf8"
     );
     await new DelegationAttemptStore(fixture.root).write({ ...attempt, state: "in_flight" });
@@ -359,7 +359,7 @@ describe("DelegationConsumer submission recovery", () => {
     await expectOneLogicalOperation(fixture, runId);
   });
 
-  test("does not infer local completion evidence from an external completed status", async () => {
+  test("records trusted completion once during restart reconciliation", async () => {
     const fixture = await createFixture("operation-status-completed");
     const runId = "2026-08-28T140026Z-completed-observation";
     await submitOnce(fixture, runId);
@@ -375,8 +375,13 @@ describe("DelegationConsumer submission recovery", () => {
     });
     expect((await readEvents(fixture.root, runId)).some(({ event_type }) => event_type === "adapter_event")).toBe(false);
 
-    await recovered.observeAndMapSubmitted({ repoId: "fixture", runId });
-    expect((await readEvents(fixture.root, runId)).filter(({ event_type }) => event_type === "adapter_event")).toHaveLength(1);
+    expect(await readStatus(fixture.root, runId)).toMatchObject({
+      status: "completed", execution: { outcome: "completed", trusted_terminal: true }
+    });
+    await expect(recovered.observeAndMapSubmitted({ repoId: "fixture", runId })).rejects.toMatchObject({
+      diagnostics: { reason: "terminal_status" }
+    });
+    expect((await readEvents(fixture.root, runId)).filter(({ event_type }) => event_type === "completed")).toHaveLength(1);
     expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task")).toHaveLength(1);
   });
 
@@ -645,7 +650,7 @@ async function createFixture(scenario = "valid"): Promise<Fixture> {
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });
   const registry = await RootRegistry.fromConfig({
-    repos: [{ repo_id: "fixture", display_name: "Recovery fixture", root }]
+    repos: [{ repo_id: "fixture", display_name: "Recovery fixture", root, writes: runnerWrites }]
   });
   const executable = await createFakeExecutable(tempRoot, scenario);
   return { root, registry, ...executable };

@@ -21,7 +21,7 @@ import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
 import { AgentRunRuntimeReader } from "../src/services/agent-run-runtime-reader.js";
 import { RootRegistry } from "../src/services/root-registry.js";
-import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const fixturePath = fileURLToPath(new URL("./fixtures/fake-control-plane-server.mjs", import.meta.url));
 const consumers: DelegationConsumer[] = [];
@@ -496,18 +496,18 @@ describe("DelegationConsumer answer consumption", () => {
       throw new Error(`Expected a bound submission result, but the run was closed pre-submit (${recovered.submissionStopReason}).`);
     }
 
-    expect(recovered.status.status).toBe("running");
+    expect(recovered.status.status).toBe("completed");
     expect(recovered.recoveryStopReason).toBe("completed_observed");
     expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(0);
     expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({
       state: "intent"
     });
     expect((await readEvents(fixture.root, runId)).filter(({ event_type, summary }) =>
-      event_type === "adapter_event" && summary === "control_plane_status=completed"
+      event_type === "completed" && summary === "control_plane_status=completed"
     )).toHaveLength(1);
   });
 
-  test.each(["failed", "canceled"] as const)("prioritizes upstream terminal operation %s over answer recovery after restart", async (terminalStatus) => {
+  test.each(["failed", "interrupted"] as const)("prioritizes upstream terminal operation %s over answer recovery after restart", async (terminalStatus) => {
     const fixture = await createFixture("answer-valid");
     const runId = `2026-09-05T150005Z-answer-restart-terminal-${terminalStatus}`;
     await prepareWaiting(fixture, runId);
@@ -627,10 +627,10 @@ describe("DelegationConsumer answer consumption", () => {
     if (consumed === undefined) throw new Error("Expected completed answer consumption to return the observed run.");
     const events = await readEvents(fixture.root, runId);
 
-    expect(consumed.status.status).toBe("running");
+    expect(consumed.status.status).toBe("completed");
     expect(consumed.recoveryStopReason).toBe("completed_observed");
     expect(events.filter(({ event_type, summary }) =>
-      event_type === "adapter_event" && summary === "control_plane_status=completed"
+      event_type === "completed" && summary === "control_plane_status=completed"
     )).toHaveLength(1);
     expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({ state: "consumed" });
     expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
@@ -675,7 +675,7 @@ async function createFixture(scenario: string): Promise<Fixture> {
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });
   const registry = await RootRegistry.fromConfig({
-    repos: [{ repo_id: "fixture", display_name: "Answer fixture", root }]
+    repos: [{ repo_id: "fixture", display_name: "Answer fixture", root, writes: runnerWrites }]
   });
   const executable = await createFakeExecutable(tempRoot, scenario);
   return { root, registry, ...executable };

@@ -3,29 +3,23 @@ import { steerCodexRun } from "../../runner/steer-codex-run.js";
 import { AgentReplyService } from "../../services/agent-reply-service.js";
 import { AgentRunsService } from "../../services/agent-runs-service.js";
 import { CodexResultService } from "../../services/codex-result-service.js";
-import { CodexReviewAttestationService } from "../../services/codex-review-attestation-service.js";
 import { DelegationV3TaskService } from "../../services/delegation-v3-task-service.js";
-import { GitReviewService } from "../../services/git-review-service.js";
-import { IntegrationReviewService } from "../../services/integration-review-service.js";
-import { OperationsPolicy } from "../../services/operations-policy.js";
 import { PathSandbox } from "../../services/path-sandbox.js";
 import { WritePolicy } from "../../services/write-policy.js";
 import { createSuccessEnvelope } from "../../runtime/result-envelope.js";
 import { audit } from "../../runtime/telemetry.js";
 import type { AgentReplyInput } from "../../contracts/agent-reply.contract.js";
 import type { AgentRunsInput } from "../../contracts/agent-runs.contract.js";
-import type { CodexReviewWriteInput } from "../../contracts/codex-review-attestation.contract.js";
 import type { CodexReviewInput } from "../../contracts/codex-task.contract.js";
 import type { CodexCancelInput } from "../../contracts/codex-cancel.contract.js";
 import type { CodexSteerInput } from "../../contracts/codex-steer.contract.js";
 import type { DelegationTaskV3ToolInput, DelegationTaskV3WriteToolInput } from "../../contracts/delegation-v3.contract.js";
-import type { IntegrationReviewWriteInput } from "../../contracts/integration-review.contract.js";
 import { safeTool, type ToolHandler } from "../handler-support.js";
 
 export const prepareCodexTaskHandler: ToolHandler = async (input, context) => safeTool<DelegationTaskV3ToolInput>("repo_prepare_codex_task", input, async (args) => {
   const repo = context.registry.get(args.repo_id);
   const result = await new DelegationV3TaskService(repo.root, new PathSandbox(repo.root), new WritePolicy(repo.writes)).prepare(args);
-  audit({ tool: "repo_prepare_codex_task", repo_id: args.repo_id, run_id: result.run_id, paths: [result.prompt_path, result.result_json_path], warnings: result.warnings });
+  audit({ tool: "repo_prepare_codex_task", repo_id: args.repo_id, run_id: result.run_id, paths: [result.prompt_path, result.manifest_path], warnings: result.warnings });
   return createSuccessEnvelope(result, `Prepared Delegation v3 task ${result.run_id}.`, { warnings: result.warnings });
 });
 
@@ -64,31 +58,7 @@ export const cancelCodexTaskHandler: ToolHandler = async (input, context) => saf
 
 export const codexReviewHandler: ToolHandler = async (input, context) => safeTool<CodexReviewInput>("repo_codex_review", input, async (args) => {
   const repo = context.registry.get(args.repo_id);
-  const result = await new CodexResultService(new PathSandbox(repo.root), new GitReviewService(repo.root, new OperationsPolicy(repo.operations)), repo.root).review(args);
-  audit({ tool: "repo_codex_review", repo_id: args.repo_id, run_id: args.run_id, paths: [result.result_json_path, ...(result.legacy_result_path ? [result.legacy_result_path] : [])], counts: result.git_review ? { changed: result.git_review.changed_paths.length } : undefined, warnings: result.warnings });
-  return createSuccessEnvelope(result, result.result_found ? `Reviewed Codex result ${result.run_id}.` : `Codex result missing for ${result.run_id}.`, { warnings: result.warnings });
-});
-
-export const writeCodexReviewHandler: ToolHandler = async (input, context) => safeTool<CodexReviewWriteInput>("repo_write_codex_review", input, async (args) => {
-  const repo = context.registry.get(args.repo_id);
-  const result = await new CodexReviewAttestationService(
-    repo.root,
-    new PathSandbox(repo.root),
-    new GitReviewService(repo.root, new OperationsPolicy(repo.operations)),
-    new WritePolicy(repo.writes)
-  ).write(args);
-  audit({ tool: "repo_write_codex_review", repo_id: args.repo_id, run_id: args.run_id, paths: result.written_paths.length > 0 ? result.written_paths : [result.review_path], counts: { evidence: args.evidence?.length ?? 0 }, warnings: result.warnings });
-  return createSuccessEnvelope(result, result.dry_run ? `Dry run checked review attestation for ${result.run_id}.` : `Wrote state-bound review attestation for ${result.run_id}.`, { warnings: result.warnings });
-});
-
-export const writeIntegrationReviewHandler: ToolHandler = async (input, context) => safeTool<IntegrationReviewWriteInput>("repo_write_integration_review", input, async (args) => {
-  const repo = context.registry.get(args.repo_id);
-  const result = await new IntegrationReviewService(
-    repo.root,
-    new PathSandbox(repo.root),
-    new OperationsPolicy(repo.operations),
-    new WritePolicy(repo.writes)
-  ).write(args);
-  audit({ tool: "repo_write_integration_review", repo_id: args.repo_id, run_ids: result.run_ids, paths: result.reviewed_paths, counts: { runs: result.run_ids.length, paths: result.path_count }, warnings: result.warnings });
-  return createSuccessEnvelope(result, result.dry_run ? `Dry run checked integration review for ${result.run_ids.length} runs.` : `Wrote integration review for ${result.run_ids.length} runs and ${result.path_count} paths.`, { warnings: result.warnings });
+  const result = await new CodexResultService(repo.root).review(args);
+  audit({ tool: "repo_codex_review", repo_id: args.repo_id, run_id: args.run_id, counts: { changed: result.changed_paths.length }, warnings: result.warnings });
+  return createSuccessEnvelope(result, `Run ${result.run_id}: ${result.status}.`, { warnings: result.warnings });
 });

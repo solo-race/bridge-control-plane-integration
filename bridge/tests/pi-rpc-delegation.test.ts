@@ -13,11 +13,11 @@ import { progressAdmittedRun } from "../src/runner/runner-progress.js";
 import { delegationBaselineSha256V3 } from "../src/services/delegation-v3-normalizer.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { agentRunsHandler, codexReviewHandler, writeCodexTaskHandler } from "../src/tools/handlers/delegation.js";
-import { writeV3Result } from "./fixtures/delegation-v3-run-fixture.js";
-import { DELEGATION_V3_FIXTURE_RUN_ID as runId, technicalTaskInput } from "./fixtures/delegation-v3-fixtures.js";
+import { runnerWrites } from "./fixtures/delegation-v3-run-fixture.js";
 import { createFakeControlPlane, type FakeControlPlaneOptions } from "./fixtures/fake-control-plane-executable.js";
 import { removeRepoFixture } from "./fixtures/repo-fixture.js";
 
+const runId = "2026-07-19T000000Z-delegation-v3-pi";
 const repoId = "bridge-alias";
 const projectId = "worker-project-key";
 const target = { repoId, runId };
@@ -54,7 +54,7 @@ async function fixture(
     repos: [{
       repo_id: repoId, display_name: "Fixture", root,
       ...(mapping === "explicit" ? { pi_project_id: projectId } : {}),
-      writes: { enabled: true, allowed_globs: [".chatgpt/codex-runs/**"] }
+      writes: runnerWrites
     }]
   });
   const controlPlane = await createFakeControlPlane({
@@ -63,7 +63,7 @@ async function fixture(
     ...options
   });
   const runner = { ...baseRunner, ...runnerOptions };
-  const written = await writeCodexTaskHandler({ ...technicalTaskInput(repoId), runner }, { registry });
+  const written = await writeCodexTaskHandler({ ...toolTarget, prompt: "Edit the fixture.", runner }, { registry });
   expect(written).not.toHaveProperty("isError");
   expect(written.structuredContent).toMatchObject(toolTarget);
   const path = written.structuredContent!.manifest_path as string;
@@ -95,11 +95,10 @@ test.each([
   const changed = ["src/app.ts", "src/restore.ts"];
   const outcome = await progressAdmittedRun(f.consumer(), target, {
     ...progressOptions(),
-    // Simulate the Worker editing during execution and writing the structured result.
+    // Simulate the Worker editing during execution.
     onIdle: async () => {
       await writeFile(join(f.root, changed[0]!), "export const value = 3;\n");
       await writeFile(join(f.root, changed[1]!), "export const value = 1;\n");
-      await writeV3Result(f.root, runId, { changed_files: changed });
     }
   });
   expect(outcome).toEqual({ kind: "terminal", status: "completed" });
@@ -108,10 +107,10 @@ test.each([
   expect(calls).toEqual([
     { name: "codex_submit_task", args: {
       runner: "pi_rpc", operation_type: "start_chat", thread_mode: "new_thread",
-      title: "Preserve coherent delegation [2026-07-19 00:00:00Z]",
+      title: `${runId} [2026-07-19 00:00:00Z]`,
       client_request_id: `gpt-repo:${repoId}:${runId}`, cwd: f.root,
       agent_id: `gpt-repo:${repoId}`,
-      message: `Read and execute ${f.manifest.prompt_path} as the authoritative task contract. Do not broaden its authorization or completion contract.`,
+      message: `Read and execute ${f.manifest.prompt_path}. Stay within the assigned permissions and exclusions.`,
       ...model
     } },
     { name: "codex_get_operation_status", args: { operation_id: "operation-1" } },
@@ -123,13 +122,13 @@ test.each([
   const status = await agentRunsHandler(toolTarget, { registry: f.registry });
   expect(status.structuredContent).toMatchObject({
     run: { control_plane_status: "completed", status: {
-      runner: "pi_rpc", status: "completed", result_found: true, changed_paths: changed
+      runner: "pi_rpc", status: "completed", result_found: false, changed_paths: changed
     } }
   });
   expect(JSON.stringify(status.structuredContent)).not.toMatch(/operation-1|worker-project-key/);
   const review = await codexReviewHandler(toolTarget, { registry: f.registry });
   expect(review.structuredContent).toMatchObject({
-    result_found: true, result_source: "RESULT.json", codex_result: { changed_files: changed }
+    status: "completed", changed_paths: changed, execution: { outcome: "completed", trusted_terminal: true }
   });
 });
 
@@ -160,12 +159,10 @@ test("records actual paths on completed turns even when Pi produces no RESULT.js
   const status = await agentRunsHandler(toolTarget, { registry: f.registry });
   expect(status.structuredContent).toMatchObject({ run: {
     control_plane_status: "completed", status: {
-      result_found: true, changed_paths: ["src/restore.ts"], execution: { outcome: "completed", tests: "not_observed" }
+      result_found: false, changed_paths: ["src/restore.ts"], execution: { outcome: "completed", tests: "not_observed" }
     }
   } });
-  expect(JSON.parse(await readFile(join(f.root, f.manifest.result_json_path), "utf8"))).toMatchObject({
-    status: "completed", changed_files: ["src/restore.ts"], tests: []
-  });
+  await expect(readFile(join(f.root, f.manifest.result_json_path))).rejects.toMatchObject({ code: "ENOENT" });
 });
 
 const changes = process.platform === "win32" ? ["stage", "index mode"] : ["stage", "index mode", "chmod"];
@@ -183,13 +180,10 @@ test.each(changes)("detects an unreported %s change to an already dirty path", a
         const blob = execFileSync("git", ["rev-parse", ":" + path], { cwd: f.root, encoding: "utf8" }).trim();
         execFileSync("git", ["update-index", "--cacheinfo", "100755", blob, path], { cwd: f.root });
       }
-      await writeV3Result(f.root, runId, { changed_files: [] });
     }
   })).resolves.toEqual({ kind: "terminal", status: "completed" });
-  expect(await f.runs.readStatus(runId)).toMatchObject({ result_found: true, changed_paths: [path] });
-  expect(JSON.parse(await readFile(join(f.root, f.manifest.result_json_path), "utf8"))).toMatchObject({
-    status: "completed", changed_files: [path]
-  });
+  expect(await f.runs.readStatus(runId)).toMatchObject({ result_found: false, changed_paths: [path] });
+  await expect(readFile(join(f.root, f.manifest.result_json_path))).rejects.toMatchObject({ code: "ENOENT" });
 });
 
 test("does not submit after a queued Pi baseline changes only in the index", async () => {
@@ -325,8 +319,8 @@ test("does not mark Pi canceled until its bound operation ends", async () => {
   await expect(instance.pollSubmitted(target, {
     onIdle: async () => expect(await f.runs.readStatus(runId)).toMatchObject({ status: "running" })
   })).resolves.toMatchObject({
-    stopReason: "canceled", status: {
-      status: "canceled", changed_paths: ["src/app.ts"], result_found: true, execution: { outcome: "canceled" }
+    stopReason: "interrupted", status: {
+      status: "interrupted", changed_paths: ["src/app.ts"], result_found: false, execution: { outcome: "interrupted" }
     }
   });
   expect((await f.controlPlane.readCalls()).filter(({ name }) => name === "codex_interrupt_turn")).toEqual([
@@ -347,20 +341,18 @@ test("records committed and partial Pi edits on Worker failure without claiming 
     }
   })).resolves.toEqual({ kind: "terminal", status: "failed" });
   expect(await f.runs.readStatus(runId)).toMatchObject({
-    status: "failed", changed_paths: ["src/app.ts", "src/restore.ts"], result_found: true,
+    status: "failed", changed_paths: ["src/app.ts", "src/restore.ts"], result_found: false,
     execution: { outcome: "failed", report: null, tests: "not_observed" }
   });
-  expect(JSON.parse(await readFile(join(f.root, f.manifest.result_json_path), "utf8"))).toMatchObject({
-    status: "blocked", changed_files: ["src/app.ts", "src/restore.ts"], tests: []
-  });
+  await expect(readFile(join(f.root, f.manifest.result_json_path))).rejects.toMatchObject({ code: "ENOENT" });
 });
 
 const followUpId = "2026-07-19T000001Z-pi-follow-up";
 
 function writeFollowUp(f: Awaited<ReturnType<typeof fixture>>, runner: "pi_rpc" | "codex_app_server" = "pi_rpc") {
   return writeCodexTaskHandler({
-    ...technicalTaskInput(repoId),
-    title: "Follow up in Pi",
+    repo_id: repoId,
+    prompt: "Follow up in Pi",
     run_id: followUpId,
     runner: { mode: "queued", requested_runner: runner, resume_from_run_id: runId }
   }, { registry: f.registry });

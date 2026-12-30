@@ -6,6 +6,7 @@ import type { Readable, Writable } from "node:stream";
 import { isObject, type Payload } from "./common.js";
 import { pi_action, type ObservedAction } from "./execution_evidence.js";
 import { PROBE_AFTER_MS, PROBE_TIMEOUT_MS, type ExecutionEvent } from "./execution_observation.js";
+import { worker_event } from "./logging_utils.js";
 import { force_stop_runtime, WINDOWS_CMD } from "./runtime_process.js";
 import { NO_SESSION_RESULT, has_output, nonblank } from "./session_result.js";
 
@@ -198,7 +199,8 @@ class Session {
       { cwd: this.cwd, stdio: ["pipe", "pipe", "ignore"], windowsVerbatimArguments: batch, windowsHide: true });
     this.output = records(child.stdout);
     this.closed = new Promise(resolve => {
-      child.once("exit", () => {
+      child.once("exit", (exitCode, signal) => {
+        worker_event("process_exit", { runtime: "pi_rpc", operation_id: this.operation_id, exitCode, signal });
         resolve();
         // A tool may inherit stdout and outlive Pi. Give already-written
         // settlement records a chance to drain, but don't wait for that tool.
@@ -570,6 +572,7 @@ export class PiRpcRunner {
       keep = !session.probe_pending && !session.abort_pending;
       return result;
     } catch (error) {
+      worker_event("rpc_failed", { runtime: "pi_rpc", operation_id }, error);
       if (dispatched && (session.signal.aborted || error instanceof PiTransportError)) {
         const child = session.child;
         const exited = child?.exitCode != null || child?.signalCode != null;

@@ -81,9 +81,12 @@ const AgentRunnerLifecycleStatusSchema = z.enum([
   "awaiting_input",
   "completed",
   "failed",
+  "interrupted",
+  "timed_out",
+  "unknown",
+  // Read-only compatibility with pre-observation records.
   "blocked_policy",
   "blocked_verification",
-  "timed_out",
   "canceled",
   "committed"
 ]);
@@ -91,9 +94,12 @@ const AgentRunnerLifecycleStatusSchema = z.enum([
 export const TERMINAL_RUNNER_STATUSES: ReadonlySet<z.infer<typeof AgentRunnerLifecycleStatusSchema>> = new Set([
   "completed",
   "failed",
+  "interrupted",
+  "timed_out",
+  "unknown",
+  // Read-only compatibility with pre-observation records.
   "blocked_policy",
   "blocked_verification",
-  "timed_out",
   "canceled",
   "committed"
 ]);
@@ -109,16 +115,6 @@ const AgentRunnerCommitStateSchema = z.object({
   allowed: z.boolean(),
   status: z.enum(["skipped", "committed", "failed"]),
   commit_sha: z.string().nullable().default(null)
-}).strict();
-
-const CodexReviewPayloadSchema = z.object({
-  repo_id: z.string().min(1),
-  run_id: AgentRunnerRunIdSchema
-}).strict();
-
-const LegacyShipReviewPayloadSchema = z.object({
-  repo_id: z.string().min(1),
-  paths: z.array(z.string()).max(100)
 }).strict();
 
 export const LegacyAgentRunnerStatusV1Schema = z.object({
@@ -141,11 +137,6 @@ export const LegacyAgentRunnerStatusV1Schema = z.object({
   changed_paths: z.array(z.string()).default([]),
   validation: AgentRunnerValidationStateSchema,
   commit: AgentRunnerCommitStateSchema,
-  review: z.object({
-    repo_codex_review: CodexReviewPayloadSchema,
-    repo_ship_review: LegacyShipReviewPayloadSchema,
-    instructions: z.array(z.string().min(1).max(500)).max(4)
-  }).strict().optional(),
   warnings: z.array(z.string()).default([])
 }).strict();
 
@@ -155,14 +146,15 @@ const DigestSchema = z.string().regex(/^[a-f0-9]{64}$/);
 // the repository's commit gate. Never infer one of these from another.
 export const RunnerExecutionSchema = z.object({
   operation_status: ControlPlaneOperationStatusValueSchema,
-  outcome: z.enum(["completed", "failed", "canceled", "unknown"]),
+  trusted_terminal: z.boolean().optional(),
+  outcome: z.enum(["completed", "failed", "interrupted", "timed_out", "unknown", "canceled"]),
   process_exit_code: z.number().int().nullable(),
   session_result: ControlPlaneSessionResultSchema.nullable(),
   evidence: ControlPlaneExecutionEvidenceSchema.nullable(),
   tests: z.enum(["not_observed", "unknown", "passed", "failed"]),
   report: z.string().max(16_384).nullable(),
   report_truncated: z.boolean(),
-  result_sha256: DigestSchema.nullable(),
+  result_sha256: DigestSchema.nullable().optional(),
   git_diff: z.object({
     sha256: DigestSchema,
     truncated: z.boolean(),
@@ -178,7 +170,6 @@ export type RunnerExecution = z.infer<typeof RunnerExecutionSchema>;
 export const AgentRunnerStatusSchema = z.object({
   schema_version: z.literal(2).default(2),
   manifest_version: z.union([z.literal(1), z.literal(2), z.literal(3)]),
-  review_requirement: z.enum(["product_required", "technical_only", "legacy_unavailable"]),
   repo_id: z.string().min(1),
   run_id: AgentRunnerRunIdSchema,
   runner: AgentRunnerNameSchema,
@@ -197,24 +188,12 @@ export const AgentRunnerStatusSchema = z.object({
   worktree_fingerprint_before: z.string().nullable().default(null),
   worktree_fingerprint_after: z.string().nullable().default(null),
   changed_paths: z.array(z.string()).default([]),
-  validation: AgentRunnerValidationStateSchema,
-  commit: AgentRunnerCommitStateSchema,
-  review: z.object({
-    repo_codex_review: CodexReviewPayloadSchema,
-    legacy_repo_ship_review: LegacyShipReviewPayloadSchema.optional(),
-    instructions: z.array(z.string().min(1).max(500)).max(4)
-  }).strict().optional(),
+  validation: AgentRunnerValidationStateSchema.optional(),
+  commit: AgentRunnerCommitStateSchema.optional(),
   warnings: z.array(z.string()).default([])
 }).strict().superRefine((value, context) => {
-  if (value.manifest_version === 3) {
-    if (value.legacy_result_path !== undefined) {
-      context.addIssue({ code: "custom", path: ["legacy_result_path"], message: "Delegation v3 runner status cannot expose a legacy markdown result path." });
-    }
-    if (value.review_requirement === "legacy_unavailable") {
-      context.addIssue({ code: "custom", path: ["review_requirement"], message: "Delegation v3 runner status requires an explicit product or technical review requirement." });
-    }
-  } else if (value.review_requirement !== "legacy_unavailable") {
-    context.addIssue({ code: "custom", path: ["review_requirement"], message: "Historical runner status cannot claim a Delegation v3 review requirement." });
+  if (value.manifest_version === 3 && value.legacy_result_path !== undefined) {
+    context.addIssue({ code: "custom", path: ["legacy_result_path"], message: "Delegation v3 runner status cannot expose a legacy markdown result path." });
   }
 });
 
@@ -269,7 +248,7 @@ export const AgentRunnerSupervisorStateSchema = z.object({
 }).strict();
 
 // Retain the complete v1 vocabulary for historical logs, including lifecycle events no longer emitted.
-export const AgentRunnerEventTypeSchema = z.enum([
+const AgentRunnerEventTypeSchema = z.enum([
   "queued",
   "claimed",
   "started",
@@ -287,6 +266,8 @@ export const AgentRunnerEventTypeSchema = z.enum([
   "commit_completed",
   "completed",
   "failed",
+  "interrupted",
+  "unknown",
   "timed_out",
   "canceled"
 ]);
@@ -505,7 +486,6 @@ export type AgentRunnerSupervisorState = z.infer<typeof AgentRunnerSupervisorSta
 export type AgentRunnerStatusInput = z.input<typeof AgentRunnerStatusSchema>;
 export type AgentRunnerEvent = z.infer<typeof AgentRunnerEventSchema>;
 export type AgentRunnerEventInput = z.input<typeof AgentRunnerEventSchema>;
-export type AgentRunnerEventType = z.infer<typeof AgentRunnerEventTypeSchema>;
 export type AgentRunnerLock = z.infer<typeof AgentRunnerLockSchema>;
 export type AgentRunnerControlPlaneProjection = z.infer<typeof AgentRunnerControlPlaneProjectionSchema>;
 export type AgentRunnerControlPlaneState = z.infer<typeof AgentRunnerControlPlaneStateSchema>;

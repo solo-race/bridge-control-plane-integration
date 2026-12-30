@@ -1,4 +1,4 @@
-import type { DelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
+import type { QueuedDelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import type { AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import type { DelegationRunRecord } from "../delegation/run-store.js";
 import type { RootRegistry } from "../services/root-registry.js";
@@ -9,7 +9,7 @@ export type DelegationRunSelectionInput = {
   runId: string;
 };
 
-export type DelegationV3RunRecord = DelegationRunRecord & { manifest: DelegationRunManifestV3 };
+export type DelegationV3RunRecord = DelegationRunRecord & { manifest: QueuedDelegationRunManifestV3 };
 
 type SelectedRun = DelegationRunSelectionInput & {
   root: string;
@@ -41,7 +41,9 @@ export type DelegationPollStopReason =
   | "completed_observed"
   | "awaiting_input"
   | "failed"
-  | "canceled"
+  | "interrupted"
+  | "timed_out"
+  | "unknown"
   | "poll_not_recommended"
   | "runtime_budget_exhausted"
   | "stop_requested";

@@ -86,9 +86,10 @@ export class PatchsetService {
     const ledger = await patchsetLedgerState(this.root, args.repo_id, args.patchset_id);
     const applied = Boolean(ledger.applyEntry && !ledger.rollbackEntry);
     const rolledBack = Boolean(ledger.rollbackEntry);
-    const gitReview = await new GitReviewService(this.root, this.operationsPolicy).review({
+    const gitReview = await new GitReviewService(this.root).review({
       repo_id: args.repo_id,
       detail: "compact",
+      paths: patchsetAffectedPaths(manifest.files),
       ...(args.max_files ? { max_files: args.max_files } : {})
     });
     return PatchsetReviewResultSchema.parse({

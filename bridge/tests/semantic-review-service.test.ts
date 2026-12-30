@@ -23,11 +23,11 @@ describe("SemanticReviewService", () => {
     const categories = result.findings.map((finding) => finding.category);
     expect(categories).toEqual(expect.arrayContaining(["public_contract", "api_schema", "configuration", "async_error", "test_gap"]));
     const contract = result.findings.find((finding) => finding.category === "public_contract");
-    expect(contract).toMatchObject({ priority: "high", confidence: "high", blocks_ship: true, path: "src/api.ts" });
+    expect(contract).toMatchObject({ priority: "high", confidence: "high", path: "src/api.ts" });
     expect(contract?.affected_symbols).toContain("ApiResponse");
     expect(contract?.related_paths).toContain("tests/api.test.ts");
-    expect(result.ship_readiness.status).toBe("review_required");
-    expect(result.summary.blocking).toBeGreaterThan(0);
+    expect(result).not.toHaveProperty("ship_readiness");
+    expect(result.summary.high).toBeGreaterThan(0);
   });
 
   test("detects schema changes without migrations and authorization control-flow changes", async () => {
@@ -55,7 +55,7 @@ describe("SemanticReviewService", () => {
 
     const result = await review(root, { paths: ["src/internal-renamed.ts"] });
     expect(result.findings).toEqual([]);
-    expect(result.ship_readiness.status).toBe("ready");
+    expect(result).not.toHaveProperty("ship_readiness");
   });
 
   test("marks malformed validation evidence invalid rather than giving a clean review", async () => {
@@ -64,7 +64,7 @@ describe("SemanticReviewService", () => {
     await mkdir(dir, { recursive: true });
     await writeFile(join(dir, "latest.json"), "{");
     const result = await review(root);
-    expect(result.ship_readiness).toMatchObject({ status: "review_required", validation_status: "invalid" });
+    expect(result.validation_status).toBe("invalid");
     expect(result.warnings).toContain("FAILURE_VALIDATION_LATEST_INVALID");
   });
 
@@ -78,8 +78,8 @@ describe("SemanticReviewService", () => {
     await writeFile(join(root, ".chatgpt", "validation", "latest.json"), JSON.stringify({ artifact_path: artifactPath }));
 
     const result = await review(root, { categories: ["test_gap"] });
-    expect(result.findings.every((finding) => finding.blocks_ship === false)).toBe(true);
-    expect(result.ship_readiness).toMatchObject({ status: "review_required", validation_status: "failed", blocking_finding_ids: [] });
+    expect(result.findings.every((finding) => !("blocks_ship" in finding))).toBe(true);
+    expect(result.validation_status).toBe("failed");
     expect(result.next_tool_payloads.repo_failure_diagnose).toEqual({ repo_id: "fixture" });
   });
 });

@@ -1,41 +1,22 @@
-import { sha256 } from "../runtime/sha256.js";
-import { DelegationResultV3Schema } from "../contracts/delegation-v3.contract.js";
-import type { RunnerExecution } from "../delegation/artifact-contracts.js";
-import type { DelegationV3RunRecord } from "./delegation-consumer-types.js";
+import type { QueuedDelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
+import { type RunnerExecution } from "../delegation/artifact-contracts.js";
 import { writeSafeRunJson } from "../delegation/safe-artifact.js";
-import { findSecretValues, PRIVATE_KEY_MARKER } from "../policies/secret-patterns.js";
-import { DEFAULT_LIMITS } from "../policies/limits.js";
-import { RepoReaderError } from "../runtime/errors.js";
-import { hasFsErrorCode } from "../runtime/fs-helpers.js";
+import { PRIVATE_KEY_MARKER } from "../policies/secret-patterns.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
-import { matchesAnyPattern } from "../services/codex-task-policy.js";
+import { sha256 } from "../runtime/sha256.js";
+import { serviceEvent } from "../runtime/telemetry.js";
+import { isRunMetadata } from "../policies/delegation-control-artifacts.js";
+import { createDelegationPathFilter } from "../services/codex-task-policy.js";
 import { runGitBounded } from "../services/git-exec.js";
-import { GitService, isGitEvidenceError } from "../services/git-service.js";
+import { gitPathStateChanged, GitService, type GitPathState } from "../services/git-service.js";
 import { IgnoreEngine } from "../services/ignore-engine.js";
-import type { ControlPlaneOperation } from "./control-plane-contracts.js";
+import { uniqueSorted } from "../services/unique.js";
+import type { SubmittedDelegationRun } from "./delegation-consumer-types.js";
+import type { TerminalTransition } from "./delegation-observation.js";
 
 const MAX_REPORT_CHARS = 16_384;
 const MAX_PATCH_BYTES = 256 * 1024;
 const MAX_FILES = 100;
-
-function isArtifactWriteError(error: unknown): boolean {
-  // Unlike optional steering state, a receipt must surface storage faults such as EIO.
-  return error instanceof RepoReaderError
-    ? error.code === "AGENT_RUN_ARTIFACT_INVALID"
-    : hasFsErrorCode(error, "ENOENT", "EACCES", "EPERM", "EROFS", "ENOSPC", "EDQUOT");
-}
-
-function executionOutcome(operation: ControlPlaneOperation): RunnerExecution["outcome"] {
-  switch (operation.status) {
-    case "completed": return operation.reconciliationState?.trustedTerminal === false ? "unknown" : "completed";
-    case "failed":
-    case "aborted": return "failed";
-    case "cancelled":
-    case "canceled":
-    case "interrupted": return "canceled";
-    default: return "unknown";
-  }
-}
 
 function testOutcome(evidence: RunnerExecution["evidence"]): RunnerExecution["tests"] {
   const tests = evidence?.actions.filter((action) => action.kind === "command" && action.test !== null) ?? [];
@@ -45,115 +26,140 @@ function testOutcome(evidence: RunnerExecution["evidence"]): RunnerExecution["te
   return tests.every(({ outcome, exitCode }) => outcome === "succeeded" && exitCode === 0) ? "passed" : "unknown";
 }
 
-// Match writeSafeRunJson's exact UTF-8 representation, not the agent's text.
-function serialized(value: unknown): string {
-  return JSON.stringify(value, null, 2) + "\n";
+// Include previously dirty files that became clean, or whose staged version
+// alone changed. New manifests have an indexed state for every dirty path.
+export function indexedBaselineDrift(manifest: QueuedDelegationRunManifestV3, current: GitPathState[]): string[] {
+  const states = new Map(current.map((state) => [state.path, state]));
+  return manifest.baseline.initial_path_states!
+    .filter((state) => gitPathStateChanged(state, states.get(state.path), true))
+    .map((state) => state.path);
 }
 
-// The 256 KiB status record includes both changed_paths and artifact hashes.
-// Limit each path list by its encoded size, leaving room for the report and
-// command receipts. Review always uses the complete set or no receipt.
-export function boundedStatusPaths(paths: string[]): string[] {
-  let bytes = 0;
-  const end = paths.findIndex((path) => {
-    bytes += Buffer.byteLength(JSON.stringify(path)) + 6;
-    return bytes > 48 * 1024;
-  });
-  return end < 0 ? paths : paths.slice(0, end);
-}
-
-async function snapshotChanges(root: string, run: DelegationV3RunRecord, paths: string[]) {
-  const { effective_scope: scope, effective_forbidden_paths: forbidden } = run.manifest.authorization;
+// Bound the JSON representation (also used for artifact hashes) and the
+// pathspec command line on Windows. Do not expose unauthorized patch data.
+function snapshotPaths(manifest: QueuedDelegationRunManifestV3, paths: string[], warnings: string[]) {
+  const allowed = createDelegationPathFilter(manifest.authorization);
   const ignore = new IgnoreEngine();
-  const selected = boundedStatusPaths(paths.filter((path) => matchesAnyPattern(path, scope) && !matchesAnyPattern(path, forbidden)
-    && !ignore.isIgnored(path) && !ignore.isSensitiveCandidate(path) && redactSensitiveText(path) === path
-    && Buffer.byteLength(path) <= 512).slice(0, MAX_FILES));
+  const visible = paths.filter((path) => allowed(path) && !ignore.isIgnored(path) && !ignore.isSensitiveCandidate(path)
+    && redactSensitiveText(path) === path && Buffer.byteLength(path) <= 512);
+  if (visible.length !== paths.length) warnings.push("RUNNER_PATHS_FILTERED");
+  let bytes = 0;
+  const selected = visible.slice(0, MAX_FILES);
+  const end = selected.findIndex((path) => {
+    bytes += Buffer.byteLength(JSON.stringify(path)) + 6;
+    return bytes > 24 * 1024;
+  });
+  if (end >= 0) selected.length = end;
+  if (selected.length < visible.length) warnings.push("AGENT_RUN_STATUS_PATHS_TRUNCATED");
+  return selected;
+}
+
+async function snapshotChanges(
+  { root, run }: SubmittedDelegationRun,
+  git: GitService,
+  selected: string[],
+  count: number,
+  refreshLease: () => Promise<void>
+) {
   const base = run.manifest.baseline.head_sha;
-  // A worktree patch alone misses staged-only changes. Untracked and binary
-  // outputs are represented by file digests, never by arbitrary raw bytes.
+  // Capture the complete staged and worktree comparisons to the same base.
+  // Untracked and binary outputs have digests, not arbitrary raw bytes.
   const patch = async (staged: boolean) => {
     if (!selected.length) return "";
     const result = await runGitBounded({
       root,
-      args: ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
+      args: ["--literal-pathspecs", "diff", "--raw", "-z", "--patch", "--submodule=short",
+        "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
         ...(staged ? ["--cached"] : []), base, "--", ...selected],
       max_stdout_bytes: MAX_PATCH_BYTES, allow_stdout_truncation: true,
       env: { PATH: process.env.PATH ?? "", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" }
     });
-    if (result.stdout_truncated || result.stdout.match(PRIVATE_KEY_MARKER) || findSecretValues(result.stdout).length) return null;
-    return result.stdout;
+    if (result.stdout_truncated) return null;
+    if (!result.stdout) return "";
+    // Even literal Git pathspecs recurse when a file becomes a directory.
+    // Check the actual path list from this same diff before saving any bytes.
+    // With renames off, --raw -z is a series of metadata/path pairs.
+    const end = result.stdout.indexOf("\0\0");
+    if (end < 0) return null;
+    const records = result.stdout.slice(0, end).split("\0");
+    if (records.length % 2 || records.some((value, i) => i % 2 && !selected.includes(value))) return null;
+    const patchText = result.stdout.slice(end + 2);
+    if (patchText.match(PRIVATE_KEY_MARKER) || redactSensitiveText(patchText) !== patchText
+      || Buffer.byteLength(JSON.stringify(patchText)) > MAX_PATCH_BYTES) return null;
+    return patchText;
   };
-  const [states, worktree, index] = await Promise.all([
-    new GitService(root).pathStates(selected, true), patch(false), patch(true)
-  ]);
-  const truncated = selected.length < paths.length || worktree === null || index === null;
+  const [states, worktree, index] = await Promise.all([git.pathStates(selected, true), patch(false), patch(true)]);
+  const truncated = selected.length < count || worktree === null || index === null;
   const snapshot = { base, truncated, worktree, index, states };
+  // Git inspection may outlast our lease. Never overwrite another owner's
+  // frozen snapshot after a takeover.
+  await refreshLease();
   await writeSafeRunJson(root, `${run.run_dir}/runner.diff.json`, snapshot);
   return {
-    git_diff: { sha256: sha256(serialized(snapshot)), truncated, changed_count: paths.length },
+    git_diff: { sha256: sha256(JSON.stringify(snapshot, null, 2) + "\n"), truncated, changed_count: count },
     artifacts: states.filter((state) => state.kind === "file").map(({ path, content_sha256 }) => ({ path, sha256: content_sha256 }))
   };
 }
 
-/**
- * Write a compatibility receipt for review/lineage, never read it to decide
- * whether execution finished. The only narrative is the bound turn's report.
- */
-export async function recordObservedExecution(
-  root: string,
-  run: DelegationV3RunRecord,
-  operation: ControlPlaneOperation,
-  paths: string[] | undefined
-): Promise<{ execution: RunnerExecution; warnings: string[] }> {
+/** Evidence collection cannot change the execution outcome or synthesize a model result. */
+export async function terminalEvidence(
+  subject: SubmittedDelegationRun, outcome: TerminalTransition, refreshLease: () => Promise<void>
+) {
+  const { root, run, operation } = subject;
+  const { baseline } = run.manifest;
   const warnings: string[] = [];
   const evidence = operation.executionEvidence ?? null;
   const report = redactSensitiveText(operation.finalReport?.text ?? "").replaceAll("\0", "").trim();
   const execution: RunnerExecution = {
     operation_status: operation.status,
-    outcome: executionOutcome(operation),
+    trusted_terminal: operation.reconciliationState?.trustedTerminal === true,
+    outcome,
     process_exit_code: operation.executionObservation?.process?.exitCode ?? null,
     session_result: operation.sessionResult ?? null,
     evidence,
     tests: testOutcome(evidence),
-    report: report.slice(0, MAX_REPORT_CHARS) || null,
+    report: report.match(PRIVATE_KEY_MARKER) ? "[REDACTED_SECRET]" : report.slice(0, MAX_REPORT_CHARS) || null,
     report_truncated: !!operation.finalReport?.truncated || report.length > MAX_REPORT_CHARS,
-    result_sha256: null, git_diff: null, artifacts: []
+    git_diff: null, artifacts: []
   };
-  if (paths) {
-    try {
-      Object.assign(execution, await snapshotChanges(root, run, paths));
-      if (execution.git_diff?.truncated) warnings.push("RUNNER_DIFF_TRUNCATED");
-    } catch (error) {
-      if (!isGitEvidenceError(error) && !isArtifactWriteError(error)) throw error;
-      warnings.push("RUNNER_DIFF_UNAVAILABLE");
+
+  const fields = {
+    execution,
+    head_before: baseline.head_sha,
+    head_after: null as string | null,
+    worktree_fingerprint_before: baseline.worktree_fingerprint,
+    worktree_fingerprint_after: null as string | null,
+    changed_paths: [] as string[]
+  };
+  const git = new GitService(root);
+  let warning = "CODEX_GIT_EVIDENCE_UNAVAILABLE";
+  try {
+    const status = await git.status();
+    fields.head_after = status.head_sha;
+    const [fingerprint, committed, current] = await Promise.all([
+      git.worktreeFingerprint(status.files),
+      git.committedPathsSince(baseline.head_sha, status.head_sha),
+      git.pathStates(baseline.initial_changed_paths, true)
+    ]);
+    fields.worktree_fingerprint_after = fingerprint;
+    if (committed === undefined) {
+      // HEAD changed to unrelated history. A diff would include other work.
+      warnings.push("CODEX_BASELINE_HEAD_MISMATCH");
+      return { fields, warnings };
     }
+    const initial = new Set(baseline.initial_changed_paths);
+    const added = status.files.flatMap(({ original_path, path }) => original_path ? [original_path, path] : [path])
+      .filter((path) => !initial.has(path) && !isRunMetadata(path));
+    const paths = uniqueSorted([...added, ...indexedBaselineDrift(run.manifest, current), ...committed]);
+    fields.changed_paths = snapshotPaths(run.manifest, paths, warnings);
+    warning = "RUNNER_DIFF_UNAVAILABLE";
+    Object.assign(execution, await snapshotChanges(subject, git, fields.changed_paths, paths.length, refreshLease));
+    if (execution.git_diff?.truncated) warnings.push("RUNNER_DIFF_TRUNCATED");
+  } catch (error) {
+    warnings.push(warning);
+    serviceEvent("runner_evidence_error", {
+      run_id: run.run_id, repo_id: run.repo_id, operation_id: operation.operationId, warning
+    }, error);
   }
-  const commands = evidence?.actions.filter(({ kind }) => kind === "command") ?? [];
-  const label = (action: typeof commands[number]) =>
-    `${action.test ?? action.command ?? "command"}: ${action.outcome} (exit ${action.exitCode ?? "unknown"})`;
-  const tests = commands.filter(({ test }) => test !== null).map(label);
-  if (evidence?.truncated) tests.unshift(`Earlier test observations: ${evidence.earlierTests ?? "unknown"}`);
-  const completed = execution.outcome === "completed";
-  const summary = execution.report ?? `Runner execution: ${execution.outcome}. No final report was observed.`;
-  const receipt = DelegationResultV3Schema.safeParse({
-    schema_version: 3, repo_id: run.repo_id, run_id: run.run_id,
-    status: completed ? "completed" : "blocked",
-    summary, changed_files: paths ?? [],
-    commands_run: commands.map(label), tests,
-    scope_extension_required: [], blockers: completed ? [] : [`Runner execution: ${execution.outcome}.`], followups: []
-  });
-  // Do not publish a partial path list as if it were complete.
-  const text = receipt.success ? serialized(receipt.data) : undefined;
-  if (text && Buffer.byteLength(text) <= DEFAULT_LIMITS.max_bytes_per_file) {
-    try {
-      await writeSafeRunJson(root, run.result_json_path, receipt.data);
-      execution.result_sha256 = sha256(text);
-    } catch (error) {
-      if (!isArtifactWriteError(error)) throw error;
-      warnings.push("RUNNER_RECEIPT_WRITE_FAILED");
-    }
-  } else {
-    warnings.push("RUNNER_RECEIPT_UNREPRESENTABLE");
-  }
-  return { execution, warnings };
+  return { fields, warnings };
 }

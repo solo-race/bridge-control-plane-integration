@@ -1,27 +1,18 @@
 import { TERMINAL_RUNNER_STATUSES, type AgentRunnerEvent, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import type { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
-import { matchesBoundOperation } from "./delegation-binding.js";
+import { matchesBoundOperation, type OperationBinding } from "./delegation-binding.js";
 import type { ControlPlaneOperation } from "./control-plane-contracts.js";
-import type { SubmittedOperationBinding, ConsumerSession } from "./delegation-session.js";
+import type { ConsumerSession } from "./delegation-session.js";
 import type {
   DelegationRunSelectionInput,
   EligibleDelegationRun,
   SubmittedDelegationRun
 } from "./delegation-consumer-types.js";
 
-export type TerminalTransition = "failed" | "canceled" | "timed_out";
+export type TerminalTransition = "completed" | "failed" | "interrupted" | "timed_out" | "unknown";
 
-export const TERMINAL_OPERATION_STATUSES = new Set<ControlPlaneOperation["status"]>([
-  "completed",
-  "failed",
-  "aborted",
-  "cancelled",
-  "canceled",
-  "interrupted",
-  "orphaned",
-  "unknown_after_app_server_exit"
-]);
+export { TERMINAL_OPERATION_STATUSES } from "./control-plane-contracts.js";
 
 export function buildSubmittedObservation(
   selected: EligibleDelegationRun,
@@ -49,7 +40,7 @@ export async function connectHealthyAdapter(adapter: CodexControlPlaneAdapter): 
 
 export async function readBoundOperation(
   adapter: CodexControlPlaneAdapter,
-  binding: SubmittedOperationBinding
+  binding: OperationBinding
 ): Promise<ControlPlaneOperation> {
   const operation = await adapter.getStatus(binding.operationId);
   if (!matchesBoundOperation(operation, binding)) {

@@ -1,479 +1,99 @@
-import {
-  CodexReviewInputSchema,
-  type CodexParsedResult,
-  type CodexProductReview,
-  type CodexReviewAttestationStatus,
-  type CodexReviewInput,
-  type CodexReviewResult
-} from "../contracts/codex-task.contract.js";
+import { z } from "zod";
+import { RunDiffSchema, type CodexReviewInput, type CodexReviewResult } from "../contracts/codex-task.contract.js";
+import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
 import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
-import { MAX_HANDOFF_BYTES } from "../delegation/artifact-contracts.js";
-import { readObservedTerminal, receiptMatches } from "./runner-receipt.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
-import { RepoReaderError } from "../runtime/errors.js";
-import { isNotFoundError } from "../runtime/fs-helpers.js";
-import { readFilePrefix } from "./bounded-read.js";
-import {
-  correlateReviewAcceptance,
-  correlateCodexReviewPaths,
-  emptyScopeEvidence,
-  readReviewPathStates
-} from "./codex-review-evidence.js";
-import { applyCodexReviewReadiness, evaluateCodexTechnicalReadiness } from "./codex-review-readiness.js";
-import { parseLegacyCodexResult } from "../legacy/codex-v2/result.js";
-import { parseJson, parseStructuredCodexResult } from "./codex-result-parser.js";
-import { delegationConnectedChangePaths } from "./delegation-v3-normalizer.js";
-import type { DelegationResultV3 } from "../contracts/delegation-v3.contract.js";
-import { parseCodexRunManifest, type CodexRunManifest } from "./codex-run-manifest.js";
-import { evaluateCodexRunIntegrity } from "./codex-run-integrity.js";
-import type { GitReviewService } from "./git-review-service.js";
-import { PathSandbox } from "./path-sandbox.js";
-import { redactSecretValues } from "../policies/secret-patterns.js";
-import { readUserAcceptance } from "./user-acceptance.js";
-import { codexRunPaths } from "./codex-run-paths.js";
-import { reviewLoopContext } from "./codex-lineage-service.js";
-import { GitService } from "./git-service.js";
-import { readDelegationHeadEvidence } from "./delegation-v3-commits.js";
-import { buildCodexReviewState, inspectCodexReviewAttestation } from "./codex-review-state.js";
-import {
-  buildDelegationV3ProductEvidence,
-  deriveCodexProductReview
-} from "./delegation-v3-product-evidence.js";
+import { isRepoRelativeFilePath } from "../policies/repo-relative-file-path.js";
+import { PRIVATE_KEY_MARKER } from "../policies/secret-patterns.js";
+import { RepoReaderError, isArtifactReadError } from "../runtime/errors.js";
+import { redactSensitiveText } from "../runtime/result-envelope.js";
+import { sha256 } from "../runtime/sha256.js";
+import { boundedAgentRunWarnings, readBoundStatus } from "./agent-run-public-state.js";
 
-const EMPTY_RESULT: CodexParsedResult = {
-  status: "unknown",
-  summary: "",
-  changed_files: [],
-  commands_run: [],
-  tests: [],
-  acceptance_criteria: [],
-  blockers: [],
-  followups: [],
-  source: "RESULT.json",
-  raw_text: ""
-};
+const historicalReport = z.object({
+  repo_id: z.string().optional(),
+  run_id: z.string().optional(),
+  status: z.string().optional(),
+  summary: z.string().optional(),
+  tests: z.array(z.string()).optional(),
+  commands_run: z.array(z.string()).optional(),
+  changed_files: z.array(z.string()).optional()
+});
 
+function safeText(value: string): string {
+  return value.match(PRIVATE_KEY_MARKER) ? "[REDACTED_SECRET]" : redactSensitiveText(value);
+}
+
+// Intentionally has no Git, worktree reader, policy evaluator or writer. A
+// missing or damaged snapshot cannot be regenerated from a later checkout.
 export class CodexResultService {
-  constructor(
-    private readonly sandbox: PathSandbox,
-    private readonly gitReviewService: GitReviewService,
-    private readonly root?: string
-  ) {}
+  constructor(private readonly root: string) {}
 
-  async review(rawInput: CodexReviewInput): Promise<CodexReviewResult> {
-    const input = CodexReviewInputSchema.parse(rawInput);
-    const paths = codexRunPaths(input.run_id);
+  async review(input: CodexReviewInput): Promise<CodexReviewResult> {
+    const store = new DelegationRunStore(this.root);
+    const run = await store.readRun(input.run_id);
+    if (run.repo_id !== input.repo_id) throw new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "Run belongs to another repository.");
     const warnings: string[] = [];
-    const manifest = await this.readManifest(paths.manifestPath, input.repo_id, input.run_id, paths, warnings);
-    const prompt = await this.readOptionalText(paths.promptPath, false, MAX_HANDOFF_BYTES);
-    const integrityResult = evaluateCodexRunIntegrity(manifest, prompt, paths);
-    const integrity = integrityResult.integrity;
-    warnings.push(...integrityResult.warnings);
-
-    const observed = manifest?.schema_version === 3 && manifest.result_mode === "runner_observed";
-    const terminal = observed && this.root ? await readObservedTerminal(this.root, manifest) : undefined;
-    const outcomes = async (state: CodexReviewResult["review_state"]) => {
-      if (!observed || !this.root) return {};
-      return { outcomes: {
-        execution: terminal?.execution?.outcome ?? "unknown" as const,
-        tests: terminal?.execution?.tests ?? "not_observed" as const,
-        user_acceptance: await readUserAcceptance(this.root, input.repo_id, input.run_id, state),
-        runner_commit_allowed: terminal?.commit.allowed ?? false
-      } };
-    };
-    const rawResult = observed && this.root
-      ? await readSafeRunArtifact(this.root, paths.resultJsonPath, DEFAULT_LIMITS.max_bytes_per_file)
-      : await this.readOptionalText(paths.resultJsonPath, false);
-    const unbound = observed && rawResult !== undefined && !receiptMatches(terminal, rawResult);
-    if (unbound) warnings.push("RUNNER_RECEIPT_MISMATCH");
-    const structuredText = rawResult === undefined || unbound ? undefined : redactSecretValues(rawResult);
-    const legacyText = structuredText === undefined && manifest?.schema_version !== 3
-      ? await this.readOptionalText(paths.resultPath)
-      : undefined;
-    if (!observed && structuredText === undefined && manifest?.schema_version === 3) {
-      if (await this.resolveOptionalFile(paths.resultPath)) warnings.push("DELEGATION_V3_RESULT_JSON_REQUIRED");
-    }
-    if (structuredText === undefined && legacyText === undefined) {
-      const reviewLoop = await reviewLoopContext(this.root, input.repo_id, manifest);
-      const emptyScope = emptyScopeEvidence();
-      const { acceptanceEvidence, technicalAcceptanceEvidence, productAcceptanceEvidence } =
-        correlateReviewAcceptance(manifest, EMPTY_RESULT);
-      const technicalReadiness = evaluateCodexTechnicalReadiness({
-        integrity,
-        baselineVerified: false,
-        scope: emptyScope,
-        technicalAcceptance: technicalAcceptanceEvidence,
-        status: undefined,
-        resultFound: false,
-        connectedChangesComplete: false,
-        manifest
-      });
-      const productReview = deriveCodexProductReview(manifest);
-      const productEvidence = buildDelegationV3ProductEvidence({
-        manifest,
-        integrity,
-        scope: emptyScope
-      });
-      const reviewState = buildCodexReviewState({
-        manifest: manifest?.schema_version === 3 ? manifest : undefined,
-        promptText: prompt,
-        resultFound: false,
-        technicalReadiness,
-        productReview,
-        productEvidence,
-        scopeEvidence: emptyScope,
-        technicalAcceptance: technicalAcceptanceEvidence,
-        productAcceptance: productAcceptanceEvidence
-      });
-      const reviewAttestation = this.root
-        ? await inspectCodexReviewAttestation({
-            root: this.root,
-            reviewPath: paths.reviewPath,
-            repoId: input.repo_id,
-            runId: input.run_id,
-            currentState: reviewState
-          })
-        : { status: "unavailable" as const, review_path: paths.reviewPath, reasons: ["REVIEW_STATE_UNAVAILABLE"] };
-      return {
-        ok: true,
-        repo_id: input.repo_id,
-        run_id: input.run_id,
-        ...(manifest?.schema_version === 3 ? {} : { legacy_result_path: paths.resultPath }),
-        result_json_path: paths.resultJsonPath,
-        result_found: false,
-        ...await outcomes(reviewState),
-        integrity,
-        scope_evidence: emptyScope,
-        acceptance_evidence: acceptanceEvidence,
-        technical_acceptance_evidence: technicalAcceptanceEvidence,
-        product_acceptance_evidence: productAcceptanceEvidence,
-        technical_readiness: technicalReadiness,
-        product_review: productReview,
-        product_evidence: productEvidence,
-        review_state: reviewState,
-        review_attestation: reviewAttestation,
-        review_loop: reviewLoop.metadata,
-        next_steps: [
-          observed
-            ? "No bound runner receipt is available. Check repo_agent_runs for execution evidence; do not ask the agent to write JSON."
-            : manifest?.schema_version === 3 && manifest.task.runner.mode === "manual"
-            ? "This is a manual handoff. Review the agent's response and Git diff directly, or queue a new run for automatic execution evidence."
-            : manifest?.schema_version === 3
-            ? "This historical task requires a valid RESULT.json before technical review."
-            : "Paste Codex output into ChatGPT, or rerun Codex with the prompt completion contract.",
-          productReview.requirement === "required"
-            ? "Product review remains pending and cannot be completed from agent claims alone."
-            : "No product verdict is available for this run."
-        ],
-        warnings: [...new Set([
-          ...warnings,
-          ...productReviewWarnings(productReview),
-          "CODEX_RESULT_MISSING",
-          technicalReadiness.status === "unavailable"
-            ? "CODEX_TECHNICAL_READINESS_UNAVAILABLE"
-            : "CODEX_TECHNICAL_READINESS_INCOMPLETE",
-          "CODEX_HAPPY_PATH_PAYLOADS_SUPPRESSED"
-        ])]
-      };
-    }
-
-    let codexResult: CodexParsedResult;
-    let resultSource: "RESULT.json" | "RESULT.md";
-    let delegationResultV3: DelegationResultV3 | undefined;
-    if (structuredText !== undefined) {
-      resultSource = "RESULT.json";
-      const parsed = parseStructuredCodexResult(structuredText, input.repo_id, input.run_id, manifest?.schema_version === 3);
-      delegationResultV3 = parsed.delegationResult;
-      codexResult = parsed.result;
-      warnings.push(...parsed.warnings);
-    } else {
-      resultSource = "RESULT.md";
-      warnings.push("CODEX_RESULT_MD_LEGACY_FALLBACK");
-      codexResult = parseLegacyCodexResult(legacyText ?? "");
-    }
-
-    const modernBinding = manifest?.schema_version === 3 && manifest.baseline.initial_path_states !== undefined;
-    const git = this.root ? new GitService(this.root) : undefined;
-    const status = git ? await git.status() : undefined;
-    const gitReview = await this.gitReviewService.review({
-      repo_id: input.repo_id,
-      detail: "compact",
-      ...(modernBinding ? { paths: codexResult.changed_files } : {}),
-      ...(input.max_files ? { max_files: input.max_files } : {})
-    });
-    let committedPaths: string[] | undefined;
-    let baselineVerified = false;
-    if (manifest?.schema_version === 2 || manifest?.schema_version === 3) {
-      integrity.head_matches_baseline = gitReview.head_sha === manifest.baseline.head_sha;
-      if (manifest.schema_version === 3 && this.root && git) {
-        if (status?.head_sha === gitReview.head_sha) {
-          committedPaths = (await readDelegationHeadEvidence(this.root, git, manifest, gitReview.head_sha))?.committedPaths;
+    const status = await readBoundStatus(store, run, warnings);
+    if (status) warnings.push(...status.warnings);
+    const historical = run.manifest.schema_version !== 3 || !!run.manifest.historical;
+    const execution = status?.execution ?? null;
+    let diff = null;
+    if (execution?.git_diff) {
+      try {
+        const text = await readSafeRunArtifact(this.root, `${run.run_dir}/runner.diff.json`, 1024 * 1024);
+        if (text && sha256(text) === execution.git_diff.sha256) {
+          const parsed = RunDiffSchema.parse(JSON.parse(text));
+          if (parsed.base === status?.head_before && parsed.states.every(({ path }) => safeText(path) === path)) {
+            diff = { ...parsed, index: parsed.index && safeText(parsed.index), worktree: parsed.worktree && safeText(parsed.worktree) };
+          }
         }
-        baselineVerified = committedPaths !== undefined;
-      } else {
-        baselineVerified = integrity.head_matches_baseline;
+      } catch (error) {
+        if (!isArtifactReadError(error)) throw error;
       }
-      if (!baselineVerified) warnings.push("CODEX_BASELINE_HEAD_MISMATCH");
+      if (!diff) warnings.push("RUNNER_DIFF_UNAVAILABLE");
     }
-    const currentPaths = (status?.files ?? gitReview.changed_paths)
-      .flatMap((entry) => [entry.original_path, entry.path])
-      .filter((path): path is string => Boolean(path))
-      .concat(committedPaths ?? []);
-    const currentPathStates = git
-      ? await readReviewPathStates(git, manifest, currentPaths, codexResult.changed_files)
-      : undefined;
-    const scopeEvidence = correlateCodexReviewPaths({
-      runId: input.run_id,
-      manifest,
-      currentPaths,
-      committedPaths,
-      claimedPaths: codexResult.changed_files,
-      reviewingCompletedReceipt: terminal?.status === "completed",
-      currentPathStates
-    });
-    const { acceptanceEvidence, technicalAcceptanceEvidence, productAcceptanceEvidence } =
-      correlateReviewAcceptance(manifest, codexResult);
-    const readiness = applyCodexReviewReadiness({
-      integrity,
-      baselineVerified,
-      scope: scopeEvidence,
-      acceptance: acceptanceEvidence,
-      technicalAcceptance: technicalAcceptanceEvidence,
-      status: observed && terminal?.status !== "completed" ? "blocked" : codexResult.status,
-      resultFound: true,
-      connectedChangesComplete: connectedChangesAreComplete(manifest, delegationResultV3),
-      manifest,
-      gitReview
-    });
-    const productReview = deriveCodexProductReview(manifest);
-    const productEvidence = buildDelegationV3ProductEvidence({
-      manifest,
-      integrity,
-      scope: scopeEvidence,
-      result: delegationResultV3,
-      gitReview
-    });
-    const worktreeFingerprint = git
-      ? modernBinding
-        ? await git.contentFingerprint(scopeEvidence.attributed_paths, observed ? "review" : manifest.task.runner.requested_runner === "pi_rpc")
-        : await git.worktreeFingerprint(status?.files)
-      : undefined;
-    const reviewState = buildCodexReviewState({
-      manifest: manifest?.schema_version === 3 ? manifest : undefined,
-      promptText: prompt,
-      resultText: rawResult,
-      resultFound: true,
-      gitReview,
-      technicalReadiness: readiness.technicalReadiness,
-      productReview,
-      productEvidence,
-      scopeEvidence,
-      technicalAcceptance: technicalAcceptanceEvidence,
-      productAcceptance: productAcceptanceEvidence,
-      worktreeFingerprint
-    });
-    const reviewAttestation = this.root
-      ? await inspectCodexReviewAttestation({
-          root: this.root,
-          reviewPath: paths.reviewPath,
-          repoId: input.repo_id,
-          runId: input.run_id,
-          currentState: reviewState
-        })
-      : { status: "unavailable" as const, review_path: paths.reviewPath, reasons: ["REVIEW_STATE_UNAVAILABLE"] };
-    warnings.push(
-      ...readiness.warnings.filter((warning) => warning !== "DELEGATION_V3_REVIEW_ATTESTATION_REQUIRED"),
-      ...reviewAttestationWarnings(reviewAttestation),
-      ...productAcceptanceWarnings(productAcceptanceEvidence),
-      ...productReviewWarnings(productReview),
-      ...gitReview.recommendation.warnings
-    );
-    const { suppressHappyPath, gitReview: safeGitReview, technicalReadiness } = readiness;
-    const reviewLoop = await reviewLoopContext(
-      this.root,
-      input.repo_id,
-      manifest,
-      { result: delegationResultV3, baselineVerified, scope: scopeEvidence },
-      reviewAttestation.status === "valid" && reviewAttestation.verdict === "failed"
-        ? {
-            rationale: reviewAttestation.rationale ?? "Product review failed.",
-            evidence: reviewAttestation.evidence ?? []
-          }
-        : undefined
-    );
-    const nextToolPayloads = {
-      ...safeGitReview.next_tool_payloads,
-      ...(reviewAttestation.status === "valid"
-        && (reviewAttestation.verdict === "passed" || reviewAttestation.verdict === "not_applicable")
-        && reviewState.status === "available"
-        ? {
-            repo_ship_review: {
-              repo_id: input.repo_id,
-              run_id: input.run_id,
-              paths: scopeEvidence.newly_observed_paths
-            }
-          }
-        : {}),
-      ...(reviewLoop.next_task_payload
-        ? { repo_write_codex_task: reviewLoop.next_task_payload }
-        : {})
-    };
-
+    const legacy = historical ? await this.legacyReport(run, execution?.result_sha256, warnings) : undefined;
     return {
-      ok: true,
-      repo_id: input.repo_id,
-      run_id: input.run_id,
-      ...(manifest?.schema_version === 3 ? {} : { legacy_result_path: paths.resultPath }),
-      result_json_path: paths.resultJsonPath,
-      result_source: resultSource,
-      result_found: true,
-      ...await outcomes(reviewState),
-      integrity,
-      scope_evidence: scopeEvidence,
-      acceptance_evidence: acceptanceEvidence,
-      technical_acceptance_evidence: technicalAcceptanceEvidence,
-      product_acceptance_evidence: productAcceptanceEvidence,
-      technical_readiness: technicalReadiness,
-      product_review: productReview,
-      product_evidence: productEvidence,
-      review_state: reviewState,
-      review_attestation: reviewAttestation,
-      review_loop: reviewLoop.metadata,
-      codex_result: codexResult,
-      git_review: { ...safeGitReview, next_tool_payloads: {} },
-      next_tool_payloads: nextToolPayloads,
-      next_steps: suppressHappyPath ? [
-        `Technical readiness is ${technicalReadiness.status}; inspect its deterministic checks together with scope, tests and Git evidence.`,
-        ...(observed && manifest.task.technical_acceptance_criteria.length
-          ? ["Review the optional technical criteria in the prompt against the actual changes. They are not automatically verified."]
-          : []),
-        reviewAttestation.status === "valid"
-          ? `State-bound review attestation is valid with verdict ${reviewAttestation.verdict}; run repo_ship_review with the provided payload for final gate, semantic, validation, and Git readiness.`
-          : productReview.requirement === "required"
-            ? "Product review remains pending; use the bounded product_evidence pack and review_state token with repo_write_codex_review."
-            : productReview.requirement === "not_applicable"
-              ? "Technical-only review requires a state-bound not_applicable attestation through repo_write_codex_review."
-              : "Product review is unavailable for this run.",
-        ...(reviewLoop.next_task_payload
-          ? [`A bounded ${reviewLoop.metadata.next_child_kind} child payload is available in next_tool_payloads.repo_write_codex_task.`]
-          : []),
-        "Direct stage and commit payloads remain suppressed here; the shared gate is enforced through repo_ship_review and every stage and commit path."
-      ] : [
-        "Technical readiness passed for this historical technical review.",
-        "Product review is unavailable for legacy runs.",
-        "If the diff is good, use the review-provided Git payload through the host approval UI."
-      ],
-      warnings: [...new Set(warnings)]
+      ok: true, repo_id: run.repo_id, run_id: run.run_id, historical,
+      status: status === null ? "unknown" : status?.status ?? run.runner.mode, completed_at: status?.completed_at ?? null,
+      execution, head_before: status?.head_before ?? null, head_after: status?.head_after ?? null,
+      changed_paths: status?.changed_paths ?? [], git_diff: diff,
+      ...(legacy ? { legacy_result: legacy } : {}),
+      ...(status?.validation ? { validation: status.validation } : {}),
+      ...(status?.commit ? { commit: status.commit } : {}),
+      warnings: boundedAgentRunWarnings(warnings)
     };
   }
 
-  private async readManifest(
-    manifestPath: string,
-    repoId: string,
-    runId: string,
-    expectedPaths: ReturnType<typeof codexRunPaths>,
-    warnings: string[]
-  ): Promise<CodexRunManifest | undefined> {
-    const text = await this.readOptionalText(manifestPath, false, MAX_HANDOFF_BYTES);
-    if (text === undefined) {
-      warnings.push("CODEX_MANIFEST_MISSING_LEGACY_REVIEW");
-      return undefined;
-    }
-    const manifest = parseCodexRunManifest(parseJson(text, manifestPath));
-    if (manifest.repo_id !== repoId || manifest.run_id !== runId) {
-      throw new RepoReaderError("VALIDATION_ERROR", "Codex manifest repo_id or run_id does not match the review request.");
-    }
-    if (manifest.prompt_path !== expectedPaths.promptPath) {
-      throw new RepoReaderError("VALIDATION_ERROR", "Codex manifest prompt path does not match the requested run.");
-    }
-    if (manifest.schema_version === 3) {
-      if (manifest.result_json_path !== expectedPaths.resultJsonPath || manifest.manifest_path !== expectedPaths.manifestPath) {
-        throw new RepoReaderError("VALIDATION_ERROR", "Delegation v3 manifest artifact paths do not match the requested run.");
-      }
-    } else if (manifest.schema_version === 2) {
-      if (manifest.result_path !== expectedPaths.resultPath || manifest.result_json_path !== expectedPaths.resultJsonPath || manifest.manifest_path !== expectedPaths.manifestPath) {
-        throw new RepoReaderError("VALIDATION_ERROR", "Codex v2 manifest artifact paths do not match the requested run.");
-      }
-    } else {
-      if (manifest.result_path !== expectedPaths.resultPath) {
-        throw new RepoReaderError("VALIDATION_ERROR", "Codex v1 manifest result path does not match the requested run.");
-      }
-      warnings.push("CODEX_LEGACY_MANIFEST_V1");
-    }
-    return manifest;
-  }
-
-  private async resolveOptionalFile(repoPath: string) {
+  private async legacyReport(run: DelegationRunRecord, digest: string | null | undefined, warnings: string[]) {
     try {
-      const resolved = await this.sandbox.resolve(repoPath);
-      if (!resolved.stat.isFile()) {
-        throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Not a regular file: ${resolved.repoPath}`);
+      const text = await readSafeRunArtifact(this.root, run.result_json_path, DEFAULT_LIMITS.max_bytes_per_file);
+      if (digest && (!text || sha256(text) !== digest)) {
+        warnings.push("RUNNER_RECEIPT_MISMATCH");
+        return;
       }
-      return resolved;
+      if (text) {
+        const data = historicalReport.parse(JSON.parse(text));
+        if ((data.repo_id !== undefined && data.repo_id !== run.repo_id)
+          || (data.run_id !== undefined && data.run_id !== run.run_id)) {
+          warnings.push("AGENT_RUN_RESULT_ID_MISMATCH");
+          return;
+        }
+        return {
+          status: data.status && safeText(data.status),
+          summary: data.summary && safeText(data.summary),
+          changed_files: data.changed_files?.filter((path) => isRepoRelativeFilePath(path) && safeText(path) === path),
+          tests: data.tests?.map(safeText), commands_run: data.commands_run?.map(safeText)
+        };
+      }
+      if (run.legacy_result_path) {
+        const md = await readSafeRunArtifact(this.root, run.legacy_result_path, DEFAULT_LIMITS.max_bytes_per_file);
+        if (md) return { summary: safeText(md) };
+      }
     } catch (error) {
-      if (isNotFoundError(error)) return undefined;
-      throw error;
+      if (!isArtifactReadError(error)) throw error;
+      warnings.push("AGENT_RUN_RESULT_UNSAFE");
     }
-  }
-
-  private async readOptionalText(repoPath: string, redact = true, maxBytes: number = DEFAULT_LIMITS.max_bytes_per_file): Promise<string | undefined> {
-    const resolved = await this.resolveOptionalFile(repoPath);
-    if (!resolved) return undefined;
-    const { buffer, truncated } = await readFilePrefix(resolved.absolutePath, maxBytes);
-    if (truncated) throw new RepoReaderError("SIZE_LIMIT_EXCEEDED", `File exceeds max_bytes: ${resolved.repoPath}`);
-    const text = decodeSafeText(buffer, resolved.repoPath);
-    return redact ? redactSecretValues(text) : text;
-  }
-}
-
-function connectedChangesAreComplete(
-  manifest: CodexRunManifest | undefined,
-  result: DelegationResultV3 | undefined
-): boolean {
-  if (manifest?.schema_version !== 3) return true;
-  if (!result?.connected_changes.length) return false;
-  const changed = [...result.changed_files].sort();
-  const connected = delegationConnectedChangePaths(result).sort();
-  return changed.length === connected.length
-    && changed.every((path, index) => path === connected[index]);
-}
-
-function reviewAttestationWarnings(attestation: CodexReviewAttestationStatus): string[] {
-  if (attestation.status === "valid") {
-    return attestation.verdict === "failed"
-      ? ["DELEGATION_V3_PRODUCT_REVIEW_FAILED"]
-      : ["DELEGATION_V3_REVIEW_ATTESTED"];
-  }
-  if (attestation.status === "stale") return ["DELEGATION_V3_REVIEW_ATTESTATION_STALE"];
-  if (attestation.status === "tampered") return ["DELEGATION_V3_REVIEW_ATTESTATION_TAMPERED"];
-  if (attestation.status === "missing") return ["DELEGATION_V3_REVIEW_ATTESTATION_REQUIRED"];
-  return [];
-}
-
-function productAcceptanceWarnings(
-  evidence: CodexReviewResult["product_acceptance_evidence"]
-): string[] {
-  if (!evidence.binding_available) return [];
-  const warnings: string[] = [];
-  if (evidence.unknown_ids.length > 0) warnings.push("CODEX_PRODUCT_ACCEPTANCE_UNKNOWN_IDS");
-  if (evidence.duplicate_ids.length > 0) warnings.push("CODEX_PRODUCT_ACCEPTANCE_DUPLICATE_IDS");
-  if (evidence.missing_ids.length > 0) warnings.push("CODEX_PRODUCT_ACCEPTANCE_MISSING_IDS");
-  if (evidence.failed_ids.length > 0) warnings.push("CODEX_PRODUCT_ACCEPTANCE_FAILED");
-  if (evidence.unverified_ids.length > 0) warnings.push("CODEX_PRODUCT_ACCEPTANCE_UNVERIFIED");
-  return warnings;
-}
-
-function productReviewWarnings(productReview: CodexProductReview): string[] {
-  if (productReview.requirement === "required") return ["DELEGATION_V3_PRODUCT_REVIEW_REQUIRED"];
-  if (productReview.requirement === "unavailable") return ["CODEX_PRODUCT_REVIEW_UNAVAILABLE_LEGACY"];
-  return [];
-}
-
-function decodeSafeText(buffer: Buffer, repoPath: string): string {
-  if (buffer.includes(0)) throw new RepoReaderError("BINARY_FILE_REJECTED", `Binary file blocked: ${repoPath}`);
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(buffer);
-  } catch {
-    throw new RepoReaderError("BINARY_FILE_REJECTED", `Invalid UTF-8 file blocked: ${repoPath}`);
   }
 }

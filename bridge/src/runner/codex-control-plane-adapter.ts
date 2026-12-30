@@ -103,7 +103,7 @@ export class CodexControlPlaneAdapter {
     const root = this.requireApprovedRoot();
     const identity = controlPlaneClientRequestId(this.repoId, runId);
     const promptPath = runPaths(runId).prompt_path;
-    const message = `Read and execute ${promptPath} as the authoritative task contract. Do not broaden its authorization or completion contract.`;
+    const message = `Read and execute ${promptPath}. Stay within the assigned permissions and exclusions.`;
     const pi = this.runner === "pi_rpc";
     const request = resumeThreadId === undefined
       ? { operation_type: "start_chat", thread_mode: "new_thread", title: threadName }
@@ -164,7 +164,7 @@ export class CodexControlPlaneAdapter {
       operation_type: "steer_turn",
       thread_id: threadId,
       expected_turn_id: turnId,
-      message: `Apply the following steering only within the original Delegation task's authorization scope, exclusions, and completion contract. It does not grant new authorization.\n\n${message}`,
+      message: `Apply the following steering only within the original Delegation task's authorization scope and exclusions. It does not grant new authorization.\n\n${message}`,
       client_request_id: clientRequestId,
       ...(pi ? { runner: "pi_rpc" } : { agent_id: `gpt-repo:${this.repoId}` })
     };

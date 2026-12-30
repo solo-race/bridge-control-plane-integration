@@ -11,9 +11,10 @@ import { AgentRunsInputSchema, AgentRunsResultSchema } from "../src/contracts/ag
 import { RepoReaderError } from "../src/runtime/errors.js";
 import { AgentReplyService } from "../src/services/agent-reply-service.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
+import { CodexResultService } from "../src/services/codex-result-service.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
-import { runnerStatusBinding, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerStatusBinding, writeHistoricalV3Run, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const RUN_A = "2026-07-13T090000Z-manual-task";
 const RUN_B = "2026-07-13T100000Z-queued-task";
@@ -69,8 +70,7 @@ describe("AgentRunsService", () => {
   test("rejects mismatched, malformed or secret-bearing failure artifacts without hiding the run", async () => {
     const { root } = await createRepoFixture();
     await writeQueuedV3Run(root, RUN_B, {
-      runner: "pi_rpc",
-      baseline: { head_sha: "a".repeat(40), worktree_fingerprint: "clean", initial_changed_paths: [], initial_path_states: [] }
+      runner: "pi_rpc"
     });
     const input = { repo_id: "fixture", run_id: RUN_B };
     const path = join(root, ".chatgpt/codex-runs", RUN_B, "runner.failure.json");
@@ -110,6 +110,32 @@ describe("AgentRunsService", () => {
     });
   });
 
+  test("a contradictory or untrusted completion is neither success nor an unclaimed task", async () => {
+    const { root } = await createRepoFixture();
+    await writeQueuedV3Run(root, RUN_B);
+    const store = new AgentRunnerRunStore(root);
+    const input = { repo_id: "fixture", run_id: RUN_B };
+    const review = new CodexResultService(root);
+    expect((await review.review(input)).status).toBe("queued");
+    for (const [operation_status, trusted_terminal] of [["completed", false], ["failed", true], ["running", true]] as const) {
+      await store.writeStatus({
+        ...input, runner: "codex_app_server", status: "completed",
+        ...runnerStatusBinding(RUN_B, 3), result_found: false,
+        execution: {
+          operation_status, trusted_terminal, outcome: "completed",
+          process_exit_code: 0, session_result: null, evidence: null, tests: "passed",
+          report: "success", report_truncated: false, git_diff: null, artifacts: []
+        }
+      });
+      expect((await service(root).read(input)).run).toMatchObject({
+        effective_status: "unknown", warnings: ["AGENT_RUN_STATUS_INVALID"]
+      });
+      expect(await review.review(input)).toMatchObject({
+        status: "unknown", execution: null, warnings: ["AGENT_RUN_STATUS_INVALID"]
+      });
+    }
+  });
+
   test("reports the assigned Codex thread name without exposing private thread ids", async () => {
     const fixture = await createRepoFixture();
     const threadName = "SQLite migration [2026-07-13 10:00:00Z]";
@@ -124,6 +150,15 @@ describe("AgentRunsService", () => {
     expect(queued.run?.thread_name).toBeUndefined();
     expect(queued.run?.control_plane_status).toBe("queued");
     await state.update("fixture", RUN_B, { last_external_status: "completed" });
+    await new AgentRunnerRunStore(fixture.root).writeStatus({
+      repo_id: "fixture", run_id: RUN_B, runner: "codex_app_server", status: "completed",
+      ...runnerStatusBinding(RUN_B, 3), result_found: false,
+      execution: {
+        operation_status: "completed", trusted_terminal: true, outcome: "completed",
+        process_exit_code: null, session_result: null, evidence: null, tests: "not_observed",
+        report: null, report_truncated: false, git_diff: null, artifacts: []
+      }
+    });
     await writeQueuedV3Run(fixture.root, RUN_C, {
       runner: "codex_app_server", resume_from_run_id: RUN_B
     });
@@ -143,9 +178,9 @@ describe("AgentRunsService", () => {
     expect(JSON.stringify(detail)).not.toContain("private-resume-thread");
   });
 
-  test("returns upstream completion independently of local verification and the thread name", async () => {
+  test("retains a historical status without rejudging it from later observations", async () => {
     const fixture = await createRepoFixture();
-    await writeQueuedV3Run(fixture.root, RUN_B, { runner: "codex_app_server" });
+    await writeHistoricalV3Run(fixture.root, RUN_B, "codex_app_server");
     await new AgentRunnerRunStore(fixture.root).writeStatus({
       repo_id: "fixture",
       run_id: RUN_B,
@@ -193,30 +228,6 @@ describe("AgentRunsService", () => {
       repo_id: "fixture",
       mode: "list",
       runs: [],
-      drift_summary: {
-        status: "no_history",
-        observed_v3_run_count: 0,
-        root_run_count: 0,
-        product_root_run_count: 0,
-        technical_root_run_count: 0,
-        child_run_count: 0,
-        corrective_child_count: 0,
-        scope_amendment_child_count: 0,
-        scope_extension_run_count: 0,
-        failed_product_review_count: 0,
-        maximum_corrective_children_per_root: 0,
-        prompt_bytes: { sample_count: 0, trend: "insufficient_data" },
-        starting_point_count: { sample_count: 0, trend: "insufficient_data" },
-        authorization_pattern_count: { sample_count: 0, trend: "insufficient_data" },
-        repeated_areas: [],
-        checkpoint: {
-          status: "unavailable",
-          governance_mode: "unavailable",
-          root_runs_since_last_product_checkpoint: 0
-        },
-        signals: [],
-        warnings: []
-      },
       matched_count: 0,
       returned_count: 0,
       truncated: false,

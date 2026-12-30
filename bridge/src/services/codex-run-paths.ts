@@ -16,10 +16,7 @@ export function codexRunPaths(runId: string) {
     promptPath: `${runDir}/PROMPT.md`,
     resultPath: `${runDir}/RESULT.md`,
     resultJsonPath: `${runDir}/RESULT.json`,
-    manifestPath: `${runDir}/run.json`,
-    reviewPath: `${runDir}/review.json`,
-    acceptancePath: `${runDir}/user-acceptance.json`,
-    reviewGatePath: `${runDir}/review-gate.json`
+    manifestPath: `${runDir}/run.json`
   };
 }
 

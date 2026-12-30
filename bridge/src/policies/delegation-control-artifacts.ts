@@ -62,3 +62,12 @@ export function isDelegationControlArtifact(repoPath: string): boolean {
     (file) => relativeToRun === file || relativeToRun.startsWith(`${file}.tmp-`)
   ) || INTERNAL_REPLY_PATTERN.test(relativeToRun);
 }
+
+// Run metadata can change while another task owns the worktree. Exclude it
+// from dirty-file attribution, never from committed-path inspection.
+export function isRunMetadata(path: string): boolean {
+  return path.startsWith(AGENT_RUN_PREFIX)
+    || path === ".chatgpt/operations/last-write.json"
+    || path === ".chatgpt/operations/ledger.jsonl"
+    || /^\.chatgpt\/validation\/(latest\.json|validation-[^/]+\/result\.json)$/.test(path);
+}

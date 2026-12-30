@@ -35,8 +35,8 @@ export const serviceLogsHandler: ToolHandler = async (input, context) => safeToo
 export const semanticReviewHandler: ToolHandler = async (input, context) => safeTool<SemanticReviewInput>("repo_semantic_review", input, async (args) => {
   const repo = context.registry.get(args.repo_id);
   const result = await new SemanticReviewService(repo.root, new PathSandbox(repo.root)).review(args);
-  audit({ tool: "repo_semantic_review", repo_id: args.repo_id, paths: result.reviewed_paths, counts: { findings: result.findings.length, blocking: result.summary.blocking }, truncated: result.truncated, warnings: result.warnings });
-  return createSuccessEnvelope(result, `Returned ${result.findings.length} semantic findings; ${result.summary.blocking} are high-confidence ship blockers.`);
+  audit({ tool: "repo_semantic_review", repo_id: args.repo_id, paths: result.reviewed_paths, counts: { findings: result.findings.length }, truncated: result.truncated, warnings: result.warnings });
+  return createSuccessEnvelope(result, `Returned ${result.findings.length} semantic findings.`);
 });
 
 export const gitAheadBehindHandler: ToolHandler = async (input, context) => safeTool<GitAheadBehindInput>("repo_git_ahead_behind", input, async (args) => {

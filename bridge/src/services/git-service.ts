@@ -1,4 +1,4 @@
-import { createHash, type Hash } from "node:crypto";
+import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, readlink, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -23,7 +23,6 @@ export type GitPathState = {
   path: string;
   exists: boolean;
   kind: "file" | "symlink" | "missing" | "other";
-  head_blob_sha256?: string;
   content_sha256: string;
   index_sha256?: string;
   executable?: boolean;
@@ -162,50 +161,14 @@ export class GitService {
     return states;
   }
 
-  async contentFingerprint(paths: readonly string[], includeIndex: boolean | "review" = false): Promise<string> {
-    const states = includeIndex === "review"
-      ? await this.reviewedPathStates(paths)
-      : await this.pathStates(paths, includeIndex);
+  async worktreeFingerprint(statusFiles?: readonly StatusFile[]): Promise<string> {
+    const files = statusFiles ?? (await this.status()).files;
+    const paths = files.flatMap(({ original_path, path }) => original_path ? [original_path, path] : [path]);
+    const states = await this.pathStates(paths.filter((path) => !path.startsWith(".chatgpt/")));
     if (states.length === 0) return "clean";
     const hash = createHash("sha256");
     for (const state of states) hash.update(JSON.stringify(state)).update("\0");
     return hash.digest("hex");
-  }
-
-  // HEAD is bound separately. Moving the exact reviewed worktree bytes into
-  // the index must preserve approval, but a third, partially staged version
-  // (including mode changes) must invalidate it. Baselines still use the
-  // complete, unnormalized index in pathStates.
-  private async reviewedPathStates(paths: readonly string[]): Promise<GitPathState[]> {
-    if (!paths.length) return [];
-    const root = await realpath(this.root);
-    const raw = await this.gitText([
-      "diff-index", "--cached", "--no-renames", "--no-abbrev", "-z", "HEAD", "--"
-    ], STATUS_LIMIT);
-    const fields = raw.split("\0");
-    const staged = new Map<string, string>();
-    // Without rename detection, raw -z output is always metadata/path pairs.
-    for (let i = 0; i + 1 < fields.length; i += 2) staged.set(fields[i + 1]!, fields[i]!);
-    const states: GitPathState[] = [];
-    for (const path of [...new Set(paths.map(validateRepoPath))].sort((a, b) => a.localeCompare(b))) {
-      const entry = staged.get(path);
-      const [, mode, , oid, status] = entry?.split(" ") ?? [];
-      const blob = oid ? createHash(oid.length === 64 ? "sha256" : "sha1") : undefined;
-      const state = await this.pathState(root, path, true, blob);
-      const fileMode = state.kind === "symlink" ? "120000" : state.executable ? "100755" : "100644";
-      const matches = status === "D" ? !state.exists
-        : (state.kind === "file" || state.kind === "symlink") && mode === fileMode && blob?.digest("hex") === oid;
-      if (entry && !matches) state.index_sha256 = sha256(entry);
-      states.push(state);
-    }
-    return states;
-  }
-
-  async worktreeFingerprint(statusFiles?: readonly StatusFile[]): Promise<string> {
-    const files = statusFiles ?? (await this.status()).files;
-    const paths = files.flatMap(({ original_path, path }) => original_path ? [original_path, path] : [path]);
-    // pathStates already normalizes, deduplicates and sorts these paths.
-    return this.contentFingerprint(paths.filter((path) => !path.startsWith(".chatgpt/")));
   }
 
   private async indexEntries(paths: readonly string[]): Promise<Map<string, string[]>> {
@@ -224,7 +187,7 @@ export class GitService {
     return entries;
   }
 
-  private async pathState(root: string, path: string, includeIndex: boolean, blob?: Hash): Promise<GitPathState> {
+  private async pathState(root: string, path: string, includeIndex: boolean): Promise<GitPathState> {
     const absolute = join(root, path);
     let kind: GitPathState["kind"] = "file";
     let contentSha: string;
@@ -238,12 +201,10 @@ export class GitService {
       if (stat.isSymbolicLink()) {
         kind = "symlink";
         const target = await readlink(absolute, "buffer");
-        blob?.update(`blob ${target.length}\0`).update(target);
         contentSha = sha256(target);
       } else if (stat.isFile()) {
         if (includeIndex) executable = Boolean(stat.mode & 0o100);
-        blob?.update(`blob ${stat.size}\0`);
-        contentSha = await hashFile(absolute, blob);
+        contentSha = await hashFile(absolute);
       } else {
         kind = "other";
         contentSha = sha256(`other:${stat.mode}:${stat.size}`);
@@ -289,13 +250,12 @@ function missingPathState(path: string): GitPathState {
   return { path, exists: false, kind: "missing", content_sha256: sha256("missing") };
 }
 
-async function hashFile(path: string, blob?: Hash): Promise<string> {
+async function hashFile(path: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const hash = createHash("sha256");
     const stream = createReadStream(path);
     stream.on("data", (chunk) => {
       hash.update(chunk);
-      blob?.update(chunk);
     });
     stream.on("error", reject);
     stream.on("end", () => resolve(hash.digest("hex")));

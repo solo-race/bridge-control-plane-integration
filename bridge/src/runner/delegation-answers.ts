@@ -218,13 +218,7 @@ export async function consumePendingReply(
   input: DelegationRunSelectionInput,
   fallback?: SubmittedDelegationRun
 ): Promise<SubmittedDelegationRun> {
-  if (
-    fallback?.recoveryStopReason === "completed_observed"
-    || fallback?.recoveryStopReason === "failed"
-    || fallback?.recoveryStopReason === "canceled"
-  ) {
-    return fallback;
-  }
+  if (fallback && fallback.recoveryStopReason && TERMINAL_OPERATION_STATUSES.has(fallback.operation.status)) return fallback;
   // A recorded stop intent outranks the answer round trip for this run: no
   // answer intent artifact is created and no answer is delivered. The run
   // falls through to observation so the stop can still be delivered and

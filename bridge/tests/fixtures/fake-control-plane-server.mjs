@@ -387,7 +387,7 @@ function submit(args) {
   if (!identityMatch || args.agent_id !== `gpt-repo:${identityMatch[1]}`) {
     return toolError("INVALID_ARGUMENT", "Submit retry identity was invalid.");
   }
-  const expectedMessage = `Read and execute .chatgpt/codex-runs/${identityMatch[2]}/PROMPT.md as the authoritative task contract. Do not broaden its authorization or completion contract.`;
+  const expectedMessage = `Read and execute .chatgpt/codex-runs/${identityMatch[2]}/PROMPT.md. Stay within the assigned permissions and exclusions.`;
   if (args.message !== expectedMessage) {
     return toolError("INVALID_ARGUMENT", "Submit message did not reference only the authoritative prompt artifact.");
   }
@@ -841,7 +841,7 @@ const OPERATION_STATUSES = new Set([
   "canceled",
   "interrupted",
   "orphaned",
-  "unknown_after_app_server_exit"
+  "timed_out", "unknown_after_app_server_exit"
 ]);
 
 const STATUS_RESPONSE_VARIANTS = new Set([
@@ -880,6 +880,7 @@ function operationWithStatus(operation, status, nextRecommendedAction) {
       : waiting ? operation.turnId || "turn-1" : operation.turnId,
     status,
     phase: status,
+    ...(["completed", "failed", "aborted", "cancelled", "canceled", "interrupted", "timed_out"].includes(status) ? { reconciliationState: { trustedTerminal: true } } : {}),
     nextRecommendedAction: nextRecommendedAction ?? (status === "completed" ? "none" : "observe_operation"),
     recommendedPollAfterSeconds: recommendedPollAfterSecondsOverride ?? operation.recommendedPollAfterSeconds,
     pollRecommended: pollRecommendedOverride ?? status !== "completed"

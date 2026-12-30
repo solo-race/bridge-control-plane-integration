@@ -25,7 +25,6 @@ import {
 } from "../src/contracts/git-operations.contract.js";
 import { CleanupPathsInputSchema, CleanupPathsResultSchema } from "../src/contracts/cleanup.contract.js";
 import { CodexReviewInputSchema, CodexReviewResultSchema } from "../src/contracts/codex-task.contract.js";
-import { CodexReviewWriteInputSchema, CodexReviewWriteResultSchema } from "../src/contracts/codex-review-attestation.contract.js";
 import {
   DelegationPreparedResultV3Schema,
   DelegationTaskV3ToolInputSchema,
@@ -42,7 +41,6 @@ import { ContextMapInputSchema, ContextMapResultSchema } from "../src/contracts/
 import { SymbolContextInputSchema, SymbolContextResultSchema } from "../src/contracts/symbol-context.contract.js";
 import { FailureDiagnoseInputSchema, FailureDiagnoseResultSchema } from "../src/contracts/failure-diagnose.contract.js";
 import { SemanticReviewInputSchema, SemanticReviewResultSchema } from "../src/contracts/semantic-review.contract.js";
-import { ShipReviewResultSchema, ShipReviewToolInputSchema } from "../src/contracts/ship-review.contract.js";
 import { PatchsetApplyInputSchema, PatchsetApplyResultSchema, PatchsetPrepareInputSchema, PatchsetPrepareResultSchema, PatchsetReviewInputSchema, PatchsetReviewResultSchema, PatchsetRollbackInputSchema, PatchsetRollbackResultSchema } from "../src/contracts/patchset.contract.js";
 import { ValidateInputSchema, ValidateResultSchema } from "../src/contracts/validation.contract.js";
 import { CurrentWorkSessionInputSchema, CurrentWorkSessionResultSchema, StartWorkSessionInputSchema, StartWorkSessionResultSchema, UpdateWorkSessionInputSchema, UpdateWorkSessionResultSchema } from "../src/contracts/work-session.contract.js";
@@ -85,7 +83,6 @@ describe("tool registry contracts", () => {
       "repo_failure_diagnose",
       "repo_service_logs",
       "repo_semantic_review",
-      "repo_ship_review",
       "repo_git_status",
       "repo_git_ahead_behind",
       "repo_git_fetch",
@@ -111,8 +108,6 @@ describe("tool registry contracts", () => {
       "repo_steer_codex_turn",
       "repo_cancel_codex_task",
       "repo_codex_review",
-      "repo_write_codex_review",
-      "repo_write_integration_review",
       "repo_prepare_patchset",
       "repo_apply_patchset",
       "repo_review_patchset",
@@ -172,12 +167,11 @@ describe("tool registry contracts", () => {
     expect(description("repo_context_map")).toContain("repo_symbol_context");
     expect(description("repo_symbol_context")).toContain("symbol-level evidence");
     expect(description("repo_git_diff")).toContain("raw Git diff");
-    expect(description("repo_git_review")).toContain("planning commit and recovery");
-    expect(description("repo_ship_review")).toContain("combined final readiness");
+    expect(description("repo_git_review")).toContain("mode=commit_plan");
     expect(description("repo_write_stage")).toContain("separately");
-    expect(description("repo_write_stage_commit")).toContain("canonical stage-and-commit payload");
-    expect(description("repo_prepare_codex_task")).toContain("previewing");
-    expect(description("repo_write_codex_task")).toContain("durable Codex");
+    expect(description("repo_write_stage_commit")).toContain("explicit paths");
+    expect(description("repo_prepare_codex_task")).toContain("checking delegation permissions");
+    expect(description("repo_write_codex_task")).toContain("original prompt");
   });
 
   test("mutating tools use central contracts and annotations", () => {
@@ -198,8 +192,6 @@ describe("tool registry contracts", () => {
       "repo_write_agent_reply",
       "repo_steer_codex_turn",
       "repo_cancel_codex_task",
-      "repo_write_codex_review",
-      "repo_write_integration_review",
       "repo_prepare_patchset",
       "repo_apply_patchset",
       "repo_rollback_patchset",
@@ -220,7 +212,6 @@ describe("tool registry contracts", () => {
     const agentRuns = toolRegistry.find((tool) => tool.name === "repo_agent_runs");
     const writeAgentReply = toolRegistry.find((tool) => tool.name === "repo_write_agent_reply");
     const codexReview = toolRegistry.find((tool) => tool.name === "repo_codex_review");
-    const writeCodexReview = toolRegistry.find((tool) => tool.name === "repo_write_codex_review");
     const writeChanges = toolRegistry.find((tool) => tool.name === "repo_write_changes");
     const writeHandoff = toolRegistry.find((tool) => tool.name === "repo_write_handoff");
     const stageCommit = toolRegistry.find((tool) => tool.name === "repo_write_stage_commit");
@@ -235,7 +226,6 @@ describe("tool registry contracts", () => {
     const symbolContext = toolRegistry.find((tool) => tool.name === "repo_symbol_context");
     const failureDiagnose = toolRegistry.find((tool) => tool.name === "repo_failure_diagnose");
     const semanticReview = toolRegistry.find((tool) => tool.name === "repo_semantic_review");
-    const shipReview = toolRegistry.find((tool) => tool.name === "repo_ship_review");
 
     expect(policyExplain).toBeDefined();
     expect(policyExplain?.inputSchema).toBe(PolicyExplainInputSchema);
@@ -261,10 +251,6 @@ describe("tool registry contracts", () => {
     expect(codexReview?.inputSchema).toBe(CodexReviewInputSchema);
     expect(codexReview?.outputSchema).toBe(CodexReviewResultSchema);
     expect(codexReview?.annotations).toEqual(readOnlyAnnotations);
-    expect(writeCodexReview).toBeDefined();
-    expect(writeCodexReview?.inputSchema).toBe(CodexReviewWriteInputSchema);
-    expect(writeCodexReview?.outputSchema).toBe(CodexReviewWriteResultSchema);
-    expect(writeCodexReview?.annotations).toEqual(writeAnnotations);
     expect(lastWrite).toBeDefined();
     expect(lastWrite?.inputSchema).toBe(LastWriteInputSchema);
     expect(lastWrite?.outputSchema).toBe(LastWriteResultSchema);
@@ -289,10 +275,6 @@ describe("tool registry contracts", () => {
     expect(semanticReview?.inputSchema).toBe(SemanticReviewInputSchema);
     expect(semanticReview?.outputSchema).toBe(SemanticReviewResultSchema);
     expect(semanticReview?.annotations).toEqual(readOnlyAnnotations);
-    expect(shipReview).toBeDefined();
-    expect(shipReview?.inputSchema).toBe(ShipReviewToolInputSchema);
-    expect(shipReview?.outputSchema).toBe(ShipReviewResultSchema);
-    expect(shipReview?.annotations).toEqual(readOnlyAnnotations);
     expect(toolRegistry.some((tool) => (tool.name as string) === "repo_decision_log")).toBe(false);
     expect((toolContracts as Record<string, unknown>).repo_decision_log).toBeUndefined();
     expect(toolRegistry.some((tool) => (tool.name as string) === "repo_plan_review")).toBe(false);
@@ -349,7 +331,7 @@ describe("tool registry contracts", () => {
 
   test("internal registry composes exact packages without changing the canonical surface", () => {
     expect(toolRegistry.map((tool) => tool.name)).toEqual(CANONICAL_TOOL_ORDER);
-    expect(new Set(CANONICAL_TOOL_ORDER).size).toBe(57);
+    expect(new Set(CANONICAL_TOOL_ORDER).size).toBe(54);
     expect(new Set(toolRegistry.map((tool) => tool.handler)).size).toBe(toolRegistry.length);
     expect([...CANONICAL_TOOL_ORDER].sort()).toEqual(Object.keys(toolContracts).sort());
 
@@ -368,7 +350,6 @@ describe("tool registry contracts", () => {
       "repo_read_many",
       "repo_context_map",
       "repo_symbol_context",
-      "repo_ship_review",
       "repo_git_status",
       "repo_git_fetch",
       "repo_git_pull",
@@ -387,7 +368,7 @@ describe("tool registry contracts", () => {
       "repo_write_changes",
       "repo_write_handoff"
     ]);
-    expect(toolsForPackage("delegation")).toHaveLength(9);
+    expect(toolsForPackage("delegation")).toHaveLength(7);
     expect(toolsForPackage("patchsets")).toHaveLength(4);
     expect(toolsForPackage("advanced_operations")).toHaveLength(6);
     expect(toolsForPackage("diagnostics_and_discovery")).toHaveLength(6);
@@ -399,54 +380,15 @@ describe("tool registry contracts", () => {
     }
   });
 
-  test("public delegation tools accept v3 tasks and reject removed v2 creation fields", () => {
-    const common = {
-      repo_id: "fixture",
-      title: "Product-grounded delegation",
-      assignment: "Create a coherent outcome without prescribing every internal implementation step.",
-      outcome: {
-        beneficiary: "Repository operator",
-        current_problem: "Repeated technical tasks can lose the intended product outcome.",
-        desired_outcome: "The implementation remains product-aware and complete.",
-        why_now: "New task creation is being cut over to Delegation v3."
-      },
-      starting_points: ["src/**"],
-      authorization_scope: ["src/**", "tests/**"],
-      forbidden_paths: [],
-      hard_constraints: ["Preserve repository safety boundaries."],
-      must_preserve: ["Historical v1 and v2 runs remain reviewable."],
-      explicit_exclusions: ["Do not add arbitrary shell execution."],
-      technical_acceptance_criteria: ["Typecheck and tests pass."],
-      runner: { mode: "manual" as const }
-    };
-
-    expect(DelegationTaskV3ToolInputSchema.safeParse({
-      ...common,
-      task_kind: "product_slice",
-      product_alignment: {
-        primary_user_id: "repo-operator",
-        job_ids: ["delegate-coherent-work"],
-        user_problem: "The operator must repeatedly supervise implementation details.",
-        product_goal: "Preserve product intent while delegating coherent work.",
-        additional_must_not_become: [],
-        product_acceptance_criteria: ["The user and product outcome remain explicit."]
-      }
-    }).success).toBe(true);
-    expect(DelegationTaskV3ToolInputSchema.safeParse({
-      ...common,
-      task_kind: "technical_infrastructure",
-      technical_context: { enabling_value: "Give delegation services one product-aware contract." }
-    }).success).toBe(true);
-    expect(DelegationTaskV3ToolInputSchema.safeParse({
-      ...common,
-      task_kind: "security_or_migration",
-      security_context: {
-        protected_contract: "Prompt and manifest identity remain bound.",
-        failure_risk: "A compatibility fallback could write an unsafe task."
-      }
-    }).success).toBe(true);
-
+  test("delegation uses one raw prompt and rejects removed task forms", () => {
+    const common = { repo_id: "fixture", prompt: "Update the docs", runner: { requested_runner: "codex_app_server" } };
+    expect(DelegationTaskV3ToolInputSchema.safeParse(common).success).toBe(true);
+    expect(DelegationTaskV3WriteToolInputSchema.safeParse(common).success).toBe(true);
     for (const legacy of [
+      { task_kind: "technical_infrastructure" },
+      { technical_acceptance_criteria: ["old"] },
+      { outcome: {} },
+      { assignment: "second prompt" },
       { objective: "legacy" },
       { context_summary: "legacy" },
       { inspect_first: ["src/app.ts"] },
@@ -459,8 +401,6 @@ describe("tool registry contracts", () => {
     ]) {
       expect(DelegationTaskV3WriteToolInputSchema.safeParse({
         ...common,
-        task_kind: "technical_infrastructure",
-        technical_context: { enabling_value: "Enable coherent delegation." },
         ...legacy
       }).success).toBe(false);
     }
@@ -849,59 +789,10 @@ describe("tool registry contracts", () => {
     expect(parsed.success).toBe(false);
   });
 
-  test("repo_git_review schema accepts composite recover payloads", () => {
-    const parsed = GitReviewResultSchema.safeParse({
-      ok: true,
-      detail: "full",
-      branch: "main",
-      head_sha: "0".repeat(40),
-      clean: false,
-      changed_paths: [],
-      diff_summary: {
-        file_count: 0,
-        truncated: false,
-        files: []
-      },
-      recommendation: {
-        ready_to_stage: false,
-        recommended_stage_paths: [],
-        excluded_paths: [],
-        suggested_commit_message: "No changes to commit",
-        risk_level: "low",
-        warnings: []
-      },
-      delegation_gate: {
-        status: "not_applicable",
-        requested_paths: [],
-        applicable_runs: [],
-        blocking_reasons: [],
-        warnings: [],
-        truncated: false
-      },
-      ship_readiness: {
-        validation: { status: "missing" }
-      },
-      next_tool_payloads: {
-        repo_write_recover_dry_run: {
-          repo_id: "fixture",
-          expected_head_sha: "0".repeat(40),
-          unstage_paths: ["docs/a.md"],
-          restore_paths: ["docs/a.md"],
-          cleanup_paths: [".chatgpt/tool-tests/generated.md"],
-          dry_run: true
-        },
-        repo_write_recover_actual: {
-          repo_id: "fixture",
-          expected_head_sha: "0".repeat(40),
-          unstage_paths: ["docs/a.md"],
-          restore_paths: ["docs/a.md"],
-          cleanup_paths: [".chatgpt/tool-tests/generated.md"],
-          dry_run: false
-        }
-      }
-    });
-
-    expect(parsed.error?.issues).toBeUndefined();
+  test("review cannot propose destructive recovery or grade delegated results", () => {
+    const schema = JSON.stringify(GitReviewResultSchema.toJSONSchema());
+    expect(schema).not.toMatch(/repo_write_recover|repo_git_restore_paths|repo_cleanup_paths|delegation_gate|risk_level/);
+    expect(toolRegistry.map(({ name }) => name).join(" ")).not.toMatch(/repo_ship_review|repo_write_codex_review|repo_write_integration_review/);
   });
 
   test("operations policy schema includes safe git operation defaults", () => {
@@ -1137,13 +1028,13 @@ describe("tool registry contracts", () => {
         name: "repo_git_review",
         mutating: false,
         inputKeys: ["detail", "max_files", "mode", "paths", "repo_id"],
-        outputKeys: ["branch", "changed_paths", "clean", "delegation_gate", "detail", "diff_summary", "head_sha", "next_tool_payloads", "ok", "recommendation", "ship_readiness"]
+        outputKeys: ["branch", "changed_paths", "clean", "detail", "diff_summary", "head_sha", "next_tool_payloads", "ok", "recommendation", "validation"]
       },
       {
         name: "repo_write_stage_commit",
         mutating: true,
-        inputKeys: ["dry_run", "expected_head_sha", "message", "paths", "reason", "repo_id", "review_pathset_id"],
-        outputKeys: ["clean_after", "commit_sha", "committed_paths", "dry_run", "head_after", "head_before", "ok", "remaining_changes", "review_pathset_id", "staged_paths", "warnings"]
+        inputKeys: ["dry_run", "expected_head_sha", "message", "paths", "reason", "repo_id"],
+        outputKeys: ["clean_after", "commit_sha", "committed_paths", "dry_run", "head_after", "head_before", "ok", "remaining_changes", "staged_paths", "warnings"]
       },
       {
         name: "repo_write_recover",
@@ -1646,10 +1537,11 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": true,
           },
-          "description": "Use this when troubleshooting Bridge, Runner or Worker from bounded, redacted host logs. Operator opt-in required.",
+          "description": "Use this when troubleshooting Bridge, Runner or Worker from opt-in host logs. Filter by time, run_id or operation_id and page with the cursor. Logs do not establish execution results.",
           "inputKeys": [
             "cursor",
             "limit",
+            "operation_id",
             "run_id",
             "service",
             "since",
@@ -1675,7 +1567,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": true,
           },
-          "description": "Use this when current changes need standalone evidence-based semantic risk review. Use repo_ship_review for combined final readiness.",
+          "description": "Use this when current changes need standalone evidence-based semantic risk review.",
           "inputKeys": [
             "categories",
             "max_files",
@@ -1690,47 +1582,12 @@ describe("tool registry contracts", () => {
             "ok",
             "repo_id",
             "reviewed_paths",
-            "ship_readiness",
             "summary",
             "truncated",
+            "validation_status",
             "warnings",
           ],
           "title": "Review semantic change risks",
-        },
-        {
-          "annotations": {
-            "destructiveHint": false,
-            "idempotentHint": true,
-            "openWorldHint": false,
-            "readOnlyHint": true,
-          },
-          "description": "Use this when combined final readiness across Git, validation, semantic, and delegation gates is needed before ship. Compact is default; detail=full adds granular expert evidence and payloads.",
-          "inputKeys": [
-            "categories",
-            "detail",
-            "max_files",
-            "max_findings",
-            "paths",
-            "repo_id",
-            "run_id",
-          ],
-          "name": "repo_ship_review",
-          "outputKeys": [
-            "delegation_gate",
-            "detail",
-            "failure_diagnosis",
-            "git_review",
-            "next_tool_payloads",
-            "ok",
-            "repo_id",
-            "review_loop",
-            "run_id",
-            "semantic_review",
-            "ship_readiness",
-            "truncated",
-            "warnings",
-          ],
-          "title": "Review ship readiness",
         },
         {
           "annotations": {
@@ -1888,7 +1745,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": true,
           },
-          "description": "Use this when reviewing Git state or planning commit and recovery. Compact by default; detail=full adds dry-run and granular payloads.",
+          "description": "Use this when inspecting current Git changes and validation evidence. Set mode=commit_plan for explicit commit payloads.",
           "inputKeys": [
             "detail",
             "max_files",
@@ -1901,14 +1758,13 @@ describe("tool registry contracts", () => {
             "branch",
             "changed_paths",
             "clean",
-            "delegation_gate",
             "detail",
             "diff_summary",
             "head_sha",
             "next_tool_payloads",
             "ok",
             "recommendation",
-            "ship_readiness",
+            "validation",
           ],
           "title": "Plan git review",
         },
@@ -2025,7 +1881,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": false,
           },
-          "description": "Use this when review returns the canonical stage-and-commit payload: explicit paths, or just review_pathset_id for multi-run integration. Rechecks HEAD, bytes, paths, gates and staged set; commits locally, never pushes.",
+          "description": "Use this when committing explicit paths locally. Rechecks policy, HEAD, paths and staged set; never pushes.",
           "inputKeys": [
             "dry_run",
             "expected_head_sha",
@@ -2033,7 +1889,6 @@ describe("tool registry contracts", () => {
             "paths",
             "reason",
             "repo_id",
-            "review_pathset_id",
           ],
           "name": "repo_write_stage_commit",
           "outputKeys": [
@@ -2045,7 +1900,6 @@ describe("tool registry contracts", () => {
             "head_before",
             "ok",
             "remaining_changes",
-            "review_pathset_id",
             "staged_paths",
             "warnings",
           ],
@@ -2058,7 +1912,7 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": false,
           },
-          "description": "Use this when review returns canonical composite recovery for explicit unstage, restore, cleanup, or discard paths. It never resets, stashes, pushes, or runs a shell.",
+          "description": "Use this when explicitly asked to unstage, restore, clean up or discard specific paths. Requires the expected HEAD. Never resets or stashes.",
           "inputKeys": [
             "cleanup_paths",
             "discard_paths",
@@ -2224,45 +2078,25 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": true,
           },
-          "description": "Use this when previewing a scoped prompt or structured Delegation v3 task before writing it.",
+          "description": "Use this when checking delegation permissions and paths without queuing a task.",
           "inputKeys": [
-            "assignment",
             "authorization_scope",
-            "explicit_exclusions",
             "forbidden_paths",
-            "hard_constraints",
-            "lineage",
-            "must_preserve",
-            "outcome",
-            "product_alignment",
             "prompt",
-            "relevant_context",
             "repo_id",
             "run_id",
             "runner",
-            "security_context",
-            "starting_points",
-            "task_kind",
-            "technical_acceptance_criteria",
-            "technical_context",
-            "title",
-            "validation",
           ],
           "name": "repo_prepare_codex_task",
           "outputKeys": [
-            "delegation_audit",
-            "lineage",
+            "authorization",
             "manifest_path",
             "ok",
-            "product_contract_sha256",
             "prompt_path",
             "repo_id",
             "result_json_path",
-            "review_gate_path",
-            "review_requirement",
             "run_id",
             "schema_version",
-            "task_kind",
             "warnings",
           ],
           "title": "Prepare Delegation v3 task",
@@ -2274,49 +2108,29 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": false,
           },
-          "description": "Use this when asked for durable Codex or Pi delegation. Supply prompt, authorization_scope and runner. No runner starts here.",
+          "description": "Use this when asked to queue a Codex or Pi task. Supply repo_id, original prompt and runner. Optional paths narrow policy; prompt text cannot grant permissions.",
           "inputKeys": [
-            "assignment",
             "authorization_scope",
             "dry_run",
-            "explicit_exclusions",
             "forbidden_paths",
-            "hard_constraints",
-            "lineage",
-            "must_preserve",
-            "outcome",
-            "product_alignment",
             "prompt",
             "reason",
-            "relevant_context",
             "repo_id",
             "run_id",
             "runner",
-            "security_context",
-            "starting_points",
-            "task_kind",
-            "technical_acceptance_criteria",
-            "technical_context",
-            "title",
-            "validation",
           ],
           "name": "repo_write_codex_task",
           "outputKeys": [
-            "delegation_audit",
+            "authorization",
             "dry_run",
-            "lineage",
             "manifest_path",
             "next_tool_payloads",
             "ok",
-            "product_contract_sha256",
             "prompt_path",
             "repo_id",
             "result_json_path",
-            "review_gate_path",
-            "review_requirement",
             "run_id",
             "schema_version",
-            "task_kind",
             "warnings",
             "written_paths",
           ],
@@ -2343,7 +2157,6 @@ describe("tool registry contracts", () => {
           ],
           "name": "repo_agent_runs",
           "outputKeys": [
-            "drift_summary",
             "matched_count",
             "mode",
             "next_cursor",
@@ -2443,116 +2256,30 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": true,
           },
-          "description": "Use this when reviewing execution evidence, scope, Git changes and any requested criteria. Not acceptance.",
+          "description": "Use this when reading a run’s recorded execution, report, tests, Git snapshot, artifacts and warnings. Never evaluates the current workspace or decides acceptance.",
           "inputKeys": [
-            "max_files",
             "repo_id",
             "run_id",
           ],
           "name": "repo_codex_review",
           "outputKeys": [
-            "acceptance_evidence",
-            "codex_result",
-            "git_review",
-            "integrity",
-            "legacy_result_path",
-            "next_steps",
-            "next_tool_payloads",
+            "changed_paths",
+            "commit",
+            "completed_at",
+            "execution",
+            "git_diff",
+            "head_after",
+            "head_before",
+            "historical",
+            "legacy_result",
             "ok",
-            "outcomes",
-            "product_acceptance_evidence",
-            "product_evidence",
-            "product_review",
             "repo_id",
-            "result_found",
-            "result_json_path",
-            "result_source",
-            "review_attestation",
-            "review_loop",
-            "review_state",
             "run_id",
-            "scope_evidence",
-            "technical_acceptance_evidence",
-            "technical_readiness",
+            "status",
+            "validation",
             "warnings",
           ],
           "title": "Review Codex result",
-        },
-        {
-          "annotations": {
-            "destructiveHint": true,
-            "idempotentHint": false,
-            "openWorldHint": false,
-            "readOnlyHint": false,
-          },
-          "description": "Use this when recording the state-bound verdict from repo_codex_review. Never commits.",
-          "inputKeys": [
-            "dry_run",
-            "evidence",
-            "expected_review_state_sha256",
-            "product_verdict",
-            "rationale",
-            "reason",
-            "repo_id",
-            "run_id",
-          ],
-          "name": "repo_write_codex_review",
-          "outputKeys": [
-            "dry_run",
-            "next_steps",
-            "ok",
-            "product_verdict",
-            "repo_id",
-            "review_gate_path",
-            "review_gate_sha256",
-            "review_path",
-            "review_requirement",
-            "review_sha256",
-            "review_state_sha256",
-            "reviewed_at",
-            "run_id",
-            "technical_readiness_status",
-            "warnings",
-            "written_paths",
-          ],
-          "title": "Write state-bound Codex review",
-        },
-        {
-          "annotations": {
-            "destructiveHint": true,
-            "idempotentHint": false,
-            "openWorldHint": false,
-            "readOnlyHint": false,
-          },
-          "description": "Use this when the owner approves integrating multiple attested runs in one worktree. Verifies exact HEAD, paths, scope, validation and verdicts before issuing a local commit pathset.",
-          "inputKeys": [
-            "commit_message",
-            "dry_run",
-            "expected_head_sha",
-            "reason",
-            "repo_id",
-            "run_ids",
-            "validation_id",
-          ],
-          "name": "repo_write_integration_review",
-          "outputKeys": [
-            "dry_run",
-            "head_sha",
-            "integration_id",
-            "integration_path",
-            "next_tool_payloads",
-            "ok",
-            "path_count",
-            "pathset_fingerprint",
-            "repo_id",
-            "review_pathset_id",
-            "reviewed_paths",
-            "run_ids",
-            "validation_id",
-            "warnings",
-            "written_paths",
-          ],
-          "title": "Write multi-run integration review",
         },
         {
           "annotations": {

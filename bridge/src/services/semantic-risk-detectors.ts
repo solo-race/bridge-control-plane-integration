@@ -171,8 +171,7 @@ function finding(input: {
     evidence: input.evidence,
     affected_symbols: input.affectedSymbols ?? [],
     related_paths: input.relatedPaths ?? [],
-    recommended_check: input.recommendedCheck,
-    blocks_ship: input.priority === "high" && input.confidence === "high"
+    recommended_check: input.recommendedCheck
   };
 }
 

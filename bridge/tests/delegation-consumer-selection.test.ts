@@ -9,8 +9,8 @@ import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import {
   runnerStatusBinding,
-  writeManualV3Run,
-  writeQueuedV3Run
+  writeHistoricalV3Run,
+  runnerWrites, writeQueuedV3Run
 } from "./fixtures/delegation-v3-run-fixture.js";
 
 const UPDATED_AT = "2026-08-28T12:00:00.000Z";
@@ -19,6 +19,8 @@ const TERMINAL_STATUSES: AgentRunnerStatus["status"][] = [
   "failed",
   "blocked_policy",
   "blocked_verification",
+  "unknown",
+  "interrupted",
   "timed_out",
   "canceled",
   "committed"
@@ -100,7 +102,7 @@ describe("ConsumerSession selection", () => {
   test("T5 rejects a valid manual v3 run", async () => {
     const fixture = await createFixture("fixture");
     const runId = "2026-08-28T120005Z-selection-manual-v3";
-    const manifest = await writeManualV3Run(fixture.root, runId);
+    const manifest = await writeHistoricalV3Run(fixture.root, runId);
     expect(manifest.task.runner).toEqual({ mode: "manual" });
     expect(manifest.task.runner).not.toHaveProperty("requested_runner");
     expect(manifest.task.runner).not.toHaveProperty("max_runtime_ms");
@@ -118,7 +120,7 @@ describe("ConsumerSession selection", () => {
     for (const [index, runner] of unsupported.entries()) {
       const fixture = await createFixture("fixture");
       const runId = `2026-08-28T12000${6 + index}Z-selection-${runner.replaceAll("_", "-")}`;
-      await writeQueuedV3Run(fixture.root, runId, { runner });
+      await writeHistoricalV3Run(fixture.root, runId, runner);
       const before = await snapshotArtifacts(fixture.root, runId);
 
       await expectCode(
@@ -207,10 +209,7 @@ describe("ConsumerSession selection", () => {
         overrides: { result_json_path: ".chatgpt/codex-runs/other-run/RESULT.json" }
       },
       {
-        overrides: { review_requirement: "product_required" }
-      },
-      {
-        overrides: { manifest_version: 2, review_requirement: "legacy_unavailable" }
+        overrides: { manifest_version: 2 }
       }
     ];
 
@@ -290,7 +289,7 @@ describe("ConsumerSession selection", () => {
 async function createFixture(repoId: string): Promise<{ root: string; registry: RootRegistry }> {
   const root = await mkdtemp(join(tmpdir(), "delegation-consumer-selection-"));
   const registry = await RootRegistry.fromConfig({
-    repos: [{ repo_id: repoId, display_name: "Selection fixture", root }]
+    repos: [{ repo_id: repoId, display_name: "Selection fixture", root, writes: runnerWrites }]
   });
   return { root, registry };
 }
@@ -366,7 +365,7 @@ async function writeStatus(
 ): Promise<AgentRunnerStatus> {
   const run = await new DelegationRunStore(root).readRun(runId);
   if (run.manifest.schema_version !== 3) throw new Error("Expected a v3 run for runner status fixture.");
-  const binding = runnerStatusBinding(runId, 3, run.manifest.review_requirement);
+  const binding = runnerStatusBinding(runId, 3);
   return new DelegationRunStore(root).writeStatus({
     ...binding,
     repo_id: run.repo_id,

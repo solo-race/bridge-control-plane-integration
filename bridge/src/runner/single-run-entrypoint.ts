@@ -1,4 +1,4 @@
-import { TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus, type AgentRunnerEventType } from "../delegation/artifact-contracts.js";
+import { TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
 import { RootRegistry } from "../services/root-registry.js";
@@ -7,7 +7,6 @@ import { DelegationConsumer } from "./delegation-consumer.js";
 import type { DelegationPollStopReason } from "./delegation-consumer-types.js";
 import { controlPlaneObservation, type ControlPlaneOperation } from "./control-plane-contracts.js";
 import { driveOwnedRun } from "./runner-progress.js";
-import { RepoReaderError } from "../runtime/errors.js";
 
 type SingleRunOptions = {
   configPath: string;
@@ -103,41 +102,18 @@ async function repairTerminalEvents(
   run: DelegationRunRecord,
   status: AgentRunnerStatus
 ): Promise<void> {
-  const eventTypes: AgentRunnerEventType[] = [];
-  if (status.result_found && (status.status === "completed"
-    || status.status === "failed"
-    || status.status === "blocked_verification")) {
-    eventTypes.push("result_detected");
-  }
   switch (status.status) {
     case "completed":
     case "failed":
-    case "canceled":
+    case "interrupted":
+    case "unknown":
     case "timed_out":
-      eventTypes.push(status.status);
-      break;
-    default:
-      break;
-  }
-  if (eventTypes.length === 0) return;
-
-  const store = new DelegationRunStore(root);
-  const events = await store.readEvents(run.run_id, run.repo_id);
-  for (const eventType of eventTypes) {
-    const matching = events.filter((event) => event.event_type === eventType);
-    if (matching.length > 1) {
-      throw new RepoReaderError("AGENT_RUN_ARTIFACT_INVALID", "Duplicate terminal lifecycle evidence.", {
-        diagnostics: { event_type: eventType }
-      });
-    }
-    if (matching.length === 0) {
-      await store.appendEvent({
+      await new DelegationRunStore(root).appendEventIfAbsent({
         repo_id: run.repo_id,
         run_id: run.run_id,
-        event_type: eventType,
+        event_type: status.status,
         timestamp: status.completed_at ?? status.updated_at,
         summary: "Recovered terminal lifecycle evidence."
       });
-    }
   }
 }

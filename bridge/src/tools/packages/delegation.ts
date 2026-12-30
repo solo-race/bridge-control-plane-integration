@@ -6,8 +6,6 @@ import {
   prepareCodexTaskHandler,
   steerCodexTurnHandler,
   writeAgentReplyHandler,
-  writeCodexReviewHandler,
-  writeIntegrationReviewHandler,
   writeCodexTaskHandler
 } from "../handlers/delegation.js";
 import { defineTool } from "../tool-definition.js";
@@ -20,6 +18,4 @@ export const delegationTools = [
   defineTool({ name: "repo_steer_codex_turn", title: "Steer the current Codex or Pi turn", package: "delegation", tier: "specialist", preserveInputSchema: true, annotations: writeAnnotations, handler: steerCodexTurnHandler }),
   defineTool({ name: "repo_cancel_codex_task", title: "Request cancellation of a bound run", package: "delegation", tier: "specialist", preserveInputSchema: true, annotations: writeAnnotations, handler: cancelCodexTaskHandler }),
   defineTool({ name: "repo_codex_review", title: "Review Codex result", package: "delegation", tier: "specialist", annotations: readOnlyAnnotations, handler: codexReviewHandler }),
-  defineTool({ name: "repo_write_codex_review", title: "Write state-bound Codex review", package: "delegation", tier: "specialist", annotations: writeAnnotations, handler: writeCodexReviewHandler }),
-  defineTool({ name: "repo_write_integration_review", title: "Write multi-run integration review", package: "delegation", tier: "specialist", annotations: writeAnnotations, handler: writeIntegrationReviewHandler })
 ];

@@ -17,7 +17,7 @@ export async function readResumeSourceBinding(
     || source.runner.mode !== "queued" || source.runner.requested_runner !== runner
     || status === undefined || !TERMINAL_RUNNER_STATUSES.has(status.status)
     || status.repo_id !== repoId || status.run_id !== sourceRunId || status.runner !== runner
-    || status.manifest_version !== 3 || status.review_requirement !== source.manifest.review_requirement
+    || status.manifest_version !== 3
     || status.prompt_path !== source.prompt_path || status.result_json_path !== source.result_json_path
     || state === undefined || state.provider !== runner || state.operation_id === null || state.project_id === null
     || state.resume_from_run_id !== source.runner.resume_from_run_id) {

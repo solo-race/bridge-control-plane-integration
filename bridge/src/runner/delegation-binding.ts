@@ -17,7 +17,6 @@ export function statusBindingMismatch(
     return "status_identity_mismatch";
   }
   if (manifest.schema_version !== 3 || status.manifest_version !== 3
-    || status.review_requirement !== manifest.review_requirement
     || status.prompt_path !== manifest.prompt_path || status.result_json_path !== manifest.result_json_path
     || status.legacy_result_path !== undefined) {
     return "status_binding_mismatch";

@@ -141,8 +141,7 @@ Git reading is available for status, diffs, and review. Staging, recovery,
 and local commit tools use explicit repo-relative paths.
 
 Before staging or committing, GPT Repo MCP verifies the expected HEAD, the
-reviewed path set, current staged state, and applicable validation or review
-evidence. The normal completion path stages only the reviewed files and creates
+explicit path set and operation policy. A commit also checks the staged set. The normal completion path stages only the reviewed files and creates
 one local commit. Neither review nor commit triggers a push.
 
 Commands run manually in a terminal are outside MCP enforcement. GPT Repo MCP
