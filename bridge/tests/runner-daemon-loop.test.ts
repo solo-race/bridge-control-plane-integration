@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { access, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   AGENT_RUNNER_RUNS_DIR,
   AgentRunnerLockSchema,
@@ -15,7 +15,8 @@ import {
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationSupervisorStore } from "../src/delegation/supervisor-store.js";
-import { createExclusiveRunJson } from "../src/delegation/safe-artifact.js";
+import { RunnerLockStore } from "../src/delegation/runner-lock-store.js";
+import { writeSafeRunJson } from "../src/delegation/safe-artifact.js";
 import { runPaths } from "../src/delegation/run-store.js";
 import { POLL_IDLE_SLICE_MS } from "../src/runner/delegation-polling.js";
 import type { RunnerDaemonResult } from "../src/runner/runner-daemon.js";
@@ -46,6 +47,7 @@ const STOP_WINDOW_MS = 5_000;
 const RECOVERY_WAIT_MS = 60_000;
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const { daemon, result } of startedDaemons.splice(0)) {
     daemon.requestStop("requested");
     await result.catch(() => undefined);
@@ -181,9 +183,7 @@ describe("runner daemon consumer loop", () => {
     expect(await readStatus(repoOf(fixture, "alpha").root, queued)).toBeUndefined();
 
     const betaLease = await readLease(lock("beta"));
-    await installForeignLease(repoOf(fixture, "alpha").root, AgentRunnerLockSchema.parse({
-      ...await readLease(lock("alpha")), owner_id: "foreign", lease_token: randomUUID()
-    }));
+    const foreign = takeOverBeforeRefresh(repoOf(fixture, "alpha").root, await readLease(lock("alpha")));
     await waitFor("gamma to fill only the lost slot", async () =>
       (await callsNamed(fixture, "codex_get_operation_status")).length >= 3);
     expect(first.daemon.snapshot().activeRuns.map((run) => run.repoId)).toEqual(["beta", "gamma"]);
@@ -192,7 +192,7 @@ describe("runner daemon consumer loop", () => {
     first.daemon.requestStop("requested");
     await first.result;
     expect(first.daemon.snapshot().activeRuns).toEqual([]);
-    expect((await readLease(lock("alpha"))).owner_id).toBe("foreign");
+    expect(await readLease(lock("alpha"))).toEqual(foreign);
     for (const repoId of ["beta", "gamma"]) await expectMissingArtifact(lock(repoId));
 
     await prepareRun(fixture, "beta", queued);
@@ -409,14 +409,7 @@ describe("runner daemon consumer loop", () => {
     expect(before).toMatchObject({ status: "running" });
 
     const lockPath = join(root, runPaths(runId).lock_path);
-    const owned = await readLease(lockPath);
-    await installForeignLease(root, AgentRunnerLockSchema.parse({
-      ...owned,
-      owner_id: "foreign-runner",
-      lease_token: randomUUID(),
-      acquired_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    }));
+    const foreign = takeOverBeforeRefresh(root, await readLease(lockPath));
 
     await waitFor(
       "the admission to be released",
@@ -426,7 +419,7 @@ describe("runner daemon consumer loop", () => {
     expect(daemon.snapshot().warnings).toContain("RUNNER_LOCK_LOST");
     expect(daemon.snapshot().admission).toBe("idle");
     // The daemon never steals, rewrites, or deletes another owner's lease.
-    expect(await readLease(lockPath)).toMatchObject({ owner_id: "foreign-runner" });
+    expect(await readLease(lockPath)).toEqual(foreign);
     expect(await readStatus(root, runId)).toEqual(before);
 
     const scansWhileForeign = daemon.snapshot().lastScanAt;
@@ -561,14 +554,7 @@ describe("runner daemon consumer loop", () => {
 
     await waitFor("the long upstream poll wait", async () => (await fixture.controlPlane.readLaunches()).length === 2);
     const lockPath = join(root, runPaths(runId).lock_path);
-    const owned = await readLease(lockPath);
-    await installForeignLease(root, AgentRunnerLockSchema.parse({
-      ...owned,
-      owner_id: "foreign-runner",
-      lease_token: randomUUID(),
-      acquired_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    }));
+    const foreign = takeOverBeforeRefresh(root, await readLease(lockPath));
 
     // A thirty second recommendation must not hide the takeover: the heartbeat
     // between slices detects it within a few slices.
@@ -583,7 +569,7 @@ describe("runner daemon consumer loop", () => {
     const finished = await result;
 
     expect(finished.stopReason).toBe("requested");
-    expect(await readLease(lockPath)).toMatchObject({ owner_id: "foreign-runner" });
+    expect(await readLease(lockPath)).toEqual(foreign);
     expect(await submitIdentities(fixture)).toEqual([`gpt-repo:fixture:${runId}`]);
     await expectNoInterrupts(fixture);
   }, TEST_TIMEOUT_MS);
@@ -793,14 +779,25 @@ async function readStatus(root: string, runId: string): Promise<AgentRunnerStatu
   return parsed.success ? parsed.data : undefined;
 }
 
-// Use the same replacement mutex as RunnerLockStore.refresh. A direct rename
-// can be overwritten by a heartbeat that already verified the previous lease.
-async function installForeignLease(root: string, lock: AgentRunnerLock): Promise<void> {
-  const path = runPaths(lock.run_id).lock_path;
-  const marker = `${path}.replace`;
-  await waitFor("the lease replacement mutex", () => createExclusiveRunJson(root, marker, lock));
-  await rename(join(root, marker), join(root, path));
-  expect(await readLease(join(root, path))).toEqual(lock);
+// Exercise a completed takeover, not contention on the transient .replace
+// marker (RUNNER_LOCK_ACTIVE). Install the foreign lease between heartbeats
+// and let the real refresh detect the changed owner and token on disk.
+function takeOverBeforeRefresh(root: string, owned: AgentRunnerLock): AgentRunnerLock {
+  const now = new Date().toISOString();
+  const foreign = AgentRunnerLockSchema.parse({
+    ...owned, owner_id: "foreign-runner", lease_token: randomUUID(), acquired_at: now, updated_at: now
+  });
+  const refresh = RunnerLockStore.prototype.refresh;
+  const handoff = vi.spyOn(RunnerLockStore.prototype, "refresh").mockImplementation(async function (
+    this: RunnerLockStore, ownership
+  ) {
+    if (ownership.lease_token === owned.lease_token) {
+      handoff.mockRestore();
+      await writeSafeRunJson(root, runPaths(owned.run_id).lock_path, foreign);
+    }
+    return refresh.call(this, ownership);
+  });
+  return foreign;
 }
 
 async function readLease(path: string): Promise<AgentRunnerLock> {
