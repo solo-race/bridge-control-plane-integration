@@ -43,6 +43,8 @@ describe("IgnoreEngine", () => {
 
     expect(engine.isSensitiveCandidate(`${run}/runner.session.json`)).toBe(true);
     expect(engine.isSensitiveCandidate(`${run}/runner.attempt.json`)).toBe(true);
+    expect(engine.isSensitiveCandidate(`${run}/runner.failure.json`)).toBe(true);
+    expect(engine.isInternalArtifact(`${run}/runner.failure.json.tmp-123-456-abcdef`)).toBe(true);
     expect(engine.isSensitiveCandidate(`${run}/runner.lock.json`)).toBe(true);
     expect(engine.isSensitiveCandidate(`${run}/runner.lock.json.replace`)).toBe(true);
     expect(engine.isSensitiveCandidate(`${run}/runner.control-plane.json`)).toBe(true);

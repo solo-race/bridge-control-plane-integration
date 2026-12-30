@@ -1,10 +1,11 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { future_iso, now_iso, type Payload } from "../src/common.js";
 import { record_payload } from "../src/hook_installer.js";
 import { TurnTracker } from "../src/turn_tracker.js";
 import { service_fixture } from "./service_fixture.js";
+import { windows_short_path } from "./temp_fixture.js";
 
 const thread_id = "same-thread";
 const privateText = "private result from earlier grant";
@@ -113,6 +114,22 @@ it.each(["hook", "kb"] as const)("recovers %s evidence only for the original pro
   expect(result).toMatchObject({ status: "running", finalMessage: null });
   expect(JSON.stringify(result)).not.toContain(privateText);
   expect(storage.get_tracked_turn("mismatched")).toMatchObject({ status: "running", final_message: null });
+});
+
+it.runIf(process.platform === "win32")("matches 8.3 evidence but not junctions to the same bound turn root", async () => {
+  const f = fixture();
+  const short = windows_short_path(f.project);
+  const link = join(f.root, "redirect");
+  symlinkSync(f.project, link, "junction");
+  const receipt = { project_id: "own", project_path: f.project, status: "running", completed_at: null, final_message: null };
+  for (const source of ["hook", "kb"] as const) {
+    f.turn(source, receipt);
+    f[source](source, short, "ours");
+    expect(await f.status(source)).toMatchObject({ status: "completed", finalMessage: "ours" });
+    f.turn(source + "-link", receipt);
+    f[source](source + "-link", link, privateText);
+    expect(await f.status(source + "-link")).toMatchObject({ status: "running", finalMessage: null });
+  }
 });
 
 it("queries the exact bound hook turn instead of loading earlier turns on the thread", async () => {

@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
@@ -13,7 +13,7 @@ import { AgentRunsService } from "../src/services/agent-runs-service.js";
 import { CancelIntentStore } from "../src/delegation/cancel-intent-store.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { RootRegistry } from "../src/services/root-registry.js";
-import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 import { createFakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
 
 const consumers: DelegationConsumer[] = [];
@@ -110,6 +110,8 @@ describe("DelegationConsumer question projection", () => {
     const input = { repoId: "fixture", runId };
     const consumer = await submit(fixture, runId);
     const attempts = new DelegationAttemptStore(fixture.root);
+    const runs = new AgentRunsService(fixture.root, new PathSandbox(fixture.root));
+    const readFailure = async () => (await runs.read({ repo_id: "fixture", run_id: runId })).run?.last_failure;
     const failure = {
       code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
       diagnostics: { tool: "codex_list_pending_interactions", upstream_code: "CODEX_STATE_BUSY" }
@@ -117,16 +119,28 @@ describe("DelegationConsumer question projection", () => {
     await expect(consumer.pollSubmitted(input)).rejects.toMatchObject(failure);
     const first = await attempts.read("fixture", runId);
     expect(first).toMatchObject({ recovery_attempts: 1, recovery_deadline_at: expect.any(String) });
+    expect(await readFailure()).toEqual({
+      tool: "codex_list_pending_interactions", category: "upstream_error", upstream_code: "CODEX_STATE_BUSY",
+      occurred_at: expect.stringMatching(/Z$/), retry_count: 0
+    });
     await expect(consumer.pollSubmitted(input)).rejects.toMatchObject(failure);
     await expect(consumer.reconcileSubmission(input)).rejects.toMatchObject(failure);
     expect(await attempts.read("fixture", runId)).toMatchObject({
       recovery_attempts: 3,
       recovery_deadline_at: first?.recovery_deadline_at
     });
+    const latest = await readFailure();
+    expect(latest?.retry_count).toBe(2);
 
     await fixture.setScenario("projection-valid");
     expect((await consumer.reconcileSubmission(input)).status.status).toBe("awaiting_input");
     expect((await attempts.read("fixture", runId))?.recovery_attempts).toBe(0);
+    expect((await runs.read({ repo_id: "fixture" })).runs?.[0]?.last_failure).toEqual(latest);
+    await fixture.setScenario("broken-health");
+    await expect(consumer.reconcileSubmission(input)).rejects.toMatchObject({ diagnostics: { category: "health" } });
+    expect(await readFailure()).toMatchObject({
+      tool: "codex_health_summary", category: "health", upstream_code: null, retry_count: 0
+    });
   }, 15_000);
 
   test("repeated projection preserves question bytes and lifecycle evidence", async () => {
@@ -646,11 +660,11 @@ describe("DelegationConsumer question projection", () => {
 });
 
 async function createFixture(scenario: string) {
-  const tempRoot = await mkdtemp(join(tmpdir(), "delegation-consumer-projection-"));
+  const tempRoot = await createTempDirectory("delegation-consumer-projection-");
   tempRoots.push(tempRoot);
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });
-  const registry = await RootRegistry.fromConfig({ repos: [{ repo_id: "fixture", display_name: "Projection fixture", root }] });
+  const registry = await RootRegistry.fromConfig({ repos: [{ repo_id: "fixture", display_name: "Projection fixture", root, writes: runnerWrites }] });
   const { executablePath, setScenario } = await createFakeControlPlane({ directory: tempRoot, scenario });
   return { root, registry, executablePath, setScenario };
 }

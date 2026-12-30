@@ -14,11 +14,9 @@ import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { isDependencyPath, isGeneratedPath } from "./file-classifier.js";
 import { isHardSecretPath, isPublicEnvTemplatePath } from "./ignore-engine.js";
 import { CleanupService } from "./cleanup-service.js";
-import { assertRealPathWithinRoot, PathSandbox, validateRepoPath } from "./path-sandbox.js";
+import { assertRealPathWithinRoot, validateRepoPath } from "./path-sandbox.js";
 import { OperationsPolicy } from "./operations-policy.js";
 import { hasSecretValue } from "../policies/secret-patterns.js";
-import { DelegationGateService } from "./delegation-gate-service.js";
-import { IntegrationReviewService } from "./integration-review-service.js";
 import { runGitBounded } from "./git-exec.js";
 import {
   assertDisjointDeletionPaths,
@@ -48,8 +46,7 @@ type CommitInput = {
 
 type StageCommitInput = {
   repo_id?: string;
-  paths?: string[];
-  review_pathset_id?: string;
+  paths: string[];
   message: string;
   expected_head_sha: string;
   dry_run?: boolean;
@@ -67,25 +64,13 @@ type RecoverInput = {
 export class GitOperationsService {
   constructor(
     private readonly root: string,
-    private readonly policy: OperationsPolicy,
-    private readonly delegationGate: DelegationGateService = new DelegationGateService(root)
+    private readonly policy: OperationsPolicy
   ) {}
-
-  async validateReviewBoundPaths(paths: string[]): Promise<string[]> {
-    this.policy.assertReviewBoundStageCommitAllowed(paths);
-    return this.validateExplicitPaths(paths);
-  }
 
   async stage(input: StageInput): Promise<GitStageResult> {
     this.policy.assertStageAllowed(input.paths);
     const headSha = await this.assertExpectedHead(input.expected_head_sha);
     const paths = await this.validateExplicitPaths(input.paths);
-    const gate = await this.delegationGate.assertAllowed({
-      repo_id: input.repo_id ?? "unknown",
-      paths,
-      operation: "stage",
-      head_sha: headSha
-    });
 
     if (!input.dry_run) {
       await this.git(["add", "--", ...paths]);
@@ -96,7 +81,7 @@ export class GitOperationsService {
       head_sha: headSha,
       staged_paths: paths,
       skipped: [],
-      warnings: gate.warnings
+      warnings: []
     };
   }
 
@@ -151,12 +136,6 @@ export class GitOperationsService {
         diagnostics: { actual_paths: actualPaths, expected_paths: expectedPaths }
       });
     }
-    const gate = await this.delegationGate.assertAllowed({
-      repo_id: input.repo_id ?? "unknown",
-      paths: actualPaths,
-      operation: "commit",
-      head_sha: headBefore
-    });
 
     if (input.dry_run) {
       return {
@@ -164,10 +143,11 @@ export class GitOperationsService {
         dry_run: true,
         head_before: headBefore,
         committed_paths: actualPaths,
-        warnings: gate.warnings
+        warnings: []
       };
     }
 
+    await this.assertExpectedHead(headBefore);
     await this.git(["commit", "-m", input.message]);
     const headAfter = await this.headSha();
     return {
@@ -177,42 +157,22 @@ export class GitOperationsService {
       head_after: headAfter,
       commit_sha: headAfter,
       committed_paths: actualPaths,
-      warnings: gate.warnings
+      warnings: []
     };
   }
 
   async stageCommit(input: StageCommitInput): Promise<GitStageCommitResult> {
     const headBefore = await this.assertExpectedHead(input.expected_head_sha);
     this.validateCommitMessage(input.message);
-    const integration = input.review_pathset_id
-      ? await new IntegrationReviewService(this.root, new PathSandbox(this.root), this.policy).resolvePathset({
-          repo_id: input.repo_id ?? "unknown",
-          integration_id: input.review_pathset_id,
-          expected_head_sha: headBefore
-        })
-      : undefined;
-    if (integration && integration.commit_message !== input.message) {
-      throw new RepoReaderError("DELEGATION_REVIEW_GATE_BLOCKED", "Commit message does not match the integration review.");
-    }
-    const requestedPaths = integration?.reviewed_paths ?? input.paths ?? [];
-    if (integration) this.policy.assertReviewBoundStageCommitAllowed(requestedPaths);
-    else {
-      this.policy.assertStageAllowed(requestedPaths);
-      this.policy.assertCommitAllowed(requestedPaths);
-    }
-    const paths = await this.validateExplicitPaths(requestedPaths);
+    this.policy.assertStageAllowed(input.paths);
+    this.policy.assertCommitAllowed(input.paths);
+    const paths = await this.validateExplicitPaths(input.paths);
     const preStagedPaths = await this.stagedPaths();
     if (preStagedPaths.length > 0 && !samePathSet(preStagedPaths, paths)) {
       throw new RepoReaderError("GIT_STAGED_PATHS_MISMATCH", "Actual staged paths do not match requested stage-and-commit paths.", {
         diagnostics: { actual_paths: preStagedPaths, expected_paths: paths }
       });
     }
-    const preGate = await this.delegationGate.assertAllowed({
-      repo_id: input.repo_id ?? "unknown",
-      paths,
-      operation: "stage_commit",
-      head_sha: headBefore
-    });
 
     if (input.dry_run) {
       return {
@@ -221,18 +181,11 @@ export class GitOperationsService {
         head_before: headBefore,
         staged_paths: paths,
         committed_paths: paths,
-        warnings: preGate.warnings
+        warnings: []
       };
     }
 
     await this.git(["add", "--", ...paths]);
-    if (integration) {
-      await new IntegrationReviewService(this.root, new PathSandbox(this.root), this.policy).resolvePathset({
-        repo_id: input.repo_id ?? "unknown",
-        integration_id: integration.integration_id,
-        expected_head_sha: headBefore
-      });
-    }
     const actualPaths = await this.stagedPaths();
     await this.validateExplicitPaths(actualPaths);
     if (actualPaths.length === 0) {
@@ -240,28 +193,15 @@ export class GitOperationsService {
     }
     if (!samePathSet(actualPaths, paths)) {
       if (preStagedPaths.length === 0) {
-        await this.git(["restore", "--staged", "--", ...actualPaths]).catch(() => undefined);
+        const owned = actualPaths.filter((path) => paths.includes(path));
+        if (owned.length) await this.git(["restore", "--staged", "--", ...owned]);
       }
       throw new RepoReaderError("GIT_STAGED_PATHS_MISMATCH", "Actual staged paths do not match requested stage-and-commit paths.", {
         diagnostics: { actual_paths: actualPaths, expected_paths: paths }
       });
     }
 
-    let postGate;
-    try {
-      postGate = await this.delegationGate.assertAllowed({
-        repo_id: input.repo_id ?? "unknown",
-        paths: actualPaths,
-        operation: "stage_commit",
-        head_sha: headBefore
-      });
-    } catch (error) {
-      if (preStagedPaths.length === 0) {
-        await this.git(["restore", "--staged", "--", ...actualPaths]).catch(() => undefined);
-      }
-      throw error;
-    }
-
+    await this.assertExpectedHead(headBefore);
     await this.git(["commit", "-m", input.message]);
     const headAfter = await this.headSha();
     const status = await this.statusSummary();
@@ -271,12 +211,11 @@ export class GitOperationsService {
       head_before: headBefore,
       head_after: headAfter,
       commit_sha: headAfter,
-      ...(integration ? { review_pathset_id: integration.integration_id } : {}),
       staged_paths: paths,
       committed_paths: actualPaths,
       remaining_changes: status.remaining_changes,
       clean_after: status.clean_after,
-      warnings: [...new Set([...preGate.warnings, ...postGate.warnings])]
+      warnings: []
     };
   }
 
@@ -352,7 +291,7 @@ export class GitOperationsService {
   }
 
   private async stagedPaths(): Promise<string[]> {
-    return (await this.git(["diff", "--name-only", "--cached", "-z"]))
+    return (await this.git(["diff", "--no-renames", "--name-only", "--cached", "-z"]))
       .split("\0")
       .filter(Boolean)
       .sort();
@@ -442,6 +381,9 @@ export class GitOperationsService {
     const absolutePath = join(this.root, repoPath);
     try {
       const stat = await lstat(absolutePath);
+      if (stat.isDirectory()) {
+        throw new RepoReaderError("GIT_OPERATION_UNSAFE_PATHSPEC", "Git operations require explicit file paths.");
+      }
       if (stat.isBlockDevice() || stat.isCharacterDevice() || stat.isFIFO() || stat.isSocket()) {
         throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Unsupported file type: ${repoPath}`);
       }

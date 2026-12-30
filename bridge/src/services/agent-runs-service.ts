@@ -1,9 +1,10 @@
-import { receiptMatches } from "./runner-receipt.js";
-import { readSafeRunArtifact, resolveRunsDirectory } from "../delegation/safe-artifact.js";
+import { resolveRunsDirectory } from "../delegation/safe-artifact.js";
+import { TERMINAL_RUNNER_STATUSES } from "../delegation/artifact-contracts.js";
 import type { AgentRunnerStatus, AgentRunnerSupervisorState } from "../delegation/artifact-contracts.js";
 import { createHash } from "node:crypto";
 import { DelegationRunStore, type DelegationRunRecord } from "../delegation/run-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
+import { DelegationFailureStore } from "../delegation/failure-store.js";
 import { CancelIntentStore, MAX_INTERRUPT_ATTEMPTS, type CancelIntentRecord } from "../delegation/cancel-intent-store.js";
 import { DelegationInteractionStore } from "../delegation/interaction-store.js";
 import type {
@@ -13,8 +14,7 @@ import type {
   AgentRunsInput,
   AgentRunsResult
 } from "../contracts/agent-runs.contract.js";
-import { DEFAULT_LIMITS } from "../policies/limits.js";
-import { isArtifactReadError, RepoReaderError } from "../runtime/errors.js";
+import { ignoreArtifactReadError, isArtifactReadError, RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { AgentRunEventsReader } from "./agent-run-events-reader.js";
@@ -26,10 +26,9 @@ import {
   boundedAgentRunWarnings,
   publicAgentRunnerMetadata,
   sanitizeAgentRunScalar,
-  sanitizeAgentRunStatus
+  readBoundStatus
 } from "./agent-run-public-state.js";
 import { PathSandbox } from "./path-sandbox.js";
-import { DelegationDriftService } from "./delegation-drift-service.js";
 
 const DEFAULT_PAGE_SIZE = 20;
 const DEFAULT_MAX_EVENTS = 25;
@@ -37,7 +36,7 @@ const MAX_DISCOVERED_RUNS = 1_000;
 const REVISION_BATCH_SIZE = 32;
 
 type RunRevision = Pick<AgentRunSummary, "run_id" | "revision">;
-type LoadedSummary = { summary: AgentRunSummary; status?: AgentRunnerStatus; record: DelegationRunRecord };
+type LoadedSummary = { summary: AgentRunSummary; status?: AgentRunnerStatus };
 
 type AgentRunsRuntimeOptions = AgentRunRuntimeReaderOptions & {
   sleep?: (milliseconds: number) => Promise<void>;
@@ -46,12 +45,12 @@ type AgentRunsRuntimeOptions = AgentRunRuntimeReaderOptions & {
 export class AgentRunsService {
   private readonly store: DelegationRunStore;
   private readonly controlPlane: ControlPlaneStateStore;
+  private readonly failures: DelegationFailureStore;
   private readonly cancels: CancelIntentStore;
   private readonly eventReader: AgentRunEventsReader;
   private readonly interactions: DelegationInteractionStore;
   private readonly runtimeReader: AgentRunRuntimeReader;
   private readonly supervisor: DelegationSupervisorStore;
-  private readonly drift: DelegationDriftService;
   private readonly now: () => Date;
   private readonly sleep: (milliseconds: number) => Promise<void>;
 
@@ -62,12 +61,12 @@ export class AgentRunsService {
   ) {
     this.store = new DelegationRunStore(root);
     this.controlPlane = new ControlPlaneStateStore(root);
+    this.failures = new DelegationFailureStore(root);
     this.cancels = new CancelIntentStore(root);
     this.eventReader = new AgentRunEventsReader(sandbox);
     this.interactions = new DelegationInteractionStore(root);
     this.runtimeReader = new AgentRunRuntimeReader(root, options);
     this.supervisor = new DelegationSupervisorStore(root);
-    this.drift = new DelegationDriftService(root, sandbox);
     this.now = options.now ?? (() => new Date());
     this.sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
   }
@@ -111,23 +110,18 @@ export class AgentRunsService {
     const lastRunId = page.at(-1)?.summary.run_id;
     const reviewable = latestReviewable(loaded);
     warnings.push(...loaded.flatMap(({ summary }) => summary.warnings));
-    const driftSummary = await this.drift.analyze(input.repo_id, { records: loaded.map(({ record }) => record) });
 
     return {
       ok: true,
       repo_id: input.repo_id,
       mode: "list",
       runs: page.map(({ summary }) => summary),
-      drift_summary: driftSummary,
       matched_count: matching.length,
       returned_count: page.length,
       truncated,
       ...(truncated && lastRunId ? { next_cursor: encodeListCursor(input.repo_id, statuses, lastRunId) } : {}),
       next_tool_payloads: {
         ...(reviewable ? { repo_codex_review: { repo_id: input.repo_id, run_id: reviewable.summary.run_id } } : {}),
-        ...(reviewable?.status?.review?.legacy_repo_ship_review
-          ? { repo_ship_review: reviewable.status.review.legacy_repo_ship_review }
-          : {})
       },
       revision: this.listRevision(supervisor?.revision, revisions),
       ...(supervisor ? { supervisor } : {}),
@@ -179,9 +173,6 @@ export class AgentRunsService {
       truncated: false,
       next_tool_payloads: {
         ...(run.result_presence.reviewable ? { repo_codex_review: { repo_id: input.repo_id, run_id: run.run_id } } : {}),
-        ...(run.status?.review?.legacy_repo_ship_review
-          ? { repo_ship_review: run.status.review.legacy_repo_ship_review }
-          : {}),
         ...(interaction ? {
           repo_write_agent_reply: {
             repo_id: input.repo_id,
@@ -216,7 +207,7 @@ export class AgentRunsService {
     const discovered = await this.store.discoverRunIds();
     const supervisor = await this.supervisor.read();
     const runIds = discovered.slice(-MAX_DISCOVERED_RUNS).reverse();
-    // Each run reads three artifacts. Keep open files bounded and retain list order.
+    // Keep open files bounded and retain list order.
     const revisions: RunRevision[] = [];
     for (let index = 0; index < runIds.length; index += REVISION_BATCH_SIZE) {
       const batch = runIds.slice(index, index + REVISION_BATCH_SIZE);
@@ -228,13 +219,14 @@ export class AgentRunsService {
   }
 
   private async runRevision(repoId: string, runId: string): Promise<number> {
-    const [status, plane, cancel] = await Promise.all([
+    const [status, plane, cancel, failure] = await Promise.all([
       this.store.readStatus(runId),
       this.controlPlane.read(repoId, runId),
-      this.cancels.read(repoId, runId)
+      this.cancels.read(repoId, runId),
+      this.failures.read(repoId, runId).catch(ignoreArtifactReadError)
     ]);
     if (status && (status.run_id !== runId || status.repo_id !== repoId)) throw invalidArtifact(runId);
-    return (status?.revision ?? 0) + observationRevision(plane, this.now()) + cancelRevision(cancel);
+    return (status?.revision ?? 0) + observationRevision(plane, this.now()) + cancelRevision(cancel) + (failure?.revision ?? 0);
   }
 
   private listRevision(supervisorRevision: number | undefined, summaries: RunRevision[]): number {
@@ -286,28 +278,23 @@ export class AgentRunsService {
     if (record.repo_id !== repoId) throw invalidArtifact(runId);
 
     const warnings: string[] = [];
-    const [resultMd, resultJson, status, intent] = await Promise.all([
+    const historical = record.manifest.schema_version !== 3 || record.manifest.historical;
+    const [resultMd, resultJson, status, intent, failure] = await Promise.all([
       record.legacy_result_path ? this.artifactPresent(record.legacy_result_path, warnings) : Promise.resolve(false),
-      this.artifactPresent(record.result_json_path, warnings),
-      this.readTrustedStatus(record, warnings),
+      historical ? this.artifactPresent(record.result_json_path, warnings) : false,
+      readBoundStatus(this.store, record, warnings),
       this.cancels.read(repoId, runId).catch((error) => {
         if (!isArtifactReadError(error)) throw error;
         warnings.push("AGENT_RUN_CANCEL_INVALID");
         return undefined;
+      }),
+      this.failures.read(repoId, runId).catch((error) => {
+        if (!isArtifactReadError(error)) throw error;
+        warnings.push("AGENT_RUN_FAILURE_INVALID");
+        return undefined;
       })
     ]);
-    let reviewable = resultMd || resultJson;
-    if (resultJson && record.manifest.schema_version === 3 && record.manifest.result_mode) {
-      try {
-        const text = await readSafeRunArtifact(this.root, record.result_json_path, DEFAULT_LIMITS.max_bytes_per_file);
-        reviewable = text !== undefined && receiptMatches(status, text);
-        if (!reviewable) warnings.push("RUNNER_RECEIPT_MISMATCH");
-      } catch (error) {
-        if (!(error instanceof RepoReaderError && error.code === "AGENT_RUN_ARTIFACT_INVALID")) throw error;
-        warnings.push("AGENT_RUN_RESULT_UNSAFE");
-        reviewable = false;
-      }
-    }
+    const reviewable = resultMd || resultJson || (!!status && TERMINAL_RUNNER_STATUSES.has(status.status));
     const rawCreatedAt = typeof record.manifest.created_at === "string" ? record.manifest.created_at : null;
     const createdAt = sanitizeAgentRunScalar(rawCreatedAt, 100);
     if (rawCreatedAt && createdAt !== rawCreatedAt) warnings.push("AGENT_RUN_TIMESTAMP_SANITIZED");
@@ -315,18 +302,22 @@ export class AgentRunsService {
     const title = sanitizeAgentRunScalar(rawTitle, 160) ?? undefined;
     if (rawTitle && title !== rawTitle) warnings.push("AGENT_RUN_TITLE_TRUNCATED");
     const manifestVersion = record.manifest.schema_version;
-    const effectiveStatus: AgentRunEffectiveStatus = status?.status ?? record.runner.mode;
+    const matchingFailure = failure && manifestVersion === 3 && record.runner.mode === "queued"
+      && failure.provider === record.runner.requested_runner;
+    if (failure && !matchingFailure) warnings.push("AGENT_RUN_FAILURE_INVALID");
+    const effectiveStatus: AgentRunEffectiveStatus = status === null ? "unknown" : status?.status ?? record.runner.mode;
     const runner = publicAgentRunnerMetadata(record.runner, warnings);
     const { revision: planeRevision, ...controlPlane } = await this.readPublicControlPlane(record, warnings);
     const runtime = record.runner.mode === "queued"
-      ? await this.runtimeReader.read(record, status, warnings)
+      ? await this.runtimeReader.read(record, status ?? undefined, warnings)
       : undefined;
     return {
       summary: {
         run_id: record.run_id,
-        ...(status || planeRevision || intent ? {
-          revision: (status?.revision ?? 0) + (planeRevision ?? 0) + cancelRevision(intent)
+        ...(status || planeRevision || intent || failure ? {
+          revision: (status?.revision ?? 0) + (planeRevision ?? 0) + cancelRevision(intent) + (failure?.revision ?? 0)
         } : {}),
+        last_failure: matchingFailure ? failure.last_failure : null,
         ...(intent ? { cancel: {
           state: intent.state, reason: intent.reason, requested_at: intent.requested_at,
           acknowledged_at: intent.acknowledged_at, interrupt_attempts: intent.interrupt_attempts
@@ -336,6 +327,7 @@ export class AgentRunsService {
           && (effectiveStatus === "running" || effectiveStatus === "awaiting_input")
           ? { control_plane: { activity: "outcome_unknown" as const } } : {}),
         ...controlPlane,
+        ...(status?.execution ? { control_plane_status: status.execution.operation_status } : {}),
         manifest_version: manifestVersion,
         runner,
         effective_status: effectiveStatus,
@@ -355,8 +347,7 @@ export class AgentRunsService {
         completed_at: status?.completed_at ?? null,
         warnings: boundedAgentRunWarnings(warnings)
       },
-      ...(status ? { status } : {}),
-      record
+      ...(status ? { status } : {})
     };
   }
 
@@ -398,33 +389,6 @@ export class AgentRunsService {
     }
   }
 
-  private async readTrustedStatus(record: DelegationRunRecord, warnings: string[]): Promise<AgentRunnerStatus | undefined> {
-    try {
-      const status = await this.store.readStatus(record.run_id);
-      if (!status) return undefined;
-      if (status.repo_id !== record.repo_id || status.run_id !== record.run_id) {
-        warnings.push("AGENT_RUN_STATUS_ID_MISMATCH");
-        return undefined;
-      }
-      if (
-        status.manifest_version !== record.manifest.schema_version
-        || (record.manifest.schema_version === 3 && record.runner.mode === "queued" && status.runner !== record.runner.requested_runner)
-        || (record.manifest.schema_version === 3 && status.review_requirement !== record.manifest.review_requirement)
-        || status.prompt_path !== record.prompt_path
-        || status.result_json_path !== record.result_json_path
-        || status.legacy_result_path !== record.legacy_result_path
-      ) {
-        warnings.push("AGENT_RUN_STATUS_PATH_MISMATCH");
-        return undefined;
-      }
-      return sanitizeAgentRunStatus(status, warnings);
-    } catch (error) {
-      if (!isArtifactReadError(error)) throw error;
-      warnings.push("AGENT_RUN_STATUS_INVALID");
-      return undefined;
-    }
-  }
-
   private async artifactPresent(path: string, warnings: string[]): Promise<boolean> {
     try {
       const resolved = await this.sandbox.resolve(path);
@@ -447,7 +411,7 @@ function cancelRevision(intent?: CancelIntentRecord): number {
 }
 
 function latestReviewable(runs: readonly LoadedSummary[]): LoadedSummary | undefined {
-  return runs.find(({ summary }) => summary.result_presence.reviewable && ["completed", "committed"].includes(summary.effective_status))
+  return runs.find(({ status }) => status && TERMINAL_RUNNER_STATUSES.has(status.status))
     ?? runs.find(({ summary }) => summary.result_presence.reviewable);
 }
 

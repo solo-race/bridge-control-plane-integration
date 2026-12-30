@@ -58,22 +58,6 @@ export class OperationsPolicy {
     this.assertPathCount(paths);
   }
 
-  assertReviewBoundStageCommitAllowed(paths: string[]): void {
-    this.assertEnabled();
-    if (!this.config.git_stage_enabled) {
-      throw new RepoReaderError("GIT_STAGE_DISABLED", "Git staging operations are disabled for this repository.");
-    }
-    if (!this.config.git_commit_enabled) {
-      throw new RepoReaderError("GIT_COMMIT_DISABLED", "Git commit operations are disabled for this repository.");
-    }
-    if (paths.length === 0) {
-      throw new RepoReaderError("GIT_OPERATION_PATHS_REQUIRED", "A review-bound pathset cannot be empty.");
-    }
-    if (paths.length > 2_000) {
-      throw new RepoReaderError("GIT_OPERATION_TOO_MANY_PATHS", `Review-bound pathset exceeds the hard safety limit: ${paths.length}`);
-    }
-  }
-
   assertRestoreAllowed(paths: string[]): void {
     this.assertEnabled();
     this.assertPathCount(paths);

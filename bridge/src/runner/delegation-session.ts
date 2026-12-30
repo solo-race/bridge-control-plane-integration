@@ -1,3 +1,4 @@
+import { serviceEvent } from "../runtime/telemetry.js";
 import { hostname } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -30,12 +31,8 @@ import type {
 } from "./delegation-consumer-types.js";
 import { readBoundOperation, controlPlaneOperationIdentityInvalid } from "./delegation-observation.js";
 
-export type SubmittedOperationBinding = OperationBinding & {
-  completionRecorded: boolean;
-};
-
 type SubmittedObservationContext = {
-  binding: SubmittedOperationBinding;
+  binding: OperationBinding;
   selected: EligibleDelegationRun;
   status: AgentRunnerStatus;
   controlPlane: DelegationConsumerControlPlaneOptions;
@@ -46,7 +43,7 @@ export class ConsumerSession {
   private readonly controlPlane: DelegationConsumerOptions["controlPlane"];
   readonly now: () => Date;
   private readonly ownedRunLeases = new Map<string, RunnerLockOwnership>();
-  private readonly submittedOperationBindings = new Map<string, SubmittedOperationBinding>();
+  private readonly submittedOperationBindings = new Map<string, OperationBinding>();
 
   constructor(options: DelegationConsumerOptions) {
     this.registry = options.registry;
@@ -123,11 +120,10 @@ export class ConsumerSession {
   rememberBinding(repoId: string, runId: string, state: AgentRunnerControlPlaneState): void {
     const binding = bindingFromState(state);
     const key = ownershipKey(repoId, runId);
-    const previous = this.submittedOperationBindings.get(key);
-    this.submittedOperationBindings.set(key, {
-      ...binding,
-      completionRecorded: previous?.completionRecorded ?? false
-    });
+    if (!this.submittedOperationBindings.has(key)) {
+      serviceEvent("runner_bound", { repo_id: repoId, run_id: runId, operation_id: binding.operationId });
+    }
+    this.submittedOperationBindings.set(key, binding);
   }
 
   requireControlPlane(): DelegationConsumerControlPlaneOptions {
@@ -263,10 +259,6 @@ export class ConsumerSession {
     });
   }
 
-  bindingFor(input: DelegationRunSelectionInput): SubmittedOperationBinding {
-    return this.submittedOperationBindings.get(ownershipKey(input.repoId, input.runId))!;
-  }
-
   async select(input: DelegationRunSelectionInput): Promise<EligibleDelegationRun> {
     const selected = await this.selectStatic(input);
     return this.readSelectedStatus(selected, false);
@@ -341,7 +333,7 @@ export class ConsumerSession {
 export function bindingFromState(
   state: AgentRunnerControlPlaneState,
   projectIdOverride?: string
-): SubmittedOperationBinding {
+): OperationBinding {
   const projectId = state.project_id ?? projectIdOverride;
   if (state.operation_id === null || projectId === undefined) {
     throw controlPlaneBindingMissing();
@@ -351,8 +343,7 @@ export function bindingFromState(
     clientRequestId: state.client_request_id,
     projectId,
     operationType: state.operation_type,
-    ...(state.resume_thread_id === undefined ? {} : { resumeThreadId: state.resume_thread_id }),
-    completionRecorded: false
+    ...(state.resume_thread_id === undefined ? {} : { resumeThreadId: state.resume_thread_id })
   };
 }
 
@@ -372,22 +363,11 @@ function assertEligibleRun(
       "Delegation run repository identity does not match the requested repository."
     );
   }
-  if (run.manifest.schema_version !== 3) {
+  if (run.manifest.schema_version !== 3 || run.manifest.historical) {
     throw policyBlocked(
       "legacy_manifest",
-      "Only Delegation v3 runs can be selected by the Codex app-server consumer."
+      "Historical manifests are read-only and cannot be submitted."
     );
-  }
-
-  const requestedRunner = run.manifest.task.runner;
-  if (requestedRunner.mode !== "queued") {
-    throw policyBlocked(
-      "manual_run",
-      "Only queued Delegation runs can be selected by the Codex app-server consumer."
-    );
-  }
-  if (requestedRunner.requested_runner !== "codex_app_server" && requestedRunner.requested_runner !== "pi_rpc") {
-    throw policyBlocked("unsupported_runner", "Delegation run requested runner is not supported.");
   }
 }
 

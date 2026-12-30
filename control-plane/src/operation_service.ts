@@ -2,7 +2,7 @@ import { future_iso, now_iso, optional_string, type Payload } from "./common.js"
 import { redact_text } from "./diagnostics.js";
 import { CodexMcpError, invalid_argument } from "./errors.js";
 import { execution_json, type ExecutionEvent } from "./execution_observation.js";
-import { get_logger } from "./logging_utils.js";
+import { get_logger, worker_event } from "./logging_utils.js";
 import { operation_request_from_row, operation_review_start_attempted, operation_tool_args } from "./operation_payloads.js";
 import { OperationPrompts } from "./operation_service_prompts.js";
 import { OperationStatus } from "./operation_service_status.js";
@@ -54,7 +54,7 @@ export class OperationService extends OperationStatus {
       this.fail_if_exhausted(id);
       return;
     }
-    void this.run_operation(id).catch(error => log.error("operation dispatch failed operation_id=%s error=%s", id, message(error)));
+    void this.run_operation(id).catch(error => worker_event("dispatch_failed", { operation_id: id }, error));
   }
 
   run_operation(id: string): Promise<void> {
@@ -230,7 +230,9 @@ export class OperationService extends OperationStatus {
     let result: Payload;
     if (kind === "steer_turn") {
       if (!this.transition(operation_id, "starting_turn")) return;
+      worker_event("steer_send", { operation_id });
       result = await this.writes.steer_turn_resolved(args);
+      worker_event("steer_receipt", { operation_id });
     } else if (kind === "fork_thread") {
       await this.writes.fork_thread_resolved(args);
       return;
@@ -283,7 +285,7 @@ export class OperationService extends OperationStatus {
     const { operation_id, operation_type } = current;
     const detail = message(error);
     const safe = redact_text(detail, { max_chars: 500 });
-    log.warning("operation run failed operation_id=%s error=%s", operation_id, safe);
+    worker_event("operation_error", { operation_id, operation_type }, error);
     if (current.lease_owner !== this.ctx.worker_owner || OPERATION_TERMINAL_STATUSES.has(current.status)) return;
     if (!current.turn_id && current.phase === "recovery_pending") {
       if (error instanceof CodexMcpError && error.details.rpcRejected) {

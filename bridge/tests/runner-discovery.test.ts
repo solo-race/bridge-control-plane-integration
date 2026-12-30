@@ -1,14 +1,15 @@
-import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, describe, expect, test } from "vitest";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import {
   AGENT_RUNNER_RUNS_DIR,
   type AgentRunnerStatus,
   type AgentRunnerStatusInput
 } from "../src/delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
+import { DelegationFailureStore } from "../src/delegation/failure-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { RunnerLockStore } from "../src/delegation/runner-lock-store.js";
 import { resolveRunnerStartup } from "../src/runner/runner-config.js";
@@ -18,7 +19,7 @@ import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import {
   runnerStatusBinding,
-  writeManualV3Run,
+  writeHistoricalV3Run,
   writeQueuedV3Run
 } from "./fixtures/delegation-v3-run-fixture.js";
 
@@ -32,6 +33,8 @@ const TERMINAL_STATUSES: AgentRunnerStatus["status"][] = [
   "failed",
   "blocked_policy",
   "blocked_verification",
+  "unknown",
+  "interrupted",
   "timed_out",
   "canceled",
   "committed"
@@ -53,8 +56,8 @@ describe("DelegationRunDiscovery", () => {
     expect(pass).toEqual({
       scannedAt: SCAN_AT,
       repos: [
-        { repoId: "alpha", root: roots.alpha, candidates: [], blocked: [], skipped: [], warnings: [] },
-        { repoId: "beta", root: roots.beta, candidates: [], blocked: [], skipped: [], warnings: [] }
+        { repoId: "alpha", root: roots.alpha, candidates: [], skipped: [], warnings: [] },
+        { repoId: "beta", root: roots.beta, candidates: [], skipped: [], warnings: [] }
       ]
     });
     expect(await listRunArtifacts(roots.alpha)).toEqual([]);
@@ -70,6 +73,7 @@ describe("DelegationRunDiscovery", () => {
     const pass = await discover(registry, ["fixture"]).scan();
     const outcome = pass.repos[0]!;
 
+    expect(outcome).toMatchObject({ skipped: [], warnings: [] });
     expect(outcome.candidates).toHaveLength(1);
     expect(outcome.candidates[0]).toMatchObject({
       repoId: "fixture",
@@ -79,7 +83,6 @@ describe("DelegationRunDiscovery", () => {
     });
     expect(outcome.candidates[0]!.status).toBeUndefined();
     expect(outcome.candidates[0]!.run).toEqual(await new DelegationRunStore(roots.fixture).readRun(runId));
-    expect(outcome).toMatchObject({ blocked: [], skipped: [], warnings: [] });
     await expectArtifactsUnchanged(roots.fixture, runId, before);
   });
 
@@ -109,7 +112,6 @@ describe("DelegationRunDiscovery", () => {
       const outcome = (await discover(registry, ["fixture"]).scan()).repos[0]!;
 
       expect(outcome.candidates, status).toEqual([]);
-      expect(outcome.blocked, status).toEqual([]);
       expect(outcome.skipped, status).toEqual([{ runId, reason: "terminal" }]);
       await expectArtifactsUnchanged(roots.fixture, runId, before);
     }
@@ -118,7 +120,7 @@ describe("DelegationRunDiscovery", () => {
   test("excludes manual v3 runs and legacy v1/v2 manifests", async () => {
     const { registry, roots } = await createRegistry(["fixture"]);
     const manualRunId = "2026-08-28T120200Z-discovery-manual";
-    await writeManualV3Run(roots.fixture, manualRunId);
+    await writeHistoricalV3Run(roots.fixture, manualRunId);
     const legacyRunIds = ["2026-08-28T120201Z-discovery-legacy-v1", "2026-08-28T120202Z-discovery-legacy-v2"];
     await writeLegacyRun(roots.fixture, legacyRunIds[0]!, 1);
     await writeLegacyRun(roots.fixture, legacyRunIds[1]!, 2);
@@ -131,9 +133,8 @@ describe("DelegationRunDiscovery", () => {
     const outcome = (await discover(registry, ["fixture"]).scan()).repos[0]!;
 
     expect(outcome.candidates).toEqual([]);
-    expect(outcome.blocked).toEqual([]);
     expect(outcome.skipped).toEqual([
-      { runId: manualRunId, reason: "manual" },
+      { runId: manualRunId, reason: "legacy_manifest" },
       { runId: legacyRunIds[0], reason: "legacy_manifest" },
       { runId: legacyRunIds[1], reason: "legacy_manifest" }
     ]);
@@ -174,62 +175,23 @@ describe("DelegationRunDiscovery", () => {
     expect(outcome.warnings).toEqual([]);
   });
 
-  test("records blocked_policy for an unsupported queued runner request exactly once", async () => {
+  test("never creates new verdicts for unsupported historical queued requests", async () => {
     const { registry, roots } = await createRegistry(["fixture"]);
     const runId = "2026-08-28T120400Z-discovery-unsupported";
-    const manifest = await writeQueuedV3Run(roots.fixture, runId, { runner: "opencode_sdk" });
-
-    const pass = await discover(registry, ["fixture"]).scan();
-    const outcome = pass.repos[0]!;
-
-    expect(outcome.candidates).toEqual([]);
-    expect(outcome.skipped).toEqual([]);
-    expect(outcome.blocked).toEqual([{ runId, requestedRunner: "opencode_sdk" }]);
-    expect(outcome.warnings).toEqual(["RUNNER_UNSUPPORTED_REQUESTED_RUNNER:opencode_sdk"]);
-
-    const store = new DelegationRunStore(roots.fixture);
-    const status = await store.readStatus(runId);
-    expect(status).toMatchObject({
-      schema_version: 2,
-      manifest_version: 3,
-      review_requirement: "technical_only",
-      repo_id: "fixture",
-      run_id: runId,
-      runner: "opencode_sdk",
-      status: "blocked_policy",
-      revision: 1,
-      started_at: null,
-      completed_at: null,
-      result_found: false,
-      prompt_path: manifest.prompt_path,
-      result_json_path: manifest.result_json_path,
-      head_before: null,
-      changed_paths: [],
-      validation: { status: "missing", profile: null, artifact_path: null },
-      commit: { attempted: false, allowed: false, status: "skipped", commit_sha: null },
-      warnings: ["RUNNER_UNSUPPORTED_REQUESTED_RUNNER:opencode_sdk"]
-    });
-    expect(status?.updated_at).toBe(SCAN_AT);
-    expect((await store.readEvents(runId)).map((event) => event.event_type)).toEqual(["policy_blocked"]);
-    // The lease is released, not left behind for the next scan to fight over.
-    const recorded = await snapshotArtifacts(roots.fixture, runId);
-    expect(recorded[runPaths(runId).lock_path]).toBeUndefined();
-
-    const second = (await discover(registry, ["fixture"]).scan()).repos[0]!;
-
-    expect(second).toMatchObject({
-      candidates: [],
-      blocked: [],
-      skipped: [{ runId, reason: "terminal" }],
-      warnings: []
-    });
-    await expectArtifactsUnchanged(roots.fixture, runId, recorded);
+    await writeHistoricalV3Run(roots.fixture, runId, "opencode_sdk");
+    const before = await snapshotArtifacts(roots.fixture, runId);
+    const discovery = discover(registry, ["fixture"]);
+    for (let i = 0; i < 2; i++) {
+      const outcome = (await discovery.scan()).repos[0]!;
+      expect(outcome).toMatchObject({ candidates: [], skipped: [{ runId, reason: "legacy_manifest" }], warnings: [] });
+      await expectArtifactsUnchanged(roots.fixture, runId, before);
+    }
   });
 
   test("keeps an unsupported recovery untouched", async () => {
     const { registry, roots } = await createRegistry(["fixture"]);
     const runId = "2026-08-28T120500Z-discovery-unsupported-recovery";
-    await writeQueuedV3Run(roots.fixture, runId, { runner: "opencode_sdk" });
+    await writeHistoricalV3Run(roots.fixture, runId, "opencode_sdk");
     await writeStatus(roots.fixture, runId, {
       runner: "opencode_sdk",
       status: "running",
@@ -241,11 +203,28 @@ describe("DelegationRunDiscovery", () => {
 
     expect(outcome).toMatchObject({
       candidates: [],
-      blocked: [],
-      skipped: [{ runId, reason: "unsupported_recovery" }],
+      skipped: [{ runId, reason: "legacy_manifest" }],
       warnings: []
     });
     await expectArtifactsUnchanged(roots.fixture, runId, before);
+  });
+
+  test("does not reopen a slot's artifacts but still checks other runs and repositories", async () => {
+    const { registry, roots } = await createRegistry(["alpha", "beta"]);
+    const runId = "2026-08-28T120500Z-admitted";
+    const other = "2026-08-28T120501Z-other";
+    await writeQueuedV3Run(roots.alpha, runId, { repo_id: "alpha", runner: "codex_app_server" });
+    await writeQueuedV3Run(roots.alpha, other, { repo_id: "alpha", runner: "codex_app_server" });
+    await writeQueuedV3Run(roots.beta, runId, { repo_id: "beta", runner: "codex_app_server" });
+    // Reading the in-flight lease would classify this run as malformed.
+    await writeFile(join(roots.alpha, runPaths(runId).lock_path), "{");
+    const discovery = discover(registry, ["alpha", "beta"]);
+    const pass = await discovery.scan(new Map([["alpha", { runId }]]));
+    expect(pass.repos[0]?.skipped).toEqual([{ runId, reason: "admitted" }]);
+    expect(pass.repos[0]?.candidates.map((run) => run.runId)).toEqual([other]);
+    expect(pass.repos[1]?.candidates.map((run) => run.runId)).toEqual([runId]);
+    expect((await discovery.scan()).repos.find((repo) => repo.repoId === "alpha")?.skipped)
+      .toEqual([{ runId, reason: "malformed" }]);
   });
 
   test("skips a fresh run lease and still discovers a stale one", async () => {
@@ -290,7 +269,6 @@ describe("DelegationRunDiscovery", () => {
     const outcome = (await discover(registry, ["fixture"]).scan()).repos[0]!;
 
     expect(outcome.candidates.map((candidate) => candidate.runId)).toEqual([healthyRunId]);
-    expect(outcome.blocked).toEqual([]);
     expect(outcome.warnings).toEqual([]);
     expect(outcome.skipped).toEqual([
       { runId: corruptManifestRunId, reason: "malformed" },
@@ -318,7 +296,6 @@ describe("DelegationRunDiscovery", () => {
       repoId: "broken",
       root: roots.broken,
       candidates: [],
-      blocked: [],
       skipped: [],
       warnings: ["RUNNER_REPO_SCAN_FAILED"]
     });
@@ -326,7 +303,6 @@ describe("DelegationRunDiscovery", () => {
       repoId: "unknown",
       root: "",
       candidates: [],
-      blocked: [],
       skipped: [],
       warnings: ["RUNNER_REPO_SCAN_FAILED"]
     });
@@ -382,7 +358,7 @@ describe("DelegationRunDiscovery", () => {
   });
 
   test("scans every daemon pass read-only and exposes the last pass", async () => {
-    const sandbox = await mkdtemp(join(tmpdir(), "runner-discovery-daemon-"));
+    const sandbox = await createTempDirectory("runner-discovery-daemon-");
     tempRoots.push(sandbox);
     const root = join(sandbox, "approved repo");
     await mkdir(join(root, "src"), { recursive: true });
@@ -400,7 +376,6 @@ describe("DelegationRunDiscovery", () => {
       repoId: "fixture",
       root: approvedRoot,
       candidates: [{ repoId: "fixture", runId, root: approvedRoot, kind: "queued" }],
-      blocked: [],
       skipped: [],
       warnings: []
     });
@@ -424,23 +399,26 @@ describe("DelegationRunDiscovery", () => {
       repoId: "fixture",
       root: approvedRoot,
       candidates: [{ repoId: "fixture", runId, root: approvedRoot, kind: "queued" }],
-      blocked: [],
       skipped: [],
       warnings: []
     });
     // The daemon pass adds only the claim checkpoints the consumer owns, plus
     // its own Stage 6D supervisor state, and the clean stop releases the lease,
     // so no lock artifact survives. A first-contact outage records its bounded
-    // recovery episode on the run's attempt checkpoint, which is part of the
-    // same claim.
+    // recovery episode and a separate last failure for the same claim.
     expect(await listRunArtifacts(approvedRoot)).toEqual([
       ".runner-supervisor.json",
       ...before,
       `${runId}/runner.attempt.json`,
       `${runId}/runner.control-plane.json`,
       `${runId}/runner.events.jsonl`,
+      `${runId}/runner.failure.json`,
       `${runId}/runner.status.json`
     ].sort());
+    const failure = await new DelegationFailureStore(approvedRoot).read("fixture", runId);
+    expect(failure?.last_failure).toEqual({
+      category: "spawn", tool: null, upstream_code: null, occurred_at: expect.any(String), retry_count: 0
+    });
   });
 });
 
@@ -449,7 +427,7 @@ async function createRegistry(
 ): Promise<{ registry: RootRegistry; roots: Record<string, string> }> {
   const repos = [];
   for (const repoId of repoIds) {
-    const root = await mkdtemp(join(tmpdir(), `runner-discovery-${repoId}-`));
+    const root = await createTempDirectory(`runner-discovery-${repoId}-`);
     tempRoots.push(root);
     repos.push({ repo_id: repoId, display_name: "Discovery fixture", root });
   }
@@ -542,7 +520,7 @@ async function writeStatus(
   const store = new DelegationRunStore(root, { now: () => new Date(SCAN_AT) });
   const run = await store.readRun(runId);
   if (run.manifest.schema_version !== 3) throw new Error("Expected a v3 run for runner status fixture.");
-  const binding = runnerStatusBinding(runId, 3, run.manifest.review_requirement);
+  const binding = runnerStatusBinding(runId, 3);
   return store.writeStatus({
     ...binding,
     repo_id: run.repo_id,

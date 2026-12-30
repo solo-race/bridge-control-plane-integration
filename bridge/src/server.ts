@@ -6,6 +6,7 @@ import { isAllowedBrowserOrigin, resolveServerHost } from "./runtime/network-bou
 import {
   createRequestId,
   requestAudit,
+  serviceEvent,
   withRequestTelemetry,
   type McpRequestErrorCategory,
   type RequestTelemetryContext
@@ -126,15 +127,16 @@ app.delete(mcpRoutePatterns, mcpRoute(mcpHttp.delete));
 const httpServer = app.listen(port, host, (error?: Error) => {
   const urlHost = host.includes(":") ? `[${host}]` : host;
   if (error) {
+    serviceEvent("bridge_listen_failed", { port }, error);
     void mcpHttp.close();
-    console.error(`gpt-repo-mcp failed to listen on ${urlHost}:${port}: ${error.message}`);
+    console.error(`${new Date().toISOString()} gpt-repo-mcp failed to listen on ${urlHost}:${port}: ${(error as NodeJS.ErrnoException).code ?? "unknown"}`);
     process.exitCode = 1;
     return;
   }
   const address = httpServer.address();
   const boundPort = address && typeof address !== "string" ? address.port : port;
   const localPath = publicPathToken ? "/t/[token]/mcp" : "/mcp";
-  console.error(`gpt-repo-mcp listening on http://${urlHost}:${boundPort}${localPath}`);
+  console.error(`${new Date().toISOString()} gpt-repo-mcp listening on http://${urlHost}:${boundPort}${localPath}`);
 });
 
 let shuttingDown = false;
@@ -147,6 +149,10 @@ async function shutdown(): Promise<void> {
   const forceClose = setTimeout(() => httpServer.closeAllConnections(), SHUTDOWN_GRACE_MS);
   try {
     await Promise.all([listenerClosed, mcpHttp.close()]);
+    serviceEvent("bridge_stopped", {});
+  } catch (error) {
+    serviceEvent("bridge_shutdown_failed", {}, error);
+    process.exitCode = 1;
   } finally {
     clearTimeout(forceClose);
   }

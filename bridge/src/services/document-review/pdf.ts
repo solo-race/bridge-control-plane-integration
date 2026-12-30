@@ -26,7 +26,9 @@ export async function extractPdf(bytes: Buffer, { start, limit }: ReviewWindow):
       workerData: { data, start, limit, maxChars: MAX_ITEM_CHARS },
       transferList: [data.buffer],
       resourceLimits: { maxOldGenerationSizeMb: 128, maxYoungGenerationSizeMb: 16 },
-      execArgv: [],
+      // Text extraction needs no rendering. Keep PDF.js's optional native
+      // canvas binding out of these short-lived workers on Windows and Unix.
+      execArgv: ["--no-addons"],
       env: {},
       stdout: true,
       stderr: true

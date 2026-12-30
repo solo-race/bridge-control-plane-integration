@@ -9,9 +9,9 @@ import { checkParents } from "./path-sandbox.js";
 
 type Target = { complete: true; bytes: Buffer } | { complete: false; mode?: number };
 
-export async function checkUploadTarget(root: string, request: UploadFileInput): Promise<Target> {
+export async function checkUploadTarget(approvedRoot: string, request: UploadFileInput): Promise<Target> {
   const { path, expected_old_sha256 } = request;
-  await checkParents(root, path, request.create_dirs || request.data_base64 === undefined ? "allow_missing" : "existing");
+  const root = await checkParents(approvedRoot, path, request.create_dirs || request.data_base64 === undefined ? "allow_missing" : "existing");
   const target = join(root, path);
   const stat = await lstat(target).catch(error => {
     if (!isNotFoundError(error)) throw error;
@@ -36,8 +36,8 @@ export async function checkUploadTarget(root: string, request: UploadFileInput):
   return { complete: false, mode: stat.mode };
 }
 
-export async function publishUpload(root: string, request: UploadFileInput, contents: Buffer) {
-  await checkParents(root, request.path, request.create_dirs ? "create" : "existing");
+export async function publishUpload(approvedRoot: string, request: UploadFileInput, contents: Buffer) {
+  const root = await checkParents(approvedRoot, request.path, request.create_dirs ? "create" : "existing");
   const target = join(root, request.path);
   const temp = join(dirname(target), `.bridge-upload-${randomUUID()}.tmp`);
   const file = await open(temp, "wx", 0o600);

@@ -1,5 +1,4 @@
-import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -8,6 +7,7 @@ import { project_id_for_path, ServerConfig } from "../src/config.js";
 import { CodexMcpError } from "../src/errors.js";
 import { McpStorage } from "../src/storage.js";
 import { ThreadResolver } from "../src/thread_resolver.js";
+import { fixture_directory, windows_short_path } from "./temp_fixture.js";
 
 let root: string;
 let projects: string;
@@ -18,7 +18,7 @@ let catalog: ProjectChatCatalog;
 let resolver: ThreadResolver;
 const now = "2026-01-01T00:00:00+00:00";
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), "plane-catalog-"));
+  root = fixture_directory("plane-catalog-");
   projects = join(root, "repositories");
   project = join(projects, "Example");
   mkdirSync(project, { recursive: true });
@@ -171,6 +171,44 @@ it("rechecks exact grants at lookup, rejects ambient aliases and excludes replac
   expect(catalog.get_project(project)).toBeNull();
   config.bind_projects({});
   expect(catalog.list_projects()).toEqual([]);
+});
+
+it("does not accept a junction or symlink as an alternative route to a grant", () => {
+  const alias = join(root, "alternate");
+  symlinkSync(projects, alias, "junction");
+  const via_alias = join(alias, "Example");
+  expect(realpathSync.native(via_alias)).toBe(project);
+  config.bind_projects({ first: project });
+  expect(catalog.get_project(via_alias)).toBeNull();
+  expect(() => catalog.require_bound_project("first", via_alias)).toThrow("does not match");
+  expect(catalog.recorded_project("first", via_alias)).toBeNull();
+});
+
+it("does not transfer a grant to a new directory at the same path", () => {
+  config.bind_projects({ first: project });
+  renameSync(project, join(root, "removed"));
+  mkdirSync(project);
+  expect(catalog.get_project("first")).toBeNull();
+  expect(catalog.recorded_project("first", project)).toBeNull();
+  expect(catalog.list_projects()).toEqual([]);
+});
+
+it.runIf(process.platform === "win32")("matches genuine Windows short and long project roots across receipts", () => {
+  const short = windows_short_path(project);
+  expect(short).toMatch(/~\d/);
+  expect(short.toLowerCase()).not.toBe(project.toLowerCase());
+  expect(realpathSync.native(short)).toBe(project);
+  expect(project_id_for_path(short)).toBe(project_id_for_path(project));
+  config.bind_projects({ first: project });
+  expect(catalog.require_bound_project(null, short).project_id).toBe("first");
+  expect(catalog.require_bound_project("first", short).path).toBe(project);
+  expect(catalog.require_recorded_project("first", short).path).toBe(project);
+  expect(() => config.bind_projects({ first: project, second: short })).toThrow("duplicate");
+  config.bind_projects({ first: short });
+  expect(catalog.require_recorded_project("first", project).path).toBe(project);
+  expect(catalog.recorded_project("first", short + sep + "child" + sep + "..")).toBeNull();
+  config.bind_projects({ [short]: project });
+  expect(catalog.require_bound_project(short, project).path).toBe(project);
 });
 
 it("accepts only recorded starts, forks and owned turns, not queued sends or reassigned targets", () => {

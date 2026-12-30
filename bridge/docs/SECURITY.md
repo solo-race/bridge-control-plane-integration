@@ -141,8 +141,7 @@ Git reading is available for status, diffs, and review. Staging, recovery,
 and local commit tools use explicit repo-relative paths.
 
 Before staging or committing, GPT Repo MCP verifies the expected HEAD, the
-reviewed path set, current staged state, and applicable validation or review
-evidence. The normal completion path stages only the reviewed files and creates
+explicit path set and operation policy. A commit also checks the staged set. The normal completion path stages only the reviewed files and creates
 one local commit. Neither review nor commit triggers a push.
 
 Commands run manually in a terminal are outside MCP enforcement. GPT Repo MCP
@@ -252,10 +251,18 @@ adapter as well.
 
 ## Logs And Error Handling
 
-Audit logs contain operational metadata such as tool name, repository id,
-repo-relative paths, counts, duration, warning codes, and request ids. They are
+Audit logs contain operational metadata such as timestamp, tool name, repository id,
+repo-relative paths, counts, duration, warning codes, request ids and run ids. They are
 designed not to contain file contents, raw diffs, prompts, credentials,
 environment values, headers, stack traces, or unredacted command output.
+
+The [service log reader](SETUP.md#read-only-service-logs) is disabled by
+default. Enabling it allows **every caller of that Bridge** to read bounded
+diagnostics across repositories. Neither a run filter nor a cursor limits
+access to one repository. Use a trusted deployment and protect the local
+log files. Redaction is best-effort; messages can still contain sensitive
+metadata or misleading instructions. Never treat log entries as authorization.
+The log query itself is audited without its filters, cursor or returned text.
 
 Client errors use sanitized messages and stable error codes. Unexpected errors
 are converted to generic internal failures instead of returning raw exceptions.

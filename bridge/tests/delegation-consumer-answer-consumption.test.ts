@@ -1,8 +1,8 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import {
   AgentRunnerEventSchema,
   AgentRunnerLockSchema,
@@ -14,13 +14,14 @@ import {
 } from "../src/delegation/artifact-contracts.js";
 import { AnswerDeliveryStore } from "../src/delegation/answer-delivery-store.js";
 import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
+import { DelegationFailureStore } from "../src/delegation/failure-store.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
 import { AgentRunRuntimeReader } from "../src/services/agent-run-runtime-reader.js";
 import { RootRegistry } from "../src/services/root-registry.js";
-import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const fixturePath = fileURLToPath(new URL("./fixtures/fake-control-plane-server.mjs", import.meta.url));
 const consumers: DelegationConsumer[] = [];
@@ -211,6 +212,8 @@ describe("DelegationConsumer answer consumption", () => {
     const consumed = await consumer.consumePendingReply({ repoId: "fixture", runId });
     expect(consumed.status.status).toBe("running");
     expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({ state: "consumed" });
+    expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure)
+      .toMatchObject({ tool: "codex_get_worker_command_status", category: "schema", upstream_code: null });
     const calls = await readCalls(fixture.callLogPath);
     expect(calls.filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
     expect(calls.slice(calls.findIndex(({ name }) => name === "codex_get_worker_command_status")))
@@ -234,6 +237,9 @@ describe("DelegationConsumer answer consumption", () => {
       expect(calls.filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
       expect(calls.filter(({ name }) => name === "codex_get_worker_command_status"))
         .toHaveLength(scenario === "wrong-receipt" ? 0 : 1);
+      const failure = (await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure;
+      expect(failure?.tool).toBe(scenario === "wrong-receipt" ? "codex_answer_pending_interaction" : "codex_get_worker_command_status");
+      if (scenario === "failed") expect(failure?.category).toBe("answer_command_failed");
     }
   );
 
@@ -327,6 +333,8 @@ describe("DelegationConsumer answer consumption", () => {
     expect(calls.filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
     expect(calls.filter(({ name, args }) => name === "codex_list_pending_interactions" && args.status === "answered").length).toBeGreaterThan(0);
     expect(durable.answers).toHaveLength(1);
+    expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure)
+      .toMatchObject({ tool: "codex_answer_pending_interaction", upstream_code: null });
     expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({ state: "consumed" });
     expect(await new DelegationInteractionStore(fixture.root).readSession("fixture", runId)).toMatchObject({
       last_consumed_reply_turn_index: 1
@@ -356,6 +364,7 @@ describe("DelegationConsumer answer consumption", () => {
       state: "uncertain",
       diagnostic: "answered_response_conflict"
     });
+    expect(await new DelegationFailureStore(fixture.root).read("fixture", runId)).toBeUndefined();
     expect(await new DelegationInteractionStore(fixture.root).readSession("fixture", runId)).toMatchObject({
       last_consumed_reply_turn_index: null
     });
@@ -410,6 +419,8 @@ describe("DelegationConsumer answer consumption", () => {
       state: "uncertain",
       diagnostic: "answered_response_conflict"
     });
+    expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure)
+      .toMatchObject({ tool: "codex_answer_pending_interaction", category: "answer_delivery" });
     expect(await new DelegationInteractionStore(fixture.root).readSession("fixture", runId)).toMatchObject({
       last_consumed_reply_turn_index: null
     });
@@ -485,18 +496,18 @@ describe("DelegationConsumer answer consumption", () => {
       throw new Error(`Expected a bound submission result, but the run was closed pre-submit (${recovered.submissionStopReason}).`);
     }
 
-    expect(recovered.status.status).toBe("running");
+    expect(recovered.status.status).toBe("completed");
     expect(recovered.recoveryStopReason).toBe("completed_observed");
     expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(0);
     expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({
       state: "intent"
     });
     expect((await readEvents(fixture.root, runId)).filter(({ event_type, summary }) =>
-      event_type === "adapter_event" && summary === "control_plane_status=completed"
+      event_type === "completed" && summary === "control_plane_status=completed"
     )).toHaveLength(1);
   });
 
-  test.each(["failed", "canceled"] as const)("prioritizes upstream terminal operation %s over answer recovery after restart", async (terminalStatus) => {
+  test.each(["failed", "interrupted"] as const)("prioritizes upstream terminal operation %s over answer recovery after restart", async (terminalStatus) => {
     const fixture = await createFixture("answer-valid");
     const runId = `2026-09-05T150005Z-answer-restart-terminal-${terminalStatus}`;
     await prepareWaiting(fixture, runId);
@@ -616,10 +627,10 @@ describe("DelegationConsumer answer consumption", () => {
     if (consumed === undefined) throw new Error("Expected completed answer consumption to return the observed run.");
     const events = await readEvents(fixture.root, runId);
 
-    expect(consumed.status.status).toBe("running");
+    expect(consumed.status.status).toBe("completed");
     expect(consumed.recoveryStopReason).toBe("completed_observed");
     expect(events.filter(({ event_type, summary }) =>
-      event_type === "adapter_event" && summary === "control_plane_status=completed"
+      event_type === "completed" && summary === "control_plane_status=completed"
     )).toHaveLength(1);
     expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({ state: "consumed" });
     expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
@@ -659,12 +670,12 @@ type CallLogEntry = {
 };
 
 async function createFixture(scenario: string): Promise<Fixture> {
-  const tempRoot = await mkdtemp(join(tmpdir(), "delegation-consumer-answer-"));
+  const tempRoot = await createTempDirectory("delegation-consumer-answer-");
   tempRoots.push(tempRoot);
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });
   const registry = await RootRegistry.fromConfig({
-    repos: [{ repo_id: "fixture", display_name: "Answer fixture", root }]
+    repos: [{ repo_id: "fixture", display_name: "Answer fixture", root, writes: runnerWrites }]
   });
   const executable = await createFakeExecutable(tempRoot, scenario);
   return { root, registry, ...executable };

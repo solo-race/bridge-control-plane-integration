@@ -13,7 +13,6 @@ import { planeBinary } from "../src/cli/plane-path.ts";
 import { CodexControlPlaneAdapter } from "../src/runner/codex-control-plane-adapter.ts";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.ts";
 import { resolveRunnerStartup } from "../src/runner/runner-config.ts";
-import { technicalTaskInput } from "../tests/fixtures/delegation-v3-fixtures.ts";
 
 const executablePath = planeBinary("codex-control-plane-mcp", {});
 const cli = fileURLToPath(new URL("../dist/cli/connect-gpt.js", import.meta.url));
@@ -27,7 +26,7 @@ const questionRun = "2026-12-16T120001Z-contract-question";
 const steerRun = "2026-12-16T120002Z-contract-steer";
 const cancelRun = "2026-12-16T120003Z-contract-cancel";
 const repos = ["approved", "exposed-only"].map(repo_id => ({
-  repo_id, display_name: repo_id, root: join(home, repo_id), allow_non_git: true, writes: { enabled: true }
+  repo_id, display_name: repo_id, root: join(home, repo_id), allow_non_git: true, writes: { enabled: true, allowed_globs: ["README.md", ".chatgpt/codex-runs/**"] }
 }));
 
 try {
@@ -207,7 +206,7 @@ async function verifySteering(environment) {
     return JSON.parse(result.stdout).structuredContent;
   };
   invoke("repo_write_codex_task", {
-    ...technicalTaskInput(repo_id), ...ref, starting_points: ["README.md"], authorization_scope: ["README.md"],
+    ...ref, prompt: "Wait for the next message.", authorization_scope: ["README.md"],
     runner: { mode: "queued", requested_runner: "codex_app_server" }
   });
   process.env.CODEX_MCP_STATE_DB = environment.CODEX_MCP_STATE_DB;
@@ -273,11 +272,10 @@ async function verifyCancellation(invoke, consumer, runner) {
   assert.equal(waiting.control_plane.activity, pi ? "waiting_for_model" : "waiting_for_approval");
   assert.equal(waiting.interaction, undefined);
   assert.equal(invoke("repo_cancel_codex_task", ref).cancel_state, "requested");
-  await awaitStatus("interrupted");
-  const stopped = await consumer.pollSubmitted(selection);
-  assert.equal(stopped.status.status, "canceled");
+  const stopped = await awaitStatus("interrupted");
+  assert.equal(stopped.status.status, "interrupted");
   const { run } = invoke("repo_agent_runs", ref);
-  assert.equal(run.status.execution.outcome, "canceled");
+  assert.equal(run.status.execution.outcome, "interrupted");
   assert.equal(run.cancel.state, "acked");
   assert.equal(run.cancel.interrupt_attempts, 1);
   assert.equal(run.control_plane.reconciliationState.trustedTerminal, true);
@@ -317,7 +315,7 @@ async function verifyQuestionRoundTrip(env) {
     answers: [{ question_id: "q-1", answer: "README.md" }]
   });
   // The agent replies in prose; the runner records the observed test and
-  // writes its own receipt, without asserting acceptance or commit approval.
+  // freezes it with the trusted terminal, without asserting acceptance.
   const settled = call(run);
   assert.equal(settled.upstreamStatus, "completed");
   assert.equal(settled.status, "completed");
@@ -325,7 +323,8 @@ async function verifyQuestionRoundTrip(env) {
   assert.equal(execution.report, "README.md");
   assert.equal(execution.tests, "passed");
   assert.equal(execution.evidence.actions[0].exitCode, 0);
-  assert.equal(commit.allowed, false);
-  assert.equal(invoke("repo_codex_review", ref).result_found, true);
-  process.stdout.write("Verified remote Codex question, worker reply and independent result verification.\n");
+  assert.equal(commit, undefined);
+  assert.equal(execution.trusted_terminal, true);
+  assert.deepEqual(invoke("repo_codex_review", ref).execution, execution);
+  process.stdout.write("Verified remote Codex question, worker reply and frozen execution evidence.\n");
 }

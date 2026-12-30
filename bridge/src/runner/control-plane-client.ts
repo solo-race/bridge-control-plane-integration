@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { StringDecoder } from "node:string_decoder";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
@@ -11,7 +12,8 @@ import { PLANE_ROUTING_KEYS, type PlaneRouting } from "./steering-runtime.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isRecord } from "../runtime/is-record.js";
 import { firstMcpText } from "../runtime/mcp-content.js";
-import { redactSensitiveText } from "../runtime/result-envelope.js";
+import { redactDiagnostic } from "../runtime/diagnostics.js";
+import { serviceEvent } from "../runtime/telemetry.js";
 import {
   ControlPlaneErrorResponseSchema,
   ControlPlanePreflightResponseSchema,
@@ -95,7 +97,22 @@ export class ControlPlaneClient {
   }
 
   async call(tool: ControlPlaneToolName, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-    if (this.state === "exited") throw processExitedError(false);
+    try {
+      return await this.dispatch(tool, args);
+    } catch (error) {
+      const { category, upstream_code } = error instanceof RepoReaderError ? error.diagnostics : {};
+      serviceEvent("plane_rpc_failed", {
+        runner: this.runner, tool,
+        operation_id: typeof args.operation_id === "string" ? args.operation_id : undefined,
+        category: typeof category === "string" ? category : undefined,
+        upstream_code: typeof upstream_code === "string" ? upstream_code : undefined
+      }, error);
+      throw error;
+    }
+  }
+
+  private async dispatch(tool: ControlPlaneToolName, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (this.state === "exited") throw processExitedError(tool, false);
     if (this.state !== "connected" || !this.client) {
       throw new RepoReaderError(
         "RUNNER_CONTROL_PLANE_CALL_FAILED",
@@ -111,7 +128,7 @@ export class ControlPlaneClient {
         { timeout: this.callTimeoutMs }
       );
       if (result.isError === true) {
-        const payload = extractToolPayload(result, false);
+        const payload = extractToolPayload(result, tool, false);
         // The fork marks an unsuccessful readiness report as an MCP tool error,
         // even when it supplies the complete preflight report.
         if (tool === "codex_preflight_project_run" && payload.ok === false
@@ -120,10 +137,11 @@ export class ControlPlaneClient {
         }
         throw upstreamCallError(tool, payload);
       }
-      return extractToolPayload(result, true);
+      return extractToolPayload(result, tool, true);
     } catch (error) {
       if (error instanceof RepoReaderError) throw error;
-      if (this.connectionState() === "exited") throw processExitedError();
+      if (this.connectionState() === "exited") throw processExitedError(tool);
+      serviceEvent("plane_transport_error", { runner: this.runner, tool }, error);
       const timedOut = isMcpTimeout(error);
       const protocolError = error instanceof McpError || error instanceof ZodError;
       throw new RepoReaderError(
@@ -161,13 +179,22 @@ export class ControlPlaneClient {
         env: controlPlaneEnvironment(this.runner, this.routing),
         stderr: "pipe"
       });
-      transport.stderr?.on("data", () => undefined);
+      // Only keep a bounded prefix for an exception headline if the child
+      // dies. Never relay raw stderr, possibly split across secret values.
+      let stderr = "";
+      const decoder = new StringDecoder("utf8");
+      transport.stderr?.on("data", (chunk: Buffer) => {
+        if (stderr.length < 4096) stderr += decoder.write(chunk).slice(0, 4096 - stderr.length);
+      });
       transport.onclose = () => {
         if (this.transport === transport && (this.state === "connecting" || this.state === "connected")) {
+          const cause = stderr.split(/\r?\n/).find(line => /^[A-Za-z]*Error( \[\w+\])?:/.test(line));
+          serviceEvent("plane_process_exit", { runner: this.runner, phase: this.state, cause });
           this.state = "exited";
         }
       };
       client = new Client({ name: "gpt-repo-mcp-control-plane-adapter", version: "1.0.0" });
+      client.onerror = error => serviceEvent("plane_protocol_error", { runner: this.runner }, error);
       this.client = client;
       this.transport = transport;
       await client.connect(transport, { timeout: this.callTimeoutMs });
@@ -175,6 +202,7 @@ export class ControlPlaneClient {
       this.state = "connected";
     } catch (error) {
       const failure = startupError(error, transport, this.state);
+      serviceEvent("plane_startup_failed", { runner: this.runner, category: String(failure.diagnostics.category) }, error);
       await transport?.close().catch(() => undefined);
       this.client = undefined;
       this.transport = undefined;
@@ -260,7 +288,7 @@ async function validateExecutable(executablePath: string) {
   return command;
 }
 
-function extractToolPayload(result: Record<string, unknown>, requirePayload: boolean): Record<string, unknown> {
+function extractToolPayload(result: Record<string, unknown>, tool: ControlPlaneToolName, requirePayload: boolean): Record<string, unknown> {
   if (isRecord(result.structuredContent)) return result.structuredContent;
   const text = firstMcpText(result.content);
   if (text !== undefined) {
@@ -275,7 +303,7 @@ function extractToolPayload(result: Record<string, unknown>, requirePayload: boo
   throw new RepoReaderError(
     "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
     "Codex control plane returned a malformed MCP tool result.",
-    { diagnostics: { category: "tool_result" } }
+    { diagnostics: { category: "tool_result", tool } }
   );
 }
 
@@ -293,7 +321,7 @@ function upstreamCallError(tool: ControlPlaneToolName, payload: Record<string, u
     tool,
     upstream_code: upstreamCode,
     ...(tool === "codex_submit_task"
-      ? { upstream_message: redactSensitiveText(parsed.data.error.message).slice(0, 1_000) }
+      ? { upstream_message: redactDiagnostic(parsed.data.error.message).slice(0, 1_000) }
       : {})
   };
   const notFound = upstreamCode.endsWith("_NOT_FOUND")
@@ -322,11 +350,11 @@ function upstreamCallError(tool: ControlPlaneToolName, payload: Record<string, u
   );
 }
 
-function processExitedError(dispatched?: false): RepoReaderError {
+function processExitedError(tool?: ControlPlaneToolName, dispatched?: false): RepoReaderError {
   return new RepoReaderError(
     "RUNNER_CONTROL_PLANE_PROCESS_EXITED",
     "The Codex control-plane MCP process exited unexpectedly.",
-    { retryable: true, diagnostics: { category: "process_exit", ...(dispatched === false ? { dispatched } : {}) } }
+    { retryable: true, diagnostics: { category: "process_exit", tool, ...(dispatched === false ? { dispatched } : {}) } }
   );
 }
 

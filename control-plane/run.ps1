@@ -19,7 +19,7 @@ function Write-WrapperLog {
 }
 
 try {
-    $node = Get-Command node -CommandType Application -ErrorAction Stop
+    $node = Get-Command node -CommandType Application -ErrorAction Stop | Select-Object -First 1
     $server = Join-Path $PSScriptRoot "dist/server.js"
     if (-not (Test-Path -LiteralPath $server -PathType Leaf)) {
         throw "Missing dist/server.js. Run corepack pnpm run build in control-plane."

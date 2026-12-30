@@ -28,7 +28,6 @@ import type { RunnerDaemonResult } from "../src/runner/runner-daemon.js";
 import { ObservingDaemon } from "./fixtures/observing-daemon.js";
 import type { DelegationRunnerSettings, RunnerStartupEnabled } from "../src/runner/runner-config.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
-import { GitService } from "../src/services/git-service.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import {
@@ -36,11 +35,7 @@ import {
   type FakeControlPlane,
   type FakeControlPlaneOptions
 } from "./fixtures/fake-control-plane-executable.js";
-import {
-  writeQueuedV3Run,
-  writeV3Result,
-  type QueuedV3RunOptions
-} from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const execFileAsync = promisify(execFile);
 const TEST_TIMEOUT_MS = 30_000;
@@ -807,7 +802,6 @@ type PublicationRecord = { input: SupervisorPublishInput; revision: number };
 type RepoEntry = {
   repoId: string;
   root: string;
-  baseline: NonNullable<QueuedV3RunOptions["baseline"]>;
 };
 
 type Fixture = {
@@ -830,6 +824,7 @@ async function createFixture(
   const repoSections = [...repos.values()].map(({ repoId, root }) => ({
     repo_id: repoId,
     display_name: `${repoId} fixture`,
+    writes: runnerWrites,
     root
   }));
   const configPath = join(tempRoot, "config.json");
@@ -863,20 +858,7 @@ async function createGitRepo(tempRoot: string, repoId: string): Promise<RepoEntr
   await git(root, ["add", "."]);
   await git(root, ["commit", "--quiet", "-m", "initial fixture"]);
 
-  const gitService = new GitService(root);
-  const status = await gitService.status();
-  const changedPaths = [...new Set(status.files.flatMap((file) => [file.original_path, file.path]
-    .filter((path): path is string => Boolean(path))))].sort((left, right) => left.localeCompare(right));
-  return {
-    repoId,
-    root,
-    baseline: {
-      head_sha: status.head_sha,
-      worktree_fingerprint: await gitService.worktreeFingerprint(),
-      initial_changed_paths: changedPaths,
-      initial_path_states: await gitService.pathStates(changedPaths)
-    }
-  };
+  return { repoId, root };
 }
 
 function startDaemon(
@@ -913,14 +895,10 @@ function startDaemon(
 }
 
 async function prepareRun(fixture: Fixture, repoId: string, runId: string): Promise<void> {
-  const { root, baseline } = repoOf(fixture, repoId);
+  const { root } = repoOf(fixture, repoId);
   await writeQueuedV3Run(root, runId, {
     runner: "codex_app_server",
-    validation: null,
-    baseline
   });
-  await writeFile(join(root, "src", "app.ts"), "export const app = 2;\n", "utf8");
-  await writeV3Result(root, runId, { changed_files: ["src/app.ts"] });
 }
 
 function repoOf(fixture: Fixture, repoId: string): RepoEntry {

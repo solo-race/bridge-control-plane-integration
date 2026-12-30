@@ -198,17 +198,9 @@ For a normal single-file change, call `repo_write_file` directly and review the 
 
 For a normal multi-file edit pack, call `repo_write_changes` directly and review the resulting worktree with `repo_git_review` afterwards. `dry_run` is useful when you want a preview, but it is not required.
 
-After `repo_git_review`, prefer its composite payloads. Use `repo_write_stage_commit` for reviewed good changes and `repo_write_recover` for reviewed recovery, cleanup, unstage, or restore. Review-generated payloads intentionally omit optional `reason` fields to keep host/client approval payloads small and stable. ChatGPT or the user may add a short `reason` manually when it adds audit value.
-
-Low-level tools remain available for granular control, absent composite payloads, staged-only commits through `repo_write_commit`, specific user-requested operations, or troubleshooting after a composite failure. If a client blocks `repo_write_stage_commit`, use the review-provided `repo_write_stage` payload, then `repo_write_commit`.
-
-## Multi-run Delegation integration
-
-Ordinary isolated runs keep the normal review-to-commit path. When several intentionally related v3 runs share one dirty worktree, do not repeatedly force whole-worktree attestations or manually stage many files.
-
-After each run has current technical review and the required owner product verdict, run full validation and call `repo_write_integration_review` with the selected run ids, exact HEAD, validation id, and commit message. The result contains an opaque `review_pathset_id`; pass that payload unchanged to `repo_write_stage_commit`. The server owns the exact path list and rechecks HEAD, bytes, validation, semantic review, product verdicts, gates, path policy, and the final staged set.
-
-This path cannot rescue a failed run, ignore an extra path, expand authorization, change the reviewed commit message, run shell commands, or push.
+Use `repo_git_review` with `mode: "commit_plan"` when preparing a local commit.
+Review the selected paths and message before using `repo_write_stage_commit`
+or `repo_write_commit`. For recovery, explicitly select the paths yourself.
 
 ## Delegation v3 Workflow
 
@@ -235,42 +227,14 @@ Call `repo_write_codex_task` directly. A preview with
 
 Set `runner.model` when overriding the configured model. For
 [Pi](SETUP.md#queue-a-new-pi-task), use `requested_runner: "pi_rpc"` with
-the Pi options instead. The explicit scope is the maximum authorized pathset,
-not an exhaustive prediction of the edits. It is not a substitute for the
-runtime sandbox. Existing structured tasks, product alignment, acceptance
-criteria and validation requests remain available; a raw prompt needs none of
-those forms. Omit the runner only for a manual handoff.
+the Pi options instead. Scope is optional and can only narrow the local
+repository policy. A prompt cannot replace permissions or the runtime sandbox.
 
-An actual `repo_write_codex_task` writes:
-
-- `.chatgpt/codex-runs/<run_id>/PROMPT.md`
-- `.chatgpt/codex-runs/<run_id>/run.json`
-- `.chatgpt/codex-runs/<run_id>/review-gate.json`
-
-For queued work the agent reports in natural language. The runner records
-actions, exit evidence, Git changes, artifact hashes and observed tests; it
-writes the review receipt itself. Use `repo_agent_runs` for current activity,
-the report and structured questions. See [observations and outcomes](DELEGATION_ARTIFACTS.md#observations-and-outcomes)
-for the separate execution, tests, human acceptance and commit fields.
-
-After completion, follow the exact chain:
-
-```text
-repo_codex_review
-repo_write_codex_review
-repo_ship_review
-repo_write_stage_commit if ready
-repo_write_recover if not ready
-```
-
-`repo_codex_review` validates integrity, baseline, authorization, changed
-files, connected work, product evidence, technical evidence, and technical
-readiness. `repo_write_codex_review` records the state-bound qualitative product
-verdict or technical-only not-applicable verdict. Only a current valid
-attestation can open the shared ship gate. Historical v1/v2 artifacts remain
-reviewable through isolated compatibility paths, but cannot be newly created.
-
-Delegation task files are local ChatGPT working state under `.chatgpt/` and normally should not be committed.
+An actual `repo_write_codex_task` writes `PROMPT.md` and then `run.json` under
+`.chatgpt/codex-runs/<run_id>/`. Read `repo_agent_runs` for progress and
+`repo_codex_review` for the [frozen evidence](DELEGATION_ARTIFACTS.md).
+For a commit or restore, inspect the current Git state separately. Other
+runs may have changed the same file since the evidence was recorded.
 
 ## ChatGPT Handoff Workflow
 
@@ -401,16 +365,13 @@ Recommended sequence:
 
 1. Use read tools to inspect existing files when needed.
 2. Call `repo_write_changes` with the complete edit pack.
-3. Call `repo_git_review` to inspect changed paths, diff summary, validation readiness, warnings, HEAD, and ready-to-run next tool payloads. Pass `paths[]` only when the review and generated payloads should be scoped to exact current-task paths.
-4. If the diff is wrong, use the review-provided `repo_write_recover` payload through the host approval UI.
-5. Low-level `repo_git_restore_paths`, `repo_cleanup_paths`, and `repo_write_unstage` remain available when granular control is needed.
-6. If validation is enabled and relevant package scripts exist, run `repo_validate` before preparing the local commit. For policy-allowlisted focused tests, pass `test_paths[]`; actual validation saves a redacted `.chatgpt/validation/**` artifact for later review.
-7. If the diff is good, use the review-provided actual `repo_write_stage_commit` payload through the host approval UI. Use dry-run only when preview is requested or risk is unclear.
-8. If the client blocks the composite commit call, use review-provided granular fallback payloads: `repo_write_stage`, then `repo_write_commit`.
+3. Use `repo_git_review` for the current diff summary, validation evidence and HEAD.
+4. If appropriate, run allowlisted checks with `repo_validate`.
+5. Select explicit paths and check the expected HEAD before committing or restoring changes.
 
 `repo_write_changes` does not stage, commit, reset, checkout, or run shell commands. It validates the complete pack before writing and restores earlier paths if a later filesystem operation fails. Git review remains the safety layer for accepted writes.
 
-If rollback succeeds, the error envelope may include `rolled_back_paths` and `failed_path`. If rollback is incomplete, it additionally includes `applied_paths` and a canonical `repo_write_recover` hint. These values are repo-relative metadata only. They do not include file contents, raw diffs, snippets, secrets, stack traces, absolute paths, or command output.
+If rollback succeeds, the error envelope may include `rolled_back_paths` and `failed_path`. If rollback is incomplete, it additionally includes `applied_paths`. These values are repo-relative metadata only. They do not include file contents, raw diffs, snippets, secrets, stack traces, absolute paths, or command output.
 
 Successful actual `repo_write_file` and changed `repo_write_changes` calls save a local last-write receipt at `.chatgpt/operations/last-write.json`. The receipt is safe metadata only: tool name, repo id, timestamp, best-effort HEAD SHAs, touched/changed/created/modified repo-relative paths, counts, and summary. It does not store file contents, snippets, raw diffs, prompts, command output, secrets, or absolute paths. Receipt files are local runtime state and are ignored by Git.
 
@@ -418,42 +379,19 @@ Patchsets carry their optional work-session ID into apply and rollback receipts.
 
 If applying a patchset fails partway through, recovery undoes completed changes and removes only empty directories created by that attempt. It leaves later edits in place and reports `PATCHSET_ROLLBACK_DRIFT` for manual review.
 
-Use `repo_last_write` when returning to a write workflow across ChatGPT turns:
-
-```text
-repo_write_changes
-repo_last_write
-repo_git_review
-repo_write_recover if bad
-repo_write_stage_commit if good
-```
-
-`repo_last_write` is read-only. It does not restore, clean up, stage, unstage, commit, or infer recovery payloads. It points back to `repo_git_review`, which remains the source of current git-state payloads.
-
-Review-generated next-tool payloads omit optional `reason` fields by design. This keeps approval payloads smaller and reduces host/client filter friction while preserving explicit paths, `expected_head_sha`, staged-path checks, messages, and dry-run flags.
+Use `repo_last_write` to inspect the receipt. It does not infer recovery targets.
 
 ## Git Recovery Workflow
 
-Use `repo_write_recover` to undo reviewed bad writes with explicit paths from `repo_git_review`.
+Check current HEAD, staged and unstaged changes, and any subsequent edits.
+Never assume that a previous run owns today's contents. Supply explicit paths
+to `repo_write_recover` only after choosing what to undo. To undo both index
+and worktree edits, specify the path in both `unstage_paths` and `restore_paths`;
+unstaging happens first.
 
-```text
-repo_write_changes
-repo_git_review
-repo_write_recover from review payloads if the diff is bad
-repo_write_stage_commit from review payloads if the diff is good
-```
+Generated artifacts can be removed through explicit `cleanup_paths`; cleanup still uses the same `cleanup_allowed_globs` policy as `repo_cleanup_paths`. Cleanup only removes explicit paths and refuses targets tracked by Git, so it is suitable for local ChatGPT artifacts such as untracked `.chatgpt/audits/**`, `.chatgpt/backlog/*.local.md`, or `.chatgpt/codex-runs/**` files but not for public tracked docs.
 
-If a bad change is already staged, `repo_git_review` can include the same explicit path in both `unstage_paths` and `restore_paths`. `repo_write_recover` unstages first, then restores the worktree path.
-
-```text
-repo_write_changes
-repo_git_review
-repo_write_recover from review payload with unstage_paths and restore_paths
-```
-
-Generated artifacts can be removed through review-provided `cleanup_paths`; cleanup still uses the same `cleanup_allowed_globs` policy as `repo_cleanup_paths`. Cleanup only removes explicit paths and refuses targets tracked by Git, so it is suitable for local ChatGPT artifacts such as untracked `.chatgpt/audits/**`, `.chatgpt/backlog/*.local.md`, or `.chatgpt/codex-runs/**` files but not for public tracked docs.
-
-Safe untracked source, test, or documentation files can be discarded through review-provided `discard_paths` when an experiment should be abandoned instead of committed. Discard is explicit path-only and refuses tracked files, secret candidates, generated/cache/dependency paths, symlinks, and non-regular files.
+Safe untracked source, test, or documentation files can be discarded through explicit `discard_paths` when an experiment should be abandoned instead of committed. Discard is explicit path-only and refuses tracked files, secret candidates, generated/cache/dependency paths, symlinks, and non-regular files.
 
 List each deletion target only once, never alongside its parent directory. Cleanup and discard targets must also be disjoint from `unstage_paths`: unstaging can make an untracked target tracked again. Overlapping targets are rejected before any mutation. On Windows and macOS this includes case aliases, even on case-sensitive volumes.
 
@@ -476,7 +414,7 @@ Example dry run:
 
 `repo_git_restore_paths` is the granular worktree-only restore tool. It rejects broad pathspecs such as `.`, `*`, `-A`, and `--all`, absolute paths, traversal, Git internals, shell-like syntax, and hard-risk secret paths. It runs only fixed `git restore -- <paths>` through `execFile`; it does not run a shell.
 
-It restores worktree changes only. If changes are already staged, use the `repo_write_unstage` payload from `repo_git_review` first, review again, and then restore the now-unstaged worktree paths. It does not run `reset --hard`, `checkout`, `switch`, `clean`, `stash`, `restore --staged`, or `restore --source`.
+It restores worktree changes only. If changes are already staged, call `repo_write_unstage` with explicit paths first, review again, and then restore the now-unstaged worktree paths. It does not run `reset --hard`, `checkout`, `switch`, `clean`, `stash`, `restore --staged`, or `restore --source`.
 
 ## Verify A Writable Setup
 

@@ -1,3 +1,5 @@
+import type { DelegationRunRecord, DelegationRunStore } from "../delegation/run-store.js";
+import { isArtifactReadError } from "../runtime/errors.js";
 import {
   AgentRunnerStatusSchema,
   type AgentRunnerMetadata,
@@ -5,14 +7,15 @@ import {
 } from "../delegation/artifact-contracts.js";
 import { isRepoRelativeFilePath } from "../policies/repo-relative-file-path.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
+import { planeTerminalOutcome } from "../runner/control-plane-contracts.js";
 
 const MAX_PUBLIC_CHANGED_PATHS = 100;
 const MAX_PUBLIC_WARNINGS = 100;
 
-export function sanitizeAgentRunStatus(status: AgentRunnerStatus, warnings: string[]): AgentRunnerStatus {
+function sanitizeAgentRunStatus(status: AgentRunnerStatus, warnings: string[]): AgentRunnerStatus {
   const changedPaths = status.changed_paths.filter(isSafeRepoPath).slice(0, MAX_PUBLIC_CHANGED_PATHS);
   if (changedPaths.length !== status.changed_paths.length) warnings.push("AGENT_RUN_STATUS_PATHS_TRUNCATED");
-  const validationArtifact = status.validation.artifact_path;
+  const validationArtifact = status.validation?.artifact_path;
   const safeValidationArtifact = validationArtifact && isSafeRepoPath(validationArtifact) ? validationArtifact : null;
   if (validationArtifact && !safeValidationArtifact) warnings.push("AGENT_RUN_STATUS_ARTIFACT_OMITTED");
   const safeFields = {
@@ -23,8 +26,8 @@ export function sanitizeAgentRunStatus(status: AgentRunnerStatus, warnings: stri
     head_after: sanitizeAgentRunScalar(status.head_after, 200),
     worktree_fingerprint_before: sanitizeAgentRunScalar(status.worktree_fingerprint_before, 500),
     worktree_fingerprint_after: sanitizeAgentRunScalar(status.worktree_fingerprint_after, 500),
-    validation_profile: sanitizeAgentRunScalar(status.validation.profile, 100),
-    commit_sha: sanitizeAgentRunScalar(status.commit.commit_sha, 200)
+    validation_profile: sanitizeAgentRunScalar(status.validation?.profile ?? null, 100),
+    commit_sha: sanitizeAgentRunScalar(status.commit?.commit_sha ?? null, 200)
   };
   if (statusFieldsChanged(status, safeFields)) warnings.push("AGENT_RUN_STATUS_FIELDS_SANITIZED");
   return AgentRunnerStatusSchema.parse({
@@ -44,8 +47,8 @@ export function sanitizeAgentRunStatus(status: AgentRunnerStatus, warnings: stri
     worktree_fingerprint_before: safeFields.worktree_fingerprint_before,
     worktree_fingerprint_after: safeFields.worktree_fingerprint_after,
     changed_paths: changedPaths,
-    validation: { ...status.validation, profile: safeFields.validation_profile, artifact_path: safeValidationArtifact },
-    commit: { ...status.commit, commit_sha: safeFields.commit_sha },
+    ...(status.validation ? { validation: { ...status.validation, profile: safeFields.validation_profile, artifact_path: safeValidationArtifact } } : {}),
+    ...(status.commit ? { commit: { ...status.commit, commit_sha: safeFields.commit_sha } } : {}),
     warnings: status.warnings.slice(0, MAX_PUBLIC_WARNINGS).map((warning) => redactSensitiveText(warning).slice(0, 500))
   });
 }
@@ -98,10 +101,48 @@ function statusFieldsChanged(
     || safe.head_after !== status.head_after
     || safe.worktree_fingerprint_before !== status.worktree_fingerprint_before
     || safe.worktree_fingerprint_after !== status.worktree_fingerprint_after
-    || safe.validation_profile !== status.validation.profile
-    || safe.commit_sha !== status.commit.commit_sha;
+    || safe.validation_profile !== (status.validation?.profile ?? null)
+    || safe.commit_sha !== (status.commit?.commit_sha ?? null);
 }
 
 function isSafeRepoPath(value: string): boolean {
   return isRepoRelativeFilePath(value) && value.length <= 512 && redactSensitiveText(value) === value;
+}
+
+// Missing status means not yet claimed. A present but invalid modern status
+// means unknown, not a fresh task waiting in the queue.
+export async function readBoundStatus(store: DelegationRunStore, record: DelegationRunRecord, warnings: string[]): Promise<AgentRunnerStatus | null | undefined> {
+  const modern = record.manifest.schema_version === 3 && !record.manifest.historical;
+  const invalid = modern ? null : undefined;
+  try {
+    const status = await store.readStatus(record.run_id);
+    if (!status) return undefined;
+    if (status.repo_id !== record.repo_id || status.run_id !== record.run_id) {
+      warnings.push("AGENT_RUN_STATUS_ID_MISMATCH");
+      return invalid;
+    }
+    if (
+      status.manifest_version !== record.manifest.schema_version
+      || (record.manifest.schema_version === 3 && record.runner.mode === "queued" && status.runner !== record.runner.requested_runner)
+      || status.prompt_path !== record.prompt_path
+      || status.result_json_path !== record.result_json_path
+      || status.legacy_result_path !== record.legacy_result_path
+    ) {
+      warnings.push("AGENT_RUN_STATUS_PATH_MISMATCH");
+      return invalid;
+    }
+    const execution = status.execution;
+    if (modern && (execution ? execution.outcome !== status.status
+        || planeTerminalOutcome(execution.operation_status, execution.trusted_terminal,
+          execution.outcome === "timed_out" ? "timed_out" : "interrupted") !== execution.outcome
+        : ["completed", "committed", "blocked_verification", "blocked_policy", "canceled"].includes(status.status))) {
+      warnings.push("AGENT_RUN_STATUS_INVALID");
+      return invalid;
+    }
+    return sanitizeAgentRunStatus(status, warnings);
+  } catch (error) {
+    if (!isArtifactReadError(error)) throw error;
+    warnings.push("AGENT_RUN_STATUS_INVALID");
+    return invalid;
+  }
 }

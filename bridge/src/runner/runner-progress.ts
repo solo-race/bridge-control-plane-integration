@@ -9,7 +9,6 @@ import type {
   PolledDelegationRun
 } from "./delegation-consumer-types.js";
 import type { DiscoveredRunKind } from "./runner-discovery.js";
-import { finalizeCompleted } from "./git-evidence-finalizer.js";
 
 /**
  * Bounded codes a progressed run hands to the daemon's warning channel. A code
@@ -51,9 +50,7 @@ export async function driveOwnedRun(
       result = { ...result, warnings: [...submitted.warnings, ...(result.warnings ?? [])] };
     }
   }
-  return result.stopReason === "completed_observed"
-    ? { ...result, status: await finalizeCompleted(result) }
-    : result;
+  return result;
 }
 
 /** One logical operation admitted by the daemon, with its slot state. */
@@ -92,15 +89,14 @@ type RunProgressOptions = {
 
 /**
  * Drive one admitted run through exactly the accepted single-run phases: claim
- * or reconcile, observe, and finalize through the shared result finalizer.
+ * or reconcile, then observe the bound operation until it terminates or pauses.
  *
  * A daemon stop signal only bounds this progression pass; it does not
  * interrupt the turn or submit replacement work. A durable stop intent
  * (manual cancellation or an expired explicit runtime budget) is different:
  * the consumer delivers it upstream and waits for terminal evidence.
  *
- * A terminal status has exactly four writers: the finalization decision for a
- * completed run, the observed-lifecycle mapping for a terminal upstream status,
+ * A terminal status has three writers: the observed-lifecycle mapping,
  * the local terminal write when submission was rejected or a stop intent
  * prevented submission, and the bounded recovery-exhaustion write, which belongs to the
  * daemon's recovery gate and never runs while a transient failure is still
@@ -137,7 +133,9 @@ export async function progressAdmittedRun(
       return outcome({ kind: "parked", status: "awaiting_input" });
     case "completed_observed":
     case "failed":
-    case "canceled":
+    case "interrupted":
+    case "timed_out":
+    case "unknown":
       return outcome({ kind: "terminal", status: result.status.status });
     case "poll_not_recommended":
     case "runtime_budget_exhausted":

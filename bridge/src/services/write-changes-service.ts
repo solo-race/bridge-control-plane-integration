@@ -11,12 +11,8 @@ import { WritePolicy } from "./write-policy.js";
 const MAX_CHANGES_PER_PACK = 25;
 const MAX_TOTAL_CHANGE_CONTENT_BYTES = 5 * 1024 * 1024;
 const NEXT_STEPS = [
-  "Run repo_git_review to inspect the resulting diff.",
-  "If the edit pack is wrong, use the repo_write_recover payload returned by repo_git_review.",
-  "If the diff is good, use the repo_write_stage_commit payload returned by repo_git_review."
+  "Run repo_git_review to inspect the resulting diff."
 ];
-const PARTIAL_FAILURE_RECOVERY_HINT =
-  "Run repo_git_review and use its repo_write_recover payload for the paths whose rollback failed.";
 
 type TargetSnapshot = {
   path: string;
@@ -258,8 +254,7 @@ function atomicFailure(
       diagnostics: {
         applied_paths: rollback.failedPaths,
         rolled_back_paths: rollback.rolledBackPaths,
-        ...(normalizedFailedPath ? { failed_path: normalizedFailedPath } : {}),
-        recovery_hint: PARTIAL_FAILURE_RECOVERY_HINT
+        ...(normalizedFailedPath ? { failed_path: normalizedFailedPath } : {})
       }
     });
   }

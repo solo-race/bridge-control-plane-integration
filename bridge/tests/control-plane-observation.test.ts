@@ -26,7 +26,7 @@ const facts = {
     state: "unknown", recordedStatus: metadata.status, currentStatus: null, lastObservedAt: at,
     lastProgressAt: at, method: "item/commandExecution/outputDelta", stage: "executing_tool",
     process: { state: "exited", exitCode: null, signal: "SIGKILL", exitedAt: at },
-    connection: "disconnected", reason: "app_server_exit", reasonAt: at, recoveryAction: "inspect_diagnostics"
+    connection: "disconnected", reason: "app_server_exit", reasonAt: at
   },
   reconciliationState: {
     trustedTerminal: false, terminalEvidenceSource: null, terminalEvidenceRecovered: false,
@@ -100,12 +100,11 @@ describe("Plane operation status observations", () => {
   test.each(["codex_app_server", "pi_rpc"] as const)("round-trips only the bounded %s fields through durable state", async (runner) => {
     const { root } = await createRepoFixture();
     await writeQueuedV3Run(root, runId, {
-      runner,
-      baseline: { head_sha: "a".repeat(40), worktree_fingerprint: "clean", initial_changed_paths: [], initial_path_states: [] }
+      runner
     });
     const operation = ControlPlaneOperationResponseSchema.parse({
       ...metadata, runner, ...facts,
-      executionObservation: { ...facts.executionObservation, output: "private tool output" },
+      executionObservation: { ...facts.executionObservation, output: "private tool output", recoveryAction: "inspect_diagnostics" },
       interruptState: { ...facts.interruptState, raw_request: "private request" },
       reconciliationState: { ...facts.reconciliationState, threadId: "private-thread" }
     });
@@ -162,6 +161,9 @@ describe("Plane operation status observations", () => {
     expect(publicAgentRunObservation("running", { executionObservation: current, communicationFailureAt: now.toISOString() }, now))
       .toMatchObject({ activity: "communication_failed", executionObservation: { state: "unknown", currentStatus: null } });
     expect(publicAgentRunObservation("unknown_after_app_server_exit", {}, now).activity).toBe("outcome_unknown");
+    expect(publicAgentRunObservation("unknown", {
+      executionObservation: { ...current, currentStatus: "unknown" }
+    }, now)).toMatchObject({ activity: "outcome_unknown", executionObservation: { state: "unknown" } });
     expect(publicAgentRunObservation("completed", {
       executionObservation: { state: "terminal", currentStatus: "completed" },
       reconciliationState: { trustedTerminal: false }

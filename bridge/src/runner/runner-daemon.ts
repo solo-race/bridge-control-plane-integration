@@ -1,3 +1,4 @@
+import { serviceEvent } from "../runtime/telemetry.js";
 import { hostname } from "node:os";
 import type { RunnerStartupEnabled } from "./runner-config.js";
 import { DelegationConsumer } from "./delegation-consumer.js";
@@ -7,7 +8,9 @@ import {
   type SupervisorPublishInput
 } from "../delegation/supervisor-store.js";
 import { ignoreArtifactReadError, RepoReaderError, type RepoReaderErrorCode } from "../runtime/errors.js";
+import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { DelegationAttemptStore } from "../delegation/attempt-store.js";
+import { AgentRunFailureSchema } from "../delegation/failure-store.js";
 import { isRunnerLockLost } from "../delegation/runner-lock-store.js";
 import type { AgentRunnerSupervisorState } from "../delegation/artifact-contracts.js";
 import {
@@ -243,7 +246,7 @@ export class DelegationRunnerDaemon {
 
   private async scan(): Promise<DiscoveryPass> {
     this.passes += 1;
-    const pass = await this.discovery.scan();
+    const pass = await this.discovery.scan(this.admitted);
     this.lastPass = pass;
     return pass;
   }
@@ -367,6 +370,7 @@ export class DelegationRunnerDaemon {
     try {
       const finalized = await this.consumer.finalizeExhaustedRecovery(admitted);
       if (finalized === undefined) return false;
+      this.logRun("runner_terminal", admitted.runId, { status: finalized.status, code: RUNNER_RECOVERY_EXHAUSTED });
     } catch (error) {
       if (error instanceof RepoReaderError && error.code !== "INTERNAL_ERROR") return false;
       throw error;
@@ -441,7 +445,8 @@ export class DelegationRunnerDaemon {
   private admitCandidates(pass: DiscoveryPass, reserved: Set<string>): void {
     // A foreign lease or exhausted recovery can still have a live upstream
     // operation. Do not admit an alias of its checkout in another slot.
-    const occupied = new Set(this.admitted.keys());
+    // Keep the checkout reserved even if its slot finished during this scan.
+    const occupied = new Set(reserved);
     if (this.maxConcurrentTasks > 1) {
       for (const repo of pass.repos) {
         if (this.blockedRunIds.get(repo.repoId)?.size || this.ownership.get(repo.repoId) === "foreign"
@@ -461,6 +466,7 @@ export class DelegationRunnerDaemon {
         controller: new AbortController(), refreshedAt: 0, nextPollAt: 0
       });
       if (kind === "queued") this.lastClaimedByRepo.set(repoId, runId);
+      this.logRun("runner_admitted", runId, { kind });
     }
   }
 
@@ -476,10 +482,12 @@ export class DelegationRunnerDaemon {
     if (outcome.kind !== "stopped") this.recordUpstream(slot.repoId, "healthy");
     for (const code of outcome.warnings ?? []) this.recordRepoWarning(slot.repoId, code);
     slot.parked = outcome.kind === "parked";
+    if (outcome.kind === "terminal") this.logRun("runner_terminal", slot.runId, { status: outcome.status });
   }
 
   private applyFailure(slot: Slot, error: unknown): void {
     const { repoId, runId } = slot;
+    serviceEvent("runner_exception", { repo_id: repoId, run_id: runId }, error);
     if (!(error instanceof RepoReaderError)) {
       this.recordRepoWarning(repoId, WARNING_PASS_FAILED);
       return;
@@ -492,19 +500,28 @@ export class DelegationRunnerDaemon {
     }
     if (code.startsWith(CONTROL_PLANE_CODE_PREFIX)) {
       this.recordUpstream(repoId, "degraded");
-      if (code === "RUNNER_CONTROL_PLANE_CALL_FAILED") {
-        const { tool, category, upstream_code } = error.diagnostics;
-        // The upstream code is untrusted text; log only code-shaped values.
-        this.options.io?.stderr?.(JSON.stringify({
-          code,
-          run_id: runId,
-          tool: typeof tool === "string" ? tool : undefined,
-          category: typeof category === "string" ? category : undefined,
-          upstream_code: typeof upstream_code === "string" && /^[A-Z][A-Z0-9_]{0,199}$/.test(upstream_code)
-            ? upstream_code : undefined
-        }));
-      }
-      return;
+      const fields = AgentRunFailureSchema.shape;
+      this.logRun("runner_failure", runId, {
+        code,
+        tool: fields.tool.safeParse(error.diagnostics.tool).data ?? undefined,
+        category: fields.category.safeParse(error.diagnostics.category).data,
+        upstream_code: fields.upstream_code.safeParse(error.diagnostics.upstream_code).data ?? undefined
+      });
+    }
+  }
+
+  private logRun(
+    event: "runner_admitted" | "runner_failure" | "runner_terminal",
+    runId: string,
+    details: Record<string, string | undefined>
+  ): void {
+    try {
+      this.options.io?.stderr?.(JSON.stringify({
+        timestamp: new Date().toISOString(), event, run_id: redactSensitiveText(runId), ...details
+      }));
+    } catch (error) {
+      // A broken diagnostic sink must not prevent lease release or recovery fencing.
+      this.recordPassFailure(error);
     }
   }
 
@@ -700,6 +717,7 @@ export class DelegationRunnerDaemon {
   }
 
   private recordPassFailure(error: unknown): void {
+    serviceEvent("runner_pass_exception", {}, error);
     this.recordWarning(this.boundedCode(error) ?? WARNING_PASS_FAILED);
   }
 

@@ -86,6 +86,14 @@ function sanitizeDiagnostics(diagnostics: Record<string, unknown>): Record<strin
   copyShaDiagnostic(diagnostics, safe, "current_sha256");
   copyShaDiagnostic(diagnostics, safe, "expected_old_sha256");
   copySafeTextDiagnostic(diagnostics, safe, "recovery_hint");
+  // Correlate RPC failures without returning the request payload or the
+  // upstream response (which can include credentials or the task prompt).
+  for (const key of ["tool", "request_id", "category", "exception", "error_code", "upstream_code"]) {
+    const value = diagnostics[key];
+    if (typeof value === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(value)) {
+      copySafeTextDiagnostic(diagnostics, safe, key);
+    }
+  }
   const { reason, next_offset } = diagnostics;
   if (typeof reason === "string" && ["FILE_CHANGED", "CHUNK_CHECKSUM_MISMATCH", "CHECKSUM_MISMATCH", "UPLOAD_OFFSET_MISMATCH"].includes(reason)) {
     safe.reason = reason;

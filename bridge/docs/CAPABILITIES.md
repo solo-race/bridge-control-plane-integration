@@ -126,9 +126,8 @@ ChatGPT can review the repository's actual Git status and diff, combine that
 evidence with validation and semantic risk findings, and determine whether the
 work is ready for a local commit.
 
-A successful review can return an exact next-step payload for staging and
-committing the reviewed paths. Before mutation, the server rechecks the current
-HEAD, file bytes, path set, validation evidence, and relevant review gates.
+When requested, `repo_git_review` in `commit_plan` mode can prepare explicit
+commit payloads. Git mutations recheck policy, HEAD, paths and staged state.
 
 Example request:
 
@@ -190,20 +189,15 @@ approved queued Delegation v3 runs and hands them to the Codex control
 plane. For a local prompt outside MCP, use
 [`gpt-repo delegate run`](../../docs/cli.md#local-delegation).
 
-To queue work through Bridge, send [one prompt, authorization scope and runner
+To queue work through Bridge, send [one prompt, optional scope and runner
 options](WRITE_WORKFLOWS.md#delegation-v3-workflow). The agent reports in
 natural language. The runner records Git changes, artifact hashes, observed
 actions and test evidence. Inspect `repo_agent_runs` for current activity and
 use `repo_cancel_codex_task` to request a stop. A completed run does not mean
 [tests passed, the user accepted it or a commit is allowed](DELEGATION_ARTIFACTS.md#observations-and-outcomes).
 
-If you separately operate Codex, Claude, or another agent, ChatGPT can
-also prepare a bounded task file and later review the returned result against
-the authorized scope, current repository state, acceptance criteria, and real
-Git diff.
-
-Agent claims are treated as evidence, not proof. ChatGPT reviews the actual
-result and diff before the normal ship-readiness and local-commit gates apply.
+Use `repo_codex_review` for the saved diff, report and execution evidence.
+Use `repo_git_review` separately for the current checkout.
 
 Example request:
 

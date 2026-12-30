@@ -1,58 +1,34 @@
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { sha256 } from "../runtime/sha256.js";
 import {
   DelegationPreparedResultV3Schema,
   DelegationRunManifestV3Schema,
+  DelegationTaskV3Schema,
+  DelegationTaskV3WriteToolInputSchema,
   DelegationWriteResultV3Schema,
-  type DelegationProductBindingV3,
-  type DelegationTaskV3,
   type DelegationTaskV3ToolInput,
   type DelegationTaskV3WriteToolInput
 } from "../contracts/delegation-v3.contract.js";
-import type { z } from "zod";
-import { RepoReaderError } from "../runtime/errors.js";
-import { resolveRunsDirectory } from "../delegation/safe-artifact.js";
 import { AGENT_RUNNER_RUNS_DIR, MAX_HANDOFF_BYTES } from "../delegation/artifact-contracts.js";
-import { isAlreadyExistsError } from "../runtime/fs-helpers.js";
 import { readResumeSourceBinding } from "../delegation/resume-source.js";
+import { resolveRunsDirectory } from "../delegation/safe-artifact.js";
+import { RepoReaderError } from "../runtime/errors.js";
+import { isAlreadyExistsError } from "../runtime/fs-helpers.js";
+import { sha256 } from "../runtime/sha256.js";
+import { isRunMetadata } from "../policies/delegation-control-artifacts.js";
+import { codexRunPaths, createCodexRunId } from "./codex-run-paths.js";
+import { resolveDelegationAuthorization } from "./codex-task-policy.js";
+import { delegationBaselineSha256V3, delegationTaskSha256V3 } from "./delegation-v3-normalizer.js";
+import { renderDelegationPromptV3 } from "./delegation-v3-renderer.js";
 import { FileWriter } from "./file-writer.js";
 import { GitService } from "./git-service.js";
-import { PathSandbox } from "./path-sandbox.js";
-import type { ProductContractLoadResult } from "../contracts/product-contract.contract.js";
-import { ProductContractService, selectProductContext } from "./product-contract-service.js";
-import { WritePolicy } from "./write-policy.js";
-import { auditDelegationTaskV3 } from "./delegation-v3-audit.js";
-import { DelegationDriftService } from "./delegation-drift-service.js";
-import { renderDelegationPromptV3 } from "./delegation-v3-renderer.js";
-import {
-  DelegationV3LineageService,
-  withDelegationV3LineageLock
-} from "./delegation-v3-lineage-service.js";
-import {
-  buildDelegationProductBindingV3,
-  delegationBaselineSha256V3,
-  delegationTaskSha256V3,
-  normalizeDelegationTaskV3,
-  reviewRequirementForDelegationTaskV3
-} from "./delegation-v3-normalizer.js";
-import { codexRunPaths, createCodexRunId } from "./codex-run-paths.js";
-import { isReviewOperationalArtifact } from "./codex-review-evidence.js";
-import { DelegationGateService } from "./delegation-gate-service.js";
-import {
-  bindPromptToBaseline,
-  effectiveForbiddenPatterns,
-  type CodexBaseline
-} from "./codex-task-policy.js";
+import type { PathSandbox } from "./path-sandbox.js";
+import type { WritePolicy } from "./write-policy.js";
 
 export class DelegationV3TaskService {
   private readonly writer: FileWriter;
   private readonly git: GitService;
-  private readonly productContracts: ProductContractService;
-  private readonly lineage: DelegationV3LineageService;
-  private readonly gates: DelegationGateService;
-  private readonly drift: DelegationDriftService;
 
   constructor(
     private readonly root: string,
@@ -62,249 +38,89 @@ export class DelegationV3TaskService {
   ) {
     this.writer = new FileWriter(root, sandbox, writePolicy);
     this.git = new GitService(root);
-    this.productContracts = new ProductContractService(sandbox);
-    this.lineage = new DelegationV3LineageService(root);
-    this.gates = new DelegationGateService(root);
-    this.drift = new DelegationDriftService(root, sandbox);
   }
 
-  async prepare(input: DelegationTaskV3ToolInput): Promise<z.infer<typeof DelegationPreparedResultV3Schema>> {
-    const resolved = await this.resolveTask(input);
-    return DelegationPreparedResultV3Schema.parse(this.preparedResult(resolved));
-  }
-
-  async write(input: DelegationTaskV3WriteToolInput): Promise<z.infer<typeof DelegationWriteResultV3Schema>> {
-    const { dry_run: dryRun = false, reason, ...taskInput } = input;
-    const writeTask = () => this.writeTask(taskInput, dryRun, reason);
-    if (!taskInput.lineage) return writeTask();
-    const rootRunId = await this.lineage.rootRunIdForParent(taskInput.repo_id, taskInput.lineage.parent_run_id);
-    return withDelegationV3LineageLock(this.root, rootRunId, writeTask);
-  }
-
-  private async writeTask(
-    taskInput: DelegationTaskV3ToolInput,
-    dryRun: boolean,
-    reason?: string
-  ): Promise<z.infer<typeof DelegationWriteResultV3Schema>> {
-    const resolved = await this.resolveTask(taskInput);
-    const observed = resolved.task.runner.mode === "queued";
-    const baseline = await this.captureBaseline(resolved.task.run_id!, observed);
-    const effectiveForbidden = effectiveForbiddenPatterns(resolved.task.forbidden_paths);
-    const paths = codexRunPaths(resolved.task.run_id!);
-    const promptWithoutBaseline = renderDelegationPromptV3({
-      task: resolved.task,
-      runId: resolved.task.run_id!,
-      paths,
-      productBinding: resolved.productBinding,
-      effectiveForbiddenPaths: effectiveForbidden,
-      audit: resolved.audit
+  private async resolveTask(input: DelegationTaskV3ToolInput) {
+    // Never derive a public id, path or thread title from a private prompt.
+    const runId = input.run_id ?? createCodexRunId(`task-${randomUUID()}`, this.now());
+    const task = DelegationTaskV3Schema.parse({ ...input, run_id: runId });
+    const { runner, repo_id } = task;
+    if (runner.resume_from_run_id !== undefined) {
+      await readResumeSourceBinding(this.root, repo_id, runId, runner.resume_from_run_id, runner.requested_runner);
+    }
+    const authorization = await resolveDelegationAuthorization(this.root, task, this.writePolicy);
+    const paths = codexRunPaths(runId);
+    const prepared = DelegationPreparedResultV3Schema.parse({
+      ok: true, schema_version: 3, repo_id, run_id: runId, authorization,
+      prompt_path: paths.promptPath, result_json_path: paths.resultJsonPath, manifest_path: paths.manifestPath,
+      warnings: []
     });
-    const prompt = bindPromptToBaseline(promptWithoutBaseline, baseline);
-    const promptSha256 = sha256(prompt);
+    return { task, paths, prepared };
+  }
+
+  async prepare(input: DelegationTaskV3ToolInput) {
+    return (await this.resolveTask(input)).prepared;
+  }
+
+  async write(input: DelegationTaskV3WriteToolInput) {
+    const { dry_run = false, reason, ...request } = DelegationTaskV3WriteToolInputSchema.parse(input);
+    const { task, prepared, paths } = await this.resolveTask(request);
+    const baseline = await this.captureBaseline();
+    const handoff = {
+      task, authorization: prepared.authorization,
+      task_sha256: delegationTaskSha256V3(task),
+      baseline_sha256: delegationBaselineSha256V3(baseline)
+    };
+    const prompt = renderDelegationPromptV3(handoff);
     const manifest = DelegationRunManifestV3Schema.parse({
-      schema_version: 3,
-      ...(observed ? { result_mode: "runner_observed" } : {}),
-      repo_id: resolved.task.repo_id,
-      run_id: resolved.task.run_id,
-      title: resolved.task.title,
-      task_kind: resolved.task.task_kind,
-      task: resolved.task,
-      prompt_path: paths.promptPath,
-      result_json_path: paths.resultJsonPath,
-      manifest_path: paths.manifestPath,
-      product_binding: resolved.productBinding,
-      review_requirement: resolved.reviewRequirement,
-      delegation_audit: resolved.audit,
-      authorization: {
-        starting_points: resolved.task.starting_points,
-        caller_scope: resolved.task.authorization_scope,
-        effective_scope: resolved.task.authorization_scope,
-        caller_forbidden_paths: resolved.task.forbidden_paths,
-        effective_forbidden_paths: effectiveForbidden
-      },
-      baseline,
-      baseline_sha256: delegationBaselineSha256V3(baseline),
-      task_sha256: delegationTaskSha256V3(resolved.task),
-      prompt_sha256: promptSha256,
-      prompt_byte_count: Buffer.byteLength(prompt, "utf8"),
+      schema_version: 3, result_mode: "runner_observed",
+      repo_id: task.repo_id, run_id: task.run_id, title: task.run_id,
+      prompt_path: paths.promptPath, result_json_path: paths.resultJsonPath, manifest_path: paths.manifestPath,
+      ...handoff, baseline,
+      prompt_sha256: sha256(prompt), prompt_byte_count: Buffer.byteLength(prompt),
       created_at: this.now().toISOString()
     });
     const manifestText = `${JSON.stringify(manifest, null, 2)}\n`;
     if (manifest.prompt_byte_count > MAX_HANDOFF_BYTES || Buffer.byteLength(manifestText) > MAX_HANDOFF_BYTES) {
       throw new RepoReaderError("SIZE_LIMIT_EXCEEDED", "The task or its Git baseline exceeds the runner handoff limit.");
     }
-    const warnings = [...resolved.warnings];
-    const writtenPaths: string[] = [];
 
-    // Check the entire handoff before making a discoverable task. A second
-    // client using the same run id must never replace an existing request.
+    // Validate both writes before reserving an exclusive run directory. Publish
+    // run.json last: discovery must never claim a partially written request.
     const file = { action: "write", create_dirs: true, expected_missing: true, reason } as const;
     const promptFile = { ...file, path: paths.promptPath, content: prompt };
     const manifestFile = { ...file, path: paths.manifestPath, content: manifestText };
-    const gate = { manifest, write_policy: this.writePolicy, expected_missing: true };
     await resolveRunsDirectory(this.root);
     await this.writer.write({ ...promptFile, dry_run: true });
     await this.writer.write({ ...manifestFile, dry_run: true });
-    await this.gates.ensureGate({ ...gate, dry_run: true });
-    if (!dryRun) {
-      await mkdir(join(this.root, AGENT_RUNNER_RUNS_DIR), { recursive: true });
-      try {
-        await mkdir(join(this.root, paths.runDir));
-      } catch (error) {
-        if (!isAlreadyExistsError(error)) throw error;
-        throw new RepoReaderError("WRITE_TARGET_EXISTS", "Run id already in use. Choose a new run_id.");
-      }
-      const promptWrite = await this.writer.write(promptFile);
-      const gateWrite = await this.gates.ensureGate(gate);
-      // Discovery keys off run.json. Publish it last.
-      const manifestWrite = await this.writer.write(manifestFile);
-      warnings.push(...promptWrite.warnings, ...manifestWrite.warnings);
-      writtenPaths.push(paths.promptPath, paths.manifestPath, gateWrite.gate_path);
-    }
+    if (dry_run) return DelegationWriteResultV3Schema.parse({ ...prepared, dry_run, written_paths: [] });
 
+    await mkdir(join(this.root, AGENT_RUNNER_RUNS_DIR), { recursive: true });
+    try {
+      await mkdir(join(this.root, paths.runDir));
+    } catch (error) {
+      if (!isAlreadyExistsError(error)) throw error;
+      throw new RepoReaderError("WRITE_TARGET_EXISTS", "Run id already in use. Choose a new run_id.");
+    }
+    const promptWrite = await this.writer.write(promptFile);
+    const manifestWrite = await this.writer.write(manifestFile);
     return DelegationWriteResultV3Schema.parse({
-      ...this.preparedResult(resolved),
-      dry_run: dryRun,
-      written_paths: writtenPaths,
-      ...(!dryRun ? {
-        next_tool_payloads: {
-          repo_agent_runs: { repo_id: resolved.task.repo_id, run_id: resolved.task.run_id }
-        }
-      } : {}),
-      warnings: [...new Set(warnings)]
+      ...prepared, dry_run, written_paths: [paths.promptPath, paths.manifestPath],
+      next_tool_payloads: { repo_agent_runs: { repo_id: task.repo_id, run_id: task.run_id } },
+      warnings: [...new Set([...promptWrite.warnings, ...manifestWrite.warnings])]
     });
   }
 
-  private async resolveTask(input: DelegationTaskV3ToolInput): Promise<{
-    task: DelegationTaskV3;
-    productBinding: DelegationProductBindingV3;
-    reviewRequirement: "product_required" | "technical_only";
-    audit: ReturnType<typeof auditDelegationTaskV3>;
-    warnings: string[];
-  }> {
-    // Do not leak the prompt into paths, or collide when multiple untitled tasks arrive in a second.
-    const runId = input.run_id ?? createCodexRunId(input.title ?? `task-${randomUUID()}`, this.now());
-    const runner = input.runner;
-    if (runner?.resume_from_run_id !== undefined) {
-      await readResumeSourceBinding(this.root, input.repo_id, runId, runner.resume_from_run_id, runner.requested_runner);
-    }
-    if (input.lineage) {
-      const child = await this.lineage.resolveChild(input, runId);
-      const audit = await this.auditWithHistoricalDrift(child.task, child.productBinding, child.governanceMode);
-      if (audit.verdict === "blocked") {
-        throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "Delegation v3 child task failed repository governance checks.");
-      }
-      return {
-        task: child.task,
-        productBinding: child.productBinding,
-        reviewRequirement: child.reviewRequirement,
-        audit,
-        warnings: [...new Set([
-          ...audit.warnings,
-          child.task.lineage?.kind === "scope_amendment"
-            ? "DELEGATION_V3_SCOPE_AMENDMENT_CHILD"
-            : "DELEGATION_V3_CORRECTIVE_CHILD"
-        ])]
-      };
-    }
-
-    const task = normalizeDelegationTaskV3({ ...input, run_id: runId });
-    const warnings: string[] = [];
-    const productContext = await this.productContracts.load();
-    let productBinding: DelegationProductBindingV3;
-    const mode = productContext.status === "configured" ? productContext.contract.governance.mode : "advisory";
-    if ("product_alignment" in task) {
-      const selection = selectProductContext(productContext, {
-        primary_user_id: task.product_alignment.primary_user_id,
-        job_ids: task.product_alignment.job_ids
-      });
-      productBinding = buildDelegationProductBindingV3(task, selection);
-    } else {
-      if (productContext.status !== "configured" && (task.task_kind !== "prompt" || productContext.status !== "missing")) {
-        warnings.push(productContext.diagnostic.code);
-      }
-      productBinding = buildDelegationProductBindingV3(task);
-    }
-
-    const audit = await this.auditWithHistoricalDrift(task, productBinding, mode, productContext);
-    warnings.push(...audit.warnings);
-    if (audit.verdict === "blocked") {
-      throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "Delegation v3 task failed repository governance checks.");
-    }
-    return {
-      task,
-      productBinding,
-      reviewRequirement: reviewRequirementForDelegationTaskV3(task),
-      audit,
-      warnings: [...new Set(warnings)]
-    };
-  }
-
-  private async auditWithHistoricalDrift(
-    task: DelegationTaskV3,
-    productBinding: DelegationProductBindingV3,
-    mode: "advisory" | "enforce",
-    productContext?: ProductContractLoadResult
-  ): Promise<ReturnType<typeof auditDelegationTaskV3>> {
-    const audit = auditDelegationTaskV3(task, productBinding, mode);
-    const historical = await this.drift.analyze(task.repo_id, { productContext });
-    if (historical.signals.length === 0) return audit;
-    const signals = [...new Set([...audit.signals, ...historical.signals])].slice(0, 50);
-    const warnings = [...new Set([...audit.warnings, ...historical.signals])].slice(0, 50);
-    return {
-      ...audit,
-      verdict: audit.verdict === "blocked" ? "blocked" : "passed_with_warnings",
-      signals,
-      warnings
-    };
-  }
-
-  private preparedResult(resolved: {
-    task: DelegationTaskV3;
-    productBinding: DelegationProductBindingV3;
-    reviewRequirement: "product_required" | "technical_only";
-    audit: ReturnType<typeof auditDelegationTaskV3>;
-    warnings: string[];
-  }) {
-    const paths = codexRunPaths(resolved.task.run_id!);
-    return {
-      ok: true as const,
-      schema_version: 3 as const,
-      repo_id: resolved.task.repo_id,
-      run_id: resolved.task.run_id!,
-      task_kind: resolved.task.task_kind,
-      prompt_path: paths.promptPath,
-      result_json_path: paths.resultJsonPath,
-      manifest_path: paths.manifestPath,
-      review_requirement: resolved.reviewRequirement,
-      review_gate_path: paths.reviewGatePath,
-      ...(resolved.task.lineage ? {
-        lineage: {
-          kind: resolved.task.lineage.kind,
-          parent_run_id: resolved.task.lineage.parent_run_id,
-          root_run_id: resolved.task.lineage.root_run_id,
-          child_index: resolved.task.lineage.child_index,
-          max_children: resolved.task.lineage.max_children
-        }
-      } : {}),
-      ...(resolved.productBinding.kind === "selected"
-        ? { product_contract_sha256: resolved.productBinding.contract_sha256 }
-        : {}),
-      delegation_audit: resolved.audit,
-      warnings: resolved.warnings
-    };
-  }
-
-  private async captureBaseline(runId: string, includeIndex: boolean): Promise<CodexBaseline> {
+  private async captureBaseline() {
     const status = await this.git.status();
     const initialChangedPaths = status.files
       .flatMap((file) => [file.original_path, file.path])
       .filter((path): path is string => typeof path === "string")
-      .filter((path) => !isReviewOperationalArtifact(path, runId));
+      .filter((path) => !isRunMetadata(path));
     const paths = [...new Set(initialChangedPaths)].sort((left, right) => left.localeCompare(right));
     const [worktreeFingerprint, initialPathStates] = await Promise.all([
       this.git.worktreeFingerprint(status.files),
-      this.git.pathStates(paths, includeIndex)
+      this.git.pathStates(paths, true)
     ]);
     return {
       head_sha: status.head_sha,

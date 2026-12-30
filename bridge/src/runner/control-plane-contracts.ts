@@ -115,9 +115,48 @@ export const ControlPlaneOperationStatusValueSchema = z.enum([
   "cancelled",
   "canceled",
   "interrupted",
+  "timed_out",
+  "unknown",
   "orphaned",
   "unknown_after_app_server_exit"
 ]);
+
+export const TERMINAL_OPERATION_STATUSES = new Set<z.infer<typeof ControlPlaneOperationStatusValueSchema>>([
+  "completed",
+  "failed",
+  "aborted",
+  "cancelled",
+  "canceled",
+  "interrupted",
+  "timed_out",
+  "unknown",
+  "orphaned",
+  "unknown_after_app_server_exit"
+]);
+
+// A confirmed interruption can be the result of an operator request or
+// exhaustion of this run's time budget. Neither request alone is a terminal.
+export function planeTerminalOutcome(
+  status: z.infer<typeof ControlPlaneOperationStatusValueSchema>,
+  trusted: boolean | undefined,
+  interruption: "interrupted" | "timed_out" = "interrupted"
+): "completed" | "failed" | "interrupted" | "timed_out" | "unknown" {
+  if (trusted !== true) return "unknown";
+  switch (status) {
+    case "completed":
+    case "timed_out":
+      return status;
+    case "failed":
+    case "aborted":
+      return "failed";
+    case "canceled":
+    case "cancelled":
+    case "interrupted":
+      return interruption;
+    default:
+      return "unknown";
+  }
+}
 
 // Plane status-v2 reports UTC timestamps with microsecond precision and an
 // explicit offset. Project the named observations only, never an arbitrary
@@ -146,7 +185,6 @@ export const ControlPlaneObservationSchema = z.object({
     connection: z.enum(["connected", "disconnected", "unresponsive", "unknown"]).optional(),
     reason: ObservationCode,
     reasonAt: ObservationTime,
-    recoveryAction: ObservationCode,
     ...TimestampCorrection
   }).nullish(),
   reconciliationState: z.object({
@@ -272,7 +310,7 @@ const projectControlPlaneOperation = (value: z.output<typeof ControlPlaneOperati
   ...(value.sessionResult ? { sessionResult: value.sessionResult } : {}),
   ...(value.executionEvidence ? { executionEvidence: value.executionEvidence } : {}),
   // Never use a different turn's report, even when a runtime reuses the thread.
-  ...(value.status === "completed" && value.threadId && value.finalReport?.threadId === value.threadId
+  ...(TERMINAL_OPERATION_STATUSES.has(value.status) && value.threadId && value.finalReport?.threadId === value.threadId
     && value.finalReport.turnId && value.finalReport.turnId === (value.turnId ?? value.turn_id)
     ? { finalReport: { text: value.finalReport.text, truncated: value.finalReport.truncated } } : {}),
   ...(value.runnerState === undefined ? {} : { runnerState: value.runnerState }),

@@ -200,13 +200,13 @@ describe("stdio MCP adapter", () => {
     expect(await git(remote, "for-each-ref", "refs/heads/cancelled")).toBe("");
   }, SPAWN_TIMEOUT_MS);
 
-  test("adds only the four delegation tools with --enable-delegation", async ({ onTestFinished }) => {
+  test("adds only the five delegation tools with --enable-delegation", async ({ onTestFinished }) => {
     const sandbox = await mkdtemp(join(tmpdir(), "gpt-repo-stdio-"));
     onTestFinished(() => rm(sandbox, { recursive: true, force: true }));
     const configPath = await writeConfig(sandbox, "config.json", []);
     const client = await connectStdioServer(configPath, "--enable-delegation");
     const { tools } = await client.listTools();
-    const delegation = ["repo_prepare_codex_task", "repo_write_codex_task", "repo_agent_runs", "repo_cancel_codex_task"];
+    const delegation = ["repo_prepare_codex_task", "repo_write_codex_task", "repo_agent_runs", "repo_codex_review", "repo_cancel_codex_task"];
     expect(tools.map((tool) => tool.name)).toEqual(
       toolRegistry.filter((tool) => tool.tier === "default" || delegation.includes(tool.name)).map((tool) => tool.name)
     );
@@ -245,12 +245,12 @@ describe("stdio MCP adapter", () => {
     const task = {
       repo_id: "fixture",
       prompt: "Review src/app.ts and report findings without editing the source.",
-      authorization_scope: ["docs/**"],
       forbidden_paths: ["src/**"],
       runner: { mode: "queued", requested_runner: "pi_rpc" }
     };
     const preview = await client.callTool({ name: "repo_prepare_codex_task", arguments: task });
     const prepared = toolContracts.repo_prepare_codex_task.output.parse(preview.structuredContent);
+    expect(prepared.authorization.effective_scope).toEqual([]);
     await expect(access(join(root, prepared.manifest_path))).rejects.toMatchObject({ code: "ENOENT" });
 
     // The MCP host approves the side-effecting write separately from the preview.
@@ -284,17 +284,20 @@ describe("stdio MCP adapter", () => {
     });
     const { run } = toolContracts.repo_agent_runs.output.parse(status.structuredContent);
     expect(run).toMatchObject({
-      run_id: written.run_id, effective_status: "completed", result_presence: { result_json: true },
+      run_id: written.run_id, effective_status: "completed", result_presence: { result_json: false, reviewable: true },
       status: {
         runner: "pi_rpc", changed_paths: [],
         execution: { outcome: "completed", report: summary, tests: "not_observed" }
       }
     });
-    const fetched = await client.callTool({
-      name: "repo_fetch_file", arguments: { repo_id: written.repo_id, path: run!.result_json_path }
+    const frozen = await client.callTool({
+      name: "repo_codex_review", arguments: { repo_id: written.repo_id, run_id: written.run_id }
     });
-    const report = toolContracts.repo_fetch_file.output.parse(fetched.structuredContent);
-    expect(JSON.parse(report.text)).toMatchObject({ run_id: written.run_id, summary, changed_files: [] });
+    expect(toolContracts.repo_codex_review.output.parse(frozen.structuredContent)).toMatchObject({
+      run_id: written.run_id, status: "completed", changed_paths: [],
+      execution: { trusted_terminal: true, report: summary }
+    });
+    await expect(access(join(root, written.result_json_path))).rejects.toMatchObject({ code: "ENOENT" });
   }, SPAWN_TIMEOUT_MS);
 
   test("keeps write policy enforcement in force over stdio", async () => {

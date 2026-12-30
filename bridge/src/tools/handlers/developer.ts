@@ -1,7 +1,6 @@
 import { ChangePlanService } from "../../services/change-plan-service.js";
 import { ContextMapService } from "../../services/context-map-service.js";
 import { reviewDocument } from "../../services/document-review/index.js";
-import { FailureDiagnoseService } from "../../services/failure-diagnose-service.js";
 import { FileReader } from "../../services/file-reader.js";
 import { FileTransferService } from "../../services/file-transfer-service.js";
 import { FileWriter } from "../../services/file-writer.js";
@@ -19,8 +18,6 @@ import { ProjectBriefService } from "../../services/project-brief-service.js";
 import { ReadManyService } from "../../services/read-many-service.js";
 import { RepoTreeService } from "../../services/repo-tree-service.js";
 import { SearchService } from "../../services/search-service.js";
-import { SemanticReviewService } from "../../services/semantic-review-service.js";
-import { ShipReviewService } from "../../services/ship-review-service.js";
 import { SymbolContextService } from "../../services/symbol-context-service.js";
 import { ValidationService } from "../../services/validation-service.js";
 import { WorkSessionService } from "../../services/work-session-service.js";
@@ -44,7 +41,6 @@ import type { PolicyExplainInput } from "../../contracts/policy.contract.js";
 import type { ProjectBriefInput } from "../../contracts/project.contract.js";
 import type { RepoInput, RepoTreeInput } from "../../contracts/repo.contract.js";
 import type { SearchInput } from "../../contracts/search.contract.js";
-import type { ShipReviewToolInput } from "../../contracts/ship-review.contract.js";
 import type { SymbolContextInput } from "../../contracts/symbol-context.contract.js";
 import type { ValidateInput } from "../../contracts/validation.contract.js";
 import type { CurrentWorkSessionInput, StartWorkSessionInput, UpdateWorkSessionInput } from "../../contracts/work-session.contract.js";
@@ -156,18 +152,6 @@ export const symbolContextHandler: ToolHandler = async (input, context) => safeT
   return createSuccessEnvelope(result, `Returned ${result.definitions.length} symbol definitions with ${result.calls.length} call edges.`);
 });
 
-export const shipReviewHandler: ToolHandler = async (input, context) => safeTool<ShipReviewToolInput>("repo_ship_review", input, async (args) => {
-  const repo = context.registry.get(args.repo_id);
-  const sandbox = new PathSandbox(repo.root);
-  const result = await new ShipReviewService({
-    gitReview: new GitReviewService(repo.root, new OperationsPolicy(repo.operations)),
-    semanticReview: new SemanticReviewService(repo.root, sandbox),
-    failureDiagnose: new FailureDiagnoseService(repo.root, sandbox, new OperationsPolicy(repo.operations))
-  }).review(args);
-  audit({ tool: "repo_ship_review", repo_id: args.repo_id, paths: result.semantic_review.reviewed_paths, counts: { changed: result.git_review.changed_paths.length, findings: result.semantic_review.findings.length, diagnostics: result.failure_diagnosis?.diagnostics.length ?? 0 }, truncated: result.truncated, warnings: result.warnings });
-  return createSuccessEnvelope(result, `Ship review is ${result.ship_readiness.status} with ${result.ship_readiness.reasons.length} readiness reasons.`);
-});
-
 export const gitStatusHandler: ToolHandler = async (input, context) => safeTool<RepoInput>("repo_git_status", input, async (args) => {
   const repo = context.registry.get(args.repo_id);
   const result = await new GitService(repo.root).status();
@@ -205,7 +189,7 @@ export const gitDiffHandler: ToolHandler = async (input, context) => safeTool<Gi
 
 export const gitReviewHandler: ToolHandler = async (input, context) => safeTool<GitReviewInput>("repo_git_review", input, async (args) => {
   const repo = context.registry.get(args.repo_id);
-  const result = await new GitReviewService(repo.root, new OperationsPolicy(repo.operations)).review({
+  const result = await new GitReviewService(repo.root).review({
     ...args,
     detail: args.detail ?? "compact"
   });
@@ -223,8 +207,8 @@ export const writeStageCommitHandler: ToolHandler = async (input, context) => sa
 export const writeRecoverHandler: ToolHandler = async (input, context) => safeTool<GitRecoverInput>("repo_write_recover", input, async (args) => {
   const repo = context.registry.get(args.repo_id);
   const result = await new GitOperationsService(repo.root, new OperationsPolicy(repo.operations)).recover(args);
-  audit({ tool: "repo_write_recover", repo_id: args.repo_id, paths: [...result.unstaged_paths, ...result.restored_paths, ...result.deleted.map((entry) => entry.path)], warnings: result.warnings });
-  const recoveredCount = result.unstaged_paths.length + result.restored_paths.length + result.deleted.length;
+  audit({ tool: "repo_write_recover", repo_id: args.repo_id, paths: [...result.unstaged_paths, ...result.restored_paths, ...result.deleted.map((entry) => entry.path), ...result.discarded.map((entry) => entry.path)], warnings: result.warnings });
+  const recoveredCount = result.unstaged_paths.length + result.restored_paths.length + result.deleted.length + result.discarded.length;
   return createSuccessEnvelope(result, result.dry_run ? `Dry run checked recovery for ${recoveredCount} paths.` : `Recovered ${recoveredCount} paths.`);
 });
 

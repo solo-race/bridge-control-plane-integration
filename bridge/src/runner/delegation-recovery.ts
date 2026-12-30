@@ -5,6 +5,7 @@ import {
   type CancelIntentRecord
 } from "../delegation/cancel-intent-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
+import { AgentRunFailureSchema, DelegationFailureStore } from "../delegation/failure-store.js";
 import {
   advanceRecoveryEpisode,
   isRejectedGuidanceAction,
@@ -12,7 +13,7 @@ import {
   RUNNER_RECOVERY_GUIDANCE_REJECTED,
   transientRecoveryCode
 } from "../delegation/recovery-policy.js";
-import { isArtifactReadError, isControlPlaneError, RepoReaderError } from "../runtime/errors.js";
+import { isArtifactReadError, isControlPlaneError, type RepoReaderError } from "../runtime/errors.js";
 import { isFileWriteError } from "../runtime/fs-helpers.js";
 import type { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
 import { runnerFor } from "./delegation-binding.js";
@@ -36,8 +37,8 @@ type RecoveryEpisodeTarget = Pick<EligibleDelegationRun, "repoId" | "runId" | "r
  * as `interrupted`. The reason decides, so a budget stop never reads as an
  * operator cancellation and the reverse.
  */
-export const STOP_INTENT_STATUS: Record<CancelIntentReason, "canceled" | "timed_out"> = {
-  cancel_requested: "canceled",
+export const STOP_INTENT_STATUS: Record<CancelIntentReason, "interrupted" | "timed_out"> = {
+  cancel_requested: "interrupted",
   runtime_budget_exhausted: "timed_out"
 };
 
@@ -51,11 +52,51 @@ export function guidanceWarning(action: string): string | undefined {
   return isRejectedGuidanceAction(action) ? RUNNER_RECOVERY_GUIDANCE_REJECTED : undefined;
 }
 
+/** Keep the latest failed exchange even if its recovery episode later clears. */
+export async function recordLastFailure(
+  consumer: ConsumerSession,
+  target: RecoveryEpisodeTarget,
+  diagnostics: RepoReaderError["diagnostics"],
+  retryCount?: number
+): Promise<void> {
+  const fields = AgentRunFailureSchema.shape;
+  const category = fields.category.safeParse(diagnostics.category).data ?? "unknown";
+  const tool = fields.tool.safeParse(diagnostics.tool).data
+    ?? (category === "pending_interaction" ? "codex_list_pending_interactions" : null);
+  // A local checkpoint or reconciliation error isn't another failed tool.
+  // Startup failures, on the other hand, occur before a tool can be called.
+  if (!tool && ![
+    "spawn", "permission_denied", "process_exit", "timeout", "not_connected", "mcp_protocol", "approved_root", "configuration"
+  ].includes(category)) return;
+  const occurred_at = consumer.now().toISOString();
+  await consumer.refreshOwnedLease(target);
+  try {
+    const provider = runnerFor(target.run);
+    // The first failure starts an episode; only previous failures have
+    // already caused retries. Interrupts have a separate bounded counter.
+    const retry_count = retryCount
+      ?? (await consumer.attemptsFor(target.root).readStart(target.repoId, target.runId, provider))?.recovery_attempts
+      ?? 0;
+    await new DelegationFailureStore(target.root).write({
+      repo_id: target.repoId,
+      run_id: target.runId,
+      provider,
+      last_failure: {
+        tool, category, occurred_at, retry_count,
+        upstream_code: fields.upstream_code.safeParse(diagnostics.upstream_code).data ?? null
+      }
+    });
+  } catch (error) {
+    // Diagnostics must not replace the original fault or change its retry policy.
+    if (!isArtifactReadError(error) && !isFileWriteError(error)) throw error;
+  }
+}
+
 /**
- * Record one bounded recovery attempt for a transient control-plane failure.
+ * Record the failure and one bounded recovery attempt if it is transient.
  * The episode's deadline is set by its first failure and preserved by every
  * later one, so a restart can neither extend nor reset the window. A failure
- * that is not a transient shape writes nothing at all.
+ * that is not a transient shape does not touch the recovery checkpoint.
  *
  * The normal submit path checkpoints the attempt only after health and
  * preflight succeed, so the first contact with a broken control plane would
@@ -73,7 +114,8 @@ export async function recordRecoveryFailure(
   target: RecoveryEpisodeTarget,
   error: unknown
 ): Promise<void> {
-  if (!(error instanceof RepoReaderError)) return;
+  if (!isControlPlaneError(error)) return;
+  await recordLastFailure(consumer, target, error.diagnostics);
   const code = transientRecoveryCode({
     code: error.code,
     retryable: error.retryable,
@@ -211,10 +253,16 @@ export async function attemptStopIntent(
   let acknowledgement;
   try {
     acknowledgement = await adapter.interrupt(operation.operationId, target);
+    if (acknowledgement.status === "failed") {
+      await recordLastFailure(consumer, selected, {
+        category: "interrupt_failed", tool: "codex_interrupt_turn"
+      }, attempted.interrupt_attempts - 1);
+    }
   } catch (error) {
     // A rejected, unsupported, or unanswered interrupt says nothing about the
     // upstream turn: the run stays observed either way.
     if (!isControlPlaneError(error)) throw error;
+    await recordLastFailure(consumer, selected, error.diagnostics, attempted.interrupt_attempts - 1);
   }
   if (acknowledgement && acknowledgement.status !== "failed") {
     return store.markAcknowledged(selected.repoId, selected.runId, {

@@ -44,9 +44,9 @@ export function runnerRepoIssue(config: RepoReaderConfig, repoId: string): Confi
     return { code: "RUNNER_UNKNOWN_REPO", message: `Unknown repo_id: "${repoId}". Register it with \`gpt-repo mcp add\` first.` };
   }
   const policy = new WritePolicy(repo.writes);
-  const { promptPath, manifestPath, reviewGatePath } = codexRunPaths("2000-01-01T000000Z-runner-check");
+  const { promptPath, manifestPath } = codexRunPaths("2000-01-01T000000Z-runner-check");
   try {
-    for (const path of [promptPath, manifestPath, reviewGatePath]) {
+    for (const path of [promptPath, manifestPath]) {
       policy.assertAllowed({ path, bytes: 0, action: "write" });
     }
   } catch (error) {

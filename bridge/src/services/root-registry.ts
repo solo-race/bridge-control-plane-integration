@@ -1,6 +1,7 @@
-import { readFile, realpath } from "node:fs/promises";
+import { lstatSync } from "node:fs";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import { z } from "zod";
-import { isAbsoluteHostPath } from "../runtime/fs-helpers.js";
+import { directoryId, isAbsoluteHostPath } from "../runtime/fs-helpers.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { configExposureIssue } from "../config/store.js";
@@ -27,12 +28,13 @@ const ConfigSchema = z.object({
 });
 
 export type RepoConfig = z.infer<typeof RepoConfigSchema>;
+type RegisteredRepo = { repo: RepoConfig; rootId: string };
 type RepoReaderConfig = z.infer<typeof ConfigSchema>;
 type RepoReaderConfigInput = z.input<typeof ConfigSchema>;
 
 export class RootRegistry {
   private constructor(
-    private readonly repos: RepoConfig[],
+    private readonly repos: RegisteredRepo[],
     readonly limits: Required<RepoReaderConfig["limits"]>,
     readonly codeIntelligence: RepoReaderConfig["code_intelligence"],
     private readonly delegationRunnerConfig: unknown,
@@ -41,7 +43,7 @@ export class RootRegistry {
 
   static async fromConfig(config: RepoReaderConfigInput, configPath = process.env.CODEX_WORKSPACE_BRIDGE_CONFIG): Promise<RootRegistry> {
     const parsed = ConfigSchema.parse(config);
-    const repos: RepoConfig[] = [];
+    const repos: RegisteredRepo[] = [];
     const unified = process.env.CODEX_WORKSPACE_BRIDGE_CONFIG !== undefined;
     for (const repo of parsed.repos) {
       // The unified CLI can run anywhere. A relative remote grant would bind
@@ -60,13 +62,15 @@ export class RootRegistry {
           { cause: error }
         );
       }
-      if (unified && repos.some(entry => entry.repo_id === repo.repo_id || entry.root === root)) {
+      const rootId = directoryId(await lstat(root, { bigint: true }));
+      if (!rootId) throw new RepoReaderError("VALIDATION_ERROR", "A repository root must be a directory.");
+      if (unified && repos.some(entry => entry.repo.repo_id === repo.repo_id || entry.repo.root === root || entry.rootId === rootId)) {
         throw new RepoReaderError("VALIDATION_ERROR", "The unified Bridge config requires unique repository IDs and roots.");
       }
-      repos.push({ ...repo, root });
+      repos.push({ repo: { ...repo, root }, rootId });
     }
     if (configPath !== undefined) {
-      const exposure = await configExposureIssue(configPath, repos.map(repo => repo.root));
+      const exposure = await configExposureIssue(configPath, repos.map(({ repo }) => repo.root));
       if (exposure) {
         throw new RepoReaderError("VALIDATION_ERROR", exposure.message, { diagnostics: { reason: exposure.code } });
       }
@@ -94,7 +98,7 @@ export class RootRegistry {
   }
 
   list(): Array<Pick<RepoConfig, "repo_id" | "display_name" | "root">> {
-    return this.repos.map((repo) => ({
+    return this.repos.map(({ repo }) => ({
       repo_id: repo.repo_id,
       display_name: repo.display_name,
       root: repo.root
@@ -102,10 +106,15 @@ export class RootRegistry {
   }
 
   get(repoId: string): RepoConfig {
-    const repo = this.repos.find((candidate) => candidate.repo_id === repoId);
-    if (!repo) {
+    const entry = this.repos.find(({ repo }) => repo.repo_id === repoId);
+    if (!entry) {
       throw new RepoReaderError("UNKNOWN_REPO", `Unknown repo_id: ${repoId}`);
     }
-    return repo;
+    // A different directory can take over the same canonical path after registration.
+    const current = lstatSync(entry.repo.root, { bigint: true, throwIfNoEntry: false });
+    if (directoryId(current) !== entry.rootId) {
+      throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "The approved repository root has moved.");
+    }
+    return entry.repo;
   }
 }

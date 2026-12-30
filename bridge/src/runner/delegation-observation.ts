@@ -1,27 +1,18 @@
 import { TERMINAL_RUNNER_STATUSES, type AgentRunnerEvent, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import type { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
-import { matchesBoundOperation } from "./delegation-binding.js";
+import { matchesBoundOperation, type OperationBinding } from "./delegation-binding.js";
 import type { ControlPlaneOperation } from "./control-plane-contracts.js";
-import type { SubmittedOperationBinding, ConsumerSession } from "./delegation-session.js";
+import type { ConsumerSession } from "./delegation-session.js";
 import type {
   DelegationRunSelectionInput,
   EligibleDelegationRun,
   SubmittedDelegationRun
 } from "./delegation-consumer-types.js";
 
-export type TerminalTransition = "failed" | "canceled" | "timed_out";
+export type TerminalTransition = "completed" | "failed" | "interrupted" | "timed_out" | "unknown";
 
-export const TERMINAL_OPERATION_STATUSES = new Set<ControlPlaneOperation["status"]>([
-  "completed",
-  "failed",
-  "aborted",
-  "cancelled",
-  "canceled",
-  "interrupted",
-  "orphaned",
-  "unknown_after_app_server_exit"
-]);
+export { TERMINAL_OPERATION_STATUSES } from "./control-plane-contracts.js";
 
 export function buildSubmittedObservation(
   selected: EligibleDelegationRun,
@@ -49,11 +40,11 @@ export async function connectHealthyAdapter(adapter: CodexControlPlaneAdapter): 
 
 export async function readBoundOperation(
   adapter: CodexControlPlaneAdapter,
-  binding: SubmittedOperationBinding
+  binding: OperationBinding
 ): Promise<ControlPlaneOperation> {
   const operation = await adapter.getStatus(binding.operationId);
   if (!matchesBoundOperation(operation, binding)) {
-    throw controlPlaneOperationIdentityInvalid();
+    throw controlPlaneOperationIdentityInvalid("codex_get_operation_status");
   }
   return operation;
 }
@@ -81,15 +72,15 @@ export function controlPlaneStateSummary(operation: ControlPlaneOperation): stri
 export function controlPlaneCallFailed(category: "health" | "preflight", message: string): RepoReaderError {
   return new RepoReaderError("RUNNER_CONTROL_PLANE_CALL_FAILED", message, {
     retryable: true,
-    diagnostics: { category }
+    diagnostics: { category, tool: category === "health" ? "codex_health_summary" : "codex_preflight_project_run" }
   });
 }
 
-export function controlPlaneOperationIdentityInvalid(): RepoReaderError {
+export function controlPlaneOperationIdentityInvalid(tool?: "codex_submit_task" | "codex_get_operation_status"): RepoReaderError {
   return new RepoReaderError(
     "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
     "Codex control plane returned an operation identity that does not match its bound submission.",
-    { diagnostics: { category: "operation_identity" } }
+    { diagnostics: { category: "operation_identity", tool } }
   );
 }
 

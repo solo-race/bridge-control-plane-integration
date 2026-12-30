@@ -53,6 +53,16 @@ describe("audit redaction", () => {
     expect(JSON.stringify(event)).not.toContain("mcp-session-id");
   });
 
+  test("run correlation does not reintroduce secrets or extra records in the log", () => {
+    const event = createAuditEvent({
+      tool: "repo_agent_runs",
+      repo_id: "example\r\nsecond-line",
+      run_id: "2026-07-13T090000Z-sk-secret"
+    });
+    expect(event.repo_id).toBe("example second-line");
+    expect(event.run_id).toBe("2026-07-13T090000Z-[REDACTED_SECRET]");
+  });
+
   test("audit event created inside request telemetry redacts and caps MCP labels", async () => {
     const longToolName = `/Users/example/project/.env-${"x".repeat(200)}-OPENAI_API_KEY=sk-secret`;
     const event = await withRequestTelemetry(

@@ -1,16 +1,16 @@
-import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { CodexAppServerClient } from "../src/codex_app_server.js";
 import { ServerConfig } from "../src/config.js";
 import { McpStorage } from "../src/storage.js";
 import { fixture_executable, remove_fixture } from "./service_fixture.js";
+import { fixture_directory } from "./temp_fixture.js";
 
 let root: string, storage: McpStorage, config: ServerConfig, client: CodexAppServerClient;
 const overrides = { approval_policy: "never", sandbox_policy: { type: "workspaceWrite" }, model: "custom" };
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "codex app server ")));
+  root = fixture_directory("codex app server ");
   config = new ServerConfig({
     projects_root: root, state_db_path: join(root, "state.sqlite"), codex_home: join(root, ".codex"),
     codex_binary_path: fixture_executable(root, "codex_app_server"), approval_response_timeout_seconds: 2,

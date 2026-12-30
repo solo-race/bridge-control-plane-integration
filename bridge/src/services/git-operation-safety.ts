@@ -93,9 +93,9 @@ async function nearestGitRoot(root: string): Promise<string | undefined> {
   }
 }
 
-export async function assertUntrackedForDeletion(directory: string, repoPath: string, action: "cleanup" | "discard"): Promise<void> {
+export async function assertUntrackedForDeletion(approvedRoot: string, repoPath: string, action: "cleanup" | "discard"): Promise<void> {
   // Git checks lexical paths; rm follows parent directory aliases.
-  await checkParents(directory, repoPath, "existing");
+  const directory = await checkParents(approvedRoot, repoPath, "existing");
   let target = repoPath;
   if (process.platform === "win32") {
     // ls-files remains case-sensitive even with core.ignorecase=true. Use

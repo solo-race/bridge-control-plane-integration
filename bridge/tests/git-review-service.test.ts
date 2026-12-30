@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test, vi } from "vitest";
 import * as artifacts from "../src/delegation/safe-artifact.js";
-import { CleanupService } from "../src/services/cleanup-service.js";
 import { GitOperationsService } from "../src/services/git-operations-service.js";
 import { GitReviewService } from "../src/services/git-review-service.js";
 import { GitService } from "../src/services/git-service.js";
@@ -42,13 +41,11 @@ describe("GitReviewService", () => {
 
     expect(result.detail).toBe("compact");
     expect(result.clean).toBe(true);
-    expect(result.ship_readiness.validation).toEqual({ status: "missing" });
+    expect(result.validation).toEqual({ status: "missing" });
     expect(result.changed_paths).toEqual([]);
     expect(result.recommendation).toMatchObject({
-      ready_to_stage: false,
       recommended_stage_paths: [],
       suggested_commit_message: "No changes to commit",
-      risk_level: "low",
       warnings: ["NO_CHANGES"]
     });
     expect(result.recommendation).not.toHaveProperty("recovery_guidance");
@@ -60,12 +57,11 @@ describe("GitReviewService", () => {
     await writeFile(join(fixture.root, "docs", "a.md"), "A changed\n");
     const service = new GitReviewService(fixture.root);
 
-    const compact = await service.review({ repo_id: "fixture", detail: "compact" });
-    const full = await service.review({ repo_id: "fixture", detail: "full" });
+    const compact = await service.review({ repo_id: "fixture", mode: "commit_plan", detail: "compact" });
+    const full = await service.review({ repo_id: "fixture", mode: "commit_plan", detail: "full" });
 
     expect(compact.detail).toBe("compact");
     expect(Object.keys(compact.next_tool_payloads).sort()).toEqual([
-      "repo_write_recover",
       "repo_write_stage_commit"
     ]);
     expect(compact.next_tool_payloads.repo_write_stage_commit).toMatchObject({
@@ -73,21 +69,13 @@ describe("GitReviewService", () => {
       expected_head_sha: fixture.head,
       dry_run: false
     });
-    expect(compact.next_tool_payloads.repo_write_recover).toMatchObject({
-      restore_paths: ["docs/a.md"],
-      expected_head_sha: fixture.head,
-      dry_run: false
-    });
     expect(compact.next_tool_payloads.repo_write_stage_commit_actual).toBeUndefined();
     expect(compact.next_tool_payloads.repo_write_stage_dry_run).toBeUndefined();
-    expect(compact.next_tool_payloads.repo_git_restore_paths_actual).toBeUndefined();
 
     expect(full.detail).toBe("full");
     expect(full.next_tool_payloads.repo_write_stage_commit).toBeDefined();
-    expect(full.next_tool_payloads.repo_write_recover).toBeDefined();
     expect(full.next_tool_payloads.repo_write_stage_commit_actual).toBeDefined();
     expect(full.next_tool_payloads.repo_write_stage_dry_run).toBeDefined();
-    expect(full.next_tool_payloads.repo_git_restore_paths_actual).toBeDefined();
     expect(Buffer.byteLength(JSON.stringify(compact), "utf8")).toBeLessThan(
       Buffer.byteLength(JSON.stringify(full), "utf8") * 0.7
     );
@@ -98,11 +86,10 @@ describe("GitReviewService", () => {
     await writeFile(join(fixture.root, "docs", "a.md"), "A changed\n");
     await execFileAsync("git", ["add", "--", "docs/a.md"], { cwd: fixture.root });
 
-    const result = await new GitReviewService(fixture.root).review({ repo_id: "fixture", detail: "compact" });
+    const result = await new GitReviewService(fixture.root).review({ repo_id: "fixture", mode: "commit_plan", detail: "compact" });
 
     expect(Object.keys(result.next_tool_payloads).sort()).toEqual([
       "repo_write_commit",
-      "repo_write_recover"
     ]);
     expect(result.next_tool_payloads.repo_write_commit).toEqual({
       repo_id: "fixture",
@@ -118,7 +105,7 @@ describe("GitReviewService", () => {
     const fixture = await createGitFixture();
     await writeFile(join(fixture.root, "docs", "a.md"), "A changed\n");
 
-    const result = await new GitReviewService(fixture.root).review({ repo_id: "fixture", detail: "full" });
+    const result = await new GitReviewService(fixture.root).review({ repo_id: "fixture", mode: "commit_plan", detail: "full" });
 
     expect(result.clean).toBe(false);
     expect(result.head_sha).toBe(fixture.head);
@@ -131,18 +118,6 @@ describe("GitReviewService", () => {
       })
     ]);
     expect(result.recommendation.recommended_stage_paths).toEqual(["docs/a.md"]);
-    expect(result.next_tool_payloads.repo_git_restore_paths_dry_run).toEqual({
-      repo_id: "fixture",
-      paths: ["docs/a.md"],
-      expected_head_sha: fixture.head,
-      dry_run: true
-    });
-    expect(result.next_tool_payloads.repo_git_restore_paths_actual).toEqual({
-      repo_id: "fixture",
-      paths: ["docs/a.md"],
-      expected_head_sha: fixture.head,
-      dry_run: false
-    });
     expect(result.next_tool_payloads.repo_write_stage_dry_run).toEqual({
       repo_id: "fixture",
       paths: ["docs/a.md"],
@@ -170,19 +145,6 @@ describe("GitReviewService", () => {
       expected_head_sha: fixture.head,
       dry_run: false
     });
-    expect(result.next_tool_payloads.repo_write_recover_dry_run).toEqual({
-      repo_id: "fixture",
-      expected_head_sha: fixture.head,
-      restore_paths: ["docs/a.md"],
-      dry_run: true
-    });
-    expect(result.next_tool_payloads.repo_write_recover_actual).toEqual({
-      repo_id: "fixture",
-      expected_head_sha: fixture.head,
-      restore_paths: ["docs/a.md"],
-      dry_run: false
-    });
-    expect(result.next_tool_payloads.repo_write_recover_dry_run).not.toHaveProperty("unstage_paths");
     expectNoGeneratedReasons(result.next_tool_payloads);
 
     const operations = new GitOperationsService(fixture.root, createFullOperationsPolicy());
@@ -195,14 +157,6 @@ describe("GitReviewService", () => {
       staged_paths: ["docs/a.md"],
       committed_paths: ["docs/a.md"]
     });
-    await expect(operations.restorePaths(result.next_tool_payloads.repo_git_restore_paths_dry_run!)).resolves.toMatchObject({
-      dry_run: true,
-      restored_paths: ["docs/a.md"]
-    });
-    await expect(operations.recover(result.next_tool_payloads.repo_write_recover_dry_run!)).resolves.toMatchObject({
-      dry_run: true,
-      restored_paths: ["docs/a.md"]
-    });
   });
 
   test("staged files produce commit dry-run payload with expected_staged_paths", async () => {
@@ -212,45 +166,10 @@ describe("GitReviewService", () => {
 
     const result = await new GitReviewService(fixture.root).review({ repo_id: "fixture", mode: "commit_plan", detail: "full" });
 
-    expect(result.recommendation.ready_to_stage).toBe(false);
     expect(result.recommendation.recommended_stage_paths).toEqual([]);
     expect(result.next_tool_payloads.repo_write_stage_dry_run).toBeUndefined();
     expect(result.next_tool_payloads.repo_write_stage_commit_dry_run).toBeUndefined();
     expect(result.next_tool_payloads.repo_write_stage_commit_actual).toBeUndefined();
-    expect(result.next_tool_payloads.repo_git_restore_paths_dry_run).toBeUndefined();
-    expect(result.next_tool_payloads.repo_git_restore_paths_actual).toBeUndefined();
-    expect(result.next_tool_payloads.repo_write_recover_dry_run).toEqual({
-      repo_id: "fixture",
-      expected_head_sha: fixture.head,
-      unstage_paths: ["docs/a.md"],
-      restore_paths: ["docs/a.md"],
-      dry_run: true
-    });
-    expect(result.next_tool_payloads.repo_write_recover_actual).toEqual({
-      repo_id: "fixture",
-      expected_head_sha: fixture.head,
-      unstage_paths: ["docs/a.md"],
-      restore_paths: ["docs/a.md"],
-      dry_run: false
-    });
-    expect(result.recommendation.warnings).toContain("STAGED_RECOVERY_REQUIRES_UNSTAGE_FIRST");
-    expect(result.recommendation.recovery_guidance).toEqual([
-      "Staged paths cannot be restored directly with repo_git_restore_paths because restore is worktree-only.",
-      "For bad staged changes, use repo_write_recover with the review-provided unstage_paths and restore_paths, or use repo_write_unstage first when granular control is needed.",
-      "If the staged diff is good, call repo_write_commit with the review-provided repo_write_commit_dry_run payload; it sets dry_run=true."
-    ]);
-    expect(result.next_tool_payloads.repo_write_unstage_dry_run).toEqual({
-      repo_id: "fixture",
-      paths: ["docs/a.md"],
-      expected_head_sha: fixture.head,
-      dry_run: true
-    });
-    expect(result.next_tool_payloads.repo_write_unstage_actual).toEqual({
-      repo_id: "fixture",
-      paths: ["docs/a.md"],
-      expected_head_sha: fixture.head,
-      dry_run: false
-    });
     expect(result.next_tool_payloads.repo_write_commit_dry_run).toEqual({
       repo_id: "fixture",
       message: "Update docs",
@@ -306,26 +225,8 @@ describe("GitReviewService", () => {
     const result = await new GitReviewService(fixture.root).review({ repo_id: "fixture", mode: "commit_plan", detail: "full" });
 
     expect(result.next_tool_payloads.repo_write_stage_dry_run?.paths).toEqual(["docs/b.md"]);
-    expect(result.next_tool_payloads.repo_git_restore_paths_dry_run?.paths).toEqual(["docs/b.md"]);
-    expect(result.next_tool_payloads.repo_write_unstage_dry_run?.paths).toEqual(["docs/a.md"]);
-    expect(result.next_tool_payloads.repo_write_recover_dry_run).toMatchObject({
-      repo_id: "fixture",
-      expected_head_sha: fixture.head,
-      unstage_paths: ["docs/a.md"],
-      restore_paths: ["docs/a.md", "docs/b.md"],
-      dry_run: true
-    });
-    expect(result.next_tool_payloads.repo_write_recover_actual).toMatchObject({
-      repo_id: "fixture",
-      expected_head_sha: fixture.head,
-      unstage_paths: ["docs/a.md"],
-      restore_paths: ["docs/a.md", "docs/b.md"],
-      dry_run: false
-    });
     expect(result.next_tool_payloads.repo_write_stage_commit_dry_run).toBeUndefined();
     expect(result.next_tool_payloads.repo_write_stage_commit_actual).toBeUndefined();
-    expect(result.recommendation.warnings).toContain("STAGED_RECOVERY_REQUIRES_UNSTAGE_FIRST");
-    expect(result.recommendation.recovery_guidance?.join(" ")).toContain("repo_write_recover");
     expect(result.next_tool_payloads.repo_write_commit_dry_run?.expected_staged_paths).toEqual([
       "docs/a.md",
       "docs/b.md"
@@ -357,7 +258,7 @@ describe("GitReviewService", () => {
     const fixture = await createGitFixture();
     await writeFile(join(fixture.root, "docs", "new.md"), "New\n");
 
-    const result = await new GitReviewService(fixture.root).review({ repo_id: "fixture", detail: "full" });
+    const result = await new GitReviewService(fixture.root).review({ repo_id: "fixture", mode: "commit_plan", detail: "full" });
 
     expect(result.changed_paths).toEqual([
       expect.objectContaining({
@@ -415,6 +316,7 @@ describe("GitReviewService", () => {
 
     const result = await new GitReviewService(fixture.root).review({
       repo_id: "fixture",
+      mode: "commit_plan",
       detail: "full",
       paths: ["docs/a.md"]
     });
@@ -434,7 +336,6 @@ describe("GitReviewService", () => {
     expect(result.next_tool_payloads.repo_write_stage_commit_actual?.paths).toEqual(["docs/a.md"]);
     expect(result.next_tool_payloads.repo_write_stage_dry_run?.paths).toEqual(["docs/a.md"]);
     expect(result.next_tool_payloads.repo_write_commit_dry_run?.expected_staged_paths).toEqual(["docs/a.md"]);
-    expect(result.next_tool_payloads.repo_write_recover_dry_run?.restore_paths).toEqual(["docs/a.md"]);
   });
 
   test("paths scopes diff loading before unrelated diff truncation can hide the target", async () => {
@@ -448,6 +349,7 @@ describe("GitReviewService", () => {
 
     const result = await new GitReviewService(fixture.root).review({
       repo_id: "fixture",
+      mode: "commit_plan",
       detail: "full",
       paths: ["docs/b.md"]
     });
@@ -495,139 +397,38 @@ describe("GitReviewService", () => {
     expect(result.next_tool_payloads.repo_write_stage_commit_dry_run).toBeUndefined();
   });
 
-  test("cleanup-eligible untracked generated files produce cleanup payloads", async () => {
-    const fixture = await createGitFixture();
-    await mkdir(join(fixture.root, "coverage"), { recursive: true });
-    await writeFile(join(fixture.root, "coverage", "report.txt"), "coverage\n");
-
-    const result = await new GitReviewService(fixture.root, createCleanupPolicy()).review({ repo_id: "fixture", detail: "full" });
-
-    expect(result.changed_paths).toEqual([
-      expect.objectContaining({
-        path: "coverage/report.txt",
-        status: "untracked",
-        staged: false,
-        unstaged: true
-      })
-    ]);
-    expect(result.recommendation.recommended_stage_paths).toEqual([]);
-    expect(result.recommendation.excluded_paths).toEqual([
-      { path: "coverage/report.txt", reason: "GENERATED_PATH_EXCLUDED" }
-    ]);
-    expect(result.next_tool_payloads.repo_cleanup_paths_dry_run).toEqual({
-      repo_id: "fixture",
-      paths: ["coverage/report.txt"],
-      dry_run: true
+  test("untracked paths, staged files and run artifacts never prompt automatic recovery", async () => {
+    const { root } = await createGitFixture();
+    await writeFile(join(root, "docs/a.md"), "staged");
+    await git(root, ["add", "--", "docs/a.md"]);
+    await writeFile(join(root, "new.md"), "untracked");
+    const dir = join(root, ".chatgpt/codex-runs/history");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "RESULT.json"), "{}");
+    const review = new GitReviewService(root);
+    expect((await review.review({ repo_id: "fixture" })).next_tool_payloads).toEqual({});
+    const plan = await review.review({ repo_id: "fixture", mode: "commit_plan", detail: "full" });
+    expect(plan.recommendation.excluded_paths).toContainEqual({
+      path: ".chatgpt/codex-runs/history/RESULT.json", reason: "LOCAL_CODEX_ARTIFACT_EXCLUDED"
     });
-    expect(result.next_tool_payloads.repo_cleanup_paths_actual).toEqual({
-      repo_id: "fixture",
-      paths: ["coverage/report.txt"],
-      dry_run: false
-    });
-    expect(result.next_tool_payloads.repo_write_recover_dry_run).toEqual({
-      repo_id: "fixture",
-      expected_head_sha: fixture.head,
-      cleanup_paths: ["coverage/report.txt"],
-      dry_run: true
-    });
-    expect(result.next_tool_payloads.repo_write_recover_actual).toEqual({
-      repo_id: "fixture",
-      expected_head_sha: fixture.head,
-      cleanup_paths: ["coverage/report.txt"],
-      dry_run: false
-    });
-    expect(result.recommendation).not.toHaveProperty("recovery_guidance");
-    expectNoGeneratedReasons(result.next_tool_payloads);
-
-    const cleanup = new CleanupService(fixture.root, createCleanupPolicy());
-    await expect(cleanup.cleanup(result.next_tool_payloads.repo_cleanup_paths_dry_run!)).resolves.toMatchObject({
-      dry_run: true,
-      deleted: [{ path: "coverage/report.txt", type: "file" }]
-    });
-    const operations = new GitOperationsService(fixture.root, createCleanupPolicy());
-    await expect(operations.recover(result.next_tool_payloads.repo_write_recover_dry_run!)).resolves.toMatchObject({
-      dry_run: true,
-      deleted: [{ path: "coverage/report.txt", type: "file" }]
-    });
+    expect(JSON.stringify(plan)).not.toMatch(/repo_(write_recover|git_restore|write_unstage|cleanup)|recovery_guidance|risk_level|delegation_gate/);
   });
 
-  test("untracked Codex run artifacts produce cleanup payloads and are excluded from staging", async () => {
-    const fixture = await createGitFixture();
-    const resultPath = ".chatgpt/codex-runs/2026-06-04T081500Z-fix-login-expiry/RESULT.md";
-    await mkdir(join(fixture.root, ".chatgpt", "codex-runs", "2026-06-04T081500Z-fix-login-expiry"), { recursive: true });
-    await writeFile(join(fixture.root, resultPath), "# CODEX_RESULT\nstatus: completed\nsummary: local only\n");
-
-    const result = await new GitReviewService(fixture.root, createCleanupPolicy()).review({ repo_id: "fixture", detail: "full" });
-
-    expect(result.recommendation.excluded_paths).toContainEqual({
-      path: resultPath,
-      reason: "LOCAL_CODEX_ARTIFACT_EXCLUDED"
-    });
-    expect(result.recommendation.recommended_stage_paths).not.toContain(resultPath);
-    expect(result.next_tool_payloads.repo_cleanup_paths_dry_run).toEqual({
-      repo_id: "fixture",
-      paths: [resultPath],
-      dry_run: true
-    });
-    expect(result.next_tool_payloads.repo_write_recover_dry_run).toMatchObject({
-      repo_id: "fixture",
-      expected_head_sha: fixture.head,
-      cleanup_paths: [resultPath],
-      dry_run: true
-    });
-  });
-
-  test("untracked non-cleanup-eligible files produce reviewed discard recovery payloads", async () => {
-    const fixture = await createGitFixture();
-    await writeFile(join(fixture.root, "docs", "new.md"), "New\n");
-
-    const result = await new GitReviewService(fixture.root, createCleanupPolicy()).review({ repo_id: "fixture", detail: "full" });
-
-    expect(result.next_tool_payloads.repo_cleanup_paths_dry_run).toBeUndefined();
-    expect(result.next_tool_payloads.repo_cleanup_paths_actual).toBeUndefined();
-    expect(result.next_tool_payloads.repo_write_recover_dry_run).toMatchObject({
-      repo_id: "fixture",
-      expected_head_sha: fixture.head,
-      discard_paths: ["docs/new.md"],
-      dry_run: true
-    });
-    expect(result.next_tool_payloads.repo_write_recover_actual).toMatchObject({
-      repo_id: "fixture",
-      expected_head_sha: fixture.head,
-      discard_paths: ["docs/new.md"],
-      dry_run: false
-    });
-    expect(result.next_tool_payloads.repo_write_stage_commit_dry_run?.paths).toEqual(["docs/new.md"]);
-    expect(result.recommendation.warnings).toContain("UNTRACKED_PATHS_REVIEWED_FOR_STAGING");
-
-    const operations = new GitOperationsService(fixture.root, createFullOperationsPolicy());
-    await expect(operations.recover(result.next_tool_payloads.repo_write_recover_dry_run!)).resolves.toMatchObject({
-      dry_run: true,
-      discarded: [{ path: "docs/new.md", type: "file" }]
-    });
-  });
-
-  test("deleted tracked worktree path produces recover restore payload but no stage commit payload", async () => {
+  test("deleted tracked worktree path has no stage commit payload", async () => {
     const fixture = await createGitFixture();
     await git(fixture.root, ["rm", "--", "docs/a.md"]);
     await git(fixture.root, ["restore", "--staged", "--", "docs/a.md"]);
 
-    const result = await new GitReviewService(fixture.root).review({ repo_id: "fixture", detail: "full" });
+    const result = await new GitReviewService(fixture.root).review({ repo_id: "fixture", mode: "commit_plan", detail: "full" });
 
     expect(result.recommendation.recommended_stage_paths).toEqual([]);
     expect(result.recommendation.excluded_paths).toEqual([
       { path: "docs/a.md", reason: "DELETED_PATH_REQUIRES_EXPLICIT_REVIEW" }
     ]);
     expect(result.next_tool_payloads.repo_write_stage_commit_dry_run).toBeUndefined();
-    expect(result.next_tool_payloads.repo_write_recover_dry_run).toMatchObject({
-      repo_id: "fixture",
-      expected_head_sha: fixture.head,
-      restore_paths: ["docs/a.md"],
-      dry_run: true
-    });
   });
 
-  test("truncated diff summary propagates warning and elevated risk", async () => {
+  test("truncated diff summary propagates warning", async () => {
     const fixture = await createGitFixture();
     await writeFile(join(fixture.root, "docs", "a.md"), "A changed\n");
     await writeFile(join(fixture.root, "docs", "b.md"), "B changed\n");
@@ -639,7 +440,6 @@ describe("GitReviewService", () => {
       truncated: true
     });
     expect(result.diff_summary.files).toHaveLength(1);
-    expect(result.recommendation.risk_level).toBe("medium");
     expect(result.recommendation.warnings).toContain("DIFF_SUMMARY_TRUNCATED");
   });
 
@@ -666,7 +466,7 @@ describe("GitReviewService", () => {
     expect(await new GitService(fixture.root).worktreeFingerprint()).toMatch(/^[a-f0-9]{64}$/);
   });
 
-  test("ship readiness rejects malformed or unsafe validation evidence instead of reporting it missing", async () => {
+  test("validation evidence rejects malformed or unsafe validation evidence instead of reporting it missing", async () => {
     const { root } = await createGitFixture();
     const path = ".chatgpt/validation/latest.json";
     const service = new GitReviewService(root);
@@ -681,7 +481,7 @@ describe("GitReviewService", () => {
     await expect(new GitReviewService(other.root).review({ repo_id: "fixture" })).rejects.toMatchObject(invalid);
   });
 
-  test("ship readiness propagates unexpected reader failures", async () => {
+  test("validation evidence propagates unexpected reader failures", async () => {
     const { root } = await createGitFixture();
     const bug = new TypeError("unexpected reader failure");
     const reader = vi.spyOn(artifacts, "readSafeRunArtifact").mockRejectedValueOnce(bug);
@@ -692,7 +492,7 @@ describe("GitReviewService", () => {
     }
   });
 
-  test("ship readiness cannot reuse successful validation for another repository or an unavailable HEAD", async () => {
+  test("validation evidence cannot reuse successful validation for another repository or an unavailable HEAD", async () => {
     const { root, head } = await createGitFixture();
     await mkdir(join(root, ".chatgpt", "validation"), { recursive: true });
     for (const binding of [{ repo_id: "other", head_sha: head }, { repo_id: "fixture" }]) {
@@ -706,11 +506,11 @@ describe("GitReviewService", () => {
         ...binding
       }));
       const result = await new GitReviewService(root).review({ repo_id: "fixture" });
-      expect(result.ship_readiness.validation.status).toBe("stale");
+      expect(result.validation.status).toBe("stale");
     }
   });
 
-  test("ship readiness includes stale validation evidence when latest validation head differs", async () => {
+  test("validation evidence includes stale validation evidence when latest validation head differs", async () => {
     const fixture = await createGitFixture();
     await mkdir(join(fixture.root, ".chatgpt", "validation"), { recursive: true });
     await writeFile(join(fixture.root, ".chatgpt", "validation", "latest.json"), JSON.stringify({
@@ -727,7 +527,7 @@ describe("GitReviewService", () => {
 
     const result = await new GitReviewService(fixture.root).review({ repo_id: "fixture" });
 
-    expect(result.ship_readiness.validation).toMatchObject({
+    expect(result.validation).toMatchObject({
       status: "stale",
       validation_id: "validation-old",
       validation_status: "passed",
@@ -736,7 +536,7 @@ describe("GitReviewService", () => {
     expect(result.recommendation.warnings).toContain("VALIDATION_STALE");
   });
 
-  test("ship readiness marks same-head validation stale after unvalidated dirty changes", async () => {
+  test("validation evidence marks same-head validation stale after unvalidated dirty changes", async () => {
     const fixture = await createGitFixture();
     await mkdir(join(fixture.root, ".chatgpt", "validation"), { recursive: true });
     await writeFile(join(fixture.root, ".chatgpt", "validation", "latest.json"), JSON.stringify({
@@ -753,7 +553,7 @@ describe("GitReviewService", () => {
 
     const result = await new GitReviewService(fixture.root).review({ repo_id: "fixture" });
 
-    expect(result.ship_readiness.validation).toMatchObject({
+    expect(result.validation).toMatchObject({
       status: "stale",
       validation_id: "validation-clean-head",
       validation_status: "passed",
@@ -762,7 +562,7 @@ describe("GitReviewService", () => {
     expect(result.recommendation.warnings).toContain("VALIDATION_STALE");
   });
 
-  test("ship readiness marks untracked content edits stale after validation", async () => {
+  test("validation evidence marks untracked content edits stale after validation", async () => {
     const fixture = await createGitFixture();
     await writeFile(join(fixture.root, "docs", "new.md"), "validated content\n");
     const worktreeFingerprint = await new GitService(fixture.root).worktreeFingerprint();
@@ -782,7 +582,7 @@ describe("GitReviewService", () => {
 
     const result = await new GitReviewService(fixture.root).review({ repo_id: "fixture" });
 
-    expect(result.ship_readiness.validation).toMatchObject({
+    expect(result.validation).toMatchObject({
       status: "stale",
       validation_id: "validation-untracked-content",
       validation_status: "passed",
@@ -791,7 +591,7 @@ describe("GitReviewService", () => {
     expect(result.recommendation.warnings).toContain("VALIDATION_STALE");
   });
 
-  test("ship readiness surfaces focused validation metadata from latest evidence", async () => {
+  test("validation evidence surfaces focused validation metadata from latest evidence", async () => {
     const fixture = await createGitFixture();
     await mkdir(join(fixture.root, ".chatgpt", "validation"), { recursive: true });
     await writeFile(join(fixture.root, ".chatgpt", "validation", "latest.json"), JSON.stringify({
@@ -810,7 +610,7 @@ describe("GitReviewService", () => {
 
     const result = await new GitReviewService(fixture.root).review({ repo_id: "fixture" });
 
-    expect(result.ship_readiness.validation).toMatchObject({
+    expect(result.validation).toMatchObject({
       status: "passed",
       validation_id: "validation-focused",
       focused: true,
@@ -824,13 +624,6 @@ function expectNoGeneratedReasons(payloads: Record<string, unknown>): void {
   for (const [name, payload] of Object.entries(payloads)) {
     expect(payload, name).not.toHaveProperty("reason");
   }
-}
-
-function createCleanupPolicy(): OperationsPolicy {
-  return new OperationsPolicy({
-    enabled: true,
-    cleanup_enabled: true
-  });
 }
 
 function createFullOperationsPolicy(): OperationsPolicy {

@@ -3,10 +3,12 @@ import type { CodexSteerReceipt } from "../contracts/codex-steer.contract.js";
 import { CancelIntentStore } from "../delegation/cancel-intent-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationRunStore, runPaths } from "../delegation/run-store.js";
+import { serviceEvent } from "../runtime/telemetry.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import type { RootRegistry } from "../services/root-registry.js";
 import { hasSecretValue } from "../policies/secret-patterns.js";
 import { WritePolicy } from "../services/write-policy.js";
+import { assertDelegationAuthorization } from "../services/codex-task-policy.js";
 import { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
 import { readSteeringRuntime, STEERING_WRITE_FAILED } from "./steering-runtime.js";
 import { matchesPlaneCwd } from "./control-plane-cwd.js";
@@ -68,8 +70,9 @@ export async function steerCodexRun(
   if (!matchesSubmissionMode(run, state)) {
     throw rejected(`Control Plane operation binding does not match the selected ${backend} run.`);
   }
+  await assertDelegationAuthorization(repo.root, run.manifest, repo.writes);
 
-  // Older runs and same-environment deployments need no private binding.
+  // Same-environment deployments need no private binding.
   const routing = await readSteeringRuntime(registry, repoId, state.operation_id);
   if (!routing && status.warnings.includes(STEERING_WRITE_FAILED)) {
     throw rejected("The runner could not save its Plane steering binding. No steer was sent.");
@@ -109,7 +112,18 @@ export async function steerCodexRun(
     if (!threadId || !turnId || !active) {
       throw rejected(`The bound ${backend} turn has not started or is no longer active.`);
     }
-    return await adapter.steerTurn({ ...operation, projectId: state.project_id, threadId, turnId }, message);
+    const target = { repo_id: repoId, run_id: runId, operation_id: state.operation_id, runner: requestedRunner };
+    serviceEvent("steer_send", target);
+    try {
+      const receipt = await adapter.steerTurn({ ...operation, projectId: state.project_id, threadId, turnId }, message);
+      serviceEvent("steer_receipt", {
+        ...target, steer_operation_id: receipt.operationId, delivery: receipt.delivery, status: receipt.status
+      });
+      return receipt;
+    } catch (error) {
+      serviceEvent("steer_failed", target, error);
+      throw error;
+    }
   } finally {
     await adapter.close();
   }

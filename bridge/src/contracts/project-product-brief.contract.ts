@@ -3,11 +3,9 @@ import {
   ProductCanonicalDocumentPathSchema,
   ProductContractDiagnosticSchema,
   ProductDescriptorSchema,
-  ProductGovernanceSchema,
   ProductJobSchema,
   ProductUserSchema
 } from "./product-contract.contract.js";
-import { DelegationCheckpointSchema } from "./delegation-drift.contract.js";
 
 const ProjectProductBoundarySchema = z.object({
   must_reduce: z.array(z.string().min(1).max(500)).max(50),
@@ -33,9 +31,8 @@ const ProductContractSetupGuidanceSchema = z.discriminatedUnion("action", [
       "must_reduce",
       "must_not_become",
       "experience_principles",
-      "canonical_docs",
-      "governance"
-    ])).length(8)
+      "canonical_docs"
+    ])).length(7)
   }).strict(),
   z.object({
     action: z.literal("repair_product_contract"),
@@ -50,9 +47,6 @@ const ProjectProductBriefConfiguredSchema = z.object({
   source_path: ProductCanonicalDocumentPathSchema,
   contract_sha256: z.string().regex(/^[a-f0-9]{64}$/),
   product: ProductDescriptorSchema,
-  governance: ProductGovernanceSchema,
-  delegation_checkpoint: DelegationCheckpointSchema
-    .describe("Compact repository-wide Delegation v3 checkpoint state derived from validated historical root runs and product reviews; never an implementation priority."),
   primary_users: z.array(ProductUserSchema).min(1).max(20),
   jobs_to_be_done: z.array(ProductJobSchema).min(1).max(50),
   product_boundaries: ProjectProductBoundarySchema,

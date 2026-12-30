@@ -10,7 +10,6 @@ import { GitService, isGitEvidenceError } from "./git-service.js";
 import { IgnoreEngine } from "./ignore-engine.js";
 import type { PathSandbox } from "./path-sandbox.js";
 import { ProductContractService } from "./product-contract-service.js";
-import { DelegationDriftService } from "./delegation-drift-service.js";
 import { projectProductBrief } from "./project-product-brief.js";
 import { RepoTreeService } from "./repo-tree-service.js";
 import type { RepoConfig } from "./root-registry.js";
@@ -68,9 +67,7 @@ export class ProjectBriefService {
     const include = new Set(options.include ?? DEFAULT_INCLUDE);
     const warnings: string[] = [];
     const productContext = await new ProductContractService(this.sandbox).load();
-    const delegationDrift = await new DelegationDriftService(this.repo.root, this.sandbox).analyze(this.repo.repo_id, { productContext });
-    const productBrief = projectProductBrief(productContext, delegationDrift.checkpoint);
-    if (delegationDrift.checkpoint.status === "due") warnings.push("DELEGATION_PRODUCT_CHECKPOINT_DUE");
+    const productBrief = projectProductBrief(productContext);
     const tree = await new RepoTreeService(this.sandbox).tree({
       include_files: true,
       max_depth: 4,

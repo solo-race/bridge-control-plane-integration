@@ -5,14 +5,16 @@ import { DelegationAttemptStore as AgentRunnerAttemptStore } from "../src/delega
 import { DelegationInteractionStore as AgentRunnerInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationRunStore as AgentRunnerRunStore } from "../src/delegation/run-store.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
+import { DelegationFailureStore } from "../src/delegation/failure-store.js";
 import { DelegationSupervisorStore as AgentRunnerSupervisorStore, type SupervisorPublishInput } from "../src/delegation/supervisor-store.js";
 import { AgentRunsInputSchema, AgentRunsResultSchema } from "../src/contracts/agent-runs.contract.js";
 import { RepoReaderError } from "../src/runtime/errors.js";
 import { AgentReplyService } from "../src/services/agent-reply-service.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
+import { CodexResultService } from "../src/services/codex-result-service.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
-import { runnerStatusBinding, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerStatusBinding, writeHistoricalV3Run, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const RUN_A = "2026-07-13T090000Z-manual-task";
 const RUN_B = "2026-07-13T100000Z-queued-task";
@@ -37,6 +39,63 @@ function supervisorInput(lastClaimedRunId: string | null = null): SupervisorPubl
 }
 
 describe("AgentRunsService", () => {
+  test("lists the same last failure as detail and wakes both waits on a failure-only change", async () => {
+    const { root } = await createRepoFixture();
+    await writeQueuedV3Run(root, RUN_B, { runner: "codex_app_server" });
+    const input = { repo_id: "fixture", run_id: RUN_B };
+    const runs = new AgentRunsService(root, new PathSandbox(root), {
+      sleep: async () => { throw new Error("Missed the failure revision"); }
+    });
+    const before = await runs.read({ repo_id: "fixture" });
+    expect(before.runs?.[0]?.last_failure).toBeNull();
+    const failure = {
+      tool: "codex_get_operation_status", category: "upstream_error", upstream_code: "CODEX_BUSY",
+      occurred_at: "2026-07-13T10:00:00.000Z", retry_count: 0
+    } as const;
+    const store = new DelegationFailureStore(root);
+    await store.write({ ...input, provider: "codex_app_server", last_failure: failure });
+    const detail = await runs.read({ ...input, wait_after_revision: 0 });
+    expect(AgentRunsResultSchema.parse(detail).run?.last_failure).toEqual(failure);
+    const list = await runs.read({ repo_id: "fixture", wait_after_revision: before.revision });
+    expect(AgentRunsResultSchema.parse(list).runs?.[0]?.last_failure).toEqual(failure);
+    expect(list.revision).not.toBe(before.revision);
+
+    const retry = { ...failure, retry_count: 1, occurred_at: "2026-07-13T10:00:02.000Z" };
+    await store.write({ ...input, provider: "codex_app_server", last_failure: retry });
+    const changed = await runs.read({ ...input, wait_after_revision: detail.revision });
+    expect(changed.run?.last_failure).toEqual(retry);
+    expect(changed.revision).toBeGreaterThan(detail.revision!);
+  });
+
+  test("rejects mismatched, malformed or secret-bearing failure artifacts without hiding the run", async () => {
+    const { root } = await createRepoFixture();
+    await writeQueuedV3Run(root, RUN_B, {
+      runner: "pi_rpc"
+    });
+    const input = { repo_id: "fixture", run_id: RUN_B };
+    const path = join(root, ".chatgpt/codex-runs", RUN_B, "runner.failure.json");
+    const failure = {
+      tool: "codex_submit_task", category: "upstream_error", upstream_code: "CODEX_BUSY",
+      occurred_at: "2026-07-13T10:00:00.000Z", retry_count: 0
+    };
+    const record = { ...input, provider: "pi_rpc", revision: 1, schema_version: 1, last_failure: failure };
+    const secret = "AKIA" + "Z".repeat(16);
+    for (const override of [
+      { run_id: RUN_C }, { repo_id: "another" }, { provider: "codex_app_server" },
+      { last_failure: { ...failure, upstream_code: secret } },
+      { last_failure: { ...failure, tool: "/private/path" } },
+      { last_failure: { ...failure, category: "/private/path" } },
+      { last_failure: { ...failure, message: "/private/path" } }
+    ]) {
+      await writeFile(path, JSON.stringify({ ...record, ...override }));
+      const result = await service(root).read(input);
+      expect(result.run?.last_failure).toBeNull();
+      expect(result.warnings).toContain("AGENT_RUN_FAILURE_INVALID");
+      expect(JSON.stringify(result)).not.toContain(secret);
+      expect(JSON.stringify(result)).not.toContain("/private/path");
+    }
+  });
+
   test("does not present an old running artifact as live without a Plane binding", async () => {
     const { root } = await createRepoFixture();
     await writeQueuedV3Run(root, RUN_B, { runner: "codex_app_server" });
@@ -49,6 +108,32 @@ describe("AgentRunsService", () => {
     expect((await service(root).read({ repo_id: "fixture", run_id: RUN_B })).run).toMatchObject({
       effective_status: "running", control_plane: { activity: "outcome_unknown" }
     });
+  });
+
+  test("a contradictory or untrusted completion is neither success nor an unclaimed task", async () => {
+    const { root } = await createRepoFixture();
+    await writeQueuedV3Run(root, RUN_B);
+    const store = new AgentRunnerRunStore(root);
+    const input = { repo_id: "fixture", run_id: RUN_B };
+    const review = new CodexResultService(root);
+    expect((await review.review(input)).status).toBe("queued");
+    for (const [operation_status, trusted_terminal] of [["completed", false], ["failed", true], ["running", true]] as const) {
+      await store.writeStatus({
+        ...input, runner: "codex_app_server", status: "completed",
+        ...runnerStatusBinding(RUN_B, 3), result_found: false,
+        execution: {
+          operation_status, trusted_terminal, outcome: "completed",
+          process_exit_code: 0, session_result: null, evidence: null, tests: "passed",
+          report: "success", report_truncated: false, git_diff: null, artifacts: []
+        }
+      });
+      expect((await service(root).read(input)).run).toMatchObject({
+        effective_status: "unknown", warnings: ["AGENT_RUN_STATUS_INVALID"]
+      });
+      expect(await review.review(input)).toMatchObject({
+        status: "unknown", execution: null, warnings: ["AGENT_RUN_STATUS_INVALID"]
+      });
+    }
   });
 
   test("reports the assigned Codex thread name without exposing private thread ids", async () => {
@@ -65,6 +150,15 @@ describe("AgentRunsService", () => {
     expect(queued.run?.thread_name).toBeUndefined();
     expect(queued.run?.control_plane_status).toBe("queued");
     await state.update("fixture", RUN_B, { last_external_status: "completed" });
+    await new AgentRunnerRunStore(fixture.root).writeStatus({
+      repo_id: "fixture", run_id: RUN_B, runner: "codex_app_server", status: "completed",
+      ...runnerStatusBinding(RUN_B, 3), result_found: false,
+      execution: {
+        operation_status: "completed", trusted_terminal: true, outcome: "completed",
+        process_exit_code: null, session_result: null, evidence: null, tests: "not_observed",
+        report: null, report_truncated: false, git_diff: null, artifacts: []
+      }
+    });
     await writeQueuedV3Run(fixture.root, RUN_C, {
       runner: "codex_app_server", resume_from_run_id: RUN_B
     });
@@ -84,9 +178,9 @@ describe("AgentRunsService", () => {
     expect(JSON.stringify(detail)).not.toContain("private-resume-thread");
   });
 
-  test("returns upstream completion independently of local verification and the thread name", async () => {
+  test("retains a historical status without rejudging it from later observations", async () => {
     const fixture = await createRepoFixture();
-    await writeQueuedV3Run(fixture.root, RUN_B, { runner: "codex_app_server" });
+    await writeHistoricalV3Run(fixture.root, RUN_B, "codex_app_server");
     await new AgentRunnerRunStore(fixture.root).writeStatus({
       repo_id: "fixture",
       run_id: RUN_B,
@@ -134,30 +228,6 @@ describe("AgentRunsService", () => {
       repo_id: "fixture",
       mode: "list",
       runs: [],
-      drift_summary: {
-        status: "no_history",
-        observed_v3_run_count: 0,
-        root_run_count: 0,
-        product_root_run_count: 0,
-        technical_root_run_count: 0,
-        child_run_count: 0,
-        corrective_child_count: 0,
-        scope_amendment_child_count: 0,
-        scope_extension_run_count: 0,
-        failed_product_review_count: 0,
-        maximum_corrective_children_per_root: 0,
-        prompt_bytes: { sample_count: 0, trend: "insufficient_data" },
-        starting_point_count: { sample_count: 0, trend: "insufficient_data" },
-        authorization_pattern_count: { sample_count: 0, trend: "insufficient_data" },
-        repeated_areas: [],
-        checkpoint: {
-          status: "unavailable",
-          governance_mode: "unavailable",
-          root_runs_since_last_product_checkpoint: 0
-        },
-        signals: [],
-        warnings: []
-      },
       matched_count: 0,
       returned_count: 0,
       truncated: false,

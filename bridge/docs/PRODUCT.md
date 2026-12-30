@@ -73,9 +73,9 @@ process is a separate local component that hands approved queued work to the
 Codex control plane; it does not move agent process ownership into the
 public MCP server.
 
-External-agent claims are treated as evidence rather than proof. The normal
-review, validation, and local-commit gates still apply to the real repository
-state.
+Execution, tests and Git evidence are reported separately. The reviewer
+decides whether the work meets the request. A commit or recovery uses its own
+policy, HEAD and path checks.
 
 ## Compatibility
 
@@ -84,8 +84,7 @@ artifact formats are versioned compatibility contracts. Breaking changes
 should have a documented reason, migration path, and release note.
 
 Some public names retain terms such as `codex` or `ship` for compatibility.
-Ship review checks local readiness. Ship mode also enables Git remote actions;
-neither automatically publishes or deploys. See [Terms and compatibility names](GLOSSARY.md).
+Ship mode enables explicit Git remote actions; it never publishes automatically. See [Terms and compatibility names](GLOSSARY.md).
 
 ## Related Guides
 

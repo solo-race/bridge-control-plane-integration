@@ -1,8 +1,8 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import {
   AgentRunnerEventSchema,
   AgentRunnerLockSchema,
@@ -13,10 +13,14 @@ import {
 } from "../src/delegation/artifact-contracts.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
+import { DelegationFailureStore } from "../src/delegation/failure-store.js";
+import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
+import { CodexControlPlaneAdapter } from "../src/runner/codex-control-plane-adapter.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { RepoReaderError } from "../src/runtime/errors.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { RootRegistry } from "../src/services/root-registry.js";
-import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const fixturePath = fileURLToPath(new URL("./fixtures/fake-control-plane-server.mjs", import.meta.url));
 const consumers: DelegationConsumer[] = [];
@@ -28,6 +32,49 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer submitClaimed", () => {
+  test("records a first-contact failure without inventing a tool or storing the executable path", async () => {
+    const fixture = await createFixture();
+    const runId = "2026-08-28T130001Z-startup-failure";
+    const consumer = await claimRun({ ...fixture, executablePath: join(fixture.root, "missing-plane") }, runId);
+    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).rejects
+      .toMatchObject({ code: "RUNNER_CONTROL_PLANE_STARTUP_FAILED" });
+    const record = await new DelegationFailureStore(fixture.root).read("fixture", runId);
+    expect(record?.last_failure).toEqual({
+      tool: null, category: "spawn", upstream_code: null, occurred_at: expect.any(String), retry_count: 0
+    });
+    expect(JSON.stringify(record)).not.toContain("missing-plane");
+  });
+
+  test("keeps only safe diagnostic fields and does not let a bad failure record mask the next retry", async () => {
+    const fixture = await createFixture("submit-failure");
+    const runId = "2026-08-28T130001Z-safe-failure";
+    const consumer = await claimRun(fixture, runId);
+    const input = { repoId: "fixture", runId };
+    const error = new RepoReaderError("RUNNER_CONTROL_PLANE_CALL_FAILED", "/private/path", {
+      retryable: true,
+      diagnostics: {
+        tool: "codex_submit_task", category: "upstream_error", upstream_code: "AKIA" + "Z".repeat(16),
+        upstream_message: "/private/path", paths: ["/private/path"]
+      }
+    });
+    const submit = vi.spyOn(CodexControlPlaneAdapter.prototype, "submit").mockRejectedValueOnce(error);
+    try {
+      await expect(consumer.submitClaimed(input)).rejects.toBe(error);
+    } finally {
+      submit.mockRestore();
+    }
+    const record = await new DelegationFailureStore(fixture.root).read("fixture", runId);
+    expect(record?.last_failure).toEqual({
+      tool: "codex_submit_task", category: "upstream_error", upstream_code: null,
+      occurred_at: expect.any(String), retry_count: 0
+    });
+    await writeFile(join(fixture.root, runPaths(runId).run_dir, "runner.failure.json"), "{");
+    await expect(consumer.submitClaimed(input)).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED", diagnostics: { upstream_code: "CODEX_STATE_BUSY" }
+    });
+    expect(await new DelegationAttemptStore(fixture.root).read("fixture", runId)).toMatchObject({ recovery_attempts: 2 });
+  });
+
   test.each([
     ["resume-completed", "completed", "completed"],
     ["resume-completed", "blocked_verification", "running"],
@@ -109,7 +156,13 @@ describe("DelegationConsumer submitClaimed", () => {
       revision: original.status.revision + 1
     });
     await first.close();
-    await writeQueuedV3Run(fixture.root, runId, { runner: "codex_app_server", resume_from_run_id: sourceId });
+    const createContinuation = () => writeQueuedV3Run(fixture.root, runId, { runner: "codex_app_server", resume_from_run_id: sourceId });
+    if (local === "running") {
+      await expect(createContinuation()).rejects.toMatchObject({ diagnostics: { reason: "invalid_resume_source" } });
+      expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_get_operation_status")).toHaveLength(0);
+      return;
+    }
+    await createContinuation();
     const consumer = createConsumer(fixture);
     await consumer.claim({ repoId, runId });
     await expect(consumer.submitClaimed({ repoId, runId })).rejects.toMatchObject({
@@ -218,7 +271,7 @@ describe("DelegationConsumer submitClaimed", () => {
     const canonicalRoot = fixture.registry.get("fixture").root;
     const promptPath = codexRunPaths(runId).promptPath;
     const prompt = await readFile(join(fixture.root, promptPath), "utf8");
-    const expectedMessage = `Read and execute ${promptPath} as the authoritative task contract. Do not broaden its authorization or completion contract.`;
+    const expectedMessage = `Read and execute ${promptPath}. Stay within the assigned permissions and exclusions.`;
 
     expect(calls.map(({ name }) => name)).toEqual([
       "codex_health_summary",
@@ -366,6 +419,9 @@ describe("DelegationConsumer submitClaimed", () => {
       code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
       diagnostics: { category: "schema", tool: "codex_health_summary" }
     });
+    expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure)
+      .toMatchObject({ tool: "codex_health_summary", category: "schema", upstream_code: null, retry_count: 0 });
+    expect(await new DelegationAttemptStore(fixture.root).read("fixture", runId)).toBeUndefined();
 
     expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual(["codex_health_summary"]);
     expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", revision: 1 });
@@ -560,12 +616,12 @@ type CallLogEntry = {
 };
 
 async function createFixture(scenario = "valid"): Promise<Fixture> {
-  const tempRoot = await mkdtemp(join(tmpdir(), "delegation-consumer-submit-"));
+  const tempRoot = await createTempDirectory("delegation-consumer-submit-");
   tempRoots.push(tempRoot);
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });
   const registry = await RootRegistry.fromConfig({
-    repos: [{ repo_id: "fixture", display_name: "Submission fixture", root }]
+    repos: [{ repo_id: "fixture", display_name: "Submission fixture", root, writes: runnerWrites }]
   });
   const executable = await createFakeExecutable(tempRoot, scenario);
   return { root, registry, ...executable };

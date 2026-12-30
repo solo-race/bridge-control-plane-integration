@@ -2,19 +2,25 @@ import { createHash } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { execFile } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { describe, expect, test } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 import packageJson from "../package.json" with { type: "json" };
 import { SERVER_INSTRUCTIONS } from "../src/instructions.js";
 import { createMcpServer } from "../src/register.js";
+import { createRuntimeContext } from "../src/runtime/bootstrap.js";
+import { invokeTool } from "../src/runtime/direct-invoker.js";
 import { RootRegistry } from "../src/services/root-registry.js";
+import { ServiceLogsService } from "../src/services/service-logs-service.js";
+import type { LogSource } from "../src/services/service-logs/source.js";
+import { STDIO_TOOL_PROFILE, STDIO_TOOL_PROFILE_WITH_DELEGATION } from "../src/tools/stdio-tool-profile.js";
 import { nonDestructiveMutationAnnotations, readOnlyAnnotations, safeMutationAnnotations, writeAnnotations } from "../src/tools/annotations.js";
 import { toolRegistry } from "../src/tools/registry.js";
 import { MUTATING_TOOL_NAMES } from "../src/tools/mutating-tools.js";
 import { JPEG_FIXTURE, PNG_FIXTURE } from "./fixtures/bitmap-previews.js";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -34,10 +40,9 @@ describe("MCP contract", () => {
         "The canonical direct-development path is",
         "The user and ChatGPT choose what to build",
         "continuity_state distinguishes active work, blocked ongoing work, and completed_history",
-        "New task creation is Delegation v3 only",
-        "Runner completion never constitutes a final product verdict",
-        "Agent PAC claims are evidence only",
-        "detail=full only for granular dry-run payloads or expert diagnostics",
+        "Supply repo_id, the original prompt and runner",
+        "Only a trusted Plane terminal establishes execution outcome",
+        "Never infer recovery targets from a run",
         "Dry-run is optional preview",
         "Omit optional reason by default",
         "Pull defaults to --no-ff; stop on conflicts",
@@ -111,6 +116,67 @@ describe("MCP contract", () => {
     } finally {
       await close();
     }
+  });
+
+  test("host-wide service logs require explicit bootstrap opt-in and are never on restricted stdio", async () => {
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    for (const value of [undefined, "0", "true"]) {
+      vi.stubEnv("GPT_REPO_SERVICE_LOGS", value);
+      expect((await createRuntimeContext()).serviceLogs).toBeUndefined();
+    }
+    vi.stubEnv("GPT_REPO_SERVICE_LOGS", "1");
+    expect((await createRuntimeContext()).serviceLogs).toBeInstanceOf(ServiceLogsService);
+    for (const profile of [STDIO_TOOL_PROFILE, STDIO_TOOL_PROFILE_WITH_DELEGATION]) {
+      expect(profile.map(tool => tool.name)).not.toContain("repo_service_logs");
+    }
+
+    const { client, close } = await connectFixtureServer();
+    onTestFinished(close);
+    await client.listTools();
+    expect(await client.callTool({ name: "repo_service_logs", arguments: { service: "worker" } })).toMatchObject({
+      isError: true, structuredContent: { ok: false, error: { code: "SERVICE_LOGS_DISABLED" } }
+    });
+  });
+
+  test("service log MCP calls have strict inputs, bounded results and content-free audits", async () => {
+    const name = "repo_service_logs";
+    const run_id = "2026-12-29T100000Z-retry";
+    const timestamp = "2026-12-29T10:00:00.000Z";
+    const read = vi.fn<LogSource["read"]>(async ({ matches, position }) => ({
+      lines: position ? [] : [{ timestamp, message: `retry ${run_id} token=hidden-value` }].filter(matches),
+      position: "after-first", warnings: [], truncated: false
+    }));
+    const serviceLogs = new ServiceLogsService({ backend: "journald", read });
+    const { client, close } = await connectFixtureServer(serviceLogs);
+    onTestFinished(close);
+    const audit = vi.spyOn(console, "error").mockImplementation(() => {});
+    onTestFinished(() => audit.mockRestore());
+    const tool = (await client.listTools()).tools.find(tool => tool.name === name);
+    expect(tool?.inputSchema).toMatchObject({ additionalProperties: false, required: ["service"] });
+    const args = { service: "runner", since: timestamp, run_id, limit: 1 };
+    for (const patch of [{ path: "log.txt" }, { command: "tail" }, { unit: "ssh" }, { service: "ssh" }, { limit: 101 }]) {
+      expect((await client.callTool({ name, arguments: { ...args, ...patch } })).isError).toBe(true);
+    }
+    expect(read).not.toHaveBeenCalled();
+    const first = await client.callTool({ name, arguments: args });
+    expect(first.structuredContent).toMatchObject({
+      ok: true, service: "runner", backend: "journald", returned_count: 1, truncated: false,
+      lines: [{ timestamp, message: expect.stringContaining(run_id) }], next_cursor: expect.any(String)
+    });
+    expect(JSON.stringify(first)).not.toContain("hidden-value");
+    const cursor = (first.structuredContent as { next_cursor: string }).next_cursor;
+    expect(await client.callTool({ name, arguments: { ...args, cursor } })).toMatchObject({
+      structuredContent: { ok: true, lines: [], returned_count: 0 }
+    });
+    expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ ...args, position: "after-first" }));
+
+    const context = { registry: await RootRegistry.fromConfig({}), serviceLogs };
+    expect(await invokeTool(name, { ...args, repo_id: "unexpected-repo" }, context)).toMatchObject({
+      isError: true, structuredContent: { error: { code: "VALIDATION_ERROR" } }
+    });
+    const logs = JSON.stringify(audit.mock.calls);
+    expect(logs).toContain(name);
+    for (const value of [run_id, cursor, "unexpected-repo", "hidden-value"]) expect(logs).not.toContain(value);
   });
 
   test("tools/list exposed surface stays stable", async () => {
@@ -587,7 +653,37 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": true,
             },
-            "description": "Use this when current changes need standalone evidence-based semantic risk review. Use repo_ship_review for combined final readiness.",
+            "description": "Use this when troubleshooting Bridge, Runner or Worker from opt-in host logs. Filter by time, run_id or operation_id and page with the cursor. Logs do not establish execution results.",
+            "inputKeys": [
+              "cursor",
+              "limit",
+              "operation_id",
+              "run_id",
+              "service",
+              "since",
+              "until",
+            ],
+            "name": "repo_service_logs",
+            "outputKeys": [
+              "backend",
+              "lines",
+              "next_cursor",
+              "ok",
+              "returned_count",
+              "service",
+              "truncated",
+              "warnings",
+            ],
+            "title": "Read service logs",
+          },
+          {
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true,
+            },
+            "description": "Use this when current changes need standalone evidence-based semantic risk review.",
             "inputKeys": [
               "categories",
               "max_files",
@@ -602,47 +698,12 @@ describe("MCP contract", () => {
               "ok",
               "repo_id",
               "reviewed_paths",
-              "ship_readiness",
               "summary",
               "truncated",
+              "validation_status",
               "warnings",
             ],
             "title": "Review semantic change risks",
-          },
-          {
-            "annotations": {
-              "destructiveHint": false,
-              "idempotentHint": true,
-              "openWorldHint": false,
-              "readOnlyHint": true,
-            },
-            "description": "Use this when combined final readiness across Git, validation, semantic, and delegation gates is needed before ship. Compact is default; detail=full adds granular expert evidence and payloads.",
-            "inputKeys": [
-              "categories",
-              "detail",
-              "max_files",
-              "max_findings",
-              "paths",
-              "repo_id",
-              "run_id",
-            ],
-            "name": "repo_ship_review",
-            "outputKeys": [
-              "delegation_gate",
-              "detail",
-              "failure_diagnosis",
-              "git_review",
-              "next_tool_payloads",
-              "ok",
-              "repo_id",
-              "review_loop",
-              "run_id",
-              "semantic_review",
-              "ship_readiness",
-              "truncated",
-              "warnings",
-            ],
-            "title": "Review ship readiness",
           },
           {
             "annotations": {
@@ -800,7 +861,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": true,
             },
-            "description": "Use this when reviewing Git state or planning commit and recovery. Compact by default; detail=full adds dry-run and granular payloads.",
+            "description": "Use this when inspecting current Git changes and validation evidence. Set mode=commit_plan for explicit commit payloads.",
             "inputKeys": [
               "detail",
               "max_files",
@@ -813,14 +874,13 @@ describe("MCP contract", () => {
               "branch",
               "changed_paths",
               "clean",
-              "delegation_gate",
               "detail",
               "diff_summary",
               "head_sha",
               "next_tool_payloads",
               "ok",
               "recommendation",
-              "ship_readiness",
+              "validation",
             ],
             "title": "Plan git review",
           },
@@ -937,7 +997,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": false,
             },
-            "description": "Use this when review returns the canonical stage-and-commit payload: explicit paths, or just review_pathset_id for multi-run integration. Rechecks HEAD, bytes, paths, gates and staged set; commits locally, never pushes.",
+            "description": "Use this when committing explicit paths locally. Rechecks policy, HEAD, paths and staged set; never pushes.",
             "inputKeys": [
               "dry_run",
               "expected_head_sha",
@@ -945,7 +1005,6 @@ describe("MCP contract", () => {
               "paths",
               "reason",
               "repo_id",
-              "review_pathset_id",
             ],
             "name": "repo_write_stage_commit",
             "outputKeys": [
@@ -957,7 +1016,6 @@ describe("MCP contract", () => {
               "head_before",
               "ok",
               "remaining_changes",
-              "review_pathset_id",
               "staged_paths",
               "warnings",
             ],
@@ -970,7 +1028,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": false,
             },
-            "description": "Use this when review returns canonical composite recovery for explicit unstage, restore, cleanup, or discard paths. It never resets, stashes, pushes, or runs a shell.",
+            "description": "Use this when explicitly asked to unstage, restore, clean up or discard specific paths. Requires the expected HEAD. Never resets or stashes.",
             "inputKeys": [
               "cleanup_paths",
               "discard_paths",
@@ -1136,45 +1194,25 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": true,
             },
-            "description": "Use this when previewing a scoped prompt or structured Delegation v3 task before writing it.",
+            "description": "Use this when checking delegation permissions and paths without queuing a task.",
             "inputKeys": [
-              "assignment",
               "authorization_scope",
-              "explicit_exclusions",
               "forbidden_paths",
-              "hard_constraints",
-              "lineage",
-              "must_preserve",
-              "outcome",
-              "product_alignment",
               "prompt",
-              "relevant_context",
               "repo_id",
               "run_id",
               "runner",
-              "security_context",
-              "starting_points",
-              "task_kind",
-              "technical_acceptance_criteria",
-              "technical_context",
-              "title",
-              "validation",
             ],
             "name": "repo_prepare_codex_task",
             "outputKeys": [
-              "delegation_audit",
-              "lineage",
+              "authorization",
               "manifest_path",
               "ok",
-              "product_contract_sha256",
               "prompt_path",
               "repo_id",
               "result_json_path",
-              "review_gate_path",
-              "review_requirement",
               "run_id",
               "schema_version",
-              "task_kind",
               "warnings",
             ],
             "title": "Prepare Delegation v3 task",
@@ -1186,49 +1224,29 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": false,
             },
-            "description": "Use this when asked for durable Codex or Pi delegation. Supply prompt, authorization_scope and runner. No runner starts here.",
+            "description": "Use this when asked to queue a Codex or Pi task. Supply repo_id, original prompt and runner. Optional paths narrow policy; prompt text cannot grant permissions.",
             "inputKeys": [
-              "assignment",
               "authorization_scope",
               "dry_run",
-              "explicit_exclusions",
               "forbidden_paths",
-              "hard_constraints",
-              "lineage",
-              "must_preserve",
-              "outcome",
-              "product_alignment",
               "prompt",
               "reason",
-              "relevant_context",
               "repo_id",
               "run_id",
               "runner",
-              "security_context",
-              "starting_points",
-              "task_kind",
-              "technical_acceptance_criteria",
-              "technical_context",
-              "title",
-              "validation",
             ],
             "name": "repo_write_codex_task",
             "outputKeys": [
-              "delegation_audit",
+              "authorization",
               "dry_run",
-              "lineage",
               "manifest_path",
               "next_tool_payloads",
               "ok",
-              "product_contract_sha256",
               "prompt_path",
               "repo_id",
               "result_json_path",
-              "review_gate_path",
-              "review_requirement",
               "run_id",
               "schema_version",
-              "task_kind",
               "warnings",
               "written_paths",
             ],
@@ -1241,7 +1259,7 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": true,
             },
-            "description": "Use this when checking live activity, stale observations, runtime, questions or results.",
+            "description": "Use this when checking live activity, last failure, stale observations, runtime, questions or results.",
             "inputKeys": [
               "cursor",
               "events_after",
@@ -1255,7 +1273,6 @@ describe("MCP contract", () => {
             ],
             "name": "repo_agent_runs",
             "outputKeys": [
-              "drift_summary",
               "matched_count",
               "mode",
               "next_cursor",
@@ -1355,116 +1372,30 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": true,
             },
-            "description": "Use this when reviewing execution evidence, scope, Git changes and any requested criteria. Not acceptance.",
+            "description": "Use this when reading a run’s recorded execution, report, tests, Git snapshot, artifacts and warnings. Never evaluates the current workspace or decides acceptance.",
             "inputKeys": [
-              "max_files",
               "repo_id",
               "run_id",
             ],
             "name": "repo_codex_review",
             "outputKeys": [
-              "acceptance_evidence",
-              "codex_result",
-              "git_review",
-              "integrity",
-              "legacy_result_path",
-              "next_steps",
-              "next_tool_payloads",
+              "changed_paths",
+              "commit",
+              "completed_at",
+              "execution",
+              "git_diff",
+              "head_after",
+              "head_before",
+              "historical",
+              "legacy_result",
               "ok",
-              "outcomes",
-              "product_acceptance_evidence",
-              "product_evidence",
-              "product_review",
               "repo_id",
-              "result_found",
-              "result_json_path",
-              "result_source",
-              "review_attestation",
-              "review_loop",
-              "review_state",
               "run_id",
-              "scope_evidence",
-              "technical_acceptance_evidence",
-              "technical_readiness",
+              "status",
+              "validation",
               "warnings",
             ],
             "title": "Review Codex result",
-          },
-          {
-            "annotations": {
-              "destructiveHint": true,
-              "idempotentHint": false,
-              "openWorldHint": false,
-              "readOnlyHint": false,
-            },
-            "description": "Use this when recording the state-bound verdict from repo_codex_review. Never commits.",
-            "inputKeys": [
-              "dry_run",
-              "evidence",
-              "expected_review_state_sha256",
-              "product_verdict",
-              "rationale",
-              "reason",
-              "repo_id",
-              "run_id",
-            ],
-            "name": "repo_write_codex_review",
-            "outputKeys": [
-              "dry_run",
-              "next_steps",
-              "ok",
-              "product_verdict",
-              "repo_id",
-              "review_gate_path",
-              "review_gate_sha256",
-              "review_path",
-              "review_requirement",
-              "review_sha256",
-              "review_state_sha256",
-              "reviewed_at",
-              "run_id",
-              "technical_readiness_status",
-              "warnings",
-              "written_paths",
-            ],
-            "title": "Write state-bound Codex review",
-          },
-          {
-            "annotations": {
-              "destructiveHint": true,
-              "idempotentHint": false,
-              "openWorldHint": false,
-              "readOnlyHint": false,
-            },
-            "description": "Use this when the owner approves integrating multiple attested runs in one worktree. Verifies exact HEAD, paths, scope, validation and verdicts before issuing a local commit pathset.",
-            "inputKeys": [
-              "commit_message",
-              "dry_run",
-              "expected_head_sha",
-              "reason",
-              "repo_id",
-              "run_ids",
-              "validation_id",
-            ],
-            "name": "repo_write_integration_review",
-            "outputKeys": [
-              "dry_run",
-              "head_sha",
-              "integration_id",
-              "integration_path",
-              "next_tool_payloads",
-              "ok",
-              "path_count",
-              "pathset_fingerprint",
-              "repo_id",
-              "review_pathset_id",
-              "reviewed_paths",
-              "run_ids",
-              "validation_id",
-              "warnings",
-              "written_paths",
-            ],
-            "title": "Write multi-run integration review",
           },
           {
             "annotations": {
@@ -1864,21 +1795,9 @@ describe("MCP contract", () => {
       });
       expect(fullGit.structuredContent).toMatchObject({ ok: true, detail: "full" });
 
-      const compactShip = await client.callTool({
-        name: "repo_ship_review",
-        arguments: { repo_id: "fixture" }
-      });
-      expect(compactShip.structuredContent).toMatchObject({ ok: true, detail: "compact" });
-      expect(compactShip.structuredContent).not.toHaveProperty("delegation_gate");
-      expect(compactShip.structuredContent).not.toHaveProperty("review_loop");
-
-      const fullShip = await client.callTool({
-        name: "repo_ship_review",
-        arguments: { repo_id: "fixture", detail: "full" }
-      });
-      expect(fullShip.structuredContent).toMatchObject({ ok: true, detail: "full" });
-      expect(fullShip.structuredContent).toHaveProperty("delegation_gate");
-      expect(fullShip.structuredContent).toHaveProperty("review_loop");
+      expect(fullGit.structuredContent).toMatchObject({ next_tool_payloads: {} });
+      expect(fullGit.structuredContent).not.toHaveProperty("delegation_gate");
+      expect(JSON.stringify(fullGit.structuredContent)).not.toContain("repo_write_recover");
     } finally {
       await close();
     }
@@ -2249,7 +2168,7 @@ describe("MCP contract", () => {
         })
       ]));
       const definition = toolRegistry.find((tool) => tool.name === "repo_prepare_codex_task");
-      expect(definition?.description).toContain("Delegation v3");
+      expect(definition?.description).toContain("checking delegation permissions");
       expect(definition?.inputSchema.safeParse({
         repo_id: "fixture",
         title: "Legacy task",
@@ -2453,10 +2372,7 @@ describe("MCP contract", () => {
       await writeFile(join(root, "preview.png"), PNG_FIXTURE, "base64");
       await copyDocument(root, "word.docx");
       await execFileAsync("git", ["update-ref", "refs/remotes/origin/main", head], { cwd: root, env: { PATH: process.env.PATH ?? "" } });
-      const calls = {
-        ...representativeCalls(head),
-        repo_write_codex_review: await representativeReviewWriteArgs(client)
-      };
+      const calls = representativeCalls(head);
       for (const [name, args] of Object.entries(calls)) {
         const result = await client.callTool({ name, arguments: args });
         expect(result.isError, name).toBeUndefined();
@@ -2543,86 +2459,6 @@ function sha256(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
-async function representativeReviewWriteArgs(client: Client): Promise<Record<string, unknown>> {
-  const runId = "2026-07-19T132500Z-representative-review";
-  const task = await client.callTool({
-    name: "repo_write_codex_task",
-    arguments: {
-      repo_id: "fixture",
-      run_id: runId,
-      title: "Representative review attestation",
-      task_kind: "technical_infrastructure",
-      assignment: "Create a technically complete no-change review fixture.",
-      outcome: {
-        beneficiary: "Repository operator",
-        current_problem: "The review-write MCP output needs a live contract fixture.",
-        desired_outcome: "A state-bound technical-only review can be dry-run through MCP.",
-        why_now: "The RNV-03B public tool is being verified."
-      },
-      technical_context: {
-        enabling_value: "Verify the state-bound review-write tool without mutating project files."
-      },
-      starting_points: ["docs/ARCHITECTURE.md"],
-      authorization_scope: ["docs/**"],
-      forbidden_paths: [],
-      hard_constraints: ["Do not change project content."],
-      must_preserve: ["Git happy paths remain closed."],
-      explicit_exclusions: ["Do not push."],
-      technical_acceptance_criteria: ["The no-change technical result is strictly bound."],
-      runner: { mode: "manual" }
-    }
-  });
-  expect(task.isError).toBeUndefined();
-  const taskOutput = task.structuredContent as { result_json_path: string };
-  const resultJson = {
-    schema_version: 3,
-    repo_id: "fixture",
-    run_id: runId,
-    status: "completed",
-    summary: "Completed the no-change technical review fixture.",
-    changed_files: [],
-    connected_changes: [],
-    commands_run: [],
-    tests: [],
-    product_acceptance_criteria: [],
-    technical_acceptance_criteria: [{
-      id: "TAC-1",
-      status: "passed",
-      evidence: "The strict no-change result matches the manifest."
-    }],
-    scope_extension_required: [],
-    blockers: [],
-    followups: []
-  };
-  const resultWrite = await client.callTool({
-    name: "repo_write_file",
-    arguments: {
-      repo_id: "fixture",
-      path: taskOutput.result_json_path,
-      content: `${JSON.stringify(resultJson, null, 2)}\n`,
-      expected_missing: true
-    }
-  });
-  expect(resultWrite.isError).toBeUndefined();
-  const review = await client.callTool({
-    name: "repo_codex_review",
-    arguments: { repo_id: "fixture", run_id: runId }
-  });
-  expect(review.isError).toBeUndefined();
-  const state = (review.structuredContent as { review_state: { status: string; state_sha256?: string } }).review_state;
-  expect(state.status).toBe("available");
-  expect(state.state_sha256).toMatch(/^[a-f0-9]{64}$/);
-  return {
-    repo_id: "fixture",
-    run_id: runId,
-    expected_review_state_sha256: state.state_sha256,
-    product_verdict: "not_applicable",
-    rationale: "The manifest is technical-only and the deterministic technical review passed.",
-    evidence: [],
-    dry_run: true
-  };
-}
-
 function representativeCalls(head: string): Record<string, Record<string, unknown>> {
   return {
   repo_list_roots: {},
@@ -2637,7 +2473,6 @@ function representativeCalls(head: string): Record<string, Record<string, unknow
   repo_code_index: { repo_id: "fixture", action: "status" },
   repo_failure_diagnose: { repo_id: "fixture", max_diagnostics: 10, max_candidates: 5 },
   repo_semantic_review: { repo_id: "fixture", max_findings: 10, max_files: 20 },
-  repo_ship_review: { repo_id: "fixture", max_findings: 10, max_files: 20 },
   repo_git_status: { repo_id: "fixture" },
   repo_git_ahead_behind: { repo_id: "fixture", origin_branch: "main" },
   repo_git_diff: { repo_id: "fixture" },
@@ -2671,51 +2506,11 @@ function representativeCalls(head: string): Record<string, Record<string, unknow
   repo_decision_memory: { repo_id: "fixture" },
   repo_change_plan: { repo_id: "fixture", goal: "Add fixture validation", planning_depth: "quick" },
   repo_prepare_codex_task: {
-    repo_id: "fixture",
-    title: "Strengthen fixture delegation",
-    task_kind: "technical_infrastructure",
-    assignment: "Create a coherent technical outcome without prescribing every internal implementation step.",
-    outcome: {
-      beneficiary: "Repository operator",
-      current_problem: "The fixture lacks a product-aware delegation contract.",
-      desired_outcome: "The repository can prepare a bounded v3 task with explicit operational value.",
-      why_now: "The public task surface is being verified after the v3 cutover."
-    },
-    technical_context: {
-      enabling_value: "Provide one safe and reviewable delegation contract for repository work."
-    },
-    starting_points: ["docs/ARCHITECTURE.md"],
-    authorization_scope: ["docs/**"],
-    forbidden_paths: [],
-    hard_constraints: ["Preserve existing repository safety boundaries."],
-    must_preserve: ["Historical v1 and v2 runs remain reviewable."],
-    explicit_exclusions: ["Do not add arbitrary shell execution."],
-    technical_acceptance_criteria: ["The task validates against the public v3 contract."],
-    runner: { mode: "manual" }
+    repo_id: "fixture", prompt: "Strengthen fixture delegation", runner: { requested_runner: "codex_app_server" }
   },
   repo_write_codex_task: {
-    repo_id: "fixture",
-    title: "Strengthen fixture delegation",
-    task_kind: "technical_infrastructure",
-    assignment: "Create a coherent technical outcome without prescribing every internal implementation step.",
-    outcome: {
-      beneficiary: "Repository operator",
-      current_problem: "The fixture lacks a product-aware delegation contract.",
-      desired_outcome: "The repository can write a bounded v3 task with explicit operational value.",
-      why_now: "The public task surface is being verified after the v3 cutover."
-    },
-    technical_context: {
-      enabling_value: "Provide one safe and reviewable delegation contract for repository work."
-    },
-    starting_points: ["docs/ARCHITECTURE.md"],
-    authorization_scope: ["docs/**"],
-    forbidden_paths: [],
-    hard_constraints: ["Preserve existing repository safety boundaries."],
-    must_preserve: ["Historical v1 and v2 runs remain reviewable."],
-    explicit_exclusions: ["Do not add arbitrary shell execution."],
-    technical_acceptance_criteria: ["The task validates against the public v3 contract."],
-    runner: { mode: "manual" },
-    dry_run: true
+    repo_id: "fixture", prompt: "Strengthen fixture delegation", runner: { requested_runner: "codex_app_server" },
+    run_id: "2026-06-04T081500Z-fix-fixture-docs"
   },
   repo_codex_review: {
     repo_id: "fixture",
@@ -2748,7 +2543,7 @@ function representativeCalls(head: string): Record<string, Record<string, unknow
   };
 }
 
-async function connectFixtureServer() {
+async function connectFixtureServer(serviceLogs?: ServiceLogsService) {
   const root = await createRepoRoot();
   const head = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: root, env: { PATH: process.env.PATH ?? "" } })).stdout.trim();
   const registry = await RootRegistry.fromConfig({
@@ -2767,7 +2562,7 @@ async function connectFixtureServer() {
     }],
     limits: {}
   });
-  const server = createMcpServer({ registry });
+  const server = createMcpServer({ registry, serviceLogs });
   const client = new Client({ name: "contract-test-client", version: "0.1.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 
@@ -2788,7 +2583,7 @@ async function connectFixtureServer() {
 }
 
 async function createRepoRoot() {
-  const root = await mkdtemp(join(tmpdir(), "gpt-repo-mcp-contract-"));
+  const root = await createTempDirectory("gpt-repo-mcp-contract-");
   await mkdir(join(root, "src"), { recursive: true });
   await mkdir(join(root, "docs"), { recursive: true });
   await mkdir(join(root, ".chatgpt", "tool-tests"), { recursive: true });

@@ -5,8 +5,7 @@ import type { ProductContract } from "../src/contracts/product-contract.contract
 import {
   MAX_PRODUCT_CONTRACT_BYTES,
   PRODUCT_CONTRACT_PATH,
-  ProductContractService,
-  selectProductContext
+  ProductContractService
 } from "../src/services/product-contract-service.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
@@ -26,11 +25,6 @@ function validContract(overrides: Partial<ProductContract> = {}): ProductContrac
     must_not_become: ["A technical analysis workspace"],
     experience_principles: ["Decision before internal system detail"],
     canonical_docs: ["docs/guide.md"],
-    governance: {
-      mode: "advisory",
-      product_review_required_for: ["product_slice", "product_correction"],
-      checkpoint_every_root_runs: 5
-    },
     ...overrides
   };
 }
@@ -68,10 +62,6 @@ describe("ProductContractService", () => {
     if (secondResult.status !== "configured") return;
     expect(secondResult.contract_sha256).toBe(firstResult.contract_sha256);
 
-    const selection = selectProductContext(firstResult, { primary_user_id: "operator", job_ids: ["resolve-exception"] });
-    const secondSelection = selectProductContext(secondResult, { primary_user_id: "operator", job_ids: ["resolve-exception"] });
-    expect(selection.snapshot.primary_user.id).toBe("operator");
-    expect(selection.snapshot_sha256).toBe(secondSelection.snapshot_sha256);
   });
 
   test("returns a visible non-fatal missing state without inventing product facts", async () => {
@@ -136,26 +126,11 @@ describe("ProductContractService", () => {
     expect(result).toMatchObject({ status: "invalid", diagnostic: { code: "PRODUCT_CONTRACT_SECRET_BLOCKED" } });
   });
 
-  test("rejects unknown selected user or job IDs and exposes explicit governance mode", async () => {
+  test("ignores retired task governance in historical product documents", async () => {
     const fixture = await createRepoFixture();
-    await writeContract(fixture.root, validContract({
-      governance: {
-        mode: "enforce",
-        product_review_required_for: ["product_slice"],
-        checkpoint_every_root_runs: 3
-      }
-    }));
-    const service = new ProductContractService(new PathSandbox(fixture.root));
-    const loaded = await service.load();
-    if (loaded.status !== "configured") throw new Error("Expected configured product contract");
-
-    expect(loaded.contract.governance.mode).toBe("enforce");
-    expect(loaded.contract.governance.product_review_required_for).toEqual(["product_slice"]);
-    expect(() => selectProductContext(loaded, { primary_user_id: "missing-user", job_ids: ["resolve-exception"] })).toThrow(expect.objectContaining({
-      code: "PRODUCT_CONTRACT_SELECTION_INVALID"
-    }));
-    expect(() => selectProductContext(loaded, { primary_user_id: "operator", job_ids: ["missing-job"] })).toThrow(expect.objectContaining({
-      code: "PRODUCT_CONTRACT_SELECTION_INVALID"
-    }));
+    await writeContract(fixture.root, { ...validContract(), governance: { mode: "enforce" } });
+    const result = await new ProductContractService(new PathSandbox(fixture.root)).load();
+    expect(result.status).toBe("configured");
+    expect(result).not.toHaveProperty("contract.governance");
   });
 });

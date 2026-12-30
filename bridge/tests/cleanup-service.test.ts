@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, rename, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test, vi } from "vitest";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import { CleanupService } from "../src/services/cleanup-service.js";
 import { OperationsPolicy, type OperationsPolicyConfig } from "../src/services/operations-policy.js";
 
@@ -133,7 +133,7 @@ describe("CleanupService", () => {
 
   test("deletion checks honor Git's user configuration without inheriting Git overrides", async ({ onTestFinished }) => {
     const { root } = await createGitCleanupFixture();
-    const home = await mkdtemp(join(tmpdir(), "cleanup-git-home-"));
+    const home = await createTempDirectory("cleanup-git-home-");
     onTestFinished(() => { vi.unstubAllEnvs(); });
     vi.stubEnv("HOME", home);
     vi.stubEnv("XDG_CONFIG_HOME", home);
@@ -176,7 +176,7 @@ describe("CleanupService", () => {
 
   test("cleanup never uses an enclosing repository's index when HEAD is damaged", async () => {
     const outer = await createGitCleanupFixture();
-    const parent = await mkdtemp(join(outer.root, `with${delimiter}separator-`));
+    const parent = await createTempDirectory(`with${delimiter}separator-`, outer.root);
     const { root } = await createGitCleanupFixture(parent);
     await writeFile(join(root, ".git", "HEAD"), "corrupt\n");
     await expect(createService(root).cleanup({ paths: [".chatgpt/audits"] }))
@@ -342,8 +342,8 @@ function createService(root: string, config: OperationsPolicyConfig = {}) {
 }
 
 async function createCleanupFixture(options: { includeSymlink?: boolean } = {}): Promise<{ root: string; outside: string }> {
-  const root = await mkdtemp(join(tmpdir(), "repo-reader-cleanup-"));
-  const outside = await mkdtemp(join(tmpdir(), "repo-reader-cleanup-outside-"));
+  const root = await createTempDirectory("repo-reader-cleanup-");
+  const outside = await createTempDirectory("repo-reader-cleanup-outside-");
   await mkdir(join(root, ".chatgpt", "tool-tests", "nested"), { recursive: true });
   await mkdir(join(root, ".chatgpt", "backups", "repo_write_file"), { recursive: true });
   await mkdir(join(root, ".chatgpt", "audits"), { recursive: true });
@@ -363,8 +363,8 @@ async function createCleanupFixture(options: { includeSymlink?: boolean } = {}):
   return { root, outside };
 }
 
-async function createGitCleanupFixture(parent = tmpdir()): Promise<{ root: string }> {
-  const root = await mkdtemp(join(parent, "repo-reader-cleanup-git-"));
+async function createGitCleanupFixture(parent?: string): Promise<{ root: string }> {
+  const root = await createTempDirectory("repo-reader-cleanup-git-", parent);
   await mkdir(join(root, ".chatgpt", "audits"), { recursive: true });
   await writeFile(join(root, ".chatgpt", "audits", "tracked.md"), "tracked\n");
   await writeFile(join(root, ".chatgpt", "audits", "2026-06-02-write-handoff-runtime-smoke.md"), "temporary\n");

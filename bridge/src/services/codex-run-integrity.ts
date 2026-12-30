@@ -1,104 +1,27 @@
-import { sameStringSet } from "../runtime/string-set.js";
 import { sha256 } from "../runtime/sha256.js";
-import type { CodexReviewResult } from "../contracts/codex-task.contract.js";
 import type { CodexRunManifest } from "./codex-run-manifest.js";
-import { evaluateCodexV2RunIntegrity } from "../legacy/codex-v2/integrity.js";
-import {
-  bindPromptToBaseline,
-  effectiveForbiddenPatterns
-} from "./codex-task-policy.js";
-import { renderDelegationPromptV3, type LegacyTemplate } from "./delegation-v3-renderer.js";
-import {
-  delegationBaselineSha256V3,
-  delegationTaskSha256V3
-} from "./delegation-v3-normalizer.js";
-import { hashCanonical } from "./product-contract-service.js";
+import { delegationBaselineSha256V3, delegationTaskSha256V3 } from "./delegation-v3-normalizer.js";
+import { renderDelegationPromptV3 } from "./delegation-v3-renderer.js";
 
-type ArtifactPaths = { resultPath: string; resultJsonPath: string };
-
+// Submission-only integrity check. Historical records are never re-rendered
+// or judged against the current prompt format.
 export function evaluateCodexRunIntegrity(
-  manifest: CodexRunManifest | undefined,
+  manifest: CodexRunManifest,
   prompt: string | undefined,
-  paths: ArtifactPaths
-): { integrity: CodexReviewResult["integrity"]; warnings: string[] } {
-  if (!manifest) {
-    return {
-      integrity: { manifest_found: false, manifest_bound: false, prompt_found: Boolean(prompt) },
-      warnings: []
-    };
+  paths: { promptPath: string; resultJsonPath: string; manifestPath: string }
+) {
+  if (manifest.schema_version !== 3 || manifest.historical) {
+    return { integrity: { manifest_bound: false }, warnings: ["HISTORICAL_HANDOFF"] };
   }
-  if (manifest.schema_version === 1) {
-    return {
-      integrity: { manifest_version: 1, manifest_found: true, manifest_bound: true, prompt_found: Boolean(prompt) },
-      warnings: []
-    };
-  }
-  if (manifest.schema_version === 2) {
-    return evaluateCodexV2RunIntegrity(manifest, prompt, paths);
-  }
-
-  const expectedPolicy = effectiveForbiddenPatterns(manifest.authorization.caller_forbidden_paths);
-  const policyMatches = sameStringSet(expectedPolicy, manifest.authorization.effective_forbidden_paths);
-  const authorizationMatches = sameStringSet(manifest.authorization.caller_scope, manifest.authorization.effective_scope)
-    && sameOrderedList(manifest.task.starting_points, manifest.authorization.starting_points)
-    && sameOrderedList(manifest.task.authorization_scope, manifest.authorization.caller_scope)
-    && sameOrderedList(manifest.task.forbidden_paths, manifest.authorization.caller_forbidden_paths);
-  const baselineMatches = delegationBaselineSha256V3(manifest.baseline) === manifest.baseline_sha256;
-  const taskBindingMatches = delegationTaskSha256V3(manifest.task) === manifest.task_sha256;
-  const productBindingMatches = manifest.product_binding.kind === "not_required"
-    ? true
-    : hashCanonical(manifest.product_binding.snapshot) === manifest.product_binding.snapshot_sha256;
-  const renderExpectedPrompt = (legacyTemplate?: LegacyTemplate) => bindPromptToBaseline(renderDelegationPromptV3({
-    task: manifest.task,
-    runId: manifest.run_id,
-    paths,
-    productBinding: manifest.product_binding,
-    effectiveForbiddenPaths: manifest.authorization.effective_forbidden_paths,
-    audit: manifest.delegation_audit,
-    legacyTemplate
-  }), manifest.baseline);
-  const promptHashMatches = prompt === undefined ? false : sha256(prompt) === manifest.prompt_sha256;
-  const promptByteCountMatches = prompt === undefined ? false : Buffer.byteLength(prompt, "utf8") === manifest.prompt_byte_count;
-  // Previously prepared runs must still match one complete historical template.
-  const promptContentMatches = prompt !== undefined
-    && (prompt === renderExpectedPrompt() || (manifest.task_kind !== "prompt" &&
-      (["git", "receipt", "initial"] as const).some((template) => prompt === renderExpectedPrompt(template))));
-  const manifestBound = policyMatches
-    && authorizationMatches
-    && baselineMatches
-    && taskBindingMatches
-    && productBindingMatches
-    && promptHashMatches
-    && promptByteCountMatches
-    && promptContentMatches;
   const warnings: string[] = [];
-  if (!prompt) warnings.push("CODEX_PROMPT_MISSING");
-  if (prompt && !promptHashMatches) warnings.push("CODEX_PROMPT_HASH_MISMATCH");
-  if (!policyMatches) warnings.push("CODEX_MANIFEST_POLICY_MISMATCH");
-  if (!authorizationMatches) warnings.push("DELEGATION_V3_AUTHORIZATION_BINDING_MISMATCH");
-  if (!baselineMatches) warnings.push("CODEX_MANIFEST_BASELINE_BINDING_MISMATCH");
-  if (!taskBindingMatches) warnings.push("DELEGATION_V3_TASK_BINDING_MISMATCH");
-  if (!productBindingMatches) warnings.push("DELEGATION_V3_PRODUCT_BINDING_MISMATCH");
-  if (!promptContentMatches || !promptByteCountMatches) warnings.push("CODEX_MANIFEST_PROMPT_BINDING_MISMATCH");
-  return {
-    integrity: {
-      manifest_version: 3,
-      manifest_found: true,
-      manifest_bound: manifestBound,
-      policy_matches: policyMatches,
-      prompt_found: Boolean(prompt),
-      prompt_hash_matches: promptHashMatches,
-      prompt_byte_count_matches: promptByteCountMatches,
-      prompt_content_matches: promptContentMatches,
-      baseline_matches: baselineMatches,
-      task_binding_matches: taskBindingMatches,
-      product_binding_matches: productBindingMatches,
-      authorization_matches: authorizationMatches
-    },
-    warnings
-  };
-}
-
-function sameOrderedList(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((value, index) => value === right[index]);
+  if (manifest.prompt_path !== paths.promptPath || manifest.manifest_path !== paths.manifestPath
+    || manifest.result_json_path !== paths.resultJsonPath) warnings.push("CODEX_MANIFEST_PATH_MISMATCH");
+  if (delegationBaselineSha256V3(manifest.baseline) !== manifest.baseline_sha256) {
+    warnings.push("CODEX_MANIFEST_BASELINE_BINDING_MISMATCH");
+  }
+  if (delegationTaskSha256V3(manifest.task) !== manifest.task_sha256) warnings.push("DELEGATION_V3_TASK_BINDING_MISMATCH");
+  if (prompt === undefined) warnings.push("CODEX_PROMPT_MISSING");
+  else if (sha256(prompt) !== manifest.prompt_sha256 || Buffer.byteLength(prompt) !== manifest.prompt_byte_count
+    || renderDelegationPromptV3(manifest) !== prompt) warnings.push("CODEX_MANIFEST_PROMPT_BINDING_MISMATCH");
+  return { integrity: { manifest_bound: warnings.length === 0 }, warnings };
 }

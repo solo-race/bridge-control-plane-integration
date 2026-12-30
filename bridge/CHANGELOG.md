@@ -2,6 +2,16 @@
 
 All notable public changes to GPT Repo MCP are documented here.
 
+## Unreleased
+
+- Delegate using the original prompt and runner options. Bridge checks local
+  permissions, preserves historical records and returns frozen execution
+  evidence instead of grading tasks. See [migration](docs/MIGRATION.md).
+- Removed ship verdicts, attestation and integration writes, and generated
+  recovery targets. Git actions require independently checked explicit paths.
+- Added operation filters and bounded redacted diagnostics for local service
+  logs, including RPC, process and steer events.
+
 ## [0.2.0] - 2026-07-31
 
 ### Added

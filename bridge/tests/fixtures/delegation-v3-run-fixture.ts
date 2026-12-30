@@ -1,240 +1,54 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { sha256 } from "../../src/runtime/sha256.js";
 import {
-  DelegationResultV3Schema,
-  DelegationRunManifestV3Schema,
-  type DelegationResultV3,
-  type DelegationRunManifestV3,
-  type DelegationTaskV3Input
+  DelegationRunManifestV3Schema, type DelegationTaskV3ToolInput
 } from "../../src/contracts/delegation-v3.contract.js";
-import { auditDelegationTaskV3 } from "../../src/services/delegation-v3-audit.js";
-import {
-  buildDelegationProductBindingV3,
-  delegationBaselineSha256V3,
-  delegationTaskSha256V3,
-  normalizeDelegationTaskV3
-} from "../../src/services/delegation-v3-normalizer.js";
-import { renderDelegationPromptV3 } from "../../src/services/delegation-v3-renderer.js";
+import type { AgentRunnerName } from "../../src/delegation/artifact-contracts.js";
 import { codexRunPaths } from "../../src/services/codex-run-paths.js";
-import {
-  bindPromptToBaseline,
-  effectiveForbiddenPatterns,
-  type CodexBaseline
-} from "../../src/services/codex-task-policy.js";
-import {
-  productSelection,
-  productTaskInput,
-  technicalTaskInput
-} from "./delegation-v3-fixtures.js";
+import { delegationTaskSha256V3 } from "../../src/services/delegation-v3-normalizer.js";
+import { DelegationV3TaskService } from "../../src/services/delegation-v3-task-service.js";
+import { PathSandbox } from "../../src/services/path-sandbox.js";
+import { WritePolicy } from "../../src/services/write-policy.js";
 
-const DELEGATION_V3_BASELINE_HEAD = "a".repeat(40);
-const DELEGATION_V3_BASELINE_FINGERPRINT = "clean";
+export const runnerWrites = { enabled: true, allowed_globs: ["src/**", ".chatgpt/codex-runs/**"] };
 
-type V3RunOptions = {
+type QueuedRunOptions = Omit<DelegationTaskV3ToolInput["runner"], "mode" | "requested_runner"> & {
+  runner?: "codex_app_server" | "pi_rpc";
   repo_id?: string;
-  task_kind?: "technical_infrastructure" | "product_slice" | "product_correction";
-  validation?: DelegationTaskV3Input["validation"] | null;
-  authorization_scope?: string[];
-  forbidden_paths?: string[];
-  baseline?: CodexBaseline;
   created_at?: string;
 };
 
-type V3RunnerInput = DelegationRunManifestV3["task"]["runner"];
-
-export type QueuedV3RunOptions = V3RunOptions & Pick<V3RunnerInput,
-  "max_runtime_ms" | "resume_from_run_id" | "model" | "reasoning_effort" | "sandbox" | "approval_policy"
-> & {
-  runner?: V3RunnerInput["requested_runner"];
-};
-
-type ManualV3RunOptions = V3RunOptions;
-
-export async function writeQueuedV3Run(
-  root: string,
-  runId: string,
-  options: QueuedV3RunOptions = {}
-): Promise<DelegationRunManifestV3> {
-  return writeV3Run(root, runId, options, {
-    mode: "queued",
-    requested_runner: options.runner ?? "codex_sdk",
-    ...(options.max_runtime_ms === undefined ? {} : { max_runtime_ms: options.max_runtime_ms }),
-    ...(options.resume_from_run_id === undefined ? {} : { resume_from_run_id: options.resume_from_run_id }),
-    ...(options.model === undefined ? {} : { model: options.model }),
-    ...(options.reasoning_effort === undefined ? {} : { reasoning_effort: options.reasoning_effort }),
-    ...(options.sandbox === undefined ? {} : { sandbox: options.sandbox }),
-    ...(options.approval_policy === undefined ? {} : { approval_policy: options.approval_policy })
-  });
-}
-
-export async function writeManualV3Run(
-  root: string,
-  runId: string,
-  options: ManualV3RunOptions = {}
-): Promise<DelegationRunManifestV3> {
-  return writeV3Run(root, runId, options, { mode: "manual" });
-}
-
-async function writeV3Run(
-  root: string,
-  runId: string,
-  options: V3RunOptions,
-  runner: V3RunnerInput
-): Promise<DelegationRunManifestV3> {
-  const kind = options.task_kind ?? "technical_infrastructure";
-  const baseInput = kind === "technical_infrastructure"
-    ? technicalTaskInput(options.repo_id)
-    : productTaskInput(kind, options.repo_id);
-  const input = {
-    ...baseInput,
-    run_id: runId,
-    authorization_scope: options.authorization_scope ?? ["src/**"],
-    forbidden_paths: options.forbidden_paths ?? [],
-    ...(options.validation === null
-      ? { validation: undefined }
-      : options.validation
-        ? { validation: options.validation }
-        : { validation: { profile: "test" as const, test_paths: [] } }),
-    runner
-  } satisfies DelegationTaskV3Input;
-  const task = normalizeDelegationTaskV3(input);
-  const productBinding = "product_alignment" in task
-    ? buildDelegationProductBindingV3(task, productSelection())
-    : buildDelegationProductBindingV3(task);
-  const audit = auditDelegationTaskV3(task, productBinding, "advisory");
-  const baseline = options.baseline ?? {
-    head_sha: DELEGATION_V3_BASELINE_HEAD,
-    worktree_fingerprint: DELEGATION_V3_BASELINE_FINGERPRINT,
-    initial_changed_paths: []
-  };
-  const paths = codexRunPaths(runId);
-  const effectiveForbidden = effectiveForbiddenPatterns(task.forbidden_paths);
-  const prompt = bindPromptToBaseline(renderDelegationPromptV3({
-    task,
-    runId,
-    paths,
-    productBinding,
-    effectiveForbiddenPaths: effectiveForbidden,
-    audit
-  }), baseline);
-  const manifest = DelegationRunManifestV3Schema.parse({
-    schema_version: 3,
-    repo_id: task.repo_id,
-    run_id: runId,
-    title: task.title,
-    task_kind: task.task_kind,
-    task,
-    prompt_path: paths.promptPath,
-    result_json_path: paths.resultJsonPath,
-    manifest_path: paths.manifestPath,
-    product_binding: productBinding,
-    review_requirement: "product_alignment" in task ? "product_required" : "technical_only",
-    delegation_audit: audit,
-    authorization: {
-      starting_points: task.starting_points,
-      caller_scope: task.authorization_scope,
-      effective_scope: task.authorization_scope,
-      caller_forbidden_paths: task.forbidden_paths,
-      effective_forbidden_paths: effectiveForbidden
-    },
-    baseline,
-    baseline_sha256: delegationBaselineSha256V3(baseline),
-    task_sha256: delegationTaskSha256V3(task),
-    prompt_sha256: sha256(prompt),
-    prompt_byte_count: Buffer.byteLength(prompt, "utf8"),
-    created_at: options.created_at ?? "2026-07-19T00:00:00.000Z"
-  });
-  await mkdir(join(root, paths.runDir), { recursive: true });
-  await writeFile(join(root, paths.promptPath), prompt, "utf8");
-  await writeFile(join(root, paths.manifestPath), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-  return manifest;
-}
-
-export type V3ResultOptions = {
-  summary?: string;
-  status?: "completed" | "blocked";
-  changed_files?: string[];
-  blockers?: string[];
-  scope_extension_required?: DelegationResultV3["scope_extension_required"];
-  product_status?: "passed" | "failed" | "unverified";
-  technical_status?: "passed" | "failed" | "unverified";
-  omit_product_ids?: string[];
-  omit_technical_ids?: string[];
-  extra_product_id?: string;
-  extra_technical_id?: string;
-  connected_changes?: DelegationResultV3["connected_changes"];
-};
-
-export async function writeV3Result(
-  root: string,
-  runId: string,
-  options: V3ResultOptions = {}
-): Promise<DelegationResultV3> {
-  const paths = codexRunPaths(runId);
-  const manifest = DelegationRunManifestV3Schema.parse(
-    JSON.parse(await readFile(join(root, paths.manifestPath), "utf8"))
-  );
-  const changedFiles = options.changed_files ?? [];
-  const productIds = "product_alignment" in manifest.task
-    ? manifest.task.product_alignment.product_acceptance_criteria.map(({ id }) => id)
-    : [];
-  const technicalIds = manifest.task.technical_acceptance_criteria.map(({ id }) => id);
-  const productEntries = productIds
-    .filter((id) => !(options.omit_product_ids ?? []).includes(id))
-    .map((id) => ({
-      id,
-      status: options.product_status ?? "passed" as const,
-      evidence: "Bound product evidence."
-    }));
-  const technicalEntries = technicalIds
-    .filter((id) => !(options.omit_technical_ids ?? []).includes(id))
-    .map((id) => ({
-      id,
-      status: options.technical_status ?? "passed" as const,
-      evidence: "Bound technical evidence."
-    }));
-  if (options.extra_product_id) {
-    productEntries.push({ id: options.extra_product_id, status: "passed", evidence: "Unexpected evidence." });
+export async function writeQueuedV3Run(root: string, runId: string, options: QueuedRunOptions = {}) {
+  if (!existsSync(join(root, ".git"))) {
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" });
+    git("init", "--quiet");
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "--allow-empty", "-m", "initial");
   }
-  if (options.extra_technical_id) {
-    technicalEntries.push({ id: options.extra_technical_id, status: "passed", evidence: "Unexpected evidence." });
-  }
-  const status = options.status ?? "completed";
-  const result = DelegationResultV3Schema.parse({
-    schema_version: 3,
-    repo_id: manifest.repo_id,
-    run_id: manifest.run_id,
-    status,
-    summary: options.summary ?? (status === "completed" ? "Implemented and verified." : "Blocked with structured evidence."),
-    changed_files: changedFiles,
-    connected_changes: options.connected_changes ?? changedFiles.map((path) => ({
-      path,
-      reason: "This connected change was required for the declared outcome."
-    })),
-    commands_run: [],
-    tests: [],
-    product_acceptance_criteria: productEntries,
-    technical_acceptance_criteria: technicalEntries,
-    scope_extension_required: options.scope_extension_required ?? [],
-    blockers: options.blockers ?? (status === "blocked" && (options.scope_extension_required?.length ?? 0) === 0
-      ? ["Runner cannot complete inside the current authorization boundary."]
-      : []),
-    followups: []
+  const { repo_id = "fixture", runner = "codex_app_server", created_at, ...rest } = options;
+  const tasks = new DelegationV3TaskService(root, new PathSandbox(root), new WritePolicy(runnerWrites),
+    () => new Date(created_at ?? "2026-07-19T00:00:00.000Z"));
+  const { manifest_path } = await tasks.write({
+    repo_id, run_id: runId, prompt: "Inspect the fixture.", authorization_scope: ["src/**"],
+    runner: { requested_runner: runner, ...rest }
   });
-  await writeFile(join(root, paths.resultJsonPath), `${JSON.stringify(result, null, 2)}\n`, "utf8");
-  return result;
+  return DelegationRunManifestV3Schema.parse(JSON.parse(await readFile(join(root, manifest_path), "utf8")));
 }
 
-export function runnerStatusBinding(
-  runId: string,
-  manifestVersion: 1 | 2 | 3 = 1,
-  reviewRequirement: "product_required" | "technical_only" = "technical_only"
-) {
+export async function writeHistoricalV3Run(root: string, runId: string, requested_runner?: AgentRunnerName) {
+  const original = await writeQueuedV3Run(root, runId);
+  const runner = requested_runner ? { mode: "queued" as const, requested_runner } : { mode: "manual" as const };
+  const record = { ...original, task_kind: "technical_infrastructure", task: { ...original.task, runner } };
+  record.task_sha256 = delegationTaskSha256V3(record.task);
+  await writeFile(join(root, original.manifest_path), JSON.stringify(record));
+  return record;
+}
+
+export function runnerStatusBinding(runId: string, manifestVersion: 1 | 2 | 3 = 1) {
   const paths = codexRunPaths(runId);
   return {
     manifest_version: manifestVersion,
-    review_requirement: manifestVersion === 3 ? reviewRequirement : "legacy_unavailable" as const,
     prompt_path: paths.promptPath,
     ...(manifestVersion === 3 ? {} : { legacy_result_path: paths.resultPath }),
     result_json_path: paths.resultJsonPath

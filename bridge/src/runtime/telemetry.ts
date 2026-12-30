@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { exceptionSummary, redactDiagnostic } from "./diagnostics.js";
 import { redactSensitiveText } from "./result-envelope.js";
 
 export type RequestTelemetryContext = {
@@ -14,6 +15,8 @@ export type RequestTelemetryContext = {
 type AuditEvent = {
   tool: string;
   repo_id?: string;
+  run_id?: string;
+  run_ids?: string[];
   paths?: string[];
   counts?: Record<string, number>;
   truncated?: boolean;
@@ -62,7 +65,7 @@ export function withRequestTelemetry<T>(
   return requestTelemetry.run(context, fn);
 }
 
-function getRequestTelemetry(): RequestTelemetryContext | undefined {
+export function getRequestTelemetry(): RequestTelemetryContext | undefined {
   return requestTelemetry.getStore();
 }
 
@@ -70,7 +73,7 @@ function sanitizeAuditLabel(value: string | undefined): string | undefined {
   if (value === undefined) {
     return undefined;
   }
-  return redactSensitiveText(value).slice(0, AUDIT_LABEL_MAX_LENGTH);
+  return redactSensitiveText(value).replace(/[\r\n]+/g, " ").slice(0, AUDIT_LABEL_MAX_LENGTH);
 }
 
 function getLogFormat(): LogFormat {
@@ -124,6 +127,8 @@ function formatAuditLine(event: AuditEvent): string {
     colorize("*", "cyan"),
     event.tool,
     event.repo_id ? `repo=${event.repo_id}` : undefined,
+    event.run_id ? `run_id=${event.run_id}` : undefined,
+    event.run_ids ? `run_ids=${event.run_ids.join(",")}` : undefined,
     event.truncated === true ? "truncated=true" : undefined,
     event.request_id ? `req=${shortRequestId(event.request_id)}` : undefined
   ]);
@@ -161,7 +166,9 @@ export function createAuditEvent(event: AuditEvent): AuditEvent {
   const safe: AuditEvent = {
     request_id: event.request_id ?? context?.request_id,
     tool: event.tool,
-    repo_id: event.repo_id,
+    repo_id: sanitizeAuditLabel(event.repo_id),
+    run_id: sanitizeAuditLabel(event.run_id),
+    run_ids: event.run_ids?.map(redactSensitiveText),
     counts: event.counts,
     truncated: event.truncated,
     mcp_method: sanitizeAuditLabel(event.mcp_method ?? context?.mcp_method),
@@ -173,12 +180,17 @@ export function createAuditEvent(event: AuditEvent): AuditEvent {
 }
 
 export function audit(event: AuditEvent): void {
-  const safe = createAuditEvent(event);
+  emitAudit(createAuditEvent(event));
+}
+
+function emitAudit(safe: AuditEvent | RequestAuditEvent): void {
+  const timestamp = new Date().toISOString();
   if (getLogFormat() === "pretty") {
-    console.error(formatAuditLine(safe));
+    const line = "event" in safe ? formatRequestAuditLine(safe) : formatAuditLine(safe);
+    console.error(`${timestamp} ${line}`);
     return;
   }
-  console.error(JSON.stringify({ level: "audit", ...safe }));
+  console.error(JSON.stringify({ level: "audit", ...safe, timestamp }));
 }
 
 function createRequestAuditEvent(event: RequestAuditEvent): RequestAuditEvent {
@@ -197,16 +209,44 @@ function createRequestAuditEvent(event: RequestAuditEvent): RequestAuditEvent {
 }
 
 export function requestAudit(event: RequestAuditEvent): void {
-  const safe = createRequestAuditEvent(event);
-  if (getLogFormat() === "pretty") {
-    console.error(formatRequestAuditLine(safe));
-    return;
-  }
-  console.error(JSON.stringify({ level: "audit", ...safe }));
+  emitAudit(createRequestAuditEvent(event));
 }
 
 function withoutUndefinedAuditFields(event: AuditEvent): AuditEvent {
   return Object.fromEntries(
     Object.entries(event).filter(([, value]) => value !== undefined)
   ) as AuditEvent;
+}
+
+/** Never log a tool input, an upstream response, an environment, or a stack. */
+export function serviceEvent(
+  event: string,
+  fields: Record<string, string | number | boolean | null | undefined>,
+  error?: unknown
+): void {
+  try {
+    const labels = Object.fromEntries(Object.entries(fields).map(([key, value]) => [
+      key, typeof value === "string" ? redactDiagnostic(value).slice(0, 256) : value
+    ]));
+    console.error(JSON.stringify({
+      timestamp: new Date().toISOString(),
+      request_id: getRequestTelemetry()?.request_id,
+      event,
+      ...labels,
+      ...(error === undefined ? {} : exceptionSummary(error))
+    }));
+  } catch {
+    // Logging must not interrupt execution or replace a real RPC error.
+  }
+}
+
+export function requestFailure(category: McpRequestErrorCategory, error: unknown) {
+  const request_id = getRequestTelemetry()?.request_id ?? createRequestId();
+  const { exception, code, detail } = exceptionSummary(error);
+  serviceEvent("mcp_transport_failure", { request_id, category }, error);
+  return {
+    code: -32603,
+    message: `MCP ${category} failed (${code ?? exception}): ${detail} [request ${request_id}]`,
+    data: { request_id, category, exception, code }
+  };
 }

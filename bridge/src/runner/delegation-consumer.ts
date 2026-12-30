@@ -1,3 +1,4 @@
+import { serviceEvent } from "../runtime/telemetry.js";
 import { ignoreArtifactReadError } from "../runtime/errors.js";
 import { TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
@@ -47,6 +48,7 @@ export class DelegationConsumer {
         event_type: "claimed",
         timestamp
       });
+      serviceEvent("runner_claimed", { repo_id: current.repoId, run_id: current.runId, runner: status.runner });
       return {
         repoId: current.repoId,
         runId: current.runId,
@@ -154,7 +156,7 @@ export class DelegationConsumer {
    * The single terminal writer of a bounded recovery episode that expired
    * without authoritative evidence (Stage 7D). The run's current status is
    * spread forward at `revision + 1` with its terminal timestamp, and exactly
-   * one `failed` event carries the bounded code; nothing else is touched. The
+   * one `unknown` event carries the bounded code; nothing else is touched. The
    * control-plane binding and the attempt record - including the expired
    * episode that justifies this decision - stay exactly as they were, so the
    * upstream operation stays observable and its id is never rewritten,
@@ -195,7 +197,7 @@ export class DelegationConsumer {
         status,
         summary: RUNNER_RECOVERY_EXHAUSTED
       },
-      "failed"
+      "unknown"
     );
   }
 
@@ -250,23 +252,20 @@ function assertClaimable(status: AgentRunnerStatus | undefined): void {
 
 function buildClaimedStatus(selected: EligibleDelegationRun, timestamp: string) {
   const existingStatus = selected.existingStatus;
-  const baseStatus = existingStatus ?? {
+  const baseStatus = {
     result_found: false,
     head_before: null,
     head_after: null,
     worktree_fingerprint_before: null,
     worktree_fingerprint_after: null,
     changed_paths: [],
-    validation: { status: "missing" as const, profile: null, artifact_path: null },
-    commit: { attempted: false, allowed: false, status: "skipped" as const, commit_sha: null },
-    warnings: []
+    warnings: existingStatus?.warnings ?? []
   };
 
   return {
     ...baseStatus,
     schema_version: 2 as const,
     manifest_version: 3 as const,
-    review_requirement: selected.run.manifest.review_requirement,
     repo_id: selected.repoId,
     run_id: selected.runId,
     runner: runnerFor(selected.run),

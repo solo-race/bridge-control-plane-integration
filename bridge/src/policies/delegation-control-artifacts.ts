@@ -6,6 +6,7 @@ const AGENT_RUN_PREFIX = `${AGENT_RUNNER_RUNS_DIR}/`;
 const INTERNAL_RUN_FILES = new Set([
   "runner.session.json",
   "runner.attempt.json",
+  "runner.failure.json",
   "runner.lock.json",
   "runner.lock.json.replace",
   "runner.control-plane.json",
@@ -60,4 +61,13 @@ export function isDelegationControlArtifact(repoPath: string): boolean {
   return [...INTERNAL_RUN_FILES].some(
     (file) => relativeToRun === file || relativeToRun.startsWith(`${file}.tmp-`)
   ) || INTERNAL_REPLY_PATTERN.test(relativeToRun);
+}
+
+// Run metadata can change while another task owns the worktree. Exclude it
+// from dirty-file attribution, never from committed-path inspection.
+export function isRunMetadata(path: string): boolean {
+  return path.startsWith(AGENT_RUN_PREFIX)
+    || path === ".chatgpt/operations/last-write.json"
+    || path === ".chatgpt/operations/ledger.jsonl"
+    || /^\.chatgpt\/validation\/(latest\.json|validation-[^/]+\/result\.json)$/.test(path);
 }

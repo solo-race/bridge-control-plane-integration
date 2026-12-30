@@ -17,8 +17,8 @@ import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { GitService } from "../services/git-service.js";
 import { evaluateCodexRunIntegrity } from "../services/codex-run-integrity.js";
 import { codexRunPaths } from "../services/codex-run-paths.js";
-import { hasBoundReviewGate } from "../services/delegation-gate-service.js";
-import { indexedBaselineDrift } from "../services/codex-review-evidence.js";
+import { assertDelegationAuthorization } from "../services/codex-task-policy.js";
+import { indexedBaselineDrift } from "./observed-execution.js";
 import type { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
 import { recordSteeringRuntime, STEERING_WRITE_FAILED } from "./steering-runtime.js";
 import { runnerFor } from "./delegation-binding.js";
@@ -51,6 +51,7 @@ import {
   STOP_INTENT_STATUS,
   guidanceWarning,
   loadStopIntent,
+  recordLastFailure,
   requestRuntimeStop,
   attemptStopIntent
 } from "./delegation-recovery.js";
@@ -108,8 +109,8 @@ function assertSubmittedOperation(
     || projectMismatch
   ) {
     throw projectMismatch
-      ? controlPlaneResponseInvalid()
-      : controlPlaneOperationIdentityInvalid();
+      ? controlPlaneResponseInvalid("codex_submit_task")
+      : controlPlaneOperationIdentityInvalid("codex_submit_task");
   }
 }
 
@@ -120,11 +121,11 @@ function inconsistentStartAttempt(): RepoReaderError {
   );
 }
 
-function controlPlaneResponseInvalid(): RepoReaderError {
+function controlPlaneResponseInvalid(tool?: "codex_submit_task"): RepoReaderError {
   return new RepoReaderError(
     "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
     "Codex control plane returned a project identity that does not match preflight.",
-    { diagnostics: { category: "project_identity" } }
+    { diagnostics: { category: "project_identity", tool } }
   );
 }
 
@@ -152,11 +153,9 @@ export async function reconcileOwnedSubmission(
   // it names.
   const hasOperationBinding = state !== undefined && state.operation_id !== null;
   const { manifest } = selected.run;
-  // New observed runs and Pi checkpoint the target before submit. Accounting
-  // alone is not evidence: it can start after a connection error.
-  const mayHaveSubmitted = pi || manifest.result_mode
-    ? state?.project_id != null || state?.pi_cwd_submission === true
-    : attempt !== undefined;
+  // The submit target is checkpointed before dispatch. Accounting alone is
+  // not submission evidence: it can start after a connection error.
+  const mayHaveSubmitted = state?.project_id != null || state?.pi_cwd_submission === true;
   let stopIntent = await loadStopIntent(consumer, selected.repoId, selected.runId);
   if (!hasOperationBinding && stopIntent === undefined && await consumer.remainingRuntimeMs(selected, status) === 0) {
     stopIntent = await requestRuntimeStop(consumer, selected);
@@ -251,22 +250,23 @@ export async function reconcileOwnedSubmission(
         || error.diagnostics.tool !== "codex_preflight_project_run"
         || error.diagnostics.upstream_code !== "INVALID_ARGUMENT"
       ) throw error;
+      await recordLastFailure(consumer, selected, error.diagnostics);
       return await closeRejectedSubmission(consumer, selected, status, error.code);
     }
-    if (manifest.result_mode) {
-      const paths = codexRunPaths(selected.runId);
-      const [prompt, gateBound] = await Promise.all([
-        readSafeRunArtifact(selected.root, paths.promptPath, MAX_HANDOFF_BYTES),
-        hasBoundReviewGate(selected.root, manifest)
-      ]);
-      if (!gateBound || !evaluateCodexRunIntegrity(manifest, prompt, paths).integrity.manifest_bound) {
-        // A lost submit acknowledgement could hide a live operation. Never
-        // turn an uncertain replay into a spurious local terminal.
-        if (mayHaveSubmitted) throw policyBlocked("handoff_changed", "Restore the bound task before retrying submission.");
-        return await closeRejectedSubmission(consumer, selected, status, "RUNNER_HANDOFF_CHANGED_BEFORE_SUBMISSION");
+    const paths = codexRunPaths(selected.runId);
+    const prompt = await readSafeRunArtifact(selected.root, paths.promptPath, MAX_HANDOFF_BYTES);
+    try {
+      if (!evaluateCodexRunIntegrity(manifest, prompt, paths).integrity.manifest_bound) {
+        throw policyBlocked("handoff_changed", "The bound task changed before submission.");
       }
+      await assertDelegationAuthorization(selected.root, manifest, consumer.registry.get(selected.repoId).writes ?? {});
+    } catch (error) {
+      // An earlier submit may still be live. A changed policy or task must
+      // prevent its replay without inventing a terminal for that operation.
+      if (mayHaveSubmitted || !(error instanceof RepoReaderError)) throw error;
+      return await closeRejectedSubmission(consumer, selected, status, "RUNNER_HANDOFF_CHANGED_BEFORE_SUBMISSION");
     }
-    if ((pi || manifest.result_mode) && !mayHaveSubmitted) {
+    if (!mayHaveSubmitted) {
       const git = new GitService(selected.root);
       const gitStatus = await git.status();
       const [fingerprint, currentPathStates] = await Promise.all([
@@ -290,9 +290,9 @@ export async function reconcileOwnedSubmission(
       if (state.resume_thread_id === undefined) {
         const source = await readResumeSourceBinding(selected.root, selected.repoId, selected.runId, state.resume_from_run_id, runner);
         const prior = await readBoundOperation(adapter, bindingFromState(source));
-        const resumable = pi
+        const resumable = prior.reconciliationState?.trustedTerminal && (pi
           ? TERMINAL_OPERATION_STATUSES.has(prior.status) && prior.turnId !== null
-          : prior.status === "completed";
+          : prior.status === "completed");
         if (!resumable || prior.threadId === null || prior.projectId === null
           || (projectId !== undefined && prior.projectId !== projectId)) {
           throw policyBlocked("invalid_resume_source", pi
@@ -353,6 +353,7 @@ export async function reconcileOwnedSubmission(
       if (status.status !== "claimed" || !(error instanceof RepoReaderError)) throw error;
       const code = conclusiveSubmitRejection(error, runner, mayHaveSubmitted);
       if (code === undefined) throw error;
+      await recordLastFailure(consumer, selected, error.diagnostics);
       const detail = error.diagnostics.upstream_message;
       return await closeRejectedSubmission(consumer, selected, status, code, pi && typeof detail === "string" ? detail : undefined);
     }
@@ -405,7 +406,8 @@ async function convergeLocalSubmission(
     }
   }
   const observed = buildSubmittedObservation(selected, status, operation);
-  if (status.status === "awaiting_input") {
+  if (status.status === "awaiting_input" || (TERMINAL_OPERATION_STATUSES.has(operation.status)
+    && (status.status === "running" || operation.reconciliationState != null))) {
     const mapped = await mapObservedOperation(consumer, observed, adapter);
     return mapped.stopReason === undefined
       ? mapped.observed

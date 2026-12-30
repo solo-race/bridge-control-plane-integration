@@ -116,6 +116,12 @@ export class DelegationRunStore {
     if (raw === undefined) return undefined;
     try {
       const value = JSON.parse(raw) as unknown;
+      // Retired instructions are not execution facts. Ignore them in memory;
+      // never migrate historical records by rewriting the original files.
+      if (isRecord(value)) {
+        delete value.review;
+        delete value.review_requirement;
+      }
       if (isRecord(value) && value.schema_version === 1) {
         const legacy = LegacyAgentRunnerStatusV1Schema.parse(value);
         return normalizeLegacyStatus(legacy, await this.readRun(runId));
@@ -202,20 +208,9 @@ function normalizeLegacyStatus(
   run: DelegationRunRecord
 ): AgentRunnerStatus {
   const manifestVersion = run.manifest.schema_version;
-  const reviewRequirement = manifestVersion === 3
-    ? run.manifest.review_requirement
-    : "legacy_unavailable" as const;
-  const review = status.review
-    ? {
-        repo_codex_review: status.review.repo_codex_review,
-        ...(manifestVersion === 3 ? {} : { legacy_repo_ship_review: status.review.repo_ship_review }),
-        instructions: status.review.instructions
-      }
-    : undefined;
   return AgentRunnerStatusSchema.parse({
     schema_version: 2,
     manifest_version: manifestVersion,
-    review_requirement: reviewRequirement,
     repo_id: status.repo_id,
     run_id: status.run_id,
     runner: status.runner,
@@ -235,7 +230,6 @@ function normalizeLegacyStatus(
     changed_paths: status.changed_paths,
     validation: status.validation,
     commit: status.commit,
-    ...(review ? { review } : {}),
     warnings: status.warnings
   });
 }

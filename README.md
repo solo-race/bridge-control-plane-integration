@@ -67,6 +67,7 @@ unregistered worktrees. Both checks use local Codex and Pi fixtures, not live mo
 ```bash
 cd bridge
 node --import tsx scripts/smoke-control-plane.mjs
+node --import tsx scripts/smoke-service-restarts.mjs
 node scripts/smoke-workspace-cli.mjs  # Linux only
 cd ..
 ```

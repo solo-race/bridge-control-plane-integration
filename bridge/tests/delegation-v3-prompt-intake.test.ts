@@ -37,7 +37,7 @@ test.for([
   const registry = await RootRegistry.fromConfig({
     repos: [{
       repo_id: "fixture", display_name: "Fixture", root, pi_project_id: "mock-pi",
-      writes: { enabled: true, allowed_globs: [".chatgpt/codex-runs/**"] }
+      writes: { enabled: true, allowed_globs: [".chatgpt/codex-runs/**", "src/**"] }
     }],
     delegation_runner: { enabled: true, repos: ["fixture"], control_plane: { executable: plane.executablePath } }
   });
@@ -53,14 +53,21 @@ test.for([
   };
   const writeSchema = tools.find((tool) => tool.name === "repo_write_codex_task")!.inputSchema;
   expect(writeSchema.properties).toHaveProperty("prompt");
-  expect(writeSchema.required).toEqual(["repo_id", "authorization_scope"]);
+  expect(writeSchema.required).toEqual(["repo_id", "prompt", "runner"]);
+  expect(writeSchema.properties).not.toHaveProperty("task_kind");
+  expect(writeSchema.properties).not.toHaveProperty("technical_acceptance_criteria");
+  const forbidden = await client.callTool({
+    name: "repo_write_codex_task", arguments: { ...input, authorization_scope: ["outside/**"] }
+  });
+  expect(forbidden).toMatchObject({ isError: true, structuredContent: { error: { code: "WRITE_NOT_ALLOWED_GLOB" } } });
   const preview = await client.callTool({ name: "repo_prepare_codex_task", arguments: input });
   const prepared = toolContracts.repo_prepare_codex_task.output.parse(preview.structuredContent);
   const response = await client.callTool({
     name: "repo_write_codex_task", arguments: { ...input, run_id: prepared.run_id }
   });
   const written = toolContracts.repo_write_codex_task.output.parse(response.structuredContent);
-  expect(written).toMatchObject({ task_kind: "prompt", run_id: prepared.run_id, review_requirement: "technical_only" });
+  expect(written).toMatchObject({ run_id: prepared.run_id, authorization: prepared.authorization });
+  expect(written.written_paths).toEqual([written.prompt_path, written.manifest_path]);
   expect(await readFile(join(root, written.prompt_path), "utf8")).toContain(input.prompt);
   expect(await plane.readLaunches()).toEqual([]);
 
@@ -109,9 +116,9 @@ test.for([
   expect(requested.cancel).toMatchObject({ state: "requested", interrupt_attempts: 0, acknowledged_at: null });
   expect((await plane.readCalls()).some(({ name }) => name === "codex_interrupt_turn")).toBe(false);
   const stopped = await consumer.pollSubmitted(candidate);
-  expect(stopped.status.status).toBe("canceled");
-  expect(stopped.status.execution).toMatchObject({ outcome: "canceled", tests: "not_observed" });
-  expect(await cancel()).toMatchObject({ status: "canceled", cancel_state: "already_terminal" });
+  expect(stopped.status.status).toBe("interrupted");
+  expect(stopped.status.execution).toMatchObject({ outcome: "interrupted", tests: "not_observed" });
+  expect(await cancel()).toMatchObject({ status: "interrupted", cancel_state: "already_terminal" });
   const settled = await readRun(written.run_id, requested.revision);
   expect(settled.cancel).toEqual({
     state: "acked", reason: "cancel_requested", requested_at: receipt.requested_at,
@@ -122,7 +129,7 @@ test.for([
   ]);
 
   const other = await client.callTool({
-    name: "repo_write_codex_task", arguments: { ...input, title: "Cancel before claim" }
+    name: "repo_write_codex_task", arguments: { repo_id: input.repo_id, runner: input.runner, prompt: "Cancel before claim" }
   });
   const queued = toolContracts.repo_write_codex_task.output.parse(other.structuredContent);
   const launches = await plane.readLaunches();
@@ -133,7 +140,7 @@ test.for([
   const offline = new DelegationConsumer({ registry });
   onTestFinished(() => offline.close());
   await offline.claim(target);
-  expect(await offline.submitClaimed(target)).toMatchObject({ submissionStopReason: "stopped", status: { status: "canceled" } });
-  expect(await readRun(queued.run_id)).toMatchObject({ effective_status: "canceled", cancel: { interrupt_attempts: 0 } });
+  expect(await offline.submitClaimed(target)).toMatchObject({ submissionStopReason: "stopped", status: { status: "interrupted" } });
+  expect(await readRun(queued.run_id)).toMatchObject({ effective_status: "interrupted", cancel: { interrupt_attempts: 0 } });
   expect(await plane.readLaunches()).toEqual(launches);
 });

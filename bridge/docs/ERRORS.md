@@ -17,14 +17,13 @@ All tool errors return:
     "retryable": false,
     "diagnostics": {
       "rolled_back_paths": ["docs/example.md"],
-      "failed_path": "src/example.ts",
-      "recovery_hint": "Run repo_git_review and use its repo_write_recover payload for paths whose rollback failed."
+      "failed_path": "src/example.ts"
     }
   }
 }
 ```
 
-`error.diagnostics` is optional. Some write and git-operation errors include safe machine-readable diagnostics such as repo-relative applied or rolled-back paths, HEAD SHAs, or recovery hints. Diagnostics never include file contents, snippets, raw diffs, secret values, absolute paths, environment values, raw command output, or stack traces.
+`error.diagnostics` is optional. Some write and git-operation errors include safe machine-readable diagnostics such as repo-relative applied or rolled-back paths, HEAD SHAs, or a bounded failure category. Diagnostics never include file contents, snippets, raw diffs, secret values, absolute paths, environment values, raw command output, or stack traces.
 
 ## Inventory
 
@@ -66,7 +65,9 @@ All tool errors return:
 | `CLEANUP_UNSAFE_PATH` | Cleanup target was broad, unsafe, Git-internal, or would remove a nested repository. |
 | `CLEANUP_TRACKED_PATH` | Git tracks the cleanup target or one of its descendants. If Git cannot reliably determine tracking, cleanup stops with `GIT_ERROR` or `SIZE_LIMIT_EXCEEDED`. |
 | `CLEANUP_NOT_ALLOWED_GLOB` | Cleanup target did not match `operations.cleanup_allowed_globs`. |
-| `VALIDATION_ERROR` | Tool input failed validation, such as invalid regex syntax or missing required read targets. |
+| `VALIDATION_ERROR` | Tool input failed validation, such as invalid regex syntax or missing required read targets. For an expired service-log cursor, restart without the cursor. |
+| `SERVICE_LOGS_DISABLED` | The Bridge operator has not enabled host-wide service log access. |
+| `SERVICE_LOGS_UNAVAILABLE` | The platform is unsupported or the selected log cannot be read. Check the [local log source and permissions](SETUP.md#read-only-service-logs). |
 | `VALIDATION_DISABLED` | Repository validation is disabled because operations validation has not been explicitly enabled. |
 | `VALIDATION_PROFILE_UNAVAILABLE` | Requested validation profile could not be resolved from an npm script or supported safe project runner. |
 | `VALIDATION_NODE_RUNTIME_UNAVAILABLE` | Repository requests an exact Node.js version, but no matching safe installed runtime exists under a supported manager root. |

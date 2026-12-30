@@ -1,11 +1,10 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   AGENT_RUNNER_RUNS_DIR,
   AgentRunnerLockSchema,
@@ -16,13 +15,14 @@ import {
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationSupervisorStore } from "../src/delegation/supervisor-store.js";
+import { RunnerLockStore } from "../src/delegation/runner-lock-store.js";
+import { writeSafeRunJson } from "../src/delegation/safe-artifact.js";
 import { runPaths } from "../src/delegation/run-store.js";
 import { POLL_IDLE_SLICE_MS } from "../src/runner/delegation-polling.js";
 import type { RunnerDaemonResult } from "../src/runner/runner-daemon.js";
 import { ObservingDaemon } from "./fixtures/observing-daemon.js";
 import type { DelegationRunnerSettings, RunnerStartupEnabled } from "../src/runner/runner-config.js";
 import { RepoReaderError } from "../src/runtime/errors.js";
-import { GitService } from "../src/services/git-service.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import {
   createFakeControlPlane,
@@ -30,17 +30,14 @@ import {
   type FakeControlPlaneCall,
   type FakeControlPlaneOptions
 } from "./fixtures/fake-control-plane-executable.js";
-import { removeRepoFixture } from "./fixtures/repo-fixture.js";
-import {
-  writeQueuedV3Run,
-  writeV3Result,
-  type QueuedV3RunOptions
-} from "./fixtures/delegation-v3-run-fixture.js";
+import { createTempDirectory, removeRepoFixture } from "./fixtures/repo-fixture.js";
+import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const execFileAsync = promisify(execFile);
 const tempRoots: string[] = [];
 const startedDaemons: Array<{ daemon: ObservingDaemon; result: Promise<RunnerDaemonResult> }> = [];
 const TEST_TIMEOUT_MS = 90_000;
+const utcTimestamp = expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
 /** A stop request must land long before this window in the responsiveness tests. */
 const STOP_WINDOW_MS = 5_000;
 /**
@@ -50,6 +47,7 @@ const STOP_WINDOW_MS = 5_000;
 const RECOVERY_WAIT_MS = 60_000;
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const { daemon, result } of startedDaemons.splice(0)) {
     daemon.requestStop("requested");
     await result.catch(() => undefined);
@@ -66,7 +64,8 @@ describe("runner daemon consumer loop", () => {
     const runId = "2026-09-15T100000Z-daemon-complete";
     await prepareRun(fixture, "fixture", runId);
     const { root } = repoOf(fixture, "fixture");
-    const { daemon, result } = startDaemon(fixture);
+    const events: string[] = [];
+    const { daemon, result } = startDaemon(fixture, {}, (line) => events.push(line));
 
     // The daemon owns the run from the first pass, and the slot is released
     // only after the shared finalizer persisted the terminal status. Every
@@ -97,10 +96,14 @@ describe("runner daemon consumer loop", () => {
 
     expect(finished.stopReason).toBe("requested");
     expect(finished.passes).toBeGreaterThanOrEqual(2);
+    expect(events.map(line => JSON.parse(line))).toEqual([
+      { timestamp: utcTimestamp, event: "runner_admitted", run_id: runId, kind: "queued" },
+      { timestamp: utcTimestamp, event: "runner_terminal", run_id: runId, status: "completed" }
+    ]);
     expect(finished.lastPass?.repos.map((repo) => repo.repoId)).toEqual(["fixture"]);
     expect(await readStatus(root, runId)).toMatchObject({
       status: "completed",
-      result_found: true,
+      result_found: false, execution: { outcome: "completed", trusted_terminal: true },
       revision: 3
     });
     expect(daemon.snapshot()).toMatchObject({ status: "stopped", activeRunId: null });
@@ -180,9 +183,7 @@ describe("runner daemon consumer loop", () => {
     expect(await readStatus(repoOf(fixture, "alpha").root, queued)).toBeUndefined();
 
     const betaLease = await readLease(lock("beta"));
-    await installForeignLease(lock("alpha"), AgentRunnerLockSchema.parse({
-      ...await readLease(lock("alpha")), owner_id: "foreign", lease_token: randomUUID()
-    }));
+    const foreign = takeOverBeforeRefresh(repoOf(fixture, "alpha").root, await readLease(lock("alpha")));
     await waitFor("gamma to fill only the lost slot", async () =>
       (await callsNamed(fixture, "codex_get_operation_status")).length >= 3);
     expect(first.daemon.snapshot().activeRuns.map((run) => run.repoId)).toEqual(["beta", "gamma"]);
@@ -191,7 +192,7 @@ describe("runner daemon consumer loop", () => {
     first.daemon.requestStop("requested");
     await first.result;
     expect(first.daemon.snapshot().activeRuns).toEqual([]);
-    expect((await readLease(lock("alpha"))).owner_id).toBe("foreign");
+    expect(await readLease(lock("alpha"))).toEqual(foreign);
     for (const repoId of ["beta", "gamma"]) await expectMissingArtifact(lock(repoId));
 
     await prepareRun(fixture, "beta", queued);
@@ -272,7 +273,7 @@ describe("runner daemon consumer loop", () => {
     daemon.requestStop("requested");
     await result;
 
-    expect(await readStatus(root, parkedRun)).toMatchObject({ status: "completed", result_found: true });
+    expect(await readStatus(root, parkedRun)).toMatchObject({ status: "completed", result_found: false, execution: { outcome: "completed", trusted_terminal: true } });
     // The stop lands before the next pass can admit the other eligible run.
     expect(await readStatus(root, waitingRun)).toBeUndefined();
     await expectNoInterrupts(fixture);
@@ -316,7 +317,7 @@ describe("runner daemon consumer loop", () => {
       recommendedPollAfterSeconds: 30
     });
     const runId = "2026-09-15T104000Z-daemon-long-poll";
-    await prepareRun(fixture, "fixture", runId, { result: false });
+    await prepareRun(fixture, "fixture", runId);
     const { root } = repoOf(fixture, "fixture");
     const { daemon, result } = startDaemon(fixture);
 
@@ -408,14 +409,7 @@ describe("runner daemon consumer loop", () => {
     expect(before).toMatchObject({ status: "running" });
 
     const lockPath = join(root, runPaths(runId).lock_path);
-    const owned = await readLease(lockPath);
-    await installForeignLease(lockPath, AgentRunnerLockSchema.parse({
-      ...owned,
-      owner_id: "foreign-runner",
-      lease_token: randomUUID(),
-      acquired_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    }));
+    const foreign = takeOverBeforeRefresh(root, await readLease(lockPath));
 
     await waitFor(
       "the admission to be released",
@@ -425,7 +419,7 @@ describe("runner daemon consumer loop", () => {
     expect(daemon.snapshot().warnings).toContain("RUNNER_LOCK_LOST");
     expect(daemon.snapshot().admission).toBe("idle");
     // The daemon never steals, rewrites, or deletes another owner's lease.
-    expect(await readLease(lockPath)).toMatchObject({ owner_id: "foreign-runner" });
+    expect(await readLease(lockPath)).toEqual(foreign);
     expect(await readStatus(root, runId)).toEqual(before);
 
     const scansWhileForeign = daemon.snapshot().lastScanAt;
@@ -516,7 +510,7 @@ describe("runner daemon consumer loop", () => {
       recommendedPollAfterSeconds: 3
     });
     const runId = "2026-09-15T109000Z-daemon-heartbeat-slices";
-    await prepareRun(fixture, "fixture", runId, { result: false });
+    await prepareRun(fixture, "fixture", runId);
     const { root } = repoOf(fixture, "fixture");
     const { daemon, result } = startDaemon(fixture, { heartbeatIntervalMs: 200 });
 
@@ -554,20 +548,13 @@ describe("runner daemon consumer loop", () => {
       recommendedPollAfterSeconds: 30
     });
     const runId = "2026-09-15T110000Z-daemon-takeover-slices";
-    await prepareRun(fixture, "fixture", runId, { result: false });
+    await prepareRun(fixture, "fixture", runId);
     const { root } = repoOf(fixture, "fixture");
     const { daemon, result } = startDaemon(fixture, { heartbeatIntervalMs: 200 });
 
     await waitFor("the long upstream poll wait", async () => (await fixture.controlPlane.readLaunches()).length === 2);
     const lockPath = join(root, runPaths(runId).lock_path);
-    const owned = await readLease(lockPath);
-    await installForeignLease(lockPath, AgentRunnerLockSchema.parse({
-      ...owned,
-      owner_id: "foreign-runner",
-      lease_token: randomUUID(),
-      acquired_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    }));
+    const foreign = takeOverBeforeRefresh(root, await readLease(lockPath));
 
     // A thirty second recommendation must not hide the takeover: the heartbeat
     // between slices detects it within a few slices.
@@ -582,7 +569,7 @@ describe("runner daemon consumer loop", () => {
     const finished = await result;
 
     expect(finished.stopReason).toBe("requested");
-    expect(await readLease(lockPath)).toMatchObject({ owner_id: "foreign-runner" });
+    expect(await readLease(lockPath)).toEqual(foreign);
     expect(await submitIdentities(fixture)).toEqual([`gpt-repo:fixture:${runId}`]);
     await expectNoInterrupts(fixture);
   }, TEST_TIMEOUT_MS);
@@ -598,26 +585,33 @@ describe("runner daemon consumer loop", () => {
     daemon.requestStop("requested");
     await result;
 
-    expect(errors.map((line) => JSON.parse(line))).toEqual([{
-      code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
-      run_id: runId,
-      tool: "codex_health_summary",
-      category: "upstream_error",
-      upstream_code: "CODEX_STATE_BUSY"
-    }]);
+    expect(errors.map((line) => JSON.parse(line))).toEqual([
+      { timestamp: utcTimestamp, event: "runner_admitted", run_id: runId, kind: "queued" },
+      {
+        timestamp: utcTimestamp,
+        event: "runner_failure",
+        code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
+        run_id: runId,
+        tool: "codex_health_summary",
+        category: "upstream_error",
+        upstream_code: "CODEX_STATE_BUSY"
+      }
+    ]);
     expect(await submitIdentities(fixture)).toEqual([]);
   }, TEST_TIMEOUT_MS);
 
   test("preserves the scheduler error code when a detached poll's diagnostic sink fails", async () => {
     const fixture = await createFixture(["fixture"], { scenario: "health-tool-error" });
     await prepareRun(fixture, "fixture", "2026-09-15T107000Z-sink-error");
-    const { daemon, result } = startDaemon(fixture, { maxConcurrentTasks: 2 }, () => {
+    const { daemon, result } = startDaemon(fixture, { maxConcurrentTasks: 2 }, (line) => {
+      if (JSON.parse(line).event !== "runner_failure") return;
       throw new RepoReaderError("INTERNAL_ERROR", "diagnostic sink failed");
     });
 
     await waitFor("the scheduler warning", async () => daemon.snapshot().warnings.includes("INTERNAL_ERROR"));
     daemon.requestStop("requested");
     await result;
+    expect(daemon.snapshot().warnings).toContain("RUNNER_CONTROL_PLANE_CALL_FAILED");
     expect(daemon.snapshot().warnings).not.toContain("RUNNER_DAEMON_PASS_FAILED");
   }, TEST_TIMEOUT_MS);
 
@@ -665,7 +659,6 @@ describe("runner daemon consumer loop", () => {
 type RepoEntry = {
   repoId: string;
   root: string;
-  baseline: NonNullable<QueuedV3RunOptions["baseline"]>;
 };
 
 type Fixture = {
@@ -680,7 +673,7 @@ async function createFixture(
   repoIds: string[],
   controlPlaneOptions: Omit<FakeControlPlaneOptions, "directory" | "name">
 ): Promise<Fixture> {
-  const tempRoot = await mkdtemp(join(tmpdir(), "runner-daemon-loop-"));
+  const tempRoot = await createTempDirectory("runner-daemon-loop-");
   tempRoots.push(tempRoot);
 
   const repos = new Map<string, RepoEntry>();
@@ -690,6 +683,7 @@ async function createFixture(
   const repoSections = [...repos.values()].map(({ repoId, root }) => ({
     repo_id: repoId,
     display_name: `${repoId} fixture`,
+    writes: runnerWrites,
     root
   }));
   const configPath = join(tempRoot, "config.json");
@@ -717,20 +711,7 @@ async function createGitRepo(tempRoot: string, repoId: string): Promise<RepoEntr
   await git(root, ["add", "."]);
   await git(root, ["commit", "--quiet", "-m", "initial fixture"]);
 
-  const gitService = new GitService(root);
-  const status = await gitService.status();
-  const changedPaths = [...new Set(status.files.flatMap((file) => [file.original_path, file.path]
-    .filter((path): path is string => Boolean(path))))].sort((left, right) => left.localeCompare(right));
-  return {
-    repoId,
-    root,
-    baseline: {
-      head_sha: status.head_sha,
-      worktree_fingerprint: await gitService.worktreeFingerprint(),
-      initial_changed_paths: changedPaths,
-      initial_path_states: await gitService.pathStates(changedPaths)
-    }
-  };
+  return { repoId, root };
 }
 
 function startDaemon(
@@ -766,20 +747,13 @@ function startDaemon(
 async function prepareRun(
   fixture: Fixture,
   repoId: string,
-  runId: string,
-  options: { result?: boolean } = {}
+  runId: string
 ): Promise<void> {
-  const { root, baseline } = repoOf(fixture, repoId);
+  const { root } = repoOf(fixture, repoId);
   await writeQueuedV3Run(root, runId, {
     repo_id: repoId,
     runner: "codex_app_server",
-    validation: null,
-    baseline
   });
-  await writeFile(join(root, "src", "app.ts"), "export const app = 2;\n", "utf8");
-  if (options.result ?? true) {
-    await writeV3Result(root, runId, { changed_files: ["src/app.ts"] });
-  }
 }
 
 function repoOf(fixture: Fixture, repoId: string): RepoEntry {
@@ -805,40 +779,25 @@ async function readStatus(root: string, runId: string): Promise<AgentRunnerStatu
   return parsed.success ? parsed.data : undefined;
 }
 
-/**
- * Install a competing owner's lease and prove it is the one in place, retrying
- * if the daemon re-acquired its own lease in the window between the removal and
- * the replacement.
- */
-async function installForeignLease(path: string, lock: AgentRunnerLock): Promise<void> {
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    await takeOverLease(path, lock);
-    const installed = await readLease(path);
-    if (installed.owner_id === lock.owner_id && installed.lease_token === lock.lease_token) return;
-    await sleep(10);
-  }
-  throw new Error("The competing owner could not hold the lease.");
-}
-
-/**
- * Take the lease over the way a competing runner would: the previous lease is
- * removed and the replacement is created from a temporary file, so a concurrent
- * reader can never observe a partially written lease.
- */
-async function takeOverLease(path: string, lock: AgentRunnerLock): Promise<void> {
-  await rm(path, { force: true });
-  for (let attempt = 0; ; attempt += 1) {
-    const temporaryPath = `${path}.${randomUUID()}.tmp`;
-    await writeFile(temporaryPath, `${JSON.stringify(lock)}\n`, "utf8");
-    try {
-      await rename(temporaryPath, path);
-      return;
-    } catch (error) {
-      await rm(temporaryPath, { force: true }).catch(() => undefined);
-      if (attempt >= 2 || !isTransientWriteFailure(error)) throw error;
-      await sleep(25);
+// Exercise a completed takeover, not contention on the transient .replace
+// marker (RUNNER_LOCK_ACTIVE). Install the foreign lease between heartbeats
+// and let the real refresh detect the changed owner and token on disk.
+function takeOverBeforeRefresh(root: string, owned: AgentRunnerLock): AgentRunnerLock {
+  const now = new Date().toISOString();
+  const foreign = AgentRunnerLockSchema.parse({
+    ...owned, owner_id: "foreign-runner", lease_token: randomUUID(), acquired_at: now, updated_at: now
+  });
+  const refresh = RunnerLockStore.prototype.refresh;
+  const handoff = vi.spyOn(RunnerLockStore.prototype, "refresh").mockImplementation(async function (
+    this: RunnerLockStore, ownership
+  ) {
+    if (ownership.lease_token === owned.lease_token) {
+      handoff.mockRestore();
+      await writeSafeRunJson(root, runPaths(owned.run_id).lock_path, foreign);
     }
-  }
+    return refresh.call(this, ownership);
+  });
+  return foreign;
 }
 
 async function readLease(path: string): Promise<AgentRunnerLock> {
@@ -858,12 +817,6 @@ function isTransientReadFailure(error: unknown): boolean {
   return error instanceof Error
     && "code" in error
     && ["ENOENT", "EPERM", "EACCES", "EBUSY", "EIO"].includes(String(error.code));
-}
-
-function isTransientWriteFailure(error: unknown): boolean {
-  return error instanceof Error
-    && "code" in error
-    && ["EPERM", "EACCES", "EBUSY"].includes(String(error.code));
 }
 
 async function callsNamed(fixture: Fixture, name: string): Promise<FakeControlPlaneCall[]> {

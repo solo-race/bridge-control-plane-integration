@@ -1,7 +1,7 @@
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import { AgentRunnerLockSchema, type AgentRunnerStatus } from "../src/delegation/artifact-contracts.js";
 import { CancelIntentStore, cancelIntentPath, type CancelIntentReason } from "../src/delegation/cancel-intent-store.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
@@ -347,6 +347,7 @@ describe("Bridge cancellation", () => {
     };
     await writeQueuedV3Run(fixture.root, RUN_ID, { repo_id: "other", runner: "codex_app_server" });
     await reject();
+    await rm(join(fixture.root, runPaths(RUN_ID).run_dir), { recursive: true });
     await createRun(fixture, RUN_ID, "running");
     const runs = new DelegationRunStore(fixture.root);
     const status = (await runs.readStatus(RUN_ID))!;
@@ -401,9 +402,11 @@ describe("cancel entrypoint", () => {
       expect(await snapshotRunDirectory(fixture.root, RUN_ID)).toEqual(before);
       config.delegation_runner.repos = [REPO_ID];
       await save();
+      await rm(join(fixture.root, runPaths(RUN_ID).run_dir), { recursive: true });
       await writeQueuedV3Run(fixture.root, RUN_ID, { repo_id: "previous-id", runner: "codex_app_server" });
       expect((await run()).stderr.join()).toContain("does not match");
       expect(await new CancelIntentStore(fixture.root).read(REPO_ID, RUN_ID)).toBeUndefined();
+      await rm(join(fixture.root, runPaths(RUN_ID).run_dir), { recursive: true });
       await createRun(fixture, RUN_ID, "running");
       expect((await run()).code).toBe(0);
       expect((await new CancelIntentStore(fixture.root).read(REPO_ID, RUN_ID))?.state).toBe("requested");
@@ -726,7 +729,7 @@ describe("cancel entrypoint", () => {
 });
 
 async function createFixture(): Promise<CancelFixture> {
-  const tempRoot = await mkdtemp(join(tmpdir(), "cancel-intent-entrypoint-"));
+  const tempRoot = await createTempDirectory("cancel-intent-entrypoint-");
   tempRoots.push(tempRoot);
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });
@@ -756,7 +759,7 @@ async function createRun(
     runner: "codex_app_server",
     status,
     started_at: "2026-09-16T09:00:00.000Z",
-    ...runnerStatusBinding(runId, 3, "technical_only"),
+    ...runnerStatusBinding(runId, 3),
     result_found: false,
     validation: { status: "missing" },
     commit: { attempted: false, allowed: false, status: "skipped" }

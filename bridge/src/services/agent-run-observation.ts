@@ -1,5 +1,6 @@
 import type { AgentRunSummary } from "../contracts/agent-runs.contract.js";
 import type { AgentRunnerControlPlaneState } from "../delegation/artifact-contracts.js";
+import { planeTerminalOutcome, TERMINAL_OPERATION_STATUSES } from "../runner/control-plane-contracts.js";
 
 type Snapshot = NonNullable<AgentRunnerControlPlaneState["observation"]>;
 type Status = AgentRunnerControlPlaneState["last_external_status"];
@@ -30,13 +31,11 @@ export function publicAgentRunObservation(status: Status, snapshot: Snapshot, no
   const exited = observed?.process?.state === "exited";
   const disconnected = observed?.connection === "disconnected" || observed?.connection === "unresponsive";
   const failed = !!snapshot.communicationFailureAt || (!stale && disconnected);
-  const lost = status === "unknown_after_app_server_exit" || status === "orphaned"
-    || (status === "completed" && snapshot.reconciliationState?.trustedTerminal === false);
-  const settled = !lost && (observed?.state === "terminal" ||
-    ["completed", "failed", "aborted", "cancelled", "canceled", "interrupted"].includes(status ?? ""));
+  const terminal = status !== null && TERMINAL_OPERATION_STATUSES.has(status);
+  const settled = terminal && planeTerminalOutcome(status, snapshot.reconciliationState?.trustedTerminal) !== "unknown";
   const current = observed?.state === "current" && observed.currentStatus !== null
     && (observed.currentStatus === undefined || observed.currentStatus === status)
-    && !stale && !failed && !exited && !lost && !settled;
+    && !stale && !failed && !exited && !terminal;
   const result: PublicObservation = { ...snapshot, activity: "outcome_unknown" };
   if (observed) {
     const demote = observed.state === "current" && !current;

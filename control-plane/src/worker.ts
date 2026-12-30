@@ -9,7 +9,7 @@ import { clean_windows_path, is_absolute_path, path_key, ServerConfig } from "./
 import { redact_payload, redact_text } from "./diagnostics.js";
 import { CodexMcpError } from "./errors.js";
 import { operation_consumes_turn_slot, operation_is_write_turn, operation_thread_id, project_key } from "./lock_planner.js";
-import { configure_logging, get_logger } from "./logging_utils.js";
+import { configure_logging, get_logger, worker_event } from "./logging_utils.js";
 import { operation_request_from_row } from "./operation_payloads.js";
 import { ACTIVE_QUEUE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES } from "./statuses.js";
 import { apply_operation_policy, OPERATION_LEASE_TTL_SECONDS } from "./tool_inputs.js";
@@ -20,6 +20,14 @@ import { active_turn_operations, command_signal } from "./worker_service.js";
 const log = get_logger("worker");
 const RESOURCE_LOCK_TTL_SECONDS = 6 * 60 * 60;
 const message = (error: unknown) => redact_text(error instanceof Error ? error.message : String(error));
+
+function log_claim(operation_id: string, client_request_id: unknown): void {
+  // Only the Delegation run suffix is public. The repo label may contain colons.
+  const id = typeof client_request_id === "string"
+    ? /^gpt-repo:[^\0\r\n]{1,200}:(\d{4}-\d{2}-\d{2}T\d{6}Z-[a-z0-9][a-z0-9-]{0,79})$/.exec(client_request_id)?.[1] : undefined;
+  const run_id = id && redact_text(id) === id ? id : undefined;
+  worker_event("claimed", { operation_id, run_id });
+}
 
 interface Decision {
   allowed: boolean;
@@ -80,7 +88,7 @@ export class CentralWorker {
 
   private degraded(role: string, error: unknown): void {
     const last_error = message(error);
-    log.error("central worker failed role=%s error=%s", role, last_error);
+    worker_event("degraded", { role }, error);
     try { this.heartbeat({ status: "degraded", role, last_error }); }
     catch { /* A busy DB may have caused the original failure. Retry at the next heartbeat. */ }
   }
@@ -102,9 +110,10 @@ export class CentralWorker {
     try {
       this.heartbeat(running);
       log.info("central worker started worker_id=%s role=%s", this.worker_id, role);
+      worker_event("started");
       heartbeat = setInterval(() => {
         try { this.heartbeat(running); }
-        catch (error) { log.warning("heartbeat failed: %s", message(error)); }
+        catch (error) { worker_event("heartbeat_failed", { role }, error); }
       }, 5000);
       // Control commands must progress even if no turn slot is free.
       if (!this.observe) commands = this.command_loop(role);
@@ -128,6 +137,7 @@ export class CentralWorker {
       } finally {
         await this.service.close();
         log.info("central worker stopped worker_id=%s", this.worker_id);
+        worker_event("stopped");
       }
     }
   }
@@ -228,7 +238,7 @@ export class CentralWorker {
         } else if (error instanceof DOMException && error.name === "TimeoutError") {
           expire("running", claimed_at);
         } else {
-          log.error("worker command failed command_id=%s type=%s", command_id, command_type);
+          worker_event("command_failed", { command_id }, error);
           finish("failed", { ok: false, error: message(error) }, message(error));
         }
       } finally {
@@ -290,6 +300,7 @@ export class CentralWorker {
         return leased;
       });
       if (!claimed) continue;
+      log_claim(operation_id, claimed.client_request_id);
       // The executor starts on a microtask. close() may abort it before its
       // own lease cleanup is installed; don't strand the slot for a full TTL.
       try { operations.schedule_operation_if_needed(claimed); }
@@ -493,6 +504,8 @@ Run the Codex Control Plane MCP central worker.
 
 async function async_main(argv = process.argv.slice(2)): Promise<number> {
   let worker: CentralWorker;
+  const root = join(import.meta.dirname, "..");
+  configure_logging(root, { worker: true });
   try {
     const { values } = parseArgs({ args: argv, options: {
       observe: { type: "boolean" }, "interval-seconds": { type: "string", default: "1" },
@@ -501,13 +514,11 @@ async function async_main(argv = process.argv.slice(2)): Promise<number> {
     if (values.help) { console.log(usage); return 0; }
     const interval = Number(values["interval-seconds"]);
     if (!Number.isFinite(interval)) throw new Error("Expected a number for --interval-seconds.");
-    const root = join(import.meta.dirname, "..");
     const config = ServerConfig.load(root);
     config.execution_mode = values.observe ? "observe" : "worker";
-    configure_logging(root);
     worker = new CentralWorker(new ToolService(config), { observe: values.observe, interval_seconds: Math.max(0.25, interval) });
   } catch (error) {
-    console.error("codex-control-plane-mcp-worker: " + message(error));
+    worker_event("startup_failed", {}, error);
     return 2;
   }
   const stop = () => worker.stop();
@@ -524,5 +535,8 @@ async function async_main(argv = process.argv.slice(2)): Promise<number> {
 
 if (import.meta.main) {
   try { process.exitCode = await async_main(); }
-  catch (error) { console.error(message(error)); process.exitCode = 1; }
+  catch (error) {
+    worker_event("failed", {}, error);
+    process.exitCode = 1;
+  }
 }

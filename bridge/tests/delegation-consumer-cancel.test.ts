@@ -1,7 +1,7 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import { AnswerDeliveryStore } from "../src/delegation/answer-delivery-store.js";
 import { DelegationAttemptStore, attemptPath } from "../src/delegation/attempt-store.js";
 import {
@@ -18,6 +18,7 @@ import {
   type CancelIntentReason
 } from "../src/delegation/cancel-intent-store.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
+import { DelegationFailureStore } from "../src/delegation/failure-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
@@ -29,7 +30,7 @@ import {
   type FakeControlPlaneCall,
   type FakeControlPlaneOptions
 } from "./fixtures/fake-control-plane-executable.js";
-import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 
 const REPO_ID = "fixture";
 /** The clock every recorded stop intent in this file is written with. */
@@ -102,14 +103,14 @@ describe("DelegationConsumer stop delivery", () => {
         requested = true;
       }
     });
-    expect(polled.status.status).toBe("canceled");
+    expect(polled.status.status).toBe("interrupted");
     expect((await fixture.controlPlane.readCalls()).map(({ name }) => name).slice(-4)).toEqual([
       "codex_get_operation_status", "codex_get_operation_status", "codex_interrupt_turn", "codex_get_operation_status"
     ]);
   }, 15_000);
 
   test.each([
-    ["cancel_requested", "canceled"],
+    ["cancel_requested", "interrupted"],
     ["runtime_budget_exhausted", "timed_out"]
   ] as const)(
     "delivers one interrupt for a %s intent and records %s from upstream evidence",
@@ -125,7 +126,7 @@ describe("DelegationConsumer stop delivery", () => {
 
       const polled = await consumer.pollSubmitted({ repoId: REPO_ID, runId });
 
-      expect(polled.stopReason).toBe("canceled");
+      expect(polled.stopReason).toBe(expectedStatus);
       expect(polled.status.status).toBe(expectedStatus);
       const after = await readStatus(fixture.root, runId);
       expect(after.status).toBe(expectedStatus);
@@ -216,18 +217,20 @@ describe("DelegationConsumer stop delivery", () => {
       // The upstream turn completed on its own, so the existing completion path
       // owns this outcome; the failed stop never wrote a terminal.
       expect(polled.stopReason).toBe("completed_observed");
-      expect(polled.status.status).toBe("running");
+      expect(polled.status.status).toBe("completed");
       expect(polled.warnings).toEqual([CANCEL_UNRESOLVED_WARNING]);
       expect(await readStatus(fixture.root, runId)).toMatchObject({
-        status: "running",
-        completed_at: null
+        status: "completed",
+        completed_at: expect.any(String)
       });
       expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
         "claimed",
         "started",
-        "adapter_event"
+        "completed"
       ]);
       expect(await interruptCalls(fixture)).toHaveLength(MAX_INTERRUPT_ATTEMPTS);
+      expect((await new DelegationFailureStore(fixture.root).read(REPO_ID, runId))?.last_failure)
+        .toMatchObject({ tool: "codex_interrupt_turn", retry_count: MAX_INTERRUPT_ATTEMPTS - 1 });
       expect(await readIntent(fixture.root, runId)).toMatchObject({
         state: "unresolved",
         interrupt_attempts: MAX_INTERRUPT_ATTEMPTS,
@@ -249,7 +252,7 @@ describe("DelegationConsumer stop delivery", () => {
 
     const polled = await consumer.pollSubmitted({ repoId: REPO_ID, runId });
 
-    expect(polled.stopReason).toBe("canceled");
+    expect(polled.stopReason).toBe("timed_out");
     expect(polled.status.status).toBe("timed_out");
     expect(await interruptCalls(fixture)).toHaveLength(MAX_INTERRUPT_ATTEMPTS);
     expect(await readIntent(fixture.root, runId)).toMatchObject({
@@ -279,9 +282,11 @@ describe("DelegationConsumer stop delivery", () => {
 
     const polled = await consumer.pollSubmitted({ repoId: REPO_ID, runId });
 
-    expect(polled.stopReason).toBe("canceled");
-    expect(polled.status.status).toBe("canceled");
+    expect(polled.stopReason).toBe("interrupted");
+    expect(polled.status.status).toBe("interrupted");
     expect(await interruptCalls(fixture)).toHaveLength(2);
+    expect((await new DelegationFailureStore(fixture.root).read(REPO_ID, runId))?.last_failure)
+      .toMatchObject({ tool: "codex_interrupt_turn", category: "interrupt_failed", retry_count: 0 });
     expect(await readIntent(fixture.root, runId)).toMatchObject({
       state: "acked",
       interrupt_attempts: 2,
@@ -333,12 +338,12 @@ describe("DelegationConsumer stop delivery", () => {
 
     expect(outcome).toEqual({
       kind: "terminal",
-      status: "canceled",
+      status: "interrupted",
       warnings: [CANCEL_UNRESOLVED_WARNING]
     });
     expect(await interruptCalls(fixture)).toHaveLength(MAX_INTERRUPT_ATTEMPTS);
     expect(await readStatus(fixture.root, runId)).toMatchObject({
-      status: "canceled",
+      status: "interrupted",
       completed_at: expect.any(String)
     });
   });
@@ -369,18 +374,13 @@ describe("DelegationConsumer stop delivery", () => {
     if ("submissionStopReason" in recovered) {
       throw new Error(`Expected a bound submission result, but the run was closed pre-submit (${recovered.submissionStopReason}).`);
     }
-    expect(recovered.status.status).toBe("running");
-    // The observed completion is what ends this run: it goes through the
-    // existing completion path, never through the recorded stop.
-    const polled = await consumer.pollSubmitted({ repoId: REPO_ID, runId });
-
-    expect(polled.stopReason).toBe("completed_observed");
-    expect(polled.status.status).toBe("running");
-    expect(polled.warnings).toBeUndefined();
+    expect(recovered.status.status).toBe("completed");
+    expect(recovered.recoveryStopReason).toBe("completed_observed");
+    expect(recovered.warnings).toBeUndefined();
     expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
       "claimed",
       "started",
-      "adapter_event"
+      "completed"
     ]);
     expect(await interruptCalls(fixture)).toHaveLength(0);
     // The intent and the binding both stay: nothing is deleted for a stop that
@@ -396,7 +396,7 @@ describe("DelegationConsumer stop delivery", () => {
 describe("DelegationConsumer stop interlock", () => {
   test.each([
     [undefined, "failed"],
-    ["cancel_requested", "canceled"],
+    ["cancel_requested", "interrupted"],
     ["runtime_budget_exhausted", "timed_out"]
   ] as const)("closes a rejected submission with %s intent as %s", async (reason, expectedStatus) => {
     const fixture = await createFixture({ scenario: "submit-project-not-found" });
@@ -407,6 +407,9 @@ describe("DelegationConsumer stop interlock", () => {
     const claimed = await consumer.claim(input);
     if (reason !== undefined) {
       // A checkpoint from an earlier submit blocks blind local cancellation.
+      await new ControlPlaneStateStore(fixture.root).create({
+        repo_id: REPO_ID, run_id: runId, provider: "codex_app_server", project_id: "canonical-project"
+      });
       await new DelegationAttemptStore(fixture.root).beginStart(REPO_ID, runId, claimed.status.started_at ?? undefined, "codex_app_server");
       await recordStopIntent(fixture, runId, reason);
     }
@@ -419,6 +422,10 @@ describe("DelegationConsumer stop interlock", () => {
     const events = await readEvents(fixture.root, runId);
     expect(events.map(event => event.event_type)).toEqual(["claimed", expectedStatus]);
     if (expectedStatus === "failed") expect(events.at(-1)?.summary).toBe("CODEX_PROJECT_NOT_FOUND");
+    expect((await new DelegationFailureStore(fixture.root).read(REPO_ID, runId))?.last_failure).toEqual({
+      tool: "codex_submit_task", category: "not_found", upstream_code: "CODEX_PROJECT_NOT_FOUND",
+      occurred_at: expect.any(String), retry_count: 0
+    });
     expect((await new ControlPlaneStateStore(fixture.root).read(REPO_ID, runId))?.operation_id).toBeNull();
     expect((await readCalls(fixture.controlPlane.callLogPath)).filter(call => call.name === "codex_submit_task")).toHaveLength(1);
     expect(await interruptCalls(fixture)).toHaveLength(0);
@@ -438,11 +445,15 @@ describe("DelegationConsumer stop interlock", () => {
     expect((await readEvents(fixture.root, runId)).at(-1)).toMatchObject({
       event_type: "failed", summary: "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
     });
+    expect((await new DelegationFailureStore(fixture.root).read(REPO_ID, runId))?.last_failure).toMatchObject({
+      tool: "codex_preflight_project_run", category: "invalid_request", upstream_code: "INVALID_ARGUMENT", retry_count: 0
+    });
+    expect(await new DelegationAttemptStore(fixture.root).read(REPO_ID, runId)).toBeUndefined();
     expect((await readCalls(fixture.controlPlane.callLogPath)).some(call => call.name === "codex_submit_task")).toBe(false);
   });
 
   test.each([
-    ["cancel_requested", "canceled"],
+    ["cancel_requested", "interrupted"],
     ["runtime_budget_exhausted", "timed_out"]
   ] as const)(
     "closes an unbound claimed run with a %s intent as %s without an upstream call",
@@ -527,20 +538,20 @@ describe("DelegationConsumer stop interlock", () => {
     expect(durable.operations.map(({ operationId }) => operationId)).toEqual(["operation-1"]);
 
     // Only upstream evidence claims the recorded reason's terminal: the bound
-    // stop is delivered, and the interrupted turn maps to `canceled`.
+    // stop is delivered, and the interrupted turn maps to `interrupted`.
     const polled = await consumer.pollSubmitted({ repoId: REPO_ID, runId });
 
-    expect(polled.stopReason).toBe("canceled");
-    expect(polled.status.status).toBe("canceled");
+    expect(polled.stopReason).toBe("interrupted");
+    expect(polled.status.status).toBe("interrupted");
     expect(await interruptCalls(fixture)).toHaveLength(1);
     expect(await readStatus(fixture.root, runId)).toMatchObject({
-      status: "canceled",
+      status: "interrupted",
       completed_at: expect.any(String)
     });
     expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual([
       "claimed",
       "started",
-      "canceled"
+      "interrupted"
     ]);
   });
 
@@ -635,7 +646,7 @@ describe("DelegationConsumer stop interlock", () => {
     if ("submissionStopReason" in stopped) {
       throw new Error(`Expected a bound submission result, but the run was closed pre-submit (${stopped.submissionStopReason}).`);
     }
-    expect(stopped.recoveryStopReason).toBe("canceled");
+    expect(stopped.recoveryStopReason).toBe("timed_out");
     expect(stopped.status.status).toBe("timed_out");
     expect(await readStatus(fixture.root, runId)).toMatchObject({
       status: "timed_out",
@@ -661,12 +672,12 @@ type Fixture = {
 };
 
 async function createFixture(options: Omit<FakeControlPlaneOptions, "directory"> = {}): Promise<Fixture> {
-  const tempRoot = await mkdtemp(join(tmpdir(), "delegation-consumer-cancel-"));
+  const tempRoot = await createTempDirectory("delegation-consumer-cancel-");
   tempRoots.push(tempRoot);
   const root = join(tempRoot, "approved repo");
   await mkdir(root, { recursive: true });
   const registry = await RootRegistry.fromConfig({
-    repos: [{ repo_id: REPO_ID, display_name: "Cancel fixture", root }]
+    repos: [{ repo_id: REPO_ID, display_name: "Cancel fixture", root, writes: runnerWrites }]
   });
   const controlPlane = await createFakeControlPlane({
     scenario: "valid",
@@ -727,7 +738,7 @@ async function rewindToAckToBindingWindow(
   if (state === undefined) throw new Error(`Missing control-plane state for ${runId}.`);
   await writeFile(
     join(fixture.root, runPaths(runId).control_plane_path),
-    `${JSON.stringify({ ...state, operation_id: null, project_id: null, last_external_status: null })}\n`,
+    `${JSON.stringify({ ...state, operation_id: null, last_external_status: null })}\n`,
     "utf8"
   );
   const attempts = new DelegationAttemptStore(fixture.root);

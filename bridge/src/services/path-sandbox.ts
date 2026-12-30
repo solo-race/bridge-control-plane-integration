@@ -1,9 +1,9 @@
 import type { Stats } from "node:fs";
 import { lstat, mkdir, realpath } from "node:fs/promises";
-import { isAbsolute, join, posix, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { hasFsErrorCode, isNotFoundError } from "../runtime/fs-helpers.js";
+import { directoryId, hasFsErrorCode, isNotFoundError } from "../runtime/fs-helpers.js";
 import { normalizeRepoPath } from "./ignore-engine.js";
 
 type BoundaryClassification =
@@ -19,9 +19,9 @@ export class PathSandbox {
     if (isDelegationControlArtifact(normalized)) {
       throw internalArtifactBlocked();
     }
-    const absolutePath = join(this.root, normalized);
-    const [rootReal, targetReal, stat] = await Promise.all([
-      realpath(this.root),
+    const rootReal = await approvedRootPath(this.root);
+    const absolutePath = join(rootReal, normalized);
+    const [targetReal, stat] = await Promise.all([
       realpath(absolutePath),
       lstat(absolutePath)
     ]);
@@ -92,12 +92,35 @@ export function isNormalizedRepoPath(path: string): boolean {
 
 export type CreatedParent = { path: string; dev: bigint; ino: bigint };
 
-// Check each parent before creating anything. Never follow an alias into a
-// different write glob, an internal run directory or a nested repository.
-export async function checkParents(root: string, path: string, mode: "existing" | "allow_missing" | "create", createdParents?: CreatedParent[]) {
-  if (await realpath(root) !== root) {
+// Windows may expand an 8.3 name anywhere in the approved root. Comparing
+// only the final directory would also authorize a redirected ancestor.
+async function sameWindowsRoot(path: string, canonical: string): Promise<boolean> {
+  if (process.platform !== "win32" || resolve(path) !== path) return false;
+  while (path !== canonical) {
+    const [left, right] = await Promise.all([lstat(path, { bigint: true }), lstat(canonical, { bigint: true })]);
+    const id = directoryId(left);
+    if (!id || id !== directoryId(right)) return false;
+    const parent = dirname(path);
+    const canonicalParent = dirname(canonical);
+    if (path === parent || canonical === canonicalParent) return path === parent && canonical === canonicalParent;
+    path = parent;
+    canonical = canonicalParent;
+  }
+  return true;
+}
+
+async function approvedRootPath(root: string): Promise<string> {
+  const canonical = await realpath(root);
+  if (canonical !== root && !await sameWindowsRoot(root, canonical)) {
     throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "The approved repository root has moved.");
   }
+  return canonical;
+}
+
+// Check each parent before creating anything. Never follow an alias into a
+// different write glob, an internal run directory or a nested repository.
+export async function checkParents(approvedRoot: string, path: string, mode: "existing" | "allow_missing" | "create", createdParents?: CreatedParent[]) {
+  const root = await approvedRootPath(approvedRoot);
   const sandbox = new PathSandbox(root);
   let parent = "";
   for (const part of path.split("/").slice(0, -1)) {
@@ -107,7 +130,7 @@ export async function checkParents(root: string, path: string, mode: "existing" 
       if (!isNotFoundError(error)) throw error;
     });
     if (!stat) {
-      if (mode === "allow_missing") return;
+      if (mode === "allow_missing") return root;
       if (mode !== "create") {
         throw new RepoReaderError("WRITE_PARENT_MISSING", `Parent directory does not exist: ${parent}`);
       }
@@ -124,10 +147,11 @@ export async function checkParents(root: string, path: string, mode: "existing" 
       throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Not a directory in this repository: ${parent}`);
     }
   }
+  return root;
 }
 
 export async function assertRealPathWithinRoot(root: string, target: string): Promise<void> {
-  const [rootReal, targetReal] = await Promise.all([realpath(root), realpath(target)]);
+  const [rootReal, targetReal] = await Promise.all([approvedRootPath(root), realpath(target)]);
   if (!isPathWithinRoot(rootReal, targetReal)) {
     throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "Path escapes approved repository.");
   }

@@ -49,7 +49,8 @@ const DEFAULT_LOCAL_CODEX_BIN = join(
 const DEFAULT_REAL_CODEX = join(DEFAULT_LOCAL_CODEX_BIN, "codex.exe");
 const DEFAULT_SANDBOX_CODEX = join(DEFAULT_CODEX_HOME, ".sandbox-bin", "codex.exe");
 
-type ServerOptions = Partial<Omit<ServerConfig, "bind_projects" | "bound_projects" | "local_worktree" | "bridge_project_ids">>;
+type ServerOptions = Partial<Omit<ServerConfig,
+  "bind_projects" | "bound_projects" | "bound_project_root" | "local_worktree" | "bridge_project_ids">>;
 
 export class ServerConfig {
   codex_home = DEFAULT_CODEX_HOME;
@@ -98,6 +99,7 @@ export class ServerConfig {
   max_app_server_pending_requests = 8;
   pi_binary_path: string | null = null;
   bound_projects: Record<string, string> | null = null;
+  private bound_root_ids = new Map<string, string>();
   local_worktree: LocalWorktree | null = null;
   bridge_project_ids: Record<string, string> | null = null;
 
@@ -108,26 +110,41 @@ export class ServerConfig {
   // Replace discovery, even for an empty map. Never partially install grants.
   bind_projects(projects: Record<string, string> | Map<string, string>): void {
     const bound: Record<string, string> = Object.create(null);
+    const identities = new Map<string, string>();
     const seen = new Set<string>();
     const allowed: string[] = [];
     for (const [id, root] of projects instanceof Map ? projects : Object.entries(projects)) {
       if (!id || id !== id.trim()) throw new Error("Project IDs must be nonempty without surrounding whitespace.");
-      if (!is_absolute_path(root) || !is_directory(root)) {
+      const identity = is_absolute_path(root) && directory_id(root, true);
+      if (!identity) {
         throw new Error(`Expected an absolute existing directory for ${id}.`);
       }
       const canonical = canonical_existing_path(root);
-      if (!is_directory(canonical) || !same_file(canonical, root) || seen.has(normcase(canonical))) {
+      if (directory_id(canonical) !== identity || seen.has(normcase(canonical))) {
         throw new Error(`Invalid or duplicate project root for ${id}.`);
       }
-      if (is_absolute_path(id) && normcase(id) !== normcase(canonical)) {
+      if (is_absolute_path(id) && !matches_project_root(id, canonical)) {
         throw new Error("An absolute project reference must identify its own root.");
       }
       seen.add(normcase(canonical));
       bound[id] = canonical;
+      identities.set(id, identity);
       allowed.push(canonical);
     }
     this.bound_projects = bound;
+    this.bound_root_ids = identities;
     this.allowed_roots = allowed;
+  }
+
+  // Revalidate both the route to the root and the directory granted at bind
+  // time. A replacement at the very same path is not the original grant.
+  bound_project_root(id: string): string | null {
+    const root = this.bound_projects?.[id];
+    const identity = this.bound_root_ids.get(id);
+    if (!root || !identity || directory_id(root) !== identity
+      || (is_absolute_path(id) && !matches_project_root(id, root))
+      || !matches_project_root(root, canonical_existing_path(root))) return null;
+    return root;
   }
 
   static load(base_dir = process.cwd()): ServerConfig {
@@ -347,10 +364,34 @@ export function is_directory(path: string): boolean {
   return statSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
 }
 
-function same_file(a: string, b: string): boolean {
-  const left = statSync(a, { bigint: true });
-  const right = statSync(b, { bigint: true });
-  return left.dev === right.dev && left.ino === right.ino;
+function directory_id(path: string, follow = false): string | undefined {
+  try {
+    const info = (follow ? statSync : lstatSync)(path, { bigint: true });
+    if (info.isDirectory()) return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+  } catch { /* Missing or inaccessible directories cannot confer authority. */ }
+}
+
+// Windows 8.3 names are alternate spellings of the same directory.
+// Compare differing components without following links: realpath alone would
+// also admit junctions (including a junction in a parent) and child/.. paths.
+export function matches_project_root(path: string, root: string): boolean {
+  if (path === root) return true;
+  if (process.platform !== "win32" || !is_absolute_path(path)) return false;
+  const candidate = path.replaceAll("/", "\\");
+  root = root.replaceAll("/", "\\");
+  const anchor = parse(candidate).root;
+  const base = parse(root).root;
+  if (normcase(anchor) !== normcase(base)) return false;
+  const parts = candidate.slice(anchor.length).split(sep);
+  const expected = root.slice(base.length).split(sep);
+  if (parts.length !== expected.length) return false;
+  for (const [index, part] of parts.entries()) {
+    if (part === expected[index]) continue;
+    if (!part || /[. ]$/.test(part)) return false;
+    const id = directory_id(anchor + parts.slice(0, index + 1).join(sep));
+    if (!id || id !== directory_id(base + expected.slice(0, index + 1).join(sep))) return false;
+  }
+  return true;
 }
 
 // A new queue or project may not exist yet. Only append genuinely missing
@@ -377,23 +418,12 @@ function resolve_path(text: string): string {
 export function canonical_existing_path(value: string | null | undefined): string {
   const text = clean_windows_path(value);
   if (!text || text.includes("\0")) return "";
-  let path: string;
   try {
-    path = resolve_path(text);
+    return resolve_path(text);
   } catch (error) {
     if (isObject(error) && error.syscall) return "";
     throw error;
   }
-  const profile = process.env.USERPROFILE;
-  if (!path || process.platform !== "win32" || !profile) return path;
-  try {
-    const parts = path.split(sep);
-    const n = profile.split(sep).length;
-    if (parts.length >= n && same_file(parts.slice(0, n).join(sep), profile)) {
-      return join(profile, ...parts.slice(n));
-    }
-  } catch { /* No matching user profile alias. */ }
-  return path;
 }
 
 export function path_key(value: string | null | undefined): string {

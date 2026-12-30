@@ -1,5 +1,5 @@
 import { type Payload, parse_iso } from "./common.js";
-import { canonical_existing_path, clean_windows_path, is_allowed_path, normcase, type ServerConfig } from "./config.js";
+import { canonical_existing_path, clean_windows_path, is_allowed_path, matches_project_root, type ServerConfig } from "./config.js";
 import { TranscriptMessage, TranscriptSummary, TranscriptTurn } from "./models.js";
 import { TURN_FAILURE_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
@@ -105,7 +105,7 @@ export class HookHistoryReader {
     if (!this.config.hook_history_enabled) return null;
     // Thread metadata may already describe a later turn in another root.
     const turn = this.storage.get_hook_turn(turn_id);
-    if (turn?.thread_id !== thread_id || !turn.project_path || turn.project_path !== normcase(project_path)) return null;
+    if (turn?.thread_id !== thread_id || !turn.project_path || !matches_project_root(turn.project_path, project_path)) return null;
     return this.parse_rows(thread_id, {
       project_path, created_at: turn.started_at, updated_at: turn.updated_at,
     }, [turn], turn_id);

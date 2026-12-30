@@ -3,6 +3,8 @@
 import { isDirectCliEntry } from "../cli/entrypoint.js";
 import { resolveConfigPath } from "../config/store.js";
 import { CliUsageError, controlPlaneOption, parseRunOptions } from "../cli/run-options.js";
+import { serviceEvent } from "../runtime/telemetry.js";
+import { redactDiagnostic } from "../runtime/diagnostics.js";
 import { toRepoReaderError } from "../runtime/errors.js";
 import { DelegationRunnerDaemon } from "./runner-daemon.js";
 import { resolveRunnerStartup } from "./runner-config.js";
@@ -51,6 +53,7 @@ export async function runRunnerMain(argv: string[], io: RunnerMainIo = {}): Prom
     const releaseSignalHandlers = directEntry ? registerStopHandlers(daemon) : undefined;
     try {
       const result = await daemon.run();
+      if (directEntry) serviceEvent("runner_exit", { exit_code: 0, reason: result.stopReason });
       stdout(JSON.stringify({ status: "stopped", stop_reason: result.stopReason, passes: result.passes }));
       return 0;
     } finally {
@@ -62,9 +65,8 @@ export async function runRunnerMain(argv: string[], io: RunnerMainIo = {}): Prom
       stderr(USAGE);
       return 2;
     }
-    // Bounded failure: the normalized message already carries only the reason
-    // and the bounded field name of the rejected configuration.
-    stderr(`Error: ${toRepoReaderError(error).message}`);
+    if (directEntry && toRepoReaderError(error).code === "INTERNAL_ERROR") serviceEvent("runner_failed", {}, error);
+    stderr(`Error: ${redactDiagnostic(toRepoReaderError(error).message).slice(0, 512)}`);
     return 1;
   }
 }

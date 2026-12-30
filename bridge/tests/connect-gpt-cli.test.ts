@@ -763,7 +763,7 @@ describe("gpt-repo runner CLI", () => {
     const repos = [
       { repo_id: "read-only", writes: { enabled: false } },
       { repo_id: "docs-only", writes: { enabled: true, allowed_globs: ["docs/**"] } },
-      { repo_id: "denied-artifact", writes: { enabled: true, denied_globs: [".chatgpt/codex-runs/**/review-gate.json"] } },
+      { repo_id: "denied-artifact", writes: { enabled: true, denied_globs: [".chatgpt/codex-runs/**/run.json"] } },
       { repo_id: "writable", writes: { enabled: true } },
       { repo_id: longRepoId, writes: { enabled: true } }
     ].map((repo, index) => ({ ...repo, display_name: repo.repo_id, root: join(sandbox, `repo-${index}`) }));

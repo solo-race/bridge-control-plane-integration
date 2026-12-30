@@ -101,23 +101,22 @@ describe("GitService", () => {
     } satisfies Partial<RepoReaderError>);
   });
 
-  test("review bindings survive exact rename staging, but not an index-only mode change or deletion", async () => {
+  test("indexed baselines track rename staging, index-only mode changes and deletions", async () => {
     const root = await createGitFixture();
     const service = new GitService(root);
     const paths = ["src/app.ts", "src/renamed.ts"];
     await rename(join(root, "src/app.ts"), join(root, "src/renamed.ts"));
-    const reviewed = await service.contentFingerprint(paths, "review");
-    const baseline = await service.contentFingerprint(paths, true);
+    const baseline = await service.pathStates(paths, true);
     await git(root, ["add", "-A"]);
-    expect(await service.contentFingerprint(paths, "review")).toBe(reviewed);
-    expect(await service.contentFingerprint(paths, true)).not.toBe(baseline);
+    const staged = await service.pathStates(paths, true);
+    expect(staged).not.toEqual(baseline);
     await git(root, ["update-index", "--chmod=+x", "src/renamed.ts"]);
-    expect(await service.contentFingerprint(paths, "review")).not.toBe(reviewed);
+    expect(await service.pathStates(paths, true)).not.toEqual(staged);
     await git(root, ["restore", "--staged", "--", ...paths]);
     await git(root, ["restore", "src/app.ts"]);
-    const beforeDelete = await service.contentFingerprint(paths, "review");
+    const beforeDelete = await service.pathStates(paths, true);
     await git(root, ["rm", "--cached", "src/app.ts"]);
-    expect(await service.contentFingerprint(paths, "review")).not.toBe(beforeDelete);
+    expect(await service.pathStates(paths, true)).not.toEqual(beforeDelete);
   });
 
   test("truncates large diffs with warning", async () => {

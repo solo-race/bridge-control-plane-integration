@@ -65,7 +65,7 @@ Use the same rule for live and recovered task operations:
    `no_session_result`. Decide before display truncation. Pure control
    acknowledgements (such as a message-free fork) are not task attempts.
 4. Keep optional report parsing and repository verification separate.
-   For new queued Bridge tasks the runner generates the review receipt from
+   For new queued Bridge tasks the runner freezes
    runtime and Git evidence. The agent reports in prose. Execution may complete
    without passing tests, user acceptance or commit permission. See
    [Bridge outcomes](../bridge/docs/DELEGATION_ARTIFACTS.md#observations-and-outcomes).
@@ -77,4 +77,4 @@ and another worktree. Prove its output is usable without registration, cannot
 be retrieved by the other worktree, and does not change the remote allowlist.
 Test both runtime protocols with local fixtures, including empty and failed
 turns, non-JSON output and prior-session data. Verify the existing MCP surface,
-remote authorization, review gates, and both modules' builds and tests.
+remote authorization, historical evidence isolation, and both modules' builds and tests.

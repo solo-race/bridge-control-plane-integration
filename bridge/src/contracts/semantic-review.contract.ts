@@ -23,8 +23,7 @@ export const SemanticFindingSchema = z.object({
   evidence: z.array(z.string()),
   affected_symbols: z.array(z.string()),
   related_paths: z.array(z.string()),
-  recommended_check: z.string(),
-  blocks_ship: z.boolean()
+  recommended_check: z.string()
 });
 
 export const SemanticReviewResultSchema = z.object({
@@ -36,14 +35,9 @@ export const SemanticReviewResultSchema = z.object({
     total: z.number().int().nonnegative(),
     high: z.number().int().nonnegative(),
     medium: z.number().int().nonnegative(),
-    low: z.number().int().nonnegative(),
-    blocking: z.number().int().nonnegative()
+    low: z.number().int().nonnegative()
   }),
-  ship_readiness: z.object({
-    status: z.enum(["ready", "review_required"]),
-    blocking_finding_ids: z.array(z.string()),
-    validation_status: z.enum(["passed", "failed", "skipped", "missing", "invalid"])
-  }),
+  validation_status: z.enum(["passed", "failed", "skipped", "missing", "invalid"]),
   next_tool_payloads: z.object({
     repo_git_review: z.object({ repo_id: z.string(), paths: z.array(z.string()).optional() }),
     repo_symbol_context: z.object({ repo_id: z.string(), paths: z.array(z.string()), direction: z.literal("both"), depth: z.number().int() }).optional(),
