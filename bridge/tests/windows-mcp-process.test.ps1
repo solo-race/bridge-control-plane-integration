@@ -11,7 +11,7 @@ $pidFile = Join-Path $fixture 'mcp.pid'
 $start = Join-Path $fixture 'start-mcp.ps1'
 $stop = Join-Path $fixture 'stop-mcp.ps1'
 $status = Join-Path $fixture 'status-mcp.ps1'
-$node = (Get-Command node.exe -CommandType Application).Source
+$node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
 $oldConfig = $env:GPT_REPO_CONFIG
 $oldPort = $env:PORT
 $unrelated = $null
@@ -23,7 +23,7 @@ try {
     }
     @'
 @{
-    RuntimePath = (Get-Command node.exe -CommandType Application).Source
+    RuntimePath = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
     RuntimeArguments = 'worker.cjs'
     RuntimeDirectory = $PSScriptRoot
     ProjectRoot = $PSScriptRoot
