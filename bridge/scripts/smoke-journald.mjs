@@ -28,6 +28,7 @@ for (const [service, unit] of Object.entries({
   }
   assert.equal(page.backend, "journald");
   assert.equal(page.lines.length, 1);
+  console.info("First journald match:", JSON.stringify(page.lines[0].message.replaceAll("fixture-value", "[REDACTED]")));
   assert.ok(page.lines[0].message.startsWith(prefix + " first"));
   assert.ok(!page.lines[0].message.includes("fixture-value"));
   const next = await logs.read({ ...query, cursor: page.next_cursor });
