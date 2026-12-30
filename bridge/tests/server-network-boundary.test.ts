@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { createConnection, createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
@@ -12,6 +12,7 @@ import packageJson from "../package.json" with { type: "json" };
 import { MAX_CHUNK_BYTES } from "../src/contracts/file-transfer.contract.js";
 import { resolveServerHost } from "../src/runtime/network-boundary.js";
 import { PNG_FIXTURE } from "./fixtures/bitmap-previews.js";
+import { createTempDirectory } from "./fixtures/repo-fixture.js";
 
 const children = new Set<ChildProcess>();
 const LEGACY_PROTOCOL_VERSION = "2025-03-26";
@@ -159,7 +160,7 @@ describe("server network boundary", { timeout: 25_000 }, () => {
   });
 
   test("HTTP resumes full-sized file chunks after a restart without logging the payload", { timeout: 45_000 }, async () => {
-    const sandbox = await realpath(await mkdtemp(join(tmpdir(), "bridge-http-transfer-")));
+    const sandbox = await createTempDirectory("bridge-http-transfer-");
     const root = join(sandbox, "repo");
     const digest = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
     onTestFinished(async () => {
@@ -352,16 +353,14 @@ describe("server network boundary", { timeout: 25_000 }, () => {
     });
     expect(oversized.status).toBe(413);
     await oversized.text();
-    for (const [body, status] of [["not JSON", 415], ["x".repeat(2 * 1024 * 1024 + 1), 413]] as const) {
-      const response = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
-        method: "POST",
-        headers: { "Content-Type": "text/plain" },
-        body,
-        signal: AbortSignal.timeout(3_000)
-      });
-      expect(response.status).toBe(status);
-      await response.text();
-    }
+    // The adapter rejects an oversized Content-Length before reading any bytes
+    // and closes the socket. Don't race that response with a 2 MiB client write.
+    const plain = { "Content-Type": "text/plain" };
+    const overLimit = 2 * 1024 * 1024 + 1;
+    expect((await httpRequest(server.port, { ...plain, "Content-Length": String(overLimit) }, "")).status).toBe(413);
+    // Also exercise the streaming limit with the actual oversized body.
+    expect((await httpRequest(server.port, plain, "x".repeat(overLimit))).status).toBe(413);
+    expect((await httpRequest(server.port, plain, "not JSON")).status).toBe(415);
 
     await expectListRoots(await postModernMcp(server.port, listRootsCall(2)), 2);
 
@@ -653,7 +652,7 @@ async function readMcpResponse(response: Response): Promise<unknown> {
 }
 
 async function startServer(extraEnv: Record<string, string> = {}, files: Record<string, Buffer> = {}) {
-  const fixtureRoot = await mkdtemp(join(tmpdir(), "gpt-repo-network-boundary-"));
+  const fixtureRoot = await createTempDirectory("gpt-repo-network-boundary-");
   const configPath = join(fixtureRoot, "config.json");
   const repoRoot = join(fixtureRoot, "repo");
   const port = extraEnv.PORT === undefined ? await freePort() : Number(extraEnv.PORT);
@@ -736,13 +735,14 @@ async function readMcpRequestAudits(server: Awaited<ReturnType<typeof startServe
     .map((line) => JSON.parse(line));
 }
 
-function httpRequest(port: number, headers: Record<string, string>): Promise<{ status?: number; body: string }> {
+function httpRequest(port: number, headers: Record<string, string>, payload?: string): Promise<{ status?: number; body: string }> {
   return new Promise((resolve, reject) => {
     const req = request({
       host: "127.0.0.1",
       port,
       path: "/mcp",
-      method: "GET",
+      method: payload === undefined ? "GET" : "POST",
+      signal: AbortSignal.timeout(3_000),
       headers
     }, (res) => {
       let body = "";
@@ -755,6 +755,7 @@ function httpRequest(port: number, headers: Record<string, string>): Promise<{ s
       });
     });
     req.once("error", reject);
+    if (payload) req.write(payload); // Chunked unless Content-Length is explicit.
     req.end();
   });
 }
