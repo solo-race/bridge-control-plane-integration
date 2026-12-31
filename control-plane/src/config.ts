@@ -167,6 +167,9 @@ export class ServerConfig {
     const home = env.CODEX_HOME || payload.codex_home || DEFAULT_CODEX_HOME;
     const root = env.CODEX_PROJECTS_ROOT || payload.projects_root || base_dir;
     const state = env.CODEX_MCP_STATE_DB || payload.state_db_path;
+    if (bridge !== undefined && state !== undefined && (typeof state !== "string" || !is_absolute_path(state))) {
+      throw new Error("Bridge requires an absolute control-plane state database path.");
+    }
     const allowed = env.CODEX_ALLOWED_ROOTS || payload.allowed_roots;
     const config = new ServerConfig({
       codex_home: home,
@@ -247,9 +250,7 @@ export class ServerConfig {
     this.bridge_project_ids = ids;
 
     // The worker and its stdio clients may start in different directories.
-    if (state) {
-      if (!is_absolute_path(state)) throw new Error("Bridge requires an absolute control-plane state database path.");
-    } else {
+    if (state === undefined) {
       const id = sha256(normcase(realpathSync.native(path)));
       const dir = join(homedir(), ".local", "state", "codex-workspace", "bridge", id);
       mkdirSync(dir, { mode: 0o700, recursive: true });

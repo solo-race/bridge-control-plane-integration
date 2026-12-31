@@ -406,6 +406,12 @@ describe("Bridge configuration", () => {
     expect(existsSync(join(home, ".local"))).toBe(false);
   });
 
+  it.each(["", false, null, 0, "relative.db"])("never substitutes a default DB for explicit state_db_path=%j", state_db_path => {
+    runtime({ state_db_path });
+    expect(() => ServerConfig.load()).toThrow(/absolute control-plane state database path/);
+    expect(existsSync(join(home, ".local"))).toBe(false);
+  });
+
   it("rejects cwd-dependent paths in a shared runtime configuration", () => {
     runtime({ sessions_dir: "sessions" });
     expect(() => ServerConfig.load()).toThrow(/absolute/);

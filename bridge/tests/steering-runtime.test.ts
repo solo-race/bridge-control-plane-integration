@@ -46,6 +46,12 @@ test("only the matching operation can reuse the runner's private Plane selectors
   expect(await readSteeringRuntime(exposed, "repo", "op-2")).toBeUndefined();
   expect(await readSteeringRuntime(registry, "repo", "op-2")).toBeDefined();
 
+  vi.stubEnv("CODEX_MCP_STATE_DB", db);
+  for (const routing of [{}, { CODEX_WORKSPACE_BRIDGE_CONFIG: join(home, "other.json") }]) {
+    await writeFile(file, JSON.stringify({ operationId: "op-2", routing }));
+    expect(await readSteeringRuntime(registry, "repo", "op-2")).toEqual({ CODEX_WORKSPACE_BRIDGE_CONFIG: config });
+  }
+
   for (const content of [
     "{private-data", "{}", '{"operationId":"op-2","routing":[]}',
     '{"operationId":"op-2","routing":{"CODEX_MCP_STATE_DB":42}}'

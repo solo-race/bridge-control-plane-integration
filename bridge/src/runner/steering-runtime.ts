@@ -59,7 +59,10 @@ export async function readSteeringRuntime(
     path = await routingPath(registry, repoId);
     if (!path) return;
     const binding = BindingSchema.parse(JSON.parse(await readFile(path, "utf8")));
-    if (binding.operationId === operationId) return binding.routing;
+    if (binding.operationId !== operationId) return;
+    // Older runners saved only environment overrides (sometimes {}). The
+    // registry that keyed this file still owns the workspace grant.
+    return { ...binding.routing, CODEX_WORKSPACE_BRIDGE_CONFIG: resolve(registry.configPath!) };
   } catch (error) {
     if (path && isNotFoundError(error)) return;
     throw new RepoReaderError("RUNNER_CONFIG_INVALID", "The private Plane steering binding is invalid or unreadable.");
