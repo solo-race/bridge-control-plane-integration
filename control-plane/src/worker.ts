@@ -328,7 +328,7 @@ export class CentralWorker {
     const { storage, operations, config, pi_runner, app_server, operation_tasks } = this.service;
     this.check_checkout();
     const now = now_iso();
-    if (pi_runner) storage.recover_expired_pi_operations({ now });
+    if (pi_runner) operations.recover_pi_operations(now);
     const pressure = (app_server?.status_snapshot().pendingRequests || 0) >= config.max_app_server_pending_requests;
     const options = {
       now, worker_config_fingerprint: this.service.config_fingerprint,

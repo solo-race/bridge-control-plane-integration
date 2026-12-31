@@ -522,6 +522,84 @@ it.each([
   expect(commands().map(command => command.type)).toEqual(["get_state", "prompt", ...(interrupt ? ["abort"] : [])]);
 });
 
+it.each(["cancel during setup", "handled"])("keeps the known Pi outcome after the receipt deadline: %s", { timeout: 15000 }, async message => {
+  const { worker, storage, submit, status, touch, wait, commands } = pi();
+  const owner = worker.service.storage;
+  const cancel = message !== "handled";
+  if (cancel) touch("hold-setup");
+  const id = submit(message).operationId;
+  const persist = owner.persist_receipt.bind(owner);
+  vi.spyOn(owner, "persist_receipt").mockImplementationOnce(save => {
+    storage.connection.exec("BEGIN IMMEDIATE");
+    return persist(save);
+  });
+  worker.schedule_startable_operations();
+  const done = worker.service.operation_tasks.get(id)!.promise;
+  if (cancel) {
+    await wait("setup-sent");
+    expect(worker.service.pi_runner!.interrupt(id)).toBe(true);
+    touch("release-setup");
+  }
+  try {
+    await done;
+    // The receipt stops one native slice short of 5s. Keep the writer
+    // beyond that boundary, even though the original task has returned.
+    await delay(250);
+    expect(storage.get_operation(id)).toMatchObject({ status: "starting_turn", attempt_count: 1 });
+    expect(storage.list_resource_locks({ operation_id: id })).toHaveLength(2);
+  } finally {
+    storage.connection.exec("ROLLBACK");
+  }
+  worker.schedule_startable_operations();
+  expect(status(id)).toMatchObject({
+    status: cancel ? "interrupted" : "completed", slotState: { claimed: false }, attemptCount: 1,
+    runnerState: cancel ? { promptAcceptedAt: null, interrupt: { confirmedAt: expect.any(String) } }
+      : { promptAcceptedAt: expect.any(String), promptDisposition: "handled" },
+  });
+  expect(storage.get_operation(id)?.lease_owner).toBeNull();
+  expect(storage.list_resource_locks({ operation_id: id })).toEqual([]);
+  expect(commands().map(command => command.type)).toEqual(cancel ? ["get_state"] : ["get_state", "prompt", "get_state"]);
+});
+
+it("does not apply a delayed Pi outcome to a replacement worker's lease", async () => {
+  const { worker, storage, status, run, commands } = pi();
+  const owner = worker.service.storage;
+  const persist = owner.persist_receipt.bind(owner);
+  vi.spyOn(owner, "persist_receipt").mockImplementationOnce(persist)
+    .mockRejectedValueOnce(Object.assign(new Error("database is locked"), { errcode: 5 }));
+  const { operationId: id } = await run("handled");
+  expect(status(id)).toMatchObject({ status: "running", slotState: { claimed: true } });
+  storage.update_operation(id, { lease_owner: "replacement", lease_expires_at: future_iso(120) });
+  worker.schedule_startable_operations();
+  expect(status(id)).toMatchObject({
+    status: "running", slotState: { claimed: true }, leaseState: { leaseOwner: "replacement" }, attemptCount: 1,
+  });
+  expect(storage.list_resource_locks({ operation_id: id })).toHaveLength(2);
+  expect(commands().filter(command => command.type === "prompt")).toHaveLength(1);
+});
+
+it("records a busy Pi starting transition as a pre-dispatch failure", async () => {
+  const { worker, storage, submit, status, root } = pi();
+  const id = submit("no launch").operationId;
+  const owner = worker.service.storage;
+  const increment = owner.increment_operation_attempt.bind(owner);
+  vi.spyOn(owner, "increment_operation_attempt").mockImplementationOnce((id, options) => {
+    const claimed = increment(id, options);
+    storage.connection.exec("BEGIN IMMEDIATE");
+    setTimeout(() => storage.connection.exec("ROLLBACK"), 600);
+    return claimed;
+  });
+  worker.schedule_startable_operations();
+  await worker.service.operation_tasks.get(id)!.promise;
+  worker.schedule_startable_operations();
+  expect(status(id)).toMatchObject({
+    status: "failed", attemptCount: 1, slotState: { claimed: false }, lastError: expect.stringMatching(/locked|busy/i),
+    runnerState: { promptAcceptedAt: null },
+  });
+  expect(storage.list_resource_locks({ operation_id: id })).toEqual([]);
+  expect(existsSync(join(root, "launches"))).toBe(false);
+});
+
 it("includes an expired prompt receipt in a later trusted Pi settlement without retrying", async () => {
   const { worker, commands, run } = pi();
   vi.spyOn(worker.service.storage, "persist_receipt").mockRejectedValueOnce(Object.assign(new Error("database is locked"), { errcode: 5 }));
@@ -582,7 +660,7 @@ it.skipIf(process.platform === "win32")("observes Pi SIGKILL before an inherited
   expect(commands().filter(row => row.message === "kill with inherited pipe")).toHaveLength(1);
 });
 
-it.each(["stop", "protocol error"])("retains the Pi claim after %s if only the launcher exited", async cause => {
+it.each(["stop", "protocol error", "protocol error and busy receipt"])("retains the Pi claim after %s if only the launcher exited", async cause => {
   const { worker, id, read, seen, touch, storage, done } = quiet_turn("first");
   await seen({ method: "agent_end" });
   const child = worker.service.pi_runner!["sessions"].get(id)!.child!;
@@ -592,12 +670,16 @@ it.each(["stop", "protocol error"])("retains the Pi claim after %s if only the l
   });
   onTestFinished(() => { forced.mockRestore(); touch("finish-first"); });
   vi.spyOn(child, "kill").mockReturnValue(true); // The launcher survives the grace period.
+  if (cause === "protocol error and busy receipt") {
+    vi.spyOn(worker.service.storage, "persist_receipt").mockRejectedValueOnce(Object.assign(new Error("database is locked"), { errcode: 5 }));
+  }
   if (cause === "stop") worker.service.operation_tasks.get(id)!.controller.abort();
   else child.stdout.push(Buffer.from("invalid json\n"));
   await vi.waitFor(() => expect(child.stdin.writableEnded).toBe(true));
   await vi.advanceTimersByTimeAsync(2000);
   await done;
   expect(forced).toHaveBeenCalledWith(child);
+  worker.schedule_startable_operations();
   worker.cleanup_terminal_locks();
   expect(read()).toMatchObject({
     status: "running", phase: "recovery_pending", slotState: { claimed: true },
