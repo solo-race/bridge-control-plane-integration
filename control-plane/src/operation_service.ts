@@ -382,7 +382,7 @@ export class OperationService extends OperationStatus {
     const receipts: Promise<void>[] = [];
     let writeError: unknown;
     const receipt = (change: (row: Payload) => void, recover?: () => void) => {
-      receipts.push(storage.persist_receipt(() => update(change)).catch(error => {
+      receipts.push(storage.persist_receipt(() => { update(change); }).catch(error => {
         if (recover) this.pending_pi_outcomes.set(operation_id, recover);
         if (!is_sqlite_busy(error)) writeError ??= error;
       }));
