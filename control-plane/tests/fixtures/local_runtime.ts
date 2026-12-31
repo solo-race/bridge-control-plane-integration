@@ -90,7 +90,8 @@ async function pi(path: string) {
       if (message === "handled behind writer") {
         const writer = new DatabaseSync(env.CODEX_MCP_STATE_DB!);
         writer.exec("BEGIN IMMEDIATE");
-        setTimeout(() => writer.close(), 5700);
+        // Outlast the receipt queue and several foreground reconciliation ticks.
+        setTimeout(() => writer.close(), 8200);
         respond({ disposition: "handled" });
         continue;
       }

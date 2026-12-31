@@ -180,10 +180,15 @@ async function wait(service: ToolService, operationId: string, seconds: number, 
   const deadline = performance.now() + seconds * 1000;
   for (;;) {
     signal.throwIfAborted();
-    // The foreground owner does not run the central scheduling sweep.
-    if (worker) {
+    // A pending Pi outcome belongs to this attempt. If the writer is still
+    // busy, poll again rather than scheduling the stale starting_turn row.
+    let blocked = false;
+    if (worker && performance.now() < deadline) {
       try { service.operations.flush_pi_outcomes(operationId); }
-      catch (error) { if (!is_sqlite_busy(error)) throw error; }
+      catch (error) {
+        if (!is_sqlite_busy(error)) throw error;
+        blocked = true;
+      }
     }
     const state = status(service, operationId);
     if (OPERATION_TERMINAL_STATUSES.has(state.status)) {
@@ -194,7 +199,7 @@ async function wait(service: ToolService, operationId: string, seconds: number, 
     if (remaining <= 0) return [124, {
       ...summary(state), ok: false, ...timeout("Timed out waiting for local delegation.", { operationId }).to_dict(),
     }];
-    if (worker) foreground_tick(worker, operationId);
+    if (worker && !blocked) foreground_tick(worker, operationId);
     await sleep(Math.min(remaining, 250), undefined, { signal });
   }
 }
@@ -212,7 +217,10 @@ async function stop_foreground(service: ToolService, operation_id: string): Prom
   task?.controller.abort();
   await Promise.allSettled([service.app_server?.stop(), task?.promise]);
   // Only a request known not to have been dispatched may be canceled locally.
-  service.storage.cancel_queued_operation(operation_id, { now: now_iso() });
+  const latest = service.storage.get_operation(operation_id);
+  if (latest?.status === "queued" && !latest.lease_owner) {
+    service.storage.cancel_queued_operation(operation_id, { now: now_iso() });
+  }
 }
 
 async function run(service: ToolService, operation_id: string, seconds: number, signal: AbortSignal): Promise<Result> {

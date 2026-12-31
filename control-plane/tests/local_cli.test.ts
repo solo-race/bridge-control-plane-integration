@@ -215,9 +215,19 @@ describe("worktree-bound local delegation", { timeout: 30_000 }, () => {
   });
 
   it("settles the foreground Pi result when a writer outlasts the receipt deadline", () => {
+    const queued = call(["submit", "later", "--runner", "pi_rpc"]);
     const task = call(["run", "handled behind writer", "--runner", "pi_rpc", "--timeout", "10"]);
     expect(task).toMatchObject({ status: "completed", promptDisposition: "handled", result: null });
     expect(call(["status", task.operationId])).toMatchObject({ status: "completed", promptDisposition: "handled" });
+    expect(call(["status", queued.operationId]).status).toBe("queued");
+  });
+
+  it("keeps the operation id and deadline when the writer outlasts foreground Pi", () => {
+    const task = call(["run", "handled behind writer", "--runner", "pi_rpc", "--timeout", "6"], { code: 124 });
+    expect(task).toMatchObject({
+      ok: false, operationId: expect.any(String), status: "starting_turn", runner: "pi_rpc",
+      error: { code: "CODEX_TIMEOUT", details: { operationId: task.operationId } },
+    });
   });
 
   it("does not launch on submit/wait, or drain unrelated work during foreground execution", () => {
