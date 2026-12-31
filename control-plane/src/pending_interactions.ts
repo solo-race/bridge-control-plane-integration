@@ -1,8 +1,10 @@
 import { command_delivery, type CommandDelivery } from "./command_delivery.js";
 import { canonical_json, isObject, json_loads_dict, new_id, now_iso, parse_iso, type Payload } from "./common.js";
 import { invalid_argument, pending_interaction_not_found, pending_interaction_unavailable } from "./errors.js";
+import { worker_event } from "./logging_utils.js";
 import { PENDING_INTERACTION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
+import { is_sqlite_busy } from "./storage_database.js";
 import type { CommandArgs } from "./worker_service.js";
 
 export const COMMAND_APPROVAL_METHOD = "item/commandExecution/requestApproval";
@@ -199,6 +201,9 @@ export class PendingInteractionManager {
         const result = await this.storage.persist_receipt(record);
         this.sent.delete(interaction_id);
         return result;
+      } catch (error) {
+        if (!is_sqlite_busy(error)) this.receipt_failed(interaction_id, error);
+        throw error;
       } finally {
         live.future.resolve(response);
       }
@@ -210,26 +215,36 @@ export class PendingInteractionManager {
     });
   }
 
+  // Only a lock is retried. Never log an answer or an upstream error message.
+  private receipt_failed(interaction_id: string, error: unknown): void {
+    this.sent.delete(interaction_id);
+    worker_event("interaction_receipt_failed", {
+      interaction_id, sqlite_code: isObject(error) && Number.isInteger(error.errcode) ? error.errcode : null,
+    });
+  }
+
   // The owner monitor, a matching event or disconnect can finish the local
   // write after contention. A competing terminal state always takes precedence.
   flush_responses(matches?: (sent: SentResponse) => boolean): Payload[] {
-    if (!this.sent.size) return [];
-    const ready = [...this.sent].filter(([id, sent]) => !this.live.has(id) && (!matches || matches(sent)));
-    if (!ready.length) return [];
     const resolved: Payload[] = [];
-    this.storage.transaction(() => {
-      for (const [id, sent] of ready) {
-        const row = this.storage.get_pending_interaction(id);
-        if (row?.status !== "pending" || row.process_generation !== sent.generation
-          || row.app_server_request_id !== String(sent.requestId) || row.thread_id !== sent.threadId || row.turn_id !== sent.turnId) continue;
-        this.storage.update_pending_interaction(id, sent.changes);
-        if (!sent.turnId || this.storage.get_tracked_turn(sent.turnId)?.process_generation === sent.generation)
-          resolved.push({ threadId: sent.threadId, turnId: sent.turnId });
+    for (const [id, sent] of this.sent) {
+      if (this.live.has(id) || (matches && !matches(sent))) continue;
+      try {
+        const applied = this.storage.transaction(() => {
+          const row = this.storage.get_pending_interaction(id);
+          if (row?.status !== "pending" || row.process_generation !== sent.generation
+            || row.app_server_request_id !== String(sent.requestId) || row.thread_id !== sent.threadId || row.turn_id !== sent.turnId) return false;
+          this.storage.update_pending_interaction(id, sent.changes);
+          return !sent.turnId || this.storage.get_tracked_turn(sent.turnId)?.process_generation === sent.generation;
+        });
+        if (applied) resolved.push({ threadId: sent.threadId, turnId: sent.turnId });
+        // A containing event transaction may yet roll back.
+        if (!this.storage.connection.isTransaction) this.sent.delete(id);
+      } catch (error) {
+        if (is_sqlite_busy(error)) throw error;
+        this.receipt_failed(id, error);
       }
-    });
-    // A nested event transaction may yet roll back. The monitor can prune
-    // its entries after observing the committed terminal states.
-    if (!this.storage.connection.isTransaction) for (const [id] of ready) this.sent.delete(id);
+    }
     return resolved;
   }
 

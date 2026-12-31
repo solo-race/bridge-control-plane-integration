@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import * as logging from "../src/logging_utils.js";
 import { McpStorage } from "../src/storage.js";
 import { is_sqlite_busy } from "../src/storage_database.js";
 import {
@@ -236,4 +237,33 @@ it("never projects a reservation with an unconfirmed write as a delivered answer
   manager.orphan_live({ process_generation: 3, reason: "exit" });
   expect(storage.get_pending_interaction(id)?.status).toBe("orphaned_after_app_server_exit");
   expect(send_response).toHaveBeenCalledOnce();
+});
+
+it.each(["initial", "deferred"])("isolates a permanent %s receipt failure from another delivered response", async phase => {
+  vi.useFakeTimers();
+  const diagnostic = vi.spyOn(logging, "worker_event").mockImplementation(() => {});
+  const frames: number[] = [];
+  const [bad, good] = [1, 2].map(id => manager.create({
+    ...request, app_server_request_id: id, params: { threadId: "thread-" + id },
+    send_response: async (_response, _redacted, reserve) => { reserve(); frames.push(id); },
+  }).interactionId);
+  storage.run(`CREATE TRIGGER reject_one BEFORE UPDATE ON pending_interactions
+    WHEN OLD.app_server_request_id = '1' BEGIN SELECT RAISE(ABORT, 'reject answer'); END`);
+  const waiting = Promise.all([bad, good].map(id => manager.wait_for_response(id, request)));
+  const persist = storage.persist_receipt.bind(storage);
+  const receipts = vi.spyOn(storage, "persist_receipt");
+  if (phase === "initial") receipts.mockImplementationOnce(persist);
+  else receipts.mockRejectedValueOnce(new Error("database is locked"));
+  receipts.mockRejectedValueOnce(new Error("database is locked"));
+  try {
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await waiting).toEqual([{ decision: "decline" }, { decision: "decline" }]);
+    expect(manager.flush_responses()).toEqual([{ threadId: "thread-2", turnId: null }]);
+    expect(manager.flush_responses()).toEqual([]);
+    expect(storage.get_pending_interaction(good)?.status).toBe("auto_declined");
+    expect(diagnostic).toHaveBeenCalledExactlyOnceWith("interaction_receipt_failed",
+      expect.objectContaining({ interaction_id: bad, sqlite_code: 1811 }));
+    expect(() => manager.answer(bad, { decision: "accept" }, generation)).toThrow();
+    expect(frames).toEqual([1, 2]);
+  } finally { diagnostic.mockRestore(); }
 });
