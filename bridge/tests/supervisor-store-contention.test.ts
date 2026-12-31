@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   SUPERVISOR_MUTEX_RELATIVE_PATH,
   MUTEX_RECONCILE_WAIT_BUDGET_MS,
@@ -11,6 +11,8 @@ import {
   type SupervisorPublishInput
 } from "../src/delegation/supervisor-store.js";
 import type { RepoReaderError } from "../src/runtime/errors.js";
+
+vi.mock("node:fs/promises", { spy: true });
 
 const TEST_TIMEOUT_MS = 30_000;
 const REPO_ID = "fixture";
@@ -42,6 +44,44 @@ describe("supervisor admission-block clear under publication contention", () => 
     await expect(store.addAdmissionBlock(BLOCKED_RUN_ID)).resolves.toEqual(first);
     await expect(store.clearAdmissionBlock(OTHER_BLOCKED_RUN_ID)).resolves.toEqual({ state: first, cleared: false });
     await expect(store.read()).resolves.toEqual(first);
+  });
+
+  test("survives a reader blocking replacement without losing another publisher's update", async () => {
+    const root = await createRoot();
+    const store = new DelegationSupervisorStore(root);
+    await writeBlockedState(store);
+    const busy = Object.assign(new Error("sharing violation"), { code: "EPERM", syscall: "rename" });
+    let publication: Promise<unknown> | undefined;
+    vi.mocked(rename).mockImplementationOnce(async () => {
+      // While the operator holds the mutex a peer attempts to publish.
+      await access(join(root, SUPERVISOR_MUTEX_RELATIVE_PATH));
+      publication = new DelegationSupervisorStore(root).publish(publishInput({ status: "running" }));
+      throw busy;
+    });
+    try {
+      await expect(store.clearAdmissionBlock(BLOCKED_RUN_ID)).resolves.toMatchObject({
+        cleared: true, state: { revision: 4, blocked_run_ids: [OTHER_BLOCKED_RUN_ID] }
+      });
+    } finally {
+      await publication;
+    }
+    await expect(store.read()).resolves.toMatchObject({
+      revision: 5, status: "running", blocked_run_ids: [OTHER_BLOCKED_RUN_ID]
+    });
+    await expect(access(join(root, SUPERVISOR_MUTEX_RELATIVE_PATH))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  test("keeps the block and releases the mutex when replacement stays blocked", async () => {
+    const root = await createRoot();
+    const store = new DelegationSupervisorStore(root);
+    await writeBlockedState(store);
+    const busy = Object.assign(new Error("sharing violation"), { code: "EBUSY", syscall: "rename" });
+    vi.mocked(rename).mockRejectedValueOnce(busy).mockRejectedValueOnce(busy).mockRejectedValueOnce(busy);
+    await expect(store.clearAdmissionBlock(BLOCKED_RUN_ID)).rejects.toBe(busy);
+    await expect(store.read()).resolves.toMatchObject({
+      revision: 3, blocked_run_ids: [BLOCKED_RUN_ID, OTHER_BLOCKED_RUN_ID]
+    });
+    await expect(access(join(root, SUPERVISOR_MUTEX_RELATIVE_PATH))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   test("clears the operator's target after a publication hold that outlasts a quick retry", async () => {

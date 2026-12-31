@@ -252,8 +252,20 @@ export class DelegationSupervisorStore {
    * same path.
    */
   private async writeState(state: AgentRunnerSupervisorState): Promise<void> {
-    await assertSafeRunDirectory(this.root, AGENT_RUNNER_RUNS_DIR);
-    await atomicWriteJson(join(this.root, AGENT_RUNNER_SUPERVISOR_STATE_PATH), state);
+    // Readers do not take the writer mutex. On Windows their open handle can
+    // briefly prevent replacement. Keep the mutex and the same revision; never
+    // replay a clear after another publisher has acquired the record.
+    for (let attempt = 0; ; attempt++) {
+      await assertSafeRunDirectory(this.root, AGENT_RUNNER_RUNS_DIR);
+      try {
+        await atomicWriteJson(join(this.root, AGENT_RUNNER_SUPERVISOR_STATE_PATH), state);
+        return;
+      } catch (error) {
+        if (attempt >= 2 || !hasFsErrorCode(error, "EPERM", "EACCES", "EBUSY")
+          || (error as NodeJS.ErrnoException).syscall !== "rename") throw error;
+        await delay(MUTEX_RETRY_DELAY_MS);
+      }
+    }
   }
 
   /**

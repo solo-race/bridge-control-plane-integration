@@ -480,10 +480,12 @@ describe("runner daemon bounded recovery", () => {
     // the ended run's id. The replacement run is admitted on the next pass while
     // the ended run keeps its single operation.
     const lines: string[] = [];
+    const errors: string[] = [];
     const code = await runCodexCancelCli(
       ["--config", fixture.configPath, "--repo", REPO_ID, "--run", exhaustedRunId, "--clear-admission-block"],
-      { cwd: fixture.tempRoot, stdout: (line) => lines.push(line), stderr: () => undefined }
+      { cwd: fixture.tempRoot, stdout: (line) => lines.push(line), stderr: (line) => errors.push(line) }
     );
+    expect(errors).toEqual([]);
     expect(code).toBe(0);
     expect(lines).toHaveLength(1);
     expect(JSON.parse(lines[0]!)).toEqual({
