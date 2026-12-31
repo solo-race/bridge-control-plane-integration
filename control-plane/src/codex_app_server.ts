@@ -492,13 +492,13 @@ export class CodexAppServerClient {
         }, { threadId: params.threadId, requestId: params.requestId }, () => {
           this.interactions.server_resolved(params, this.process_generation, false);
         });
-      } else if (RECEIPT_EVENTS.has(method)) {
+      } else if (id == null && RECEIPT_EVENTS.has(method)) {
         // If even the receipt budget elapsed, a stale active row cannot
         // authorize another control frame on this turn. Leave other turns alone.
         void this.save_received("turn receipt", save, { turnId: turn_id }, () => {
           if (turn_id && method.startsWith("turn/")) this.uncertain_turns.add(turn_id);
         });
-      } else if (id == null || !is_supported_interaction_method(method))
+      } else if (id == null && !is_supported_interaction_method(method))
         this.best_effort("turn tracker event write", () => this.storage.transaction(save), true);
       if (id != null && this.running) {
         // A response identifies only the pipe and typed JSON-RPC id. Reserve
@@ -605,13 +605,14 @@ export class CodexAppServerClient {
         AND app_server_request_id = ? AND thread_id IS ? AND turn_id IS ? LIMIT 1`,
       [process_generation, String(id), params.threadId ?? null, params.turnId ?? null]);
       if (existing) throw pending_interaction_unavailable("This app-server request is no longer pending.");
-      this.tracker.record_event({ jsonrpc: "2.0", method, params }, { received_at });
       const turn = params.turnId && this.storage.get_tracked_turn(params.turnId);
       // A turn/start reply and its first request can share one stdout read.
       // Registration may still be pending; reserve() requires the actual turn.
       if (this.uncertain_turns.has(params.turnId) || (turn && (turn.process_generation !== process_generation
         || !TURN_ACTIVE_STATUSES.has(turn.status) || turn.completed_at || (params.threadId && turn.thread_id !== params.threadId))))
         throw pending_interaction_unavailable("The requested turn is not active on this app-server.");
+      // A question may describe a turn, but must never create or authorize it.
+      if (turn) this.tracker.record_event({ jsonrpc: "2.0", method, params }, { received_at });
       const interaction = this.interactions.create({
         app_server_request_id: id, method, params, process_generation, timeout_seconds,
         send_response: async (result, redacted, reserve, delivery) => {
@@ -779,12 +780,16 @@ export class CodexAppServerClient {
       throw send_failed("turn/start returned a turn owned by another app-server generation.");
     const status = current && ["waiting_for_user_input", "waiting_for_approval", "first_message_received"].includes(current.status)
       ? current.status : "running";
-    this.tracker.register_turn({ ...options, status });
+    const registered = this.tracker.register_turn({ ...options, status });
     // A short turn can already be settled in the receipt. An in-progress
     // receipt, however, cannot supersede a notification in the same read.
     if (turn && TURN_COMPLETION_OBSERVED_STATUSES.has(turn.status?.type ?? turn.status)) {
       this.tracker.record_thread_snapshot({ id: options.thread_id, turns: [{ ...turn, id: options.turn_id }] },
         { method: "turn/start" });
+    } else {
+      // The first question can precede both turn/started and this receipt.
+      const [question] = this.storage.pending_for_turn(registered);
+      if (question) this.tracker.mark_pending_interaction(question.method, { turnId: options.turn_id, threadId: options.thread_id });
     }
   }
 

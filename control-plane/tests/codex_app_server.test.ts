@@ -581,6 +581,15 @@ it("coalesces duplicate live requests and rejects a consumed request without rep
   expect(storage.list_pending_interactions()).toMatchObject([{ status: "answered" }]);
 });
 
+it("preserves a pending request across turn/started and the matching start receipt", async () => {
+  const { turn } = await start_turn("approval before start");
+  expect(storage.get_tracked_turn(turn.id)).toMatchObject({ status: "waiting_for_approval", request_id: expect.any(String) });
+  const [row] = storage.list_pending_interactions();
+  await client.interactions.answer(row.interaction_id, { decision: "decline" },
+    { current_process_generation: client.process_generation });
+  expect(await client.request("answer count", {}, 2)).toMatchObject({ answers: 1, errors: [] });
+});
+
 it("does not send a registration error and a decision for one live request under a long writer", async () => {
   config.approval_response_timeout_seconds = 20;
   await start_turn("silent approval");
@@ -647,10 +656,14 @@ it("rejects requests targeting another thread or generation on the requesting pi
   expect(storage.list_pending_interactions()).toEqual([]);
 });
 
-it("does not substitute the active turn when a requested turn never registers", async () => {
+it.each(["thread", "unused"])("cannot create or substitute a turn from a question on %s", async threadId => {
   config.approval_response_timeout_seconds = 1;
   const { turn } = await start_turn("hold");
-  await client.request("repeat question", { id: "unbound", turnId: "absent" }, 2);
+  await client.request("repeat question", { id: "unbound", turnId: "absent", threadId }, 2);
+  const [row] = storage.list_pending_interactions();
+  expect(storage.get_tracked_turn("absent")).toBeNull();
+  await expect(async () => client.interactions.answer(row.interaction_id, { decision: "accept" },
+    { current_process_generation: client.process_generation })).rejects.toThrow("no longer active");
   await vi.waitFor(async () => expect(await client.request("answer count", {}, 2)).toMatchObject({
     answers: 0, errors: [{ id: "unbound", code: -32000 }],
   }), { timeout: 2600, interval: 100 });

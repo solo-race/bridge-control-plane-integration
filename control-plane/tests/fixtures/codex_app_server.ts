@@ -163,13 +163,17 @@ for await (const line of createInterface({ input: process.stdin })) {
         // Adjacent frames can arrive together, before register_turn.
         finish("already done");
         reply({ turn, params });
-      } else if (prompt === "ask" || prompt === "approve" || prompt === "silent approval") {
+      } else if (prompt === "ask" || prompt === "approve" || prompt === "silent approval" || prompt === "approval before start") {
         questionId = "q-" + id;
         const question = {
           id: questionId, method: prompt === "ask" ? "item/tool/requestUserInput" : "item/commandExecution/requestApproval",
           params: { threadId: "thread", turnId, questions: [{ id: "q", isSecret: true, question: "Code?" }] },
         };
-        process.stdout.write(JSON.stringify({ id, result: { turn } }) + "\n" + JSON.stringify(question) + "\n");
+        if (prompt === "approval before start") {
+          emit(question);
+          event("turn/started");
+          reply({ turn });
+        } else process.stdout.write(JSON.stringify({ id, result: { turn } }) + "\n" + JSON.stringify(question) + "\n");
       } else reply({ turn, params });
       break;
     }
