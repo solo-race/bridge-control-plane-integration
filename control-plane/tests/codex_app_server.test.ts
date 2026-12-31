@@ -513,6 +513,29 @@ it("flushes delivered answers before orphaning on exit if the disconnect write w
   } finally { writer.close(); }
 }, 12_000);
 
+it("finishes the original inline exit after a writer outlasts both the answer and the final cleanup", async () => {
+  config.approval_response_timeout_seconds = 30;
+  const { turn } = await start_turn("silent approval");
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const [{ interactionId }] = client.interactions.list_interactions();
+  const writer = new DatabaseSync(storage.path);
+  const delivery = command();
+  delivery.mark.mockImplementation(() => writer.exec("BEGIN IMMEDIATE"));
+  try {
+    await expect(client.interactions.answer(interactionId, { decision: "accept", [command_delivery]: delivery },
+      { current_process_generation: client.process_generation })).rejects.toMatchObject({ errcode: 5 });
+    expect(await client.request("answer count", {}, 2)).toMatchObject({ answers: 1 });
+    await client.stop();
+    expect(storage.get_pending_interaction(interactionId)?.status).toBe("pending");
+    expect(storage.get_tracked_turn(turn.id)?.status).toBe("waiting_for_approval");
+  } finally { writer.close(); }
+  await vi.waitFor(() => expect(storage.get_pending_interaction(interactionId)?.status).toBe("answered"),
+    { timeout: 5000, interval: 100 });
+  expect(storage.get_tracked_turn(turn.id)?.status).toBe("unknown_after_app_server_exit");
+  expect(client.running).toBe(false);
+  expect(delivery.mark.mock.calls).toEqual([["sent"]]);
+}, 25_000);
+
 it("never sends an approval after the target completed while SQLite was locked", async () => {
   config.approval_response_timeout_seconds = 10;
   const { turn } = await start_turn("approve");

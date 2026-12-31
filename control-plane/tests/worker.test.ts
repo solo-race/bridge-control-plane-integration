@@ -69,7 +69,7 @@ it("submits on a client and dispatches exactly once under competing workers and 
 
 it("keeps a delivered answer if the writer outlasts even the app-server exit cleanup", async () => {
   const { worker, storage, submit, join } = setup({ approval_response_timeout_seconds: 30 });
-  submit("silent approval");
+  const operation_id = submit("silent approval", { sandbox: "workspace-write", resource_keys: ["edit.ts"] });
   worker.schedule_startable_operations();
   await join();
   const app = worker.service.app_server!;
@@ -84,9 +84,12 @@ it("keeps a delivered answer if the writer outlasts even the app-server exit cle
     writer.exec("BEGIN IMMEDIATE");
     await app.stop();
     expect(storage.get_pending_interaction(interactionId)?.status).toBe("pending");
+    expect(storage.list_resource_locks({ operation_id }).length).toBeGreaterThan(0);
   } finally { writer.close(); }
   worker.schedule_startable_operations();
   expect(storage.get_pending_interaction(interactionId)?.status).toBe("answered");
+  expect(storage.get_operation(operation_id)).toMatchObject({ status: "unknown_after_app_server_exit", attempt_count: 1 });
+  expect(storage.list_resource_locks({ operation_id })).toEqual([]);
   expect(app.running).toBe(false);
 }, 15_000);
 

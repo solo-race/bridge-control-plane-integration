@@ -82,6 +82,7 @@ export class CodexAppServerClient {
   private readonly receipts = new Map<Promise<void>, ReceiptTarget>();
   private skip_stream_writes = false;
   private monitor?: NodeJS.Timeout;
+  private deferred_exit?: () => void;
   private readonly recent_events: Payload[] = [];
   private starting: Promise<void> | null = null;
   private stopping: Promise<void> | null = null;
@@ -115,6 +116,7 @@ export class CodexAppServerClient {
 
   private async launch(timeout_seconds: number): Promise<void> {
     if (this.process) await this.stop();
+    this.flush_exit();
     const { codex_binary_path: binary, codex_home, bound_projects, state_db_path, projects_root } = this.config;
     if (!existsSync(binary)) throw app_server_unavailable("Codex binary does not exist: " + binary);
     const batch = process.platform === "win32" && /\.(cmd|bat)$/i.test(binary);
@@ -169,13 +171,26 @@ export class CodexAppServerClient {
           this.disconnect_requests(reason);
           // Queue behind the final frames and finish before allowing a new
           // generation. An exit cannot replace a received turn/completed.
-          await this.save_received("active turn cleanup", () => {
-            const process_generation = this.process_generation;
+          const process_generation = this.process_generation;
+          const cleanup = () => {
             this.tracker.mark_active_turns_unknown({ process_generation, reason, exitCode, signal, disconnected: unconfirmed });
             // Disconnect invalidates live resolvers immediately, but its
             // best-effort database update may have hit the same writer.
-            this.interactions.flush_responses();
+            this.interactions.flush_responses(sent => sent.generation === process_generation);
             this.storage.mark_pending_interactions_orphaned({ process_generation, reason, resolved_at: now_iso() });
+          };
+          await this.save_received("active turn cleanup", cleanup, {}, error => {
+            if (!is_sqlite_busy(error)) return;
+            // Retain only the local exit write, never the RPC. Inline owners
+            // have no worker sweep and the runtime monitor has already stopped.
+            this.deferred_exit = cleanup;
+            if (this.config.execution_mode === "inline") {
+              const db = this.storage.connection;
+              this.monitor = setInterval(() => {
+                if (!db.isOpen) clearInterval(this.monitor);
+                else this.best_effort("deferred exit", () => this.flush_exit());
+              }, 2000).unref();
+            }
           });
           exited.resolve();
         });
@@ -218,6 +233,13 @@ export class CodexAppServerClient {
     this.pending.clear();
     const options = { process_generation: this.process_generation, reason };
     this.best_effort("pending interaction cleanup", () => this.interactions.orphan_live(options));
+  }
+
+  flush_exit(): void {
+    if (!this.deferred_exit) return;
+    this.storage.transaction(this.deferred_exit);
+    this.deferred_exit = undefined;
+    clearInterval(this.monitor);
   }
 
   async stop(reason = STOPPED): Promise<void> {
@@ -383,13 +405,13 @@ export class CodexAppServerClient {
 
   // Persist only non-repeatable evidence in wire order. Backpressure the
   // stream during contention instead of accumulating an unbounded backlog.
-  private save_received(label: string, save: () => void, target: ReceiptTarget = {}, on_loss?: () => void): Promise<void> {
+  private save_received(label: string, save: () => void, target: ReceiptTarget = {}, on_loss?: (error: unknown) => void): Promise<void> {
     const child = this.process;
     const receipt = this.storage.persist_receipt(() => {
       if (child === this.process) save();
     }).catch(error => {
       this.last_error = label + " failed: " + message(error);
-      if (child === this.process) on_loss?.();
+      if (child === this.process) on_loss?.(error);
     }).finally(() => {
       this.receipts.delete(receipt);
       if (this.receipts.size === RECEIPT_HIGH_WATER - 1) child?.stdout.resume();
