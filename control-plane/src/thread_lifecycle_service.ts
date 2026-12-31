@@ -496,6 +496,15 @@ export class ThreadLifecycleService {
     };
   }
 
+  private lifecycle_events(action: Payload, limit: number): Payload[] {
+    // A missing legacy generation cannot identify an owner. Passing null to
+    // the journal would instead match every process that reused this thread.
+    if (!action.app_server_generation) return [];
+    return this.ctx.storage.list_app_server_events({
+      thread_id: action.thread_id, since: action.created_at, process_generation: action.app_server_generation, limit,
+    });
+  }
+
   private thread_lifecycle_action_to_tool(action: Payload, include_events = false): Payload {
     const result = json_loads_dict(action.result_json);
     const { action_type, thread_id, project_id } = action;
@@ -512,7 +521,7 @@ export class ThreadLifecycleService {
     };
     if (result.appServerResult != null) response.appServerResult = strip_raw_paths(redact_payload(result.appServerResult));
     if (include_events) {
-      response.events = this.ctx.storage.list_app_server_events({ thread_id, since: action.created_at, limit: 50 })
+      response.events = this.lifecycle_events(action, 50)
         .map(row => event_to_tool(row, { include_payload: false }));
     }
     return response;
@@ -580,7 +589,7 @@ export class ThreadLifecycleService {
   private reconcile_thread_compaction_action(action: Payload): Payload {
     if (action.action_type !== "compact" || action.status !== "running") return action;
     const { storage, app_server } = this.ctx;
-    const events = storage.list_app_server_events({ thread_id: action.thread_id, since: action.created_at, limit: 500 });
+    const events = this.lifecycle_events(action, 500);
     const complete = (changes: Payload) => {
       const now = now_iso();
       storage.update_thread_lifecycle_action(action.action_id, { ...changes, updated_at: now, completed_at: now });
@@ -598,9 +607,11 @@ export class ThreadLifecycleService {
           : "PostCompact hook failed after compaction turn completed.",
       });
     }
-    const generation = Number(action.app_server_generation || 0);
-    // A stale or incompatible worker heartbeat isn't evidence of exit.
-    if (generation && app_server?.process_generation === generation && !app_server.running) {
+    const generation = action.app_server_generation;
+    // A closed pipe or missing heartbeat is not an exit. Allow the owner's
+    // final stdout frames to drain before concluding no completion was seen.
+    if (app_server && generation && app_server.process_generation === generation
+      && (!app_server.process || app_server.process.stdout.destroyed) && app_server.status_snapshot().lastExit) {
       return complete({
         status: "unknown_after_app_server_exit",
         last_error: "Codex app-server exited before thread/compacted was observed.",
