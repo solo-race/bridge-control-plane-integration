@@ -8,7 +8,7 @@ import { is_allowed_path, matches_project_root, type ServerConfig } from "./conf
 import { app_server_busy, app_server_unavailable, CodexMcpError, send_failed, timeout } from "./errors.js";
 import { execution_json, PROBE_AFTER_MS, PROBE_TIMEOUT_MS } from "./execution_observation.js";
 import { worker_event } from "./logging_utils.js";
-import { is_supported_interaction_method, PendingInteractionManager, redact_response_for_storage } from "./pending_interactions.js";
+import { is_supported_interaction_method, PendingInteractionManager } from "./pending_interactions.js";
 import { force_stop_runtime, WINDOWS_CMD } from "./runtime_process.js";
 import { TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
@@ -57,7 +57,10 @@ export class CodexAppServerClient {
   private request_id = 0;
   private readonly pending = new Map<number, PromiseWithResolvers<unknown>>();
   private readonly probes = new Map<number, Payload>();
+  private readonly interrupts = new Map<number, { turn_id: string; reply(rejected: boolean): void }>();
+  private readonly uncertain_turns = new Set<string>();
   private pending_receipts = 0;
+  private receipt_tail?: Promise<void>;
   private monitor?: NodeJS.Timeout;
   private readonly recent_events: Payload[] = [];
   private starting: Promise<void> | null = null;
@@ -97,6 +100,8 @@ export class CodexAppServerClient {
     const batch = process.platform === "win32" && /\.(cmd|bat)$/i.test(binary);
     if (batch && /["%\r\n]/.test(binary)) throw app_server_unavailable("Invalid Codex launcher path.");
     this.process_generation = this.storage.allocate_app_server_generation();
+    this.interrupts.clear();
+    this.uncertain_turns.clear();
     this.started_at = now_iso();
     this.last_error = null;
     this.last_exit = null;
@@ -288,7 +293,7 @@ export class CodexAppServerClient {
   }
 
   private async rpc(method: string, params: Payload | null, timeout_seconds: Timeout,
-    before_write?: TurnOptions["before_write"]): Promise<unknown> {
+    before_write?: TurnOptions["before_write"], on_sent?: () => void): Promise<unknown> {
     const id = ++this.request_id;
     const generation = this.process_generation;
     const future = Promise.withResolvers<unknown>();
@@ -299,7 +304,7 @@ export class CodexAppServerClient {
     }, timeout_seconds * 1000);
     try {
       const frame = { jsonrpc: "2.0", id, method, params };
-      const [result] = await Promise.all([future.promise, this.send(frame, frame, before_write)]);
+      const [result] = await Promise.all([future.promise, this.send(frame, frame, before_write, on_sent)]);
       return isObject(result) ? { ...result, _requestId: id, _processGeneration: generation } : result;
     } catch (error) {
       worker_event("rpc_failed", { runtime: "codex_app_server", method, request_id: id, generation }, error);
@@ -313,7 +318,7 @@ export class CodexAppServerClient {
   notify(method: string, params: Payload) { return this.send({ jsonrpc: "2.0", method, params }); }
   respond_success(id: unknown, result: Payload) { return this.send({ jsonrpc: "2.0", id, result }); }
 
-  private async send(payload: Payload, evidence = payload, before_write?: TurnOptions["before_write"]): Promise<void> {
+  private async send(payload: Payload, evidence = payload, before_write?: TurnOptions["before_write"], on_sent?: () => void): Promise<void> {
     const child = this.process;
     if (!child || !this.running) throw app_server_unavailable("Codex app-server is not running.");
     // A single stream write per frame keeps concurrent requests ordered. Use
@@ -321,7 +326,11 @@ export class CodexAppServerClient {
     const line = JSON.stringify(payload) + "\n";
     before_write?.(payload.id, this.process_generation);
     await new Promise<void>((resolve, reject) => {
-      child.stdin.write(line, error => error ? reject(error) : resolve());
+      child.stdin.write(line, error => {
+        if (error) return reject(error);
+        on_sent?.();
+        resolve();
+      });
     });
     if (child === this.process) this.audit("outbound", evidence, now_iso());
   }
@@ -335,17 +344,20 @@ export class CodexAppServerClient {
 
   // Persist only non-repeatable evidence in wire order. Backpressure the
   // stream during contention instead of accumulating an unbounded backlog.
-  private async save_received(label: string, save: () => void): Promise<void> {
+  private async save_received(label: string, save: () => void, on_loss?: () => void): Promise<void> {
     const child = this.process;
     if (++this.pending_receipts === RECEIPT_HIGH_WATER) child?.stdout.pause();
     try {
-      await this.storage.persist_receipt(() => {
+      this.receipt_tail = this.storage.persist_receipt(() => {
         if (child === this.process) save();
       });
+      await this.receipt_tail;
     } catch (error) {
       this.last_error = label + " failed: " + message(error);
+      if (child === this.process) on_loss?.();
     } finally {
       if (--this.pending_receipts === RECEIPT_HIGH_WATER - 1) child?.stdout.resume();
+      if (!this.pending_receipts) this.receipt_tail = undefined;
     }
   }
 
@@ -429,11 +441,26 @@ export class CodexAppServerClient {
       const event = id == null ? payload : { jsonrpc: "2.0", method, params };
       this.recent_events.push(event);
       if (this.recent_events.length > 1000) this.recent_events.shift();
-      const save = () => this.tracker.record_event(event, { received_at });
-      if (RECEIPT_EVENTS.has(method)) void this.save_received("turn receipt", save);
-      else this.best_effort("turn tracker event write", () => this.storage.transaction(save));
+      const turn_id = params.turnId ?? params.turn?.id;
+      const save = () => {
+        this.tracker.record_event(event, { received_at });
+        if (method.startsWith("turn/")) this.interactions.expire_settled_turn(turn_id);
+      };
+      if (method === "serverRequest/resolved" && id == null) {
+        void this.save_received("interaction resolved", () => {
+          const request = this.interactions.server_resolved(params, this.process_generation);
+          if (request) this.mark_resolved(request);
+        }, () => this.interactions.server_resolved(params, this.process_generation, false));
+      } else if (RECEIPT_EVENTS.has(method)) {
+        // If even the receipt budget elapsed, a stale active row cannot
+        // authorize another control frame on this turn. Leave other turns alone.
+        void this.save_received("turn receipt", save, () => {
+          if (turn_id && method.startsWith("turn/")) this.uncertain_turns.add(turn_id);
+        });
+      } else if (id == null || !is_supported_interaction_method(method))
+        this.best_effort("turn tracker event write", () => this.storage.transaction(save));
       if (id != null && this.running) {
-        void this.server_request(child, method, id, params).catch(error => {
+        void this.server_request(child, method, id, params, received_at).catch(error => {
           if (child !== this.process) return;
           this.last_error = `server request handling failed: ${method}: ${message(error)}`;
           void this.send({ jsonrpc: "2.0", id, error: { code: -32603, message: "MCP failed to handle app-server request." } })
@@ -442,6 +469,19 @@ export class CodexAppServerClient {
       }
     } else {
       const future = this.pending.get(payload.id);
+      const interrupt = this.interrupts.get(payload.id);
+      if (interrupt) {
+        // An interrupt reply acknowledges a request, not a turn status.
+        // Keep the first valid reply even if the command timed out earlier.
+        if ("error" in payload ? "result" in payload || typeof payload.error?.message !== "string" : !isObject(payload.result)) return;
+        this.interrupts.delete(payload.id);
+        this.pending.delete(payload.id);
+        interrupt.reply("error" in payload);
+        if ("error" in payload) future?.reject(send_failed(String(payload.error.message || "Interrupt rejected."), { rpcRejected: true }));
+        else future?.resolve(payload.result);
+        this.audit("inbound", payload, received_at);
+        return;
+      }
       const probe = this.probes.get(payload.id);
       if (probe) {
         this.probes.delete(payload.id);
@@ -503,30 +543,51 @@ export class CodexAppServerClient {
     });
   }
 
-  private async server_request(child: Child, method: string, id: unknown, params: Payload): Promise<void> {
+  private async server_request(child: Child, method: string, id: unknown, params: Payload, received_at: string): Promise<void> {
     if (!is_supported_interaction_method(method)) return this.respond_success(id, {});
     const timeout_seconds = this.config.approval_response_timeout_seconds;
-    const { interactionId } = this.interactions.create({
-      app_server_request_id: id, method, params, process_generation: this.process_generation, timeout_seconds,
+    const process_generation = this.process_generation;
+    const interactionId = await this.storage.persist_receipt(() => {
+      if (child !== this.process || !this.running) return;
+      const existing = this.storage.get(`SELECT 1 FROM pending_interactions WHERE process_generation = ?
+        AND app_server_request_id = ? AND thread_id IS ? AND turn_id IS ? LIMIT 1`,
+      [process_generation, String(id), params.threadId ?? null, params.turnId ?? null]);
+      if (existing) return;
+      this.tracker.record_event({ jsonrpc: "2.0", method, params }, { received_at });
+      const turn = params.turnId && this.storage.get_tracked_turn(params.turnId);
+      if (turn && (turn.process_generation !== process_generation || !TURN_ACTIVE_STATUSES.has(turn.status)
+        || (params.threadId && turn.thread_id !== params.threadId))) return;
+      const interaction = this.interactions.create({
+        app_server_request_id: id, method, params, process_generation, timeout_seconds,
+        send_response: async (result, redacted, reserve, delivery) => {
+          if (this.receipt_tail) await this.receipt_tail;
+          if (child !== this.process || !this.running || this.has_pending_receipts || this.process_generation !== process_generation
+            || this.uncertain_turns.has(params.turnId))
+            throw app_server_unavailable("The original interaction is not live on this app-server.");
+          await this.send({ jsonrpc: "2.0", id, result }, { jsonrpc: "2.0", id, result: redacted }, reserve,
+            () => delivery?.mark("sent"));
+        },
+      });
+      this.best_effort("turn tracker event write", () => this.tracker.mark_pending_interaction(method, params));
+      return interaction.interactionId;
     });
-    this.best_effort("turn tracker event write", () => this.tracker.mark_pending_interaction(method, params));
+    if (!interactionId) return;
     try {
-      const result = await this.interactions.wait_for_response(interactionId, { timeout_seconds });
-      if (child !== this.process || !this.running) return;
-      // The runtime needs the actual answer; the audit trail must not hold
-      // secret answers or unredacted elicitation content.
-      await this.send({ jsonrpc: "2.0", id, result }, {
-        jsonrpc: "2.0", id, result: redact_response_for_storage(method, params, result),
-      });
-      if (child === this.process) this.tracker.mark_interaction_resolved(params);
+      await this.interactions.wait_for_response(interactionId, { timeout_seconds });
+      if (child === this.process) this.mark_resolved(params);
     } catch (error) {
-      if (child !== this.process || !this.running) return;
-      const reason = message(error);
-      this.storage.update_pending_interaction(interactionId, {
-        status: "failed", resolved_at: now_iso(), last_error: reason,
-        event_type: "failed", event_details: { reason },
-      });
+      // The turn may have settled, the owner may have left, or delivery may
+      // be unknown. None permits a second response or an invented failure.
+      if (child === this.process && this.running && !(error instanceof CodexMcpError && error.code === "CODEX_PENDING_INTERACTION_UNAVAILABLE"))
+        this.last_error = message(error);
     }
+  }
+
+  private mark_resolved(params: Payload): void {
+    // A thread-only request must not resume a later turn. A second pending
+    // interaction can still be blocking this exact turn.
+    const turn = params.turnId && this.storage.get_tracked_turn(params.turnId);
+    if (turn && !this.storage.pending_for_turn(turn).length) this.tracker.mark_interaction_resolved(params);
   }
 
   private async call(method: string, params: Payload | null, seconds: Timeout, key = "result"): Promise<Payload> {
@@ -659,27 +720,56 @@ export class CodexAppServerClient {
     delivery?.check();
     // Never auto-start an app-server to interrupt an older process's turn.
     const generation = this.process_generation;
+    if (this.receipt_tail) await this.receipt_tail;
     const turn = this.storage.get_tracked_turn(turn_id);
-    if (!this.running || !turn || turn.thread_id !== thread_id || turn.process_generation !== generation
+    if (!this.running || generation !== this.process_generation || this.has_pending_receipts || this.uncertain_turns.has(turn_id)
+      || !turn || turn.thread_id !== thread_id || turn.process_generation !== generation
       || !TURN_ACTIVE_STATUSES.has(turn.status)) throw send_failed("The target turn is not live on this app-server.");
     const prior = json_loads_dict(turn.interrupt_json);
-    if (prior.requestedAt && !prior.rejectedAt && !prior.unconfirmedAt) return { alreadyRequested: true };
-    // Control traffic is neither execution progress nor evidence of settlement.
-    const request: Payload = { requestedAt: now_iso() };
-    const save = (start: boolean) => this.storage.run(`UPDATE tracked_turns SET interrupt_json = ?
-      WHERE turn_id = ? AND thread_id = ? AND process_generation = ?
-        AND (? OR (status = ? AND completed_at IS NULL))`,
-    [JSON.stringify(request), turn_id, thread_id, generation, Number(!start), turn.status]);
-    if (!save(true).changes) throw send_failed("The interrupt target changed before dispatch.");
+    if (prior.requestedAt && !prior.rejectedAt) return { alreadyRequested: true };
+    // Keep late reply routing only for live turns or in-flight RPCs.
+    for (const [id, target] of this.interrupts) {
+      if (!this.pending.has(id) && !TURN_ACTIVE_STATUSES.has(this.storage.get_tracked_turn(target.turn_id)?.status)) this.interrupts.delete(id);
+    }
+    let requestId: number | undefined;
+    let receipt: Promise<void> | undefined;
+    // A matched reply also proves handoff, even if the local stream
+    // callback has not run yet. Preserve wire order without duplicate marks.
+    let sent = false;
+    const on_sent = () => {
+      if (!sent) delivery?.mark("sent");
+      sent = true;
+    };
+    const record = (id: number, field: string) => {
+      const at = now_iso();
+      return this.save_received("interrupt receipt", () => this.storage.run(`UPDATE tracked_turns
+        SET interrupt_json = json_set(interrupt_json, ?, ?)
+        WHERE turn_id = ? AND thread_id = ? AND process_generation = ? AND interrupt_json ->> 'requestId' = ?`,
+      ["$." + field, at, turn_id, thread_id, generation, id]));
+    };
+    const reserve = (id: number) => {
+      // Commit the exact target and the command reservation together, before
+      // the single write. A refusal here must not leave a phantom interrupt.
+      this.storage.transaction(() => {
+        const saved = this.storage.run(`UPDATE tracked_turns SET interrupt_json = ?
+          WHERE turn_id = ? AND thread_id = ? AND process_generation = ?
+            AND status = ? AND completed_at IS NULL AND interrupt_json IS ?`,
+        [JSON.stringify({ requestedAt: now_iso(), requestId: id }), turn_id, thread_id, generation, turn.status, turn.interrupt_json]);
+        if (!saved.changes) throw send_failed("The interrupt target changed before dispatch.");
+        delivery?.before_send();
+      });
+      requestId = id;
+      this.interrupts.set(id, { turn_id, reply: rejected => {
+        on_sent();
+        delivery?.mark(rejected ? "rejected" : "acknowledged");
+        receipt = record(id, rejected ? "rejectedAt" : "acknowledgedAt");
+      } });
+    };
     try {
-      const result = await this.rpc("turn/interrupt", { threadId: thread_id, turnId: turn_id }, timeout_seconds);
-      request.acknowledgedAt = now_iso();
-      return as_object(result);
-    } catch (error) {
-      if (error instanceof CodexMcpError && error.details.rpcRejected) request.rejectedAt = now_iso();
-      else request.unconfirmedAt = now_iso();
-      throw error;
-    } finally { save(false); }
+      return as_object(await this.rpc("turn/interrupt", { threadId: thread_id, turnId: turn_id }, timeout_seconds, reserve, on_sent));
+    } finally {
+      if (requestId != null) await (receipt ?? record(requestId, "unconfirmedAt"));
+    }
   }
 
   turn_steer({ thread_id, expected_turn_id, input_items, client_user_message_id, timeout_seconds = 60 }: Timed & {

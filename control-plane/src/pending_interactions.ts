@@ -1,7 +1,9 @@
+import { command_delivery, type CommandDelivery } from "./command_delivery.js";
 import { canonical_json, isObject, json_loads_dict, new_id, now_iso, parse_iso, type Payload } from "./common.js";
 import { invalid_argument, pending_interaction_not_found, pending_interaction_unavailable } from "./errors.js";
-import { PENDING_INTERACTION_TERMINAL_STATUSES } from "./statuses.js";
+import { PENDING_INTERACTION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
+import type { CommandArgs } from "./worker_service.js";
 
 export const COMMAND_APPROVAL_METHOD = "item/commandExecution/requestApproval";
 export const FILE_APPROVAL_METHOD = "item/fileChange/requestApproval";
@@ -27,10 +29,12 @@ interface InteractionOptions {
   params: Payload;
   process_generation: number;
   timeout_seconds: number;
+  send_response?: (response: Payload, redacted: Payload, reserve: () => void, delivery?: CommandDelivery) => Promise<void>;
 }
 
 interface LiveInteraction extends InteractionOptions {
   future: PromiseWithResolvers<Payload>;
+  sending?: boolean;
 }
 
 // A row is evidence, not authority to answer a request. Routing also requires
@@ -73,18 +77,10 @@ export class PendingInteractionManager {
     const live = this.live.get(interaction_id);
     if (!live) throw pending_interaction_unavailable("Pending interaction is not live.", { interaction_id });
     const timer = setTimeout(() => {
+      if (live.sending) return;
       try {
         const response = default_response_for_method(live.method, live.params);
-        const redacted = redact_response_for_storage(live.method, live.params, response);
-        if (this.storage.get_pending_interaction(interaction_id)?.status === "pending") {
-          this.storage.update_pending_interaction(interaction_id, {
-            status: "auto_declined", resolved_at: now_iso(), response: redacted, auto_resolved: true,
-            response_redacted: was_redacted(response, redacted),
-            last_error: "The MCP client did not answer before approval timeout.",
-            event_type: "auto_declined", event_details: { reason: "approval_timeout", autoResolved: true },
-          });
-        }
-        live.future.resolve(response);
+        void Promise.resolve(this.deliver(interaction_id, live, response, true)).catch(live.future.reject);
       } catch (error) {
         live.future.reject(error);
       }
@@ -97,12 +93,14 @@ export class PendingInteractionManager {
     }
   }
 
-  answer(interaction_id: string, args: Payload, { current_process_generation }: { current_process_generation: number }): Payload {
+  answer(interaction_id: string, args: CommandArgs, { current_process_generation }: { current_process_generation: number }): Payload | Promise<Payload> {
     const row = this.storage.get_pending_interaction(interaction_id);
     if (!row) throw pending_interaction_not_found(interaction_id);
     if (row.status !== "pending") throw pending_interaction_unavailable(
       "Pending interaction is no longer answerable.", { interaction_id, status: row.status },
     );
+    const live = this.live.get(interaction_id);
+    if (live?.sending) throw pending_interaction_unavailable("An answer is already in flight.", { interaction_id });
     const expires = parse_iso(row.expires_at);
     if (expires != null && expires <= Date.now()) {
       const reason = "Pending interaction expired before the MCP client answered.";
@@ -117,23 +115,103 @@ export class PendingInteractionManager {
         interaction_id, process_generation: row.process_generation, current_process_generation,
       });
     }
-    const live = this.live.get(interaction_id);
     if (!live || live.process_generation !== current_process_generation) {
       throw pending_interaction_unavailable("Pending interaction is not live in this MCP process.", { interaction_id });
     }
     const { method, params } = live;
     const response = build_response_for_answer(method, params, args);
+    return this.deliver(interaction_id, live, response, false, args[command_delivery]);
+  }
+
+  private deliver(interaction_id: string, live: LiveInteraction, response: Payload, automatic: boolean, delivery?: CommandDelivery) {
+    const { method, params, process_generation, send_response } = live;
     const redacted = redact_response_for_storage(method, params, response);
     const responseRedacted = was_redacted(response, redacted);
-    this.storage.update_pending_interaction(interaction_id, {
-      status: "answered", resolved_at: now_iso(), response: redacted, auto_resolved: false, response_redacted: responseRedacted,
-      last_error: null, event_type: "answered", event_details: { method, kind: interaction_kind(method) },
-    });
-    live.future.resolve(response);
-    return {
-      ok: true, answered: true, interaction: interaction_row_to_tool(this.storage.get_pending_interaction(interaction_id) ?? row),
-      response: redacted, responseRedacted,
+    const pending = () => {
+      const row = this.storage.get_pending_interaction(interaction_id);
+      if (!row || row.status !== "pending" || row.process_generation !== process_generation)
+        throw pending_interaction_unavailable("Pending interaction is no longer answerable.", { interaction_id });
+      return row;
     };
+    const record = () => {
+      pending();
+      const status = automatic ? "auto_declined" : "answered";
+      this.storage.update_pending_interaction(interaction_id, {
+        status, resolved_at: now_iso(), response: redacted, auto_resolved: automatic, response_redacted: responseRedacted,
+        last_error: automatic ? "The MCP client did not answer before approval timeout." : null, event_type: status,
+        event_details: automatic ? { reason: "approval_timeout", autoResolved: true } : { method, kind: interaction_kind(method) },
+      });
+      return { ok: true, answered: true, interaction: interaction_row_to_tool(this.storage.get_pending_interaction(interaction_id)!),
+        response: redacted, responseRedacted };
+    };
+    // An in-process waiter is itself the destination. Real app-server
+    // requests instead resolve only after their original pipe accepted bytes.
+    if (!send_response) {
+      delivery?.check();
+      const result = this.storage.transaction(record);
+      live.future.resolve(response);
+      return result;
+    }
+    let reserved = false;
+    const reserve = () => {
+      this.storage.transaction(() => {
+        const row = pending();
+        if (this.live.get(interaction_id) !== live || live.sending || (!automatic && (parse_iso(row.expires_at) ?? 0) <= Date.now()))
+          throw pending_interaction_unavailable("Interaction already answered or expired.", { interaction_id });
+        if (row.turn_id) {
+          const turn = this.storage.get_tracked_turn(row.turn_id);
+          if (!turn || turn.process_generation !== process_generation || (row.thread_id && turn.thread_id !== row.thread_id)
+            || !TURN_ACTIVE_STATUSES.has(turn.status) || turn.completed_at)
+            throw pending_interaction_unavailable("The interaction turn is no longer active.", { interaction_id });
+        }
+        delivery?.before_send();
+      });
+      reserved = live.sending = true;
+    };
+    return send_response(response, redacted, reserve, delivery).then(async () => {
+      const result = await this.storage.persist_receipt(record);
+      live.future.resolve(response);
+      return result;
+    }).catch(error => {
+      // A rejected pre-write reservation leaves the question open. Once
+      // writing began, never allow a second response or a timeout decline.
+      if (reserved) live.future.reject(error);
+      throw error;
+    });
+  }
+
+  expire_settled_turn(turn_id: string): void {
+    if (!this.live.size || !turn_id) return;
+    const turn = this.storage.get_tracked_turn(turn_id);
+    if (!turn || !TURN_COMPLETION_OBSERVED_STATUSES.has(turn.status)) return;
+    for (const [interaction_id, live] of this.live) {
+      if (live.sending || live.process_generation !== turn.process_generation || live.params.turnId !== turn_id
+        || (live.params.threadId && live.params.threadId !== turn.thread_id)) continue;
+      this.expire(interaction_id, live, "turn_terminal");
+    }
+  }
+
+  // serverRequest/resolved means the request was answered *or cleared*.
+  // Without a local handoff it cannot confirm a particular answer.
+  server_resolved(params: Payload, generation: number, persist = true): Payload | undefined {
+    if (!params.threadId || params.requestId == null) return;
+    for (const [interaction_id, live] of this.live) {
+      if (live.sending || live.process_generation !== generation || live.params.threadId !== params.threadId
+        || live.app_server_request_id !== params.requestId) continue;
+      if (persist) this.expire(interaction_id, live, "server_request_resolved");
+      else live.future.reject(pending_interaction_unavailable("Server request was cleared.", { interaction_id }));
+      return live.params;
+    }
+  }
+
+  private expire(interaction_id: string, live: LiveInteraction, reason: string): void {
+    const current = this.storage.get_pending_interaction(interaction_id);
+    if (current?.status === "pending" && current.process_generation === live.process_generation) {
+      this.storage.update_pending_interaction(interaction_id, {
+        status: "expired", resolved_at: now_iso(), last_error: reason, event_type: "expired", event_details: { reason },
+      });
+    }
+    live.future.reject(pending_interaction_unavailable(reason, { interaction_id }));
   }
 
   list_interactions(options: Parameters<McpStorage["list_pending_interactions"]>[0] = {}): Payload[] {

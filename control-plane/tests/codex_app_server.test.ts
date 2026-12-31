@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { CodexAppServerClient } from "../src/codex_app_server.js";
+import { command_delivery } from "../src/command_delivery.js";
 import { ServerConfig } from "../src/config.js";
 import { McpStorage } from "../src/storage.js";
 import { fixture_executable, remove_fixture } from "./service_fixture.js";
@@ -32,6 +33,100 @@ function start_turn(prompt: string) {
     input_items: [{ type: "text", text: prompt }],
   });
 }
+
+function command() {
+  return { check: vi.fn(), before_send: vi.fn(), mark: vi.fn() };
+}
+
+it("does not replay an unconfirmed interrupt, and binds a late ACK only once to its own command", async () => {
+  const { turn } = await start_turn("interrupt late ack");
+  const target = { thread_id: "thread", turn_id: turn.id, timeout_seconds: 0.05 };
+  const delivery = command();
+  await expect(client.turn_interrupt({ ...target, delivery })).rejects.toMatchObject({ code: "CODEX_TIMEOUT" });
+  expect(delivery.before_send).toHaveBeenCalledOnce();
+  expect(delivery.mark.mock.calls).toEqual([["sent"]]);
+  const duplicate = command();
+  await expect(client.turn_interrupt({ ...target, delivery: duplicate })).resolves.toEqual({ alreadyRequested: true });
+  expect(duplicate.before_send).not.toHaveBeenCalled();
+  expect(duplicate.mark).not.toHaveBeenCalled();
+  await client.request("release/receipt", {}, 2);
+  await client.request("release/receipt", {}, 2);
+  expect(delivery.mark.mock.calls).toEqual([["sent"], ["acknowledged"]]);
+  const current = storage.get_tracked_turn(turn.id)!;
+  expect(current.status).toBe("running");
+  const interrupt = JSON.parse(current.interrupt_json);
+  expect(interrupt).toMatchObject({ requestedAt: expect.any(String), acknowledgedAt: expect.any(String) });
+  expect(interrupt.rejectedAt).toBeUndefined();
+  expect(storage.list_app_server_events().filter(e => e.method === "turn/interrupt")).toHaveLength(1);
+});
+
+it("only permits a new interrupt after a proven pre-write refusal or an explicit runtime rejection", async () => {
+  const { turn } = await start_turn("interrupt rejected");
+  const target = { thread_id: "thread", turn_id: turn.id };
+  const declined = command();
+  declined.before_send.mockImplementation(() => { throw new Error("expired command"); });
+  await expect(client.turn_interrupt({ ...target, delivery: declined })).rejects.toThrow("expired command");
+  expect(declined.mark).not.toHaveBeenCalled();
+  expect(storage.get_tracked_turn(turn.id)?.interrupt_json).toBeNull();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const delivery = command();
+    await expect(client.turn_interrupt({ ...target, delivery })).rejects.toMatchObject({ details: { rpcRejected: true } });
+    expect(delivery.mark.mock.calls).toEqual([["sent"], ["rejected"]]);
+    expect(storage.get_tracked_turn(turn.id)?.status).toBe("running");
+  }
+  expect(storage.list_app_server_events().filter(e => e.method === "turn/interrupt")).toHaveLength(2);
+});
+
+it("records handoff once even when the matching ACK precedes the stream callback", async () => {
+  const { turn } = await start_turn("interrupt ack");
+  const delivery = command();
+  const stdin = client.process!.stdin;
+  const write = stdin.write.bind(stdin);
+  const release = Promise.withResolvers<void>();
+  vi.spyOn(stdin, "write").mockImplementationOnce((chunk, callback: BufferEncoding | ((error?: Error | null) => void)) => {
+    if (typeof callback !== "function") throw new Error("Expected the write callback.");
+    return write(chunk, error => { void release.promise.then(() => callback(error)); });
+  });
+  const pending = client.turn_interrupt({ thread_id: "thread", turn_id: turn.id, delivery });
+  try {
+    await vi.waitFor(() => expect(delivery.mark).toHaveBeenCalledWith("acknowledged"));
+    expect(delivery.mark.mock.calls).toEqual([["sent"], ["acknowledged"]]);
+  } finally {
+    release.resolve();
+    await pending;
+  }
+  expect(delivery.mark.mock.calls).toEqual([["sent"], ["acknowledged"]]);
+});
+
+it("waits for a received completion before dispatch and persists a real interrupt ACK across a writer lock", async () => {
+  const writer = new DatabaseSync(storage.path);
+  try {
+    const { turn } = await start_turn("hold");
+    writer.exec("BEGIN IMMEDIATE");
+    await client.request("finish", {}, 4);
+    expect(client.has_pending_receipts).toBe(true);
+    expect(storage.get_tracked_turn(turn.id)?.status).toBe("running");
+    const stale = command();
+    const attempt = client.turn_interrupt({ thread_id: "thread", turn_id: turn.id, delivery: stale });
+    writer.exec("ROLLBACK");
+    await expect(attempt).rejects.toThrow("not live");
+    expect(stale.before_send).not.toHaveBeenCalled();
+    expect(storage.get_tracked_turn(turn.id)?.status).toBe("completed");
+
+    const current = await start_turn("interrupt ack");
+    const delivery = command();
+    delivery.mark.mockImplementation(stage => {
+      if (stage === "sent") writer.exec("BEGIN IMMEDIATE");
+    });
+    const interrupt = client.turn_interrupt({ thread_id: "thread", turn_id: current.turn.id, delivery });
+    await vi.waitFor(() => expect(delivery.mark).toHaveBeenCalledWith("acknowledged"), { timeout: 3000 });
+    writer.exec("ROLLBACK");
+    await interrupt;
+    const active = storage.get_tracked_turn(current.turn.id)!;
+    expect(active.status).toBe("running");
+    expect(JSON.parse(active.interrupt_json)).toMatchObject({ acknowledgedAt: expect.any(String) });
+  } finally { writer.close(); }
+});
 
 it("single-flights concurrent initialization and handles out-of-order, large and malformed frames", async () => {
   expect(client.status_snapshot()).toMatchObject({ running: false, started: false, processGeneration: 0 });
@@ -165,12 +260,119 @@ it("applies a delayed turn receipt exactly once even with a duplicate frame duri
   expect(storage.count_tracked_turn_messages(row.turn_id, "thread")).toBe(1);
 });
 
+it("reserves one answer at the write boundary and reports it only after the stream handoff", async () => {
+  config.approval_response_timeout_seconds = 10;
+  const { turn } = await start_turn("approve");
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const [{ interactionId }] = client.interactions.list_interactions();
+  const answer = (delivery: ReturnType<typeof command>) => client.interactions.answer(interactionId, {
+    decision: "decline", [command_delivery]: delivery,
+  }, { current_process_generation: client.process_generation });
+  const expired = command();
+  expired.before_send.mockImplementation(() => { throw new Error("no longer claimed"); });
+  await expect(answer(expired)).rejects.toThrow("no longer claimed");
+  expect(expired.mark).not.toHaveBeenCalled();
+  expect(storage.get_pending_interaction(interactionId)?.status).toBe("pending");
+
+  const writer = new DatabaseSync(storage.path);
+  try {
+    const delivery = command();
+    delivery.mark.mockImplementation(stage => {
+      if (stage === "sent") writer.exec("BEGIN IMMEDIATE");
+    });
+    const result = answer(delivery);
+    expect(storage.get_pending_interaction(interactionId)?.status).toBe("pending");
+    await vi.waitFor(() => expect(delivery.mark).toHaveBeenCalledWith("sent"), { timeout: 3000 });
+    expect(storage.get_pending_interaction(interactionId)?.status).toBe("pending");
+    const duplicate = command();
+    await expect(async () => answer(duplicate)).rejects.toThrow("already");
+    expect(duplicate.before_send).not.toHaveBeenCalled();
+    writer.exec("ROLLBACK");
+    expect(await result).toMatchObject({ answered: true, interaction: { status: "answered" } });
+    expect(delivery.mark.mock.calls).toEqual([["sent"]]);
+    await vi.waitFor(() => expect(storage.get_tracked_turn(turn.id)?.final_message).toBe("decline"), { timeout: 3000 });
+  } finally { writer.close(); }
+});
+
+it("never sends an approval after the target completed while SQLite was locked", async () => {
+  config.approval_response_timeout_seconds = 10;
+  const { turn } = await start_turn("approve");
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const [{ interactionId }] = client.interactions.list_interactions();
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    await client.request("finish", {}, 4);
+    expect(client.has_pending_receipts).toBe(true);
+    const delivery = command();
+    const result = client.interactions.answer(interactionId, {
+      decision: "accept", [command_delivery]: delivery,
+    }, { current_process_generation: client.process_generation });
+    writer.exec("ROLLBACK");
+    await expect(result).rejects.toMatchObject({ code: "CODEX_PENDING_INTERACTION_UNAVAILABLE" });
+    expect(delivery.before_send).not.toHaveBeenCalled();
+    expect(delivery.mark).not.toHaveBeenCalled();
+    expect(storage.get_pending_interaction(interactionId)).toMatchObject({ status: "expired", response_json: null });
+    expect(storage.get_tracked_turn(turn.id)).toMatchObject({ status: "completed", final_message: "late completion" });
+  } finally { writer.close(); }
+});
+
+it("does not dispatch from stale rows after a writer outlasts the receipt budget", async () => {
+  config.approval_response_timeout_seconds = 30;
+  await start_turn("approve");
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const [{ interactionId }] = client.interactions.list_interactions();
+  const { turn } = await start_turn("hold");
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    await client.request("clear question", {}, 4);
+    await client.request("finish", {}, 4);
+    expect(client.has_pending_receipts).toBe(true);
+    await vi.waitFor(() => expect(client.has_pending_receipts).toBe(false), { timeout: 8000 });
+  } finally { writer.close(); }
+  expect(storage.get_pending_interaction(interactionId)?.status).toBe("pending");
+  expect(storage.get_tracked_turn(turn.id)?.status).toBe("running");
+  const answer = command();
+  const interrupt = command();
+  await expect(async () => client.interactions.answer(interactionId, {
+    decision: "accept", [command_delivery]: answer,
+  }, { current_process_generation: client.process_generation })).rejects.toMatchObject({ code: "CODEX_PENDING_INTERACTION_UNAVAILABLE" });
+  await expect(client.turn_interrupt({ thread_id: "thread", turn_id: turn.id, delivery: interrupt }))
+    .rejects.toMatchObject({ code: "CODEX_SEND_FAILED" });
+  expect(answer.before_send).not.toHaveBeenCalled();
+  expect(interrupt.before_send).not.toHaveBeenCalled();
+  const next = await start_turn("hold");
+  await client.turn_interrupt({ thread_id: "thread", turn_id: next.turn.id });
+  expect(storage.get_tracked_turn(next.turn.id)?.status).toBe("interrupted");
+}, 15_000);
+
+it("clears only the matching server request without answering or re-opening it on duplicate frames", async () => {
+  config.approval_response_timeout_seconds = 1;
+  const { turn } = await start_turn("approve");
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const [{ interactionId }] = client.interactions.list_interactions();
+  await client.request("clear question", { threadId: "other" }, 2);
+  await client.request("clear question", { requestId: "other" }, 2);
+  await client.request("repeat question", {}, 2);
+  expect(storage.count_pending_interactions()).toBe(1);
+  await client.request("clear question", {}, 2);
+  await client.request("clear question", {}, 2);
+  await client.request("repeat question", {}, 2);
+  expect(storage.get_pending_interaction(interactionId)).toMatchObject({ status: "expired", response_json: null });
+  expect(storage.list_pending_interactions()).toHaveLength(1);
+  expect(() => client.interactions.answer(interactionId, { decision: "accept" }, { current_process_generation: 1 }))
+    .toThrow("no longer answerable");
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  expect(storage.get_tracked_turn(turn.id)).toMatchObject({ status: "running", final_message: null });
+});
+
 it("routes a secret answer to its own live request but never to the persisted audit trail", async () => {
   const { turn } = await start_turn("ask");
   await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
   expect(storage.get_tracked_turn(turn.id)?.status).toBe("waiting_for_user_input");
   const [{ interactionId }] = client.interactions.list_interactions();
-  expect(client.interactions.answer(interactionId, { answers: { q: "hidden-value" } }, { current_process_generation: 1 }))
+  expect(await client.interactions.answer(interactionId, { answers: { q: "hidden-value" } }, { current_process_generation: 1 }))
     .toMatchObject({ answered: true, responseRedacted: true });
   await vi.waitFor(() => expect(storage.get_tracked_turn(turn.id)).toMatchObject({ status: "completed", final_message: "verified" }));
   expect(JSON.stringify(storage.list_app_server_events())).not.toContain("hidden-value");
@@ -237,7 +439,7 @@ it("scopes live work and exit cleanup to one app server sharing the same databas
     await client.restart({ start_after_restart: true, timeout_seconds: 5 });
     expect(client.status_snapshot()).toMatchObject({ activeTurns: [], pendingInteractions: [] });
     expect(client.process_generation).toBeGreaterThan(Math.max(first._processGeneration, second._processGeneration));
-    expect(peer.interactions.answer(other.interaction_id, { answers: { q: "hidden-value" } }, {
+    expect(await peer.interactions.answer(other.interaction_id, { answers: { q: "hidden-value" } }, {
       current_process_generation: peer.process_generation,
     })).toMatchObject({ answered: true });
     await vi.waitFor(() => expect(storage.get_tracked_turn(second.turn.id)).toMatchObject({

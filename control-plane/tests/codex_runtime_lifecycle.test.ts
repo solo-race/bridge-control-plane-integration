@@ -185,7 +185,7 @@ it.each([["render", "executing_tool"], ["background", "background"], ["ask", "wa
     }
     if (message === "ask") {
       const [interaction] = status().pendingInteractions;
-      expect(app.interactions.answer(interaction.interactionId, { answers: { q: "hidden-value" } },
+      expect(await app.interactions.answer(interaction.interactionId, { answers: { q: "hidden-value" } },
         { current_process_generation: app.process_generation })).toMatchObject({ answered: true });
       await vi.waitFor(() => expect(status().finalReport?.text).toBe("verified"));
     } else await app.request("finish", {}, 2);

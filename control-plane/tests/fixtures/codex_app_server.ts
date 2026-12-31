@@ -85,12 +85,27 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply(); break;
     case "release/probe": lateProbe?.(); reply(); break;
     case "finish": finish("late completion"); reply(); break;
+    case "clear question":
+      emit({ method: "serverRequest/resolved", params: { threadId: "thread", requestId: questionId, ...params } });
+      reply(); break;
+    case "repeat question":
+      emit({ id: questionId, method: "item/commandExecution/requestApproval", params: { threadId: "thread", turnId } });
+      reply(); break;
     case "confirm interrupt":
       event("turn/interrupted");
       reply(); break;
     case "turn/interrupt": {
       if (prompt === "interrupt exit") process.exit(19);
       if (prompt === "interrupt rejected") { emit({ id, error: { message: "not interruptible" } }); break; }
+      if (prompt === "interrupt late ack") {
+        emit({ id, error: {} }); // Malformed response must not authorize a retry.
+        emit({ id, result: null });
+        lateReceipt = () => {
+          reply();
+          emit({ id, error: { message: "duplicate contradicts first reply" } });
+        };
+        break;
+      }
       if (prompt === "interrupt empty completion" || prompt === "interrupt tool completion") {
         if (prompt === "interrupt tool completion") {
           event("item/completed", { item: { type: "commandExecution", exitCode: 0, aggregatedOutput: "render complete" } });
