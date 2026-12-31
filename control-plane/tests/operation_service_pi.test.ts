@@ -561,6 +561,98 @@ it.each(["cancel during setup", "handled"])("keeps the known Pi outcome after th
   expect(commands().map(command => command.type)).toEqual(cancel ? ["get_state"] : ["get_state", "prompt", "get_state"]);
 });
 
+it.each([
+  ["setup", "failed"], ["answer", "completed"], ["exit before ack", "unknown_after_app_server_exit"],
+])("reconciles a rejected Pi final write after %s without replay", async (message, expected) => {
+  const { worker, storage, submit, commands, root, touch, status } = pi();
+  if (message === "setup") touch("startup-approval");
+  const id = submit(message).operationId;
+  storage.connection.exec(`CREATE TRIGGER reject_final BEFORE UPDATE ON codex_operations
+    WHEN NEW.completed_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'reject final'); END`);
+  worker.schedule_startable_operations();
+  try {
+    await expect(worker.service.operation_tasks.get(id)!.promise).rejects.toMatchObject({ errcode: 1811 });
+    // A row-specific constraint must not stop every scheduler pass.
+    worker.schedule_startable_operations();
+    expect(storage.get_operation(id)).toMatchObject({ status: expected, lease_owner: null });
+    expect(storage.get_operation_scheduling(id)).toMatchObject({ queue_status: expected, slot_claim_json: null });
+    expect(storage.list_resource_locks({ operation_id: id })).toEqual([]);
+    expect(worker.active_operations().some(row => row.operation_id === id)).toBe(false);
+  } finally {
+    storage.connection.exec("DROP TRIGGER reject_final");
+  }
+  worker.schedule_startable_operations();
+  expect(storage.get_operation(id)).toMatchObject({
+    status: expected, attempt_count: 1, lease_owner: null, completed_at: expect.any(String),
+  });
+  expect(storage.get_operation_scheduling(id)).toMatchObject({ queue_status: expected, slot_claim_json: null });
+  expect(storage.list_resource_locks({ operation_id: id })).toEqual([]);
+  if (message === "answer") expect(status(id).finalReport.text).toMatch(/:answer$/);
+  const sent = existsSync(join(root, "commands")) ? commands().filter(command => command.type === "prompt") : [];
+  expect(sent).toHaveLength(message === "setup" ? 0 : 1);
+});
+
+it("settles a Pi claim directly when only the queued receipt fails", async () => {
+  const { worker, storage, submit, status } = pi();
+  const id = submit("answer").operationId;
+  const db = worker.service.storage.connection;
+  let attempts = 0;
+  db.function("reject_once", () => Number(++attempts === 1));
+  db.exec(`CREATE TEMP TRIGGER reject_final BEFORE UPDATE OF completed_at ON codex_operations
+    WHEN NEW.completed_at IS NOT NULL AND reject_once() BEGIN SELECT RAISE(ABORT, 'reject once'); END`);
+  worker.schedule_startable_operations();
+  await expect(worker.service.operation_tasks.get(id)!.promise).rejects.toMatchObject({ errcode: 1811 });
+  expect(status(id)).toMatchObject({
+    status: "completed", slotState: { claimed: false }, finalReport: { text: expect.stringMatching(/:answer$/) },
+  });
+  expect(storage.get_operation(id)?.lease_owner).toBeNull();
+  expect(storage.list_resource_locks({ operation_id: id })).toEqual([]);
+});
+
+it("does not turn a SQLite progress error into a failed Pi turn", async () => {
+  const { worker, storage, submit, status } = pi();
+  const id = submit("answer").operationId;
+  storage.connection.exec(`CREATE TRIGGER reject_progress BEFORE UPDATE OF execution_json ON codex_operations
+    WHEN NEW.execution_json ->> 'method' = 'agent_end' BEGIN SELECT RAISE(ABORT, 'reject progress'); END`);
+  worker.schedule_startable_operations();
+  await expect(worker.service.operation_tasks.get(id)!.promise).rejects.toMatchObject({ errcode: 1811 });
+  expect(storage.get_operation(id)).toMatchObject({ status: "completed", lease_owner: null });
+  expect(storage.list_resource_locks({ operation_id: id })).toEqual([]);
+  expect(status(id).finalReport.text).toMatch(/:answer$/);
+});
+
+it("releases an unstarted Pi slot when the executor cannot renew its scheduler lease", async () => {
+  const { worker, storage, submit, root } = pi();
+  const id = submit("not sent").operationId;
+  worker.schedule_startable_operations();
+  storage.connection.exec(`CREATE TRIGGER reject_renew BEFORE UPDATE OF lease_owner ON codex_operations
+    WHEN NEW.lease_owner IS NOT NULL BEGIN SELECT RAISE(ABORT, 'reject renew'); END`);
+  await expect(worker.service.operation_tasks.get(id)!.promise).rejects.toMatchObject({ errcode: 1811 });
+  expect(storage.get_operation(id)).toMatchObject({ status: "queued", lease_owner: null, attempt_count: 0 });
+  expect(storage.get_operation_scheduling(id)).toMatchObject({ queue_status: "queued", slot_claim_json: null });
+  expect(storage.list_resource_locks({ operation_id: id })).toEqual([]);
+  expect(existsSync(join(root, "launches"))).toBe(false);
+});
+
+it("releases the swept Pi claim when the original attempt proves it never launched", async () => {
+  const { worker, storage, submit, root } = pi();
+  const id = submit("not sent").operationId;
+  const owner = worker.service.storage;
+  const increment = owner.increment_operation_attempt.bind(owner);
+  vi.spyOn(owner, "increment_operation_attempt").mockImplementationOnce((id, options) => {
+    const claimed = increment(id, options);
+    storage.recover_expired_pi_operations({ now: future_iso(3600) });
+    expect(storage.get_operation(id)?.phase).toBe("recovery_pending");
+    return claimed;
+  });
+  worker.schedule_startable_operations();
+  await worker.service.operation_tasks.get(id)!.promise;
+  expect(storage.get_operation(id)).toMatchObject({ status: "failed", lease_owner: null, attempt_count: 1 });
+  expect(storage.get_operation_scheduling(id)).toMatchObject({ queue_status: "failed", slot_claim_json: null });
+  expect(storage.list_resource_locks({ operation_id: id })).toEqual([]);
+  expect(existsSync(join(root, "launches"))).toBe(false);
+});
+
 it("flushes a known Pi outcome on clean shutdown before the next scheduling pass", async () => {
   const { worker, status, run, commands } = pi();
   const owner = worker.service.storage;
@@ -703,7 +795,7 @@ it.skipIf(process.platform === "win32")("observes Pi SIGKILL before an inherited
   expect(commands().filter(row => row.message === "kill with inherited pipe")).toHaveLength(1);
 });
 
-it.each(["stop", "protocol error", "protocol error and busy receipt"])("retains the Pi claim after %s if only the launcher exited", async cause => {
+it.each(["stop", "protocol error", "protocol error and busy receipt", "rejected hold"])("retains the Pi claim after %s if only the launcher exited", async cause => {
   const { worker, id, read, seen, touch, storage, done } = quiet_turn("first");
   await seen({ method: "agent_end" });
   const child = worker.service.pi_runner!["sessions"].get(id)!.child!;
@@ -716,11 +808,15 @@ it.each(["stop", "protocol error", "protocol error and busy receipt"])("retains 
   if (cause === "protocol error and busy receipt") {
     vi.spyOn(worker.service.storage, "persist_receipt").mockRejectedValueOnce(Object.assign(new Error("database is locked"), { errcode: 5 }));
   }
+  if (cause === "rejected hold") storage.connection.exec(`CREATE TRIGGER reject_hold BEFORE UPDATE ON codex_operations
+    WHEN NEW.phase = 'recovery_pending' BEGIN SELECT RAISE(ABORT, 'reject hold'); END`);
+  const settled = cause === "rejected hold" ? expect(done).rejects.toMatchObject({ errcode: 1811 }) : done;
   if (cause === "stop") worker.service.operation_tasks.get(id)!.controller.abort();
   else child.stdout.push(Buffer.from("invalid json\n"));
   await vi.waitFor(() => expect(child.stdin.writableEnded).toBe(true));
   await vi.advanceTimersByTimeAsync(2000);
-  await done;
+  await settled;
+  if (cause === "rejected hold") storage.connection.exec("DROP TRIGGER reject_hold");
   expect(forced).toHaveBeenCalledWith(child);
   worker.schedule_startable_operations();
   worker.cleanup_terminal_locks();
@@ -728,6 +824,7 @@ it.each(["stop", "protocol error", "protocol error and busy receipt"])("retains 
     status: "running", phase: "recovery_pending", slotState: { claimed: true },
     executionObservation: { state: "unknown", reason: "pi_exit_unconfirmed" },
   });
+  expect(storage.get_operation(id)?.lease_owner).toBeNull();
   expect(storage.list_resource_locks({ operation_id: id })).toHaveLength(2);
 });
 

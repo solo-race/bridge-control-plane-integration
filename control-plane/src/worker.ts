@@ -378,8 +378,14 @@ export class CentralWorker {
       try { operations.schedule_operation_if_needed(claimed); }
       finally {
         const task = operation_tasks.get(operation_id);
-        if (task) task.controller.signal.addEventListener("abort", () => this.release_unstarted(claimed), { once: true });
-        else this.release_unstarted(claimed);
+        if (task) {
+          task.controller.signal.addEventListener("abort", () => this.release_unstarted(claimed), { once: true });
+          // Renewal can fail before the executor owns cleanup. The guard
+          // below excludes any Pi attempt that could have sent a prompt.
+          if (operation_request_from_row(claimed).runner === "pi_rpc") {
+            void task.promise.catch(() => this.release_unstarted(claimed));
+          }
+        } else this.release_unstarted(claimed);
       }
     }
   }

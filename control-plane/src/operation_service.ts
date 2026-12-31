@@ -90,12 +90,17 @@ export class OperationService extends OperationStatus {
   }
 
   flush_pi_outcomes(operation_id?: string): void {
-    // A locked database can outlast the receipt budget. Reconcile the
-    // original attempt on the next scheduling pass, never rerun its prompt.
-    for (const [id, save] of this.pending_pi_outcomes) {
-      if (operation_id && id !== operation_id) continue;
-      save();
-      this.pending_pi_outcomes.delete(id);
+    for (const id of operation_id ? [operation_id] : this.pending_pi_outcomes.keys()) {
+      const save = this.pending_pi_outcomes.get(id);
+      if (!save) continue;
+      try {
+        save();
+        if (this.pending_pi_outcomes.get(id) === save) this.pending_pi_outcomes.delete(id);
+      } catch (error) {
+        // A rejected row must not block recovery of unrelated attempts.
+        if (is_sqlite_busy(error)) throw error;
+        worker_event("pi_receipt_failed", { operation_id: id }, error);
+      }
     }
   }
 
@@ -381,8 +386,8 @@ export class OperationService extends OperationStatus {
       receipts.push(storage.persist_receipt(save).catch(error => {
         // Keep only the final DB change per occupied slot. update() checks
         // the original attempt and ownership again at commit time.
+        if (final) this.pending_pi_outcomes.set(operation_id, save);
         if (!is_sqlite_busy(error)) writeError ??= error;
-        else if (final) this.pending_pi_outcomes.set(operation_id, save);
       }));
     };
     let nextObservation = 0;
@@ -393,7 +398,9 @@ export class OperationService extends OperationStatus {
           if (!state.promptAcceptedAt || row.turn_id) change(row);
         });
       } catch (error) {
-        if (!is_sqlite_busy(error)) throw error;
+        // A failed observation isn't an RPC failure. Keep reading through
+        // settlement and report storage errors after settling the claim.
+        if (!is_sqlite_busy(error)) writeError ??= error;
         // Don't consume a full synchronous lock budget per progress frame.
         nextObservation = performance.now() + 1000;
       }
@@ -410,28 +417,41 @@ export class OperationService extends OperationStatus {
       const result_json = JSON.stringify(status === "interrupted" && state.interrupt
         ? { ...state, interrupt: { ...state.interrupt, confirmedAt: completed_at } } : state);
       receipt(row => {
+        // Release is part of the confirmed outcome, not contingent on
+        // storing the richer receipt. Only the latter may be filled in later.
         this.transition(operation_id, status, {
           turn_id: state.promptAcceptedAt ? turn_id : row.turn_id,
+          lease_owner: null, lease_expires_at: null, last_heartbeat_at: null,
+        }, row.lease_owner);
+        storage.release_terminal_claim(operation_id, status, completed_at);
+        const details = {
           last_error: error ? redact_text(error, { max_chars: 500 }) : null, result_json,
           execution_json: observedExit ? execution_json(row, observedExit, completed_at) : state.settledAt
             ? execution_json(row, { kind: "progress", method: "agent_settled" }, state.settledAt) : row.execution_json,
-          lease_owner: null, lease_expires_at: null, last_heartbeat_at: null, completed_at, ...report,
-        }, row.lease_owner);
-        storage.release_terminal_claim(operation_id, status, completed_at);
+          completed_at, ...report,
+        };
+        const record = () => storage.update_operation(operation_id, details);
+        const result = storage.isolated_transaction(record);
+        if (!result.ok) {
+          writeError ??= result.error;
+          this.pending_pi_outcomes.set(operation_id, () => storage.transaction(() => {
+            const current = storage.get_operation(operation_id);
+            if (current?.status === status && current.attempt_count === row.attempt_count
+              && current.thread_id === thread_id && !current.lease_owner && !current.completed_at) record();
+          }));
+        }
       }, true);
     };
     try {
       if (config.bound_projects !== null) this.targets.check_bound_dispatch(operation, payload);
       // Foreground and inline execution skip the central scheduler. Own
       // the session before sending, not on the first successful status poll.
-      const started = storage.transaction(() => {
-        if (!this.transition(operation_id, "starting_turn")) return false;
+      storage.transaction(() => {
+        if (!this.transition(operation_id, "starting_turn")) throw new Error("Pi lease lost before setup.");
         if (!storage.ensure_thread_active_lock_for_operation(operation_id, {
           thread_id, project_id, worker_id: this.ctx.worker_owner, created_at: now_iso(), expires_at: future_iso(RESOURCE_LOCK_TTL_SECONDS),
         })) throw new Error("Pi session is locked by another operation.");
-        return true;
       });
-      if (!started) return;
       const cwd = this.targets.registered_pi_project_path(project_id, operation.cwd);
       const result = await pi_runner!.run({
         session_id: thread_id.replace(/^pi:/, ""), operation_id, cwd, resume: operation.operation_type === "send_message",
@@ -517,6 +537,9 @@ export class OperationService extends OperationStatus {
       } else finish(uncertain ? "unknown_after_app_server_exit" : "failed", detail);
     } finally {
       await Promise.all(receipts);
+      // On a storage error try the guarded outcome directly once; if
+      // blocked it stays pending. Busy receipts already had a lock budget.
+      if (writeError) this.flush_pi_outcomes(operation_id);
     }
     if (writeError) throw writeError;
   }
