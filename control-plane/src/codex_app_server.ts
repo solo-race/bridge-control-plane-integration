@@ -332,6 +332,7 @@ export class CodexAppServerClient {
 
   async request(method: string, params: Payload | null, timeout_seconds: Timeout = null): Promise<unknown> {
     await this.start();
+    if (method === "turn/start" && params?.threadId) return this.start_request(params, timeout_seconds);
     return this.rpc(method, params, timeout_seconds);
   }
 
@@ -770,14 +771,20 @@ export class CodexAppServerClient {
   }
 
   async turn_start(options: TurnOptions): Promise<Payload> {
-    const { thread_id, input_items, cwd, model, effort, summary, collaboration_mode, output_schema,
-      chat_id, project_id, project_path, timeout_seconds = 60 } = options;
+    const { thread_id, input_items, cwd, model, effort, summary, collaboration_mode, output_schema, timeout_seconds = 60 } = options;
     const params: Payload = { threadId: thread_id, input: input_items, cwd, effort, summary, ...this.permissions(options) };
     if (model) params.model = model;
     if (collaboration_mode != null) params.collaborationMode = collaboration_mode;
     if (output_schema != null) params.outputSchema = output_schema;
     if (!options.before_write) await this.start();
-    const result = as_object(await this.rpc("turn/start", params, timeout_seconds, options.before_write));
+    return this.start_request(params, timeout_seconds, options);
+  }
+
+  // Even for a raw request the matched start receipt, not an adjacent
+  // question, is what binds the turn to this process and thread.
+  private async start_request(params: Payload, timeout_seconds: Timeout, options?: TurnOptions): Promise<Payload> {
+    const { threadId: thread_id, cwd, model } = params;
+    const result = as_object(await this.rpc("turn/start", params, timeout_seconds, options?.before_write));
     if (result.threadId && result.threadId !== thread_id) throw send_failed("turn/start returned another thread.");
     const turn_id = result.turnId || result.turn?.id;
     if (turn_id) {
@@ -788,13 +795,14 @@ export class CodexAppServerClient {
       await this.storage.persist_receipt(() => {
         if (generation !== this.process_generation) throw send_failed("The turn receipt belongs to a previous app-server.");
         this.register_start({
-          turn_id: String(turn_id), thread_id, chat_id, project_id, project_path: project_path || cwd,
+          turn_id: String(turn_id), thread_id, chat_id: options?.chat_id, project_id: options?.project_id,
+          project_path: options?.project_path || cwd,
           started_at, model, permission_mode: params.approvalPolicy,
-          user_message: input_items.find(item => typeof item?.text === "string" && item.text)?.text ?? null,
+          user_message: options?.input_items.find(item => typeof item?.text === "string" && item.text)?.text ?? null,
           request_id: result._requestId != null ? String(result._requestId) : null,
           process_generation: generation,
         }, result.turn);
-        options.on_registered?.(String(turn_id), generation);
+        options?.on_registered?.(String(turn_id), generation);
       });
     }
     return result;

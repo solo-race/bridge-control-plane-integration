@@ -920,14 +920,22 @@ it("reserves generations beyond legacy receipts and preserves unowned rows acros
 });
 
 it("binds notifications received before registration to the emitting app server", async () => {
-  await client.request("turn/start", { threadId: "thread", input: [{ type: "text", text: "ask" }] });
+  const reply = await client.request("turn/start", { threadId: "thread", input: [{ type: "text", text: "ask" }] });
   await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
   const [{ turn_id }] = storage.list_pending_interactions();
-  expect(storage.get_tracked_turn(turn_id)).toMatchObject({
+  const turn = storage.get_tracked_turn(turn_id);
+  expect(turn).toMatchObject({
     process_generation: client.process_generation, status: "waiting_for_user_input",
   });
+  expect(reply).toMatchObject({ turn: { id: turn_id }, _requestId: Number(turn?.request_id) });
   await client.stop();
   expect(storage.get_tracked_turn(turn_id)?.status).toBe("unknown_after_app_server_exit");
+});
+
+it("rejects conflicting turn ids even on the low-level turn/start path", async () => {
+  await expect(client.request("turn/start", { threadId: "thread", input: [{ text: "contradictory receipt" }] }))
+    .rejects.toMatchObject({ code: "CODEX_SEND_FAILED" });
+  expect(storage.get("SELECT 1 FROM tracked_turns")).toBeNull();
 });
 
 it("releases pending requests after protocol errors, timeout, audit failure, write failure and exit", async () => {
