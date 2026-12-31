@@ -108,7 +108,7 @@ export class ControlPlaneClient {
 
   private async dispatch(tool: ControlPlaneToolName, args: Record<string, unknown>, timeout: number): Promise<Record<string, unknown>> {
     if (this.state === "exited") throw processExitedError(tool, false);
-    if (this.state !== "connected" || !this.client) {
+    if (this.state !== "connected" || !this.client || !this.transport) {
       throw new RepoReaderError(
         "RUNNER_CONTROL_PLANE_CALL_FAILED",
         "Codex control plane is not connected.",
@@ -117,11 +117,11 @@ export class ControlPlaneClient {
     }
 
     try {
-      const result = await this.client.callTool(
+      const result = await this.transport.withFrameDiagnostics(this.client.callTool(
         { name: tool, arguments: args },
         undefined,
         { timeout }
-      );
+      ));
       if (result.isError === true) {
         const payload = extractToolPayload(result, tool, false);
         // The fork marks an unsuccessful readiness report as an MCP tool error,
@@ -187,12 +187,13 @@ export class ControlPlaneClient {
       };
       this.client = client;
       this.transport = transport;
-      await client.connect(transport, { timeout: this.callTimeoutMs });
+      await transport.withFrameDiagnostics(client.connect(transport, { timeout: this.callTimeoutMs }));
       if (this.state === "exited") throw processExitedError();
       this.state = "connected";
     } catch (error) {
       const failure = startupError(error, transport, this.state);
       serviceEvent("plane_startup_failed", { runner: this.runner, ...failureFields(failure) }, failure);
+      this.state = "closing";
       await transport?.close().catch(() => undefined);
       this.client = undefined;
       this.transport = undefined;
@@ -227,6 +228,31 @@ export class ControlPlaneClient {
 class ControlPlaneTransport extends StdioClientTransport {
   started = false;
   private shutdown: Promise<void> | undefined;
+  private pending = 0;
+  private invalidFrames = 0;
+
+  // Invalid JSON or envelopes have no reliable request ID. Only associate
+  // decode errors with a sole outstanding request. Unlike Client.onerror,
+  // this transport hook doesn't receive valid responses for expired IDs.
+  override onerror = (error: Error) => {
+    if (this.pending === 1 && (error instanceof SyntaxError || error instanceof ZodError)) this.invalidFrames++;
+  };
+
+  async withFrameDiagnostics<T>(request: Promise<T>): Promise<T> {
+    const before = this.invalidFrames;
+    this.pending++;
+    try {
+      return await request;
+    } catch (error) {
+      // A valid response can follow a bad frame, so retain the SDK deadline.
+      if (isMcpTimeout(error) && before !== this.invalidFrames) {
+        throw new McpError(ErrorCode.ParseError, "Invalid MCP frame.");
+      }
+      throw error;
+    } finally {
+      this.pending--;
+    }
+  }
 
   override async start(): Promise<void> {
     await super.start();

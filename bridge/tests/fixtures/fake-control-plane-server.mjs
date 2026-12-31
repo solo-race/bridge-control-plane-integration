@@ -29,6 +29,7 @@ const operations = new Map(durableIdempotency.operations.map((operation) => [ope
 const answeredInteractions = new Map((durableIdempotency.answers || []).map((answer) => [answer.interactionId, answer]));
 let operationSequence = durableIdempotency.operationSequence;
 let lostAckEmitted = durableIdempotency.lostAckEmitted;
+let expiredWorkerRequestId;
 
 if (launchLogPath) appendFileSync(launchLogPath, `${process.pid}\n`, "utf8");
 if (environmentLogPath) {
@@ -65,12 +66,15 @@ if (scenario === "startup-sqlite-busy") {
     throw new McpError(-32010, "Untrusted DB failure.", { category: "sqlite_busy", lockWaitMs: 315, retryCount: 2 });
   });
 }
+if (scenario === "startup-exit") {
+  server.setRequestHandler(InitializeRequestSchema, () => process.exit(23));
+}
 
 server.setRequestHandler(ListToolsRequestSchema, () => ({
   tools: stableTools.map((name) => ({ name, inputSchema: { type: "object" } }))
 }));
 
-server.setRequestHandler(CallToolRequestSchema, (request) => {
+server.setRequestHandler(CallToolRequestSchema, (request, { requestId }) => {
   const name = request.params.name;
   const args = request.params.arguments || {};
   if (callLogPath) appendFileSync(callLogPath, `${JSON.stringify({ name, args })}\n`, "utf8");
@@ -79,6 +83,7 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
   }
   switch (name) {
     case "codex_health_summary":
+      if (scenario === "bad-worker-frames") process.stdout.write("{Untrusted unrelated frame\n");
       if (scenario === "late-protocol-error") {
         // A response for an expired request. The SDK includes the entire
         // body of unexpected responses in the protocol error message.
@@ -169,6 +174,18 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
         ok: true, admission: { ready: true, reason: "no_live_worker" }
       });
       if (scenario === "worker-timeout") return new Promise(() => {});
+      if (scenario === "bad-worker-frames") {
+        const call = countCalls(name);
+        if (call === 1) process.stdout.write("{Untrusted invalid JSON\n");
+        if (call === 2) {
+          expiredWorkerRequestId = requestId;
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: requestId, result: null }) + "\n");
+        }
+        if (call === 3) process.stdout.write(JSON.stringify({
+          jsonrpc: "2.0", id: expiredWorkerRequestId, result: toolSuccess({ text: "Untrusted late receipt." })
+        }) + "\n");
+        return new Promise(() => {});
+      }
       const unavailable = scenario.startsWith("worker-deny-") ? scenario.slice("worker-deny-".length)
         : ["broken-health-no-worker", "preflight-no-worker"].includes(scenario) || (scenario === "worker-starting" && countCalls(name) === 1)
           ? "no_live_worker" : null;
