@@ -280,7 +280,10 @@ export class CentralWorker {
       signal.removeEventListener("abort", cancel);
     }
     const failed = result.ok === false || result.error;
-    const expired = controller.signal.aborted || (failed && Date.now() >= deadline);
+    // An interrupt can exhaust its remaining RPC time just before the
+    // worker's wall-clock timer fires. That is still a command timeout.
+    const expired = controller.signal.aborted || (failed && Date.now() >= deadline)
+      || (command_type === "codex_interrupt_turn" && result.error?.code === "CODEX_TIMEOUT");
     // Turn history can involve filesystem reads. Never retain a SQLite write
     // lock across them, and never accept a different attempt's evidence.
     const settled = failed && directed && !answer && !command_target_changed(storage, command.request)
