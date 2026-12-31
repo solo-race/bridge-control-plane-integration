@@ -173,14 +173,15 @@ class Session {
   private request_id = 0;
   readonly lifetime = new AbortController();
   operation_id: string | null = null;
-  accepted = false;
-  cancel_requested = false;
-  abort_pending = false;
+  prompt: "pending" | "accepted" | "settled" = "pending";
+  abort?: { delivery?: CommandDelivery; stage: "deferred" | "dispatching" | "replied"; on_sent?: () => void };
   on_interrupt?: PiRunOptions["on_interrupt"];
   on_observation?: PiRunOptions["on_observation"];
   probe_pending: string | null = null;
   persisted = false;
   signal!: AbortSignal;
+
+  private get accepted(): boolean { return this.prompt === "accepted"; }
 
   get live(): boolean {
     const child = this.child;
@@ -220,10 +221,11 @@ class Session {
     await once(child, "spawn");
   }
 
-  send(command: string, id: string, params: Payload = {}): void {
+  send(command: string, id: string, params: Payload = {}, on_sent?: () => void): void {
     this.signal.throwIfAborted();
     if (!this.live) throw new PiTransportError("Pi RPC closed its input before the expected request.");
-    this.child!.stdin.write(JSON.stringify({ type: command, id, ...params }) + "\n");
+    const frame = JSON.stringify({ type: command, id, ...params }) + "\n";
+    this.child!.stdin.write(frame, on_sent && (error => { if (!error) on_sent(); }));
   }
 
   async read(): Promise<Payload> {
@@ -294,12 +296,47 @@ class Session {
     return selection;
   }
 
-  request_abort(): void {
-    if (!this.cancel_requested) this.on_interrupt?.("requested");
-    this.cancel_requested = true;
-    if (this.accepted && !this.abort_pending) {
-      this.send("abort", this.operation_id + ":abort");
-      this.abort_pending = true;
+  request_abort(delivery?: CommandDelivery): boolean | { alreadyRequested: true } {
+    if (this.prompt === "settled" || (this.child && !this.live)) return false;
+    // Only a deferred intent can be replaced. A write without a receipt
+    // may have taken effect, even after the command's own deadline.
+    if (this.abort?.stage === "deferred") {
+      try { this.abort.delivery?.check(); }
+      catch { this.abort = undefined; }
+    }
+    if (this.abort) return delivery ? { alreadyRequested: true } : true;
+    this.abort = { delivery, stage: "deferred" };
+    if (this.accepted) this.apply_abort("immediate");
+    return true;
+  }
+
+  apply_abort(mode: "immediate" | "deferred"): boolean {
+    if (this.abort?.stage !== "deferred") return false;
+    const { delivery } = this.abort;
+    try {
+      delivery?.check();
+      this.signal.throwIfAborted();
+      if (!this.live) throw new PiTransportError("Pi RPC closed its input before the interrupt.");
+      this.on_interrupt?.("requested");
+      // Recording intent can block on a writer. Revalidate immediately
+      // before cancelling locally or handing an abort to this process.
+      if (this.accepted) {
+        delivery?.before_send();
+        this.abort.stage = "dispatching";
+        let sent = false;
+        this.abort.on_sent = () => {
+          if (!sent) delivery?.mark("sent");
+          sent = true;
+        };
+        this.send("abort", this.operation_id + ":abort", {}, this.abort.on_sent);
+      } else delivery?.check();
+      return true;
+    } catch (error) {
+      if (this.abort.stage === "deferred") this.abort = undefined;
+      if (mode === "immediate") throw error;
+      // A control failure must not escape through the prompt read loop.
+      worker_event("pi_interrupt_skipped", { operation_id: this.operation_id }, error);
+      return false;
     }
   }
 
@@ -354,10 +391,14 @@ class Session {
           }
           if (record.command === "get_state") break; // Old or duplicate reply.
           if (record.id === operation_id + ":abort") {
-            if (this.abort_pending && record.command === "abort") {
-              this.abort_pending = false;
-              // Neither an ACK nor a refusal determines the turn's outcome.
-              this.on_interrupt?.(record.success === true ? "acknowledged" : "rejected");
+            if (this.abort?.stage === "dispatching" && record.command === "abort" && typeof record.success === "boolean") {
+              this.abort.stage = "replied";
+              // The matched response proves handoff even before the write
+              // callback, but neither ACK nor refusal is a turn outcome.
+              this.abort.on_sent?.();
+              const stage = record.success ? "acknowledged" : "rejected";
+              this.abort.delivery?.mark(stage);
+              this.on_interrupt?.(stage);
             }
             break;
           }
@@ -366,12 +407,13 @@ class Session {
           if (disposition !== "started" && disposition !== "handled") throw new PiRpcError("Pi RPC did not start the requested prompt.");
           on_accepted(disposition);
           if (disposition === "handled") {
+            this.prompt = "settled";
             await this.check_idle(path);
             return { ...EMPTY_RESULT, status: extensionError ? "failed" : "completed", error: extensionError };
           }
-          this.accepted = true;
+          this.prompt = "accepted";
           activity();
-          if (this.cancel_requested && !settled) this.request_abort();
+          if (!settled) this.apply_abort("deferred");
           break;
         }
         case "extension_error":
@@ -446,6 +488,7 @@ class Session {
           break;
       }
     }
+    this.prompt = "settled";
     error = extensionError ?? error;
     if (!aborted && !error && !result_source) error = NO_SESSION_RESULT;
     return { status: aborted ? "interrupted" : error ? "failed" : "completed", text, error: aborted ? null : error, settled, result_source };
@@ -525,7 +568,7 @@ export class PiRpcRunner {
       this.sessions.set(session_id, session);
     }
     session.operation_id = operation_id;
-    session.accepted = session.cancel_requested = session.abort_pending = false;
+    session.prompt = "pending";
     session.on_interrupt = options.on_interrupt;
     session.on_observation = options.on_observation;
     let keep = false, dispatched = false;
@@ -554,12 +597,14 @@ export class PiRpcRunner {
       }
       if (!session.live) await session.start(this.executable, path);
       const state = await session.check_idle(path);
-      if (!session.cancel_requested) {
+      let cancelled = session.apply_abort("deferred");
+      if (!cancelled) {
         const selection = await session.select(path, state, options);
         if (Object.keys(selection).length) options.on_selection(selection);
+        cancelled = session.apply_abort("deferred");
       }
       let result: PiTurnResult;
-      if (session.cancel_requested) result = { ...EMPTY_RESULT, status: "interrupted" };
+      if (cancelled) result = { ...EMPTY_RESULT, status: "interrupted" };
       else {
         options.before_prompt();
         dispatched = true;
@@ -570,7 +615,7 @@ export class PiRpcRunner {
       }
       session.persisted = persisted || !!statSync(path, { throwIfNoEntry: false })?.isFile();
       // Never reuse a stream with an outstanding control request.
-      keep = !session.probe_pending && !session.abort_pending;
+      keep = !session.probe_pending && session.abort?.stage !== "dispatching";
       return result;
     } catch (error) {
       worker_event("rpc_failed", { runtime: "pi_rpc", operation_id }, error);
@@ -584,6 +629,7 @@ export class PiRpcRunner {
       throw error;
     } finally {
       clearTimeout(timer);
+      session.abort = undefined;
       session.on_interrupt = undefined;
       session.on_observation = undefined;
       session.signal?.removeEventListener("abort", abort);
@@ -599,13 +645,10 @@ export class PiRpcRunner {
     }
   }
 
-  interrupt(operation_id: string, delivery?: CommandDelivery): boolean {
+  interrupt(operation_id: string, delivery?: CommandDelivery): boolean | { alreadyRequested: true } {
     delivery?.check();
     for (const session of this.sessions.values()) {
-      if (session.operation_id === operation_id) {
-        if (!session.cancel_requested) session.request_abort();
-        return true;
-      }
+      if (session.operation_id === operation_id) return session.request_abort(delivery);
     }
     return false;
   }

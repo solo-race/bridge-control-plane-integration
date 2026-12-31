@@ -84,6 +84,13 @@ for await (const line of createInterface({ input: process.stdin })) {
     thinkingLevel = model.id === "limited" && level === "xhigh" ? "medium" : level;
     respond();
   } else if (command === "abort") {
+    if (abortMode === "exit without ack") process.exit(23);
+    if (abortMode === "invalid ack") {
+      emit("response", { id: id + "-old", command, success: true });
+      emit("response", { id, command: "prompt", success: true });
+      emit("response", { id, command });
+      await gate("invalid-ack-sent", "allow-valid-ack");
+    }
     if (abortMode === "lost ack") {
       emit("agent_settled", { aborted: true });
       await gate("settled-without-ack", "release-settlement");
@@ -114,7 +121,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     emit("agent_settled", { aborted: true });
   } else if (command === "prompt") {
     if (message === "exit before ack") process.exit(17);
-    if (message === "late ack") await gate("prompt-sent", "release-ack");
+    if (message === "late ack" || message === "cancel delayed") await gate("prompt-sent", "release-ack");
     if (message === "early settlement") {
       assistant("original result");
       emit("agent_settled", { aborted: false });

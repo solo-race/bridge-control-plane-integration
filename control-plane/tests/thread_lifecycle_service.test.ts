@@ -102,7 +102,7 @@ it("requires confirmation from the live Pi executor when a lease is held", async
     });
     service.operation_tasks.set(operation_id, { controller: new AbortController(), promise: executor.promise });
     expect(await service.call("codex_interrupt_turn", { operation_id })).toMatchObject({ status: "interrupted" });
-    expect(interrupt).toHaveBeenCalledWith(operation_id);
+    expect(interrupt).toHaveBeenCalledWith(operation_id, expect.objectContaining({ before_send: expect.any(Function) }));
   }
   expect(cancel).toHaveBeenCalledOnce();
 });

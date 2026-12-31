@@ -35,6 +35,17 @@ const terminal = new Set([
   "completed", "partial_success", "failed", "timed_out", "ambiguous_after_timeout", "unknown_after_app_server_exit",
 ]);
 
+// Inline callers have no worker command row, but a delayed prompt or receipt
+// must not cause a new interrupt to go out after their own deadline either.
+function interrupt_delivery(args: CommandArgs, timeoutMs: number) {
+  if (args[command_delivery]) return args[command_delivery];
+  const deadline = performance.now() + timeoutMs;
+  const check = () => {
+    if (performance.now() >= deadline) throw send_failed("Interrupt deadline elapsed before dispatch.");
+  };
+  return { check, before_send: check, mark() {} };
+}
+
 export class ThreadLifecycleService {
   constructor(readonly ctx: ToolService) {}
 
@@ -273,7 +284,9 @@ export class ThreadLifecycleService {
       if (!app_server) throw send_failed("The target turn is not live on this worker.");
       const timeout_seconds = bounded_int(args.timeout_seconds ?? 30, 1, 120);
       try {
-        appServerResult = await app_server.turn_interrupt({ thread_id, turn_id, timeout_seconds, delivery: args[command_delivery] });
+        appServerResult = await app_server.turn_interrupt({
+          thread_id, turn_id, timeout_seconds, delivery: interrupt_delivery(args, timeout_seconds * 1000),
+        });
       } catch (error) {
         // A terminal event can win even when its RPC acknowledgement is lost.
         if (!OPERATION_TERMINAL_STATUSES.has(storage.get_tracked_turn(turn_id)?.status)) throw error;
@@ -330,8 +343,13 @@ export class ThreadLifecycleService {
         }
         const task = this.ctx.operation_tasks.get(operation_id);
         const timeout = bounded_int(args.timeout_seconds ?? 30, 1, 120) * 1000;
-        if (!task || !(delivery ? this.ctx.pi_runner?.interrupt(operation_id, delivery) : this.ctx.pi_runner?.interrupt(operation_id))) {
+        const requested = task && this.ctx.pi_runner?.interrupt(operation_id, interrupt_delivery(args, timeout));
+        if (!task || !requested) {
           throw send_failed("The Pi turn is not live on this worker.", { operation_id });
+        }
+        if (requested !== true) {
+          const prior = json_loads_dict(operation.result_json).interrupt;
+          return { ...this.interrupt_receipt(operation, operation_id, prior), alreadyRequested: true };
         }
         // Wait for the executor to persist the interruption, not just receipt
         // of the RPC. A timeout must not abort the executor's cleanup.

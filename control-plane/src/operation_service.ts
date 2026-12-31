@@ -349,7 +349,9 @@ export class OperationService extends OperationStatus {
       if (row && row.attempt_count === operation.attempt_count + 1 && row.thread_id === thread_id
         && (!row.lease_owner || row.lease_owner === this.ctx.worker_owner) && !OPERATION_TERMINAL_STATUSES.has(row.status)) {
         change(row);
+        return true;
       }
+      return false;
     });
     // Keep consuming the original stream even if a prompt/abort receipt
     // cannot be stored immediately. Only these one-shot events and the
@@ -357,7 +359,7 @@ export class OperationService extends OperationStatus {
     const receipts: Promise<void>[] = [];
     let writeError: unknown;
     const receipt = (change: (row: Payload) => void) => {
-      receipts.push(storage.persist_receipt(() => update(change)).catch(error => { writeError ??= error; }));
+      receipts.push(storage.persist_receipt(() => { update(change); }).catch(error => { writeError ??= error; }));
     };
     let nextObservation = 0;
     const observe = (change: (row: Payload) => void) => {
@@ -410,9 +412,12 @@ export class OperationService extends OperationStatus {
           const updated_at = now_iso();
           const interrupt = { ...state.interrupt, [stage + "At"]: updated_at };
           const result_json = JSON.stringify({ ...state, interrupt });
-          // The intent must be recorded synchronously before sending abort.
-          const save = stage === "requested" ? update : receipt;
-          save(() => storage.update_operation(operation_id, { result_json, updated_at }));
+          // Don't act on an obsolete in-memory session if its attempt or
+          // lease was replaced while we were waiting for a prompt receipt.
+          const save = () => storage.update_operation(operation_id, { result_json, updated_at });
+          if (stage === "requested") {
+            if (!update(save)) throw new Error("Pi attempt changed before interrupt.");
+          } else receipt(save);
           state.interrupt = interrupt;
         },
         on_settled: settled => {

@@ -122,6 +122,136 @@ it("waits for settlement after abort ACK, sends abort once, and cancels before d
   expect(commands()).toEqual(["get_state", "prompt", "abort", "get_state"]);
 });
 
+function delivery() {
+  return { check: vi.fn(), before_send: vi.fn(), mark: vi.fn() };
+}
+
+it.each(["setup", "prompt", "reservation", "early settlement"])(
+  "does not apply a deferred Pi interrupt after %s invalidates it or to a reused session", async mode => {
+    const control = delivery();
+    const message = mode === "early settlement" ? mode : "late ack";
+    const setup = mode === "setup";
+    if (setup) touch("hold-setup");
+    const active = run(message, { operation_id: "op", provider: "fixture", model_id: "chosen" });
+    try {
+      await wait(setup ? "setup-sent" : mode === "early settlement" ? "early-terminal" : "prompt-sent");
+      expect(runner.interrupt("op", control)).toBe(true);
+      expect(control.before_send).not.toHaveBeenCalled();
+      const expired = () => { throw new DOMException("expired", "TimeoutError"); };
+      if (mode === "reservation") control.before_send.mockImplementation(expired);
+      else if (mode !== "early settlement") control.check.mockImplementation(expired);
+    } finally {
+      touch("release-setup");
+      touch("release-ack");
+    }
+    await expect(active).resolves.toMatchObject({ status: "completed", settled: true });
+    expect(on_selection).toHaveBeenCalledWith(expect.objectContaining({ modelId: "chosen" }));
+    expect(control.before_send).toHaveBeenCalledTimes(mode === "reservation" ? 1 : 0);
+    expect(control.mark).not.toHaveBeenCalled();
+    await expect(run("next", { resume: true })).resolves.toMatchObject({ status: "completed" });
+    expect(contents("launches")).toHaveLength(1);
+    expect(commands()).not.toContain("abort");
+  },
+);
+
+it.each(["delayed", "invalid ack", "late", "rejected"])(
+  "attributes only the actual Pi write and the first matching %s response to its own command", async mode => {
+    const first = delivery(), duplicate = delivery();
+    const active = run("cancel " + mode, { operation_id: "op" });
+    try {
+      if (mode === "delayed") await wait("prompt-sent");
+      else await vi.waitFor(() => expect(on_progress).toHaveBeenCalled(), { timeout: 3000 });
+      expect(runner.interrupt("op", first)).toBe(true);
+      expect(runner.interrupt("op", duplicate)).toEqual({ alreadyRequested: true });
+      if (mode === "delayed") {
+        expect(first.before_send).not.toHaveBeenCalled();
+        touch("release-ack");
+      }
+      if (mode === "invalid ack") {
+        await wait("invalid-ack-sent");
+        expect(first.mark.mock.calls).toEqual([["sent"]]);
+        touch("allow-valid-ack");
+      }
+      if (mode === "delayed" || mode === "invalid ack") {
+        await wait("abort-received");
+        expect(runner.interrupt("op", duplicate)).toEqual({ alreadyRequested: true });
+      }
+    } finally {
+      touch("release-ack");
+      touch("allow-valid-ack");
+      touch("finish-abort");
+    }
+    await expect(active).resolves.toMatchObject({
+      status: mode === "late" || mode === "rejected" ? "completed" : "interrupted", settled: true,
+    });
+    expect(first.before_send).toHaveBeenCalledTimes(1);
+    expect(first.mark.mock.calls).toEqual([["sent"], [mode === "rejected" ? "rejected" : "acknowledged"]]);
+    expect(duplicate.before_send).not.toHaveBeenCalled();
+    expect(duplicate.mark).not.toHaveBeenCalled();
+    expect(commands()).toEqual(["get_state", "prompt", "abort"]);
+  },
+);
+
+it("records Pi handoff once even if the matching abort reply beats the stream callback", async () => {
+  const control = delivery();
+  const active = run("cancel gated", { operation_id: "op" });
+  const release = Promise.withResolvers<void>();
+  try {
+    await vi.waitFor(() => expect(on_progress).toHaveBeenCalled(), { timeout: 3000 });
+    const stdin = runner["sessions"].get("s")!.child!.stdin;
+    const write = stdin.write.bind(stdin);
+    vi.spyOn(stdin, "write").mockImplementationOnce((chunk, callback: BufferEncoding | ((error?: Error | null) => void)) => {
+      if (typeof callback !== "function") throw new Error("Expected the write callback.");
+      return write(chunk, error => { void release.promise.then(() => callback(error)); });
+    });
+    expect(runner.interrupt("op", control)).toBe(true);
+    touch("finish-ack");
+    await vi.waitFor(() => expect(control.mark).toHaveBeenCalledWith("acknowledged"));
+    expect(control.mark.mock.calls).toEqual([["sent"], ["acknowledged"]]);
+  } finally {
+    release.resolve();
+    touch("finish-ack");
+    touch("finish-abort");
+    await active;
+  }
+  expect(control.mark.mock.calls).toEqual([["sent"], ["acknowledged"]]);
+});
+
+it("accepts a fresh Pi command in place of an expired, never-dispatched intent", async () => {
+  const stale = delivery(), fresh = delivery();
+  const active = run("cancel delayed", { operation_id: "op" });
+  try {
+    await wait("prompt-sent");
+    expect(runner.interrupt("op", stale)).toBe(true);
+    stale.check.mockImplementation(() => { throw new DOMException("expired", "TimeoutError"); });
+    expect(runner.interrupt("op", fresh)).toBe(true);
+  } finally {
+    touch("release-ack");
+    touch("finish-abort");
+  }
+  await expect(active).resolves.toMatchObject({ status: "interrupted", settled: true });
+  expect(stale.before_send).not.toHaveBeenCalled();
+  expect(stale.mark).not.toHaveBeenCalled();
+  expect(fresh.before_send).toHaveBeenCalledTimes(1);
+  expect(fresh.mark.mock.calls).toEqual([["sent"], ["acknowledged"]]);
+  expect(commands()).toEqual(["get_state", "prompt", "abort"]);
+});
+
+it("stops accepting aborts as soon as Pi settles, before publishing the receipt", async () => {
+  const command = delivery();
+  let accepted: unknown;
+  touch("finish-abort");
+  await expect(run("done", {
+    operation_id: "op",
+    on_settled() { accepted = runner.interrupt("op", command); },
+  })).resolves.toMatchObject({ status: "completed" });
+  expect(accepted).toBe(false);
+  expect(command.before_send).not.toHaveBeenCalled();
+  expect(command.mark).not.toHaveBeenCalled();
+  await run("next", { resume: true });
+  expect(commands()).toEqual(["get_state", "prompt", "get_state", "prompt"]);
+});
+
 it("checks handled command binding and reports extension errors without a fake settlement", async () => {
   expect(await run("handled")).toMatchObject({ status: "completed", settled: false, text: "" });
   expect(await run("handled error", { resume: true })).toMatchObject({ status: "failed", settled: false, error: "Pi extension failed: Synthetic command failure" });
