@@ -37,6 +37,8 @@ const execFileAsync = promisify(execFile);
 const tempRoots: string[] = [];
 const startedDaemons: Array<{ daemon: ObservingDaemon; result: Promise<RunnerDaemonResult> }> = [];
 const TEST_TIMEOUT_MS = 90_000;
+// The default queued response does not apply poll overrides.
+const longPoll = { scenario: "operation-status-running", pollRecommended: true, recommendedPollAfterSeconds: 30 };
 const utcTimestamp = expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
 /** A stop request must land long before this window in the responsiveness tests. */
 const STOP_WINDOW_MS = 5_000;
@@ -312,19 +314,13 @@ describe("runner daemon consumer loop", () => {
   }, TEST_TIMEOUT_MS);
 
   test("stops during a long upstream poll wait without interrupting the task", async () => {
-    const fixture = await createFixture(["fixture"], {
-      pollRecommended: true,
-      recommendedPollAfterSeconds: 30
-    });
+    const fixture = await createFixture(["fixture"], longPoll);
     const runId = "2026-09-15T104000Z-daemon-long-poll";
     await prepareRun(fixture, "fixture", runId);
     const { root } = repoOf(fixture, "fixture");
     const { daemon, result } = startDaemon(fixture);
 
-    // Two launches bound the pass: the submit adapter and the poll adapter. The
-    // poll then honors a 30 second recommendation, which the stop must cut
-    // short. The runner status is stable from here, so it can be read safely.
-    await waitFor("the long upstream poll wait", async () => (await fixture.controlPlane.readLaunches()).length === 2);
+    await waitForPollSlice(daemon);
     const before = await readStatus(root, runId);
     expect(before).toMatchObject({ status: "running" });
 
@@ -341,6 +337,7 @@ describe("runner daemon consumer loop", () => {
     expect(await readStatus(root, runId)).toEqual(before);
     expect((await new ControlPlaneStateStore(root).read("fixture", runId))?.operation_id).not.toBeNull();
     expect(await fixture.controlPlane.readLaunches()).toHaveLength(2);
+    expect(await callsNamed(fixture, "codex_get_operation_status")).toHaveLength(1);
   }, TEST_TIMEOUT_MS);
 
   test("converges a restarted daemon on the existing binding", async () => {
@@ -505,29 +502,26 @@ describe("runner daemon consumer loop", () => {
   }, TEST_TIMEOUT_MS);
 
   test("keeps the lease heartbeat alive during a long upstream poll wait", async () => {
-    const fixture = await createFixture(["fixture"], {
-      pollRecommended: true,
-      recommendedPollAfterSeconds: 3
-    });
+    const fixture = await createFixture(["fixture"], longPoll);
     const runId = "2026-09-15T109000Z-daemon-heartbeat-slices";
     await prepareRun(fixture, "fixture", runId);
     const { root } = repoOf(fixture, "fixture");
     const { daemon, result } = startDaemon(fixture, { heartbeatIntervalMs: 200 });
 
-    // The submit adapter and the poll adapter: the pass is now inside the poll
-    // wait, which recommends three seconds.
-    await waitFor("the long upstream poll wait", async () => (await fixture.controlPlane.readLaunches()).length === 2);
-    // Slicing is observed on the real clock, because the upstream recommendation
-    // is what the daemon is waiting on.
+    // A process launch precedes MCP initialization. Sample only after the
+    // first healthy status poll, and keep the entire window inside one wait.
+    await waitFor("the first healthy status poll", async () => daemon.snapshot().upstreamStatus === "healthy");
     const heartbeats = new Set<string>();
-    const watchUntil = Date.now() + POLL_IDLE_SLICE_MS * 4;
+    const watchFrom = Date.now();
+    const watchUntil = watchFrom + POLL_IDLE_SLICE_MS * 4;
     while (Date.now() < watchUntil) {
       const at = daemon.snapshot().lastHeartbeatAt;
-      if (at !== null) heartbeats.add(at);
+      if (at !== null && Date.parse(at) >= watchFrom) heartbeats.add(at);
       await sleep(25);
     }
 
     expect(heartbeats.size).toBeGreaterThanOrEqual(3);
+    expect(await callsNamed(fixture, "codex_get_operation_status")).toHaveLength(1);
     expect(daemon.snapshot().activeRunId).toBe(runId);
 
     const stopStartedAt = Date.now();
@@ -543,16 +537,13 @@ describe("runner daemon consumer loop", () => {
   }, TEST_TIMEOUT_MS);
 
   test("detects a foreign takeover inside a long upstream poll wait", async () => {
-    const fixture = await createFixture(["fixture"], {
-      pollRecommended: true,
-      recommendedPollAfterSeconds: 30
-    });
+    const fixture = await createFixture(["fixture"], longPoll);
     const runId = "2026-09-15T110000Z-daemon-takeover-slices";
     await prepareRun(fixture, "fixture", runId);
     const { root } = repoOf(fixture, "fixture");
     const { daemon, result } = startDaemon(fixture, { heartbeatIntervalMs: 200 });
 
-    await waitFor("the long upstream poll wait", async () => (await fixture.controlPlane.readLaunches()).length === 2);
+    await waitForPollSlice(daemon);
     const lockPath = join(root, runPaths(runId).lock_path);
     const foreign = takeOverBeforeRefresh(root, await readLease(lockPath));
 
@@ -570,6 +561,7 @@ describe("runner daemon consumer loop", () => {
 
     expect(finished.stopReason).toBe("requested");
     expect(await readLease(lockPath)).toEqual(foreign);
+    expect(await callsNamed(fixture, "codex_get_operation_status")).toHaveLength(1);
     expect(await submitIdentities(fixture)).toEqual([`gpt-repo:fixture:${runId}`]);
     await expectNoInterrupts(fixture);
   }, TEST_TIMEOUT_MS);
@@ -864,6 +856,18 @@ async function waitFor(
     await sleep(25);
   }
   throw new Error(`Timed out waiting for ${description}.`);
+}
+
+// The first idle hook runs *before* sleeping. Wait for a heartbeat at
+// least one slice into the same poll before stopping or replacing its lease.
+async function waitForPollSlice(daemon: ObservingDaemon): Promise<void> {
+  let healthyAt: number | undefined;
+  await waitFor("a heartbeat during the poll wait", async () => {
+    const { upstreamStatus, lastHeartbeatAt } = daemon.snapshot();
+    if (upstreamStatus !== "healthy") return false;
+    healthyAt ??= Date.now();
+    return lastHeartbeatAt !== null && Date.parse(lastHeartbeatAt) >= healthyAt + POLL_IDLE_SLICE_MS;
+  });
 }
 
 /** Wait for the first completed scan and return its bounded timestamp. */
