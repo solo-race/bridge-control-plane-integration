@@ -229,6 +229,11 @@ export class PendingInteractionManager {
     const resolved: Payload[] = [];
     for (const [id, sent] of this.sent) {
       if (this.live.has(id) || (matches && !matches(sent))) continue;
+      // Inside a turn/exit receipt, transaction() joins the outer transaction.
+      // Isolate the row and its event before catching a local write failure.
+      const db = this.storage.connection;
+      const nested = db.isTransaction;
+      if (nested) db.exec("SAVEPOINT interaction_response");
       try {
         const applied = this.storage.transaction(() => {
           const row = this.storage.get_pending_interaction(id);
@@ -239,10 +244,14 @@ export class PendingInteractionManager {
         });
         if (applied) resolved.push({ threadId: sent.threadId, turnId: sent.turnId });
         // A containing event transaction may yet roll back.
-        if (!this.storage.connection.isTransaction) this.sent.delete(id);
+        if (!nested) this.sent.delete(id);
       } catch (error) {
+        if (nested && !db.isTransaction) throw error;
+        if (nested) db.exec("ROLLBACK TO interaction_response");
         if (is_sqlite_busy(error)) throw error;
         this.receipt_failed(id, error);
+      } finally {
+        if (nested && db.isTransaction) db.exec("RELEASE interaction_response");
       }
     }
     return resolved;

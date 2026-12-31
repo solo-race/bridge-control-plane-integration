@@ -239,7 +239,7 @@ it("never projects a reservation with an unconfirmed write as a delivered answer
   expect(send_response).toHaveBeenCalledOnce();
 });
 
-it.each(["initial", "deferred"])("isolates a permanent %s receipt failure from another delivered response", async phase => {
+it.each(["initial", "deferred", "nested"])("isolates a permanent %s receipt failure from another delivered response", async phase => {
   vi.useFakeTimers();
   const diagnostic = vi.spyOn(logging, "worker_event").mockImplementation(() => {});
   const frames: number[] = [];
@@ -247,8 +247,16 @@ it.each(["initial", "deferred"])("isolates a permanent %s receipt failure from a
     ...request, app_server_request_id: id, params: { threadId: "thread-" + id },
     send_response: async (_response, _redacted, reserve) => { reserve(); frames.push(id); },
   }).interactionId);
-  storage.run(`CREATE TRIGGER reject_one BEFORE UPDATE ON pending_interactions
-    WHEN OLD.app_server_request_id = '1' BEGIN SELECT RAISE(ABORT, 'reject answer'); END`);
+  if (phase === "nested") {
+    // Fail the second statement, after the row has already been updated.
+    storage.run(`CREATE TRIGGER reject_one BEFORE INSERT ON pending_interaction_events
+      WHEN NEW.event_type = 'auto_declined' AND NEW.interaction_id IN
+        (SELECT interaction_id FROM pending_interactions WHERE app_server_request_id = '1')
+      BEGIN SELECT RAISE(ABORT, 'reject answer'); END`);
+  } else {
+    storage.run(`CREATE TRIGGER reject_one BEFORE UPDATE ON pending_interactions
+      WHEN OLD.app_server_request_id = '1' BEGIN SELECT RAISE(ABORT, 'reject answer'); END`);
+  }
   const waiting = Promise.all([bad, good].map(id => manager.wait_for_response(id, request)));
   const persist = storage.persist_receipt.bind(storage);
   const receipts = vi.spyOn(storage, "persist_receipt");
@@ -258,9 +266,17 @@ it.each(["initial", "deferred"])("isolates a permanent %s receipt failure from a
   try {
     await vi.advanceTimersByTimeAsync(1000);
     expect(await waiting).toEqual([{ decision: "decline" }, { decision: "decline" }]);
+    if (phase === "nested") await persist(() => {
+      expect(manager.server_resolved({ threadId: "thread-1", requestId: 1 }, 3)).toBeUndefined();
+      storage.run("UPDATE pending_interactions SET last_error = 'outer event' WHERE interaction_id = ?", [bad]);
+    });
+    if (phase === "nested") expect(storage.get_pending_interaction(bad)?.last_error).toBe("outer event");
     expect(manager.flush_responses()).toEqual([{ threadId: "thread-2", turnId: null }]);
     expect(manager.flush_responses()).toEqual([]);
+    expect(storage.get_pending_interaction(bad)).toMatchObject({ status: "pending", response_json: null, resolved_at: null });
+    expect(interaction_events(storage, bad).map(row => row.event_type)).toEqual(["created"]);
     expect(storage.get_pending_interaction(good)?.status).toBe("auto_declined");
+    expect(interaction_events(storage, good).map(row => row.event_type)).toEqual(["auto_declined", "created"]);
     expect(diagnostic).toHaveBeenCalledExactlyOnceWith("interaction_receipt_failed",
       expect.objectContaining({ interaction_id: bad, sqlite_code: 1811 }));
     expect(() => manager.answer(bad, { decision: "accept" }, generation)).toThrow();
