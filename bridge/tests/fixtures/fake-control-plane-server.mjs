@@ -46,6 +46,7 @@ if (environmentLogPath) {
 
 const stableTools = [
   "codex_health_summary",
+  "codex_get_worker_status",
   "codex_preflight_project_run",
   "codex_submit_task",
   "codex_get_operation_status",
@@ -149,6 +150,19 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
         pollRecommended: false,
         futurePreflightField: { accepted: true }
       });
+    case "codex_get_worker_status": {
+      if (!["codex_app_server", "pi_rpc"].includes(args.runner)) return toolError("INVALID_ARGUMENT", "Missing runner.");
+      if (scenario === "worker-legacy") return toolSuccess({ ok: true, workers: [] });
+      if (scenario === "worker-contradiction") return toolSuccess({
+        ok: true, admission: { ready: true, reason: "no_live_worker" }
+      });
+      if (scenario === "worker-timeout") return new Promise(() => {});
+      const unavailable = scenario.startsWith("worker-deny-") ? scenario.slice("worker-deny-".length)
+        : scenario === "worker-starting" && countCalls(name) === 1 ? "no_live_worker" : null;
+      return toolSuccess({
+        ok: true, admission: { ready: !unavailable, reason: unavailable ?? "compatible_worker_available" }
+      });
+    }
     case "codex_submit_task":
       return submit(args);
     case "codex_get_operation_status": {
@@ -344,6 +358,7 @@ function submit(args) {
   if (args.operation_type === "steer_turn") return submitSteer(args);
   const pi = args.runner === "pi_rpc";
   const allowedKeys = new Set([
+    "worker_admission",
     "operation_type",
     "thread_mode",
     "chat_id",
@@ -396,6 +411,12 @@ function submit(args) {
   }
   let operation = [...operations.values()].find((candidate) => candidate.clientRequestId === identity);
   if (!operation) {
+    if (args.worker_admission === "existing_only") {
+      return toolError("CODEX_SUBMISSION_UNCONFIRMED", "The original operation could not be confirmed.", true);
+    }
+    if (args.worker_admission === "require_compatible" && scenario === "worker-lost-at-submit") {
+      return toolError("CODEX_WORKER_UNAVAILABLE", "Untrusted upstream message.", true, { reason: "stale_heartbeat" });
+    }
     if (scenario === "submit-project-not-found") {
       return toolError("CODEX_PROJECT_NOT_FOUND", "Codex project was not found.");
     }
@@ -1230,8 +1251,8 @@ function interruptTurn(name) {
   return commandAck(name, status || "queued");
 }
 
-function toolError(code, message, retryable = false) {
-  const payload = { ok: false, error: { code, message, retryable } };
+function toolError(code, message, retryable = false, details) {
+  const payload = { ok: false, error: { code, message, retryable, details } };
   return {
     isError: true,
     content: [{ type: "text", text: JSON.stringify(payload) }],

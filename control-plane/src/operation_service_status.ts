@@ -23,7 +23,7 @@ import { is_sqlite_busy } from "./storage_database.js";
 import { has_turn_receipt, UNKNOWN_STEER } from "./storage_operations.js";
 import { report_for_status, stored_final_report_json } from "./tool_inputs.js";
 import type { ToolService } from "./tools.js";
-import { annotate_worker_compatibility, live_worker_fingerprints, operation_slot_claim, worker_row_to_tool } from "./worker_service.js";
+import { annotate_worker_compatibility, operation_slot_claim, scheduling_workers, worker_row_to_tool } from "./worker_service.js";
 
 interface StatusOptions {
   last_messages: number;
@@ -62,7 +62,8 @@ function queue_state(storage: McpStorage, operation: Payload): Payload {
   };
   const worker_id = optional_string(schedule.worker_id);
   const worker = worker_id ? storage.get_worker(worker_id) : null;
-  const consumes = operation_consumes_turn_slot(operation, operation_request_from_row(operation));
+  const request = operation_request_from_row(operation);
+  const consumes = operation_consumes_turn_slot(operation, request);
   if (thread_id && consumes && !terminal && status !== "queued") {
     try {
       storage.ensure_thread_active_lock_for_operation(operation_id, {
@@ -77,7 +78,7 @@ function queue_state(storage: McpStorage, operation: Payload): Payload {
     resourceKeys: stored_resource_keys(schedule.resource_keys_json), scheduledAt: schedule.scheduled_at, updatedAt: schedule.updated_at,
   };
   const compatibility: Payload = { ...queueState, submitterConfigFingerprint: operation.submitter_config_fingerprint };
-  annotate_worker_compatibility(compatibility, live_worker_fingerprints(storage.list_workers({ limit: 100 }).map(worker_row_to_tool)));
+  annotate_worker_compatibility(compatibility, scheduling_workers(storage), request.runner);
   return {
     queueState: { ...queueState, queuedReason: compatibility.queuedReason, workerCompatibility: compatibility.workerCompatibility },
     slotState: terminal || !Object.keys(slot).length ? { claimed: false } : slot,
@@ -211,7 +212,8 @@ export class OperationStatus {
     Object.assign(response, queue_state(storage, latest));
     if (this.operation_config_mismatch(latest)) {
       response.configRecoveryState = {
-        state: "mismatch", submitterConfigFingerprint: latest.submitter_config_fingerprint,
+        state: "mismatch", submitterConfigFingerprint: latest.submitter_config_fingerprint, queryConfigFingerprint: this.ctx.config_fingerprint,
+        // Legacy field: this identifies the querying process, not an executing worker.
         workerConfigFingerprint: this.ctx.config_fingerprint, crossConfigRecoveryAllowed: this.ctx.allow_cross_config_recovery,
       };
     }

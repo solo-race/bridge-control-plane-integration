@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { accessSync, constants, statSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, parse, sep } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -20,6 +21,15 @@ import { active_turn_operations, command_signal } from "./worker_service.js";
 const log = get_logger("worker");
 const RESOURCE_LOCK_TTL_SECONDS = 6 * 60 * 60;
 const message = (error: unknown) => redact_text(error instanceof Error ? error.message : String(error));
+
+function executable(path: string): boolean {
+  if (process.platform === "win32" && (!/\.(exe|com|cmd|bat)$/i.test(path)
+    || (/\.(cmd|bat)$/i.test(path) && /["%\r\n]/.test(path)))) return false;
+  try {
+    accessSync(path, constants.X_OK);
+    return statSync(path).isFile();
+  } catch { return false; }
+}
 
 function log_claim(operation_id: string, client_request_id: unknown): void {
   // Only the Delegation run suffix is public. The repo label may contain colons.
@@ -76,10 +86,17 @@ export class CentralWorker {
     catch (error) { if (!signal.aborted) throw error; }
   }
 
+  private runners() {
+    const { config, pi_runner } = this.service;
+    // Report what this worker can launch without starting either runtime.
+    // null distinguishes a disabled Pi backend from a broken launcher.
+    return { codex_app_server: executable(config.codex_binary_path), pi_rpc: pi_runner && executable(pi_runner.executable) };
+  }
+
   heartbeat({ status, role, last_error }: { status: string; role: string; last_error: string | null }): void {
     const { storage, operation_tasks, app_server, config_fingerprint } = this.service;
     storage.upsert_worker({
-      worker_id: this.worker_id, role, status, pid: process.pid, hostname: this.hostname, config_fingerprint,
+      worker_id: this.worker_id, role, status, pid: process.pid, hostname: this.hostname, config_fingerprint, runners: this.runners(),
       started_at: this.started_at, last_heartbeat_at: now_iso(), active_operation_count: operation_tasks.size,
       active_turn_count: worker_active_turns_snapshot(storage).activeTurnCount,
       app_server_generation: app_server?.process_generation ?? null, last_error,
@@ -269,7 +286,10 @@ export class CentralWorker {
       now, worker_config_fingerprint: this.service.config_fingerprint,
       allow_cross_config_recovery: this.service.allow_cross_config_recovery,
     };
-    const candidates = storage.list_startable_operations({ ...options, limit: 50, pi_enabled: !!pi_runner });
+    const runners = this.runners();
+    const candidates = storage.list_startable_operations({
+      ...options, limit: 50, pi_enabled: !!runners.pi_rpc, codex_enabled: runners.codex_app_server,
+    });
     for (const candidate of candidates) {
       const operation_id = candidate.operation_id;
       if (!operation_id || operation_tasks.has(operation_id)) continue;

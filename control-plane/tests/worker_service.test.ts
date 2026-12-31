@@ -1,11 +1,14 @@
 import { expect, it } from "vitest";
-import { now_iso, type Payload } from "../src/common.js";
+import { spawnSync } from "node:child_process";
+import { hostname } from "node:os";
+import { future_iso, now_iso, type Payload } from "../src/common.js";
 import type { McpStorage } from "../src/storage.js";
 import { service_fixture } from "./service_fixture.js";
 
 function addWorker(storage: McpStorage, id: string, age = 0, role = "worker") {
   storage.upsert_worker({
     worker_id: id, role, status: "running", hostname: "host", pid: 101, config_fingerprint: id,
+    runners: { codex_app_server: true, pi_rpc: null },
     started_at: now_iso(Date.now() - 600_000), last_heartbeat_at: now_iso(Date.now() - age * 1000),
   });
 }
@@ -29,8 +32,59 @@ it("distinguishes stale and observe heartbeats from a live worker", () => {
   const stale = service.worker.codex_get_worker_status({});
   expect(stale).toMatchObject({ executionMode: "client", pollRecommended: true, nextRecommendedAction: "inspect_worker_health" });
   expect(stale.workers).toContainEqual(expect.objectContaining({ workerId: "stale", status: "running", effectiveStatus: "stale" }));
-  addWorker(storage, "live");
-  expect(service.worker.codex_get_worker_status({})).toMatchObject({ nextRecommendedAction: "none", pollRecommended: false });
+  expect(stale.admission).toEqual({ ready: false, reason: "stale_heartbeat" });
+  addWorker(storage, service.config_fingerprint);
+  expect(service.worker.codex_get_worker_status({})).toMatchObject({
+    nextRecommendedAction: "none", pollRecommended: false, admission: { ready: true, reason: "compatible_worker_available" },
+  });
+});
+
+it("does not admit on an observe, degraded, legacy or invalid worker, or a recently exited local process", async () => {
+  const { service, storage } = service_fixture({ execution_mode: "client" });
+  const status = () => service.worker.codex_get_worker_status({});
+  const blocked = (reason: string) => expect(status().admission).toEqual({ ready: false, reason });
+  blocked("no_live_worker");
+  addWorker(storage, "observe", 0, "observe");
+  blocked("no_live_worker");
+  const row = {
+    worker_id: "candidate", role: "worker", status: "running", hostname: "host", pid: 101,
+    config_fingerprint: service.config_fingerprint, started_at: now_iso(), last_heartbeat_at: now_iso(),
+  };
+  storage.upsert_worker(row);
+  blocked("worker_unavailable");
+  const candidate = { ...row, runners: { codex_app_server: true, pi_rpc: null } };
+  storage.upsert_worker({ ...candidate, status: "degraded" });
+  blocked("worker_unavailable");
+  for (const last_heartbeat_at of ["bad", future_iso(900), future_iso(-25)]) {
+    storage.upsert_worker({ ...candidate, last_heartbeat_at });
+    blocked("stale_heartbeat");
+  }
+  const exited = spawnSync(process.execPath, ["-e", ""]);
+  expect(exited.status).toBe(0);
+  storage.upsert_worker({ ...candidate, pid: exited.pid, hostname: hostname() });
+  blocked("worker_unavailable");
+  expect(status().workers).toContainEqual(expect.objectContaining({ workerId: row.worker_id, effectiveStatus: "exited" }));
+  expect(await service.call("codex_get_worker_status", { runner: "unregistered" })).toMatchObject({ error: { code: "INVALID_ARGUMENT" } });
+});
+
+it("checks the requested runner across the full worker set, not just the returned page", async () => {
+  const { service, storage } = service_fixture({ execution_mode: "client", pi_binary_path: process.execPath });
+  const status = (runner: string) => service.call("codex_get_worker_status", { runner, limit: 1 });
+  addWorker(storage, service.config_fingerprint, 3);
+  addWorker(storage, "unrelated");
+  expect(await status("codex_app_server")).toMatchObject({
+    workers: [{ workerId: "unrelated" }], admission: { ready: true, reason: "compatible_worker_available" },
+  });
+  expect((await status("pi_rpc")).admission).toEqual({ ready: false, reason: "runner_unavailable" });
+  storage.run("UPDATE codex_workers SET runners_json = ? WHERE worker_id = ?",
+    [JSON.stringify({ codex_app_server: false, pi_rpc: true }), service.config_fingerprint]);
+  expect((await status("pi_rpc")).admission).toEqual({ ready: true, reason: "compatible_worker_available" });
+  expect((await status("codex_app_server")).admission).toEqual({ ready: false, reason: "runner_unavailable" });
+  addEntry(storage, "pi", "queued", { submitter_config_fingerprint: service.config_fingerprint, request_json: '{"runner":"pi_rpc"}' },
+    "waiting_for_worker");
+  expect(service.worker.codex_get_queue_status({ limit: 1 })).toMatchObject({
+    queuedOperations: [{ queuedReason: "waiting_for_worker", workerCompatibility: { compatibleWorkerAvailable: true } }],
+  });
 });
 
 it("reports configuration mismatches and lock blockers in priority order without mutating the queue", () => {
@@ -38,7 +92,7 @@ it("reports configuration mismatches and lock blockers in priority order without
   addEntry(storage, "op", "queued", { submitter_config_fingerprint: "same" }, "waiting_for_worker");
   const queue = () => service.worker.codex_get_queue_status({});
   expect(queue().queuedOperations[0].workerCompatibility.reason).toBe("no_live_worker");
-  expect(queue().nextRecommendedAction).toBe("wait_for_worker_slot");
+  expect(queue().nextRecommendedAction).toBe("inspect_worker_health");
   addWorker(storage, "different");
   addWorker(storage, "same", 121);
   expect(queue()).toMatchObject({
@@ -48,6 +102,7 @@ it("reports configuration mismatches and lock blockers in priority order without
   expect(storage.get_operation_scheduling("op")?.queued_reason).toBe("waiting_for_worker");
   addWorker(storage, "same");
   expect(queue().queuedOperations[0].workerCompatibility.compatibleWorkerAvailable).toBe(true);
+  expect(queue().nextRecommendedAction).toBe("wait_for_worker_slot");
   addEntry(storage, "lock", "queued", {}, "resource_lock_conflict");
   addEntry(storage, "pressure", "queued", {}, "app_server_backpressure");
   expect(queue()).toMatchObject({

@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import {
   MAX_HANDOFF_BYTES,
   type AgentRunnerControlPlaneState,
@@ -11,7 +12,7 @@ import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.
 import { readSafeRunArtifact } from "../delegation/safe-artifact.js";
 import { readResumeSourceBinding } from "../delegation/resume-source.js";
 import { DelegationRunStore } from "../delegation/run-store.js";
-import { RepoReaderError } from "../runtime/errors.js";
+import { isControlPlaneError, RepoReaderError } from "../runtime/errors.js";
 import { isFileWriteError } from "../runtime/fs-helpers.js";
 import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { GitService } from "../services/git-service.js";
@@ -56,9 +57,13 @@ import {
   attemptStopIntent
 } from "./delegation-recovery.js";
 
-type SubmitRejectionCode = "CODEX_PROJECT_NOT_FOUND" | "INVALID_ARGUMENT";
+const WORKER_ADMISSION_MS = 3_000;
+const WORKER_POLL_MS = 250;
+
+type SubmitRejectionCode = "CODEX_PROJECT_NOT_FOUND" | "INVALID_ARGUMENT" | "CODEX_WORKER_UNAVAILABLE";
 type SubmissionRejectionCode = SubmitRejectionCode
   | "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
+  | "RUNNER_WORKER_CHECK_FAILED"
   | "PI_BASELINE_CHANGED_BEFORE_SUBMISSION"
   | "CODEX_BASELINE_CHANGED_BEFORE_SUBMISSION"
   | "RUNNER_HANDOFF_CHANGED_BEFORE_SUBMISSION";
@@ -74,6 +79,42 @@ async function readReadyPreflight(adapter: CodexControlPlaneAdapter) {
   return preflight;
 }
 
+async function admitNewSubmission(
+  consumer: ConsumerSession,
+  selected: EligibleDelegationRun,
+  status: AgentRunnerStatus,
+  adapter: CodexControlPlaneAdapter
+): Promise<DelegationSubmissionStop | undefined> {
+  // Spend at most half a short runtime budget on startup retries. Even a
+  // sub-second task gets one local probe, not a full RPC timeout per try.
+  const remaining = await consumer.remainingRuntimeMs(selected, status);
+  const budget = remaining === null ? WORKER_ADMISSION_MS
+    : Math.min(WORKER_ADMISSION_MS, Math.max(WORKER_POLL_MS, Math.floor(remaining / 2)));
+  const deadline = performance.now() + budget;
+  for (let retries = 0; ; retries++) {
+    let admission;
+    try {
+      admission = await adapter.workerAdmission(Math.max(1, Math.floor(deadline - performance.now())));
+    } catch (error) {
+      if (!isControlPlaneError(error)) throw error;
+      // This check is read-only and precedes even the submit checkpoint.
+      // Record a transport/protocol failure, not a negative worker report.
+      await recordLastFailure(consumer, selected, error.diagnostics, retries);
+      return closeRejectedSubmission(consumer, selected, status, "RUNNER_WORKER_CHECK_FAILED", error.code);
+    }
+    const stop = await loadStopIntent(consumer, selected.repoId, selected.runId);
+    if (stop) return closeStoppedUnboundRun(consumer, selected, status, stop);
+    if (admission.ready) return;
+    if (deadline - performance.now() <= 2 * WORKER_POLL_MS) {
+      await recordLastFailure(consumer, selected, {
+        tool: "codex_get_worker_status", category: "worker_admission", worker_reason: admission.reason
+      }, retries);
+      return closeRejectedSubmission(consumer, selected, status, "CODEX_WORKER_UNAVAILABLE", admission.reason);
+    }
+    await delay(WORKER_POLL_MS);
+  }
+}
+
 function generatedThreadName(title: string, runId: string): string {
   // eslint-disable-next-line no-control-regex -- Display a single-line title without any control characters.
   const safeTitle = redactSensitiveText(title).replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 160);
@@ -87,10 +128,9 @@ function conclusiveSubmitRejection(
   mayHaveSubmitted: boolean
 ): SubmitRejectionCode | undefined {
   const { tool, upstream_code: code } = error.diagnostics;
-  if (tool !== "codex_submit_task") return undefined;
-  // Pi validates before its idempotency lookup; Codex resolves its project
-  // after the lookup, so its project-not-found still rules out a prior submit.
-  if (runner === "pi_rpc" && mayHaveSubmitted) return undefined;
+  // A different DB or project binding cannot disprove an earlier submit.
+  if (tool !== "codex_submit_task" || mayHaveSubmitted) return undefined;
+  if (code === "CODEX_WORKER_UNAVAILABLE" && error.diagnostics.category === "worker_admission") return code;
   if (code === "CODEX_PROJECT_NOT_FOUND" || (runner === "pi_rpc" && code === "INVALID_ARGUMENT")) return code;
   return undefined;
 }
@@ -244,6 +284,7 @@ export async function reconcileOwnedSubmission(
       // alone cannot rule it out, so only close a first-contact rejection.
       if (
         status.status !== "claimed"
+        || mayHaveSubmitted
         || attempt !== undefined
         || !(error instanceof RepoReaderError)
         || error.code !== "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
@@ -253,6 +294,15 @@ export async function reconcileOwnedSubmission(
       await recordLastFailure(consumer, selected, error.diagnostics);
       return await closeRejectedSubmission(consumer, selected, status, error.code);
     }
+    if (mayHaveSubmitted) {
+      // Older servers could ignore existing_only and create a replacement.
+      // Verify the protocol, but never require a live worker for a lookup.
+      await adapter.workerAdmission(WORKER_ADMISSION_MS);
+    } else {
+      const stopped = await admitNewSubmission(consumer, selected, status, adapter);
+      if (stopped) return stopped;
+    }
+    // Revalidate the handoff and baseline *after* any worker startup wait.
     const paths = codexRunPaths(selected.runId);
     const prompt = await readSafeRunArtifact(selected.root, paths.promptPath, MAX_HANDOFF_BYTES);
     try {
@@ -321,6 +371,9 @@ export async function reconcileOwnedSubmission(
     if (!mayHaveSubmitted) {
       const intent = await loadStopIntent(consumer, selected.repoId, selected.runId);
       if (intent) return await closeStoppedUnboundRun(consumer, selected, status, intent);
+      if (await consumer.remainingRuntimeMs(selected, status) === 0) {
+        return await closeStoppedUnboundRun(consumer, selected, status, await requestRuntimeStop(consumer, selected));
+      }
     }
     await attemptStore.beginStart(
       selected.repoId,
@@ -335,6 +388,7 @@ export async function reconcileOwnedSubmission(
         ? (await consumer.runtimeReaderFor(selected.root).read(selected.run, status, [])).effective_max_runtime_ms
         : null;
       operation = await adapter.submit(selected.runId, {
+        workerAdmission: mayHaveSubmitted ? "existing_only" : "require_compatible",
         resumeThreadId: state.resume_thread_id,
         threadName: pi
           ? generatedThreadName(manifest.title, selected.runId)
@@ -354,8 +408,9 @@ export async function reconcileOwnedSubmission(
       const code = conclusiveSubmitRejection(error, runner, mayHaveSubmitted);
       if (code === undefined) throw error;
       await recordLastFailure(consumer, selected, error.diagnostics);
-      const detail = error.diagnostics.upstream_message;
-      return await closeRejectedSubmission(consumer, selected, status, code, pi && typeof detail === "string" ? detail : undefined);
+      const detail = code === "CODEX_WORKER_UNAVAILABLE" ? error.diagnostics.worker_reason
+        : pi ? error.diagnostics.upstream_message : undefined;
+      return await closeRejectedSubmission(consumer, selected, status, code, typeof detail === "string" ? detail : undefined);
     }
     assertSubmittedOperation(operation, projectId, state);
 
@@ -443,7 +498,10 @@ async function closeRejectedSubmission(
   const subject = { repoId: selected.repoId, runId: selected.runId, root: selected.root, run: selected.run, status };
   const summary = detail ? `${code}: ${detail}` : code;
   const failed = await applyLifecycleStatus(consumer, { ...subject, summary }, "failed");
-  return { ...subject, status: failed, submissionStopReason: "terminal" };
+  return {
+    ...subject, status: failed, submissionStopReason: "terminal",
+    ...(code === "CODEX_WORKER_UNAVAILABLE" || code === "RUNNER_WORKER_CHECK_FAILED" ? { admissionFailure: code } : {})
+  };
 }
 
 /** Close a recorded stop once local or upstream evidence rules out an operation. */

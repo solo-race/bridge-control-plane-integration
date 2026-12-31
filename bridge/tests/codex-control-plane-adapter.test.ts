@@ -73,6 +73,26 @@ describe("CodexControlPlaneAdapter", () => {
     } satisfies Partial<RepoReaderError>);
   });
 
+  it.each(["worker-legacy", "worker-contradiction"])("fails closed on %s admission reports", async scenario => {
+    const { adapter } = await createAdapter(scenario);
+    await adapter.connect();
+    await expect(adapter.workerAdmission(2_000)).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+      diagnostics: { category: "schema", tool: "codex_get_worker_status" }
+    });
+  });
+
+  it("caps the admission RPC by the remaining wait, not the normal call timeout", async () => {
+    const { adapter } = await createAdapter("worker-timeout");
+    await adapter.connect();
+    const started = performance.now();
+    await expect(adapter.workerAdmission(100)).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
+      diagnostics: { category: "timeout", tool: "codex_get_worker_status" }
+    });
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
   it("preflights only the configured approved repository root", async () => {
     const { adapter, root } = await createAdapter("valid");
     await adapter.connect();
@@ -159,6 +179,7 @@ describe("CodexControlPlaneAdapter", () => {
     const [firstCall, retryCall] = (await readFile(callLogPath, "utf8")).trim().split("\n").map(line => JSON.parse(line));
     expect(firstCall).toMatchObject({ name: "codex_submit_task" });
     expect(firstCall.args).not.toHaveProperty("timeout_seconds");
+    expect(firstCall.args).not.toHaveProperty("worker_admission");
     // Keep the worker's project-wide write lock on both submit and retry.
     expect(firstCall.args).not.toHaveProperty("resource_keys");
     expect(retryCall.args).toEqual(firstCall.args);

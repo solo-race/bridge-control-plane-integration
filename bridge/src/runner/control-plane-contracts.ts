@@ -14,8 +14,20 @@ export const REQUIRED_CONTROL_PLANE_TOOLS = [
   "codex_interrupt_turn"
 ] as const;
 
-// Servers with synchronous answers need not advertise a worker command lane.
-export type ControlPlaneToolName = typeof REQUIRED_CONTROL_PLANE_TOOLS[number] | "codex_get_worker_command_status";
+// Admission is required only for new submissions, never to observe a bound turn.
+export type ControlPlaneToolName = typeof REQUIRED_CONTROL_PLANE_TOOLS[number] | "codex_get_worker_command_status" | "codex_get_worker_status";
+
+export const WorkerUnavailableReasonSchema = z.enum([
+  "no_live_worker", "stale_heartbeat", "config_fingerprint_mismatch", "runner_unavailable", "worker_unavailable"
+]);
+
+export const ControlPlaneWorkerStatusSchema = z.object({
+  ok: z.literal(true),
+  admission: z.discriminatedUnion("ready", [
+    z.object({ ready: z.literal(true), reason: z.literal("compatible_worker_available") }),
+    z.object({ ready: z.literal(false), reason: WorkerUnavailableReasonSchema })
+  ])
+});
 
 const BoundedIdSchema = z.string()
   .min(1)
@@ -166,7 +178,26 @@ const ObservationCode = z.string().max(200).regex(/^[a-zA-Z][a-zA-Z0-9_./-]*$/)
   .refine((value) => findSecretValues(value).length === 0).nullish();
 const TimestampCorrection = { timestampCorrected: z.boolean().optional() };
 
+// Queue capacity, submitter/worker compatibility and query/operation mismatch
+// are independent signals. Keep the codes, not worker identities or fingerprints.
+const QueueDiagnosticsSchema = z.object({
+  queueStatus: z.string().min(1).max(100).pipe(
+    z.enum([...ControlPlaneOperationStatusValueSchema.options, "legacy_inline", "scheduled"]).catch("unknown")
+  ),
+  queuedReason: z.string().max(200).nullable().pipe(z.enum([
+    ...WorkerUnavailableReasonSchema.options, "waiting_for_worker", "global_slot_limit", "project_slot_limit",
+    "agent_slot_limit", "thread_slot_limit", "write_project_slot_limit", "resource_lock_conflict",
+    "app_server_backpressure", "idempotent_existing_operation"
+  ]).nullable().catch(null)).optional(),
+  workerCompatibility: z.object({
+    compatibleWorkerAvailable: z.boolean(),
+    reason: z.enum([...WorkerUnavailableReasonSchema.options, "compatible_worker_available", "unknown_submitter_config"])
+  }).optional().catch(undefined)
+});
+
 export const ControlPlaneObservationSchema = z.object({
+  queueState: QueueDiagnosticsSchema.optional(),
+  configRecoveryState: z.object({ state: z.literal("mismatch") }).optional().catch(undefined),
   executionObservation: z.object({
     state: z.enum(["not_started", "current", "unknown", "terminal"]),
     recordedStatus: ControlPlaneOperationStatusValueSchema.optional(),
@@ -234,16 +265,6 @@ export const ControlPlaneSessionResultSchema = z.object({
   source: z.enum(["assistant", "plan", "artifact", "tool"]).nullable()
 });
 
-const QueueStateSchema = z.object({
-  queueStatus: z.string().min(1).max(100),
-  queuedReason: z.string().max(200).nullable().optional(),
-  workerId: NullableIdSchema.optional()
-}).passthrough().transform(({ queueStatus, queuedReason, workerId }) => ({
-  queueStatus,
-  ...(queuedReason === undefined ? {} : { queuedReason }),
-  ...(workerId === undefined ? {} : { workerId })
-}));
-
 const SteerTargetStateSchema = z.object({
   accepted: z.boolean(),
   targetThreadId: BoundedIdSchema,
@@ -272,8 +293,8 @@ const ControlPlaneOperationFieldsSchema = z.object({
   threadId: NullableIdSchema,
   ...TurnIdentity.shape,
   workflowId: NullableIdSchema,
-  queueState: QueueStateSchema.optional(),
   ...ControlPlaneObservationSchema.shape,
+  queueState: QueueDiagnosticsSchema.extend({ workerId: NullableIdSchema.optional() }).optional(),
   sessionResult: ControlPlaneSessionResultSchema.nullish(),
   executionEvidence: ControlPlaneExecutionEvidenceSchema.nullish(),
   finalReport: z.object({
@@ -305,8 +326,8 @@ const projectControlPlaneOperation = (value: z.output<typeof ControlPlaneOperati
   threadId: value.threadId,
   turnId: value.turnId ?? value.turn_id ?? null,
   workflowId: value.workflowId,
-  ...(value.queueState === undefined ? {} : { queueState: value.queueState }),
   ...controlPlaneObservation(value),
+  ...(value.queueState === undefined ? {} : { queueState: value.queueState }),
   ...(value.sessionResult ? { sessionResult: value.sessionResult } : {}),
   ...(value.executionEvidence ? { executionEvidence: value.executionEvidence } : {}),
   // Never use a different turn's report, even when a runtime reuses the thread.
@@ -319,8 +340,11 @@ const projectControlPlaneOperation = (value: z.output<typeof ControlPlaneOperati
   pollRecommended: value.pollRecommended
 });
 
-export function controlPlaneObservation(value: ControlPlaneObservation): ControlPlaneObservation {
+export function controlPlaneObservation(value: ControlPlaneObservation & { status?: string }): ControlPlaneObservation {
   return {
+    // Scheduling readiness is not evidence about an already running or settled turn.
+    ...(value.status === "queued" && value.queueState ? { queueState: QueueDiagnosticsSchema.parse(value.queueState) } : {}),
+    ...(value.configRecoveryState === undefined ? {} : { configRecoveryState: value.configRecoveryState }),
     ...(value.executionObservation === undefined ? {} : { executionObservation: value.executionObservation }),
     ...(value.reconciliationState === undefined ? {} : { reconciliationState: value.reconciliationState }),
     ...(value.interruptState === undefined ? {} : { interruptState: value.interruptState })

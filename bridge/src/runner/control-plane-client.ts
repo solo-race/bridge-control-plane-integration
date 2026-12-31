@@ -17,6 +17,7 @@ import { serviceEvent } from "../runtime/telemetry.js";
 import {
   ControlPlaneErrorResponseSchema,
   ControlPlanePreflightResponseSchema,
+  WorkerUnavailableReasonSchema,
   type ControlPlaneRunner,
   type ControlPlaneToolName
 } from "./control-plane-contracts.js";
@@ -92,9 +93,9 @@ export class ControlPlaneClient {
     }
   }
 
-  async call(tool: ControlPlaneToolName, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async call(tool: ControlPlaneToolName, args: Record<string, unknown>, timeoutMs = this.callTimeoutMs): Promise<Record<string, unknown>> {
     try {
-      return await this.dispatch(tool, args);
+      return await this.dispatch(tool, args, Math.min(this.callTimeoutMs, timeoutMs));
     } catch (error) {
       const { category, upstream_code } = error instanceof RepoReaderError ? error.diagnostics : {};
       serviceEvent("plane_rpc_failed", {
@@ -107,7 +108,7 @@ export class ControlPlaneClient {
     }
   }
 
-  private async dispatch(tool: ControlPlaneToolName, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  private async dispatch(tool: ControlPlaneToolName, args: Record<string, unknown>, timeout: number): Promise<Record<string, unknown>> {
     if (this.state === "exited") throw processExitedError(tool, false);
     if (this.state !== "connected" || !this.client) {
       throw new RepoReaderError(
@@ -121,7 +122,7 @@ export class ControlPlaneClient {
       const result = await this.client.callTool(
         { name: tool, arguments: args },
         undefined,
-        { timeout: this.callTimeoutMs }
+        { timeout }
       );
       if (result.isError === true) {
         const payload = extractToolPayload(result, tool, false);
@@ -313,6 +314,9 @@ function upstreamCallError(tool: ControlPlaneToolName, payload: Record<string, u
     );
   }
   const upstreamCode = parsed.data.error.code;
+  const details = parsed.data.error.details;
+  const workerReason = upstreamCode === "CODEX_WORKER_UNAVAILABLE" && isRecord(details)
+    ? WorkerUnavailableReasonSchema.safeParse(details.reason).data : undefined;
   const diagnostics = {
     tool,
     upstream_code: upstreamCode,
@@ -341,7 +345,12 @@ function upstreamCallError(tool: ControlPlaneToolName, payload: Record<string, u
     "Codex control-plane MCP call failed.",
     {
       retryable: parsed.data.error.retryable ?? false,
-      diagnostics: { ...diagnostics, category: "upstream_error" }
+      diagnostics: {
+        ...diagnostics,
+        category: workerReason ? "worker_admission" : upstreamCode === "CODEX_SUBMISSION_UNCONFIRMED"
+          ? "submission_unconfirmed" : "upstream_error",
+        ...(workerReason ? { worker_reason: workerReason } : {})
+      }
     }
   );
 }

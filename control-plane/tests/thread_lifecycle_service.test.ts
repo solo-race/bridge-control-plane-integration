@@ -1,6 +1,8 @@
 import { expect, it, vi } from "vitest";
 import { now_iso, type Payload } from "../src/common.js";
+import { ServerConfig } from "../src/config.js";
 import { COMMAND_APPROVAL_METHOD } from "../src/pending_interactions.js";
+import { ToolService } from "../src/tools.js";
 import { TurnTracker } from "../src/turn_tracker.js";
 import { service_fixture } from "./service_fixture.js";
 import { lifecycle_actions } from "./storage_fixture.js";
@@ -227,8 +229,16 @@ it.each(["thread/compacted", "item/completed", "turn/completed"])("reconciles co
 });
 
 it("does not report completion if the app server exits without evidence", async () => {
-  const { service } = fixture();
+  const { service, config } = fixture();
   const result = await service.call("codex_start_thread_compaction", { thread_id: "thread" });
+  // A polling client has no owned app server and may have no fresh heartbeat.
+  const reader = new ToolService(new ServerConfig({ ...config, execution_mode: "client" }));
+  try {
+    expect(await reader.call("codex_get_thread_compaction_status", { action_id: result.actionId }))
+      .toMatchObject({ status: "running", pollRecommended: true });
+  } finally {
+    await reader.close();
+  }
   await service.app_server!.stop();
   expect(await service.call("codex_get_thread_compaction_status", { action_id: result.actionId }))
     .toMatchObject({ status: "unknown_after_app_server_exit", pollRecommended: false, nextRecommendedAction: "inspect_diagnostics" });

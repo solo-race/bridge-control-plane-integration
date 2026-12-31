@@ -351,8 +351,13 @@ function operation_context(payload: Payload): Payload | null {
   const status = String(payload.status || "");
   const ids = ids_from(payload);
   if (payload.configRecoveryState?.state === "mismatch") {
-    return diagnostic("blocked", "config_fingerprint_mismatch",
-      "This operation was submitted under a different MCP configuration. Do not recover it from this worker without human approval.", ids);
+    return diagnostic("blocked", "query_config_mismatch",
+      "This querying MCP uses a different configuration from the operation. Check the original binding before recovery.", ids);
+  }
+  if (status === "queued" && payload.queueState?.workerCompatibility?.compatibleWorkerAvailable === false
+      && payload.queueState.workerCompatibility.reason !== "unknown_submitter_config") {
+    return diagnostic("blocked", "worker_unavailable",
+      "No compatible worker is confirmed for this queued operation. Inspect worker health and keep the original operation ID.", ids);
   }
   if (ids.workflow && runtime_policy_failure(payload)) {
     return repair("recoverable", "plan_runtime_failure",

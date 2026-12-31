@@ -34,6 +34,7 @@ export type SubmittedDelegationRun = ClaimedDelegationRun & {
 /** Terminal submission outcome with no upstream operation to observe. */
 export type DelegationSubmissionStop = ClaimedDelegationRun & {
   submissionStopReason: "stopped" | "terminal";
+  admissionFailure?: "CODEX_WORKER_UNAVAILABLE" | "RUNNER_WORKER_CHECK_FAILED";
 };
 
 export type DelegationSubmissionResult = SubmittedDelegationRun | DelegationSubmissionStop;

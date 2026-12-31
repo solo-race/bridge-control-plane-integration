@@ -642,6 +642,12 @@ runner-to-Plane failure, or `null` when no failure was recorded (including
 older runs). The object contains `tool` (null before a tool call), `category`,
 `upstream_code` (null if unavailable or unsafe), `occurred_at` (UTC) and
 `retry_count` (retries already made in this episode; zero on the first failure).
+For `worker_admission`, `worker_reason` distinguishes an absent Worker,
+stale heartbeat, incompatible configuration, unavailable runtime or unhealthy
+Worker. For queued operations, `control_plane.queueState` distinguishes
+capacity and resource waits from Worker incompatibility. A separate
+`configRecoveryState.state=mismatch` compares the **querying** Plane with
+the stored operation, not the Worker.
 Recovery does not erase it. A successful status call reporting a failed
 operation is not a tool failure. Use the lifecycle fields for the current state.
 

@@ -83,6 +83,12 @@ try {
         const preflight = await adapter.preflight();
         assert.equal(preflight.ok, true);
         assert.equal(preflight.projectId, repoId);
+        assert.deepEqual(await adapter.workerAdmission(3000), { ready: false, reason: "no_live_worker" });
+        await assert.rejects(adapter.submit(runId, { workerAdmission: "require_compatible" }),
+          error => error.diagnostics?.category === "worker_admission" && error.diagnostics.worker_reason === "no_live_worker");
+        await assert.rejects(adapter.submit(runId, { workerAdmission: "existing_only" }),
+          error => error.diagnostics?.upstream_code === "CODEX_SUBMISSION_UNCONFIRMED");
+        // Explicitly exercise the lower-level offline queue, not Runner admission.
         const operation = await adapter.submit(runId);
         assert.equal(operation.status, "queued");
         assert.equal(operation.projectId, repoId);
@@ -96,6 +102,7 @@ try {
         assert.equal(status.status, "queued");
         assert.equal(status.clientRequestId, operation.clientRequestId);
         assert.equal((await adapter.submit(runId)).operationId, operation.operationId);
+        assert.equal((await adapter.submit(runId, { workerAdmission: "existing_only" })).operationId, operation.operationId);
         queued.push({ adapter, operation });
         process.stdout.write(`Verified MCP contract ${health.contractVersion}, ${health.serverName} ${health.serverVersion}: ${runner} preflight and durable submission.\n`);
       } finally {
@@ -150,6 +157,7 @@ async function verifyWorker(queued, environment) {
           await delay(200);
         } while (Date.now() < deadline);
         assert.equal(status.status, "completed", JSON.stringify(status));
+        assert.equal((await adapter.workerAdmission(3000)).ready, true);
         assert.equal(status.clientRequestId, operation.clientRequestId);
         assert.equal(status.projectId, "approved");
         assert.ok(status.threadId && status.turnId && status.queueState?.workerId);
@@ -159,6 +167,29 @@ async function verifyWorker(queued, environment) {
       }
     }
     assert.equal(workers.size, 1, "both tasks must be delivered by the same central worker");
+    for (const { routing, reason } of [
+      { routing: { CODEX_MCP_PERMISSION_MODE: "inherit" }, reason: "config_fingerprint_mismatch" },
+      { routing: { CODEX_MCP_STATE_DB: join(home, "empty.sqlite3") }, reason: "no_live_worker" }
+    ]) {
+      const other = new CodexControlPlaneAdapter({
+        executablePath, runner: "codex_app_server", repository: { repoId: "approved", root: repos[0].root },
+        routing: { CODEX_WORKSPACE_BRIDGE_CONFIG: configPath, ...routing }
+      });
+      try {
+        await other.connect();
+        assert.deepEqual(await other.workerAdmission(3000), { ready: false, reason });
+        if (reason === "config_fingerprint_mismatch") {
+          const status = await other.getStatus(queued[0].operation.operationId);
+          assert.equal(status.configRecoveryState?.state, "mismatch");
+          assert.equal(status.queueState.workerCompatibility.compatibleWorkerAvailable, true);
+        } else {
+          await assert.rejects(other.submit("2026-12-16T120000Z-contract-codex", { workerAdmission: "existing_only" }),
+            error => error.diagnostics?.upstream_code === "CODEX_SUBMISSION_UNCONFIRMED");
+        }
+      } finally {
+        await other.close();
+      }
+    }
     process.stdout.write("Verified central worker delivery for Codex and Pi with the shared default database.\n");
     await verifyQuestionRoundTrip(environment);
   } catch (error) {

@@ -48,8 +48,8 @@ it("queues inline reviews durably, exposes worker pressure, and replays a reques
   expect(start).toMatchObject({
     ok: true, idempotent: false, phase: "queued", workflowKind: "code_review", reviewDelivery: "inline",
     reviewTarget: { type: "uncommittedChanges" }, reviewSourceThreadId: null,
-    workflowOperationQueueState: { available: true, queueStatus: "queued", queuedReason: "waiting_for_worker" },
-    nextRecommendedAction: "wait_for_worker_slot",
+    workflowOperationQueueState: { available: true, queueStatus: "queued", queuedReason: "no_live_worker" },
+    nextRecommendedAction: "inspect_worker_health",
   });
   const repeat = await service.call("codex_start_review_workflow", args);
   expect(repeat).toMatchObject({

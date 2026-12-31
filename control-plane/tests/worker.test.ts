@@ -42,7 +42,8 @@ it("submits on a client and dispatches exactly once under competing workers and 
   const operation_id = submit("isolated worker task", { sandbox: "read-only", approval_policy: "never" });
   expect(client.app_server).toBeNull();
   const queued = await client.call("codex_get_operation_status", { operation_id });
-  expect(queued).toMatchObject({ status: "queued", queueState: { queuedReason: "waiting_for_worker" } });
+  expect(queued).toMatchObject({ status: "queued", queueState: { queuedReason: "no_live_worker" } });
+  expect(storage.get_operation_scheduling(operation_id)?.queued_reason).toBe("waiting_for_worker");
   incompatible.schedule_startable_operations();
   expect(incompatible.service.operation_tasks.size).toBe(0);
   expect(storage.get_operation(operation_id)).toMatchObject({ status: "queued", lease_owner: null });
@@ -61,6 +62,52 @@ it("submits on a client and dispatches exactly once under competing workers and 
   expect((await client.call("codex_get_operation_status", { operation_id })).turnId).toBe(row.turn_id);
   expect(client.app_server).toBeNull();
   expect(peer.service.app_server).toBeNull();
+});
+
+it("reports executable runners, and only schedules operations those runners can start", () => {
+  const { makeWorker, add, storage, root } = setup();
+  const worker = makeWorker({ codex_binary_path: root, pi_binary_path: join(root, "missing") });
+  worker.heartbeat({ status: "running", role: "worker", last_error: null });
+  expect(JSON.parse(storage.get_worker(worker.worker_id)?.runners_json)).toEqual({ codex_app_server: false, pi_rpc: false });
+  add("codex");
+  add("pi", {}, { runner: "pi_rpc" });
+  worker.schedule_startable_operations();
+  expect(storage.list_operations()).toHaveLength(2);
+  expect(storage.list_operations().every(op => !op.lease_owner && !op.attempt_count)).toBe(true);
+  expect(worker.service.operation_tasks.size).toBe(0);
+
+  // A Pi-only worker can make progress despite an unavailable Codex launcher.
+  const pi = makeWorker({ codex_binary_path: root, pi_binary_path: process.execPath });
+  pi.heartbeat({ status: "running", role: "worker", last_error: null });
+  expect(JSON.parse(storage.get_worker(pi.worker_id)?.runners_json)).toEqual({ codex_app_server: false, pi_rpc: true });
+  const dispatch = vi.spyOn(pi.service.operations, "schedule_operation_if_needed").mockImplementation(() => {});
+  pi.schedule_startable_operations();
+  expect(dispatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ operation_id: "pi" }));
+});
+
+it("separates query-side configuration mismatch from incompatible worker admission", async () => {
+  const { worker, client, makeWorker, storage, project_id } = setup();
+  const other = makeWorker({ default_approval_policy: "never" });
+  const beat = { status: "running", role: "worker", last_error: null };
+  other.heartbeat(beat);
+  const request = { operation_type: "start_chat", project_id, client_request_id: "once", message: "request" };
+  const guarded = { ...request, worker_admission: "require_compatible" };
+  expect((await client.call("codex_submit_task", guarded)).error).toMatchObject({
+    code: "CODEX_WORKER_UNAVAILABLE", details: { reason: "config_fingerprint_mismatch" },
+  });
+  expect(storage.list_operations()).toEqual([]);
+  const operation_id = (await client.call("codex_submit_task", request)).operationId;
+  other.schedule_startable_operations();
+  expect(other.service.operation_tasks.size).toBe(0);
+  const home = await client.call("codex_get_operation_status", { operation_id });
+  expect(home.configRecoveryState).toBeUndefined();
+  expect(home.queueState.workerCompatibility.reason).toBe("config_fingerprint_mismatch");
+  worker.heartbeat(beat);
+  expect(await other.service.call("codex_get_operation_status", { operation_id })).toMatchObject({
+    configRecoveryState: { state: "mismatch", queryConfigFingerprint: other.service.config_fingerprint },
+    queueState: { queuedReason: "waiting_for_worker", workerCompatibility: { reason: "compatible_worker_available" } },
+  });
+  expect(storage.get_operation(operation_id)).toMatchObject({ status: "queued", lease_owner: null, attempt_count: 0 });
 });
 
 it("publishes a receipt and its operation atomically even before the dispatch continuation runs", async () => {
@@ -249,9 +296,14 @@ it("counts scheduled slots before RPC acceptance and permits steering the one ac
   const { worker, storage, submit, join, client } = setup({ max_active_turns_global: 1 });
   const first = submit("original");
   worker.schedule_startable_operations();
-  const other = submit("concurrent");
+  worker.heartbeat({ status: "running", role: "worker", last_error: null });
+  const other = submit("concurrent", { worker_admission: "require_compatible" });
   worker.schedule_startable_operations();
   expect(storage.get_operation_scheduling(other)).toMatchObject({ queue_status: "queued", queued_reason: "global_slot_limit" });
+  expect(client.operations.codex_get_operation_status({ operation_id: other })).toMatchObject({
+    queueState: { queuedReason: "global_slot_limit", workerCompatibility: { compatibleWorkerAvailable: true } },
+    nextRecommendedAction: "wait_for_worker_slot", slotState: { claimed: false },
+  });
   await join();
   expect(worker.active_operations().map(row => row.operation_id)).toEqual([first]);
   const target = storage.get_operation(first)!;
@@ -515,7 +567,7 @@ it("skips disabled Pi, reserves expired Pi slots and bypasses Codex backpressure
   worker.schedule_startable_operations();
   expect(storage.get_operation_scheduling("codex")?.queued_reason).toBe("app_server_backpressure");
   expect(storage.get_operation("pi")?.lease_owner).toBeNull();
-  const enabled = makeWorker({ pi_binary_path: "unused" });
+  const enabled = makeWorker({ pi_binary_path: process.execPath });
   vi.spyOn(await enabled.service.app(), "status_snapshot").mockReturnValue({ pendingRequests: 1 });
   const dispatch = vi.spyOn(enabled.service.operations, "schedule_operation_if_needed").mockImplementation(() => {});
   enabled.schedule_startable_operations();

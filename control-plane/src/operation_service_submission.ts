@@ -3,7 +3,7 @@ import {
   bounded_int, canonical_json, isObject, new_id, now_iso, optional_string, required_string, type Payload,
 } from "./common.js";
 import { canonical_existing_path, is_allowed_path, path_key } from "./config.js";
-import { busy, invalid_argument, project_not_found, send_failed, state_busy, thread_not_found } from "./errors.js";
+import { busy, CodexMcpError, invalid_argument, project_not_found, send_failed, state_busy, thread_not_found } from "./errors.js";
 import { operation_client_request_id, operation_request_payload } from "./operation_payloads.js";
 import { dedup_metadata_for_result } from "./operation_service_prompts.js";
 import { is_sqlite_busy, retry } from "./storage_database.js";
@@ -51,7 +51,9 @@ function thread_mode_value(value: unknown, operation_type: string): string {
 }
 
 function validate_pi_submission(ctx: ToolService, args: Payload, operation_type: string): void {
-  if (!ctx.pi_runner) throw invalid_argument("The pi_rpc runner is not enabled on this control plane.");
+  if (!ctx.pi_runner && args.worker_admission !== "existing_only") {
+    throw invalid_argument("The pi_rpc runner is not enabled on this control plane.");
+  }
   if (!["start_chat", "send_message"].includes(operation_type)) {
     throw invalid_argument("pi_rpc only supports start_chat and send_message.");
   }
@@ -219,6 +221,11 @@ export function submit_task(ctx: ToolService, input: Payload): Payload {
     throw invalid_argument("codex_submit_task fork_thread reasoning_effort requires an initial message.");
   }
   const explicit_id = optional_string(args.client_request_id);
+  const admission = args.worker_admission;
+  if (admission !== undefined && admission !== "require_compatible" && admission !== "existing_only") {
+    throw invalid_argument("Unsupported worker_admission.");
+  }
+  if (admission === "existing_only" && !explicit_id) throw invalid_argument("existing_only requires client_request_id.");
   const priority = String(args.priority || "normal").trim().toLowerCase();
   if (!["low", "normal", "high"].includes(priority)) throw invalid_argument("Unsupported operation priority.", { priority });
   const estimated_cost_class = String(args.estimated_cost_class || "normal").trim().toLowerCase();
@@ -236,12 +243,18 @@ export function submit_task(ctx: ToolService, input: Payload): Payload {
   const existing = explicit_id && storage.get_operation_by_client_request_id(explicit_id);
   if (existing) {
     targets.require_same_submission(existing, runner, kind, args);
-    operations.ensure_operation_scheduling(existing, { ...schedule, queued_reason: "idempotent_existing_operation" });
-    if (ctx.can_schedule_inline()) operations.schedule_operation_if_needed(existing);
+    if (admission !== "existing_only") {
+      operations.ensure_operation_scheduling(existing, { ...schedule, queued_reason: "idempotent_existing_operation" });
+      if (ctx.can_schedule_inline()) operations.schedule_operation_if_needed(existing);
+    }
     const status = operations.operation_status_payload(existing, {
       last_messages: 10, message_max_chars: bounded_int(args.first_message_max_chars ?? 8000, 500, 200000),
     });
     return { ...status, idempotent: true, idempotencyScope: "operation" };
+  }
+  if (admission === "existing_only") {
+    // A lost response or a different state DB is not proof of non-execution.
+    throw new CodexMcpError("CODEX_SUBMISSION_UNCONFIRMED", "The submitted operation is not visible in this state DB.", {}, true);
   }
 
   validate_target_fields(args, kind, message);
@@ -267,6 +280,12 @@ export function submit_task(ctx: ToolService, input: Payload): Payload {
       targets.require_same_submission(concurrent, runner, kind, args, is_pi ? cwd : null);
       operations.ensure_operation_scheduling(concurrent, { ...schedule, queued_reason: "idempotent_existing_operation" });
       return { operation: concurrent, created: false, metadata: null };
+    }
+    // Recheck under the write lock, after both idempotency lookups but
+    // before allocating a prompt, schedule or operation. Slots may be full.
+    if (admission === "require_compatible") {
+      const { ready, reason } = ctx.worker.worker_admission(runner);
+      if (!ready) throw new CodexMcpError("CODEX_WORKER_UNAVAILABLE", "No compatible worker is available.", { reason }, true);
     }
     let dedup: Payload | null = null;
     if (kind !== "steer_turn" && kind !== "fork_thread") {

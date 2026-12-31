@@ -250,7 +250,8 @@ export class ToolService {
     // Runtime-only fields are passed directly between services. An MCP caller
     // cannot use them to skip deduplication or bypass client mode.
     if (Object.keys(args).some(key => key.startsWith("_"))) throw invalid_argument("Private tool argument");
-    if (this.can_schedule_inline() && name !== "codex_get_agent_contract" && name !== "codex_get_operation_status") {
+    if (this.can_schedule_inline() && name !== "codex_get_agent_contract" && name !== "codex_get_operation_status"
+        && !(name === "codex_submit_task" && args.worker_admission === "existing_only")) {
       this.operations.schedule_recoverable_operations();
     }
     if (this.delegates_control_to_worker()) {

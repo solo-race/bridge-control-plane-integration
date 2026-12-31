@@ -41,6 +41,34 @@ const current = {
 } as const;
 
 describe("Plane operation status observations", () => {
+  test("separates query mismatch, worker compatibility and slot pressure without publishing identities", () => {
+    const observed = (compatible: boolean) => controlPlaneObservation(ControlPlaneOperationResponseSchema.parse({
+      ...metadata, status: "queued", phase: "queued",
+      ...(compatible ? { configRecoveryState: { state: "mismatch", workerConfigFingerprint: "private-query" } } : {}),
+      queueState: {
+        queueStatus: "queued", queuedReason: compatible ? "global_slot_limit" : "config_fingerprint_mismatch",
+        workerId: "private-worker",
+        workerCompatibility: {
+          compatibleWorkerAvailable: compatible, reason: compatible ? "compatible_worker_available" : "config_fingerprint_mismatch",
+          submitterConfigFingerprint: "private-submitter", liveWorkerConfigFingerprints: ["private-worker"]
+        }
+      }
+    }));
+    expect(observed(true)).toEqual({
+      configRecoveryState: { state: "mismatch" },
+      queueState: {
+        queueStatus: "queued", queuedReason: "global_slot_limit",
+        workerCompatibility: { compatibleWorkerAvailable: true, reason: "compatible_worker_available" }
+      }
+    });
+    expect(observed(false)).toEqual({
+      queueState: {
+        queueStatus: "queued", queuedReason: "config_fingerprint_mismatch",
+        workerCompatibility: { compatibleWorkerAvailable: false, reason: "config_fingerprint_mismatch" }
+      }
+    });
+  });
+
   test("binds normalized pending identities without accepting incomplete or uncounted questions", () => {
     const operation = ControlPlaneOperationResponseSchema.parse(metadata);
     const input = {

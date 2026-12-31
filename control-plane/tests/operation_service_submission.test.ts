@@ -1,8 +1,11 @@
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { now_iso, sha256, type Payload } from "../src/common.js";
+import { ServerConfig } from "../src/config.js";
 import { operation_request_from_row } from "../src/operation_payloads.js";
+import { ToolService } from "../src/tools.js";
+import { CentralWorker } from "../src/worker.js";
 import { service_fixture } from "./service_fixture.js";
 
 function client() {
@@ -23,10 +26,12 @@ it("records one request, prompt and scheduling row and keeps client polls passiv
   expect(first).toMatchObject({
     ok: true, idempotent: false, status: "queued", operationSource: "durable_queue", pollRecommended: true,
     dedupState: { state: "new" }, slotState: { claimed: false },
-    queueState: { queueStatus: "queued", queuedReason: "waiting_for_worker", resourceKeys: ["file x", "file y"],
+    queueState: { queueStatus: "queued", queuedReason: "no_live_worker", resourceKeys: ["file x", "file y"],
       priority: "high", estimatedCostClass: "heavy", agentId: "agent" },
+    nextRecommendedAction: "inspect_worker_health",
   });
   const id = first.operationId;
+  expect(storage.get_operation_scheduling(id)?.queued_reason).toBe("waiting_for_worker");
   const before = storage.get_operation(id)!;
   expect(operation_request_from_row(before)).toMatchObject({ ...args, model: "fixture", reasoning_effort: "high" });
   expect(submit(options)).toMatchObject({ idempotent: true, idempotencyScope: "operation", operationId: id });
@@ -55,6 +60,61 @@ it("separates explicit idempotency from exact and fuzzy duplicate protection and
   expect(submit({ message, dedup_policy: "idempotency_only" }).operationId).not.toBe(first.operationId);
   expect(storage.list_operations()).toHaveLength(3);
   expect(storage.list_prompt_submissions()).toHaveLength(3);
+});
+
+it.each(["codex_app_server", "pi_rpc"])("checks %s admission atomically, without replaying an uncertain request", async runner => {
+  const { config, project, root } = service_fixture({ execution_mode: "client", pi_binary_path: process.execPath });
+  config.bind_projects({ own: project, other: root });
+  const client = new ToolService(config);
+  const worker = new CentralWorker(new ToolService(new ServerConfig({ ...config, execution_mode: "worker" })));
+  onTestFinished(async () => { await client.close(); await worker.service.close(); });
+  const { storage } = client;
+  const pulse = (status: string) => worker.heartbeat({ status, role: "worker", last_error: null });
+  const submit = (worker_admission: string, args: Payload = {}) => client.call("codex_submit_task", {
+    runner, operation_type: "start_chat", project_id: "own", client_request_id: "once", message: "safe", worker_admission, ...args,
+  });
+  pulse("running");
+  expect((await client.call("codex_get_worker_status", { runner })).admission.ready).toBe(true);
+  expect((await submit("existing_only")).error).toMatchObject({ code: "CODEX_SUBMISSION_UNCONFIRMED", retryable: true });
+  pulse("stopped"); // The worker ceased to be available after the runner's poll.
+  const check = client.worker.worker_admission.bind(client.worker);
+  const admission = vi.spyOn(client.worker, "worker_admission").mockImplementation(name => {
+    expect(storage.connection.isTransaction).toBe(true);
+    return check(name);
+  });
+  expect((await submit("require_compatible")).error).toMatchObject({
+    code: "CODEX_WORKER_UNAVAILABLE", details: { reason: "no_live_worker" },
+  });
+  expect(storage.list_operations()).toEqual([]);
+  expect(storage.list_prompt_submissions()).toEqual([]);
+  expect(storage.list_operation_scheduling()).toEqual([]);
+  pulse("running");
+  const first = await submit("require_compatible");
+  expect(first).toMatchObject({ status: "queued", idempotent: false });
+  const operation = storage.get_operation(first.operationId)!;
+  expect(operation_request_from_row(operation)).not.toHaveProperty("worker_admission");
+  pulse("stopped");
+  expect(await submit("existing_only")).toMatchObject({ operationId: first.operationId, idempotent: true });
+  if (runner === "pi_rpc") {
+    const reader = new ToolService(new ServerConfig({ ...config, pi_binary_path: null }));
+    try {
+      expect(await reader.call("codex_submit_task", {
+        runner, operation_type: "start_chat", project_id: "own", client_request_id: "once",
+        message: "safe", worker_admission: "existing_only",
+      })).toMatchObject({ operationId: first.operationId, idempotent: true });
+    } finally {
+      await reader.close();
+    }
+  }
+  expect((await submit("existing_only", { project_id: "other" })).error.code).toBe("INVALID_ARGUMENT");
+  // Simulate a competing insert becoming visible between the two lookups.
+  vi.spyOn(storage, "get_operation_by_client_request_id").mockReturnValueOnce(null);
+  expect(await submit("require_compatible")).toMatchObject({ operationId: first.operationId, idempotent: true });
+  expect(admission).toHaveBeenCalledTimes(2);
+  expect(storage.list_operations()).toEqual([operation]);
+  expect(storage.list_prompt_submissions()).toHaveLength(1);
+  expect(storage.list_operation_scheduling()).toHaveLength(1);
+  expect(client.operation_tasks.size + worker.service.operation_tasks.size).toBe(0);
 });
 
 it("does not leave a ghost prompt after a failed scheduling write or a retryable SQLite error", async () => {
@@ -87,6 +147,7 @@ it("rejects unsupported task, selection, schema, image, steering and fork combin
   const fork = { operation_type: "fork_thread", source_thread_id: "source", message: null };
   const steer = { operation_type: "steer_turn", thread_id: "thread", expected_turn_id: "turn" };
   for (const options of [
+    { worker_admission: "unknown" }, { worker_admission: "existing_only" },
     { operation_type: "other" }, { runner: "other" }, { runner: "pi_rpc" }, { provider: "wrong" },
     { operation_type: "execute_plan" }, { operation_type: "send_message" }, { message: "  " },
     { thread_mode: "continue_thread" }, { priority: "urgent" }, { estimated_cost_class: "other" },

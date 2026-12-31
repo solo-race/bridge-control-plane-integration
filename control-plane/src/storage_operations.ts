@@ -149,12 +149,13 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
     }
 
     list_startable_operations({
-      now, limit = 50, worker_config_fingerprint, allow_cross_config_recovery = false, pi_enabled = true,
-    }: WorkerConfig & Limit & { now: string; pi_enabled?: boolean }): Payload[] {
+      now, limit = 50, worker_config_fingerprint, allow_cross_config_recovery = false, pi_enabled = true, codex_enabled = true,
+    }: WorkerConfig & Limit & { now: string; pi_enabled?: boolean; codex_enabled?: boolean }): Payload[] {
       const check = !allow_cross_config_recovery && worker_config_fingerprint;
       const scope = [
         check ? compatible : "",
         pi_enabled ? "" : "AND (request_json ->> 'runner') IS NOT 'pi_rpc'",
+        codex_enabled ? "" : "AND (request_json ->> 'runner') = 'pi_rpc'",
       ].join(" ");
       const params = check ? [worker_config_fingerprint] : [];
       if (worker_config_fingerprint) {

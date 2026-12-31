@@ -1,5 +1,6 @@
+import { hostname } from "node:os";
 import {
-  bounded_int, canonical_json, isObject, json_loads_dict, optional_string, required_string, staleness_seconds, stored_resource_keys, type Payload,
+  bounded_int, canonical_json, isObject, json_loads_dict, optional_string, parse_iso, required_string, stored_resource_keys, type Payload,
 } from "./common.js";
 import { path_key, type ServerConfig } from "./config.js";
 import { redact_payload } from "./diagnostics.js";
@@ -14,7 +15,7 @@ import type { ToolService } from "./tools.js";
 
 const log = get_logger("worker_service");
 const SLOT_STARTING_STATUSES = [...OPERATION_STARTABLE_STATUSES].filter(status => status !== "queued");
-const isLiveWorker = (worker: Payload) => worker.role === "worker" && worker.effectiveStatus === "running";
+const localHost = hostname();
 
 // Internal cancellation is not part of the public JSON contract. A symbol
 // cannot be forged by a client or included in persisted request payloads.
@@ -58,15 +59,22 @@ export class WorkerService {
     return commands;
   }
 
+  worker_admission(runner: string) {
+    if (runner !== "codex_app_server" && runner !== "pi_rpc") throw invalid_argument("Unsupported task runner.");
+    const reason = runner === "pi_rpc" && !this.ctx.pi_runner ? "runner_unavailable"
+      : admission_reason(scheduling_workers(this.ctx.storage), this.ctx.config_fingerprint, runner);
+    return { ready: reason === "compatible_worker_available", reason };
+  }
+
   codex_get_worker_status(args: Payload): Payload {
     const limit = bounded_int(args.limit ?? 20, 1, 100);
     const workers = this.ctx.storage.list_workers({ limit }).map(worker_row_to_tool);
     const recentCommands = args.include_recent_commands ? this.recent_commands(limit) : [];
-    const live = workers.some(isLiveWorker);
+    const admission = this.worker_admission(args.runner === undefined ? "codex_app_server" : args.runner);
     return {
       ok: true, executionMode: this.ctx.config.execution_mode, workerOwner: this.ctx.worker_owner,
-      configFingerprint: this.ctx.config_fingerprint, startupRecovery: this.ctx.startup_recovery, workers, recentCommands,
-      nextRecommendedAction: live ? "none" : "inspect_worker_health", recommendedPollAfterSeconds: 10, pollRecommended: !live,
+      configFingerprint: this.ctx.config_fingerprint, startupRecovery: this.ctx.startup_recovery, workers, recentCommands, admission,
+      nextRecommendedAction: admission.ready ? "none" : "inspect_worker_health", recommendedPollAfterSeconds: 10, pollRecommended: !admission.ready,
     };
   }
 
@@ -74,16 +82,17 @@ export class WorkerService {
     const limit = bounded_int(args.limit ?? 100, 1, 500);
     const status = optional_string(args.status);
     const { storage } = this.ctx;
-    const fingerprints = live_worker_fingerprints(storage.list_workers({ limit }).map(worker_row_to_tool));
+    const workers = scheduling_workers(storage);
     const operations: Payload[] = [], queuedOperations: Payload[] = [];
     const runningOperations: Payload[] = [], auxiliaryOperations: Payload[] = [];
     const queueReasons: Record<string, number> = Object.create(null);
     for (const row of storage.list_operation_scheduling({ limit })) {
       if (status && row.queue_status !== status) continue;
-      const consumes = operation_consumes_turn_slot(row, json_loads_dict(row.request_json));
+      const request = json_loads_dict(row.request_json);
+      const consumes = operation_consumes_turn_slot(row, request);
       const entry = operation_scheduling_row_to_tool(row, consumes);
       if (!args.include_terminal && !queue_entry_should_be_visible(entry, storage)) continue;
-      annotate_worker_compatibility(entry, fingerprints);
+      annotate_worker_compatibility(entry, workers, request.runner);
       operations.push(entry);
       const reason = entry.queuedReason || "none";
       queueReasons[reason] = (queueReasons[reason] ?? 0) + 1;
@@ -149,15 +158,29 @@ export class WorkerService {
   }
 }
 
+// This only informs admission, never lease recovery or terminal decisions.
+function local_process_exited(row: Payload): boolean {
+  if (row.hostname !== localHost || !Number.isInteger(row.pid) || row.pid <= 0) return false;
+  try { process.kill(row.pid, 0); return false; }
+  catch (error) { return isObject(error) && error.code === "ESRCH"; }
+}
+
 export function worker_row_to_tool(row: Payload): Payload {
-  const stalenessSeconds = staleness_seconds(row.last_heartbeat_at);
+  const heartbeat = parse_iso(row.last_heartbeat_at);
+  const age = heartbeat == null ? null : Date.now() - heartbeat;
+  // Four missed five-second heartbeats. This is not the operation lease TTL.
+  const stale = age === null || age < 0 || age >= 20_000;
+  const runners = json_loads_dict(row.runners_json);
   return {
     workerId: row.worker_id, role: row.role, status: row.status,
-    effectiveStatus: row.status === "running" && (stalenessSeconds ?? 0) >= 120 ? "stale" : row.status,
+    effectiveStatus: row.status !== "running" ? row.status : stale ? "stale" : local_process_exited(row) ? "exited" : "running",
+    runners: typeof runners.codex_app_server === "boolean" ? {
+      codex_app_server: runners.codex_app_server, pi_rpc: typeof runners.pi_rpc === "boolean" ? runners.pi_rpc : null,
+    } : null,
     pid: row.pid, hostname: row.hostname, configFingerprint: row.config_fingerprint, startedAt: row.started_at,
     lastHeartbeatAt: row.last_heartbeat_at, activeOperationCount: row.active_operation_count || 0,
     activeTurnCount: row.active_turn_count || 0, appServerGeneration: row.app_server_generation,
-    lastError: row.last_error, stalenessSeconds,
+    lastError: row.last_error, stalenessSeconds: age == null ? null : Math.floor(age / 1000),
   };
 }
 
@@ -251,26 +274,37 @@ function bounded_worker_command_result(value: unknown, include: boolean, maxResu
   return { ...base, result, resultIncluded: true };
 }
 
-export function live_worker_fingerprints(workers: Payload[]): Set<string> {
-  return new Set(workers.filter(isLiveWorker).map(worker => worker.configFingerprint).filter(Boolean));
+// Keep all candidates independent of the requested public page size.
+export function scheduling_workers(storage: McpStorage): Payload[] {
+  return storage.all("SELECT * FROM codex_workers WHERE role = 'worker' AND status IN ('running','degraded') ORDER BY last_heartbeat_at DESC")
+    .map(worker_row_to_tool);
 }
 
-export function annotate_worker_compatibility(entry: Payload, fingerprints: Set<string>): void {
+function admission_reason(workers: Payload[], fingerprint: string, runner: string) {
+  const live = workers.filter(worker => worker.effectiveStatus === "running");
+  if (!live.length) {
+    if (!workers.length) return "no_live_worker";
+    return workers[0].effectiveStatus === "stale" ? "stale_heartbeat" : "worker_unavailable";
+  }
+  const matching = live.filter(worker => worker.configFingerprint === fingerprint);
+  if (!matching.length) return "config_fingerprint_mismatch";
+  if (matching.some(worker => worker.runners?.[runner] === true)) return "compatible_worker_available";
+  // Pre-upgrade workers have not attested their runtime capabilities.
+  return matching.some(worker => worker.runners) ? "runner_unavailable" : "worker_unavailable";
+}
+
+export function annotate_worker_compatibility(entry: Payload, workers: Payload[], runner = "codex_app_server"): void {
   const submitter = optional_string(entry.submitterConfigFingerprint);
-  if (!submitter || !fingerprints.size) {
-    entry.workerCompatibility = {
-      compatibleWorkerAvailable: fingerprints.size > 0, reason: submitter ? "no_live_worker" : "unknown_submitter_config",
-    };
-  } else if (fingerprints.has(submitter)) {
-    entry.workerCompatibility = { compatibleWorkerAvailable: true, reason: "compatible_worker_available" };
-  } else {
-    entry.workerCompatibility = {
-      compatibleWorkerAvailable: false, reason: "config_fingerprint_mismatch",
-      submitterConfigFingerprint: submitter, liveWorkerConfigFingerprints: [...fingerprints].sort(),
-    };
-    if (entry.queueStatus === "queued" && entry.queuedReason === "waiting_for_worker") {
-      entry.queuedReason = "config_fingerprint_mismatch";
-    }
+  const reason = submitter ? admission_reason(workers, submitter, runner) : "unknown_submitter_config";
+  const compatibleWorkerAvailable = reason === "compatible_worker_available";
+  entry.workerCompatibility = { compatibleWorkerAvailable, reason };
+  if (reason === "config_fingerprint_mismatch") {
+    const fingerprints = workers.filter(worker => worker.effectiveStatus === "running").map(worker => worker.configFingerprint);
+    entry.workerCompatibility.submitterConfigFingerprint = submitter;
+    entry.workerCompatibility.liveWorkerConfigFingerprints = [...new Set(fingerprints)].sort().slice(0, 100);
+  }
+  if (submitter && !compatibleWorkerAvailable && entry.queueStatus === "queued" && entry.queuedReason === "waiting_for_worker") {
+    entry.queuedReason = reason;
   }
 }
 

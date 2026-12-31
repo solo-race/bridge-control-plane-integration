@@ -14,6 +14,7 @@ interface Worker {
   pid: number;
   hostname: string;
   config_fingerprint: string;
+  runners?: { codex_app_server: boolean; pi_rpc: boolean | null };
   started_at: string;
 }
 interface Queue {
@@ -59,20 +60,20 @@ interface Snapshot {
 
 export function withWorkers<T extends StorageConstructor>(Base: T) {
   return class extends Base {
-    upsert_worker(worker: Worker): void {
+    upsert_worker({ runners, ...worker }: Worker): void {
       this.execute_write_with_retry(`
         INSERT INTO codex_workers(
-          worker_id, role, status, pid, hostname, config_fingerprint,
+          worker_id, role, status, pid, hostname, config_fingerprint, runners_json,
           started_at, last_heartbeat_at, active_operation_count, active_turn_count, app_server_generation, last_error
         ) VALUES(
-          :worker_id, :role, :status, :pid, :hostname, :config_fingerprint,
+          :worker_id, :role, :status, :pid, :hostname, :config_fingerprint, :runners_json,
           :started_at, :last_heartbeat_at, :active_operation_count, :active_turn_count, :app_server_generation, :last_error
         ) ON CONFLICT(worker_id) DO UPDATE SET
           role=excluded.role, status=excluded.status, pid=excluded.pid, hostname=excluded.hostname,
-          config_fingerprint=excluded.config_fingerprint, last_heartbeat_at=excluded.last_heartbeat_at,
+          config_fingerprint=excluded.config_fingerprint, runners_json=excluded.runners_json, last_heartbeat_at=excluded.last_heartbeat_at,
           active_operation_count=excluded.active_operation_count, active_turn_count=excluded.active_turn_count,
           app_server_generation=excluded.app_server_generation, last_error=excluded.last_error
-      `, { active_operation_count: 0, active_turn_count: 0, ...worker });
+      `, { active_operation_count: 0, active_turn_count: 0, runners_json: runners ? JSON.stringify(runners) : null, ...worker });
     }
 
     list_workers({ limit = 50 }: Limit = {}): Payload[] {

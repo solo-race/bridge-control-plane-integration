@@ -80,13 +80,16 @@ it.each(["observe", "client"])("reads live and stale worker status passively in 
   expect(service.runtime.codex_get_app_server_status({}).appServerLiveState).toBe("unknown_no_worker");
   const worker = {
     worker_id: "some-worker", role: "worker", status: "running", pid: 11, hostname: "host",
-    config_fingerprint: "fixture", started_at: now_iso(), last_heartbeat_at: future_iso(-140),
+    config_fingerprint: service.config_fingerprint, started_at: now_iso(), last_heartbeat_at: future_iso(-25),
+    runners: { codex_app_server: true, pi_rpc: null },
     app_server_generation: 5, last_error: null,
   };
   storage.upsert_worker(worker);
   expect(service.runtime.codex_get_app_server_status({})).toMatchObject({
     running: false, workerHeartbeatStale: true, appServerLiveState: "unknown_stale_worker",
   });
+  storage.upsert_worker({ ...worker, worker_id: "other", last_heartbeat_at: now_iso(), config_fingerprint: "foreign" });
+  expect(service.runtime.codex_get_app_server_status({}).running).toBe(false);
   storage.upsert_worker({ ...worker, last_heartbeat_at: now_iso() });
   expect(service.runtime.codex_get_app_server_status({})).toMatchObject({
     running: true, pid: 11, processGeneration: 5, workerHeartbeatStale: false, appServerLiveState: "worker_live",

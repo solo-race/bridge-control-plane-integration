@@ -347,6 +347,10 @@ const INPUT_SCHEMAS: Record<ToolName, InputSchema> = {
   }),
   codex_submit_task: schema({
     operation_type: { type: "string", enum: ["start_chat", "send_message", "execute_plan", "steer_turn", "fork_thread"] },
+    worker_admission: {
+      type: "string", enum: ["require_compatible", "existing_only"],
+      description: "Require a live compatible worker for new work, or only look up an existing client_request_id. Omit to allow offline queueing.",
+    },
     runner: {
       type: "string",
       enum: ["codex_app_server", "pi_rpc"],
@@ -565,6 +569,7 @@ const INPUT_SCHEMAS: Record<ToolName, InputSchema> = {
     include_events: { type: "boolean", default: false },
   }, ["action_id"]),
   codex_get_worker_status: schema({
+    runner: { type: "string", enum: ["codex_app_server", "pi_rpc"], default: "codex_app_server" },
     include_recent_commands: { type: "boolean", default: false },
     limit: { type: "integer", minimum: 1, maximum: 100, default: 20 },
   }),

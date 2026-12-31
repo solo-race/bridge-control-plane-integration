@@ -479,10 +479,11 @@ export class DelegationRunnerDaemon {
   }
 
   private applyOutcome(slot: Slot, outcome: RunProgressOutcome): void {
-    if (outcome.kind !== "stopped") this.recordUpstream(slot.repoId, "healthy");
+    const unavailable = outcome.warnings?.find(code => code === "CODEX_WORKER_UNAVAILABLE" || code === "RUNNER_WORKER_CHECK_FAILED");
+    if (outcome.kind !== "stopped") this.recordUpstream(slot.repoId, unavailable ? "degraded" : "healthy");
     for (const code of outcome.warnings ?? []) this.recordRepoWarning(slot.repoId, code);
     slot.parked = outcome.kind === "parked";
-    if (outcome.kind === "terminal") this.logRun("runner_terminal", slot.runId, { status: outcome.status });
+    if (outcome.kind === "terminal") this.logRun("runner_terminal", slot.runId, { status: outcome.status, code: unavailable });
   }
 
   private applyFailure(slot: Slot, error: unknown): void {

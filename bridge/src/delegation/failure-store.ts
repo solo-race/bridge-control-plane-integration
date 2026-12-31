@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { hasSecretValue } from "../policies/secret-patterns.js";
-import { ControlPlaneRunnerSchema, REQUIRED_CONTROL_PLANE_TOOLS } from "../runner/control-plane-contracts.js";
+import { ControlPlaneRunnerSchema, REQUIRED_CONTROL_PLANE_TOOLS, WorkerUnavailableReasonSchema } from "../runner/control-plane-contracts.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { runDirectory } from "../services/codex-run-paths.js";
 import { AgentRunnerRunIdSchema, BoundedControlPlaneRepositoryIdSchema } from "./artifact-contracts.js";
@@ -9,14 +9,15 @@ import { readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 // The projection is also the entire stored payload. Never persist raw upstream
 // messages, request arguments, filesystem paths or arbitrary diagnostics.
 export const AgentRunFailureSchema = z.object({
-  tool: z.enum([...REQUIRED_CONTROL_PLANE_TOOLS, "codex_get_worker_command_status"]).nullable(),
+  tool: z.enum([...REQUIRED_CONTROL_PLANE_TOOLS, "codex_get_worker_command_status", "codex_get_worker_status"]).nullable(),
   category: z.enum([
     "spawn", "permission_denied", "process_exit", "timeout", "not_connected", "mcp_protocol", "mcp_call",
     "tool_result", "schema", "upstream_error", "not_found", "invalid_request", "health", "preflight",
     "approved_root", "configuration", "project_identity", "operation_identity",
     "pending_interaction", "answer_delivery", "answer_command_pending", "answer_command_failed",
-    "interrupt_failed", "unknown"
+    "interrupt_failed", "worker_admission", "submission_unconfirmed", "unknown"
   ]),
+  worker_reason: WorkerUnavailableReasonSchema.optional(),
   upstream_code: z.string().regex(/^[A-Z][A-Z0-9_]{0,199}$/).refine(code => !hasSecretValue(code)).nullable(),
   occurred_at: z.string().max(64).datetime(),
   retry_count: z.number().int().nonnegative()

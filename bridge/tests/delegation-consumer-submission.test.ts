@@ -32,6 +32,94 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer submitClaimed", () => {
+  test.each(["no_live_worker", "stale_heartbeat", "config_fingerprint_mismatch", "worker_unavailable"])(
+    "rejects %s before creating a submit target, without spending a research attempt", async (reason) => {
+      const fixture = await createFixture("worker-deny-" + reason);
+      const runId = "2026-08-28T130100Z-no-compatible-worker";
+      await writeQueuedV3Run(fixture.root, runId, { max_runtime_ms: 1_000 });
+      const consumer = createConsumer(fixture);
+      const input = { repoId: "fixture", runId };
+      await consumer.claim(input);
+      await expect(consumer.submitClaimed(input)).resolves.toMatchObject({
+        submissionStopReason: "terminal", status: { status: "failed" }
+      });
+      const calls = await readCalls(fixture.callLogPath);
+      expect(calls.slice(2)).toEqual([{ name: "codex_get_worker_status", args: { runner: "codex_app_server" } }]);
+      expect(await new ControlPlaneStateStore(fixture.root).read("fixture", runId))
+        .toMatchObject({ project_id: null, operation_id: null });
+      expect(await new DelegationAttemptStore(fixture.root).read("fixture", runId)).toBeUndefined();
+      expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure).toMatchObject({
+        tool: "codex_get_worker_status", category: "worker_admission", worker_reason: reason, retry_count: 0
+      });
+      expect((await readEvents(fixture.root, runId)).at(-1)?.summary).toBe("CODEX_WORKER_UNAVAILABLE: " + reason);
+    }
+  );
+
+  test("allows a worker starting up during admission and submits exactly once", async () => {
+    const fixture = await createFixture("worker-starting");
+    const runId = "2026-08-28T130100Z-worker-arrives";
+    const consumer = await claimRun(fixture, runId);
+    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).resolves.toMatchObject({
+      operation: { status: "queued", queueState: { queuedReason: "waiting_for_worker" } }
+    });
+    expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
+      "codex_health_summary", "codex_preflight_project_run", "codex_get_worker_status", "codex_get_worker_status", "codex_submit_task"
+    ]);
+    expect(await new DelegationFailureStore(fixture.root).read("fixture", runId)).toBeUndefined();
+  });
+
+  test("reports a worker lost at the transactional recheck, not the raw error message", async () => {
+    const fixture = await createFixture("worker-lost-at-submit");
+    const runId = "2026-08-28T130100Z-worker-lost";
+    const consumer = await claimRun(fixture, runId);
+    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).resolves.toMatchObject({
+      submissionStopReason: "terminal", status: { status: "failed" }
+    });
+    expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure).toMatchObject({
+      tool: "codex_submit_task", category: "worker_admission", worker_reason: "stale_heartbeat", upstream_code: "CODEX_WORKER_UNAVAILABLE"
+    });
+    expect((await readEvents(fixture.root, runId)).at(-1)?.summary).toBe("CODEX_WORKER_UNAVAILABLE: stale_heartbeat");
+    expect(await readOptional(fixture.idempotencyStatePath)).toBeUndefined();
+  });
+
+  test.each([["worker-legacy", "schema"], ["worker-contradiction", "schema"], ["worker-timeout", "timeout"]])(
+    "fails a new submission closed on %s without reporting worker incompatibility", async (scenario, category) => {
+      const fixture = await createFixture(scenario);
+      const runId = "2026-08-28T130100Z-worker-protocol";
+      await writeQueuedV3Run(fixture.root, runId, { max_runtime_ms: 1_000 });
+      const consumer = createConsumer(fixture);
+      await consumer.claim({ repoId: "fixture", runId });
+      const probe = vi.spyOn(CodexControlPlaneAdapter.prototype, "workerAdmission");
+      try {
+        await expect(consumer.submitClaimed({ repoId: "fixture", runId })).resolves.toMatchObject({
+          submissionStopReason: "terminal", status: { status: "failed" }
+        });
+        expect(probe.mock.calls[0]![0]).toBeLessThanOrEqual(500);
+      } finally {
+        probe.mockRestore();
+      }
+      const failure = (await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure;
+      expect(failure).toMatchObject({ tool: "codex_get_worker_status", category, retry_count: 0 });
+      expect(failure).not.toHaveProperty("worker_reason");
+      expect((await readCalls(fixture.callLogPath)).some(({ name }) => name === "codex_submit_task")).toBe(false);
+    }
+  );
+
+  test("does not replay an uncertain checkpoint on a legacy server that ignores existing_only", async () => {
+    const fixture = await createFixture("worker-legacy");
+    const runId = "2026-08-28T130100Z-worker-old-server";
+    const consumer = await claimRun(fixture, runId);
+    const state = await new ControlPlaneStateStore(fixture.root).create({
+      repo_id: "fixture", run_id: runId, provider: "codex_app_server", project_id: "canonical-project"
+    });
+    await expect(consumer.reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID", diagnostics: { tool: "codex_get_worker_status", category: "schema" }
+    });
+    expect((await readCalls(fixture.callLogPath)).some(({ name }) => name === "codex_submit_task")).toBe(false);
+    expect(await new ControlPlaneStateStore(fixture.root).read("fixture", runId)).toEqual(state);
+    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", completed_at: null });
+  });
+
   test("records a first-contact failure without inventing a tool or storing the executable path", async () => {
     const fixture = await createFixture();
     const runId = "2026-08-28T130001Z-startup-failure";
@@ -276,6 +364,7 @@ describe("DelegationConsumer submitClaimed", () => {
     expect(calls.map(({ name }) => name)).toEqual([
       "codex_health_summary",
       "codex_preflight_project_run",
+      "codex_get_worker_status",
       "codex_submit_task"
     ]);
     expect(preflight?.args).toEqual({
@@ -286,6 +375,7 @@ describe("DelegationConsumer submitClaimed", () => {
     });
     expect(submit?.args).toEqual({
       operation_type: "start_chat",
+      worker_admission: "require_compatible",
       thread_mode: "new_thread",
       client_request_id: `gpt-repo:fixture:${runId}`,
       project_id: canonicalRoot,
@@ -368,6 +458,7 @@ describe("DelegationConsumer submitClaimed", () => {
     expect(calls.map(({ name }) => name)).toEqual([
       "codex_health_summary",
       "codex_preflight_project_run",
+      "codex_get_worker_status",
       "codex_submit_task"
     ]);
     expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "running", revision: 2 });
@@ -573,6 +664,7 @@ describe("DelegationConsumer submitClaimed", () => {
     expect(calls.map(({ name }) => name)).toEqual([
       "codex_health_summary",
       "codex_preflight_project_run",
+      "codex_get_worker_status",
       "codex_submit_task"
     ]);
     expect(calls.some(({ name }) => name === "codex_get_operation_status")).toBe(false);

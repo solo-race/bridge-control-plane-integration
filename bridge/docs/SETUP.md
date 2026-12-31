@@ -388,6 +388,14 @@ Behavior worth knowing before you start it:
   session history. Set the same value for the worker, and switch modes only
   after pending work is finished.
 - Configuration is read once at startup; restart the process to apply changes.
+- Start the matching Worker before the Runner. For each new Codex or Pi task,
+  the Runner waits up to three seconds (less for short runtime budgets) for
+  a fresh, compatible Worker. A missing Worker fails the **unsubmitted** run
+  with `CODEX_WORKER_UNAVAILABLE`; a failed status probe reports
+  `RUNNER_WORKER_CHECK_FAILED`. Inspect `last_failure` before queuing new
+  work. A full Worker is still compatible: its slot and resource queues apply.
+  After a lost submission receipt, the Runner looks up the original request
+  only. A missing record in another database is not proof that work stopped.
 - `delegation_runner.max_concurrent_tasks` limits active tasks across the
   daemon. It must be a positive safe integer and defaults to `1`. Set it to
   `2`, for example, to let two independent repositories progress at once.

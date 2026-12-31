@@ -53,8 +53,8 @@ it("queues idempotent plan starts with the selected runtime policy and does not 
     ok: true, idempotent: false, phase: "planning", threadId: null, planTurnId: null, workflowKind: "plan_then_execute",
     effectiveSandbox: "workspace-write", requestedSandbox: "read-only", runtimePolicyAdjusted: true,
     threadGoal: { configured: true, desiredObjective: "deliver", syncState: "pending_thread" },
-    workflowOperationQueueState: { available: true, queueStatus: "queued", queuedReason: "waiting_for_worker" },
-    nextRecommendedAction: "wait_for_worker_slot",
+    workflowOperationQueueState: { available: true, queueStatus: "queued", queuedReason: "no_live_worker" },
+    nextRecommendedAction: "inspect_worker_health",
   });
   expect(first.planOperationId).toEqual(first.currentOperationId);
   const request = operation_request_from_row(storage.get_operation(first.planOperationId)!);
@@ -71,6 +71,11 @@ it("queues idempotent plan starts with the selected runtime policy and does not 
 it("reports the same scheduling action in the queue, operation and workflow", async () => {
   const { service, storage, project_id } = service_fixture({ execution_mode: "client" });
   const { workflowId, planOperationId } = await service.workflows.codex_start_plan_workflow({ project_id, message: "plan" });
+  storage.upsert_worker({
+    worker_id: "fixture", role: "worker", status: "running", hostname: "host", pid: 101,
+    config_fingerprint: service.config_fingerprint, runners: { codex_app_server: true, pi_rpc: null },
+    started_at: now_iso(), last_heartbeat_at: now_iso(),
+  });
   for (const [queued_reason, nextRecommendedAction] of [
     ["waiting_for_worker", "wait_for_worker_slot"],
     ["write_project_slot_limit", "wait_for_worker_slot"],

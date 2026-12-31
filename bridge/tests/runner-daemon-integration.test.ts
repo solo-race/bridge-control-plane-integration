@@ -57,6 +57,7 @@ const REPO_B = "beta";
 const CONTROL_PLANE_TOOLS: Record<string, true> = {
   codex_health_summary: true,
   codex_preflight_project_run: true,
+  codex_get_worker_status: true,
   codex_submit_task: true,
   codex_get_operation_status: true,
   codex_list_pending_interactions: true,
@@ -373,6 +374,28 @@ describe("runner daemon integration closure", () => {
       const status = await readStatus(repoOf(fixture, repo_id).root, run_id);
       expect(status).toMatchObject({ status: "completed", execution: { trusted_terminal: true, git_diff: { changed_count: 0 } } });
     }
+  }, TEST_TIMEOUT_MS);
+
+  test("releases a rejected slot, reports degradation and admits the next run when a worker arrives", async () => {
+    const fixture = await createFixture({ scenario: "worker-deny-no_live_worker", recommendedPollAfterSeconds: 0 });
+    const root = repoOf(fixture, REPO_A).root;
+    const first = "2026-09-15T133000Z-no-worker";
+    const next = "2026-09-15T133001Z-worker-ready";
+    await writeQueuedV3Run(root, first, { repo_id: REPO_A, runner: "codex_app_server", max_runtime_ms: 1_000 });
+    const { daemon, result } = startDaemon(fixture);
+    await waitFor("the rejected task to release its slot", async () =>
+      (await readStatus(root, first))?.status === "failed" && (await readSupervisor(fixture, REPO_A))?.status === "degraded");
+    expect(await readSupervisor(fixture, REPO_A)).toMatchObject({
+      active_run_id: null, upstream_status: "degraded", warnings: expect.arrayContaining(["CODEX_WORKER_UNAVAILABLE"])
+    });
+    expect(await submitIdentities(fixture)).toEqual([]);
+    await fixture.controlPlane.setScenario("operation-status-completed");
+    await prepareRun(fixture, REPO_A, next);
+    await waitFor("the next task to finish", async () =>
+      (await readStatus(root, next))?.status === "completed" && (await readSupervisor(fixture, REPO_A))?.status === "ready");
+    daemon.requestStop("requested");
+    await result;
+    expect(await submitIdentities(fixture)).toEqual([`gpt-repo:${REPO_A}:${next}`]);
   }, TEST_TIMEOUT_MS);
 
   test("survives a failing upstream with a bounded cadence and resumes to completion", async () => {
@@ -836,7 +859,9 @@ async function expectNoWorkerStartup(fixture: Fixture): Promise<void> {
   const launches = await fixture.controlPlane.readLaunches();
   expect(calls.length).toBeGreaterThan(0);
   expect(calls.filter(({ name }) => CONTROL_PLANE_TOOLS[name] !== true)).toEqual([]);
-  expect(calls.map(({ name }) => name).filter((name) => /worker|autostart/i.test(name))).toEqual([]);
+  for (const call of calls.filter(({ name }) => /worker|autostart/i.test(name))) {
+    expect(call).toEqual({ name: "codex_get_worker_status", args: { runner: "codex_app_server" } });
+  }
   // One launch is one adapter connection, and an adapter issues at least one
   // call, so launches can never exceed calls - anything beyond that would be a
   // process this runner started on its own.

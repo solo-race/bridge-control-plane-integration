@@ -61,6 +61,7 @@ export async function recordLastFailure(
 ): Promise<void> {
   const fields = AgentRunFailureSchema.shape;
   const category = fields.category.safeParse(diagnostics.category).data ?? "unknown";
+  const workerReason = fields.worker_reason.safeParse(diagnostics.worker_reason).data;
   const tool = fields.tool.safeParse(diagnostics.tool).data
     ?? (category === "pending_interaction" ? "codex_list_pending_interactions" : null);
   // A local checkpoint or reconciliation error isn't another failed tool.
@@ -83,6 +84,7 @@ export async function recordLastFailure(
       provider,
       last_failure: {
         tool, category, occurred_at, retry_count,
+        ...(workerReason ? { worker_reason: workerReason } : {}),
         upstream_code: fields.upstream_code.safeParse(diagnostics.upstream_code).data ?? null
       }
     });

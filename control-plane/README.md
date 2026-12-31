@@ -265,6 +265,22 @@ New status tools:
 - `codex_get_concurrency_status`
 - `codex_get_worker_command_status`
 
+`codex_get_worker_status` accepts `runner` (`codex_app_server` by default,
+or `pi_rpc`). Check `admission.ready` and `admission.reason`, not just the
+presence of a process. A scheduling Worker must report a usable launcher,
+matching configuration and a heartbeat less than 20 seconds old. Readiness
+does not reserve capacity or prove that a particular turn is alive. Upgrade
+the Worker and client together: older Workers do not report capabilities.
+Drain the queue before changing versions or permission settings; non-default
+approval and sandbox defaults now participate in the fingerprint.
+
+Bridge requests `worker_admission="require_compatible"` on first submission.
+The database transaction rechecks readiness before creating new work.
+`"existing_only"` requires a `client_request_id` and never creates a missing
+operation. Omitting this flag preserves the low-level offline queue.
+`queueState.workerCompatibility` compares the original submitter with the
+Workers, whereas `configRecoveryState` compares it with the current reader.
+
 `codex_get_operation_status` also returns `queueState`, `workerState`,
 `slotState`, and `resourceLockState`. A running turn has
 `slotState.claimed=true` and a `slotClaim` with the worker id, slot type, and

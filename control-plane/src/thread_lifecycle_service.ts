@@ -599,11 +599,8 @@ export class ThreadLifecycleService {
       });
     }
     const generation = Number(action.app_server_generation || 0);
-    // A client has no process of its own. Don't declare the worker's action
-    // lost simply because this read happened in a different process.
-    const worker = this.ctx.delegates_control_to_worker() || this.ctx.config.execution_mode === "observe"
-      ? this.ctx.runtime.worker_runtime_snapshot_for_client() : null;
-    if (generation && !worker && (!app_server?.running || app_server.process_generation !== generation)) {
+    // A stale or incompatible worker heartbeat isn't evidence of exit.
+    if (generation && app_server?.process_generation === generation && !app_server.running) {
       return complete({
         status: "unknown_after_app_server_exit",
         last_error: "Codex app-server exited before thread/compacted was observed.",
