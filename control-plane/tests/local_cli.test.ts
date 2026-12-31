@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -104,13 +104,44 @@ afterEach(async () => {
   rmSync(home, { recursive: true, force: true });
 });
 
-function request(operationId: string): Payload {
+function databasePath(): string {
   const directory = join(state, "codex-workspace");
-  const database = new DatabaseSync(join(directory, readdirSync(directory)[0], "operations.sqlite3"), { readOnly: true });
+  return join(directory, readdirSync(directory)[0], "operations.sqlite3");
+}
+
+function operation(operationId: string): Payload {
+  const database = new DatabaseSync(databasePath(), { readOnly: true });
   try {
-    const row = database.prepare("SELECT request_json FROM codex_operations WHERE operation_id = ?").get(operationId);
-    return JSON.parse(String(row?.request_json));
+    return database.prepare(`SELECT request_json, attempt_count, lease_owner,
+      (SELECT count(*) FROM codex_resource_locks l WHERE l.operation_id = o.operation_id) AS locks
+      FROM codex_operations o WHERE operation_id = ?`).get(operationId)!;
   } finally { database.close(); }
+}
+
+function request(operationId: string): Payload {
+  return JSON.parse(operation(operationId).request_json);
+}
+
+async function runBehindWriter(unlock: "before deadline" | "after exit"): Promise<Payload> {
+  const recover = unlock === "before deadline";
+  const foreground = start("run", "handled behind writer", "--runner", "pi_rpc", "--timeout", recover ? "10" : "6");
+  const prompts = join(state, "pi-prompts");
+  await expect.poll(() => existsSync(prompts), { timeout: 5000 }).toBe(true);
+  // The writer must outlive the Pi child, or closing that child would free
+  // SQLite before the CLI's final attempt to commit the observed outcome.
+  const writer = new DatabaseSync(databasePath());
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    writeFileSync(join(state, "writer-ready"), "");
+    if (recover) {
+      await sleep(8200);
+      writer.exec("ROLLBACK");
+    }
+    const { stdout, stderr, code } = await foreground.done;
+    expect(code, stderr + stdout).toBe(recover ? 0 : 124);
+    expect(readFileSync(prompts, "utf8")).toBe("prompt\n");
+    return JSON.parse(stdout);
+  } finally { writer.close(); }
 }
 
 describe("worktree-bound local delegation", { timeout: 30_000 }, () => {
@@ -214,20 +245,23 @@ describe("worktree-bound local delegation", { timeout: 30_000 }, () => {
     });
   });
 
-  it("settles the foreground Pi result when a writer outlasts the receipt deadline", () => {
+  it("settles the foreground Pi result when a writer outlasts the receipt deadline", async () => {
     const queued = call(["submit", "later", "--runner", "pi_rpc"]);
-    const task = call(["run", "handled behind writer", "--runner", "pi_rpc", "--timeout", "10"]);
+    const task = await runBehindWriter("before deadline");
     expect(task).toMatchObject({ status: "completed", promptDisposition: "handled", result: null });
     expect(call(["status", task.operationId])).toMatchObject({ status: "completed", promptDisposition: "handled" });
     expect(call(["status", queued.operationId]).status).toBe("queued");
+    expect(operation(task.operationId)).toMatchObject({ attempt_count: 1, lease_owner: null, locks: 0 });
+    expect(operation(queued.operationId)).toMatchObject({ attempt_count: 0, lease_owner: null, locks: 0 });
   });
 
-  it("keeps the operation id and deadline when the writer outlasts foreground Pi", () => {
-    const task = call(["run", "handled behind writer", "--runner", "pi_rpc", "--timeout", "6"], { code: 124 });
+  it("keeps the operation id and deadline when the writer outlasts foreground Pi", async () => {
+    const task = await runBehindWriter("after exit");
     expect(task).toMatchObject({
       ok: false, operationId: expect.any(String), status: "starting_turn", runner: "pi_rpc",
       error: { code: "CODEX_TIMEOUT", details: { operationId: task.operationId } },
     });
+    expect(operation(task.operationId)).toMatchObject({ attempt_count: 1, lease_owner: expect.any(String), locks: 1 });
   });
 
   it("does not launch on submit/wait, or drain unrelated work during foreground execution", () => {
