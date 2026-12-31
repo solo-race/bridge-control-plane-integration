@@ -591,6 +591,36 @@ it("does not apply a delayed Pi outcome to a replacement worker's lease", async 
   expect(commands().filter(command => command.type === "prompt")).toHaveLength(1);
 });
 
+it("owns the Pi session at dispatch without a scheduler pass or a status reader", async () => {
+  const { worker, storage, submit, wait, touch, commands } = pi();
+  const { operationId, threadId } = submit("late ack");
+  const done = worker.service.operations.run_operation(operationId);
+  try {
+    await wait("prompt-sent");
+    expect(storage.get_operation(operationId)).toMatchObject({ status: "starting_turn", attempt_count: 1 });
+    expect(storage.list_resource_locks({ operation_id: operationId })).toMatchObject([{
+      lock_key: `thread:${threadId}:active-turn`, thread_id: threadId, worker_id: worker.worker_id,
+    }]);
+  } finally {
+    touch("release-ack");
+    await done;
+  }
+  expect(commands().filter(command => command.type === "prompt")).toHaveLength(1);
+  expect(storage.list_resource_locks({ operation_id: operationId })).toEqual([]);
+});
+
+it("does not dispatch Pi through another operation's session lock", async () => {
+  const { worker, storage, submit, root } = pi();
+  const { operationId, threadId } = submit("another owner");
+  storage.ensure_thread_active_lock_for_operation("other", {
+    thread_id: threadId, project_id: "own", worker_id: "other-worker", created_at: future_iso(-1), expires_at: future_iso(60),
+  });
+  await worker.service.operations.run_operation(operationId);
+  expect(existsSync(join(root, "launches"))).toBe(false);
+  expect(storage.get_operation(operationId)).toMatchObject({ status: "failed", lease_owner: null, turn_id: null });
+  expect(storage.list_resource_locks()).toMatchObject([{ operation_id: "other", worker_id: "other-worker" }]);
+});
+
 it("records a busy Pi starting transition as a pre-dispatch failure", async () => {
   const { worker, storage, submit, status, root } = pi();
   const id = submit("no launch").operationId;

@@ -15,7 +15,8 @@ import { OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES } from "./sta
 import { is_sqlite_busy } from "./storage_database.js";
 import { has_turn_receipt, steer_delivery_uncertain, UNKNOWN_STEER } from "./storage_operations.js";
 import {
-  DEFAULT_TOOL_START_TIMEOUT_SECONDS, OPERATION_HEARTBEAT_SECONDS, OPERATION_LEASE_TTL_SECONDS, stored_final_report_json,
+  DEFAULT_TOOL_START_TIMEOUT_SECONDS, OPERATION_HEARTBEAT_SECONDS, OPERATION_LEASE_TTL_SECONDS,
+  RESOURCE_LOCK_TTL_SECONDS, stored_final_report_json,
 } from "./tool_inputs.js";
 
 const log = get_logger("operations");
@@ -421,7 +422,16 @@ export class OperationService extends OperationStatus {
     };
     try {
       if (config.bound_projects !== null) this.targets.check_bound_dispatch(operation, payload);
-      if (!this.transition(operation_id, "starting_turn")) return;
+      // Foreground and inline execution skip the central scheduler. Own
+      // the session before sending, not on the first successful status poll.
+      const started = storage.transaction(() => {
+        if (!this.transition(operation_id, "starting_turn")) return false;
+        if (!storage.ensure_thread_active_lock_for_operation(operation_id, {
+          thread_id, project_id, worker_id: this.ctx.worker_owner, created_at: now_iso(), expires_at: future_iso(RESOURCE_LOCK_TTL_SECONDS),
+        })) throw new Error("Pi session is locked by another operation.");
+        return true;
+      });
+      if (!started) return;
       const cwd = this.targets.registered_pi_project_path(project_id, operation.cwd);
       const result = await pi_runner!.run({
         session_id: thread_id.replace(/^pi:/, ""), operation_id, cwd, resume: operation.operation_type === "send_message",

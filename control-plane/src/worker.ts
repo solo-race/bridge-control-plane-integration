@@ -15,7 +15,7 @@ import { configure_logging, get_logger, worker_event } from "./logging_utils.js"
 import { operation_request_from_row } from "./operation_payloads.js";
 import { ACTIVE_QUEUE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES } from "./statuses.js";
 import { is_sqlite_busy, sqlite_busy_details } from "./storage_database.js";
-import { apply_operation_policy, OPERATION_LEASE_TTL_SECONDS } from "./tool_inputs.js";
+import { apply_operation_policy, OPERATION_LEASE_TTL_SECONDS, RESOURCE_LOCK_TTL_SECONDS } from "./tool_inputs.js";
 import { WORKER_COMMAND_TOOLS } from "./tool_schemas.js";
 import { ToolService } from "./tools.js";
 import {
@@ -25,7 +25,6 @@ import {
 import { active_turn_operations, command_signal } from "./worker_service.js";
 
 const log = get_logger("worker");
-const RESOURCE_LOCK_TTL_SECONDS = 6 * 60 * 60;
 const message = (error: unknown) => redact_text(error instanceof Error ? error.message : String(error));
 
 function executable(path: string): boolean {

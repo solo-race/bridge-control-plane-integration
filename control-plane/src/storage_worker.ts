@@ -174,13 +174,14 @@ export function withWorkers<T extends StorageConstructor>(Base: T) {
         WHERE operation_id = ?`, [thread_id, project_id, operation_id]);
     }
 
-    ensure_thread_active_lock_for_operation(operation_id: string, lock: ThreadLock): void {
-      if (!lock.thread_id) return;
+    ensure_thread_active_lock_for_operation(operation_id: string, lock: ThreadLock): boolean {
+      if (!lock.thread_id) return false;
       const key = `thread:${lock.thread_id}:active-turn`;
-      if (this.get("SELECT 1 FROM codex_resource_locks WHERE lock_key = ?", [key])) return;
+      const owner = this.get("SELECT operation_id FROM codex_resource_locks WHERE lock_key = ?", [key]);
+      if (owner) return owner.operation_id === operation_id;
       // A status reader may have started before another connection settled
       // the operation. Never recreate that released lock from a stale read.
-      this.execute_write_with_retry(`
+      return this.execute_write_with_retry(`
         INSERT OR IGNORE INTO codex_resource_locks(
           lock_key, operation_id, thread_id, project_id, lock_mode, worker_id, expires_at, created_at
         ) SELECT ?, ?, ?, ?, 'exclusive', ?, ?, ?
@@ -188,7 +189,7 @@ export function withWorkers<T extends StorageConstructor>(Base: T) {
             AND status IN (${[...OPERATION_TERMINAL_STATUSES].map(() => "?")}))`, [
         key, operation_id, lock.thread_id, lock.project_id,
         lock.worker_id || "unknown", lock.expires_at, lock.created_at, operation_id, ...OPERATION_TERMINAL_STATUSES,
-      ]);
+      ]).changes > 0;
     }
 
     create_worker_command({ request, ...command }: Command): boolean {

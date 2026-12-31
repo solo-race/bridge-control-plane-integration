@@ -21,7 +21,7 @@ import {
 import type { McpStorage } from "./storage.js";
 import { is_sqlite_busy } from "./storage_database.js";
 import { has_turn_receipt, UNKNOWN_STEER } from "./storage_operations.js";
-import { report_for_status, stored_final_report_json } from "./tool_inputs.js";
+import { report_for_status, RESOURCE_LOCK_TTL_SECONDS, stored_final_report_json } from "./tool_inputs.js";
 import type { ToolService } from "./tools.js";
 import { annotate_worker_compatibility, operation_slot_claim, scheduling_workers, worker_row_to_tool } from "./worker_service.js";
 
@@ -67,7 +67,7 @@ function queue_state(storage: McpStorage, operation: Payload): Payload {
   if (thread_id && consumes && !terminal && status !== "queued") {
     try {
       storage.ensure_thread_active_lock_for_operation(operation_id, {
-        thread_id, project_id, worker_id, expires_at: future_iso(6 * 60 * 60), created_at: now_iso(),
+        thread_id, project_id, worker_id, expires_at: future_iso(RESOURCE_LOCK_TTL_SECONDS), created_at: now_iso(),
       });
     } catch (error) { if (!is_sqlite_busy(error)) throw error; }
   }
