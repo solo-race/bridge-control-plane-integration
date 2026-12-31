@@ -1,4 +1,5 @@
 import { hostname } from "node:os";
+import { command_delivery, type CommandDelivery } from "./command_delivery.js";
 import {
   bounded_int, canonical_json, isObject, json_loads_dict, optional_string, parse_iso, required_string, stored_resource_keys, type Payload,
 } from "./common.js";
@@ -20,7 +21,7 @@ const localHost = hostname();
 // Internal cancellation is not part of the public JSON contract. A symbol
 // cannot be forged by a client or included in persisted request payloads.
 export const command_signal = Symbol("worker_command_signal");
-export type CommandArgs = Payload & { [command_signal]?: AbortSignal };
+export type CommandArgs = Payload & { [command_signal]?: AbortSignal; [command_delivery]?: CommandDelivery };
 
 // The scheduler also counts Pi processes; they don't register a Codex tracked turn.
 export function active_turn_operations(storage: McpStorage, { limit = -1 } = {}): Payload[] {

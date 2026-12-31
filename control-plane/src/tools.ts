@@ -131,12 +131,12 @@ export class ToolService {
   }
 
   enqueue_worker_command(tool_name: string, args: Payload): Payload {
-    args = this.lifecycle.worker_arguments(tool_name, args);
+    const request = this.lifecycle.worker_request(tool_name, args);
     const commandId = new_id("cmd_");
     const now = now_iso();
     this.storage.create_worker_command({
       command_id: commandId, command_type: tool_name, status: "queued",
-      request: { toolName: tool_name, arguments: args }, created_at: now, updated_at: now,
+      request, created_at: now, updated_at: now,
     });
     const payload: Payload = {
       ok: true, commandId, commandType: tool_name, status: "queued", executionMode: this.config.execution_mode,

@@ -537,6 +537,20 @@ CREATE VIRTUAL TABLE IF NOT EXISTS codex_hook_messages_fts USING fts5(
   tokenize = 'unicode61'
 );
 
+CREATE TABLE IF NOT EXISTS codex_worker_commands(
+  command_id TEXT PRIMARY KEY,
+  command_type TEXT NOT NULL,
+  status TEXT NOT NULL,
+  request_json TEXT NOT NULL,
+  result_json TEXT,
+  delivery_json TEXT,
+  worker_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT,
+  last_error TEXT
+);
+
 CREATE TABLE IF NOT EXISTS codex_workers(
   worker_id TEXT PRIMARY KEY,
   role TEXT NOT NULL,
@@ -555,6 +569,9 @@ CREATE TABLE IF NOT EXISTS codex_workers(
 `;
 
 const additions: Record<string, Record<string, string>> = {
+  codex_worker_commands: {
+    delivery_json: "TEXT",
+  },
   codex_workers: {
     runners_json: "TEXT",
   },
@@ -675,19 +692,6 @@ ON codex_resource_locks(operation_id);
 
 CREATE INDEX IF NOT EXISTS idx_codex_resource_locks_expires
 ON codex_resource_locks(expires_at);
-
-CREATE TABLE IF NOT EXISTS codex_worker_commands(
-  command_id TEXT PRIMARY KEY,
-  command_type TEXT NOT NULL,
-  status TEXT NOT NULL,
-  request_json TEXT NOT NULL,
-  result_json TEXT,
-  worker_id TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  completed_at TEXT,
-  last_error TEXT
-);
 
 CREATE INDEX IF NOT EXISTS idx_codex_worker_commands_status
 ON codex_worker_commands(status, updated_at);

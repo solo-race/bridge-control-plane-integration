@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { ProjectChatCatalog } from "./catalog.js";
+import type { CommandDelivery } from "./command_delivery.js";
 import { isObject, json_loads_dict, now_iso, parse_iso, VERSION, type Payload } from "./common.js";
 import { is_allowed_path, matches_project_root, type ServerConfig } from "./config.js";
 import { app_server_busy, app_server_unavailable, CodexMcpError, send_failed, timeout } from "./errors.js";
@@ -654,7 +655,8 @@ export class CodexAppServerClient {
     }
   }
 
-  async turn_interrupt({ thread_id, turn_id, timeout_seconds = 30 }: Timed & { thread_id: string; turn_id: string }) {
+  async turn_interrupt({ thread_id, turn_id, timeout_seconds = 30, delivery }: Timed & { thread_id: string; turn_id: string; delivery?: CommandDelivery }) {
+    delivery?.check();
     // Never auto-start an app-server to interrupt an older process's turn.
     const generation = this.process_generation;
     const turn = this.storage.get_tracked_turn(turn_id);

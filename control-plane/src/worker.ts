@@ -5,6 +5,7 @@ import { join, parse, sep } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { worker_active_turns_snapshot } from "./active_work.js";
+import { command_target_changed } from "./command_delivery.js";
 import { future_iso, isObject, json_loads_dict, now_iso, optional_string, parse_iso, stored_resource_keys, type Payload } from "./common.js";
 import { clean_windows_path, is_absolute_path, path_key, ServerConfig } from "./config.js";
 import { redact_payload, redact_text } from "./diagnostics.js";
@@ -259,6 +260,7 @@ export class CentralWorker {
       signal.addEventListener("abort", cancel, { once: true });
       try {
         if (!WORKER_COMMAND_TOOLS.has(command_type)) throw new Error("Unsupported worker command: " + command_type);
+        if (directed && command_target_changed(storage, request)) throw new Error("Worker command target changed before dispatch.");
         timer = setTimeout(() => controller.abort(new DOMException("Worker command timed out.", "TimeoutError")), duration);
         const call = this.service.call(command_type, { ...args, [command_signal]: signal });
         const result = await Promise.race([call, deadline.promise]);

@@ -186,3 +186,30 @@ it("does not dispatch a pinned control after the receipt and grant both move", a
   expect(storage.get_worker_command(commandId)?.status).toBe("failed");
   expect(worker.service.app_server).toBeNull();
 });
+
+it("does not transfer access to an old command when a replacement app-server reuses both IDs", async () => {
+  const { service, turn, storage, poll, hidden } = fixture();
+  turn({ process_generation: 7 });
+  const { commandId } = await service.call(interrupt, { thread_id, turn_id, binding: { generation: 8 } });
+  expect(JSON.parse(storage.get_worker_command(commandId)!.request_json).binding).toEqual({ generation: 7 });
+  expect(await poll(commandId)).toMatchObject({ status: "queued" });
+  turn({ process_generation: 8 });
+  await hidden(commandId);
+});
+
+it("does not send an unbound command to a turn first created or replaced after enqueue", async () => {
+  const { service, turn, worker, storage, config } = fixture();
+  config.bound_projects = null;
+  const app = await worker.service.app();
+  const args = { thread_id, turn_id };
+  const missing = await service.call(interrupt, args);
+  turn({ process_generation: app.process_generation + 1, status: "running" });
+  const previous = await service.call(interrupt, args);
+  turn({ process_generation: app.process_generation, status: "running" });
+  await worker.process_worker_commands();
+  for (const { commandId } of [missing, previous]) {
+    expect(storage.get_worker_command(commandId)).toMatchObject({ status: "failed" });
+  }
+  expect(storage.get_tracked_turn(turn_id)).toMatchObject({ status: "running", interrupt_json: null });
+  expect(storage.get("SELECT COUNT(*) n FROM app_server_events WHERE method = 'turn/interrupt'")).toEqual({ n: 0 });
+});

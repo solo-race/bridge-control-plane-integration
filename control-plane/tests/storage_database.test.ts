@@ -131,6 +131,9 @@ it("migrates legacy columns, indices and transcript output exactly once", () => 
   storage.connection.exec(`
     ALTER TABLE tracked_turns DROP COLUMN result_source;
     ALTER TABLE pending_interactions DROP COLUMN response_redacted;
+    ALTER TABLE codex_worker_commands DROP COLUMN delivery_json;
+    INSERT INTO codex_worker_commands(command_id, command_type, status, request_json, created_at, updated_at)
+      VALUES ('pending', 'codex_interrupt_turn', 'running', '{}', 'then', 'then');
     ALTER TABLE codex_workers DROP COLUMN runners_json;
     INSERT INTO codex_workers(worker_id, role, status, started_at, last_heartbeat_at)
       VALUES ('legacy', 'worker', 'running', 'then', 'then');
@@ -169,6 +172,7 @@ it("migrates legacy columns, indices and transcript output exactly once", () => 
   expect(storage.get("SELECT COUNT(*) AS n FROM sqlite_schema WHERE name IN ('idx_codex_operations_lease', 'idx_codex_workflows_review_thread')"))
     .toEqual({ n: 2 });
   expect(storage.get("SELECT response_redacted FROM pending_interactions")).toBeNull();
+  expect(storage.get_worker_command("pending")).toMatchObject({ status: "running", delivery_json: null });
   expect(storage.get_worker("legacy")).toMatchObject({ status: "running", runners_json: null });
   storage.run("UPDATE tracked_turns SET last_assistant_message='new answer' WHERE turn_id='one'");
   storage.close();

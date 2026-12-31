@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { closeSync, mkdirSync, openSync, readSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
+import type { CommandDelivery } from "./command_delivery.js";
 import { isObject, type Payload } from "./common.js";
 import { pi_action, type ObservedAction } from "./execution_evidence.js";
 import { PROBE_AFTER_MS, PROBE_TIMEOUT_MS, type ExecutionEvent } from "./execution_observation.js";
@@ -598,7 +599,8 @@ export class PiRpcRunner {
     }
   }
 
-  interrupt(operation_id: string): boolean {
+  interrupt(operation_id: string, delivery?: CommandDelivery): boolean {
+    delivery?.check();
     for (const session of this.sessions.values()) {
       if (session.operation_id === operation_id) {
         if (!session.cancel_requested) session.request_abort();
