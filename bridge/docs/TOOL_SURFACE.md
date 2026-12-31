@@ -642,6 +642,11 @@ runner-to-Plane failure, or `null` when no failure was recorded (including
 older runs). The object contains `tool` (null before a tool call), `category`,
 `upstream_code` (null if unavailable or unsafe), `occurred_at` (UTC) and
 `retry_count` (retries already made in this episode; zero on the first failure).
+For `sqlite_busy`, optional `lock_wait_ms` and `db_retry_count` describe
+the Plane's local lock wait, not Runner retries or an MCP deadline.
+`timeout`, `mcp_protocol` and `process_exit` describe separate transport
+failures. An answer command can be `answer_command_unknown` or
+`answer_command_timed_out`; neither authorizes sending the reply again.
 For `worker_admission`, `worker_reason` distinguishes an absent Worker,
 stale heartbeat, incompatible configuration, unavailable runtime or unhealthy
 Worker. For queued operations, `control_plane.queueState` distinguishes
