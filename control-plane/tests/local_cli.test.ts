@@ -2,7 +2,7 @@ import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_pr
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -63,9 +63,13 @@ function call(args: string[], { cwd = repo, stdin = "", code = 0 }: Options = {}
   return JSON.parse(result.stdout);
 }
 
-async function poll(args: string[], matches: (payload: Payload) => boolean): Promise<Payload> {
+async function poll(args: string[], matches: (payload: Payload) => boolean, foreground?: Background): Promise<Payload> {
   const deadline = performance.now() + 10_000;
   for (;;) {
+    if (foreground && (foreground.child.exitCode !== null || foreground.child.signalCode !== null)) {
+      const { code, stdout, stderr } = await foreground.done;
+      throw new Error(`Foreground exited (${code}) while waiting for ${args[0]}: ${stderr}${stdout}`);
+    }
     const payload = call(args);
     if (matches(payload)) return payload;
     if (performance.now() >= deadline) throw new Error("Did not reach requested state: " + JSON.stringify(payload));
@@ -293,9 +297,51 @@ describe("worktree-bound local delegation", { timeout: 30_000 }, () => {
     expect(call(["status", waiting.operationId]).status).toBe("queued");
   });
 
+  it("opens the foreground and pending reader through a competing migration without replaying the task", async () => {
+    call(["list"]);
+    const writer = new DatabaseSync(databasePath());
+    try {
+      writer.exec("DROP INDEX idx_codex_workers_status; BEGIN IMMEDIATE");
+      const foreground = start("run", "now", "--timeout", "5");
+      const reader = start("pending");
+      const executor = join(dirname(databasePath()), "executor.sqlite3");
+      await expect.poll(() => existsSync(executor), { timeout: 5000 }).toBe(true);
+      // Hold through the first native lock budget, not through dispatch.
+      await sleep(600);
+      writer.exec("ROLLBACK");
+      const [run, pending] = await Promise.all([foreground.done, reader.done]);
+      expect(run.code, run.stdout + run.stderr).toBe(0);
+      expect(pending.code, pending.stdout + pending.stderr).toBe(0);
+      expect(JSON.parse(pending.stdout).interactions).toEqual([]);
+      expect(writer.prepare("SELECT status, attempt_count FROM codex_operations").all())
+        .toEqual([{ status: "completed", attempt_count: 1 }]);
+    } finally { writer.close(); }
+  });
+
+  it("reports bounded startup contention without dispatch or a false empty pending list", () => {
+    call(["list"]);
+    const writer = new DatabaseSync(databasePath());
+    try {
+      writer.exec("DROP INDEX idx_codex_workers_status; BEGIN IMMEDIATE");
+      for (const args of [["pending"], ["run", "never submitted"]]) {
+        const result = call(args, { code: 1 });
+        expect(result).toMatchObject({ ok: false, error: {
+          code: "CODEX_STATE_BUSY", retryable: true, details: {
+            category: "sqlite_busy", lockWaitMs: expect.any(Number), retryCount: expect.any(Number),
+            startupRetries: expect.any(Number), startupMs: expect.any(Number),
+          },
+        } });
+        expect(result.error.details.startupRetries).toBeGreaterThan(0);
+        expect(result.error.details.startupMs).toBeLessThan(2500);
+        expect(result).not.toHaveProperty("interactions");
+      }
+      expect(writer.prepare("SELECT * FROM codex_operations").all()).toEqual([]);
+    } finally { writer.close(); }
+  });
+
   it.each(["ask", "approve"])("validates %s replies before forwarding them to the foreground executor", async prompt => {
     const foreground = start("run", prompt, "--timeout", "15");
-    const pending = await poll(["pending"], state => state.interactions.length > 0);
+    const pending = await poll(["pending"], state => state.interactions.length > 0, foreground);
     const id = pending.interactions[0].interactionId;
     const task = call(["list"]).operations[0];
     expect(call(["pending", task.operationId]).interactions[0].interactionId).toBe(id);

@@ -96,6 +96,12 @@ For `run` and `wait`, exit 0 means completion, 1 failure or interruption,
 2 invalid input, and 124 timeout. A successful `submit` or `status` means the
 request succeeded, not that the task passed.
 
+If two commands first open the same worktree database together, the CLI
+briefly retries startup **before** dispatch. A `CODEX_STATE_BUSY` error with
+`details.category: "sqlite_busy"` and `details.startupRetries` means this
+invocation could not start. It is not an empty `pending` result or proof
+that an existing operation stopped. The CLI never retries dispatch.
+
 For `status` and `wait`, read `executionObservation` before interpreting
 `status: "running"`. A stored status is not a heartbeat. Check
 `reconciliationState.trustedTerminal` for settlement and `interruptState`

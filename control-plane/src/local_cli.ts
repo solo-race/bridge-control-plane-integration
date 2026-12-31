@@ -5,11 +5,11 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { isObject, now_iso, type Payload } from "./common.js";
-import { project_id_for_path } from "./config.js";
+import { project_id_for_path, type ServerConfig } from "./config.js";
 import { CodexMcpError, invalid_argument, state_busy, timeout } from "./errors.js";
 import { local_config } from "./local_workspace.js";
 import { OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES } from "./statuses.js";
-import { is_sqlite_busy } from "./storage_database.js";
+import { is_sqlite_busy, LOCK_BUDGET_MS, sqlite_busy_details } from "./storage_database.js";
 import { ToolService } from "./tools.js";
 import { CentralWorker } from "./worker.js";
 
@@ -346,6 +346,27 @@ async function dispatch(service: ToolService, args: Arguments, signal: AbortSign
   }
 }
 
+// A foreground run and its first reader can race to initialize the same DB.
+// Yield between failed opens. Never retry dispatch, even for a read command.
+async function open_service(config: ServerConfig, signal: AbortSignal): Promise<ToolService> {
+  const start = performance.now();
+  const latestRetry = start + 1500 - LOCK_BUDGET_MS;
+  for (let retries = 0; ; retries++) {
+    signal.throwIfAborted();
+    try { return new ToolService(config); }
+    catch (error) {
+      if (!is_sqlite_busy(error)) throw error;
+      if (performance.now() + 50 <= latestRetry) {
+        await sleep(50, undefined, { signal });
+        if (performance.now() <= latestRetry) continue;
+      }
+      throw state_busy("Local state DB is busy during startup.", {
+        ...sqlite_busy_details(error), startupRetries: retries, startupMs: Math.round(performance.now() - start),
+      });
+    }
+  }
+}
+
 async function execute(args: Arguments, signal: AbortSignal): Promise<Result> {
   const ownsRuntime = args.action === "worker" || args.action === "run";
   const config = local_config({ execution_mode: ownsRuntime ? "worker" : "client" });
@@ -356,7 +377,7 @@ async function execute(args: Arguments, signal: AbortSignal): Promise<Result> {
   try {
     // Even a globally installed Codex journal hook must use this local DB.
     process.env.CODEX_MCP_STATE_DB = config.state_db_path;
-    const service = new ToolService(config);
+    const service = await open_service(config, signal);
     try { return await dispatch(service, args, signal); }
     finally { if (args.action !== "worker") await service.close(); } // run_forever closes its own service.
   } finally {

@@ -20,7 +20,7 @@ export function is_sqlite_busy(error: unknown): boolean {
 // DatabaseSync blocks the entire worker (including heartbeat timers). SQLite
 // does the sleeping; never add another synchronous backoff between attempts.
 const BUSY_SLICE_MS = 100;
-const LOCK_BUDGET_MS = 450;
+export const LOCK_BUDGET_MS = 450;
 const RECEIPT_BUDGET_MS = 5000;
 const receiptTails = new Map<string, Promise<void>>();
 const log = get_logger("storage");
