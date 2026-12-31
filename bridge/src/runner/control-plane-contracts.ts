@@ -539,7 +539,7 @@ export const ControlPlaneAnswerCommandStatusSchema = z.object({
   ok: z.literal(true),
   commandId: BoundedIdSchema,
   commandType: z.literal("codex_answer_pending_interaction"),
-  status: z.enum(["queued", "running", "completed", "failed", "canceled", "cancelled", "timed_out"]),
+  status: z.enum(["queued", "running", "completed", "failed", "canceled", "cancelled", "timed_out", "unknown"]),
   result: z.unknown().optional(),
   resultIncluded: z.boolean().optional(),
   resultTruncated: z.boolean().optional(),

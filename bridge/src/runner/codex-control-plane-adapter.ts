@@ -281,6 +281,14 @@ export class CodexControlPlaneAdapter {
         return parseResponse(tool, command.result, ControlPlaneAnswerAcknowledgementSchema);
       }
       if (command.status !== "queued" && command.status !== "running") {
+        // A deadline or a lost worker after dispatch is not evidence that
+        // the answer failed. Reconcile the exact interaction, never resend.
+        if (command.status === "unknown" || command.status === "timed_out") {
+          const category = command.status === "unknown" ? "answer_command_unknown" : "answer_command_timed_out";
+          throw new RepoReaderError("RUNNER_CONTROL_PLANE_CALL_FAILED", "The worker could not confirm answer delivery.", {
+            diagnostics: { category, tool }
+          });
+        }
         throw new RepoReaderError("RUNNER_CONTROL_PLANE_CALL_FAILED", "The worker could not deliver the answer.", {
           diagnostics: { category: "answer_command_failed", tool }
         });

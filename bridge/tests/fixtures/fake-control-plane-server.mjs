@@ -801,7 +801,7 @@ function answerWorkerStatus(args) {
   const interaction = answeredInteraction("interaction-input", response);
   if (scenario === "answer-worker-foreign") interaction.operationId = "other-operation";
   if (scenario === "answer-worker-redacted") interaction.responseRedacted = true;
-  if (scenario === "answer-worker-delivered" || scenario === "answer-worker-truncated") {
+  if (["answer-worker-delivered", "answer-worker-truncated", "answer-worker-unknown-delivered"].includes(scenario)) {
     answeredInteractions.set(interaction.interactionId, { interactionId: interaction.interactionId, response });
     writeDurableIdempotencyState();
   }
@@ -809,7 +809,8 @@ function answerWorkerStatus(args) {
     ok: true,
     commandId: scenario === "answer-worker-wrong-id" ? "cmd-other" : commandId,
     commandType: scenario === "answer-worker-wrong-type" ? "codex_interrupt_turn" : commandType,
-    status: pending ? "running" : scenario === "answer-worker-failed" ? "failed" : "completed",
+    status: pending ? "running" : scenario === "answer-worker-failed" ? "failed"
+      : scenario.startsWith("answer-worker-unknown") ? "unknown" : scenario === "answer-worker-timed_out" ? "timed_out" : "completed",
     recommendedPollAfterSeconds: 0,
     pollRecommended: pending,
     resultTruncated: scenario === "answer-worker-truncated",

@@ -15,6 +15,7 @@ export const AgentRunFailureSchema = z.object({
     "tool_result", "schema", "upstream_error", "not_found", "invalid_request", "health", "preflight",
     "approved_root", "configuration", "project_identity", "operation_identity",
     "pending_interaction", "answer_delivery", "answer_command_pending", "answer_command_failed",
+    "answer_command_unknown", "answer_command_timed_out",
     "interrupt_failed", "worker_admission", "submission_unconfirmed", "sqlite_busy", "unknown"
   ]),
   worker_reason: WorkerUnavailableReasonSchema.optional(),
