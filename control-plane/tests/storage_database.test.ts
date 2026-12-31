@@ -97,20 +97,32 @@ it("rechecks the schema after a competing connection finishes the migration", ()
   }
 });
 
-it("applies the open budget to the first read behind a rollback-journal writer", () => {
+it.each(["wall clock", "short reads"])("budgets the first read behind a rollback-journal writer (%s)", timing => {
   storage.connection.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
   const peer = new McpStorage(storage.path);
+  // The native call can use up the remaining time on its own. Verify the
+  // retry cap separately while keeping the same real SQLite lock.
+  const clock = timing === "short reads" ? vi.spyOn(performance, "now").mockReturnValue(0) : undefined;
+  const prepare = vi.spyOn(DatabaseSync.prototype, "prepare");
   try {
     let error;
     try { peer.connect(); } catch (cause) { error = cause; }
     expect(error).toMatchObject({ errcode: 5 });
     const details = sqlite_busy_details(error);
-    expect(details.retryCount).toBeGreaterThan(0);
+    const reads = prepare.mock.calls.filter(([sql]) => sql === "PRAGMA journal_mode");
+    expect(reads.length).toBeGreaterThan(0);
+    expect(details.retryCount).toBe(reads.length - 1);
     expect(details.retryCount).toBeLessThanOrEqual(3);
-    expect(details.lockWaitMs).toBeLessThan(1000);
+    if (clock) expect(details.retryCount).toBe(3);
+    else {
+      expect(details.lockWaitMs).toBeGreaterThanOrEqual(LOCK_BUDGET_MS - 100);
+      expect(details.lockWaitMs).toBeLessThan(1000);
+    }
     storage.connection.exec("ROLLBACK");
     expect(peer.get("PRAGMA journal_mode")).toEqual({ journal_mode: "wal" });
   } finally {
+    prepare.mockRestore();
+    clock?.mockRestore();
     peer.close();
   }
 });
