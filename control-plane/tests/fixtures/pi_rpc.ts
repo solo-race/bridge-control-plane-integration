@@ -89,6 +89,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       emit("response", { id: id + "-old", command, success: true });
       emit("response", { id, command: "prompt", success: true });
       emit("response", { id, command });
+      emit("message_start");
       await gate("invalid-ack-sent", "allow-valid-ack");
     }
     if (abortMode === "lost ack") {

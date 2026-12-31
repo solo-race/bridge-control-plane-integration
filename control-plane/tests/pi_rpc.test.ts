@@ -156,8 +156,9 @@ it.each(["setup", "prompt", "reservation", "early settlement"])(
 
 it.each(["delayed", "invalid ack", "late", "rejected"])(
   "attributes only the actual Pi write and the first matching %s response to its own command", async mode => {
-    const first = delivery(), duplicate = delivery();
-    const active = run("cancel " + mode, { operation_id: "op" });
+    const first = delivery(), duplicate = delivery(), on_observation = vi.fn();
+    const active = run("cancel " + mode, { operation_id: "op", on_observation });
+    let result;
     try {
       if (mode === "delayed") await wait("prompt-sent");
       else await vi.waitFor(() => expect(on_progress).toHaveBeenCalled(), { timeout: 3000 });
@@ -168,8 +169,12 @@ it.each(["delayed", "invalid ack", "late", "rejected"])(
         touch("release-ack");
       }
       if (mode === "invalid ack") {
-        await wait("invalid-ack-sent");
-        expect(first.mark.mock.calls).toEqual([["sent"]]);
+        // The child can create its marker before either the write callback
+        // or our read loop runs. Verify both before allowing the valid ACK.
+        await vi.waitFor(() => {
+          expect(on_observation).toHaveBeenCalledWith(expect.objectContaining({ method: "message_start" }));
+          expect(first.mark.mock.calls).toEqual([["sent"]]);
+        });
         touch("allow-valid-ack");
       }
       if (mode === "delayed" || mode === "invalid ack") {
@@ -180,8 +185,9 @@ it.each(["delayed", "invalid ack", "late", "rejected"])(
       touch("release-ack");
       touch("allow-valid-ack");
       touch("finish-abort");
+      result = await active;
     }
-    await expect(active).resolves.toMatchObject({
+    expect(result).toMatchObject({
       status: mode === "late" || mode === "rejected" ? "completed" : "interrupted", settled: true,
     });
     expect(first.before_send).toHaveBeenCalledTimes(1);
