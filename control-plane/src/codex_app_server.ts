@@ -75,6 +75,7 @@ export class CodexAppServerClient {
   initialize_result: Payload | null = null;
   private request_id = 0;
   private readonly pending = new Map<number, PromiseWithResolvers<unknown>>();
+  private readonly server_requests = new Set<string>();
   private readonly probes = new Map<number, Payload>();
   private readonly interrupts = new Map<number, { turn_id: string; reply(rejected: boolean): void }>();
   private readonly uncertain_turns = new Set<string>();
@@ -500,10 +501,16 @@ export class CodexAppServerClient {
       } else if (id == null || !is_supported_interaction_method(method))
         this.best_effort("turn tracker event write", () => this.storage.transaction(save), true);
       if (id != null && this.running) {
-        void this.server_request(child, method, id, params, received_at).catch(error => {
-          // A failed response write does not authorize a second frame.
-          if (child === this.process) this.last_error = `server request handling failed: ${method}: ${message(error)}`;
-        });
+        // A response identifies only the pipe and typed JSON-RPC id. Reserve
+        // it before SQLite can stall, even if a duplicate names another turn.
+        const key = JSON.stringify([this.process_generation, id]);
+        if (!this.server_requests.has(key)) {
+          this.server_requests.add(key);
+          void this.server_request(child, method, id, params, received_at).catch(error => {
+            // A failed response write does not authorize a second frame.
+            if (child === this.process) this.last_error = `server request handling failed: ${method}: ${message(error)}`;
+          }).finally(() => this.server_requests.delete(key));
+        }
       }
     } else {
       const future = this.pending.get(payload.id);
@@ -594,14 +601,10 @@ export class CodexAppServerClient {
     const process_generation = this.process_generation;
     const interactionId = await this.storage.persist_receipt(() => {
       if (child !== this.process || !this.running) throw app_server_unavailable("The requesting app-server exited.");
-      const existing = this.storage.get(`SELECT interaction_id, status FROM pending_interactions WHERE process_generation = ?
+      const existing = this.storage.get(`SELECT 1 FROM pending_interactions WHERE process_generation = ?
         AND app_server_request_id = ? AND thread_id IS ? AND turn_id IS ? LIMIT 1`,
       [process_generation, String(id), params.threadId ?? null, params.turnId ?? null]);
-      if (existing) {
-        // A duplicate frame for an outstanding RPC already has one resolver.
-        if (existing.status === "pending" && this.interactions.has_live(existing.interaction_id, id)) return null;
-        throw pending_interaction_unavailable("This app-server request is no longer pending.");
-      }
+      if (existing) throw pending_interaction_unavailable("This app-server request is no longer pending.");
       this.tracker.record_event({ jsonrpc: "2.0", method, params }, { received_at });
       const turn = params.turnId && this.storage.get_tracked_turn(params.turnId);
       // A turn/start reply and its first request can share one stdout read.

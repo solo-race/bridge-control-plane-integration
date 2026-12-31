@@ -581,6 +581,42 @@ it("coalesces duplicate live requests and rejects a consumed request without rep
   expect(storage.list_pending_interactions()).toMatchObject([{ status: "answered" }]);
 });
 
+it("does not send a registration error and a decision for one live request under a long writer", async () => {
+  config.approval_response_timeout_seconds = 20;
+  await start_turn("silent approval");
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const [row] = storage.list_pending_interactions();
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    await client.request("repeat question", {}, 4);
+    await new Promise(resolve => setTimeout(resolve, 5200));
+  } finally { writer.close(); }
+  await client.interactions.answer(row.interaction_id, { decision: "decline" },
+    { current_process_generation: client.process_generation });
+  expect(await client.request("answer count", {}, 2)).toMatchObject({ answers: 1, errors: [] });
+  expect(storage.list_pending_interactions()).toMatchObject([{ status: "answered" }]);
+}, 15_000);
+
+it("reserves the typed request id on its pipe before registration, not once per turn", async () => {
+  config.approval_response_timeout_seconds = 20;
+  const { turn } = await start_turn("hold");
+  const { turn: other } = await client.turn_start({
+    ...overrides, thread_id: "other", cwd: root, effort: "high", summary: "auto",
+    input_items: [{ type: "text", text: "hold" }],
+  });
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    await client.request("repeat question", { id: "q", turnId: turn.id }, 4);
+    await client.request("repeat question", { id: "q", turnId: other.id, threadId: "other" }, 4);
+    expect(storage.count_pending_interactions()).toBe(0);
+  } finally { writer.close(); }
+  await storage.persist_receipt(() => {}); // both registrations have had a chance to run
+  expect(storage.list_pending_interactions()).toMatchObject([{ thread_id: "thread", turn_id: turn.id }]);
+  expect(await client.request("answer count", {}, 2)).toMatchObject({ errors: [], answers: 0 });
+});
+
 it("replies with an error when the preceding turn completion was queued behind a writer", async () => {
   const { turn } = await start_turn("hold");
   const writer = new DatabaseSync(storage.path);

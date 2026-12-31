@@ -169,15 +169,14 @@ it("retains both handoffs when a real writer outlasts the receipt deadline", asy
       send_response: async (response, _redacted, reserve) => { reserve(); frames.push(response); },
     });
     const waiters = Promise.allSettled([manual, automatic].map(id => manager.wait_for_response(id, request)));
-    expect(manager.has_live(manual, request.app_server_request_id)).toBe(true);
+    expect(() => manager.answer(manual, { answers: { other: "no" } }, generation)).toThrow(/unknown question ids/);
     const [answer] = await Promise.allSettled([manager.answer(manual, { answers: { q: "secret-answer" } }, generation)]);
     expect(answer.status === "rejected" && is_sqlite_busy(answer.reason)).toBe(true);
     const delivered = await waiters;
     expect(frames).toEqual([{ answers: { q: { answers: ["secret-answer"] } } }, { decision: "decline" }]);
     expect(delivered).toEqual(frames.map(value => ({ status: "fulfilled", value })));
     expect(storage.count_pending_interactions()).toBe(2);
-    expect(manager.has_live(manual, request.app_server_request_id)).toBe(false);
-    expect(() => manager.answer(manual, { answers: {} }, generation)).toThrow();
+    expect(() => manager.answer(manual, { answers: {} }, generation)).toThrow(/not live/);
     writer.exec("ROLLBACK");
     storage.update_tracked_turn_status("manual", { status: "completed", updated_at: "now", completed_at: "now" });
     manager.expire_settled_turn("manual");

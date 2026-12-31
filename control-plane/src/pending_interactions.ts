@@ -52,11 +52,6 @@ export class PendingInteractionManager {
   private readonly sent = new Map<string, SentResponse>();
   constructor(readonly storage: McpStorage) {}
 
-  has_live(interaction_id: string, request_id: unknown): boolean {
-    // SQLite stores text, but JSON-RPC distinguishes 12 from "12".
-    return this.live.get(interaction_id)?.app_server_request_id === request_id;
-  }
-
   create(options: InteractionOptions): Payload {
     const { app_server_request_id, method, params, process_generation, timeout_seconds } = options;
     if (!is_supported_interaction_method(method)) throw invalid_argument("Unsupported app-server interaction method", { method });
