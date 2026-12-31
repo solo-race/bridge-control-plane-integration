@@ -60,7 +60,7 @@ function normalize_status(raw: unknown): string {
   }
 }
 
-function event_status(method: string, params: Payload): string | null {
+export function event_status(method: string, params: Payload): string | null {
   const status = params.status ?? params.turn?.status;
   switch (method) {
     case "turn/completed": return normalize_status(status || "completed");
@@ -86,7 +86,7 @@ function item_matches(item: Payload, thread_id: string, turn_id: string): boolea
   return (!("threadId" in item) || item.threadId === thread_id) && (!("turnId" in item) || item.turnId === turn_id);
 }
 
-function event_thread(params: Payload): string {
+export function event_thread(params: Payload): string {
   return String(params.threadId || params.reviewThreadId || params.sourceThreadId || params.thread?.id || "");
 }
 
@@ -97,11 +97,10 @@ function matching_items(params: Payload, thread_id: string, turn_id: string): bo
   return !isObject(params.turn) || !("id" in params.turn) || params.turn.id === turn_id;
 }
 
-// A valid event for the probed turn supersedes an older read even if the
-// best-effort progress write is shed under SQLite contention.
-export function supersedes_probe(method: string, params: Payload, probe: Payload): boolean {
+// Use the same binding for unpersisted activity as for tracked events.
+export function matches_activity(method: string, params: Payload, turn: Payload): boolean {
   const thread_id = event_thread(params);
-  return (!thread_id || thread_id === probe.thread_id) && matching_items(params, probe.thread_id, probe.turn_id)
+  return (!thread_id || thread_id === turn.thread_id) && matching_items(params, turn.thread_id, turn.turn_id)
     && !!(event_status(method, params) || progress_preview(method, params, null));
 }
 

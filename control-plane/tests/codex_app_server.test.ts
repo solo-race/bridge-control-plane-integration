@@ -42,7 +42,7 @@ function command() {
 it("sends an interrupt and an answer without draining unrelated turn or request receipts", async () => {
   config.approval_response_timeout_seconds = 20;
   const { turn } = await start_turn("hold");
-  await start_turn("approve");
+  const { turn: approval } = await start_turn("approve");
   await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
   const [{ interactionId }] = client.interactions.list_interactions();
   // Hold the completion promises after commit, so the only possible
@@ -57,6 +57,8 @@ it("sends an interrupt and an answer without draining unrelated turn or request 
   const interrupt = command(), answer = command();
   try {
     await client.request("finish detached review", {}, 2);
+    for (const turnId of [turn.id, approval.id])
+      await client.request("turn progress", { threadId: "another", turnId, status: "completed" }, 2);
     await client.request("clear question", { requestId: "another" }, 2);
     await client.request("clear question", { threadId: "another" }, 2);
     expect(client.has_pending_receipts).toBe(true);
@@ -596,6 +598,27 @@ it("never sends an approval after the target completed while SQLite was locked",
     expect(storage.get_pending_interaction(interactionId)).toMatchObject({ status: "expired", response_json: null });
     expect(storage.get_tracked_turn(turn.id)).toMatchObject({ status: "completed", final_message: "late completion" });
   } finally { writer.close(); }
+});
+
+it.each([
+  [{ status: "inProgress" }, false],
+  [{ threadId: "other", status: "completed" }, false],
+  [{ turn: { id: "other" }, status: "failed" }, false],
+  [{ status: { type: "error" } }, true],
+] as const)("limits lost turn updates to matching terminal evidence: %j", async (update, terminal) => {
+  const { turn } = await start_turn("hold");
+  vi.spyOn(storage, "persist_receipt").mockRejectedValueOnce(new Error("database is locked"));
+  await client.request("turn progress", update, 2);
+  await vi.waitFor(() => expect(client.has_pending_receipts).toBe(false));
+  const delivery = command();
+  const dispatch = client.turn_interrupt({ thread_id: "thread", turn_id: turn.id, delivery });
+  if (terminal) {
+    await expect(dispatch).rejects.toThrow("not live");
+    expect(delivery.before_send).not.toHaveBeenCalled();
+  } else {
+    await expect(dispatch).resolves.toMatchObject({ method: "turn/interrupt" });
+    expect(delivery.before_send).toHaveBeenCalledOnce();
+  }
 });
 
 it("does not dispatch from stale rows after a writer outlasts the receipt budget", async () => {

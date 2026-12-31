@@ -13,7 +13,7 @@ import { force_stop_runtime, WINDOWS_CMD } from "./runtime_process.js";
 import { TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
 import { is_sqlite_busy } from "./storage_database.js";
-import { snapshot_status, supersedes_probe, TurnTracker, type RegisterTurn } from "./turn_tracker.js";
+import { event_status, event_thread, matches_activity, snapshot_status, TurnTracker, type RegisterTurn } from "./turn_tracker.js";
 
 type Child = ChildProcessWithoutNullStreams;
 type Timeout = number | null;
@@ -399,7 +399,7 @@ export class CodexAppServerClient {
   // exact request on its thread; unrelated turns need not drain first.
   private blocking_receipt(turnId: string, threadId?: string, requestId?: unknown): Promise<void> | undefined {
     for (const [receipt, target] of this.receipts) {
-      if ((turnId && target.turnId === turnId)
+      if ((turnId && target.turnId === turnId && (!threadId || !target.threadId || target.threadId === threadId))
         || (requestId != null && target.requestId === requestId && target.threadId === threadId)) return receipt;
     }
   }
@@ -529,7 +529,7 @@ export class CodexAppServerClient {
       const turn_id = String(params.turnId || params.reviewTurnId || params.turn?.id || "");
       if (turn_id && (id == null || is_supported_interaction_method(method))) {
         for (const probe of this.probes.values()) {
-          if (probe.turn_id === turn_id && !probe.superseded && supersedes_probe(method, params, probe)) probe.superseded = true;
+          if (probe.turn_id === turn_id && !probe.superseded && matches_activity(method, params, probe)) probe.superseded = true;
         }
       }
       const save = () => {
@@ -544,10 +544,16 @@ export class CodexAppServerClient {
           this.interactions.server_resolved(params, this.process_generation, false);
         });
       } else if (id == null && RECEIPT_EVENTS.has(method)) {
-        // If even the receipt budget elapsed, a stale active row cannot
-        // authorize another control frame on this turn. Leave other turns alone.
-        void this.save_received("turn receipt", save, { turnId: turn_id }, () => {
-          if (turn_id && method.startsWith("turn/")) this.uncertain_turns.add(turn_id);
+        // A lost completion makes the active row unsafe for control. A
+        // progress update or a different thread's event does not.
+        void this.save_received("turn receipt", save, { turnId: turn_id, threadId: event_thread(params) }, () => {
+          if (!turn_id || !TURN_COMPLETION_OBSERVED_STATUSES.has(event_status(method, params) ?? "")) return;
+          let relevant = true;
+          this.best_effort("turn receipt target lookup", () => {
+            const turn = this.storage.get_tracked_turn(turn_id);
+            if (turn) relevant = turn.process_generation === this.process_generation && matches_activity(method, params, turn);
+          });
+          if (relevant) this.uncertain_turns.add(turn_id);
         });
       } else if (id == null && !is_supported_interaction_method(method))
         this.best_effort("turn tracker event write", () => this.storage.transaction(save), true);
@@ -848,7 +854,7 @@ export class CodexAppServerClient {
     // Never auto-start an app-server to interrupt an older process's turn.
     const generation = this.process_generation;
     let pending;
-    while ((pending = this.blocking_receipt(turn_id))) await wait_for_receipt(pending, deadline, delivery?.signal);
+    while ((pending = this.blocking_receipt(turn_id, thread_id))) await wait_for_receipt(pending, deadline, delivery?.signal);
     delivery?.signal?.throwIfAborted();
     const turn = this.storage.get_tracked_turn(turn_id);
     if (!this.running || generation !== this.process_generation || this.uncertain_turns.has(turn_id)
