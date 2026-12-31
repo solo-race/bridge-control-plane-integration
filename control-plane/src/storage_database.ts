@@ -154,6 +154,23 @@ export class StorageDatabase {
     return this.commit(db, operation);
   }
 
+  // A caller may handle a local failure only after its writes have been
+  // rolled back. Loss of the outer transaction must still abort its owner.
+  isolated_transaction<T>(operation: () => T): { ok: true; value: T; committed: boolean } | { ok: false; error: unknown } {
+    const db = this.connection;
+    const nested = db.isTransaction;
+    if (nested) db.exec("SAVEPOINT isolated_write");
+    try {
+      return { ok: true, value: this.transaction(operation), committed: !nested };
+    } catch (error) {
+      if (nested && !db.isTransaction) throw error;
+      if (nested) db.exec("ROLLBACK TO isolated_write");
+      return { ok: false, error };
+    } finally {
+      if (nested && db.isTransaction) db.exec("RELEASE isolated_write");
+    }
+  }
+
   // A runtime receipt can't be requested again. Serialize these writes in
   // arrival order, counting time behind earlier receipts toward the deadline.
   // The uncontended path commits synchronously; only a failed BEGIN can retry.

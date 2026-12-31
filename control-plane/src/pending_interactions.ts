@@ -229,30 +229,21 @@ export class PendingInteractionManager {
     const resolved: Payload[] = [];
     for (const [id, sent] of this.sent) {
       if (this.live.has(id) || (matches && !matches(sent))) continue;
-      // Inside a turn/exit receipt, transaction() joins the outer transaction.
-      // Isolate the row and its event before catching a local write failure.
-      const db = this.storage.connection;
-      const nested = db.isTransaction;
-      if (nested) db.exec("SAVEPOINT interaction_response");
-      try {
-        const applied = this.storage.transaction(() => {
-          const row = this.storage.get_pending_interaction(id);
-          if (row?.status !== "pending" || row.process_generation !== sent.generation
-            || row.app_server_request_id !== String(sent.requestId) || row.thread_id !== sent.threadId || row.turn_id !== sent.turnId) return false;
-          this.storage.update_pending_interaction(id, sent.changes);
-          return !sent.turnId || this.storage.get_tracked_turn(sent.turnId)?.process_generation === sent.generation;
-        });
-        if (applied) resolved.push({ threadId: sent.threadId, turnId: sent.turnId });
-        // A containing event transaction may yet roll back.
-        if (!nested) this.sent.delete(id);
-      } catch (error) {
-        if (nested && !db.isTransaction) throw error;
-        if (nested) db.exec("ROLLBACK TO interaction_response");
-        if (is_sqlite_busy(error)) throw error;
-        this.receipt_failed(id, error);
-      } finally {
-        if (nested && db.isTransaction) db.exec("RELEASE interaction_response");
+      const result = this.storage.isolated_transaction(() => {
+        const row = this.storage.get_pending_interaction(id);
+        if (row?.status !== "pending" || row.process_generation !== sent.generation
+          || row.app_server_request_id !== String(sent.requestId) || row.thread_id !== sent.threadId || row.turn_id !== sent.turnId) return false;
+        this.storage.update_pending_interaction(id, sent.changes);
+        return !sent.turnId || this.storage.get_tracked_turn(sent.turnId)?.process_generation === sent.generation;
+      });
+      if (!result.ok) {
+        if (is_sqlite_busy(result.error)) throw result.error;
+        this.receipt_failed(id, result.error);
+        continue;
       }
+      if (result.value) resolved.push({ threadId: sent.threadId, turnId: sent.turnId });
+      // A containing event transaction may yet roll back.
+      if (result.committed) this.sent.delete(id);
     }
     return resolved;
   }
