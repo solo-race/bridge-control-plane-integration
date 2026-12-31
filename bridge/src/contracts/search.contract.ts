@@ -42,7 +42,7 @@ export const SearchInputSchema = RepoInputSchema.extend({
   if (!structured && (input.filters || input.select)) issue("Specify a structured format to use filters or select.");
   if (input.format === "json" && (input.start_line || input.end_line || input.cursor)) issue("JSON is a single document, not a sequence of lines.");
 });
-export type SearchInput = z.input<typeof SearchInputSchema>;
+export type SearchInput = z.output<typeof SearchInputSchema>;
 export type SearchOptions = Omit<SearchInput, "repo_id">;
 export type SearchScalar = z.infer<typeof Scalar>;
 

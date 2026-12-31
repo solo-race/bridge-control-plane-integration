@@ -16,6 +16,7 @@ describe("SearchService", () => {
     const fixture = await createRepoFixture();
     const result = await new SearchService(new PathSandbox(fixture.root)).search({
       query: "/api/users",
+      mode: "literal",
       context_lines: 1
     });
 
@@ -33,9 +34,9 @@ describe("SearchService", () => {
     const fixture = await createRepoFixture();
     const service = new SearchService(new PathSandbox(fixture.root));
 
-    expect((await service.search({ query: "super-secret" })).returned_count).toBe(0);
-    expect((await service.search({ query: "ignored" })).returned_count).toBe(0);
-    expect((await service.search({ query: "nested" })).returned_count).toBe(0);
+    for (const query of ["super-secret", "ignored", "nested"]) {
+      expect((await service.search({ query, mode: "literal" })).returned_count).toBe(0);
+    }
   });
 
   test("supports regex mode", async () => {
@@ -53,6 +54,7 @@ describe("SearchService", () => {
     const fixture = await createRepoFixture();
     const result = await new SearchService(new PathSandbox(fixture.root)).search({
       query: "true",
+      mode: "literal",
       include_globs: ["src/**/*.controller.ts"],
       exclude_globs: ["src/admin.*"]
     });
@@ -66,22 +68,16 @@ describe("SearchService", () => {
     const fixture = await createRepoFixture();
     const service = new SearchService(new PathSandbox(fixture.root));
 
-    const first = await service.search({
-      query: "export",
-      include_globs: ["src/**/*.ts"],
-      max_results: 2
-    });
+    const options = { query: "export", mode: "literal" as const, include_globs: ["src/**/*.ts"], max_results: 2 };
+    const first = await service.search(options);
 
     expect(first.results.map((match) => match.path)).toEqual(["src/admin.controller.ts", "src/app.ts"]);
     expect(first.truncated).toBe(true);
-    expect(first.next_cursor).toEqual(expect.any(String));
+    expect(first.next_cursor).toMatch(/^v3:/);
+    await expect(service.search({ ...options, cursor: first.next_cursor, include_globs: ["tests/**"] }))
+      .rejects.toMatchObject({ code: "VALIDATION_ERROR" });
 
-    const second = await service.search({
-      query: "export",
-      include_globs: ["src/**/*.ts"],
-      max_results: 2,
-      cursor: first.next_cursor
-    });
+    const second = await service.search({ ...options, cursor: first.next_cursor });
 
     expect(second.results.map((match) => match.path)).toEqual(["src/controllers.ts", "src/controllers.ts"]);
     expect(second.truncated).toBe(true);
@@ -89,7 +85,8 @@ describe("SearchService", () => {
     expect(second.next_cursor).not.toBe(first.next_cursor);
   });
 
-  test.each(["2", "", "v2:not-json"])("repo_search rejects invalid cursor %j", async (cursor) => {
+  const legacy = Buffer.from(JSON.stringify({ matchedCount: 2, pending: { path: "src/app.ts", line: 1 } })).toString("base64url");
+  test.each(["2", "", "v2:not-json", `v2:${legacy}`])("repo_search rejects invalid cursor %j", async (cursor) => {
     const fixture = await createRepoFixture();
     const registry = await RootRegistry.fromConfig({
       repos: [{ repo_id: "fixture", display_name: "Fixture", root: fixture.root }]
@@ -105,7 +102,7 @@ describe("SearchService", () => {
 
   test("repo_search resumes an empty directory page and paginates later matches without rescanning earlier files", async ({ onTestFinished }) => {
     const root = await mkdtemp(join(tmpdir(), "repo-search-pagination-"));
-    const classify = vi.spyOn(fileClassifier, "classifyFile");
+    const classify = vi.spyOn(fileClassifier, "classifyPrefix");
     const tree = RepoTreeService.prototype.tree;
     const paginate = vi.spyOn(RepoTreeService.prototype, "tree").mockImplementation(function (this: RepoTreeService, options) {
       return tree.call(this, { ...options, page_size: 3 });

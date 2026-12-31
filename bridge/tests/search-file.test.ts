@@ -9,7 +9,8 @@ import { SearchService } from "../src/services/search-service.js";
 import { createTempDirectory, removeRepoFixture } from "./fixtures/repo-fixture.js";
 
 const file_path = "events.log";
-const jsonl = { file_path, format: "jsonl" as const, select: ["id"] };
+const fileOptions = { file_path, mode: "literal" as const };
+const jsonl = { ...fileOptions, format: "jsonl" as const, select: ["id"] };
 let root: string;
 let path: string;
 let search: SearchService;
@@ -42,7 +43,7 @@ describe("streaming repo_search", () => {
 
   test("pages by serialized UTF-8 bytes and retains a late match in a long line without splitting characters", async () => {
     await writeFile(path, '雪"\\\t'.repeat(50_000) + "needle\nneedle 2\nneedle 3\n");
-    const query = { file_path, query: "Needle", max_bytes: 180 };
+    const query = { ...fileOptions, query: "Needle", max_bytes: 180 };
     const pages = [];
     let cursor: string | undefined;
     do {
@@ -66,7 +67,7 @@ describe("streaming repo_search", () => {
     await handle.close();
     const read = vi.spyOn(prototype, "read");
     onTestFinished(() => read.mockRestore());
-    const query = { file_path, query: "hit", max_results: 1, end_line: 40_002 };
+    const query = { ...fileOptions, query: "hit", max_results: 1, end_line: 40_002 };
     const first = await search.search(query);
     expect(first).toMatchObject({ truncated: true, results: [{ line: 40_001 }] });
     read.mockClear();
@@ -132,7 +133,7 @@ describe("streaming repo_search", () => {
   test("rechecks an extended text line, including split UTF-8, without duplicating newline-only appends", async () => {
     const word = Buffer.from("雪");
     await writeFile(path, Buffer.concat([Buffer.from("previous\nmatch "), word.subarray(0, 1)]));
-    const query = { file_path, query: "match 雪", context_lines: 1 };
+    const query = { ...fileOptions, query: "match 雪", context_lines: 1 };
     const first = await search.search(query);
     expect(first.results).toEqual([]);
     await appendFile(path, word.subarray(1));
@@ -146,7 +147,7 @@ describe("streaming repo_search", () => {
 
   test.each(["shrink", "replace", "regrow"])("rejects an old checkpoint after %s with restart diagnostics", async (change) => {
     await writeFile(path, "first\nsecond\n");
-    const { next_cursor } = await search.search({ file_path });
+    const { next_cursor } = await search.search(fileOptions);
     if (change === "replace") await rename(path, path + ".old");
     await writeFile(path, change === "replace" ? "first\nsecond\n" : change === "shrink" ? "" : "new content replacing the prefix\n");
     const registry = await RootRegistry.fromConfig({ repos: [{ repo_id: "repo", display_name: "Repo", root }] });
@@ -159,15 +160,28 @@ describe("streaming repo_search", () => {
   test("protects credentials in text, context and decoded fields, including across cursor and key boundaries", async () => {
     const value = "confidential-value";
     await writeFile(path, ["before", "-----BEGIN PRIVATE KEY-----", value, "-----END PRIVATE KEY-----", "hit", "token=" + value].join("\n"));
-    const first = await search.search({ file_path, max_results: 2 });
-    const second = await search.search({ file_path, max_results: 2, cursor: first.next_cursor });
+    const first = await search.search({ ...fileOptions, max_results: 2 });
+    const second = await search.search({ ...fileOptions, max_results: 2, cursor: first.next_cursor });
     expect(second).toMatchObject({ results: [{ line: 3, text: "[REDACTED_SECRET]" }, { line: 4 }] });
-    const context = await search.search({ file_path, query: "hit", context_lines: 3 });
+    const context = await search.search({ ...fileOptions, query: "hit", context_lines: 3 });
     expect(JSON.stringify([first, second, context])).not.toContain(value);
     await writeFile(path, '{"tok\\u0065n":"' + value + '","nested":{"password":"' + value + '"},"id":1}\n');
     const fields = await search.search({ ...jsonl, select: ["token", "nested.password"] });
     expect(fields).toMatchObject({ results: [{ fields: { token: "[REDACTED_SECRET]", "nested.password": "[REDACTED_SECRET]" } }] });
     expect((await search.search({ ...jsonl, filters: [{ field: "token", op: "eq", value }] })).returned_count).toBe(0);
+  });
+
+  test("rebuilds redaction state when a v3 seek point cannot be authenticated", async () => {
+    await writeFile(path, "-----BEGIN PRIVATE KEY-----\nconfidential-value\n-----END PRIVATE KEY-----\n");
+    const options = { ...fileOptions, max_results: 1 };
+    const { next_cursor } = await search.search(options);
+    const [version, body, mac] = next_cursor!.split(":");
+    const checkpoint = JSON.parse(Buffer.from(body, "base64url").toString());
+    checkpoint.pending.position.point.insideKey = false;
+    const cursor = [version, Buffer.from(JSON.stringify(checkpoint)).toString("base64url"), mac].join(":");
+    expect(await search.search({ ...options, cursor })).toMatchObject({
+      results: [{ line: 2, text: "[REDACTED_SECRET]" }]
+    });
   });
 
   test("honors repository and whole-template policy even outside the selected lines", async () => {
@@ -177,34 +191,41 @@ describe("streaming repo_search", () => {
       await writeFile(join(root, file), file.endsWith(".bin") ? "ok\0" : "public\ntoken=confidential-value\n");
     }
     for (const [file, code] of [
-      ["../a", "VALIDATION_ERROR"], [".env", "SECRET_CANDIDATE_BLOCKED"], [".env.example", "SECRET_CANDIDATE_BLOCKED"],
+      [".env", "SECRET_CANDIDATE_BLOCKED"], [".env.example", "SECRET_CANDIDATE_BLOCKED"],
       ["vendor/data", "UNSUPPORTED_FILE_TYPE"], ["dist/data", "DEFAULT_EXCLUDE_BLOCKED"], ["binary.bin", "BINARY_FILE_REJECTED"]
     ]) {
-      await expect(search.search({ file_path: file, end_line: 1 })).rejects.toMatchObject({ code });
+      await expect(search.search({ file_path: file, mode: "literal", end_line: 1 })).rejects.toMatchObject({ code });
     }
   });
 
   test("uses the same projection for a bounded JSON document and line-oriented CSV, never auto-parses text", async () => {
     await writeFile(path, '{\n "calls": [{"id":"A"}]\n}');
-    expect(await search.search({ file_path, format: "json", select: ["calls.0.id"] })).toMatchObject({
+    expect(await search.search({ ...fileOptions, format: "json", select: ["calls.0.id"] })).toMatchObject({
       results: [{ fields: { "calls.0.id": "A" } }]
     });
     await writeFile(path, 'id,operation,token\r\n1,"say ""hi"", now",sensitive\r\n2,ignored,another\r\n');
-    const csv = { file_path, format: "csv" as const, select: ["id", "operation", "token"] };
+    const csv = { ...fileOptions, format: "csv" as const, select: ["id", "operation", "token"] };
     expect(await search.search({ ...csv, filters: [{ field: "operation", op: "contains", value: "now" }] })).toMatchObject({
       results: [{ line: 2, fields: { id: "1", operation: 'say "hi", now', token: "[REDACTED_SECRET]" } }]
     });
     await writeFile(path, 'id,operation\n1,"missing quote\n');
     await expect(search.search(csv)).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
-    expect((await search.search({ file_path, query: "quote" })).returned_count).toBe(1);
+    expect((await search.search({ ...fileOptions, query: "quote" })).returned_count).toBe(1);
   });
 
-  test("fails explicitly on oversized records and rejects invalid queries or unreadable targets", async () => {
+  test("repo_search rejects unsafe paths and incompatible structured inputs at the handler boundary", async () => {
+    const registry = await RootRegistry.fromConfig({ repos: [{ repo_id: "repo", display_name: "Repo", root }] });
+    for (const input of [{ file_path: "../a" }, { ...jsonl, query: "x" }]) {
+      const response = await invokeTool("repo_search", { repo_id: "repo", ...input }, { registry });
+      expect(response).toMatchObject({ isError: true, structuredContent: { error: { code: "VALIDATION_ERROR" } } });
+    }
+  });
+
+  test("fails explicitly on oversized records and rejects invalid regex or unreadable targets", async () => {
     await writeFile(path, "x".repeat(4 * 1024 * 1024 + 1));
-    await expect(search.search({ file_path })).rejects.toMatchObject({ code: "SIZE_LIMIT_EXCEEDED" });
-    await expect(search.search({ query: "x" })).resolves.toMatchObject({ warnings: [expect.stringContaining("oversized")] });
-    await expect(search.search({ ...jsonl, query: "x" })).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await expect(search.search(fileOptions)).rejects.toMatchObject({ code: "SIZE_LIMIT_EXCEEDED" });
+    await expect(search.search({ query: "x", mode: "literal" })).resolves.toMatchObject({ warnings: [expect.stringContaining("oversized")] });
     await expect(search.search({ file_path, mode: "regex", query: "x(?=y)" })).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
-    await expect(search.search({ file_path: "missing" })).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(search.search({ file_path: "missing", mode: "literal" })).rejects.toMatchObject({ code: "ENOENT" });
   });
 });

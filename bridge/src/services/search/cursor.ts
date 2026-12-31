@@ -16,7 +16,7 @@ const PositionSchema = z.object({
 const CursorSchema = z.object({
   query: z.string(),
   treeCursor: z.string().optional(),
-  pending: z.object({ path: z.string(), position: PositionSchema, stamp: StampSchema.optional() }).optional(),
+  pending: z.object({ path: z.string(), position: PositionSchema, stamp: StampSchema }).optional(),
   matchedCount: nonnegative
 });
 export type Point = z.infer<typeof PointSchema>;
@@ -38,26 +38,18 @@ export function encodeCursor(cursor: SearchCursor) {
 
 export function parseCursor(options: SearchOptions): SearchCursor {
   const { cursor, query, mode, file_path, format, filters, select, start_line, end_line, context_lines, include_globs, exclude_globs } = options;
-  const fingerprint = sha256(JSON.stringify([query, mode ?? "literal", file_path, format ?? "text", filters, select,
+  const fingerprint = sha256(JSON.stringify([query, mode, file_path, format ?? "text", filters, select,
     start_line, end_line, context_lines ?? 0, include_globs, exclude_globs]));
   if (cursor === undefined) return { matchedCount: 0, query: fingerprint };
   try {
-    const [version, body, mac, extra] = cursor.split(":");
-    const decoded = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
-    if (version === "v2" && !file_path) {
-      const legacy = z.object({
-        treeCursor: z.string().optional(), matchedCount: nonnegative,
-        pending: z.object({ path: z.string(), line: nonnegative }).optional()
-      }).parse(decoded);
-      return {
-        query: fingerprint, treeCursor: legacy.treeCursor, matchedCount: legacy.matchedCount,
-        pending: legacy.pending && { path: legacy.pending.path, position: { line: legacy.pending.line + 1, point: beginning } }
-      };
-    }
-    const parsed = CursorSchema.parse(decoded);
-    if (version === "v3" && mac && !extra && parsed.query === fingerprint && (!file_path || parsed.pending?.path === file_path)) {
-      if (parsed.pending && sign(body) !== mac) parsed.pending.position.point = beginning;
-      return parsed;
+    const match = /^v3:([\w-]+):([\w-]{43})$/.exec(cursor);
+    if (match) {
+      const [, body, mac] = match;
+      const parsed = CursorSchema.parse(JSON.parse(Buffer.from(body, "base64url").toString("utf8")));
+      if (parsed.query === fingerprint && (!file_path || parsed.pending?.path === file_path)) {
+        if (parsed.pending && sign(body) !== mac) parsed.pending.position.point = beginning;
+        return parsed;
+      }
     }
   } catch {
     // Do not echo malformed input.

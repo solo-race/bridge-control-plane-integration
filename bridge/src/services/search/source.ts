@@ -6,7 +6,7 @@ import { RepoReaderError } from "../../runtime/errors.js";
 import { isNotFoundError } from "../../runtime/fs-helpers.js";
 import { sha256 } from "../../runtime/sha256.js";
 import { readAt } from "../bounded-read.js";
-import { classifyFile } from "../file-classifier.js";
+import { classifyPrefix, FILE_PREFIX_BYTES } from "../file-classifier.js";
 import { isPublicEnvTemplatePath } from "../ignore-engine.js";
 import { checkParents, type PathSandbox } from "../path-sandbox.js";
 import { resolveReviewableFile } from "../reviewable-file.js";
@@ -36,23 +36,46 @@ function modified(stat: BigIntStats) {
 class SearchSource {
   readonly size: number;
   extendedLastLine = false;
+  private head?: Buffer;
+  private checkpoint?: Stamp;
+  private tail?: { end: number; bytes: Buffer };
+
   constructor(private readonly file: FileHandle, private readonly stat: BigIntStats, private readonly signal?: AbortSignal) {
     this.size = Number(stat.size);
   }
 
   async read(offset: number, length: number) {
+    this.signal?.throwIfAborted();
+    if (this.head && offset + length <= this.head.length) return this.head.subarray(offset, offset + length);
     const bytes = Buffer.allocUnsafe(length);
-    if (await readAt(this.file, bytes, offset, this.signal) !== length) throw changed();
+    const used = this.head && offset < this.head.length ? this.head.copy(bytes, 0, offset) : 0;
+    if (await readAt(this.file, bytes.subarray(used), offset + used, this.signal) !== length - used) throw changed();
+    // A scan or small append can supply the new anchor in two adjacent reads.
+    const end = offset + length;
+    const tailStart = this.size - FILE_PREFIX_BYTES;
+    if (end > tailStart) {
+      const part = bytes.subarray(Math.max(0, tailStart - offset));
+      this.tail = { end, bytes: this.tail?.end === offset ? Buffer.concat([this.tail.bytes, part]) : part };
+    }
     return bytes;
+  }
+
+  async prefix() {
+    return this.head ??= await this.read(0, Math.min(this.size, FILE_PREFIX_BYTES));
   }
 
   // Detect rotation, shrinkage and common copy-truncate/regrow cases without
   // rereading a growing log's entire prefix for each page. Not a file checksum.
   async stamp(size = this.size): Promise<Stamp> {
-    const first = Math.min(size, 4096);
-    const last = Math.min(size - first, 4096);
-    const anchor = sha256(Buffer.concat([await this.read(0, first), await this.read(size - last, last)]));
-    return { id: identity(this.stat), modified: modified(this.stat), size, anchor };
+    if (this.checkpoint?.size === size) return this.checkpoint;
+    const first = (await this.prefix()).subarray(0, size);
+    const last = Math.min(size - first.length, FILE_PREFIX_BYTES);
+    const tail = this.tail?.end === size && this.tail.bytes.length >= last
+      ? this.tail.bytes.subarray(this.tail.bytes.length - last)
+      : await this.read(size - last, last);
+    const anchor = sha256(Buffer.concat([first, tail]));
+    this.checkpoint = { id: identity(this.stat), modified: modified(this.stat), size, anchor };
+    return this.checkpoint;
   }
 
   async resume(old: Stamp, position: Position) {
@@ -127,8 +150,8 @@ export async function searchFile(
         throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", "Search requires a regular file without links.");
       }
       const source = new SearchSource(file, before, signal);
-      if (pending?.stamp) await source.resume(pending.stamp, pending.position);
-      if ((await classifyFile(path, absolutePath)).is_binary) {
+      if (pending) await source.resume(pending.stamp, pending.position);
+      if (classifyPrefix(path, await source.prefix()).is_binary) {
         if (targeted) throw new RepoReaderError("BINARY_FILE_REJECTED", `Binary file blocked: ${path}`);
         return;
       }

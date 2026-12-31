@@ -72,12 +72,24 @@ export class SearchPage {
     if (source.extendedLastLine) this.warnings.add("The last line was extended; rechecked it for matches.");
     const document = format === "json";
     if (document && !source.size) throw new RepoReaderError("VALIDATION_ERROR", "Expected a JSON document.");
-    const header = format === "csv" ? (await source.rows().next()).value?.text : undefined;
-    const project = format && format !== "text" ? structuredQuery(this.options, header) : undefined;
-    const before: Row[] = [];
-    const window: Row[] = [];
     let point = resume?.point ?? beginning;
     let tailContext: Position["point"] | undefined;
+    const rows = source.rows(point, document);
+    let header: Row | undefined;
+    if (format === "csv") {
+      // Keep the buffered remainder of the first block. Only a cursor
+      // seeking into the data needs a separate iterator for the header.
+      const fromStart = point.offset === 0 ? rows : source.rows();
+      header = (await fromStart.next()).value;
+      if (header && point.offset === 0) {
+        point = header.next;
+        if (!header.terminated) tailContext = header.start;
+      }
+    }
+    const project = format && format !== "text" ? structuredQuery(this.options, header?.text) : undefined;
+    if (point.line > end_line) return;
+    const before: Row[] = [];
+    const window: Row[] = [];
 
     // A bounded lookahead supplies after-context. A cursor records only the
     // oldest before-context position, never any part of the matching text.
@@ -86,7 +98,7 @@ export class SearchPage {
       const { line } = row.start;
       const retry = { line, point: before[0]?.start ?? row.start };
       if (!row.terminated) tailContext = retry.point;
-      if (line >= target && !(format === "csv" && line === 1)) {
+      if (line >= target) {
         if (project) {
           if (row.masked) {
             this.warnings.add("Private key records omitted.");
@@ -116,7 +128,7 @@ export class SearchPage {
       return;
     };
 
-    for await (const row of source.rows(point, document)) {
+    for await (const row of rows) {
       if (!row.terminated) tailContext = row.start;
       point = row.next;
       if (row.start.line >= start_line && row.start.line >= target - context_lines) {

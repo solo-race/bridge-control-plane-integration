@@ -1,6 +1,6 @@
-import { SearchInputSchema, type SearchOptions } from "../contracts/search.contract.js";
+import type { SearchOptions } from "../contracts/search.contract.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
-import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
+import { RepoReaderError } from "../runtime/errors.js";
 import { isExcludedByGlob, isIncludedByGlob } from "./glob-service.js";
 import type { PathSandbox } from "./path-sandbox.js";
 import { encodeTreeCursor, RepoTreeService } from "./repo-tree-service.js";
@@ -11,10 +11,7 @@ import { searchFile, SearchRecordLimitError } from "./search/source.js";
 export class SearchService {
   constructor(private readonly sandbox: PathSandbox, private readonly limit: number = DEFAULT_LIMITS.max_bytes_per_file) {}
 
-  async search(input: SearchOptions, signal?: AbortSignal) {
-    const parsed = SearchInputSchema.safeParse({ repo_id: "search", ...input });
-    if (!parsed.success) throw toRepoReaderError(parsed.error);
-    const options = parsed.data;
+  async search(options: SearchOptions, signal?: AbortSignal) {
     const cursor = parseCursor(options);
     const page = new SearchPage(options, this.limit);
     const scan = (path: string) => {

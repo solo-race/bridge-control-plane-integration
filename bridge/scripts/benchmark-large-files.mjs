@@ -166,7 +166,7 @@ async function measure() {
     const ids = [];
     let cursor;
     for (;;) {
-      const page = capture(await new SearchService(new PathSandbox(root)).search({ ...options, max_results: 4, cursor }));
+      const page = capture(await new SearchService(new PathSandbox(root)).search({ ...options, mode: "literal", max_results: 4, cursor }));
       for (const result of page.results) {
         ids.push(baseline ? JSON.parse(result.text).payload.call_id : result.fields["payload.call_id"]);
       }
