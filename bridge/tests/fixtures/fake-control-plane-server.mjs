@@ -97,7 +97,7 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
           nextRecommendedAction: "inspect_health"
         });
       }
-      if (scenario === "broken-health") {
+      if (scenario === "broken-health" || scenario === "broken-health-no-worker") {
         return toolSuccess({
           ...validHealth(),
           overallStatus: "broken",
@@ -120,7 +120,7 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
       if (args.project_id !== args.cwd || args.workflow_kind !== "write" || args.live_probe !== false) {
         return toolError("INVALID_ARGUMENT", "Preflight translation was invalid.");
       }
-      if (piProject || scenario === "preflight-not-ready" || scenario === "degraded-preflight-not-ready") {
+      if (piProject || scenario === "preflight-not-ready" || scenario === "preflight-no-worker" || scenario === "degraded-preflight-not-ready") {
         return { ...toolSuccess({
           ok: false,
           status: "failed",
@@ -170,7 +170,8 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
       });
       if (scenario === "worker-timeout") return new Promise(() => {});
       const unavailable = scenario.startsWith("worker-deny-") ? scenario.slice("worker-deny-".length)
-        : scenario === "worker-starting" && countCalls(name) === 1 ? "no_live_worker" : null;
+        : ["broken-health-no-worker", "preflight-no-worker"].includes(scenario) || (scenario === "worker-starting" && countCalls(name) === 1)
+          ? "no_live_worker" : null;
       return toolSuccess({
         ok: true, admission: { ready: !unavailable, reason: unavailable ?? "compatible_worker_available" }
       });

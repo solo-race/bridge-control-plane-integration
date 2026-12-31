@@ -285,9 +285,8 @@ export async function reconcileOwnedSubmission(
 
   const adapter = consumer.createAdapterFor(selected, controlPlane);
   try {
-    await connectHealthyAdapter(adapter);
-
     if (state.operation_id !== null) {
+      await connectHealthyAdapter(adapter);
       let expectedProjectId = state.project_id;
       if (expectedProjectId === null) {
         // Pi bindings always carry a project ID (enforced by the state schema),
@@ -325,6 +324,7 @@ export async function reconcileOwnedSubmission(
 
     let projectId: string | undefined;
     try {
+      await connectHealthyAdapter(adapter);
       // Replays use the original target (explicit ID or cwd), not new configuration.
       if (pi) {
         if (!state.pi_cwd_submission) {
@@ -334,6 +334,14 @@ export async function reconcileOwnedSubmission(
         projectId = (await readReadyPreflight(adapter)).projectId;
       }
     } catch (error) {
+      // A missing executable or account can fail these checks even when
+      // the worker registry is readable. Diagnose missing workers only on
+      // first contact; readiness never overrides health or preflight.
+      if (!mayHaveSubmitted && isControlPlaneError(error)
+        && (error.diagnostics.category === "health" || error.diagnostics.category === "preflight")) {
+        const stopped = await admitNewSubmission(consumer, selected, status, adapter);
+        if (stopped) return stopped;
+      }
       // A prior submission checkpoint may hide a live operation. Preflight
       // alone cannot rule it out, so only close a first-contact rejection.
       if (

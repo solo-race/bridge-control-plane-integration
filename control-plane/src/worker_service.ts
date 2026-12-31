@@ -303,7 +303,11 @@ export function annotate_worker_compatibility(entry: Payload, workers: Payload[]
     entry.workerCompatibility.submitterConfigFingerprint = submitter;
     entry.workerCompatibility.liveWorkerConfigFingerprints = [...new Set(fingerprints)].sort().slice(0, 100);
   }
-  if (submitter && !compatibleWorkerAvailable && entry.queueStatus === "queued" && entry.queuedReason === "waiting_for_worker") {
+  // Slot and backpressure hints describe the last scheduling pass. If its
+  // worker disappears, project current availability without rewriting the
+  // scheduler's decision or hiding independent resource lock conflicts.
+  const capacity = queued_reason_action(entry.queuedReason) === "wait_for_worker_slot" || entry.queuedReason === "app_server_backpressure";
+  if (submitter && !compatibleWorkerAvailable && entry.queueStatus === "queued" && capacity) {
     entry.queuedReason = reason;
   }
 }

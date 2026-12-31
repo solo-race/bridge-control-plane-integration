@@ -580,10 +580,52 @@ describe("DelegationConsumer submitClaimed", () => {
       diagnostics: { category: "health" }
     });
 
-    expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual(["codex_health_summary"]);
+    expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
+      "codex_health_summary", "codex_get_worker_status"
+    ]);
     expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", revision: 1 });
     expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual(["claimed"]);
   });
+
+  test.each(["broken-health-no-worker", "preflight-no-worker"])("%s rejects only unsubmitted work within the admission budget", async scenario => {
+    const fixture = await createFixture(scenario);
+    const runId = "2026-08-28T130006Z-no-binary";
+    await writeQueuedV3Run(fixture.root, runId, { max_runtime_ms: 1_000 });
+    const consumer = createConsumer(fixture);
+    const input = { repoId: "fixture", runId };
+    await consumer.claim(input);
+    await expect(consumer.submitClaimed(input)).resolves.toMatchObject({
+      submissionStopReason: "terminal", admissionFailure: "CODEX_WORKER_UNAVAILABLE", status: { status: "failed" }
+    });
+    expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
+      "codex_health_summary", ...(scenario === "preflight-no-worker" ? ["codex_preflight_project_run"] : []), "codex_get_worker_status"
+    ]);
+    expect(await new ControlPlaneStateStore(fixture.root).read("fixture", runId))
+      .toMatchObject({ project_id: null, operation_id: null });
+    expect(await new DelegationAttemptStore(fixture.root).read("fixture", runId)).toBeUndefined();
+    expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure).toMatchObject({
+      tool: "codex_get_worker_status", category: "worker_admission", worker_reason: "no_live_worker", retry_count: 0
+    });
+  });
+
+  test.each([{ project_id: "canonical-project" }, { operation_id: "legacy-bound-operation" }])(
+    "broken health with no worker cannot reject a potentially live checkpoint (%j)", async checkpoint => {
+      const fixture = await createFixture("broken-health-no-worker");
+      const runId = "2026-08-28T130006Z-no-binary-recovery";
+      const consumer = await claimRun(fixture, runId);
+      const state = await new ControlPlaneStateStore(fixture.root).create({
+        repo_id: "fixture", run_id: runId, provider: "codex_app_server", ...checkpoint
+      });
+      await expect(consumer.reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
+        code: "RUNNER_CONTROL_PLANE_CALL_FAILED", diagnostics: { category: "health" }
+      });
+      expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual(["codex_health_summary"]);
+      expect(await new ControlPlaneStateStore(fixture.root).read("fixture", runId)).toEqual({
+        ...state, observation: { communicationFailureAt: expect.any(String) }, observation_revision: 1, updated_at: expect.any(String)
+      });
+      expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", completed_at: null });
+    }
+  );
 
   test("C6c allows degraded health but preserves the preflight readiness gate", async () => {
     const fixture = await createFixture("degraded-preflight-not-ready");
@@ -597,7 +639,8 @@ describe("DelegationConsumer submitClaimed", () => {
 
     expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
       "codex_health_summary",
-      "codex_preflight_project_run"
+      "codex_preflight_project_run",
+      "codex_get_worker_status"
     ]);
     expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", revision: 1 });
     expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual(["claimed"]);
@@ -652,7 +695,8 @@ describe("DelegationConsumer submitClaimed", () => {
 
     expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
       "codex_health_summary",
-      "codex_preflight_project_run"
+      "codex_preflight_project_run",
+      "codex_get_worker_status"
     ]);
     expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", revision: 1 });
     expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual(["claimed"]);
