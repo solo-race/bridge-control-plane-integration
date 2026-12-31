@@ -216,11 +216,18 @@ export class ThreadLifecycleService {
     }
     if (toolName === "codex_interrupt_turn") {
       const bound = this.ctx.config.bound_projects !== null;
+      // SQL checks older commands by their stored aliases. Use precisely the
+      // resolver's IDs: a blank turn must not hide a later operation receipt.
+      args = { ...args };
+      for (const field of ["operation_id", "thread_id", "turn_id", "workflow_id"]) {
+        args[field] = optional_string(args[field]) ?? undefined;
+      }
       // Preserve the missing-target diagnostic, without binding an absent ID.
-      const direct = optional_string(args.turn_id);
+      const direct = args.turn_id;
       if (!bound && direct && args.thread_id && !args.operation_id && !args.workflow_id
-          && !this.ctx.storage.get_tracked_turn(direct)) return request;
+          && !this.ctx.storage.get_tracked_turn(direct)) return { toolName, arguments: args };
       const { turn, operation } = this.resolve_interrupt_target(args);
+      if (operation) args.operation_id = operation.operation_id;
       const binding = command_binding(operation, turn);
       if (!turn) return { toolName, binding, arguments: bound ? { ...args, project_id: operation.project_id, cwd: operation.cwd } : args };
       return { toolName, binding, arguments: { ...args, thread_id: turn.thread_id, turn_id: turn.turn_id,

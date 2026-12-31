@@ -807,7 +807,11 @@ it("limits live command RPCs even when many different turns are eligible", async
   expect(storage.list_worker_commands({ status: "unknown" })).toHaveLength(4);
 });
 
-it("preserves FIFO across scan pages and operation-to-turn aliases, then discards a terminal turn's answer", async () => {
+it.each([
+  { operation_id: "first" },
+  { operation_id: " \tfirst\n" },
+  { operation_id: "first", turn_id: "" },
+])("preserves FIFO across scan pages and operation-to-turn aliases for %j, then discards a terminal turn's answer", async args => {
   const { client, worker, storage, add, project, project_id } = setup();
   const app = await worker.service.app();
   const generation = app.process_generation;
@@ -817,7 +821,7 @@ it("preserves FIFO across scan pages and operation-to-turn aliases, then discard
     status: "running", started_at: now_iso(), updated_at: now_iso(),
   });
   add("first");
-  const first = await client.call("codex_interrupt_turn", { operation_id: "first" });
+  const first = await client.call("codex_interrupt_turn", args);
   storage.update_operation("first", { lease_owner: worker.worker_id });
   register("foreign", generation + 1);
   for (let i = 0; i < 63; i++) await client.call("codex_interrupt_turn", { ...ids, turn_id: "foreign" });
