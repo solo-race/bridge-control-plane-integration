@@ -429,6 +429,27 @@ it("does not lose the timeout response when unrelated receipts queue on both sid
   expect(client.interactions.list_interactions()[0].status).toBe("auto_declined");
 }, 10_000);
 
+it("still declines the live approval after an unrelated receipt exhausts its write budget", async () => {
+  config.approval_response_timeout_seconds = 1;
+  const { turn } = await start_turn("approve");
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const writes = vi.spyOn(client.process!.stdin, "write");
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    await client.request("clear question", { requestId: "other" }, 4);
+    expect(client.has_pending_receipts).toBe(true);
+    // The reply itself creates new receipts while this writer is still
+    // holding the lock. Observe the handoff, not a briefly empty queue.
+    await vi.waitFor(() => expect(writes).toHaveBeenCalledWith(expect.stringContaining('"decision":"decline"'),
+      expect.any(Function)), { timeout: 8000 });
+  } finally { writer.close(); }
+  await vi.waitFor(() => expect(storage.get_tracked_turn(turn.id)?.final_message).toBe("decline"), { timeout: 3000 });
+  expect(client.interactions.list_interactions()[0].status).toBe("auto_declined");
+  expect(writes.mock.calls.filter(([frame]) => String(frame).includes('"decision":"decline"'))).toHaveLength(1);
+  expect(storage.count_tracked_turn_messages(turn.id, "thread")).toBe(1);
+}, 15_000);
+
 it("rejects a busy restart, force-orphans live interactions and ignores stale-generation replies", async () => {
   const { turn } = await start_turn("ask");
   await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));

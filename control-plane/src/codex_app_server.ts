@@ -344,21 +344,21 @@ export class CodexAppServerClient {
 
   // Persist only non-repeatable evidence in wire order. Backpressure the
   // stream during contention instead of accumulating an unbounded backlog.
-  private async save_received(label: string, save: () => void, on_loss?: () => void): Promise<void> {
+  private save_received(label: string, save: () => void, on_loss?: () => void): Promise<void> {
     const child = this.process;
     if (++this.pending_receipts === RECEIPT_HIGH_WATER) child?.stdout.pause();
-    try {
-      this.receipt_tail = this.storage.persist_receipt(() => {
-        if (child === this.process) save();
-      });
-      await this.receipt_tail;
-    } catch (error) {
+    // Waiters need the result of the target-specific loss handling. A lost
+    // receipt on another turn must not cancel their own timeout response.
+    this.receipt_tail = this.storage.persist_receipt(() => {
+      if (child === this.process) save();
+    }).catch(error => {
       this.last_error = label + " failed: " + message(error);
       if (child === this.process) on_loss?.();
-    } finally {
+    }).finally(() => {
       if (--this.pending_receipts === RECEIPT_HIGH_WATER - 1) child?.stdout.resume();
       if (!this.pending_receipts) this.receipt_tail = undefined;
-    }
+    });
+    return this.receipt_tail;
   }
 
   private audit(direction: string, payload: Payload, received_at: string): void {
