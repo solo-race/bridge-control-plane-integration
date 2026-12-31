@@ -13,7 +13,7 @@ import { ServerConfig } from "./config.js";
 import { config_fingerprint } from "./diagnostic_payloads.js";
 import { DiagnosticService } from "./diagnostic_service.js";
 import { redact_payload } from "./diagnostics.js";
-import { CodexMcpError, invalid_argument, send_failed } from "./errors.js";
+import { CodexMcpError, invalid_argument, send_failed, state_busy } from "./errors.js";
 import { get_logger } from "./logging_utils.js";
 import { OperationService } from "./operation_service.js";
 import { PiRpcRunner } from "./pi_rpc.js";
@@ -21,6 +21,7 @@ import { ReviewService } from "./review_service.js";
 import { RuntimeService } from "./runtime_service.js";
 import { normalize_public_status_payload } from "./status_assembler.js";
 import { McpStorage } from "./storage.js";
+import { is_sqlite_busy, sqlite_busy_details } from "./storage_database.js";
 import { ThreadLifecycleService } from "./thread_lifecycle_service.js";
 import { ThreadResolver } from "./thread_resolver.js";
 import {
@@ -72,9 +73,15 @@ export class ToolService {
       && process.env.CODEX_MCP_ALLOW_CROSS_CONFIG_RECOVERY === "1";
     this.storage = new McpStorage(config.state_db_path);
     this.storage.connect();
-    this.startup_recovery = this.can_execute_operations()
-      ? this.storage.recover_startup_operations({ now: now_iso() })
-      : { skipped: true, executionMode: config.execution_mode, reason: "This MCP process is not allowed to execute durable operations." };
+    try {
+      this.startup_recovery = this.can_execute_operations()
+        ? this.storage.recover_startup_operations({ now: now_iso() })
+        : { skipped: true, executionMode: config.execution_mode, reason: "This MCP process is not allowed to execute durable operations." };
+    } catch (error) {
+      // A failed startup cannot dispatch until recovery has run successfully.
+      this.storage.close();
+      throw error;
+    }
     this.catalog = new ProjectChatCatalog(config, this.storage);
     this.thread_resolver = new ThreadResolver({ catalog: this.catalog, storage: this.storage });
     this.pi_runner = config.pi_binary_path
@@ -178,6 +185,13 @@ export class ToolService {
 
   attach_error_guidance(payload: Payload, { tool_name }: { tool_name: string }): Payload {
     if (!isObject(payload.error)) return payload;
+    // The retry-same-id guidance is not valid for a control command or a
+    // non-SQLite state conflict. Don't query a locked DB to build the error.
+    if (payload.error.code === "CODEX_STATE_BUSY") {
+      const details = payload.error.details;
+      if (details?.category !== "sqlite_busy" || !details.client_request_id) return payload;
+      return this.with_guidance(payload, build_guidance_for_error(payload.error, { tool_name }));
+    }
     return this.with_guidance(payload, build_guidance_for_error(payload.error, {
       tool_name, attempt_lookup: key => this.storage.get_agent_guidance_attempt(key),
     }));
@@ -277,9 +291,13 @@ export class ToolService {
       }
       return this.finalize_public_result(name, result);
     } catch (error) {
-      const failure = error instanceof CodexMcpError
-        ? error : send_failed(error instanceof Error ? error.message : String(error));
-      log.warning("call failed name=%s code=%s retryable=%s", name, failure.code, failure.retryable);
+      const failure = error instanceof CodexMcpError ? error
+        : is_sqlite_busy(error) ? state_busy("MCP state DB is busy.", sqlite_busy_details(error))
+          : send_failed(error instanceof Error ? error.message : String(error));
+      // Storage already logs contended waits, with rate limiting.
+      if (failure.details.category !== "sqlite_busy") {
+        log.warning("call failed name=%s code=%s retryable=%s", name, failure.code, failure.retryable);
+      }
       return this.finalize_public_result(name, this.attach_error_guidance(failure.to_dict(), { tool_name: name }));
     }
   }

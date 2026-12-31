@@ -707,10 +707,30 @@ ON codex_status_snapshots(snapshot_type, created_at);
 DROP INDEX IF EXISTS idx_codex_status_snapshots_type;
 `;
 
+// Derive the expected objects from the DDL so adding an index or table to
+// either phase invalidates the fast path, even for a partially migrated DB.
+const requiredObjects = Array.from((SCHEMA + afterMigration).matchAll(
+  /CREATE (?:VIRTUAL )?(?:TABLE|INDEX) IF NOT EXISTS (\w+)/g), match => match[1]);
+
+function columns_of(db: DatabaseSync, table: string) {
+  return new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name));
+}
+
+export function schema_is_current(db: DatabaseSync): boolean {
+  const names = new Set(db.prepare("SELECT name FROM sqlite_schema").all().map(row => row.name));
+  if (names.has("idx_codex_status_snapshots_type") || requiredObjects.some(name => !names.has(name))) return false;
+  for (const [table, fields] of Object.entries(additions)) {
+    const columns = columns_of(db, table);
+    if (Object.keys(fields).some(field => !columns.has(field))) return false;
+  }
+  return !db.prepare(`SELECT 1 FROM codex_workflows WHERE COALESCE(workflow_kind, '') = ''
+    OR COALESCE(goal_completion_action, '') = '' OR COALESCE(goal_sync_state, '') = '' LIMIT 1`).get();
+}
+
 export function initialize_schema(db: DatabaseSync): void {
   db.exec(SCHEMA);
   for (const [table, additionsForTable] of Object.entries(additions)) {
-    const columns = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name));
+    const columns = columns_of(db, table);
     for (const [name, declaration] of Object.entries(additionsForTable)) {
       if (columns.has(name)) continue;
       db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${declaration}`);

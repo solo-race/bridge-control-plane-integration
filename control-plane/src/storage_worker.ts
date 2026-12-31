@@ -1,6 +1,6 @@
 import { canonical_json, type Payload } from "./common.js";
 import { OPERATION_TERMINAL_STATUSES } from "./statuses.js";
-import { retry, type Limit, type StorageConstructor } from "./storage_database.js";
+import type { Limit, StorageConstructor } from "./storage_database.js";
 
 interface Worker {
   status: string;
@@ -126,12 +126,15 @@ export function withWorkers<T extends StorageConstructor>(Base: T) {
 
     cleanup_resource_locks({ now }: { now: string }): number {
       // A long tool or an unreachable owner can outlive the lock TTL.
-      return Number(this.execute_write_with_retry(`
-        DELETE FROM codex_resource_locks WHERE expires_at <= ? AND NOT EXISTS (
+      const expired = `FROM codex_resource_locks WHERE expires_at <= ? AND NOT EXISTS (
           SELECT 1 FROM codex_operations AS op WHERE op.operation_id = codex_resource_locks.operation_id
           AND op.status IN ('starting_app_server','starting_thread','starting_turn','starting_review',
             'running','first_message_received','waiting_for_user_input','waiting_for_approval')
-        )`, [now]).changes);
+        )`;
+      // Polling an idle queue must not compete with heartbeat writes. Repeat
+      // the entire eligibility check in DELETE in case the owner changed.
+      if (!this.get(`SELECT 1 ${expired} LIMIT 1`, [now])) return 0;
+      return Number(this.execute_write_with_retry(`DELETE ${expired}`, [now]).changes);
     }
 
     list_resource_locks({ operation_id, limit = 200 }: Limit & { operation_id?: string | null } = {}): Payload[] {
@@ -142,7 +145,7 @@ export function withWorkers<T extends StorageConstructor>(Base: T) {
 
     replace_resource_locks_for_operation({ operation_id, locks }: { operation_id: string; locks: Payload[] }): void {
       // A single conflicting resource must leave the whole old lock set intact.
-      retry(() => this.transaction(() => {
+      this.transaction(() => {
         this.run("DELETE FROM codex_resource_locks WHERE operation_id = ?", [operation_id]);
         for (const lock of locks) {
           this.run(`
@@ -152,7 +155,7 @@ export function withWorkers<T extends StorageConstructor>(Base: T) {
               :lock_key, :operation_id, :thread_id, :project_id, :lock_mode, :worker_id, :expires_at, :created_at
             )`, { ...lock, operation_id, lock_mode: lock.lock_mode || "exclusive" });
         }
-      }));
+      });
     }
 
     release_resource_locks_for_operation(operation_id: string): void {
@@ -163,6 +166,8 @@ export function withWorkers<T extends StorageConstructor>(Base: T) {
       operation_id: string, { thread_id, project_id = null }: { thread_id: string | null; project_id?: string | null },
     ): void {
       if (!thread_id) return;
+      if (!this.get(`SELECT 1 FROM codex_resource_locks WHERE operation_id = ?
+        AND (thread_id IS NULL OR (project_id IS NULL AND ? IS NOT NULL)) LIMIT 1`, [operation_id, project_id])) return;
       this.execute_write_with_retry(`
         UPDATE codex_resource_locks
         SET thread_id = COALESCE(thread_id, ?), project_id = COALESCE(project_id, ?)
@@ -171,6 +176,8 @@ export function withWorkers<T extends StorageConstructor>(Base: T) {
 
     ensure_thread_active_lock_for_operation(operation_id: string, lock: ThreadLock): void {
       if (!lock.thread_id) return;
+      const key = `thread:${lock.thread_id}:active-turn`;
+      if (this.get("SELECT 1 FROM codex_resource_locks WHERE lock_key = ?", [key])) return;
       // A status reader may have started before another connection settled
       // the operation. Never recreate that released lock from a stale read.
       this.execute_write_with_retry(`
@@ -179,7 +186,7 @@ export function withWorkers<T extends StorageConstructor>(Base: T) {
         ) SELECT ?, ?, ?, ?, 'exclusive', ?, ?, ?
           WHERE NOT EXISTS (SELECT 1 FROM codex_operations WHERE operation_id = ?
             AND status IN (${[...OPERATION_TERMINAL_STATUSES].map(() => "?")}))`, [
-        `thread:${lock.thread_id}:active-turn`, operation_id, lock.thread_id, lock.project_id,
+        key, operation_id, lock.thread_id, lock.project_id,
         lock.worker_id || "unknown", lock.expires_at, lock.created_at, operation_id, ...OPERATION_TERMINAL_STATUSES,
       ]);
     }

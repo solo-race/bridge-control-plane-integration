@@ -1,5 +1,6 @@
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { now_iso, sha256, type Payload } from "../src/common.js";
 import { ServerConfig } from "../src/config.js";
@@ -124,20 +125,72 @@ it("does not leave a ghost prompt after a failed scheduling write or a retryable
   expect(storage.list_prompt_submissions()).toEqual([]);
   expect(storage.list_operations()).toEqual([]);
   const create = vi.spyOn(storage, "create_operation").mockImplementation(() => { throw new Error("database is locked"); });
-  const delay = vi.spyOn(Atomics, "wait").mockReturnValue("timed-out");
   const request = { ...args, client_request_id: "retained" };
   try {
     expect(await service.call("codex_submit_task", request)).toMatchObject({
-      error: { code: "CODEX_STATE_BUSY", retryable: true, details: { client_request_id: "retained", operationType: "start_chat" } },
+      error: { code: "CODEX_STATE_BUSY", retryable: true, details: {
+        client_request_id: "retained", operationType: "start_chat", category: "sqlite_busy", submissionState: "not_committed",
+      } },
     });
-    expect(create).toHaveBeenCalledTimes(8);
+    expect(create).toHaveBeenCalledOnce();
+    expect(storage.list_operations()).toEqual([]);
     expect(storage.list_prompt_submissions()).toEqual([]);
     expect(storage.list_operation_scheduling()).toEqual([]);
   } finally {
     create.mockRestore();
-    delay.mockRestore();
   }
   expect(submit(request)).toMatchObject({ clientRequestId: "retained", status: "queued", idempotent: false });
+});
+
+it("exhausts a single SQLite wait budget before submission and can submit the same request after release", async () => {
+  const { service, storage, args } = client();
+  const request = { ...args, client_request_id: "locked" };
+  service.catalog.get_project(args.project_id);
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    const start = performance.now();
+    const result = await service.call("codex_submit_task", request);
+    expect(performance.now() - start).toBeLessThan(2000);
+    expect(result.error).toMatchObject({
+      code: "CODEX_STATE_BUSY", retryable: true, details: {
+        category: "sqlite_busy", submissionState: "not_committed", client_request_id: "locked",
+      },
+    });
+    expect(result.error.details.lockWaitMs).toBeGreaterThan(0);
+    expect(result.error.details.retryCount).toBeGreaterThanOrEqual(0);
+    expect(result.error.details.operationId).toBeUndefined();
+    expect(storage.list_operations()).toEqual([]);
+    expect(storage.list_prompt_submissions()).toEqual([]);
+    expect(storage.list_operation_scheduling()).toEqual([]);
+  } finally {
+    writer.close();
+  }
+  const submitted = await service.call("codex_submit_task", request);
+  expect(submitted).toMatchObject({ status: "queued", idempotent: false });
+  expect(await service.call("codex_submit_task", request)).toMatchObject({
+    operationId: submitted.operationId, idempotent: true,
+  });
+  expect(storage.list_operations()).toHaveLength(1);
+});
+
+it("never reports a committed or concurrently inserted request as not_committed on a later Busy", async () => {
+  const { service, storage, args } = client();
+  const request = { ...args, client_request_id: "committed" };
+  const busy = () => { throw new Error("database is locked"); };
+  const expectAmbiguous = async () => {
+    const result = await service.call("codex_submit_task", request);
+    expect(result.error).toMatchObject({ code: "CODEX_STATE_BUSY", retryable: true, details: { category: "sqlite_busy" } });
+    expect(result.error.details.submissionState).toBeUndefined();
+    expect(storage.list_operations()).toHaveLength(1);
+  };
+  vi.spyOn(service.operations, "operation_status_payload").mockImplementationOnce(busy);
+  await expectAmbiguous(); // COMMIT succeeded; only status rendering failed.
+  vi.spyOn(storage, "get_operation_by_client_request_id").mockReturnValueOnce(null);
+  vi.spyOn(service.operations, "ensure_operation_scheduling").mockImplementationOnce(busy);
+  await expectAmbiguous(); // Concurrent request visible only inside the transaction.
+  expect(await service.call("codex_submit_task", { ...request, worker_admission: "existing_only" }))
+    .toMatchObject({ idempotent: true, operationId: storage.list_operations()[0].operation_id });
 });
 
 it("rejects unsupported task, selection, schema, image, steering and fork combinations before any durable write", async () => {

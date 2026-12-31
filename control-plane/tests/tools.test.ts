@@ -1,5 +1,7 @@
+import { DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
 import { now_iso } from "../src/common.js";
+import { state_busy } from "../src/errors.js";
 import { service_fixture } from "./service_fixture.js";
 
 it("does not let unlisted methods or internal markers control the server", async () => {
@@ -31,6 +33,35 @@ it("delegates control actions from client mode without creating an app server", 
   expect(JSON.parse(storage.get_worker_command(command.commandId)!.request_json))
     .toEqual({ toolName: "codex_interrupt_turn", arguments: args });
   expect(service.app_server).toBeNull();
+});
+
+it("maps a blocked command insert to SQLite Busy without implying delivery or confusing business conflicts", async () => {
+  const { service, storage } = service_fixture({ execution_mode: "client" });
+  const args = { thread_id: "thread", turn_id: "turn" };
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    const result = await service.call("codex_interrupt_turn", args);
+    expect(result.error).toMatchObject({
+      code: "CODEX_STATE_BUSY", retryable: true, details: {
+        category: "sqlite_busy", lockWaitMs: expect.any(Number), retryCount: expect.any(Number),
+      },
+    });
+    expect(result.error.details.submissionState).toBeUndefined();
+    expect(result.agentGuidance).toBeUndefined();
+    expect(storage.list_worker_commands()).toEqual([]);
+  } finally {
+    writer.close();
+  }
+  expect(await service.call("codex_interrupt_turn", args)).toMatchObject({ status: "queued" });
+  expect(storage.list_worker_commands()).toHaveLength(1);
+  vi.spyOn(service.operations, "codex_get_operation_status").mockImplementationOnce(() => {
+    throw state_busy("Turn changed during history recovery.");
+  });
+  const changed = await service.call("codex_get_operation_status", { operation_id: "changed" });
+  expect(changed.error).toMatchObject({ code: "CODEX_STATE_BUSY", retryable: true });
+  expect(changed.error.details.category).toBeUndefined();
+  expect(changed.agentGuidance).toBeUndefined();
 });
 
 it("persists repair guards and does not count dry runs", () => {

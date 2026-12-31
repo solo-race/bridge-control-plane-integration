@@ -13,6 +13,7 @@ import { operation_consumes_turn_slot, operation_is_write_turn, operation_thread
 import { configure_logging, get_logger, worker_event } from "./logging_utils.js";
 import { operation_request_from_row } from "./operation_payloads.js";
 import { ACTIVE_QUEUE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES } from "./statuses.js";
+import { is_sqlite_busy, sqlite_busy_details } from "./storage_database.js";
 import { apply_operation_policy, OPERATION_LEASE_TTL_SECONDS } from "./tool_inputs.js";
 import { WORKER_COMMAND_TOOLS } from "./tool_schemas.js";
 import { ToolService } from "./tools.js";
@@ -104,6 +105,9 @@ export class CentralWorker {
   }
 
   private degraded(role: string, error: unknown): void {
+    // Storage already logged the wait. A second write here would spend
+    // another full lock budget on the same tick and delay the heartbeat.
+    if (is_sqlite_busy(error)) return;
     const last_error = message(error);
     worker_event("degraded", { role }, error);
     try { this.heartbeat({ status: "degraded", role, last_error }); }
@@ -124,14 +128,26 @@ export class CentralWorker {
     const running = { role, status: "running", last_error: null };
     let commands: Promise<void> | undefined;
     let heartbeat: NodeJS.Timeout | undefined;
+    const pulse = () => {
+      try { this.heartbeat(running); }
+      catch (error) {
+        if (is_sqlite_busy(error)) return false;
+        if (!heartbeat) throw error;
+        worker_event("heartbeat_failed", { role }, error);
+      }
+      return true;
+    };
     try {
-      this.heartbeat(running);
+      // Register before dispatching any work. Retry on a later tick, never
+      // synchronously, and refresh promptly once another writer releases.
+      while (!pulse()) {
+        await this.wait(1);
+        if (this.shutdown.signal.aborted) return;
+      }
       log.info("central worker started worker_id=%s role=%s", this.worker_id, role);
       worker_event("started");
-      heartbeat = setInterval(() => {
-        try { this.heartbeat(running); }
-        catch (error) { worker_event("heartbeat_failed", { role }, error); }
-      }, 5000);
+      const tick = () => { heartbeat = setTimeout(tick, pulse() ? 5000 : 1000); };
+      heartbeat = setTimeout(tick, 5000);
       // Control commands must progress even if no turn slot is free.
       if (!this.observe) commands = this.command_loop(role);
       while (!this.shutdown.signal.aborted) {
@@ -146,11 +162,11 @@ export class CentralWorker {
         await this.wait(this.interval_seconds);
       }
     } finally {
-      clearInterval(heartbeat);
+      clearTimeout(heartbeat);
       this.stop();
       try {
         await commands;
-        this.heartbeat({ role, status: "stopped", last_error: null });
+        if (heartbeat) this.heartbeat({ role, status: "stopped", last_error: null });
       } finally {
         await this.service.close();
         log.info("central worker stopped worker_id=%s", this.worker_id);
@@ -538,7 +554,7 @@ async function async_main(argv = process.argv.slice(2)): Promise<number> {
     config.execution_mode = values.observe ? "observe" : "worker";
     worker = new CentralWorker(new ToolService(config), { observe: values.observe, interval_seconds: Math.max(0.25, interval) });
   } catch (error) {
-    worker_event("startup_failed", {}, error);
+    worker_event("startup_failed", is_sqlite_busy(error) ? sqlite_busy_details(error) : {}, error);
     return 2;
   }
   const stop = () => worker.stop();

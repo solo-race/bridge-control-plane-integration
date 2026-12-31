@@ -1,8 +1,10 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementResultingChanges, type StatementSync } from "node:sqlite";
+import { setTimeout as sleep } from "node:timers/promises";
 import { type Payload, isObject } from "./common.js";
-import { initialize_schema } from "./storage_schema.js";
+import { get_logger } from "./logging_utils.js";
+import { initialize_schema, schema_is_current } from "./storage_schema.js";
 
 type Parameters = Payload | SQLInputValue[];
 export interface Limit { limit?: number }
@@ -15,14 +17,53 @@ export function is_sqlite_busy(error: unknown): boolean {
   return code === 5 || code === 6 || /database (?:table )?is (?:busy|locked)/i.test(error.message);
 }
 
-export function retry<T>(operation: () => T, attempts = 6, initial = 25, max = 500): T {
-  for (let attempt = 1; ; attempt++) {
+// DatabaseSync blocks the entire worker (including heartbeat timers). SQLite
+// does the sleeping; never add another synchronous backoff between attempts.
+const BUSY_SLICE_MS = 100;
+const LOCK_BUDGET_MS = 450;
+const RECEIPT_BUDGET_MS = 5000;
+const receiptTails = new Map<string, Promise<void>>();
+const log = get_logger("storage");
+const lastLog = { busy: -Infinity, recovered: -Infinity };
+const waits = new WeakMap<object, { lockWaitMs: number; retryCount: number }>();
+const exhausted = new WeakSet<DatabaseSync>();
+
+export function sqlite_busy_details(error: unknown) {
+  return { category: "sqlite_busy" as const, ...(isObject(error) && waits.get(error)) };
+}
+
+function record_wait(kind: string, start: number, retryCount: number, error?: unknown): void {
+  const now = performance.now(), lockWaitMs = Math.round(now - start);
+  if (isObject(error)) waits.set(error, { lockWaitMs, retryCount });
+  const outcome = error ? "busy" : "recovered";
+  if (now - lastLog[outcome] < 10_000) return;
+  lastLog[outcome] = now;
+  log.warning("sqlite_lock kind=%s outcome=%s lock_wait_ms=%d retry_count=%d", kind, outcome, lockWaitMs, retryCount);
+}
+
+function with_busy_retry<T>(db: DatabaseSync, kind: string, operation: () => T): T {
+  const start = performance.now();
+  for (let retries = 0; ; retries++) {
     try {
-      return operation();
+      const result = operation();
+      if (retries) record_wait(kind, start, retries);
+      return result;
     } catch (error) {
-      if (!is_sqlite_busy(error) || attempt >= attempts) throw error;
-      const delay = Math.min(max, initial * 2 ** (attempt - 1));
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay * (1 + Math.random() / 3));
+      if (!is_sqlite_busy(error)) throw error;
+      // SQLITE_LOCKED can also return immediately without a native wait.
+      if (!exhausted.has(db)) {
+        if (retries < 3 && performance.now() + BUSY_SLICE_MS <= start + LOCK_BUDGET_MS) continue;
+        // A single stdout chunk can contain hundreds of app-server events.
+        // Keep trying writes, but don't block again before timers can run.
+        db.exec("PRAGMA busy_timeout=0");
+        exhausted.add(db);
+        setImmediate(() => {
+          exhausted.delete(db);
+          if (db.isOpen) db.exec("PRAGMA busy_timeout=" + BUSY_SLICE_MS);
+        });
+      }
+      record_wait(kind, start, retries, error);
+      throw error;
     }
   }
 }
@@ -57,17 +98,21 @@ export class StorageDatabase {
     mkdirSync(dirname(this.path), { recursive: true });
     const db = new DatabaseSync(this.path);
     this.db = db;
+    const start = performance.now();
     try {
-      db.exec("PRAGMA busy_timeout=30000");
-      for (const pragma of ["journal_mode=WAL", "synchronous=NORMAL"]) {
-        try {
-          db.exec("PRAGMA " + pragma);
-        } catch {
-          // Best effort on filesystems that do not support WAL.
-        }
+      db.exec("PRAGMA busy_timeout=" + BUSY_SLICE_MS);
+      // WAL persists across connections, synchronous does not.
+      if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal") {
+        try { db.exec("PRAGMA journal_mode=WAL"); }
+        catch { /* Best effort on filesystems that do not support WAL. */ }
       }
-      retry(() => this.transaction(() => initialize_schema(db)), 10, 50, 1000);
+      db.exec("PRAGMA synchronous=NORMAL");
+      if (!schema_is_current(db)) this.transaction(() => {
+        // Another process may have migrated while we waited for the lock.
+        if (!schema_is_current(db)) initialize_schema(db);
+      });
     } catch (error) {
+      if (isObject(error) && is_sqlite_busy(error) && !waits.has(error)) record_wait("open", start, 0, error);
       this.close();
       throw error;
     }
@@ -88,7 +133,50 @@ export class StorageDatabase {
   transaction<T>(operation: () => T): T {
     const db = this.connection;
     if (db.isTransaction) return operation();
-    db.exec("BEGIN IMMEDIATE");
+    // Never replay the callback: it can have non-SQL side effects.
+    with_busy_retry(db, "begin", () => db.exec("BEGIN IMMEDIATE"));
+    return this.commit(db, operation);
+  }
+
+  // A runtime receipt can't be requested again. Serialize these writes in
+  // arrival order, counting time behind earlier receipts toward the deadline.
+  // The uncontended path commits synchronously; only a failed BEGIN can retry.
+  async persist_receipt<T>(save: () => T): Promise<T> {
+    const start = performance.now();
+    const deadline = start + RECEIPT_BUDGET_MS;
+    const db = this.connection;
+    const previous = receiptTails.get(this.path);
+    const done = Promise.withResolvers<void>();
+    receiptTails.set(this.path, done.promise);
+    try {
+      if (previous) await previous;
+      let busy: unknown;
+      let attempts = 0;
+      while (performance.now() + BUSY_SLICE_MS <= deadline) {
+        attempts++;
+        try { db.exec("BEGIN IMMEDIATE"); }
+        catch (error) {
+          if (!is_sqlite_busy(error)) throw error;
+          busy = error;
+          const remaining = deadline - performance.now() - BUSY_SLICE_MS;
+          if (remaining <= 0) break;
+          await sleep(Math.min(50 * attempts, 250, remaining));
+          continue;
+        }
+        if (busy) record_wait("receipt", start, attempts - 1);
+        return this.commit(db, save);
+      }
+      // A queued receipt can exhaust its budget before its first SQLite call.
+      const error = busy ?? new Error("Database is busy writing earlier receipts.");
+      record_wait("receipt", start, Math.max(0, attempts - 1), error);
+      throw error;
+    } finally {
+      if (receiptTails.get(this.path) === done.promise) receiptTails.delete(this.path);
+      done.resolve();
+    }
+  }
+
+  private commit<T>(db: DatabaseSync, operation: () => T): T {
     try {
       const result = operation();
       db.exec("COMMIT");
@@ -124,7 +212,8 @@ export class StorageDatabase {
   }
 
   execute_write_with_retry(sql: string, params: Parameters = []): StatementResultingChanges {
-    return retry(() => this.run(sql, params));
+    if (this.connection.isTransaction) return this.run(sql, params);
+    return with_busy_retry(this.connection, "write", () => this.run(sql, params));
   }
 
   // Table, key and allowed columns are constants from the storage methods.

@@ -1,9 +1,10 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { McpStorage } from "../src/storage.js";
-import { is_sqlite_busy } from "../src/storage_database.js";
+import { is_sqlite_busy, sqlite_busy_details } from "../src/storage_database.js";
 
 let path: string;
 let storage: McpStorage;
@@ -21,7 +22,7 @@ afterEach(() => {
 it("initializes WAL, foreign keys, Unicode full-text search and 64-bit checkpoints", () => {
   expect(storage.get("PRAGMA journal_mode")).toEqual({ journal_mode: "wal" });
   expect(storage.get("PRAGMA foreign_keys")).toEqual({ foreign_keys: 1 });
-  expect(storage.get("PRAGMA busy_timeout")).toEqual({ timeout: 30000 });
+  expect(storage.get("PRAGMA busy_timeout")).toEqual({ timeout: 100 });
   storage.run("INSERT INTO chat_search_fts (title, preview, text) VALUES (?, ?, ?)", ["T", "", "résumé"]);
   expect(storage.get("SELECT title FROM chat_search_fts WHERE chat_search_fts MATCH ?", ["resume"])).toEqual({ title: "T" });
   const ns = 1779667205000000123n;
@@ -37,6 +38,72 @@ it("does not provision retired tables or remove data from older databases", () =
   storage.connection.exec("CREATE TABLE messages(text TEXT); INSERT INTO messages VALUES ('legacy')");
   storage.close();
   expect(storage.get("SELECT * FROM messages")).toEqual({ text: "legacy" });
+});
+
+it("opens a current WAL database without a writer lock, but waits for a required migration", () => {
+  storage.connect();
+  const peer = new McpStorage(storage.path);
+  const migration = vi.spyOn(peer, "transaction");
+  try {
+    storage.transaction(() => {
+      expect(peer.get("SELECT COUNT(*) n FROM codex_workers")).toEqual({ n: 0 });
+      expect(migration).not.toHaveBeenCalled();
+    });
+    peer.close();
+    storage.connection.exec("DROP INDEX idx_codex_workers_status");
+    storage.transaction(() => {
+      let error;
+      try { peer.connect(); } catch (cause) { error = cause; }
+      expect(error).toMatchObject({ errcode: 5 });
+      expect(sqlite_busy_details(error)).toMatchObject({ category: "sqlite_busy", lockWaitMs: expect.any(Number) });
+      expect(migration).toHaveBeenCalledTimes(1);
+    });
+    peer.connect();
+    expect(migration).toHaveBeenCalledTimes(2);
+    expect(storage.get("SELECT 1 FROM sqlite_schema WHERE name='idx_codex_workers_status'")).not.toBeNull();
+  } finally {
+    peer.close();
+  }
+});
+
+it("rechecks the schema after a competing connection finishes the migration", () => {
+  storage.connection.exec("DROP INDEX idx_codex_workers_status");
+  storage.close();
+  const peer = new McpStorage(storage.path);
+  const transaction = peer.transaction.bind(peer);
+  vi.spyOn(peer, "transaction").mockImplementationOnce(operation => {
+    storage.connect();
+    const exec = vi.spyOn(peer.connection, "exec");
+    const result = transaction(operation);
+    expect(exec.mock.calls).toEqual([["BEGIN IMMEDIATE"], ["COMMIT"]]);
+    return result;
+  });
+  try {
+    peer.connect();
+    expect(peer.transaction).toHaveBeenCalledTimes(1);
+    expect(peer.get("SELECT 1 FROM sqlite_schema WHERE name='idx_codex_workers_status'")).not.toBeNull();
+  } finally {
+    peer.close();
+  }
+});
+
+it("keeps idle cleanup and repeated status reads off the WAL writer lock", () => {
+  const lock = { thread_id: "th", project_id: "p", worker_id: "w", created_at: "a", expires_at: "z" };
+  storage.ensure_thread_active_lock_for_operation("op", lock);
+  const peer = new McpStorage(storage.path);
+  try {
+    storage.transaction(() => {
+      const write = vi.spyOn(peer, "execute_write_with_retry");
+      expect(peer.cleanup_resource_locks({ now: "b" })).toBe(0);
+      peer.backfill_resource_lock_thread("op", lock);
+      peer.ensure_thread_active_lock_for_operation("op", lock);
+      expect(write).not.toHaveBeenCalled();
+    });
+    expect(peer.list_resource_locks()).toMatchObject([{ ...lock, operation_id: "op" }]);
+    expect(peer.cleanup_resource_locks({ now: "z" })).toBe(1);
+  } finally {
+    peer.close();
+  }
 });
 
 it("indexes the latest snapshot by type and time on fresh and legacy databases", () => {
@@ -156,12 +223,135 @@ it("rolls back failures and distinguishes lock contention from permanent errors"
   }
 });
 
+it("bounds a burst of writes on a real writer lock and never replays the transaction body", async () => {
+  storage.run("CREATE TABLE scratch(name TEXT PRIMARY KEY)");
+  const peer = new McpStorage(storage.path);
+  const insert = "INSERT INTO scratch VALUES ('once')";
+  const body = vi.fn(() => peer.execute_write_with_retry(insert));
+  try {
+    peer.connect();
+    storage.transaction(() => {
+      const start = performance.now();
+      for (let i = 0; i < 10; i++) {
+        let error;
+        try {
+          if (i % 2) peer.execute_write_with_retry(insert);
+          else peer.transaction(body);
+        } catch (cause) { error = cause; }
+        const elapsed = performance.now() - start;
+        expect(error).toMatchObject({ errcode: 5 });
+        const details = sqlite_busy_details(error);
+        expect(details.category).toBe("sqlite_busy");
+        expect(details.retryCount).toBeGreaterThanOrEqual(0);
+        expect(details.retryCount).toBeLessThanOrEqual(3);
+        if (i === 0) expect(details.lockWaitMs).toBeGreaterThanOrEqual(90);
+        else expect(details.retryCount).toBe(0);
+        expect(details.lockWaitMs).toBeLessThanOrEqual(elapsed + 1);
+        expect(elapsed).toBeLessThan(1500);
+        expect(peer.connection.isTransaction).toBe(false);
+      }
+      expect(body).not.toHaveBeenCalled();
+      expect(peer.all("SELECT * FROM scratch")).toEqual([]);
+    });
+    peer.transaction(body);
+    expect(storage.all("SELECT * FROM scratch")).toEqual([{ name: "once" }]);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(peer.get("PRAGMA busy_timeout")).toEqual({ timeout: 100 });
+    vi.spyOn(peer, "run").mockImplementationOnce(() => { throw new Error("database is locked"); });
+    expect(() => peer.transaction(body)).toThrow("database is locked");
+    expect(body).toHaveBeenCalledTimes(2);
+    expect(peer.run).toHaveBeenCalledTimes(1);
+    expect(peer.connection.isTransaction).toBe(false);
+  } finally {
+    peer.close();
+  }
+});
+
+it("persists runtime receipts synchronously when free and in arrival order after a busy writer", async () => {
+  storage.run("CREATE TABLE receipts(n INTEGER)");
+  const peer = new McpStorage(storage.path);
+  const writer = new McpStorage(storage.path);
+  const seen: number[] = [];
+  const save = (n: number) => {
+    const db = n % 2 ? peer : storage;
+    return db.persist_receipt(() => {
+      expect(db.connection.isTransaction).toBe(true);
+      seen.push(n);
+      db.run("INSERT INTO receipts VALUES (?)", [n]);
+      if (n === 3) throw new Error("database is locked");
+    });
+  };
+  try {
+    peer.connect();
+    const first = save(0);
+    expect(seen).toEqual([0]);
+    expect(writer.all("SELECT n FROM receipts")).toEqual([{ n: 0 }]);
+    await first;
+
+    writer.connection.exec("BEGIN IMMEDIATE");
+    const start = performance.now();
+    const writes = Promise.allSettled([1, 2, 3, 4, 5, 6, 7, 8].map(save));
+    await sleep(25);
+    expect(performance.now() - start).toBeLessThan(750);
+    await sleep(500);
+    expect(seen).toEqual([0]);
+    expect(storage.connection.isTransaction || peer.connection.isTransaction).toBe(false);
+    writer.connection.exec("ROLLBACK");
+    const results = await writes;
+    expect(results.filter(result => result.status === "rejected")).toEqual([
+      { status: "rejected", reason: new Error("database is locked") },
+    ]);
+    // A busy error *inside* save rolls back only that receipt; do not replay
+    // a callback or let the rejection strand receipts queued behind it.
+    expect(seen).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(writer.all("SELECT n FROM receipts ORDER BY rowid").map(row => row.n)).toEqual([0, 1, 2, 4, 5, 6, 7, 8]);
+  } finally {
+    writer.close();
+    peer.close();
+  }
+});
+
+it("includes time behind other receipts in one five-second lock budget", async () => {
+  const peer = new McpStorage(storage.path);
+  const save = vi.fn();
+  storage.connect();
+  try {
+    peer.connection.exec("BEGIN IMMEDIATE");
+    const start = performance.now();
+    const results = await Promise.allSettled([storage.persist_receipt(save), storage.persist_receipt(save)]);
+    const elapsed = performance.now() - start;
+    expect(elapsed).toBeGreaterThan(4500);
+    expect(elapsed).toBeLessThan(7500);
+    for (const [i, result] of results.entries()) {
+      expect(result.status).toBe("rejected");
+      if (result.status !== "rejected") throw new Error("Expected lock contention.");
+      expect(is_sqlite_busy(result.reason)).toBe(true);
+      const details = sqlite_busy_details(result.reason);
+      expect(details.lockWaitMs).toBeGreaterThan(4500);
+      expect(details.lockWaitMs).toBeLessThanOrEqual(elapsed + 1);
+      expect(details.retryCount).toBeGreaterThanOrEqual(i ? 0 : 1);
+    }
+    expect(save).not.toHaveBeenCalled();
+    peer.connection.exec("ROLLBACK");
+    await storage.persist_receipt(save);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(storage.connection.isTransaction).toBe(false);
+  } finally {
+    peer.close();
+  }
+}, 10_000);
+
 it("retries busy writes without replaying committed data and leaves outer transactions in control", () => {
   const peer = new McpStorage(storage.path);
   try {
     peer.connect();
     storage.run("CREATE TABLE scratch(name TEXT PRIMARY KEY)");
-    const run = vi.spyOn(storage, "run").mockImplementationOnce(() => { throw new Error("database is locked"); });
+    peer.connection.exec("BEGIN IMMEDIATE");
+    const write = storage.run.bind(storage);
+    const run = vi.spyOn(storage, "run").mockImplementationOnce((...args) => {
+      try { return write(...args); }
+      finally { peer.connection.exec("ROLLBACK"); }
+    });
     const insert = "INSERT INTO scratch VALUES (?)";
     storage.execute_write_with_retry(insert, ["a"]);
     expect(run).toHaveBeenCalledTimes(2);

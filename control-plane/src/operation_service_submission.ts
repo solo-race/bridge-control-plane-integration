@@ -6,7 +6,7 @@ import { canonical_existing_path, is_allowed_path, path_key } from "./config.js"
 import { busy, CodexMcpError, invalid_argument, project_not_found, send_failed, state_busy, thread_not_found } from "./errors.js";
 import { operation_client_request_id, operation_request_payload } from "./operation_payloads.js";
 import { dedup_metadata_for_result } from "./operation_service_prompts.js";
-import { is_sqlite_busy, retry } from "./storage_database.js";
+import { is_sqlite_busy, sqlite_busy_details } from "./storage_database.js";
 import {
   apply_operation_policy, DEFAULT_TOOL_START_TIMEOUT_SECONDS, PI_SELECTION_FIELDS, PI_THINKING_LEVELS, validate_output_schema,
 } from "./tool_inputs.js";
@@ -271,8 +271,6 @@ export function submit_task(ctx: ToolService, input: Payload): Payload {
 
   // A competing submitter cannot interleave the prompt guard and the durable
   // insert, nor can a failed insert leave a permanent active prompt behind.
-  let client_request_id = explicit_id;
-  let writing_prompt = false;
   const persist = () => storage.transaction(() => {
     let { chat_id, thread_id } = initial;
     const concurrent = explicit_id && storage.get_operation_by_client_request_id(explicit_id);
@@ -289,13 +287,11 @@ export function submit_task(ctx: ToolService, input: Payload): Payload {
     }
     let dedup: Payload | null = null;
     if (kind !== "steer_turn" && kind !== "fork_thread") {
-      writing_prompt = true;
       dedup = prompts.prepare_prompt_submission({
         project_id, project_path_key: (is_pi ? "pi_rpc:" : "") + path_key(cwd),
         operation_type: kind, message: message || "", dedup_basis: basis, operation_id, chat_id, thread_id, workflow_id,
         strict_hash_only: !!item_state, resource_keys, dedup_policy, allow_historical_continuation,
       });
-      writing_prompt = false;
     }
     const metadata = dedup?.action === "continue_existing_chat" ? dedup : null;
     const operation_type = metadata ? "send_message" : kind;
@@ -333,7 +329,7 @@ export function submit_task(ctx: ToolService, input: Payload): Payload {
     });
     if (item_state) Object.assign(request, { _input_items: items, _input_item_state: item_state });
     if (isObject(actual._runtime_policy)) request._runtime_policy = actual._runtime_policy;
-    client_request_id = explicit_id || operation_client_request_id(request) + ":" + new_id().slice(0, 8);
+    const client_request_id = explicit_id || operation_client_request_id(request) + ":" + new_id().slice(0, 8);
     const created = storage.create_operation({
       operation_id, client_request_id, operation_type, status: "queued", phase: "queued", project_id, chat_id, thread_id,
       turn_id: kind === "steer_turn" ? optional_string(actual.expected_turn_id) : null,
@@ -356,14 +352,17 @@ export function submit_task(ctx: ToolService, input: Payload): Payload {
 
   let result;
   try {
-    result = retry(persist, 8, 50, 750);
+    // Only BEGIN IMMEDIATE is retried, by storage. Never replay a partially
+    // executed prompt/operation transaction or start a second wait budget.
+    result = persist();
   } catch (error) {
-    if (!is_sqlite_busy(error)) throw error;
-    if (writing_prompt) throw state_busy("MCP state DB is busy while recording prompt submission. Retry the same client_request_id.", {
-      client_request_id: explicit_id, operationType: kind,
-    });
-    throw state_busy("MCP state DB is busy while creating the durable operation. Retry the same client_request_id.", {
-      client_request_id, operationId: operation_id, operationType: kind,
+    if (error instanceof CodexMcpError || !is_sqlite_busy(error)) throw error;
+    // Only this attempt is known to have failed before COMMIT. A concurrent
+    // insert or a failed lookup cannot be used as proof of non-submission.
+    const absent = explicit_id && !storage.connection.isTransaction && !storage.get_operation_by_client_request_id(explicit_id);
+    throw state_busy("MCP state DB is busy while creating the durable operation.", {
+      ...sqlite_busy_details(error), client_request_id: explicit_id, operationType: kind,
+      ...(absent ? { submissionState: "not_committed" } : {}),
     });
   }
   if (ctx.can_schedule_inline()) operations.schedule_operation_if_needed(result.operation);

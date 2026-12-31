@@ -1,10 +1,12 @@
 import { once } from "node:events";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { future_iso, now_iso, type Payload } from "../src/common.js";
 import { ServerConfig } from "../src/config.js";
 import { LocalWorktree } from "../src/local_workspace.js";
+import { sqlite_busy_details } from "../src/storage_database.js";
 import { ToolService } from "../src/tools.js";
 import { CentralWorker, worker_command_timeout_seconds } from "../src/worker.js";
 import { service_fixture } from "./service_fixture.js";
@@ -787,6 +789,104 @@ it("does not restart inventory RPCs after a worker shutdown", async () => {
   expect(next).not.toHaveBeenCalled();
   expect(storage.get_worker_command(commandId)?.status).toBe("cancelled");
   expect(storage.get_latest_status_snapshot("runtime_capabilities")).toBeNull();
+});
+
+it("bounds worker startup recovery before registration and retries safely on restart", () => {
+  const { storage, makeWorker, submit } = setup();
+  const operation = submit("waiting for startup recovery");
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    const start = performance.now();
+    let failure: unknown;
+    try { makeWorker(); } catch (error) { failure = error; }
+    expect(performance.now() - start).toBeLessThan(2_000);
+    expect(sqlite_busy_details(failure)).toMatchObject({
+      category: "sqlite_busy", lockWaitMs: expect.any(Number), retryCount: expect.any(Number),
+    });
+    expect(storage.list_workers()).toEqual([]);
+    expect(storage.get_operation(operation)).toMatchObject({ status: "queued", lease_owner: null });
+  } finally {
+    writer.close();
+  }
+  const restarted = makeWorker();
+  expect(restarted.service.startup_recovery.resetOperationIds).toEqual([operation]);
+  expect(storage.get_operation(operation)).toMatchObject({ status: "queued", lease_owner: null, attempt_count: 0 });
+});
+
+it("yields on a busy heartbeat and registers after unlock before scheduling work", async () => {
+  const { worker, storage } = setup();
+  const beat = vi.spyOn(worker, "heartbeat");
+  const schedule = vi.spyOn(worker, "schedule_startable_operations");
+  const writer = new DatabaseSync(storage.path);
+  writer.exec("BEGIN IMMEDIATE");
+  const start = performance.now();
+  const task = worker.run_forever();
+  try {
+    expect(performance.now() - start).toBeLessThan(2_000);
+    expect(beat).toHaveBeenCalledTimes(1);
+    expect(schedule).not.toHaveBeenCalled();
+    expect(storage.get_worker(worker.worker_id)).toBeNull();
+    writer.exec("ROLLBACK");
+    await vi.waitFor(() => expect(storage.get_worker(worker.worker_id)?.status).toBe("running"), { timeout: 3_000 });
+    expect(schedule).toHaveBeenCalled();
+    expect(beat.mock.calls.map(([row]) => row.status)).toEqual(["running", "running"]);
+  } finally {
+    writer.close();
+    worker.stop();
+    await task;
+  }
+  expect(storage.get_worker(worker.worker_id)?.status).toBe("stopped");
+});
+
+it("does not write a second degraded heartbeat after a failed schedule lock", async () => {
+  const { worker, storage, submit } = setup();
+  const operation = submit("waiting for writer");
+  const writer = new DatabaseSync(storage.path);
+  const beat = vi.spyOn(worker, "heartbeat");
+  const schedule = worker.schedule_startable_operations.bind(worker);
+  vi.spyOn(worker, "schedule_startable_operations").mockImplementationOnce(() => {
+    writer.exec("BEGIN IMMEDIATE");
+    schedule();
+  });
+  const task = worker.run_forever();
+  try {
+    expect(writer.isTransaction).toBe(true);
+    expect(beat).toHaveBeenCalledTimes(1);
+    expect(storage.get_operation(operation)).toMatchObject({ status: "queued", lease_owner: null });
+  } finally {
+    writer.close();
+    worker.stop();
+    await task;
+  }
+});
+
+it("retries a blocked periodic heartbeat promptly without stacking timers", async () => {
+  const { worker, storage } = setup();
+  const observer = new CentralWorker(worker.service, { observe: true, interval_seconds: 3600 });
+  const beat = vi.spyOn(observer, "heartbeat");
+  const writer = new DatabaseSync(storage.path);
+  // Advance only the timer between pulses; the SQLite lock and wait are real.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const task = observer.run_forever();
+  try {
+    const original = storage.get_worker(observer.worker_id)!.last_heartbeat_at;
+    writer.exec("BEGIN IMMEDIATE");
+    vi.advanceTimersByTime(5_000);
+    expect(beat).toHaveBeenCalledTimes(2);
+    expect(storage.get_worker(observer.worker_id)?.last_heartbeat_at).toBe(original);
+    writer.exec("ROLLBACK");
+    vi.advanceTimersByTime(1_000);
+    expect(beat).toHaveBeenCalledTimes(3);
+    expect(storage.get_worker(observer.worker_id)?.last_heartbeat_at).not.toBe(original);
+    vi.advanceTimersByTime(4_999);
+    expect(beat).toHaveBeenCalledTimes(3);
+  } finally {
+    writer.close();
+    observer.stop();
+    await task;
+    vi.useRealTimers();
+  }
 });
 
 it("observes passively and stops promptly even while waiting on a long scheduling interval", async () => {

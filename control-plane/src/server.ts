@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { VERSION, isObject, type Payload } from "./common.js";
 import { call_tool_result } from "./protocol.js";
+import { is_sqlite_busy, sqlite_busy_details } from "./storage_database.js";
 import { SERVER_NAME, tools_list_payload } from "./tool_schemas.js";
 
 const SERVER_INFO = { name: SERVER_NAME, version: VERSION };
@@ -38,7 +39,18 @@ class RpcError extends Error {
 }
 
 export class StdioMcpServer {
-  constructor(readonly service: McpService) {}
+  readonly service: McpService | RpcError;
+
+  constructor(service: McpService | (() => McpService)) {
+    try {
+      this.service = typeof service === "function" ? service() : service;
+    } catch (error) {
+      if (!is_sqlite_busy(error)) throw error;
+      // Reply to initialize with its actual request ID before closing. The
+      // client can distinguish contention from EOF and reconnect after unlock.
+      this.service = new RpcError(-32010, "MCP state DB is busy.", sqlite_busy_details(error));
+    }
+  }
 
   async run(input: Readable = process.stdin, output: Writable = process.stdout): Promise<void> {
     const lines = createInterface({ input, crlfDelay: Infinity, terminal: false });
@@ -47,11 +59,14 @@ export class StdioMcpServer {
       // already closed stdin; operations may be committing to the state DB.
       for await (const line of lines) {
         const response = await this.handle_line(line);
-        if (response) await write_frame(output, response);
+        if (response) {
+          await write_frame(output, response);
+          if (this.service instanceof RpcError) break;
+        }
       }
     } finally {
       lines.close();
-      await this.service.close();
+      if (!(this.service instanceof RpcError)) await this.service.close();
     }
   }
 
@@ -79,6 +94,7 @@ export class StdioMcpServer {
   }
 
   async handle_request(method: string, params: Payload = {}): Promise<Payload> {
+    if (this.service instanceof RpcError) throw this.service;
     switch (method) {
       case "initialize": {
         const instructions = await load_client_instructions();
@@ -120,5 +136,5 @@ if (import.meta.main) {
   const { configure_logging } = await import("./logging_utils.js");
   const { ToolService } = await import("./tools.js");
   configure_logging(join(import.meta.dirname, ".."));
-  await new StdioMcpServer(new ToolService()).run();
+  await new StdioMcpServer(() => new ToolService()).run();
 }
