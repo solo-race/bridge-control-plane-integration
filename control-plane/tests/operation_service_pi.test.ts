@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { future_iso, type Payload } from "../src/common.js";
 import { ServerConfig } from "../src/config.js";
@@ -333,6 +334,78 @@ it("keeps Pi leases through agent_end, resumes the same session across worker re
   const lost = await run("fourth", next, restarted);
   expect(lost).toMatchObject({ status: "failed", lastError: expect.stringContaining("session is missing") });
   expect(commands().filter(row => row.type === "prompt").map(row => row.message)).toEqual(["first", "second", "third"]);
+});
+
+it.each([
+  ["late ack", "prompt-sent", "release-ack"],
+  ["quiet tool", "quiet-started", "finish-quiet"],
+  ["first", "agent-ended", "finish-first"],
+  ["gated exit", "exit-ready", "finish-exit"],
+  ["cancel gated", "abort-ready", "finish-ack"],
+])("keeps the single Pi attempt across a real SQLite writer lock: %s", async (message, ready, release) => {
+  const { worker, storage, submit, status, touch, wait, commands } = pi();
+  const id = submit(message).operationId;
+  worker.schedule_startable_operations();
+  const done = worker.service.operation_tasks.get(id)!.promise;
+  const interrupt = message === "cancel gated";
+  if (message !== "late ack") await vi.waitFor(() => expect(status(id).runnerState.promptAcceptedAt).toBeTruthy(), { timeout: 4000 });
+  if (interrupt) expect(worker.service.pi_runner!.interrupt(id)).toBe(true);
+  await wait(ready);
+  const exec = vi.spyOn(worker.service.storage.connection, "exec");
+  storage.connection.exec("BEGIN IMMEDIATE");
+  try {
+    touch(release);
+    // Both connections are real. Do not release a writer until the worker
+    // has contended on it for longer than the ordinary sync write budget.
+    await vi.waitFor(() => expect(exec.mock.results).toContainEqual(
+      expect.objectContaining({ type: "throw", value: expect.objectContaining({ errcode: 5 }) }),
+    ), { timeout: 4000 });
+    await delay(550);
+    expect(storage.get_operation(id)).toMatchObject({ attempt_count: 1, completed_at: null });
+    expect(storage.list_resource_locks({ operation_id: id })).toHaveLength(2);
+  } finally {
+    storage.connection.exec("ROLLBACK");
+    exec.mockRestore();
+  }
+  if (interrupt) {
+    try {
+      await vi.waitFor(() => expect(status(id)).toMatchObject({
+        status: "running", slotState: { claimed: true }, runnerState: {
+          interrupt: { requestedAt: expect.any(String), acknowledgedAt: expect.any(String) },
+        },
+      }), { timeout: 4000 });
+    } finally { touch("finish-abort"); }
+  }
+  await done;
+  const result = status(id);
+  if (interrupt) {
+    expect(result).toMatchObject({ status: "interrupted", reconciliationState: { trustedTerminal: true } });
+  } else if (message === "gated exit") {
+    expect(result).toMatchObject({
+      status: "unknown_after_app_server_exit", reconciliationState: { trustedTerminal: false },
+      executionObservation: { process: { state: "exited", exitCode: 19 } },
+    });
+  } else {
+    expect(result).toMatchObject({
+      status: "completed", turnId: "pi:" + id, reconciliationState: { trustedTerminal: true },
+      runnerState: { promptAcceptedAt: expect.any(String) },
+      finalReport: { text: message === "quiet tool" ? "deferred answer" : expect.stringContaining(":" + message) },
+    });
+  }
+  expect(result.slotState.claimed).toBe(false);
+  expect(storage.list_resource_locks({ operation_id: id })).toEqual([]);
+  worker.schedule_startable_operations();
+  expect(commands().map(command => command.type)).toEqual(["get_state", "prompt", ...(interrupt ? ["abort"] : [])]);
+});
+
+it("includes an expired prompt receipt in a later trusted Pi settlement without retrying", async () => {
+  const { worker, commands, run } = pi();
+  vi.spyOn(worker.service.storage, "persist_receipt").mockRejectedValueOnce(Object.assign(new Error("database is locked"), { errcode: 5 }));
+  expect(await run("original")).toMatchObject({
+    status: "completed", runnerState: { promptAcceptedAt: expect.any(String) },
+    reconciliationState: { trustedTerminal: true }, finalReport: { text: expect.stringMatching(/:original$/) },
+  });
+  expect(commands().map(command => command.type)).toEqual(["get_state", "prompt"]);
 });
 
 it("does not replay after loss of ownership and accepts the original Pi settlement exactly once", async () => {

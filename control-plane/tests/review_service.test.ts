@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
 import { future_iso, now_iso, type Payload } from "../src/common.js";
 import { operation_request_from_row, operation_tool_args } from "../src/operation_payloads.js";
@@ -160,8 +161,10 @@ it("tracks and reconciles a detached review without creating another source or p
   expect(started).toMatchObject({ reviewSourceThreadId: "source", reviewDelivery: "detached" });
   const app = await service.app();
   const source = vi.spyOn(app, "thread_start");
+  const writer = new DatabaseSync(storage.path);
   const review = vi.spyOn(app, "review_start").mockImplementation(async options => {
     options.before_write!(45, app.process_generation);
+    writer.exec("BEGIN IMMEDIATE");
     return { reviewThreadId: "separate", reviewTurn: { id: "acknowledged" }, _requestId: 45, _processGeneration: app.process_generation };
   });
   const row = storage.get_operation(started.reviewOperationId)!;
@@ -169,7 +172,12 @@ it("tracks and reconciles a detached review without creating another source or p
   storage.update_operation_scheduling(row.operation_id, {
     queue_status: "scheduled", queued_reason: null, worker_id: "fixture", scheduled_at: now, updated_at: now,
   });
-  const result = await service.reviews.review_start_resolved({ args: operation_tool_args(operation_request_from_row(row)) });
+  const pending = service.reviews.review_start_resolved({ args: operation_tool_args(operation_request_from_row(row)) });
+  try {
+    await vi.waitFor(() => expect(writer.isTransaction).toBe(true));
+    expect(storage.get_operation(row.operation_id)?.phase).toBe("recovery_pending");
+  } finally { writer.close(); }
+  const result = await pending;
   expect(result).toMatchObject({
     accepted: true, reviewState: { accepted: true, sourceThreadId: "source", reviewThreadId: "separate", reviewTurnId: "acknowledged" },
   });

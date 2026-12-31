@@ -1,5 +1,6 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { CodexAppServerClient } from "../src/codex_app_server.js";
 import { ServerConfig } from "../src/config.js";
@@ -92,6 +93,76 @@ it("tracks start/steer, late registration, snapshots and first-message delivery"
   await client.request("thread/read", { threadId: "thread" }, 60);
   expect(storage.get_tracked_turn("snapshot")).toMatchObject({ status: "completed", final_message: "restored" });
   expect(client.status_snapshot({ include_recent_events: true }).recentEvents.at(-1).method).toBe("turn/completed");
+});
+
+it("drains the terminal turn/start receipt before its owner's exit under a real writer lock", async () => {
+  await client.start();
+  const writer = new DatabaseSync(storage.path);
+  writer.exec("BEGIN IMMEDIATE");
+  const receipt = start_turn("terminal receipt");
+  try {
+    await vi.waitFor(() => expect(client.status_snapshot().lastExit?.exitCode).toBe(0), { timeout: 3500 });
+    expect(storage.get("SELECT 1 FROM tracked_turns")).toBeNull();
+  } finally { writer.close(); }
+  const { turn } = await receipt;
+  await client.stop();
+  expect(storage.get_tracked_turn(turn.id)).toMatchObject({
+    process_generation: 1, status: "completed", final_message: "one answer",
+  });
+});
+
+it("orders final items, completion and exit before a replacement generation when SQLite is busy", async () => {
+  config.approval_response_timeout_seconds = 30;
+  const pending = await start_turn("ask");
+  const { turn } = await start_turn("hold");
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    await expect(client.request("exit after finish", {}, 4)).rejects.toMatchObject({ code: "CODEX_APP_SERVER_UNAVAILABLE" });
+    expect(storage.get_tracked_turn(turn.id)?.status).toBe("running");
+    expect(storage.get_tracked_turn(pending.turn.id)?.status).toBe("waiting_for_user_input");
+  } finally { writer.close(); }
+  await client.start();
+  expect(client.process_generation).toBe(2);
+  expect(storage.get_tracked_turn(turn.id)).toMatchObject({
+    status: "completed", process_generation: 1, final_message: "delivered before exit",
+  });
+  expect(storage.get_tracked_turn(pending.turn.id)).toMatchObject({
+    process_generation: 1, status: "unknown_after_app_server_exit",
+  });
+  expect(storage.list_pending_interactions({ turn_id: pending.turn.id })[0]?.status).toBe("orphaned_after_app_server_exit");
+  const next = await start_turn("hold");
+  expect(storage.get_tracked_turn(next.turn.id)).toMatchObject({ process_generation: 2, status: "running" });
+});
+
+it("applies a delayed turn receipt exactly once even with a duplicate frame during writer contention", async () => {
+  await client.start();
+  await expect(client.turn_start({
+    ...overrides, thread_id: "thread", effort: "high", summary: "auto", cwd: root,
+    input_items: [{ type: "text", text: "hold start receipt" }], timeout_seconds: 0.1,
+    before_write: (requestId, generation) => {
+      storage.create_operation({
+        operation_id: "sent", operation_type: "start_chat", thread_id: "thread", request_json: "{}",
+        status: "running", phase: "recovery_pending", app_server_generation: generation,
+        execution_json: JSON.stringify({ requestId }), created_at: "then", updated_at: "then", attempt_count: 1,
+      });
+    },
+  })).rejects.toMatchObject({ code: "CODEX_TIMEOUT" });
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    await client.request("release/receipt", {}, 4);
+    await client.request("release/receipt", {}, 4);
+    expect(storage.get_operation("sent")?.turn_id).toBeNull();
+    expect(client.has_pending_receipts).toBe(true);
+  } finally { writer.close(); }
+  await vi.waitFor(() => expect(client.has_pending_receipts).toBe(false), { timeout: 3000 });
+  const row = storage.get_operation("sent")!;
+  expect(row).toMatchObject({ attempt_count: 1, turn_id: expect.any(String), app_server_generation: 1 });
+  expect(storage.get_tracked_turn(row.turn_id)).toMatchObject({
+    process_generation: 1, status: "completed", final_message: "late receipt, one turn",
+  });
+  expect(storage.count_tracked_turn_messages(row.turn_id, "thread")).toBe(1);
 });
 
 it("routes a secret answer to its own live request but never to the persisted audit trail", async () => {

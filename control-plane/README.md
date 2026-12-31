@@ -281,6 +281,17 @@ operation. Omitting this flag preserves the low-level offline queue.
 `queueState.workerCompatibility` compares the original submitter with the
 Workers, whereas `configRecoveryState` compares it with the current reader.
 
+Local SQLite contention is not an MCP timeout. Ordinary writes and transaction
+acquisition use 100 ms native waits, at most three retries and a 450 ms total
+budget. On contention, check `CODEX_STATE_BUSY` with
+`error.details.category="sqlite_busy"`, or JSON-RPC `-32010` during startup.
+The diagnostic log reports lock wait and retry count without SQL or arguments.
+Irreplaceable runtime receipts can wait asynchronously for up to five seconds
+in arrival order, including time in the queue. Only acquiring the write lock
+is retried, never the runtime call. Persistent contention can still prevent
+heartbeats or receipts from being recorded. Missing evidence is not a
+confirmed process exit or a reason to reissue work.
+
 `codex_get_operation_status` also returns `queueState`, `workerState`,
 `slotState`, and `resourceLockState`. A running turn has
 `slotState.claimed=true` and a `slotClaim` with the worker id, slot type, and

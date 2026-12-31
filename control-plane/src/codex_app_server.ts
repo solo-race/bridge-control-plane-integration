@@ -39,6 +39,11 @@ interface ForkOptions extends Timed {
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const as_object = (value: unknown, key = "result"): Payload => isObject(value) ? value : { [key]: value };
 const STOPPED = "Codex app-server was stopped by MCP server.";
+const RECEIPT_HIGH_WATER = 32;
+const RECEIPT_EVENTS = new Set([
+  "item/completed", "turn/completed", "turn/aborted", "turn/cancelled", "turn/canceled",
+  "turn/interrupted", "turn/error", "turn/failed", "turn/updated", "turn/status/updated",
+]);
 
 export class CodexAppServerClient {
   process: Child | null = null;
@@ -51,6 +56,7 @@ export class CodexAppServerClient {
   private request_id = 0;
   private readonly pending = new Map<number, PromiseWithResolvers<unknown>>();
   private readonly probes = new Map<number, Payload>();
+  private pending_receipts = 0;
   private monitor?: NodeJS.Timeout;
   private readonly recent_events: Payload[] = [];
   private starting: Promise<void> | null = null;
@@ -135,9 +141,15 @@ export class CodexAppServerClient {
           const reason = this.last_error && this.disconnected_generation === this.process_generation
             ? this.last_error : `Codex app-server exited (${signal ?? exitCode}).`;
           this.disconnect_requests(reason);
-          this.best_effort("active turn cleanup", () => this.tracker.mark_active_turns_unknown({
-            process_generation: this.process_generation, reason, exitCode, signal, disconnected: unconfirmed,
-          }));
+          // Queue behind the final frames and finish before allowing a new
+          // generation. An exit cannot replace a received turn/completed.
+          await this.save_received("active turn cleanup", () => {
+            const process_generation = this.process_generation;
+            this.tracker.mark_active_turns_unknown({ process_generation, reason, exitCode, signal, disconnected: unconfirmed });
+            // Disconnect invalidates live resolvers immediately, but its
+            // best-effort database update may have hit the same writer.
+            this.storage.mark_pending_interactions_orphaned({ process_generation, reason, resolved_at: now_iso() });
+          });
           exited.resolve();
         });
       };
@@ -318,6 +330,24 @@ export class CodexAppServerClient {
     catch (error) { this.last_error = label + " failed: " + message(error); }
   }
 
+  get has_pending_receipts(): boolean { return this.pending_receipts > 0; }
+
+  // Persist only non-repeatable evidence in wire order. Backpressure the
+  // stream during contention instead of accumulating an unbounded backlog.
+  private async save_received(label: string, save: () => void): Promise<void> {
+    const child = this.process;
+    if (++this.pending_receipts === RECEIPT_HIGH_WATER) child?.stdout.pause();
+    try {
+      await this.storage.persist_receipt(() => {
+        if (child === this.process) save();
+      });
+    } catch (error) {
+      this.last_error = label + " failed: " + message(error);
+    } finally {
+      if (--this.pending_receipts === RECEIPT_HIGH_WATER - 1) child?.stdout.resume();
+    }
+  }
+
   private audit(direction: string, payload: Payload, received_at: string): void {
     this.best_effort("app-server audit write", () => this.storage.record_app_server_event(
       direction, payload, received_at, { process_generation: this.process_generation },
@@ -398,7 +428,9 @@ export class CodexAppServerClient {
       const event = id == null ? payload : { jsonrpc: "2.0", method, params };
       this.recent_events.push(event);
       if (this.recent_events.length > 1000) this.recent_events.shift();
-      this.best_effort("turn tracker event write", () => this.storage.transaction(() => this.tracker.record_event(event, { received_at })));
+      const save = () => this.tracker.record_event(event, { received_at });
+      if (RECEIPT_EVENTS.has(method)) void this.save_received("turn receipt", save);
+      else this.best_effort("turn tracker event write", () => this.storage.transaction(save));
       if (id != null && this.running) {
         void this.server_request(child, method, id, params).catch(error => {
           if (child !== this.process) return;
@@ -414,7 +446,7 @@ export class CodexAppServerClient {
         this.probes.delete(payload.id);
         this.pending.delete(payload.id);
         future?.resolve(null);
-        this.best_effort("turn observation reply", () => {
+        void this.save_received("turn observation reply", () => {
           if ("error" in payload) this.record_probe(probe, null, "turn_probe_rejected");
           else this.record_probe(probe, payload.result, "turn_not_in_snapshot");
         });
@@ -430,7 +462,7 @@ export class CodexAppServerClient {
           future.resolve(result);
         }
       } else if (Number.isSafeInteger(payload.id)) {
-        this.best_effort("late turn receipt", () => this.late_turn_receipt(payload, received_at));
+        void this.save_received("late turn receipt", () => this.late_turn_receipt(payload, received_at));
         if (payload.result?.thread?.turns) return; // Duplicate or superseded read.
       }
     }
@@ -584,10 +616,12 @@ export class CodexAppServerClient {
       const generation = Number(result._processGeneration || this.process_generation);
       // A replacement worker must see either an unresolved send or the
       // receipt and its operation binding together, never a detached turn.
-      this.storage.transaction(() => {
+      const started_at = now_iso();
+      await this.storage.persist_receipt(() => {
+        if (generation !== this.process_generation) throw send_failed("The turn receipt belongs to a previous app-server.");
         this.register_start({
           turn_id: String(turn_id), thread_id, chat_id, project_id, project_path: project_path || cwd,
-          started_at: now_iso(), model, permission_mode: params.approvalPolicy,
+          started_at, model, permission_mode: params.approvalPolicy,
           user_message: input_items.find(item => typeof item?.text === "string" && item.text)?.text ?? null,
           request_id: result._requestId != null ? String(result._requestId) : null,
           process_generation: generation,

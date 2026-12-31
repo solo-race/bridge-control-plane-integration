@@ -98,7 +98,7 @@ export class ReviewService {
       generation = thread._processGeneration || client.process_generation;
       // Save a newly created source independently of review/start so a retry
       // before the review request does not create another source thread.
-      storage.transaction(() => {
+      await storage.persist_receipt(() => {
         const fields = { updated_at: now_iso(), app_server_generation: generation };
         this.update_operation_request_fields(operation_id, {
           _review_source_thread_id: source, thread_id: source, _review_source_known: true,
@@ -139,7 +139,7 @@ export class ReviewService {
         });
       }),
     });
-    return this.record_review_receipt(operation_id, response);
+    return storage.persist_receipt(() => this.record_review_receipt(operation_id, response));
   }
 
   // A detached review need not run on the source thread. Publish its exact

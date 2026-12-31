@@ -107,6 +107,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       respond();
       process.exit(23);
     }
+    if (abortMode === "gated") await gate("abort-ready", "finish-ack");
     respond();
     await gate("abort-received", "finish-abort");
     emit("agent_end");
@@ -148,6 +149,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       continue;
     }
     emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "fixture progress" } });
+    if (message === "gated exit") {
+      await gate("exit-ready", "finish-exit");
+      process.exit(19);
+    }
     if (message.startsWith("cancel ")) {
       abortMode = message.slice(7);
       continue;
