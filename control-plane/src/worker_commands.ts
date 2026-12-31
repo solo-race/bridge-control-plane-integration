@@ -47,9 +47,9 @@ export function command_target(storage: McpStorage, { args, answer }: WorkerComm
   const generation = interaction?.process_generation ?? turn?.process_generation ?? operation?.app_server_generation;
   return { interaction, operation, turn, generation, pi };
 }
-export type CommandTarget = ReturnType<typeof command_target>;
+type CommandTarget = ReturnType<typeof command_target>;
 
-export function unanswerable({ turn, interaction }: CommandTarget) {
+function unanswerable({ turn, interaction }: CommandTarget) {
   if (!interaction) return null; // Missing-ID errors are returned by the authorized service.
   if (interaction.status === "orphaned_after_app_server_exit") return "interaction_orphaned";
   if (interaction.status === "expired" && interaction.last_error === "server_request_resolved") return "interaction_resolved";

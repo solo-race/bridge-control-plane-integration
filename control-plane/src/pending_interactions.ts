@@ -468,7 +468,7 @@ function redact_sensitive_payload(value: unknown): unknown {
   ]));
 }
 
-export function redact_response_for_storage(method: string, params: Payload, response: Payload): Payload {
+function redact_response_for_storage(method: string, params: Payload, response: Payload): Payload {
   const redacted = redact_sensitive_payload(response) as Payload;
   if (interaction_kind(method) === "user_input") {
     const questions = questions_for_tool(params.questions);
