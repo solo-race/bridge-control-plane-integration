@@ -21,7 +21,7 @@ function registrationOutputSchema(tool: ToolDefinition) {
   const success = z.object(tool.outputSchema.shape);
   if (tool.package !== "delegation" && ![
     "repo_git_fetch", "repo_git_pull", "repo_git_push",
-    "repo_download_file", "repo_upload_file", "repo_service_logs"
+    "repo_download_file", "repo_upload_file", "repo_service_logs", "repo_search"
   ].includes(tool.name)) return success;
 
   // The SDK server requires an object and validates only successes. Clients that

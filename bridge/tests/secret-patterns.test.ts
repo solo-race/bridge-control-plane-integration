@@ -58,6 +58,10 @@ describe("credential detection and redaction", () => {
     expect(hasSecretValue("a_".repeat(4 * 1024 * 1024) + "color=blue")).toBe(false);
   });
 
+  test("redacts many assignments in one log record without losing text between matches", () => {
+    expect(redactSecretValues("token=test-value;ok ".repeat(8192))).toBe("token=[REDACTED_SECRET];ok ".repeat(8192));
+  });
+
   test("redacts bearer values and complete private key blocks", () => {
     const input = [
       `Authorization: Bearer ${fakeBearer}`,

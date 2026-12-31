@@ -1,136 +1,65 @@
-import { readFile } from "node:fs/promises";
-import { z } from "zod";
-import type { SearchInput } from "../contracts/search.contract.js";
+import { SearchInputSchema, type SearchOptions } from "../contracts/search.contract.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
-import { RepoReaderError } from "../runtime/errors.js";
-import { classifyFile } from "./file-classifier.js";
+import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
 import { isExcludedByGlob, isIncludedByGlob } from "./glob-service.js";
-import { PathSandbox } from "./path-sandbox.js";
+import type { PathSandbox } from "./path-sandbox.js";
 import { encodeTreeCursor, RepoTreeService } from "./repo-tree-service.js";
-
-type SearchOptions = Omit<SearchInput, "repo_id">;
-
-const ScanCursorSchema = z.object({
-  treeCursor: z.string().optional(),
-  pending: z.object({ path: z.string(), line: z.number().int().nonnegative() }).optional(),
-  matchedCount: z.number().int().nonnegative()
-});
-type ScanCursor = z.infer<typeof ScanCursorSchema>;
+import { encodeCursor, parseCursor, type SearchCursor } from "./search/cursor.js";
+import { SearchPage } from "./search/page.js";
+import { searchFile, SearchRecordLimitError } from "./search/source.js";
 
 export class SearchService {
-  constructor(private readonly sandbox: PathSandbox) {}
+  constructor(private readonly sandbox: PathSandbox, private readonly limit: number = DEFAULT_LIMITS.max_bytes_per_file) {}
 
-  async search(options: SearchOptions) {
-    const maxResults = Math.min(options.max_results ?? DEFAULT_LIMITS.max_search_results, DEFAULT_LIMITS.max_search_results);
-    const contextLines = Math.min(options.context_lines ?? 0, 5);
-    const matcher = createMatcher(options);
-    const cursor = parseCursor(options.cursor);
-    let { matchedCount } = cursor;
+  async search(input: SearchOptions, signal?: AbortSignal) {
+    const parsed = SearchInputSchema.safeParse({ repo_id: "search", ...input });
+    if (!parsed.success) throw toRepoReaderError(parsed.error);
+    const options = parsed.data;
+    const cursor = parseCursor(options);
+    const page = new SearchPage(options, this.limit);
+    const scan = (path: string) => {
+      const prior = cursor.pending?.path === path ? cursor.pending : undefined;
+      return searchFile(this.sandbox, path, !!options.file_path, prior,
+        source => page.scan(source, path, prior?.position), signal);
+    };
+    const finish = (next?: Pick<SearchCursor, "pending" | "treeCursor">) => {
+      const matchedCount = cursor.matchedCount + page.results.length;
+      return {
+        results: page.results,
+        matched_count: matchedCount,
+        returned_count: page.results.length,
+        truncated: page.truncated || !!next?.treeCursor,
+        next_cursor: next && encodeCursor({ ...next, query: cursor.query, matchedCount }),
+        warnings: [...page.warnings]
+      };
+    };
+
+    if (options.file_path) {
+      const pending = await scan(options.file_path);
+      return finish(pending && { pending });
+    }
+
     const tree = await new RepoTreeService(this.sandbox).tree({
-      include_files: true,
-      respect_default_excludes: true,
-      cursor: cursor.treeCursor
+      include_files: true, respect_default_excludes: true, cursor: cursor.treeCursor
     });
-    const matches: Array<{
-      path: string;
-      line: number;
-      column: number;
-      text: string;
-      before: string[];
-      after: string[];
-    }> = [];
-    const page = (next?: Pick<ScanCursor, "treeCursor" | "pending">) => ({
-      results: matches,
-      matched_count: matchedCount,
-      returned_count: matches.length,
-      truncated: next !== undefined,
-      next_cursor: next ? encodeCursor({ ...next, matchedCount }) : undefined,
-      warnings: []
-    });
-
-    for (const [entryIndex, entry] of tree.entries.entries()) {
-      if (entry.type !== "file") {
-        continue;
-      }
-      if (!isIncludedByGlob(entry.path, options.include_globs) || isExcludedByGlob(entry.path, options.exclude_globs)) {
-        continue;
-      }
-      const resolved = await this.sandbox.resolve(entry.path);
-      const classification = await classifyFile(entry.path, resolved.absolutePath);
-      if (classification.is_binary) {
-        continue;
-      }
-      const text = await readFile(resolved.absolutePath, "utf8");
-      const lines = text.split(/\r?\n/);
-      const startLine = cursor.pending?.path === entry.path ? cursor.pending.line : 0;
-      for (let index = startLine; index < lines.length; index += 1) {
-        const lineText = lines[index];
-        const column = matcher.column(lineText);
-        if (column === undefined) {
+    for (const [index, entry] of tree.entries.entries()) {
+      if (entry.type !== "file" || !isIncludedByGlob(entry.path, options.include_globs) ||
+        isExcludedByGlob(entry.path, options.exclude_globs)) continue;
+      try {
+        const pending = await scan(entry.path);
+        if (pending) {
+          // Include this file in the next tree walk so its normal policies still apply.
+          const previous = tree.entries[index - 1];
+          return finish({ treeCursor: previous ? encodeTreeCursor(previous.path) : cursor.treeCursor, pending });
+        }
+      } catch (error) {
+        if (error instanceof SearchRecordLimitError || error instanceof RepoReaderError && error.code === "SECRET_CANDIDATE_BLOCKED") {
+          page.warnings.add("Skipped oversized records or sensitive files.");
           continue;
         }
-        if (matches.length === maxResults) {
-          // Keep the next match's file in the tree walk so its normal path policies still apply.
-          const previous = tree.entries[entryIndex - 1];
-          return page({
-            treeCursor: previous ? encodeTreeCursor(previous.path) : cursor.treeCursor,
-            pending: { path: entry.path, line: index }
-          });
-        }
-        matchedCount += 1;
-        matches.push({
-          path: entry.path,
-          line: index + 1,
-          column,
-          text: lineText,
-          before: lines.slice(Math.max(0, index - contextLines), index),
-          after: lines.slice(index + 1, index + 1 + contextLines)
-        });
+        throw error;
       }
     }
-
-    return page(tree.next_cursor ? { treeCursor: tree.next_cursor } : undefined);
-  }
-}
-
-function createMatcher(options: SearchOptions): { column: (line: string) => number | undefined } {
-  if (options.mode === "regex") {
-    try {
-      const regex = new RegExp(options.query, "i");
-      return {
-        column: (line: string) => {
-          const index = line.search(regex);
-          return index >= 0 ? index + 1 : undefined;
-        }
-      };
-    } catch {
-      throw new RepoReaderError("VALIDATION_ERROR", "Invalid regex query.");
-    }
-  }
-
-  const query = options.query.toLowerCase();
-  return {
-    column: (line: string) => {
-      const index = line.toLowerCase().indexOf(query);
-      return index >= 0 ? index + 1 : undefined;
-    }
-  };
-}
-
-function encodeCursor(cursor: ScanCursor): string {
-  return `v2:${Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url")}`;
-}
-
-function parseCursor(cursor?: string): ScanCursor {
-  if (cursor === undefined) {
-    return { matchedCount: 0 };
-  }
-  if (!cursor.startsWith("v2:")) {
-    throw new RepoReaderError("VALIDATION_ERROR", "Invalid search cursor.");
-  }
-  try {
-    return ScanCursorSchema.parse(JSON.parse(Buffer.from(cursor.slice(3), "base64url").toString("utf8")));
-  } catch {
-    throw new RepoReaderError("VALIDATION_ERROR", "Invalid search cursor.");
+    return finish(tree.next_cursor ? { treeCursor: tree.next_cursor } : undefined);
   }
 }

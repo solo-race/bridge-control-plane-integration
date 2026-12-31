@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import {
-  chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, utimes, writeFile
+  chmod, link, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, stat, symlink, utimes, writeFile,
+  type FileHandle
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, onTestFinished, test } from "vitest";
+import { expect, onTestFinished, test, vi } from "vitest";
 import { MAX_CHUNK_BYTES, UploadFileResultSchema } from "../src/contracts/file-transfer.contract.js";
 import { FileTransferService } from "../src/services/file-transfer-service.js";
 import { RootRegistry } from "../src/services/root-registry.js";
@@ -165,6 +166,29 @@ test("requires an exact old digest, rechecks it on completion and preserves the 
   expect(await readFile(path, "utf8")).toBe("new version");
   if (process.platform !== "win32") expect((await stat(path)).mode & 0o777).toBe(0o750);
   expect(await service.upload(last)).toMatchObject({ complete: true, changed: false });
+});
+
+test("overwrites scan the old target once on admission and once immediately before publication", async () => {
+  const { path, service } = await setup();
+  const blockCount = 6;
+  const old = Buffer.alloc(blockCount * MAX_CHUNK_BYTES, 1);
+  const bytes = Buffer.alloc(old.length, 2);
+  const input = { ...upload(bytes), expected_old_sha256: hash(old) };
+  await writeFile(path, old);
+  const handle = await open(path, "r");
+  const prototype = Object.getPrototypeOf(handle) as FileHandle;
+  await handle.close();
+  const read = vi.spyOn(prototype, "read");
+  onTestFinished(() => read.mockRestore());
+
+  for (let offset = 0; offset < bytes.length; offset += MAX_CHUNK_BYTES) {
+    const end = offset + MAX_CHUNK_BYTES;
+    const result = await service.upload({ ...input, ...chunk(offset, bytes.subarray(offset, end)) });
+    expect(result).toMatchObject({ next_offset: end, complete: end === bytes.length });
+    // Private scratch is read only at completion, once, before final target validation.
+    expect(read).toHaveBeenCalledTimes(result.complete ? 2 * blockCount + 1 : blockCount);
+  }
+  expect((await readFile(path)).equals(bytes)).toBe(true);
 });
 
 test("applies enabled, allow/deny and full-size policy on every call, even after permissions change", async () => {

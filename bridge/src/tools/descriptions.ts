@@ -4,7 +4,7 @@ export const descriptions = {
   repo_last_write: "Use this when resuming after a write or checking what the latest write changed. It returns safe receipt metadata only.",
   repo_operation_ledger: "Use this when inspecting receipt history. Use repo_last_write for the latest.",
   repo_tree: "Use this when browsing repository paths.",
-  repo_search: "Use this when locating code, text, usages, or likely files. Prefer it before reading multiple files.",
+  repo_search: "Use this when searching repository text or streaming one file_path by line range, literal or regex. Use format=jsonl with filters and select for logs. Page with next_cursor; at file EOF reuse it to poll for appended records.",
   repo_fetch_file: "Use this when reading text from one file or line range.",
   repo_download_file: "Use this when reading exact bytes. Resume with next_offset and expected_sha256.",
   repo_upload_file: "Use this when uploading base64 chunks. Repeat size and SHA-256 without data to resume.",

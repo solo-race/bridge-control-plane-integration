@@ -12,6 +12,13 @@ type SecretValueMatch = {
 const SENSITIVE_KEY =
   String.raw`(?:[A-Za-z0-9_]+_)?(?:api[_-]?key|access[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|refresh[_-]?token|private[_-]?key|token|secret|password|passwd|pwd)`;
 
+// A projection strips the key/value syntax used by the full-text patterns.
+// Check the key separately before exposing or comparing a decoded value.
+const SECRET_FIELD = new RegExp(String.raw`\b(?:${SENSITIVE_KEY}|authorization)$`, "i");
+export function isSecretField(name: string): boolean {
+  return SECRET_FIELD.test(name);
+}
+
 const PRIVATE_KEY_TYPES = ["RSA ", "EC ", "DSA ", "OPENSSH "];
 const OPTIONAL_KEY_TYPE = `(?:${PRIVATE_KEY_TYPES.join("|")})?`;
 const keyMarker = (action: string, type = OPTIONAL_KEY_TYPE) => `-----${action} ${type}PRIVATE KEY-----`;
@@ -72,11 +79,17 @@ export function findSecretValues(text: string): SecretValueMatch[] {
 }
 
 export function redactSecretValues(text: string): string {
-  let redacted = text;
-  for (const match of findSecretValues(text).reverse()) {
-    redacted = `${redacted.slice(0, match.start)}[REDACTED_SECRET]${redacted.slice(match.end)}`;
+  const matches = findSecretValues(text);
+  if (!matches.length) return text;
+  // Build once: rewriting a multi-MiB log line for each value is quadratic.
+  const parts: string[] = [];
+  let start = 0;
+  for (const match of matches) {
+    parts.push(text.slice(start, match.start), "[REDACTED_SECRET]");
+    start = match.end;
   }
-  return redacted;
+  parts.push(text.slice(start));
+  return parts.join("");
 }
 
 function removeOverlappingMatches(matches: SecretValueMatch[]): SecretValueMatch[] {

@@ -73,9 +73,10 @@ export const treeHandler: ToolHandler = async (input, context) => safeTool<RepoT
   return createSuccessEnvelope(result, `Returned ${result.entries.length} tree entries.`);
 });
 
-export const searchHandler: ToolHandler = async (input, context) => safeTool<SearchInput>("repo_search", input, async (args) => {
+export const searchHandler: ToolHandler = async (input, context, signal) => safeTool<SearchInput>("repo_search", input, async (args) => {
   const repo = context.registry.get(args.repo_id);
-  const result = await new SearchService(new PathSandbox(repo.root)).search(args);
+  const { max_bytes_per_file, max_total_bytes } = context.registry.limits;
+  const result = await new SearchService(new PathSandbox(repo.root), Math.min(max_bytes_per_file, max_total_bytes)).search(args, signal);
   audit({ tool: "repo_search", repo_id: args.repo_id, counts: { results: result.returned_count }, truncated: result.truncated });
   const summary = result.truncated
     ? `Returned ${result.returned_count} search results so far; continue with next_cursor.`

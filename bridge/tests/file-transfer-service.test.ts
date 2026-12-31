@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { link, mkdir, mkdtemp, open, rm, symlink, truncate, writeFile, type FileHandle } from "node:fs/promises";
+import { link, mkdir, mkdtemp, open, rename, rm, symlink, truncate, writeFile, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, onTestFinished, test, vi } from "vitest";
@@ -19,7 +19,7 @@ async function setup() {
   await mkdir(join(root, "docs"));
   const repo = { root, repo_id: file.repo_id, display_name: "Sample" };
   const registry = await RootRegistry.fromConfig({ repos: [repo] });
-  return { root, repo, path: join(root, file.path), service: new FileTransferService(registry) };
+  return { root, repo, registry, path: join(root, file.path), service: new FileTransferService(registry) };
 }
 
 test("unexpected transfer failures are sanitized and not advertised as retryable", async () => {
@@ -77,6 +77,77 @@ test("honors configured per-read quotas and rejects same-size drift on resume", 
   }
 });
 
+test("one streaming pass backs concurrent, out-of-order reads across connections and expires safely", async () => {
+  const { path, service, registry } = await setup();
+  const count = 8;
+  const bytes = Buffer.concat(Array.from({ length: count }, (_, index) => Buffer.alloc(MAX_CHUNK_BYTES, index)));
+  await writeFile(path, bytes);
+  const handle = await open(path, "r");
+  const prototype = Object.getPrototypeOf(handle) as FileHandle;
+  await handle.close();
+  const read = vi.spyOn(prototype, "read");
+  onTestFinished(() => read.mockRestore());
+
+  const meta = await service.download({ ...file, max_bytes: 0 });
+  const request = { ...file, expected_sha256: meta.sha256 };
+  expect(meta.sha256).toBe(hash(bytes));
+  expect(read).toHaveBeenCalledTimes(count);
+  for (let i = 0; i < count; i++) {
+    expect(read).toHaveBeenNthCalledWith(i + 1, expect.any(Buffer), 0, MAX_CHUNK_BYTES, i * MAX_CHUNK_BYTES);
+  }
+  read.mockClear();
+  const parts = await Promise.all(Array.from({ length: count }, (_, index) => {
+    const offset = (count - 1 - index) * MAX_CHUNK_BYTES;
+    return new FileTransferService(registry).download({ ...request, offset });
+  }));
+  expect(read).toHaveBeenCalledTimes(count);
+  expect(Buffer.concat(parts.reverse().map(part => Buffer.from(part.data_base64, "base64"))).equals(bytes)).toBe(true);
+  read.mockClear();
+  const offset = 3 * MAX_CHUNK_BYTES - 2;
+  const expected = bytes.subarray(offset, offset + 4);
+  expect(await service.download({ ...request, offset, max_bytes: 4 }))
+    .toMatchObject({ data_base64: expected.toString("base64"), chunk_sha256: hash(expected) });
+  expect(read).toHaveBeenCalledTimes(2);
+
+  read.mockClear();
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 11 * 60_000);
+  onTestFinished(() => now.mockRestore());
+  expect(await service.download({ ...request, max_bytes: 0 })).toEqual(meta);
+  expect(read).toHaveBeenCalledTimes(count);
+});
+
+test("never trusts even identical file metadata when a resumed block has different bytes", async () => {
+  const { path, service } = await setup();
+  await writeFile(path, Buffer.alloc(2 * MAX_CHUNK_BYTES, 7));
+  const { sha256 } = await service.download(file);
+  const handle = await open(path, "r");
+  const prototype = Object.getPrototypeOf(handle) as FileHandle;
+  await handle.close();
+  // Simulate a disk returning zeroes instead of the verified second block,
+  // with no observable change to path, size, inode, or timestamps.
+  const read = vi.spyOn(prototype, "read").mockResolvedValueOnce({
+    bytesRead: MAX_CHUNK_BYTES, buffer: Buffer.alloc(MAX_CHUNK_BYTES)
+  });
+  onTestFinished(() => read.mockRestore());
+  await expect(service.download({ ...file, offset: MAX_CHUNK_BYTES, expected_sha256: sha256 })).rejects
+    .toMatchObject({ diagnostics: { reason: "FILE_CHANGED" } });
+});
+
+test("resumes report replacement, truncation and removal even when requesting an unchanged prefix", async () => {
+  const { path, service } = await setup();
+  await writeFile(path, "prefix1");
+  const { sha256 } = await service.download(file);
+  const request = { ...file, max_bytes: 1, offset: 1, expected_sha256: sha256 };
+  const error = { diagnostics: { reason: "FILE_CHANGED" } };
+  await writeFile(path + ".new", "prefix2");
+  await rename(path + ".new", path);
+  await expect(service.download(request)).rejects.toMatchObject(error);
+  await truncate(path, 4);
+  await expect(service.download(request)).rejects.toMatchObject(error);
+  await rm(path);
+  await expect(service.download(request)).rejects.toMatchObject(error);
+});
+
 test("does not reuse a file's contents when a same-size replacement has identical timestamps", async () => {
   const { service, path } = await setup();
   const secret = "password=synthetic-value";
@@ -112,6 +183,16 @@ test("never splits scanner input within a long credential line, including late b
   const token = Buffer.from('password="synthetic-value"\n');
   await writeFile(path, Buffer.concat([head, line, token]));
   await expect(service.download({ ...file, max_bytes: 0 })).rejects
+    .toMatchObject({ code: "SECRET_CANDIDATE_BLOCKED" });
+});
+
+test("recognizes arbitrarily split assignments without rejecting split placeholders", async () => {
+  const { service, path } = await setup();
+  const prefix = "x".repeat(MAX_CHUNK_BYTES - 1) + "测\rpassword" + " ".repeat(MAX_CHUNK_BYTES * 2);
+  await writeFile(path, prefix + '="example"');
+  expect((await service.download({ ...file, max_bytes: 0 })).complete).toBe(false);
+  await writeFile(path, prefix + '="' + "测".repeat(MAX_CHUNK_BYTES) + '"');
+  await expect(service.download({ ...file, max_bytes: 1 })).rejects
     .toMatchObject({ code: "SECRET_CANDIDATE_BLOCKED" });
 });
 

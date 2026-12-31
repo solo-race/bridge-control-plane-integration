@@ -38,7 +38,7 @@ export const developerTools = [
   defineTool({ name: "repo_policy_explain", title: "Explain repository policy", package: "developer", tier: "default", annotations: readOnlyAnnotations, handler: policyExplainHandler }),
   defineTool({ name: "repo_last_write", title: "Read last write receipt", package: "developer", tier: "default", annotations: readOnlyAnnotations, handler: lastWriteHandler }),
   defineTool({ name: "repo_tree", title: "Inspect repository tree", package: "developer", tier: "default", annotations: readOnlyAnnotations, handler: treeHandler }),
-  defineTool({ name: "repo_search", title: "Search repository text", package: "developer", tier: "default", annotations: readOnlyAnnotations, handler: searchHandler }),
+  defineTool({ name: "repo_search", title: "Search repository text", package: "developer", tier: "default", annotations: readOnlyAnnotations, handler: searchHandler, preserveInputSchema: true }),
   defineTool({ name: "repo_fetch_file", title: "Fetch one file", package: "developer", tier: "default", annotations: readOnlyAnnotations, handler: fetchFileHandler }),
   defineTool({ name: "repo_download_file", title: "Download a verified file chunk", package: "developer", tier: "default", annotations: readOnlyAnnotations, handler: downloadFileHandler, preserveInputSchema: true }),
   defineTool({ name: "repo_upload_file", title: "Upload a verified file chunk", package: "developer", tier: "default", annotations: writeAnnotations, handler: uploadFileHandler, preserveInputSchema: true }),

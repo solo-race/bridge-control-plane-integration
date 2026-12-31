@@ -112,8 +112,82 @@ files.
 
 ### `repo_search`
 
-**Read-only.** Searches approved text files for names, strings, usages, TODOs,
-or likely entry points. Results include repo-relative paths and bounded context.
+**Read-only.** Search the repository with `query` and optional
+`include_globs` / `exclude_globs`, or supply one approved `file_path`
+instead of globs. Both modes scan incrementally without a file index.
+The file must pass the normal path, exclusion, binary and secret checks.
+
+For example, find failures in part of a large log. Lines are 1-based,
+inclusive; `context_lines` requests up to five lines on **each** side inside
+the range. Omit `query` to read the range. The default is case-insensitive
+literal search; regex uses case-insensitive RE2 syntax (no lookaround or
+backreferences). A match returns the first column on that line.
+
+```json
+{
+  "repo_id": "demo", "file_path": "logs/build.log",
+  "query": "error|test failed", "mode": "regex",
+  "start_line": 500, "end_line": 25000, "context_lines": 2,
+  "max_results": 10, "max_bytes": 8192
+}
+```
+
+Files are text unless explicitly requested otherwise. To retrieve just the
+IDs and statuses of failed tool results in a session with these fields:
+
+```json
+{
+  "repo_id": "demo", "file_path": "logs/session.jsonl", "format": "jsonl",
+  "filters": [
+    {"field": "timestamp", "op": "gte", "value": "2026-06-01T10:00:00Z"},
+    {"field": "timestamp", "op": "lt", "value": "2026-06-01T11:00:00Z"},
+    {"field": "payload.type", "op": "eq", "value": "function_call_output"},
+    {"field": "payload.exit_code", "op": "gt", "value": 0}
+  ],
+  "select": ["timestamp", "payload.call_id", "payload.exit_code"],
+  "max_results": 20, "max_bytes": 4096
+}
+```
+
+- Structured queries require `select` (1–32 scalar fields) instead of text
+  matching or context. Each result contains `path`, `line` and `fields`,
+  keyed by the requested names; missing fields are omitted. Dotted JSON
+  paths include array indices, e.g. `calls.0.id`. No evaluation of expressions
+  or parsing of embedded JSON strings. Sensitive fields are masked before
+  comparison and projection.
+- Up to 16 filters are ANDed. Use `eq`, `ne`, `lt`, `lte`, `gt`, `gte`,
+  `contains` (case-sensitive substring) or `exists` (boolean value).
+  Ordering compares numbers or strings of the same type. Normalize times to
+  the same UTC format and precision for lexical ordering.
+- `jsonl` reads one record per line; `csv` uses unique nonempty headers,
+  string cells and one physical line per record (quoted commas and doubled
+  quotes supported). `json` reads one document, not a stream of array
+  elements; no line bounds or continuation. The per-line or JSON document
+  limit is 4 MiB, **not** a limit on the whole log. An oversized record
+  fails a single-file query; repository search skips the rest of that file
+  with a warning.
+- The page limit is 100 results and 128,000 UTF-8 bytes, further restricted
+  by `max_results`, `max_bytes` and configured read quotas. Bytes count
+  `JSON.stringify(results)`, including escaping and array delimiters, not the
+  cursor or MCP envelope. A large text match may return a marked excerpt
+  (`text_truncated`, no context). If even one projection or minimal excerpt
+  cannot fit, narrow the selection or raise the budget.
+- While `truncated` is true, repeat the same request with
+  `cursor: next_cursor`. Only page limits may change. `returned_count`
+  counts this page, `matched_count` the results so far. An empty completed
+  page means no more matches in this scan; check `warnings` for omissions.
+  Read and parse errors are errors, not empty pages.
+- For a single file, save the cursor even at EOF to poll for appends until
+  `end_line` is reached. An incomplete last JSONL row is retried after
+  append; a malformed newline-terminated row is an error. Extending an
+  unterminated line may re-emit it with a warning. Within one process the
+  cursor seeks to the next candidate plus any needed context; after restart
+  the scanner rebuilds redaction state from the start.
+- On `error.diagnostics.reason: FILE_CHANGED`, drop the cursor and restart.
+  Checkpoints detect replacement, shrinkage, timestamp changes at unchanged
+  length and changes to the first/last 4 KiB of the prior extent. Polling
+  assumes append-only growth; interior rewrites combined with growth can go
+  undetected. Use verified download for byte identity.
 
 ### `repo_fetch_file`
 
@@ -137,6 +211,14 @@ bound, with a warning. Use a full-file read when you need the file hash.
 `sha256` as `expected_sha256`. Stop at `complete: true` and verify the full
 size and SHA-256. Restart if the source changes. This is independent of
 delegation; it supports binary files and does not redact or return secret matches.
+
+The initial pass streams a full checksum, sensitive-content check and
+64 KiB block digests. Each continuation reauthorizes the path and verifies
+the blocks overlapping the requested range against the scanned digest set.
+Use aligned 64 KiB chunks for best throughput. One server process can reuse
+up to 32 such snapshots for ten minutes of inactivity; it retains no bytes
+or open files. A restart, eviction or cache miss requires a fresh pass.
+See [large-file benchmarks](LARGE_FILE_BENCHMARKS.md).
 
 ### `repo_preview_image`
 
@@ -221,6 +303,8 @@ Add `offset`, `data_base64` and optionally `chunk_sha256` per chunk. Start at
 zero, follow `next_offset`, and omit chunk fields to query progress after
 interruption. Retrying identical bytes is safe. Use `abort: true` to discard
 a partial upload. Only a complete verified file is published.
+An overwrite may reuse the verified target digest while staging chunks;
+publication independently checks the full current target again.
 
 Both directions allow up to 64 KiB per decoded chunk and 32 MiB per file.
 Read limits can further constrain a chunk. The **entire** upload must fit

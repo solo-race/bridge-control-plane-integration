@@ -65,6 +65,7 @@
     "express": "^5.1.0",
     "ignore": "catalog:",
     "pdfjs-dist": "4.10.38",
+    "re2js": "2.13.1",
     "saxes": "6.0.0",
     "typescript": "^5.9.3",
     "yauzl": "3.4.0",

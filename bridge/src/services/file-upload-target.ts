@@ -9,7 +9,9 @@ import { checkParents } from "./path-sandbox.js";
 
 type Target = { complete: true; bytes: Buffer } | { complete: false; mode?: number };
 
-export async function checkUploadTarget(approvedRoot: string, request: UploadFileInput): Promise<Target> {
+export async function checkUploadTarget(
+  approvedRoot: string, request: UploadFileInput, part?: { received: number; length: number }
+): Promise<Target> {
   const { path, expected_old_sha256 } = request;
   const root = await checkParents(approvedRoot, path, request.create_dirs || request.data_base64 === undefined ? "allow_missing" : "existing");
   const target = join(root, path);
@@ -23,8 +25,13 @@ export async function checkUploadTarget(approvedRoot: string, request: UploadFil
   if (stat.isSymbolicLink() || await realpath(target) !== target) {
     throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "Upload target cannot be a symbolic link or alias.");
   }
-  const existing = await readTransferSnapshot(target, stat);
-  if (existing.sha256 === request.sha256 && existing.bytes.length === request.size_bytes) {
+  // A verified old digest may admit another chunk to private scratch, never
+  // authorize publication or report completion. Progress queries and the final
+  // compare-before-rename (no part) always check all current bytes afresh.
+  const range = part && { offset: request.offset!, length: part.length, onlyForSha256: request.sha256 };
+  const resume = part?.received && request.sha256 !== expected_old_sha256 ? expected_old_sha256 : undefined;
+  const existing = await readTransferSnapshot(target, stat, range, resume);
+  if (existing.sha256 === request.sha256 && stat.size === request.size_bytes) {
     return { complete: true, bytes: existing.bytes };
   }
   if (!expected_old_sha256) {
