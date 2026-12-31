@@ -251,21 +251,11 @@ export class DelegationSupervisorStore {
    * publication and the operator's block clear write the same bytes through the
    * same path.
    */
-  private async writeState(state: AgentRunnerSupervisorState): Promise<void> {
-    // Readers do not take the writer mutex. On Windows their open handle can
-    // briefly prevent replacement. Keep the mutex and the same revision; never
-    // replay a clear after another publisher has acquired the record.
-    for (let attempt = 0; ; attempt++) {
+  private writeState(state: AgentRunnerSupervisorState): Promise<void> {
+    return retrySharedRename(async () => {
       await assertSafeRunDirectory(this.root, AGENT_RUNNER_RUNS_DIR);
-      try {
-        await atomicWriteJson(join(this.root, AGENT_RUNNER_SUPERVISOR_STATE_PATH), state);
-        return;
-      } catch (error) {
-        if (attempt >= 2 || !hasFsErrorCode(error, "EPERM", "EACCES", "EBUSY")
-          || (error as NodeJS.ErrnoException).syscall !== "rename") throw error;
-        await delay(MUTEX_RETRY_DELAY_MS);
-      }
-    }
+      await atomicWriteJson(join(this.root, AGENT_RUNNER_SUPERVISOR_STATE_PATH), state);
+    });
   }
 
   /**
@@ -327,8 +317,9 @@ export class DelegationSupervisorStore {
   }
 
   /** Release only the mutex this call acquired; anything else is left alone. */
-  private async releaseMutex(held: SupervisorMutex): Promise<void> {
-    await removeClaimedMarker(this.root, SUPERVISOR_MUTEX_RELATIVE_PATH, held, (path) => this.readMutexFile(path));
+  private releaseMutex(held: SupervisorMutex): Promise<void> {
+    return retrySharedRename(() =>
+      removeClaimedMarker(this.root, SUPERVISOR_MUTEX_RELATIVE_PATH, held, (path) => this.readMutexFile(path)));
   }
 
   /**
@@ -347,6 +338,22 @@ export class DelegationSupervisorStore {
       if (error instanceof SyntaxError || error instanceof z.ZodError
         || error instanceof RepoReaderError && error.code === "AGENT_RUN_ARTIFACT_INVALID") throw mutexUnavailableError();
       throw error;
+    }
+  }
+}
+
+// On Windows a reader of either the state or its mutex can briefly prevent
+// replacement. Retry only that step, never the mutation: writes keep their
+// revision under the mutex, and release rechecks the token on each attempt.
+async function retrySharedRename(action: () => Promise<unknown>): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await action();
+      return;
+    } catch (error) {
+      if (attempt >= 2 || !hasFsErrorCode(error, "EPERM", "EACCES", "EBUSY")
+        || (error as NodeJS.ErrnoException).syscall !== "rename") throw error;
+      await delay(MUTEX_RETRY_DELAY_MS);
     }
   }
 }

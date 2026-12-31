@@ -84,6 +84,28 @@ describe("supervisor admission-block clear under publication contention", () => 
     await expect(access(join(root, SUPERVISOR_MUTEX_RELATIVE_PATH))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  test.each([false, true])("rechecks ownership after a blocked mutex rename (new holder: %s)", async (replaced) => {
+    const root = await createRoot();
+    const store = new DelegationSupervisorStore(root);
+    await writeBlockedState(store);
+    const mutex = join(root, SUPERVISOR_MUTEX_RELATIVE_PATH);
+    const nextToken = randomUUID();
+    const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    vi.mocked(rename).mockImplementationOnce(fs.rename).mockImplementationOnce(async (path) => {
+      expect(path).toBe(mutex);
+      if (replaced) {
+        const holder = JSON.parse(await readFile(mutex, "utf8"));
+        await writeFile(mutex, JSON.stringify({ ...holder, token: nextToken }));
+      }
+      throw Object.assign(new Error("sharing violation"), { code: "EPERM", syscall: "rename" });
+    });
+    await expect(store.clearAdmissionBlock(BLOCKED_RUN_ID)).resolves.toMatchObject({
+      cleared: true, state: { revision: 4, blocked_run_ids: [OTHER_BLOCKED_RUN_ID] }
+    });
+    if (replaced) expect(JSON.parse(await readFile(mutex, "utf8")).token).toBe(nextToken);
+    else await expect(access(mutex)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   test("clears the operator's target after a publication hold that outlasts a quick retry", async () => {
     const root = await createRoot();
     const mutexPath = join(root, SUPERVISOR_MUTEX_RELATIVE_PATH);
