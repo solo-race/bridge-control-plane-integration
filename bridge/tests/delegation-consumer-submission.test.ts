@@ -12,12 +12,15 @@ import {
   type AgentRunnerStatus
 } from "../src/delegation/artifact-contracts.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
+import * as artifacts from "../src/delegation/safe-artifact.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationFailureStore } from "../src/delegation/failure-store.js";
 import { CancelIntentStore } from "../src/delegation/cancel-intent-store.js";
 import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
+import { requestLocalCancellation } from "../src/runner/cancel-codex-run.js";
 import { CodexControlPlaneAdapter } from "../src/runner/codex-control-plane-adapter.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { ConsumerSession } from "../src/runner/delegation-session.js";
 import { RepoReaderError } from "../src/runtime/errors.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { RootRegistry } from "../src/services/root-registry.js";
@@ -55,6 +58,73 @@ describe("DelegationConsumer submitClaimed", () => {
       expect((await readEvents(fixture.root, runId)).at(-1)?.summary).toBe("CODEX_WORKER_UNAVAILABLE: " + reason);
     }
   );
+
+  test.each([
+    ["cancel_requested", "interrupted"],
+    ["runtime_budget_exhausted", "timed_out"]
+  ] as const)("a %s recorded during terminal rejection wins the status and event", async (reason, expected) => {
+    const fixture = await createFixture("submit-project-not-found");
+    const input = { repoId: "fixture", runId: "2026-08-28T130100Z-reject-stop" };
+    const consumer = await claimRun(fixture, input.runId);
+    // Finish the real intent write during the terminal writer's lease/status
+    // validation, after Plane rejected the request and before status publication.
+    const read = ConsumerSession.prototype.readSelectedStatus;
+    const spy = vi.spyOn(ConsumerSession.prototype, "readSelectedStatus")
+      .mockImplementation(async function (this: ConsumerSession, selected, allowTerminal) {
+        const current = await read.call(this, selected, allowTerminal);
+        if (!allowTerminal) {
+          await new CancelIntentStore(fixture.root).requestCancel({ ...input, reason });
+        }
+        return current;
+      });
+    try {
+      const result = await consumer.submitClaimed(input);
+      expect(await new CancelIntentStore(fixture.root).read(input.repoId, input.runId)).toMatchObject({ reason });
+      expect(result).toMatchObject({ submissionStopReason: "stopped", status: { status: expected } });
+      expect(result).not.toHaveProperty("admissionFailure");
+      expect(await readStatus(fixture.root, input.runId)).toMatchObject({ status: expected, revision: 2 });
+      const events = await readEvents(fixture.root, input.runId);
+      expect(events.map(event => event.event_type)).toEqual(["claimed", expected]);
+      expect(events.at(-1)?.summary).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test("a cancellation that read claimed before terminal rejection cannot publish a late intent", async () => {
+    const fixture = await createFixture("submit-project-not-found");
+    const input = { repoId: "fixture", runId: "2026-08-28T130100Z-reject-first" };
+    const consumer = await claimRun(fixture, input.runId);
+    // Start the CLI after the decision, but hold the actual status write
+    // until the CLI has tried to publish. No sleeps or race-by-retry.
+    let contended!: () => void;
+    const waiting = new Promise<void>(resolve => { contended = resolve; });
+    const create = artifacts.createExclusiveRunJson;
+    const marker = vi.spyOn(artifacts, "createExclusiveRunJson").mockImplementation(async (...args) => {
+      const created = await create(...args);
+      if (!created && args[1].endsWith(".tmp-lock")) contended();
+      return created;
+    });
+    let cancellation: ReturnType<typeof requestLocalCancellation> | undefined;
+    const write = DelegationRunStore.prototype.writeStatus;
+    const writer = vi.spyOn(DelegationRunStore.prototype, "writeStatus")
+      .mockImplementationOnce(async function (this: DelegationRunStore, next) {
+        cancellation = requestLocalCancellation(fixture.root, { repo_id: input.repoId, run_id: input.runId });
+        await Promise.race([waiting, cancellation]);
+        return write.call(this, next);
+      });
+    try {
+      await expect(consumer.submitClaimed(input)).resolves.toMatchObject({
+        submissionStopReason: "terminal", status: { status: "failed" }
+      });
+      await expect(cancellation).resolves.toMatchObject({ status: "failed", cancel_state: "already_terminal" });
+      expect(await new CancelIntentStore(fixture.root).read(input.repoId, input.runId)).toBeUndefined();
+      expect((await readEvents(fixture.root, input.runId)).map(event => event.event_type)).toEqual(["claimed", "failed"]);
+    } finally {
+      writer.mockRestore();
+      marker.mockRestore();
+    }
+  });
 
   test("allows a worker starting up during admission and submits exactly once", async () => {
     const fixture = await createFixture("worker-starting");

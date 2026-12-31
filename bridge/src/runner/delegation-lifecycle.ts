@@ -1,5 +1,5 @@
 import { TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus } from "../delegation/artifact-contracts.js";
-import { CANCEL_UNRESOLVED_WARNING, type CancelIntentRecord } from "../delegation/cancel-intent-store.js";
+import { CANCEL_UNRESOLVED_WARNING, CancelIntentStore, type CancelIntentRecord } from "../delegation/cancel-intent-store.js";
 import { DelegationRunStore } from "../delegation/run-store.js";
 import { reanchorAttemptRuntime } from "../delegation/runtime-accounting.js";
 import { RepoReaderError } from "../runtime/errors.js";
@@ -135,7 +135,7 @@ function terminalOutcome(observed: SubmittedDelegationRun, intent?: CancelIntent
 export async function applyLifecycleStatus(
   consumer: ConsumerSession,
   subject: LifecycleSubject,
-  statusValue: TerminalTransition,
+  decision: TerminalTransition | { submissionRejection: string },
   evidence?: Awaited<ReturnType<typeof terminalEvidence>>
 ): Promise<AgentRunnerStatus> {
   const store = new DelegationRunStore(subject.root);
@@ -145,20 +145,31 @@ export async function applyLifecycleStatus(
   if (!existingStatus || existingStatus.revision !== subject.status.revision || existingStatus.status !== subject.status.status) {
     throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "Runner status changed during terminal observation.");
   }
-  const timestamp = new Date().toISOString();
-  const lifecycle = buildObservedLifecycleStatus(subject.status, statusValue, timestamp);
-  const status = await store.writeStatus(evidence === undefined ? lifecycle : {
-    ...lifecycle,
-    ...evidence.fields,
-    warnings: [...new Set([...lifecycle.warnings, ...evidence.warnings])]
-  });
+  const publish = async (outcome: TerminalTransition, summary?: string) => {
+    const lifecycle = buildObservedLifecycleStatus(subject.status, outcome, new Date().toISOString());
+    const status = await store.writeStatus(evidence === undefined ? lifecycle : {
+      ...lifecycle,
+      ...evidence.fields,
+      warnings: [...new Set([...lifecycle.warnings, ...evidence.warnings])]
+    });
+    return { status, outcome, summary };
+  };
+  // Only a conclusive rejection can be superseded by a local stop. A bound
+  // operation's observed terminal remains authoritative.
+  const intents = new CancelIntentStore(subject.root);
+  const { status, outcome, summary } = typeof decision === "string"
+    ? await publish(decision, subject.summary)
+    : await intents.withSubmissionDecision(subject.runId, async () => {
+      const intent = await intents.read(subject.repoId, subject.runId);
+      return intent ? publish(STOP_INTENT_STATUS[intent.reason]) : publish("failed", decision.submissionRejection);
+    });
   await consumer.refreshOwnedLease(subject);
   await store.appendEventIfAbsent({
     repo_id: subject.repoId,
     run_id: subject.runId,
-    event_type: statusValue,
-    timestamp,
-    ...(subject.summary === undefined ? {} : { summary: subject.summary })
+    event_type: outcome,
+    timestamp: status.updated_at,
+    ...(summary === undefined ? {} : { summary })
   });
   return status;
 }

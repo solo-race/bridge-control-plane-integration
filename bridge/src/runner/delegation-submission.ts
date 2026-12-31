@@ -548,13 +548,12 @@ async function closeRejectedSubmission(
   code: SubmissionRejectionCode,
   detail?: string
 ): Promise<DelegationSubmissionStop> {
-  const intent = await loadStopIntent(consumer, selected.repoId, selected.runId);
-  if (intent !== undefined) return await closeStoppedUnboundRun(consumer, selected, status, intent);
   const subject = { repoId: selected.repoId, runId: selected.runId, root: selected.root, run: selected.run, status };
   const summary = detail ? `${code}: ${detail}` : code;
-  const failed = await applyLifecycleStatus(consumer, { ...subject, summary }, "failed");
+  const written = await applyLifecycleStatus(consumer, subject, { submissionRejection: summary });
+  if (written.status !== "failed") return { ...subject, status: written, submissionStopReason: "stopped" };
   return {
-    ...subject, status: failed, submissionStopReason: "terminal",
+    ...subject, status: written, submissionStopReason: "terminal",
     ...(code === "CODEX_WORKER_UNAVAILABLE" || code === "RUNNER_WORKER_CHECK_FAILED" ? { admissionFailure: code } : {})
   };
 }

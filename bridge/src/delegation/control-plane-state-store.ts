@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { z, ZodError } from "zod";
 import {
@@ -8,7 +9,7 @@ import {
   type AgentRunnerControlPlaneProjection,
   type AgentRunnerControlPlaneState
 } from "./artifact-contracts.js";
-import { recoverStaleMarker, removeClaimedMarker } from "./marker.js";
+import { recoverStaleMarker, removeClaimedMarker, retrySharedRename } from "./marker.js";
 import { assertSafeRunDirectory, createExclusiveRunJson, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 import { runPaths } from "../services/codex-run-paths.js";
 import { clockDate, nextTimestamp } from "./clock.js";
@@ -21,7 +22,6 @@ const MAX_CONTROL_PLANE_STATE_BYTES = 64 * 1024;
 export const CONTROL_PLANE_UPDATE_MUTEX_STALE_AFTER_MS = 5 * 60 * 1_000;
 
 const MAX_CONTROL_PLANE_UPDATE_MUTEX_BYTES = 8 * 1024;
-const CONTROL_PLANE_UPDATE_MUTEX_ATTEMPTS = 4;
 
 const MutexTimes = {
   created_at: z.string().max(64).datetime(),
@@ -34,11 +34,6 @@ const ControlPlaneUpdateMutexSchema = z.discriminatedUnion("schema_version", [
 ]);
 
 type ControlPlaneUpdateMutex = z.infer<typeof ControlPlaneUpdateMutexSchema>;
-
-type ControlPlaneUpdateMutexHandle = {
-  relative_path: string;
-  marker: ControlPlaneUpdateMutex;
-};
 
 type RunIdentity = Pick<AgentRunnerControlPlaneState, "repo_id" | "run_id">;
 type ControlPlaneStatePatch = Partial<Omit<AgentRunnerControlPlaneState, keyof RunIdentity | "observation_revision">>;
@@ -148,8 +143,7 @@ export class ControlPlaneStateStore {
     validateStateInput(input);
     const paths = runPaths(input.run_id);
     await assertSafeRunDirectory(this.root, paths.run_dir);
-    const handle = await acquireControlPlaneUpdateMutex(this.root, input.run_id, this.now);
-    try {
+    return withRunUpdateMutex(this.root, controlPlaneUpdateMutexPath(input.run_id), async () => {
       const current = await this.read(input.repo_id, input.run_id);
       if (current === undefined) throw stateNotFound(input.run_id);
       assertUpdateIdentity(input, current);
@@ -163,10 +157,7 @@ export class ControlPlaneStateStore {
       assertSerializedSize(next);
       await writeSafeRunJson(this.root, paths.control_plane_path, next);
       return next;
-    } finally {
-      await removeClaimedMarker(this.root, handle.relative_path, handle.marker,
-        (path) => readControlPlaneUpdateMutex(this.root, path));
-    }
+    }, { now: this.now });
   }
 }
 
@@ -174,24 +165,32 @@ export function controlPlaneUpdateMutexPath(runId: string): string {
   return `${runPaths(runId).control_plane_path}.tmp-lock`;
 }
 
-async function acquireControlPlaneUpdateMutex(
+/** Serialize a short read/decision/write across processes in a checked run directory. */
+export async function withRunUpdateMutex<T>(
   root: string,
-  runId: string,
-  now: () => Date
-): Promise<ControlPlaneUpdateMutexHandle> {
-  const relativePath = controlPlaneUpdateMutexPath(runId);
-  for (let attempt = 0; attempt < CONTROL_PLANE_UPDATE_MUTEX_ATTEMPTS; attempt += 1) {
+  relativePath: string,
+  update: () => Promise<T>,
+  { now = () => new Date(), waitMs = 0 } = {}
+): Promise<T> {
+  const deadline = performance.now() + waitMs;
+  const read = (path: string) => readControlPlaneUpdateMutex(root, path);
+  for (let attempt = 0; attempt < 4 || performance.now() < deadline; attempt++) {
     const marker = newControlPlaneUpdateMutex(now);
-    if (await createExclusiveRunJson(root, relativePath, marker)) return { relative_path: relativePath, marker };
-
-    const holder = await recoverStaleMarker(root, relativePath,
-      (path) => readControlPlaneUpdateMutex(root, path), (value) => isControlPlaneUpdateMutexStale(value, now));
-    if (holder === "active") {
-      throw mutexBusy(relativePath, "Runner control-plane state is being updated.");
+    if (await createExclusiveRunJson(root, relativePath, marker)) {
+      try {
+        return await update();
+      } finally {
+        await retrySharedRename(() => removeClaimedMarker(root, relativePath, marker, read));
+      }
     }
-    if (holder === "changed") throw mutexBusy(relativePath, "Runner control-plane update mutex changed during recovery.");
+    const holder = await recoverStaleMarker(root, relativePath, read, (value) => isControlPlaneUpdateMutexStale(value, now));
+    if (holder === "active") {
+      if (performance.now() >= deadline) throw mutexBusy(relativePath, "Runner state is being updated.");
+      await delay(10);
+    }
+    if (holder === "changed") throw mutexBusy(relativePath, "Runner update mutex changed during recovery.");
   }
-  throw mutexBusy(relativePath, "Runner control-plane state update contention did not settle.");
+  throw mutexBusy(relativePath, "Runner state update contention did not settle.");
 }
 
 function newControlPlaneUpdateMutex(now: () => Date): ControlPlaneUpdateMutex {

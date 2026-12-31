@@ -1,6 +1,6 @@
 import type { CodexCancelInput, CodexCancelReceipt } from "../contracts/codex-cancel.contract.js";
 import { TERMINAL_RUNNER_STATUSES } from "../delegation/artifact-contracts.js";
-import { CancelIntentStore, cancelIntentPath } from "../delegation/cancel-intent-store.js";
+import { CancellationAlreadyTerminal, CancelIntentStore, cancelIntentPath } from "../delegation/cancel-intent-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationRunStore } from "../delegation/run-store.js";
 import { RunnerLockStore } from "../delegation/runner-lock-store.js";
@@ -63,8 +63,13 @@ export async function requestLocalCancellation(
   if (binding && !matchesSubmissionMode(run, binding)) {
     throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "Control Plane operation binding does not match the selected run.");
   }
-  const record = await new CancelIntentStore(root).requestCancel({
-    repoId, runId, reason: "cancel_requested", operationId: binding?.operation_id
-  }, (path, bytes) => policy?.assertAllowed({ path, bytes, action: "write" }));
-  return { ...receipt, cancel_state: record.state, reason: record.reason, requested_at: record.requested_at };
+  try {
+    const record = await new CancelIntentStore(root).requestCancel({
+      repoId, runId, reason: "cancel_requested", operationId: binding?.operation_id
+    }, (path, bytes) => policy?.assertAllowed({ path, bytes, action: "write" }));
+    return { ...receipt, cancel_state: record.state, reason: record.reason, requested_at: record.requested_at };
+  } catch (error) {
+    if (!(error instanceof CancellationAlreadyTerminal)) throw error;
+    return { ...receipt, status: error.status, cancel_state: "already_terminal" };
+  }
 }
