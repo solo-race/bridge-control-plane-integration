@@ -86,6 +86,25 @@ function item_matches(item: Payload, thread_id: string, turn_id: string): boolea
   return (!("threadId" in item) || item.threadId === thread_id) && (!("turnId" in item) || item.turnId === turn_id);
 }
 
+function event_thread(params: Payload): string {
+  return String(params.threadId || params.reviewThreadId || params.sourceThreadId || params.thread?.id || "");
+}
+
+function matching_items(params: Payload, thread_id: string, turn_id: string): boolean {
+  for (const item of [params.turn, params.item, params.plan]) {
+    if (isObject(item) && !item_matches(item, thread_id, turn_id)) return false;
+  }
+  return !isObject(params.turn) || !("id" in params.turn) || params.turn.id === turn_id;
+}
+
+// A valid event for the probed turn supersedes an older read even if the
+// best-effort progress write is shed under SQLite contention.
+export function supersedes_probe(method: string, params: Payload, probe: Payload): boolean {
+  const thread_id = event_thread(params);
+  return (!thread_id || thread_id === probe.thread_id) && matching_items(params, probe.thread_id, probe.turn_id)
+    && !!(event_status(method, params) || progress_preview(method, params, null));
+}
+
 function incomplete(item: Payload): boolean {
   const status = normalize_status(item.status);
   return ACTIVE_STATUSES.has(status) || TURN_FAILURE_STATUSES.has(status);
@@ -392,7 +411,7 @@ export class TurnTracker {
   record_event(payload: Payload, { received_at = now_iso() } = {}): void {
     const params = isObject(payload.params) ? payload.params : isObject(payload.result) ? payload.result : {};
     const method = String(payload.method || "");
-    let thread_id = String(params.threadId || params.reviewThreadId || params.sourceThreadId || params.thread?.id || "");
+    let thread_id = event_thread(params);
     const explicit = String(params.turnId || params.reviewTurnId || params.turn?.id || "");
     const active_id = this.active.get(thread_id);
     let turn_id = explicit || active_id;
@@ -407,11 +426,8 @@ export class TurnTracker {
     }
     thread_id ||= current?.thread_id || "";
     if (!thread_id || (current && current.thread_id !== thread_id)) return;
-    for (const item of [params.turn, params.item, params.plan]) {
-      if (isObject(item) && !item_matches(item, thread_id, turn_id)) return;
-    }
+    if (!matching_items(params, thread_id, turn_id)) return;
     const raw_turn = isObject(params.turn) ? params.turn : {};
-    if ("id" in raw_turn && raw_turn.id !== turn_id) return;
     let status = event_status(method, params);
     if (status === "completed" && (raw_turn.error || params.error)) status = "failed";
     const evidence = method === "item/completed" ? [params.item] : status === "completed" ? raw_turn.items : null;

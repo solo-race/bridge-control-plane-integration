@@ -13,7 +13,7 @@ import { force_stop_runtime, WINDOWS_CMD } from "./runtime_process.js";
 import { TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
 import { is_sqlite_busy } from "./storage_database.js";
-import { snapshot_status, TurnTracker, type RegisterTurn } from "./turn_tracker.js";
+import { snapshot_status, supersedes_probe, TurnTracker, type RegisterTurn } from "./turn_tracker.js";
 
 type Child = ChildProcessWithoutNullStreams;
 type Timeout = number | null;
@@ -444,7 +444,7 @@ export class CodexAppServerClient {
     for (const params of this.interactions.flush_responses()) this.mark_resolved(params);
     const active = this.tracker.running_turns(this.process_generation);
     for (const [id, probe] of this.probes) {
-      if (!this.pending.has(id) && !active.some(t => t.turn_id === probe.turn_id && t.execution_json === probe.execution_json)) {
+      if (!this.pending.has(id) && (probe.superseded || !active.some(t => t.turn_id === probe.turn_id && t.execution_json === probe.execution_json))) {
         this.probes.delete(id);
       }
     }
@@ -464,6 +464,7 @@ export class CodexAppServerClient {
   }
 
   private probe_target(target: Payload): Payload | undefined {
+    if (target.superseded) return;
     const turn = this.storage.get_tracked_turn(target.turn_id);
     // A matching event since dispatch supersedes this potentially old read.
     if (turn && turn.process_generation === target.process_generation && turn.thread_id === target.thread_id
@@ -512,6 +513,11 @@ export class CodexAppServerClient {
       this.recent_events.push(event);
       if (this.recent_events.length > 1000) this.recent_events.shift();
       const turn_id = String(params.turnId || params.reviewTurnId || params.turn?.id || "");
+      if (turn_id && (id == null || is_supported_interaction_method(method))) {
+        for (const probe of this.probes.values()) {
+          if (probe.turn_id === turn_id && !probe.superseded && supersedes_probe(method, params, probe)) probe.superseded = true;
+        }
+      }
       const save = () => {
         this.tracker.record_event(event, { received_at });
         if (method.startsWith("turn/")) this.interactions.expire_settled_turn(turn_id);

@@ -204,6 +204,36 @@ it.each([
   }
 });
 
+it.each(["out of order", "foreign progress"])("checks probe freshness even when SQLite drops %s activity", async prompt => {
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  const writer = new DatabaseSync(storage.path);
+  try {
+    const { turn } = await client.turn_start({
+      ...overrides, thread_id: "thread", cwd: root, project_id: "project", effort: "high", summary: "auto",
+      input_items: [{ type: "text", text: prompt }],
+    });
+    writer.exec("BEGIN IMMEDIATE");
+    await vi.advanceTimersByTimeAsync(PROBE_AFTER_MS);
+    await vi.waitFor(() => expect(client.has_pending_receipts).toBe(true), { timeout: 3000 });
+    expect(client.status_snapshot({ include_recent_events: true }).recentEvents).toContainEqual(
+      expect.objectContaining({ method: "item/started" }));
+    writer.exec("ROLLBACK");
+    await vi.waitFor(() => expect(client.has_pending_receipts).toBe(false));
+    const current = storage.get_tracked_turn(turn.id)!;
+    if (prompt === "foreign progress") {
+      expect(current.status).toBe("completed");
+      expect(current.final_message).toBe("restored answer");
+    } else {
+      expect(current.status).toBe("running");
+      expect(current.completed_at).toBeNull();
+      await expect(client.turn_interrupt({ thread_id: "thread", turn_id: turn.id })).resolves.toMatchObject({ method: "turn/interrupt" });
+    }
+  } finally {
+    writer.close();
+    vi.useRealTimers();
+  }
+});
+
 it("does not replay an unconfirmed interrupt, and binds a late ACK only once to its own command", async () => {
   const { turn } = await start_turn("interrupt late ack");
   const target = { thread_id: "thread", turn_id: turn.id, timeout_seconds: 0.05 };

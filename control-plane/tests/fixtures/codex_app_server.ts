@@ -202,6 +202,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         break;
       }
       if (prompt === "out of order") event("item/started", { item: { type: "commandExecution" } });
+      if (prompt === "foreign progress") event("item/started", { item: { type: "commandExecution", threadId: "other" } });
       if (["render", "background", "ask", "approve"].includes(prompt)) turns.push({ id: turnId, status: "inProgress" });
       else if (prompt === "unrecognized") turns.push({ ...completed, status: "unknownFutureState" });
       else if (prompt === "idle") turns.push({ ...completed, status: { type: "idle" } });
