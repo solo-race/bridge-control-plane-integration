@@ -88,6 +88,25 @@ describe("DelegationConsumer submitClaimed", () => {
     expect(await new DelegationFailureStore(fixture.root).read(input.repoId, input.runId)).toBeUndefined();
   });
 
+  test("honors cancellation during admission backoff before probing a recovered worker", async () => {
+    const fixture = await createFixture("worker-db-unlocked");
+    const input = { repoId: "fixture", runId: "2026-08-28T130100Z-stop-between-probes" };
+    const consumer = await claimRun(fixture, input.runId);
+    const submission = consumer.submitClaimed(input);
+    const failures = new DelegationFailureStore(fixture.root);
+    await vi.waitFor(async () => {
+      expect((await failures.read(input.repoId, input.runId))?.last_failure).toMatchObject({
+        category: "sqlite_busy", retry_count: 0
+      });
+    }, { timeout: 10_000, interval: 10 });
+    await new CancelIntentStore(fixture.root).requestCancel({ ...input, reason: "cancel_requested" });
+    await expect(submission).resolves.toMatchObject({
+      submissionStopReason: "stopped", status: { status: "interrupted" }
+    });
+    expect((await readCalls(fixture.callLogPath)).slice(2).map(call => call.name)).toEqual(["codex_get_worker_status"]);
+    expect(await new DelegationAttemptStore(fixture.root).read(input.repoId, input.runId)).toBeUndefined();
+  });
+
   test.each([["worker-timeout-once", "timeout"], ["worker-db-unlocked", "sqlite_busy"]])(
     "retries the read-only worker probe after %s and submits just once", async (scenario, category) => {
       const fixture = await createFixture(scenario);
