@@ -86,8 +86,18 @@ export class StorageDatabase {
     if (this.db) return;
     mkdirSync(dirname(this.path), { recursive: true });
     const db = new DatabaseSync(this.path);
-    this.db = db;
     const start = performance.now();
+    // A single open attempt can wait at more than one SQLite statement.
+    // Only this private handle may use a shorter final slice. Publish it
+    // with the normal timeout, never changing an in-use connection.
+    let slice = BUSY_SLICE_MS;
+    const cap_wait = () => {
+      const left = Math.max(0, Math.floor(start + LOCK_BUDGET_MS - performance.now()));
+      if (left < slice) {
+        slice = left;
+        db.exec("PRAGMA busy_timeout=" + slice);
+      }
+    };
     try {
       db.exec("PRAGMA busy_timeout=" + BUSY_SLICE_MS);
       // Two first openers can contend even on the initial read. Share one
@@ -96,14 +106,18 @@ export class StorageDatabase {
       const migrate = with_busy_retry("open", () => {
         if (!configured) {
           if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal") {
+            cap_wait();
             try { db.exec("PRAGMA journal_mode=WAL"); }
             catch { /* An existing rollback journal is also usable. */ }
           }
+          cap_wait();
           db.exec("PRAGMA synchronous=NORMAL");
           configured = true;
         }
+        cap_wait();
         if (schema_is_current(db)) return false;
         // In rollback mode a reader can block COMMIT after BEGIN IMMEDIATE.
+        cap_wait();
         db.exec("BEGIN EXCLUSIVE");
         return true;
       });
@@ -111,9 +125,11 @@ export class StorageDatabase {
         // Another process may have migrated while we waited for the lock.
         if (!schema_is_current(db)) initialize_schema(db);
       });
+      if (slice !== BUSY_SLICE_MS) db.exec("PRAGMA busy_timeout=" + BUSY_SLICE_MS);
+      this.db = db;
     } catch (error) {
       if (isObject(error) && is_sqlite_busy(error) && !waits.has(error)) record_wait("open", start, 0, error);
-      this.close();
+      db.close();
       throw error;
     }
   }

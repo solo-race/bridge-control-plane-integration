@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { McpStorage } from "../src/storage.js";
-import { is_sqlite_busy, sqlite_busy_details } from "../src/storage_database.js";
+import { is_sqlite_busy, LOCK_BUDGET_MS, sqlite_busy_details } from "../src/storage_database.js";
 
 let path: string;
 let storage: McpStorage;
@@ -79,7 +79,9 @@ it("rechecks the schema after a competing connection finishes the migration", ()
   const statements: string[] = [];
   const exec = DatabaseSync.prototype.exec;
   const spy = vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (this: DatabaseSync, sql) {
-    if (this === peer.connection) {
+    // The first handle is the opener. Accessing peer.connection here would
+    // recursively open another handle before the first one is ready.
+    if (this === spy.mock.contexts[0]) {
       if (sql.startsWith("BEGIN")) storage.connect();
       statements.push(sql);
     }
@@ -130,6 +132,32 @@ it("opens for reading behind a DELETE reader, but secures a migration before doi
     storage.connection.exec("ROLLBACK");
     expect(peer.get("SELECT 1 FROM sqlite_schema WHERE name='idx_codex_workers_status'")).not.toBeNull();
   } finally {
+    peer.close();
+  }
+});
+
+it("does not give a migration a fresh wait after a slow WAL promotion", () => {
+  storage.connection.exec("PRAGMA journal_mode=DELETE; DROP INDEX idx_codex_workers_status; BEGIN; SELECT * FROM sqlite_schema");
+  const peer = new McpStorage(storage.path);
+  // Keep the reader real, but make the amount of budget left deterministic.
+  const now = vi.spyOn(performance, "now").mockReturnValue(0);
+  const exec = DatabaseSync.prototype.exec;
+  let remaining;
+  const spy = vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (this: DatabaseSync, sql) {
+    if (sql === "BEGIN EXCLUSIVE") remaining = this.prepare("PRAGMA busy_timeout").get()?.timeout;
+    try { exec.call(this, sql); }
+    finally { if (sql === "PRAGMA journal_mode=WAL") now.mockReturnValue(LOCK_BUDGET_MS - 15); }
+  });
+  try {
+    expect(() => peer.connect()).toThrow(/database is locked/);
+    expect(remaining).toBeLessThanOrEqual(15);
+    storage.connection.exec("ROLLBACK");
+    now.mockReturnValue(0);
+    peer.connect();
+    expect(peer.get("PRAGMA busy_timeout")).toEqual({ timeout: 100 });
+  } finally {
+    spy.mockRestore();
+    now.mockRestore();
     peer.close();
   }
 });
