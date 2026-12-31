@@ -173,7 +173,12 @@ server.setRequestHandler(CallToolRequestSchema, (request, { requestId }) => {
       if (scenario === "worker-contradiction") return toolSuccess({
         ok: true, admission: { ready: true, reason: "no_live_worker" }
       });
-      if (scenario === "worker-timeout") return new Promise(() => {});
+      if (scenario === "worker-timeout" || (scenario === "worker-timeout-once" && countCalls(name) === 1)) return new Promise(() => {});
+      if (scenario === "worker-db-locked" || (scenario === "worker-db-unlocked" && countCalls(name) === 1)) {
+        return toolError("CODEX_STATE_BUSY", "Untrusted path /private/db.", true, {
+          category: "sqlite_busy", lockWaitMs: 315, retryCount: 2
+        });
+      }
       if (scenario === "bad-worker-frames") {
         const call = countCalls(name);
         if (call === 1) process.stdout.write("{Untrusted invalid JSON\n");

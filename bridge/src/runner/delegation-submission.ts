@@ -58,6 +58,7 @@ import {
 } from "./delegation-recovery.js";
 
 const WORKER_ADMISSION_MS = 3_000;
+const WORKER_PROBE_MS = 1_000;
 const WORKER_POLL_MS = 250;
 const SUBMIT_BUSY_RETRY_DELAY_MS = 150;
 
@@ -94,26 +95,32 @@ async function admitNewSubmission(
     : Math.min(WORKER_ADMISSION_MS, Math.max(WORKER_POLL_MS, Math.floor(remaining / 2)));
   const deadline = performance.now() + budget;
   for (let retries = 0; ; retries++) {
-    let admission;
-    try {
-      admission = await adapter.workerAdmission(Math.max(1, Math.floor(deadline - performance.now())));
-    } catch (error) {
+    // A lost read-only probe must leave room to try again. All probes and
+    // poll delays share one deadline, never the submit/recovery budget.
+    const timeout = Math.min(WORKER_PROBE_MS, Math.max(1, Math.floor(deadline - performance.now())));
+    const admission = await adapter.workerAdmission(timeout).catch((error: unknown) => {
       if (!isControlPlaneError(error)) throw error;
-      // This check is read-only and precedes even the submit checkpoint.
-      // Record a transport/protocol failure, not a negative worker report.
-      await recordLastFailure(consumer, selected, error.diagnostics, retries);
-      return closeRejectedSubmission(consumer, selected, status, "RUNNER_WORKER_CHECK_FAILED", error.code);
-    }
+      return error;
+    });
     const stop = await loadStopIntent(consumer, selected.repoId, selected.runId);
     if (stop) return closeStoppedUnboundRun(consumer, selected, status, stop);
-    if (admission.ready) return;
-    if (deadline - performance.now() <= 2 * WORKER_POLL_MS) {
-      await recordLastFailure(consumer, selected, {
-        tool: "codex_get_worker_status", category: "worker_admission", worker_reason: admission.reason
-      }, retries);
-      return closeRejectedSubmission(consumer, selected, status, "CODEX_WORKER_UNAVAILABLE", admission.reason);
+    const failed = admission instanceof RepoReaderError;
+    if (!failed && admission.ready) return;
+    if (failed) await recordLastFailure(consumer, selected, admission.diagnostics, retries);
+    const retryable = !failed || (admission.retryable
+      && (admission.diagnostics.category === "timeout" || admission.diagnostics.category === "sqlite_busy"));
+    if (retryable && deadline - performance.now() > 2 * WORKER_POLL_MS) {
+      await delay(WORKER_POLL_MS);
+      const stopped = await stopBeforeSubmission(consumer, selected, status);
+      if (stopped) return stopped;
+      if (performance.now() < deadline) continue;
     }
-    await delay(WORKER_POLL_MS);
+    // A probe failure is not evidence that the worker is incompatible.
+    if (failed) return closeRejectedSubmission(consumer, selected, status, "RUNNER_WORKER_CHECK_FAILED", admission.code);
+    await recordLastFailure(consumer, selected, {
+      tool: "codex_get_worker_status", category: "worker_admission", worker_reason: admission.reason
+    }, retries);
+    return closeRejectedSubmission(consumer, selected, status, "CODEX_WORKER_UNAVAILABLE", admission.reason);
   }
 }
 
