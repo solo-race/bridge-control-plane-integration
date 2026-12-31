@@ -222,7 +222,8 @@ it.each(["owner", "peer"])("prefers the durable Pi settlement at the %s command 
   await wait("settled-without-ack");
   await seen({ state: "terminal", currentStatus: "interrupted" });
   if (who === "peer") {
-    storage.run("UPDATE codex_worker_commands SET updated_at = ? WHERE command_id = ?", [future_iso(-5), commandId]);
+    // The claim and receipt are recent, but neither resets the command budget.
+    storage.run("UPDATE codex_worker_commands SET created_at = ? WHERE command_id = ?", [future_iso(-5), commandId]);
     await new CentralWorker(connection("worker")).process_worker_commands();
   } else {
     await vi.advanceTimersByTimeAsync(1000);
@@ -236,6 +237,129 @@ it.each(["owner", "peer"])("prefers the durable Pi settlement at the %s command 
   touch("release-settlement");
   await Promise.all([done, command]);
   expect(storage.get_worker_command(commandId)?.status).toBe("completed");
+});
+
+it.each(["setup", "prompt"])("expires the Pi command while %s is in flight without ever sending a late abort", async mode => {
+  const setup = mode === "setup";
+  const { id, client, worker, read, done, commands, touch, wait } = quiet_turn("late ack", setup ? "hold-setup" : undefined);
+  await wait(setup ? "setup-sent" : "prompt-sent");
+  const { commandId } = await client.call("codex_interrupt_turn", { operation_id: id, timeout_seconds: 1 });
+  const interrupt = vi.spyOn(worker.service.pi_runner!, "interrupt");
+  const command = worker.process_worker_commands();
+  try {
+    await vi.waitFor(() => expect(interrupt).toHaveBeenCalled());
+    await vi.advanceTimersByTimeAsync(1001);
+    await command;
+    expect(await client.call("codex_get_worker_command_status", { command_id: commandId })).toMatchObject({
+      status: "timed_out", commandTimedOut: true, pollRecommended: false,
+    });
+    expect(read()).toMatchObject({ slotState: { claimed: true }, reconciliationState: { trustedTerminal: false } });
+  } finally {
+    touch("release-setup");
+    touch("release-ack");
+    touch("finish-abort");
+  }
+  await done;
+  expect(read()).toMatchObject({ status: "completed", slotState: { claimed: false }, reconciliationState: { trustedTerminal: true } });
+  expect(commands().map(command => command.type)).toEqual(["get_state", "prompt"]);
+  expect(read().runnerState.interrupt).toBeFalsy();
+  const final = await client.call("codex_get_worker_command_status", { command_id: commandId });
+  expect(final.status).toBe("timed_out");
+  expect(final.delivery).not.toHaveProperty("dispatchingAt");
+});
+
+it("does not send an expired inline interrupt when the Pi prompt is finally accepted", async () => {
+  const { id, worker, read, done, commands, touch, wait } = quiet_turn("late ack");
+  await wait("prompt-sent");
+  try {
+    const command = worker.service.call("codex_interrupt_turn", { operation_id: id, timeout_seconds: 1 });
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(await command).toMatchObject({ error: { code: "CODEX_SEND_FAILED" } });
+    expect(read().slotState.claimed).toBe(true);
+  } finally {
+    touch("release-ack");
+    touch("finish-abort");
+  }
+  await done;
+  expect(read().status).toBe("completed");
+  expect(commands().map(command => command.type)).toEqual(["get_state", "prompt"]);
+});
+
+it("revalidates Pi ownership before a deferred abort even when its original process is live", async () => {
+  const { submit, worker, storage, commands, wait, touch } = pi();
+  const id = submit("late ack").operationId;
+  worker.schedule_startable_operations();
+  const done = worker.service.operation_tasks.get(id)!.promise;
+  const command = { check: vi.fn(), before_send: vi.fn(), mark: vi.fn() };
+  try {
+    await wait("prompt-sent");
+    expect(worker.service.pi_runner!.interrupt(id, command)).toBe(true);
+    storage.update_operation(id, { lease_owner: "successor", status: "running", phase: "running" });
+  } finally {
+    touch("release-ack");
+    touch("finish-abort");
+  }
+  await done;
+  expect(storage.get_operation(id)).toMatchObject({ lease_owner: "successor", status: "running", completed_at: null });
+  expect(command.before_send).not.toHaveBeenCalled();
+  expect(command.mark).not.toHaveBeenCalled();
+  expect(commands().map(command => command.type)).toEqual(["get_state", "prompt"]);
+});
+
+it.each([
+  ["late", "completed", "acknowledgedAt", "completed"],
+  ["rejected", "failed", "rejectedAt", "completed"],
+  ["exit without ack", "unknown", null, "unknown_after_app_server_exit"],
+])("separates a %s Pi command receipt from the actual operation result", async (mode, commandStatus, field, result) => {
+  const { submit, worker, client, status, commands } = pi();
+  const operation_id = submit("cancel " + mode).operationId;
+  worker.schedule_startable_operations();
+  await vi.waitFor(() => expect(status(operation_id).executionObservation.method).toBe("text_delta"), { timeout: 4000 });
+  const { commandId } = await client.call("codex_interrupt_turn", { operation_id });
+  await worker.process_worker_commands();
+  const command = await client.call("codex_get_worker_command_status", { command_id: commandId });
+  expect(command).toMatchObject({
+    status: commandStatus, pollRecommended: false,
+    delivery: { claimedAt: expect.any(String), dispatchingAt: expect.any(String), sentAt: expect.any(String) },
+  });
+  if (field) expect(command.delivery[field]).toEqual(expect.any(String));
+  else {
+    expect(command.delivery).not.toHaveProperty("acknowledgedAt");
+    expect(command.delivery).not.toHaveProperty("rejectedAt");
+  }
+  expect(status(operation_id)).toMatchObject({ status: result, reconciliationState: { trustedTerminal: result === "completed" } });
+  expect(commands().filter(cmd => cmd.type === "abort")).toHaveLength(1);
+});
+
+it("keeps a Pi ACK without settlement separate from command timeout and prohibits retransmission", async () => {
+  const { id, client, worker, read, done, seen, commands } = quiet_turn("cancel ack only");
+  await seen({ method: "text_delta" });
+  const { commandId } = await client.call("codex_interrupt_turn", { operation_id: id, timeout_seconds: 10 });
+  const command = worker.process_worker_commands();
+  await vi.waitFor(() => expect(read().runnerState.interrupt).toHaveProperty("acknowledgedAt"), { timeout: 4000 });
+  await vi.advanceTimersByTimeAsync(10_000);
+  await command;
+  expect(await client.call("codex_get_worker_command_status", { command_id: commandId })).toMatchObject({
+    status: "timed_out", delivery: { sentAt: expect.any(String), acknowledgedAt: expect.any(String) },
+  });
+  expect(read()).toMatchObject({ slotState: { claimed: true }, status: "running", reconciliationState: { trustedTerminal: false } });
+  const duplicate = { check: vi.fn(), before_send: vi.fn(), mark: vi.fn() };
+  expect(worker.service.pi_runner!.interrupt(id, duplicate)).toEqual({ alreadyRequested: true });
+  expect(duplicate.before_send).not.toHaveBeenCalled();
+  expect(duplicate.mark).not.toHaveBeenCalled();
+  const second = await client.call("codex_interrupt_turn", { operation_id: id });
+  await worker.process_worker_commands();
+  const prior = await client.call("codex_get_worker_command_status", { command_id: second.commandId });
+  expect(prior).toMatchObject({
+    status: "completed", delivery: { reason: "already_requested" },
+    result: { alreadyRequested: true, terminalConfirmed: false, requestAccepted: true, interrupted: false },
+  });
+  expect(prior.delivery).not.toHaveProperty("dispatchingAt");
+  expect(prior.delivery).not.toHaveProperty("acknowledgedAt");
+  worker.service.operation_tasks.get(id)!.controller.abort();
+  await done;
+  expect(read().status).toBe("unknown_after_app_server_exit");
+  expect(commands().filter(cmd => cmd.type === "abort")).toHaveLength(1);
 });
 
 it.each([["late", "acknowledgedAt"], ["rejected", "rejectedAt"]])(

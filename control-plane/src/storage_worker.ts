@@ -209,6 +209,23 @@ export function withWorkers<T extends StorageConstructor>(Base: T) {
         : this.all("SELECT * FROM codex_worker_commands ORDER BY updated_at DESC LIMIT ?", [limit]);
     }
 
+    // Delivery order is SQLite insertion order, not the mutable updated_at
+    // (nor a wall clock with ties). Check older aliases inside the claim
+    // transaction even when the worker is scanning a later page.
+    has_prior_control(sequence: number, operation: string | null, turn: string | null, interaction: string | null): boolean {
+      return !!this.get(`
+        SELECT 1 FROM codex_worker_commands c
+         WHERE c.status IN ('queued', 'running') AND c.rowid < :sequence
+           AND ((c.command_type = 'codex_interrupt_turn' AND (
+             c.request_json ->> '$.arguments.operation_id' = :operation OR
+             COALESCE(c.request_json ->> '$.arguments.turn_id',
+               (SELECT turn_id FROM codex_operations WHERE operation_id = c.request_json ->> '$.arguments.operation_id')) = :turn))
+             OR (c.command_type = 'codex_answer_pending_interaction' AND (
+               c.request_json ->> '$.arguments.interaction_id' = :interaction OR
+               (SELECT turn_id FROM pending_interactions WHERE interaction_id = c.request_json ->> '$.arguments.interaction_id') = :turn)))
+         LIMIT 1`, { sequence, operation, turn, interaction });
+    }
+
     upsert_status_snapshot({ payload, ...snapshot }: Snapshot): void {
       this.execute_write_with_retry(`
         INSERT INTO codex_status_snapshots(snapshot_key, snapshot_type, payload_json, created_at, expires_at)

@@ -159,7 +159,7 @@ function execution_owner(path: string): DatabaseSync | null {
   }
 }
 
-async function foreground_tick(worker: CentralWorker, operation_id: string): Promise<void> {
+function foreground_tick(worker: CentralWorker, operation_id: string): void {
   // Only start the foreground operation and steering messages for its turn.
   const { storage, operations } = worker.service;
   const row = storage.get_operation(operation_id);
@@ -172,7 +172,7 @@ async function foreground_tick(worker: CentralWorker, operation_id: string): Pro
       }
     }
   }
-  await worker.process_worker_commands();
+  worker.tick_worker_commands();
 }
 
 async function wait(service: ToolService, operationId: string, seconds: number, signal: AbortSignal,
@@ -189,7 +189,7 @@ async function wait(service: ToolService, operationId: string, seconds: number, 
     if (remaining <= 0) return [124, {
       ...summary(state), ok: false, ...timeout("Timed out waiting for local delegation.", { operationId }).to_dict(),
     }];
-    if (worker) await foreground_tick(worker, operationId);
+    if (worker) foreground_tick(worker, operationId);
     await sleep(Math.min(remaining, 250), undefined, { signal });
   }
 }
@@ -220,6 +220,8 @@ async function run(service: ToolService, operation_id: string, seconds: number, 
     result = await wait(service, operation_id, seconds, signal, worker);
   } finally {
     signal.removeEventListener("abort", stop);
+    worker.stop();
+    await worker.drain_worker_commands();
     await stop_foreground(service, operation_id);
   }
   if (result[0] === 124) return [124, { ...result[1], ...summary(status(service, operation_id)), ok: false }];
@@ -239,6 +241,11 @@ async function send_control(service: ToolService, action: string, args: Payload,
   for (;;) {
     const command = service.worker.codex_get_worker_command_status({ command_id: commandId });
     if (command.status === "completed") return { ok: true, commandId, status: "completed" };
+    if (command.status === "unknown" || command.status === "timed_out") {
+      throw new CodexMcpError("LOCAL_CONTROL_UNCONFIRMED", "Control effect is not confirmed.", {
+        commandId, status: command.status, delivery: command.delivery,
+      });
+    }
     if (!["queued", "running"].includes(command.status)) {
       throw new CodexMcpError("LOCAL_CONTROL_FAILED", command.lastError || "Control failed.", { commandId });
     }

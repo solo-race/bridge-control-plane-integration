@@ -1,4 +1,3 @@
-import { hostname } from "node:os";
 import { command_delivery, type CommandDelivery } from "./command_delivery.js";
 import {
   bounded_int, canonical_json, isObject, json_loads_dict, optional_string, parse_iso, required_string, stored_resource_keys, type Payload,
@@ -13,10 +12,10 @@ import {
 } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
 import type { ToolService } from "./tools.js";
+import { local_process_exited, reconcile_command, worker_command } from "./worker_commands.js";
 
 const log = get_logger("worker_service");
 const SLOT_STARTING_STATUSES = [...OPERATION_STARTABLE_STATUSES].filter(status => status !== "queued");
-const localHost = hostname();
 
 // Internal cancellation is not part of the public JSON contract. A symbol
 // cannot be forged by a client or included in persisted request payloads.
@@ -145,8 +144,10 @@ export class WorkerService {
     const max_result_chars = bounded_int(args.max_result_chars ?? 12000, 0, 200000);
     const row = this.ctx.storage.get_worker_command(command_id);
     if (!row || !this.ctx.lifecycle.can_read_worker_command(row)) throw invalid_argument("Worker command was not found.", { command_id });
-    const payload = worker_command_row_to_tool(row, { include_result: Boolean(args.include_result ?? true), max_result_chars });
-    const pollRecommended = !["completed", "failed", "timed_out", "cancelled", "canceled"].includes(payload.status);
+    const current = reconcile_command(this.ctx, worker_command(row));
+    if (current !== row && !this.ctx.lifecycle.can_read_worker_command(current)) throw invalid_argument("Worker command was not found.", { command_id });
+    const payload = worker_command_row_to_tool(current, { include_result: Boolean(args.include_result ?? true), max_result_chars });
+    const pollRecommended = ["queued", "running"].includes(payload.status);
     const elapsedMs = Math.trunc(performance.now() - started);
     if (elapsedMs > 2000) {
       payload.slowStatusEndpoint = { code: "slow_status_endpoint", elapsedMs, toolName: "codex_get_worker_command_status" };
@@ -154,16 +155,9 @@ export class WorkerService {
     }
     return {
       ...payload, ok: true, elapsedMs, pollRecommended, recommendedPollAfterSeconds: pollRecommended ? 2 : 0,
-      nextRecommendedAction: pollRecommended ? "poll_worker_command" : payload.status === "timed_out" ? "inspect_worker_command" : "none",
+      nextRecommendedAction: pollRecommended ? "poll_worker_command" : ["timed_out", "unknown"].includes(payload.status) ? "inspect_worker_command" : "none",
     };
   }
-}
-
-// This only informs admission, never lease recovery or terminal decisions.
-function local_process_exited(row: Payload): boolean {
-  if (row.hostname !== localHost || !Number.isInteger(row.pid) || row.pid <= 0) return false;
-  try { process.kill(row.pid, 0); return false; }
-  catch (error) { return isObject(error) && error.code === "ESRCH"; }
 }
 
 export function worker_row_to_tool(row: Payload): Payload {
@@ -186,12 +180,13 @@ export function worker_row_to_tool(row: Payload): Payload {
 }
 
 function worker_command_row_to_tool(row: Payload, { include_result = true, max_result_chars = 12000 } = {}): Payload {
-  const timeout = String(row.result_json || "").includes('"commandTimedOut"')
-    || String(row.last_error || "").toLowerCase().includes("timed out");
-  const status = row.status === "running" && timeout ? "timed_out" : row.status;
+  const legacyTimeout = row.status === "running" && !row.delivery_json &&
+    (json_loads_dict(row.result_json).commandTimedOut === true || String(row.last_error || "").toLowerCase().includes("timed out"));
+  const status = legacyTimeout ? "timed_out" : row.status;
   return {
-    commandId: row.command_id, commandType: row.command_type, status, commandTimedOut: status === "timed_out" || timeout,
+    commandId: row.command_id, commandType: row.command_type, status, commandTimedOut: status === "timed_out",
     request: compact_worker_payload(json_loads_dict(row.request_json)),
+    delivery: compact_worker_payload(json_loads_dict(row.delivery_json)),
     ...bounded_worker_command_result(row.result_json, include_result, max_result_chars),
     workerId: row.worker_id, createdAt: row.created_at, updatedAt: row.updated_at,
     completedAt: row.completed_at, lastError: row.last_error,

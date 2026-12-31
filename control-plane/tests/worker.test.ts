@@ -6,6 +6,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { future_iso, now_iso, type Payload } from "../src/common.js";
 import { ServerConfig } from "../src/config.js";
 import { LocalWorktree } from "../src/local_workspace.js";
+import { COMMAND_APPROVAL_METHOD } from "../src/pending_interactions.js";
 import { sqlite_busy_details } from "../src/storage_database.js";
 import { ToolService } from "../src/tools.js";
 import { CentralWorker, worker_command_timeout_seconds } from "../src/worker.js";
@@ -715,7 +716,7 @@ it("expires a lost owner's queued or claimed interruption without replaying it o
   const call = vi.spyOn(worker.service.app_server!, "turn_interrupt");
   for (const status of ["queued", "running"]) {
     const { commandId } = await client.call("codex_interrupt_turn", { operation_id, timeout_seconds: 1 });
-    storage.run("UPDATE codex_worker_commands SET status = ?, updated_at = ?, worker_id = ? WHERE command_id = ?",
+    storage.run("UPDATE codex_worker_commands SET status = ?, created_at = ?, worker_id = ? WHERE command_id = ?",
       [status, future_iso(-5), status === "running" ? worker.worker_id : null, commandId]);
     await peer.process_worker_commands();
     await worker.process_worker_commands();
@@ -728,6 +729,194 @@ it("expires a lost owner's queued or claimed interruption without replaying it o
   }
   expect(call).not.toHaveBeenCalled();
   expect(peer.service.app_server).toBeNull();
+});
+
+it("does not claim a control in the gap between a Pi lease and startup, or after a lease transfer", async () => {
+  const { worker, client, storage, add } = setup();
+  const operation_id = "before-pi-start";
+  add(operation_id, { lease_owner: worker.worker_id }, { runner: "pi_rpc" });
+  worker.service.operation_tasks.set(operation_id, { controller: new AbortController(), promise: Promise.resolve() });
+  const { commandId } = await client.call("codex_interrupt_turn", { operation_id });
+  expect(worker.tick_worker_commands()).toEqual([]);
+  storage.update_operation(operation_id, { status: "starting_turn", attempt_count: 1, lease_owner: "successor" });
+  expect(worker.tick_worker_commands()).toEqual([]);
+  expect(storage.get_worker_command(commandId)).toMatchObject({ status: "queued", worker_id: null });
+  expect(storage.get_operation(operation_id)).toMatchObject({ status: "starting_turn", lease_owner: "successor" });
+});
+
+it("keeps daemon controls moving on later ticks while an independent interrupt is still on the wire", async () => {
+  const { client, worker, submit, join, storage } = setup({ max_active_turns_global: 1 });
+  const operation_id = submit("interrupt timeout");
+  worker.schedule_startable_operations();
+  await join();
+  const app = worker.service.app_server!;
+  const { commandId: slow } = await client.call("codex_interrupt_turn", { operation_id, timeout_seconds: 60 });
+  const daemon = new CentralWorker(worker.service, { interval_seconds: 0.1 });
+  const state = (command_id: string) => client.worker.codex_get_worker_command_status({ command_id });
+  const running = daemon.run_forever();
+  try {
+    await vi.waitFor(() => expect(state(slow).delivery.sentAt).toBeTruthy(), { timeout: 3000 });
+    const second = submit("queued behind the occupied slot");
+    const { commandId: fast } = await client.call("codex_interrupt_turn", { operation_id: second });
+    const { interaction_id } = app.interactions.create({
+      method: COMMAND_APPROVAL_METHOD, params: {}, app_server_request_id: 42,
+      timeout_seconds: 30, process_generation: app.process_generation,
+    });
+    const { commandId: reply } = await client.call("codex_answer_pending_interaction", { interaction_id, decision: "decline" });
+    await vi.waitFor(() => {
+      expect(state(fast)).toMatchObject({ status: "completed", result: { interrupted: true } });
+      expect(state(reply)).toMatchObject({ status: "completed", result: { answered: true } });
+    }, { timeout: 5000 });
+    expect(await app.interactions.wait_for_response(interaction_id, { timeout_seconds: 2 })).toEqual({ decision: "decline" });
+    expect(state(slow)).toMatchObject({ status: "running", delivery: {
+      claimedAt: expect.any(String), dispatchingAt: expect.any(String), sentAt: expect.any(String),
+    } });
+    expect(storage.get_operation(operation_id)?.status).toBe("running");
+  } finally {
+    daemon.stop();
+    await running;
+  }
+  expect(state(slow)).toMatchObject({ status: "unknown", pollRecommended: false, delivery: { reason: "worker_stopped" } });
+  expect(state(slow).delivery.acknowledgedAt).toBeUndefined();
+});
+
+it("limits live command RPCs even when many different turns are eligible", async () => {
+  const { client, worker, submit, join, storage, project, project_id } = setup();
+  submit("interrupt timeout");
+  worker.schedule_startable_operations();
+  await join();
+  const app = worker.service.app_server!;
+  for (let i = 0; i < 7; i++) {
+    const ids = { thread_id: "thread-" + i, turn_id: "synthetic-" + i };
+    storage.upsert_tracked_turn({ ...ids, status: "running", project_id, project_path: project,
+      process_generation: app.process_generation, started_at: now_iso(), updated_at: now_iso() });
+    await client.call("codex_interrupt_turn", ids);
+  }
+  try {
+    expect(worker.tick_worker_commands()).toHaveLength(4);
+    expect(worker.tick_worker_commands()).toHaveLength(0);
+    await vi.waitFor(() => {
+      expect(storage.list_app_server_events().filter(row => row.method === "turn/interrupt")).toHaveLength(4);
+    }, { timeout: 3000 });
+    expect(storage.list_worker_commands({ status: "running" })).toHaveLength(4);
+    expect(storage.list_worker_commands({ status: "queued" })).toHaveLength(3);
+  } finally {
+    worker.stop();
+    await worker.drain_worker_commands();
+  }
+  expect(storage.list_worker_commands({ status: "unknown" })).toHaveLength(4);
+});
+
+it("preserves FIFO across scan pages and operation-to-turn aliases, then discards a terminal turn's answer", async () => {
+  const { client, worker, storage, add, project, project_id } = setup();
+  const app = await worker.service.app();
+  const generation = app.process_generation;
+  const ids = { thread_id: "thread", turn_id: "live" };
+  const register = (turn_id: string, process_generation: number) => storage.upsert_tracked_turn({
+    thread_id: "thread", turn_id, process_generation, project_id, project_path: project,
+    status: "running", started_at: now_iso(), updated_at: now_iso(),
+  });
+  add("first");
+  const first = await client.call("codex_interrupt_turn", { operation_id: "first" });
+  storage.update_operation("first", { lease_owner: worker.worker_id });
+  register("foreign", generation + 1);
+  for (let i = 0; i < 63; i++) await client.call("codex_interrupt_turn", { ...ids, turn_id: "foreign" });
+  register("live", generation);
+  const { interaction_id } = app.interactions.create({
+    method: COMMAND_APPROVAL_METHOD, params: { threadId: ids.thread_id, turnId: ids.turn_id },
+    app_server_request_id: 1, process_generation: generation, timeout_seconds: 30,
+  });
+  const second = await client.call("codex_answer_pending_interaction", { interaction_id, decision: "decline" });
+  const independent = await client.call("codex_answer_pending_interaction", { interaction_id: "missing" });
+  expect(worker.tick_worker_commands()).toEqual([]);
+  // The first page didn't own a receipt yet. It must now serialize with
+  // the approval even though that command is on a different scan page.
+  storage.update_operation("first", { ...ids, status: "running", phase: "running", attempt_count: 1,
+    app_server_generation: generation, lease_owner: null });
+  await Promise.all(worker.tick_worker_commands());
+  expect(storage.get_worker_command(independent.commandId)?.status).toBe("failed");
+  expect(storage.get_worker_command(second.commandId)?.status).toBe("queued");
+  await Promise.all(worker.tick_worker_commands());
+  await Promise.all(worker.tick_worker_commands());
+  const state = (command_id: string) => client.worker.codex_get_worker_command_status({ command_id });
+  expect(state(first.commandId)).toMatchObject({ status: "completed", result: { interrupted: true } });
+  expect(state(second.commandId)).toMatchObject({ status: "failed", delivery: { reason: "turn_terminal" } });
+  expect(storage.get_pending_interaction(interaction_id)?.response_json).toBeNull();
+  expect(storage.list_worker_commands({ status: "queued", limit: 100 })).toHaveLength(63);
+});
+
+it("uses only the remaining deadline and retains late matching ACK evidence without dispatching a duplicate", async () => {
+  const { client, worker, submit, join, storage } = setup();
+  const operation_id = submit("interrupt late ack");
+  worker.schedule_startable_operations();
+  await join();
+  const app = worker.service.app_server!;
+  const state = (command_id: string) => client.worker.codex_get_worker_command_status({ command_id });
+  const { commandId: original } = await client.call("codex_interrupt_turn", { operation_id, timeout_seconds: 60 });
+  storage.run("UPDATE codex_worker_commands SET created_at = ? WHERE command_id = ?", [future_iso(-50), original]);
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    const running = worker.process_worker_commands();
+    await vi.waitFor(() => expect(state(original).delivery.sentAt).toBeTruthy(), { timeout: 3000 });
+    await vi.advanceTimersByTimeAsync(10_100);
+    await running;
+    expect(state(original)).toMatchObject({ status: "timed_out", delivery: { reason: "deadline_elapsed" } });
+    expect(state(original).delivery.acknowledgedAt).toBeUndefined();
+    expect(app.status_snapshot().pendingRequests).toBe(0);
+  } finally { vi.useRealTimers(); }
+  const { commandId: duplicate } = await client.call("codex_interrupt_turn", { operation_id });
+  await worker.process_worker_commands();
+  expect(state(duplicate)).toMatchObject({ status: "unknown", delivery: { reason: "already_requested" } });
+  expect(state(duplicate).delivery.dispatchingAt).toBeUndefined();
+  await app.request("release/receipt", {}, 2);
+  expect(state(original)).toMatchObject({ status: "timed_out", delivery: { acknowledgedAt: expect.any(String) } });
+  expect(state(original).delivery.rejectedAt).toBeUndefined();
+  expect(state(duplicate).delivery.acknowledgedAt).toBeUndefined();
+  expect(storage.list_app_server_events().filter(row => row.method === "turn/interrupt")).toHaveLength(1);
+  expect(client.operations.codex_get_operation_status({ operation_id })).toMatchObject({
+    status: "running", slotState: { claimed: true }, reconciliationState: { trustedTerminal: false },
+  });
+});
+
+it.each([["exit", "unknown"], ["rejected", "failed"]])("distinguishes a real interrupt %s from a timeout or confirmation",
+  async (mode, expected) => {
+    const { client, worker, submit, join } = setup();
+    const operation_id = submit("interrupt " + mode);
+    worker.schedule_startable_operations();
+    await join();
+    const { commandId } = await client.call("codex_interrupt_turn", { operation_id });
+    await worker.process_worker_commands();
+    const command = client.worker.codex_get_worker_command_status({ command_id: commandId });
+    expect(command).toMatchObject({ status: expected, commandTimedOut: false, delivery: { sentAt: expect.any(String) } });
+    expect(command.delivery.acknowledgedAt).toBeUndefined();
+    expect(!!command.delivery.rejectedAt).toBe(mode === "rejected");
+  });
+
+it("persists a matching command ACK after a real writer unlocks without replaying the interrupt", async () => {
+  const { client, worker, submit, join, storage } = setup();
+  const operation_id = submit("interrupt late ack");
+  worker.schedule_startable_operations();
+  await join();
+  const app = worker.service.app_server!;
+  const { commandId } = await client.call("codex_interrupt_turn", { operation_id });
+  const state = () => client.worker.codex_get_worker_command_status({ command_id: commandId });
+  const running = worker.process_worker_commands();
+  const writer = new DatabaseSync(storage.path);
+  try {
+    await vi.waitFor(() => expect(state().delivery.sentAt).toBeTruthy(), { timeout: 3000 });
+    writer.exec("BEGIN IMMEDIATE");
+    await app.request("release/receipt", {}, 4);
+    expect(app.has_pending_receipts).toBe(true);
+    expect(state().status).toBe("running");
+    expect(state().delivery.acknowledgedAt).toBeUndefined();
+  } finally {
+    writer.close();
+    await running;
+  }
+  expect(state()).toMatchObject({ status: "completed", result: { terminalConfirmed: false, requestAccepted: true },
+    delivery: { sentAt: expect.any(String), acknowledgedAt: expect.any(String) } });
+  expect(state().delivery.rejectedAt).toBeUndefined();
+  expect(storage.list_app_server_events().filter(row => row.method === "turn/interrupt")).toHaveLength(1);
 });
 
 it("records an unambiguous terminal timeout and ignores a late result", async () => {
