@@ -302,6 +302,8 @@ it("reaps the Pi process, not just its launcher, when setup cannot consume EOF",
   touch("hold-setup");
   const controller = new AbortController();
   const active = run("no prompt", { signal: controller.signal });
+  // Observe early startup errors and join the child even if the setup assertion fails.
+  const settled = Promise.allSettled([active]);
   try {
     await wait("setup-sent");
     const pid = Number(contents("launches")[0]);
@@ -312,6 +314,7 @@ it("reaps the Pi process, not just its launcher, when setup cannot consume EOF",
   } finally {
     touch("release-setup");
     controller.abort();
+    await settled;
   }
 }, 10_000);
 
