@@ -130,11 +130,11 @@ export class StorageDatabase {
 
   // Synchronous transactions only: never retain a write lock across an await.
   // Acquire it before reading, including when migrating a shared legacy DB.
-  transaction<T>(operation: () => T): T {
+  transaction<T>(operation: () => T, mode: "IMMEDIATE" | "EXCLUSIVE" = "IMMEDIATE"): T {
     const db = this.connection;
     if (db.isTransaction) return operation();
     // Never replay the callback: it can have non-SQL side effects.
-    with_busy_retry("begin", () => db.exec("BEGIN IMMEDIATE"));
+    with_busy_retry("begin", () => db.exec(mode === "EXCLUSIVE" ? "BEGIN EXCLUSIVE" : "BEGIN IMMEDIATE"));
     return this.commit(db, operation);
   }
 

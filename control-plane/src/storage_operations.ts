@@ -279,6 +279,8 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
     }
 
     recover_startup_operations({ now }: { now: string }): Payload {
+      // A rollback-journal reader must block startup before recovery runs,
+      // not at COMMIT where retrying the open would repeat recovery.
       return this.transaction(() => {
         this.recover_expired_pi_operations({ now });
         const rows = this.all(`
@@ -288,7 +290,7 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
             AND ${available}`, [...startable, ...active, now]);
         const { failedOperationIds, ...ids } = recovery_ids(rows, row => this.recover_unleased(row, now, { preserve_delay: true }));
         return failedOperationIds.length ? { ...ids, failedOperationIds } : ids;
-      });
+      }, "EXCLUSIVE");
     }
 
     get_operation(operation_id: string): Payload | null {
