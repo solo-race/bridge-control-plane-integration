@@ -67,6 +67,29 @@ it("submits on a client and dispatches exactly once under competing workers and 
   expect(peer.service.app_server).toBeNull();
 });
 
+it("keeps a delivered answer if the writer outlasts even the app-server exit cleanup", async () => {
+  const { worker, storage, submit, join } = setup({ approval_response_timeout_seconds: 30 });
+  submit("silent approval");
+  worker.schedule_startable_operations();
+  await join();
+  const app = worker.service.app_server!;
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const [{ interactionId }] = app.interactions.list_interactions();
+  vi.spyOn(worker.service.storage, "persist_receipt").mockRejectedValueOnce(new Error("database is locked"));
+  await expect(app.interactions.answer(interactionId, { decision: "decline" },
+    { current_process_generation: app.process_generation })).rejects.toThrow("database is locked");
+  expect(await app.request("answer count", {}, 2)).toMatchObject({ answers: 1 });
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    await app.stop();
+    expect(storage.get_pending_interaction(interactionId)?.status).toBe("pending");
+  } finally { writer.close(); }
+  worker.schedule_startable_operations();
+  expect(storage.get_pending_interaction(interactionId)?.status).toBe("answered");
+  expect(app.running).toBe(false);
+}, 15_000);
+
 it("reports executable runners, and only schedules operations those runners can start", () => {
   const { makeWorker, add, storage, root } = setup();
   const worker = makeWorker({ codex_binary_path: root, pi_binary_path: join(root, "missing") });

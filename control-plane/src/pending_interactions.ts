@@ -37,11 +37,22 @@ interface LiveInteraction extends InteractionOptions {
   sending?: boolean;
 }
 
+interface SentResponse {
+  generation: number;
+  requestId: unknown;
+  threadId: string | null;
+  turnId: string | null;
+  changes: Parameters<McpStorage["update_pending_interaction"]>[1];
+}
+
 // A row is evidence, not authority to answer a request. Routing also requires
 // the original in-process resolver and the matching app-server generation.
 export class PendingInteractionManager {
   private readonly live = new Map<string, LiveInteraction>();
+  private readonly sent = new Map<string, SentResponse>();
   constructor(readonly storage: McpStorage) {}
+
+  has_live(interaction_id: string): boolean { return this.live.has(interaction_id); }
 
   create(options: InteractionOptions): Payload {
     const { app_server_request_id, method, params, process_generation, timeout_seconds } = options;
@@ -80,7 +91,10 @@ export class PendingInteractionManager {
       if (live.sending) return;
       try {
         const response = default_response_for_method(live.method, live.params);
-        void Promise.resolve(this.deliver(interaction_id, live, response, true)).catch(live.future.reject);
+        void Promise.resolve(this.deliver(interaction_id, live, response, true)).catch(error => {
+          // After reservation the send, not the receipt write, owns the waiter.
+          if (!live.sending) live.future.reject(error);
+        });
       } catch (error) {
         live.future.reject(error);
       }
@@ -134,14 +148,15 @@ export class PendingInteractionManager {
         throw pending_interaction_unavailable("Pending interaction is no longer answerable.", { interaction_id });
       return row;
     };
+    const status = automatic ? "auto_declined" : "answered";
+    const changes = {
+      status, resolved_at: now_iso(), response: redacted, auto_resolved: automatic, response_redacted: responseRedacted,
+      last_error: automatic ? "The MCP client did not answer before approval timeout." : null, event_type: status,
+      event_details: automatic ? { reason: "approval_timeout", autoResolved: true } : { method, kind: interaction_kind(method) },
+    };
     const record = () => {
       pending();
-      const status = automatic ? "auto_declined" : "answered";
-      this.storage.update_pending_interaction(interaction_id, {
-        status, resolved_at: now_iso(), response: redacted, auto_resolved: automatic, response_redacted: responseRedacted,
-        last_error: automatic ? "The MCP client did not answer before approval timeout." : null, event_type: status,
-        event_details: automatic ? { reason: "approval_timeout", autoResolved: true } : { method, kind: interaction_kind(method) },
-      });
+      this.storage.update_pending_interaction(interaction_id, changes);
       return { ok: true, answered: true, interaction: interaction_row_to_tool(this.storage.get_pending_interaction(interaction_id)!),
         response: redacted, responseRedacted };
     };
@@ -175,10 +190,21 @@ export class PendingInteractionManager {
       reserved = live.sending = true;
     };
     return send_response(response, redacted, reserve, delivery).then(async () => {
-      const result = await this.storage.persist_receipt(record);
-      live.future.resolve(response);
-      return result;
-    }).catch(error => {
+      // The pipe accepted the response. A failed SQL receipt must not undo
+      // that handoff or enable another send. Retain only its redacted row.
+      changes.resolved_at = now_iso();
+      this.sent.set(interaction_id, {
+        generation: process_generation, requestId: live.app_server_request_id,
+        threadId: optional_str(params.threadId), turnId: optional_str(params.turnId), changes,
+      });
+      try {
+        const result = await this.storage.persist_receipt(record);
+        this.sent.delete(interaction_id);
+        return result;
+      } finally {
+        live.future.resolve(response);
+      }
+    }, error => {
       // A rejected pre-write reservation leaves the question open. Once
       // writing began, never allow a second response or a timeout decline.
       if (reserved) live.future.reject(error);
@@ -186,10 +212,35 @@ export class PendingInteractionManager {
     });
   }
 
+  // The owner monitor, a matching event or disconnect can finish the local
+  // write after contention. A competing terminal state always takes precedence.
+  flush_responses(matches?: (sent: SentResponse) => boolean): Payload[] {
+    if (!this.sent.size) return [];
+    const ready = [...this.sent].filter(([id, sent]) => !this.live.has(id) && (!matches || matches(sent)));
+    if (!ready.length) return [];
+    const resolved: Payload[] = [];
+    this.storage.transaction(() => {
+      for (const [id, sent] of ready) {
+        const row = this.storage.get_pending_interaction(id);
+        if (row?.status !== "pending" || row.process_generation !== sent.generation
+          || row.app_server_request_id !== String(sent.requestId) || row.thread_id !== sent.threadId || row.turn_id !== sent.turnId) continue;
+        this.storage.update_pending_interaction(id, sent.changes);
+        if (!sent.turnId || this.storage.get_tracked_turn(sent.turnId)?.process_generation === sent.generation)
+          resolved.push({ threadId: sent.threadId, turnId: sent.turnId });
+      }
+    });
+    // A nested event transaction may yet roll back. The monitor can prune
+    // its entries after observing the committed terminal states.
+    if (!this.storage.connection.isTransaction) for (const [id] of ready) this.sent.delete(id);
+    return resolved;
+  }
+
   expire_settled_turn(turn_id: string): void {
-    if (!this.live.size || !turn_id) return;
+    if (!(this.live.size || this.sent.size) || !turn_id) return;
     const turn = this.storage.get_tracked_turn(turn_id);
     if (!turn || !TURN_COMPLETION_OBSERVED_STATUSES.has(turn.status)) return;
+    this.flush_responses(sent => sent.generation === turn.process_generation && sent.turnId === turn_id
+      && (!sent.threadId || sent.threadId === turn.thread_id));
     for (const [interaction_id, live] of this.live) {
       if (live.sending || live.process_generation !== turn.process_generation || live.params.turnId !== turn_id
         || (live.params.threadId && live.params.threadId !== turn.thread_id)) continue;
@@ -201,6 +252,11 @@ export class PendingInteractionManager {
   // Without a local handoff it cannot confirm a particular answer.
   server_resolved(params: Payload, generation: number, persist = true): Payload | undefined {
     if (!params.threadId || params.requestId == null) return;
+    if (persist) {
+      const [sent] = this.flush_responses(row => row.generation === generation && row.threadId === params.threadId
+        && row.requestId === params.requestId);
+      if (sent) return sent;
+    }
     for (const [interaction_id, live] of this.live) {
       if (live.sending || live.process_generation !== generation || live.params.threadId !== params.threadId
         || live.app_server_request_id !== params.requestId) continue;
@@ -227,9 +283,10 @@ export class PendingInteractionManager {
   orphan_live({ process_generation, reason }: { process_generation: number | null; reason: string }): void {
     for (const [interaction_id, live] of this.live) {
       if (process_generation != null && live.process_generation !== process_generation) continue;
-      live.future.reject(new Error(reason));
+      if (!this.sent.has(interaction_id)) live.future.reject(new Error(reason));
       this.live.delete(interaction_id);
     }
+    this.flush_responses(sent => process_generation == null || sent.generation === process_generation);
     this.storage.mark_pending_interactions_orphaned({ process_generation, reason, resolved_at: now_iso() });
   }
 }
@@ -390,7 +447,7 @@ export function interaction_row_to_tool(row: Payload): Payload {
     availableDecisions: redact_sensitive_payload(params.availableDecisions ?? null), questions: questions_for_tool(params.questions),
     answerSchema: Object.keys(schema).length ? schema : answer_schema_for_method(method, params),
     ...(overdue && { answerWindowExpired: true }),
-    recommendedAction: overdue ? "inspect_diagnostics" : row.recommended_action || recommended_action_for_status(status),
+    recommendedAction: overdue ? "inspect_diagnostics" : (status === "pending" && row.recommended_action) || recommended_action_for_status(status),
     riskSummary: Object.keys(risk).length ? risk : risk_summary_for_method(method, params),
     expires_at: row.expires_at ?? null, expiresAt: row.expires_at ?? null,
     created_at: row.created_at ?? null, createdAt: row.created_at ?? null,

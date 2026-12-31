@@ -472,6 +472,47 @@ it("reserves one answer at the write boundary and reports it only after the stre
   } finally { writer.close(); }
 });
 
+it("reconciles a delivered answer after a long writer without another notification or response", async () => {
+  config.approval_response_timeout_seconds = 30;
+  const { turn } = await start_turn("silent approval");
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const [{ interactionId }] = client.interactions.list_interactions();
+  const writer = new DatabaseSync(storage.path);
+  const delivery = command();
+  delivery.mark.mockImplementation(() => writer.exec("BEGIN IMMEDIATE"));
+  try {
+    await expect(client.interactions.answer(interactionId, { decision: "decline", [command_delivery]: delivery },
+      { current_process_generation: client.process_generation })).rejects.toMatchObject({ errcode: 5 });
+    expect(delivery.mark.mock.calls).toEqual([["sent"]]);
+    expect(storage.get_pending_interaction(interactionId)?.status).toBe("pending");
+    expect(() => client.interactions.answer(interactionId, { decision: "accept" },
+      { current_process_generation: client.process_generation })).toThrow();
+  } finally { writer.close(); }
+  await vi.waitFor(() => expect(storage.get_pending_interaction(interactionId)?.status).toBe("answered"),
+    { timeout: 12_000, interval: 100 });
+  expect(storage.get_tracked_turn(turn.id)?.status).toBe("running");
+  expect(await client.request("answer count", {}, 2)).toMatchObject({ answers: 1 });
+}, 25_000);
+
+it("flushes delivered answers before orphaning on exit if the disconnect write was busy", async () => {
+  await start_turn("silent approval");
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const [{ interactionId }] = client.interactions.list_interactions();
+  vi.spyOn(storage, "persist_receipt").mockRejectedValueOnce(new Error("database is locked"));
+  await expect(client.interactions.answer(interactionId, { decision: "decline" },
+    { current_process_generation: client.process_generation })).rejects.toThrow("database is locked");
+  expect(await client.request("answer count", {}, 2)).toMatchObject({ answers: 1 });
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    const stopping = client.stop();
+    await vi.waitFor(() => expect(client.has_pending_receipts).toBe(true), { timeout: 3500 });
+    writer.exec("ROLLBACK");
+    await stopping;
+    expect(storage.get_pending_interaction(interactionId)?.status).toBe("answered");
+  } finally { writer.close(); }
+}, 12_000);
+
 it("never sends an approval after the target completed while SQLite was locked", async () => {
   config.approval_response_timeout_seconds = 10;
   const { turn } = await start_turn("approve");

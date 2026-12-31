@@ -173,6 +173,7 @@ export class CodexAppServerClient {
             this.tracker.mark_active_turns_unknown({ process_generation, reason, exitCode, signal, disconnected: unconfirmed });
             // Disconnect invalidates live resolvers immediately, but its
             // best-effort database update may have hit the same writer.
+            this.interactions.flush_responses();
             this.storage.mark_pending_interactions_orphaned({ process_generation, reason, resolved_at: now_iso() });
           });
           exited.resolve();
@@ -416,6 +417,7 @@ export class CodexAppServerClient {
   // here: it starts a replacement server if the original is no longer running.
   private observe_quiet_turns(): void {
     if (!this.running) return;
+    for (const params of this.interactions.flush_responses()) this.mark_resolved(params);
     const active = this.tracker.running_turns(this.process_generation);
     for (const [id, probe] of this.probes) {
       if (!this.pending.has(id) && !active.some(t => t.turn_id === probe.turn_id && t.execution_json === probe.execution_json)) {

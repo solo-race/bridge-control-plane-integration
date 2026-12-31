@@ -8,6 +8,7 @@ import type { Payload } from "../../src/common.js";
 assert.deepEqual(process.argv.slice(2), ["app-server"]);
 let initialized = false;
 let questionId = "";
+let answers = 0;
 let turnId = "";
 let lateReceipt: (() => void) | undefined;
 let lateProbe: (() => void) | undefined;
@@ -96,6 +97,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "clear question":
       emit({ method: "serverRequest/resolved", params: { threadId: "thread", requestId: questionId, ...params } });
       reply(); break;
+    case "answer count": reply({ answers }); break;
     case "repeat question":
       emit({ id: questionId, method: "item/commandExecution/requestApproval", params: { threadId: "thread", turnId } });
       reply(); break;
@@ -159,7 +161,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         // Adjacent frames can arrive together, before register_turn.
         finish("already done");
         reply({ turn, params });
-      } else if (prompt === "ask" || prompt === "approve") {
+      } else if (prompt === "ask" || prompt === "approve" || prompt === "silent approval") {
         questionId = "q-" + id;
         const question = {
           id: questionId, method: prompt === "ask" ? "item/tool/requestUserInput" : "item/commandExecution/requestApproval",
@@ -209,6 +211,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (id === "unknown") { assert.deepEqual(result, {}); emit({ id: 2, result: {} }); }
       else {
         assert.equal(id, questionId);
+        answers++;
+        if (prompt === "silent approval") break;
         const answer = result.answers?.q.answers[0];
         finish(answer === "hidden-value" ? "verified" : result.decision || "no match");
       }
