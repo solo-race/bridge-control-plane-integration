@@ -91,9 +91,11 @@ export class CancelIntentStore {
 
   // Both the lease holder and a separate cancel CLI use this private marker.
   // Only the intent/status publication belongs here, never a Plane call.
-  async withSubmissionDecision<T>(runId: string, decide: () => Promise<T>): Promise<T> {
+  async withSubmissionDecision<T>(
+    runId: string, decide: () => Promise<T>, authorizeWrite?: (path: string, bytes: number) => void
+  ): Promise<T> {
     await assertSafeRunDirectory(this.root, runDirectory(runId));
-    return withRunUpdateMutex(this.root, cancelIntentPath(runId) + ".tmp-lock", decide, { waitMs: 1_000 });
+    return withRunUpdateMutex(this.root, cancelIntentPath(runId) + ".tmp-lock", decide, { waitMs: 1_000, authorizeWrite });
   }
 
   async read(repoId: string, runId: string): Promise<CancelIntentRecord | undefined> {
@@ -174,7 +176,7 @@ export class CancelIntentStore {
       const manual = manualCancelIntentPath(record.run_id);
       authorizeWrite?.(manual, bytes);
       return this.createOrRead(record, manual);
-    });
+    }, authorizeWrite);
   }
 
   private async createOrRead(record: CancelIntentRecord, path: string): Promise<CancelIntentRecord> {

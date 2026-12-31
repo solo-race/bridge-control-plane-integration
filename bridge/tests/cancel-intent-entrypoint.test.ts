@@ -329,6 +329,7 @@ describe("Bridge cancellation", () => {
       [{ enabled: true }, [], "RUNNER_POLICY_BLOCKED"],
       [{ enabled: false }, [REPO_ID], "WRITE_DISABLED"],
       [{ enabled: true, allowed_globs: ["docs/**"] }, [REPO_ID], "WRITE_NOT_ALLOWED_GLOB"],
+      [{ enabled: true, denied_globs: ["**/runner.cancel.json.tmp-lock"] }, [REPO_ID], "WRITE_DENIED_GLOB"],
       [{ enabled: true, max_bytes_per_write: 1 }, [REPO_ID], "SIZE_LIMIT_EXCEEDED"]
     ] as [WritePolicyConfig, string[], string][]) {
       const registry = await registryFor(fixture.root, writes, repos);

@@ -170,12 +170,17 @@ export async function withRunUpdateMutex<T>(
   root: string,
   relativePath: string,
   update: () => Promise<T>,
-  { now = () => new Date(), waitMs = 0 } = {}
+  { now = () => new Date(), waitMs = 0, authorizeWrite }: {
+    now?: () => Date;
+    waitMs?: number;
+    authorizeWrite?: (path: string, bytes: number) => void;
+  } = {}
 ): Promise<T> {
   const deadline = performance.now() + waitMs;
   const read = (path: string) => readControlPlaneUpdateMutex(root, path);
   for (let attempt = 0; attempt < 4 || performance.now() < deadline; attempt++) {
     const marker = newControlPlaneUpdateMutex(now);
+    authorizeWrite?.(relativePath, Buffer.byteLength(JSON.stringify(marker, null, 2)) + 1);
     if (await createExclusiveRunJson(root, relativePath, marker)) {
       try {
         return await update();
