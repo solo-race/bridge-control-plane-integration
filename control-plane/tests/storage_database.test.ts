@@ -199,7 +199,7 @@ it("retains existing project identity and creation time during a catalog refresh
     .toEqual([{ status: "completed", archived: 1, created_at: "t1" }]);
 });
 
-it("rolls back failures and distinguishes lock contention from permanent errors", () => {
+it("rolls back failures and distinguishes lock contention from permanent errors", async () => {
   storage.run("CREATE TABLE scratch(name TEXT PRIMARY KEY, applied_at TEXT)");
   const other = new McpStorage(storage.path);
   try {
@@ -223,12 +223,14 @@ it("rolls back failures and distinguishes lock contention from permanent errors"
     expect(is_sqlite_busy({ errcode: 517 })).toBe(true);
     expect(is_sqlite_busy(new Error("no such column"))).toBe(false);
     expect(is_sqlite_busy(new Error("syntax error"))).toBe(false);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(other.get("PRAGMA busy_timeout")).toEqual({ timeout: 0 });
   } finally {
     other.close();
   }
 });
 
-it("bounds a burst of writes on a real writer lock and never replays the transaction body", async () => {
+it("gives same-tick writes independent bounded lock waits and never replays the transaction body", () => {
   storage.run("CREATE TABLE scratch(name TEXT PRIMARY KEY)");
   const peer = new McpStorage(storage.path);
   const insert = "INSERT INTO scratch VALUES ('once')";
@@ -237,30 +239,27 @@ it("bounds a burst of writes on a real writer lock and never replays the transac
     peer.connect();
     storage.transaction(() => {
       const start = performance.now();
-      for (let i = 0; i < 10; i++) {
+      for (const write of [() => peer.transaction(body), () => peer.execute_write_with_retry(insert)]) {
+        const attempt = performance.now();
         let error;
-        try {
-          if (i % 2) peer.execute_write_with_retry(insert);
-          else peer.transaction(body);
-        } catch (cause) { error = cause; }
-        const elapsed = performance.now() - start;
+        try { write(); } catch (cause) { error = cause; }
+        const elapsed = performance.now() - attempt;
         expect(error).toMatchObject({ errcode: 5 });
         const details = sqlite_busy_details(error);
         expect(details.category).toBe("sqlite_busy");
         expect(details.retryCount).toBeGreaterThanOrEqual(0);
         expect(details.retryCount).toBeLessThanOrEqual(3);
-        if (i === 0) expect(details.lockWaitMs).toBeGreaterThanOrEqual(90);
-        else expect(details.retryCount).toBe(0);
+        expect(details.lockWaitMs).toBeGreaterThanOrEqual(90);
         expect(details.lockWaitMs).toBeLessThanOrEqual(elapsed + 1);
-        expect(elapsed).toBeLessThan(1500);
+        expect(peer.get("PRAGMA busy_timeout")).toEqual({ timeout: 100 });
         expect(peer.connection.isTransaction).toBe(false);
       }
+      expect(performance.now() - start).toBeLessThan(1500);
       expect(body).not.toHaveBeenCalled();
       expect(peer.all("SELECT * FROM scratch")).toEqual([]);
     });
     peer.transaction(body);
     expect(storage.all("SELECT * FROM scratch")).toEqual([{ name: "once" }]);
-    await new Promise(resolve => setImmediate(resolve));
     expect(peer.get("PRAGMA busy_timeout")).toEqual({ timeout: 100 });
     vi.spyOn(peer, "run").mockImplementationOnce(() => { throw new Error("database is locked"); });
     expect(() => peer.transaction(body)).toThrow("database is locked");

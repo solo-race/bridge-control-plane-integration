@@ -12,6 +12,7 @@ import { is_supported_interaction_method, PendingInteractionManager } from "./pe
 import { force_stop_runtime, WINDOWS_CMD } from "./runtime_process.js";
 import { TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
+import { is_sqlite_busy } from "./storage_database.js";
 import { TurnTracker, type RegisterTurn } from "./turn_tracker.js";
 
 type Child = ChildProcessWithoutNullStreams;
@@ -60,6 +61,7 @@ export class CodexAppServerClient {
   private readonly interrupts = new Map<number, { turn_id: string; reply(rejected: boolean): void }>();
   private readonly uncertain_turns = new Set<string>();
   private pending_receipts = 0;
+  private skip_stream_writes = false;
   private receipt_tail?: Promise<void>;
   private monitor?: NodeJS.Timeout;
   private readonly recent_events: Payload[] = [];
@@ -335,9 +337,18 @@ export class CodexAppServerClient {
     if (child === this.process) this.audit("outbound", evidence, now_iso());
   }
 
-  private best_effort(label: string, fn: () => void) {
+  private best_effort(label: string, fn: () => void, stream = false) {
+    if (stream && this.skip_stream_writes) return;
     try { fn(); }
-    catch (error) { this.last_error = label + " failed: " + message(error); }
+    catch (error) {
+      this.last_error = label + " failed: " + message(error);
+      // One stdout chunk can contain hundreds of progress frames. Shed
+      // only lossy telemetry until timers run, never receipts or controls.
+      if (stream && is_sqlite_busy(error)) {
+        this.skip_stream_writes = true;
+        setImmediate(() => { this.skip_stream_writes = false; });
+      }
+    }
   }
 
   get has_pending_receipts(): boolean { return this.pending_receipts > 0; }
@@ -364,7 +375,7 @@ export class CodexAppServerClient {
   private audit(direction: string, payload: Payload, received_at: string): void {
     this.best_effort("app-server audit write", () => this.storage.record_app_server_event(
       direction, payload, received_at, { process_generation: this.process_generation },
-    ));
+    ), true);
   }
 
   private may_observe(turn: Payload): boolean {
@@ -458,7 +469,7 @@ export class CodexAppServerClient {
           if (turn_id && method.startsWith("turn/")) this.uncertain_turns.add(turn_id);
         });
       } else if (id == null || !is_supported_interaction_method(method))
-        this.best_effort("turn tracker event write", () => this.storage.transaction(save));
+        this.best_effort("turn tracker event write", () => this.storage.transaction(save), true);
       if (id != null && this.running) {
         void this.server_request(child, method, id, params, received_at).catch(error => {
           if (child !== this.process) return;

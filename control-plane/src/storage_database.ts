@@ -26,7 +26,6 @@ const receiptTails = new Map<string, Promise<void>>();
 const log = get_logger("storage");
 const lastLog = { busy: -Infinity, recovered: -Infinity };
 const waits = new WeakMap<object, { lockWaitMs: number; retryCount: number }>();
-const exhausted = new WeakSet<DatabaseSync>();
 
 export function sqlite_busy_details(error: unknown) {
   return { category: "sqlite_busy" as const, ...(isObject(error) && waits.get(error)) };
@@ -41,7 +40,7 @@ function record_wait(kind: string, start: number, retryCount: number, error?: un
   log.warning("sqlite_lock kind=%s outcome=%s lock_wait_ms=%d retry_count=%d", kind, outcome, lockWaitMs, retryCount);
 }
 
-function with_busy_retry<T>(db: DatabaseSync, kind: string, operation: () => T): T {
+function with_busy_retry<T>(kind: string, operation: () => T): T {
   const start = performance.now();
   for (let retries = 0; ; retries++) {
     try {
@@ -51,17 +50,7 @@ function with_busy_retry<T>(db: DatabaseSync, kind: string, operation: () => T):
     } catch (error) {
       if (!is_sqlite_busy(error)) throw error;
       // SQLITE_LOCKED can also return immediately without a native wait.
-      if (!exhausted.has(db)) {
-        if (retries < 3 && performance.now() + BUSY_SLICE_MS <= start + LOCK_BUDGET_MS) continue;
-        // A single stdout chunk can contain hundreds of app-server events.
-        // Keep trying writes, but don't block again before timers can run.
-        db.exec("PRAGMA busy_timeout=0");
-        exhausted.add(db);
-        setImmediate(() => {
-          exhausted.delete(db);
-          if (db.isOpen) db.exec("PRAGMA busy_timeout=" + BUSY_SLICE_MS);
-        });
-      }
+      if (retries < 3 && performance.now() + BUSY_SLICE_MS <= start + LOCK_BUDGET_MS) continue;
       record_wait(kind, start, retries, error);
       throw error;
     }
@@ -134,7 +123,7 @@ export class StorageDatabase {
     const db = this.connection;
     if (db.isTransaction) return operation();
     // Never replay the callback: it can have non-SQL side effects.
-    with_busy_retry(db, "begin", () => db.exec("BEGIN IMMEDIATE"));
+    with_busy_retry("begin", () => db.exec("BEGIN IMMEDIATE"));
     return this.commit(db, operation);
   }
 
@@ -215,7 +204,7 @@ export class StorageDatabase {
 
   execute_write_with_retry(sql: string, params: Parameters = []): StatementResultingChanges {
     if (this.connection.isTransaction) return this.run(sql, params);
-    return with_busy_retry(this.connection, "write", () => this.run(sql, params));
+    return with_busy_retry("write", () => this.run(sql, params));
   }
 
   // Table, key and allowed columns are constants from the storage methods.

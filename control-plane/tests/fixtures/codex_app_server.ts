@@ -85,6 +85,13 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply(); break;
     case "release/probe": lateProbe?.(); reply(); break;
     case "finish": finish("late completion"); reply(); break;
+    case "progress burst": {
+      const delta = { method: "item/agentMessage/delta", params: { threadId: "thread", turnId, delta: "x" } };
+      process.stdout.write((JSON.stringify(delta) + "\n").repeat(6));
+      finish("after burst");
+      reply();
+      break;
+    }
     case "clear question":
       emit({ method: "serverRequest/resolved", params: { threadId: "thread", requestId: questionId, ...params } });
       reply(); break;

@@ -190,6 +190,27 @@ it("tracks start/steer, late registration, snapshots and first-message delivery"
   expect(client.status_snapshot({ include_recent_events: true }).recentEvents.at(-1).method).toBe("turn/completed");
 });
 
+it("bounds a burst of progress and audit writes without skipping the terminal receipt", async () => {
+  const { turn } = await start_turn("hold");
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    const start = performance.now();
+    await client.request("progress burst", {}, 10);
+    expect(performance.now() - start).toBeLessThan(2500);
+    expect(storage.get("PRAGMA busy_timeout")).toEqual({ timeout: 100 });
+    expect(client.has_pending_receipts).toBe(true);
+    expect(client.status_snapshot({ include_recent_events: true }).recentEvents
+      .filter((event: { method: string }) => event.method === "item/agentMessage/delta")).toHaveLength(6);
+  } finally { writer.close(); }
+  await vi.waitFor(() => expect(storage.get_tracked_turn(turn.id)).toMatchObject({
+    status: "completed", final_message: "after burst",
+  }), { timeout: 3000 });
+  await start_turn("hold");
+  await client.request("progress burst", {}, 2);
+  expect(storage.list_app_server_events().filter(event => event.method === "item/agentMessage/delta")).toHaveLength(6);
+}, 15_000);
+
 it("drains the terminal turn/start receipt before its owner's exit under a real writer lock", async () => {
   await client.start();
   const writer = new DatabaseSync(storage.path);
