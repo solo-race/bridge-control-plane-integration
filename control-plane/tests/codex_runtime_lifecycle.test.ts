@@ -141,6 +141,17 @@ async function quiet(message: string) {
   return { ...fixture, probes, observe };
 }
 
+it("ignores malformed notifications and rejects invalid requests without losing the outstanding probe", async () => {
+  const { app, status, observe } = await quiet("bad method");
+  await observe();
+  await vi.waitFor(() => expect(status().status).toBe("completed"));
+  expect(status().finalReport.text).toBe("restored answer");
+  expect(app.running).toBe(true);
+  expect(await app.request("answer count", {}, 2)).toMatchObject({
+    answers: 0, errors: [{ id: "bad-request", code: -32600 }],
+  });
+});
+
 it("recovers a lost terminal from only the requested turn while the app-server remains up", async () => {
   const { app, status, storage, observe, probes, client } = await quiet("missed completion");
   const { turnId, executionObservation: { lastProgressAt } } = status();

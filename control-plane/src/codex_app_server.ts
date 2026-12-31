@@ -509,6 +509,20 @@ export class CodexAppServerClient {
     if ("method" in payload) {
       const { method, id } = payload;
       const params = isObject(payload.params) ? payload.params : {};
+      if (id != null && this.running) {
+        // A response identifies only the pipe and typed JSON-RPC id. Reserve
+        // it before SQLite can stall, even if a duplicate names another turn.
+        const key = JSON.stringify([this.process_generation, id]);
+        if (this.server_requests.has(key)) return;
+        this.server_requests.add(key);
+        const response = typeof method === "string" ? this.server_request(child, method, id, params, received_at)
+          : this.send({ jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid request method." } });
+        void response.catch(error => {
+          // A failed response write does not authorize a second frame.
+          if (child === this.process) this.last_error = "server request handling failed: " + message(error);
+        }).finally(() => this.server_requests.delete(key));
+      }
+      if (typeof method !== "string") return;
       const event = id == null ? payload : { jsonrpc: "2.0", method, params };
       this.recent_events.push(event);
       if (this.recent_events.length > 1000) this.recent_events.shift();
@@ -537,18 +551,6 @@ export class CodexAppServerClient {
         });
       } else if (id == null && !is_supported_interaction_method(method))
         this.best_effort("turn tracker event write", () => this.storage.transaction(save), true);
-      if (id != null && this.running) {
-        // A response identifies only the pipe and typed JSON-RPC id. Reserve
-        // it before SQLite can stall, even if a duplicate names another turn.
-        const key = JSON.stringify([this.process_generation, id]);
-        if (!this.server_requests.has(key)) {
-          this.server_requests.add(key);
-          void this.server_request(child, method, id, params, received_at).catch(error => {
-            // A failed response write does not authorize a second frame.
-            if (child === this.process) this.last_error = `server request handling failed: ${method}: ${message(error)}`;
-          }).finally(() => this.server_requests.delete(key));
-        }
-      }
     } else {
       const future = this.pending.get(payload.id);
       const interrupt = this.interrupts.get(payload.id);

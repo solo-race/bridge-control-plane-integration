@@ -201,6 +201,10 @@ for await (const line of createInterface({ input: process.stdin })) {
         lateProbe = () => { turns.push(completed); reply({ thread }); reply({ thread }); };
         break;
       }
+      if (prompt === "bad method") {
+        emit({ method: 42, params: { threadId: "thread", turnId } });
+        emit({ id: "bad-request", method: 42, params: { threadId: "thread", turnId } });
+      }
       if (prompt === "out of order") event("item/started", { item: { type: "commandExecution" } });
       if (prompt === "foreign progress") event("item/started", { item: { type: "commandExecution", threadId: "other" } });
       if (["render", "background", "ask", "approve"].includes(prompt)) turns.push({ id: turnId, status: "inProgress" });
