@@ -205,6 +205,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (["render", "background", "ask", "approve"].includes(prompt)) turns.push({ id: turnId, status: "inProgress" });
       else if (prompt === "unrecognized") turns.push({ ...completed, status: "unknownFutureState" });
       else if (prompt === "idle") turns.push({ ...completed, status: { type: "idle" } });
+      else if (prompt === "probe error") turns.push({ ...completed, status: "error" });
+      else if (prompt === "probe canceled") turns.push({ ...completed, status: { state: "canceled" } });
+      else if (prompt === "duplicate turns") turns.push(completed, completed);
+      else if (prompt === "foreign item") turns.push({ ...completed, threadId: "other" });
       else if (prompt !== "missing") turns.push(completed);
       reply({ thread });
       break;

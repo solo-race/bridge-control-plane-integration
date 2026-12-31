@@ -13,7 +13,7 @@ import { force_stop_runtime, WINDOWS_CMD } from "./runtime_process.js";
 import { TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
 import { is_sqlite_busy } from "./storage_database.js";
-import { TurnTracker, type RegisterTurn } from "./turn_tracker.js";
+import { snapshot_status, TurnTracker, type RegisterTurn } from "./turn_tracker.js";
 
 type Child = ChildProcessWithoutNullStreams;
 type Timeout = number | null;
@@ -462,22 +462,30 @@ export class CodexAppServerClient {
     }
   }
 
-  private record_probe(target: Payload, result: unknown, reason: string): void {
+  private probe_target(target: Payload): Payload | undefined {
+    const turn = this.storage.get_tracked_turn(target.turn_id);
+    // A matching event since dispatch supersedes this potentially old read.
+    if (turn && turn.process_generation === target.process_generation && turn.thread_id === target.thread_id
+      && turn.request_id === target.request_id && turn.project_id === target.project_id && turn.project_path === target.project_path
+      && turn.execution_json === target.execution_json && TURN_ACTIVE_STATUSES.has(turn.status) && this.may_observe(turn)) return turn;
+  }
+
+  private probe_snapshot(target: Payload, result: unknown): Payload | null {
+    const thread = isObject(result) && result.thread;
+    if (!isObject(thread) || thread.id !== target.thread_id || !Array.isArray(thread.turns)
+      || (thread.cwd != null && !(typeof thread.cwd === "string" && matches_project_root(thread.cwd, target.project_path)))) return null;
+    const turns = thread.turns.filter((t: unknown) => isObject(t) && t.id === target.turn_id);
+    return turns.length === 1 ? turns[0] : null;
+  }
+
+  private record_probe(target: Payload, snapshot: Payload | null, reason: string): void {
     this.storage.transaction(() => {
-      const turn = this.storage.get_tracked_turn(target.turn_id);
-      // A matching event since dispatch supersedes this potentially old read.
-      if (!turn || turn.process_generation !== target.process_generation || turn.thread_id !== target.thread_id || turn.request_id !== target.request_id
-        || turn.project_id !== target.project_id || turn.project_path !== target.project_path
-        || turn.execution_json !== target.execution_json || !TURN_ACTIVE_STATUSES.has(turn.status) || !this.may_observe(turn)) return;
+      const turn = this.probe_target(target);
+      if (!turn) return;
       const at = now_iso();
-      const thread = isObject(result) && result.thread;
-      if (isObject(thread) && thread.id === turn.thread_id && Array.isArray(thread.turns)
-        && (thread.cwd == null || typeof thread.cwd === "string" && matches_project_root(thread.cwd, turn.project_path))) {
-        const turns = thread.turns.filter((t: unknown) => isObject(t) && t.id === turn.turn_id);
-        if (turns.length === 1) {
-          if (this.tracker.record_thread_snapshot({ id: turn.thread_id, turns }, { received_at: at, method: "thread/read" })) return;
-          reason = "turn_state_unverified";
-        }
+      if (snapshot) {
+        if (this.tracker.record_thread_snapshot({ id: turn.thread_id, turns: [snapshot] }, { received_at: at, method: "thread/read" })) return;
+        reason = "turn_state_unverified";
       }
       // Stop polling on inconclusive evidence. Keep the request association
       // after timeout so a late reply or a new event can still recover it.
@@ -554,15 +562,18 @@ export class CodexAppServerClient {
         this.probes.delete(payload.id);
         this.pending.delete(payload.id);
         future?.resolve(null);
+        const rejected = "error" in payload;
+        const snapshot = rejected ? null : this.probe_snapshot(probe, payload.result);
         void this.save_received("turn observation reply", () => {
-          if ("error" in payload) this.record_probe(probe, null, "turn_probe_rejected");
-          else this.record_probe(probe, payload.result, "turn_not_in_snapshot");
+          this.record_probe(probe, snapshot, rejected ? "turn_probe_rejected" : "turn_not_in_snapshot");
           this.interactions.expire_settled_turn(probe.turn_id);
         }, { turnId: probe.turn_id }, () => {
-          const thread = payload.result?.thread;
-          if (thread?.id === probe.thread_id && Array.isArray(thread.turns) && thread.turns.some((turn: Payload) =>
-            turn?.id === probe.turn_id && TURN_COMPLETION_OBSERVED_STATUSES.has(turn.status?.type ?? turn.status)))
-            this.uncertain_turns.add(probe.turn_id);
+          if (!snapshot || !TURN_COMPLETION_OBSERVED_STATUSES.has(
+            snapshot_status(snapshot, probe.thread_id, probe.turn_id, "thread/read") ?? "")) return;
+          // A blocked read cannot disprove the terminal evidence either.
+          let superseded = false;
+          this.best_effort("probe target lookup", () => { superseded = !this.probe_target(probe); });
+          if (!superseded) this.uncertain_turns.add(probe.turn_id);
         });
         return; // Never import or journal the rest of a thread's history.
       }

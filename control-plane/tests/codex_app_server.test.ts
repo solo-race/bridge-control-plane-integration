@@ -168,13 +168,17 @@ it("awaits serverRequest/resolved for this request even when it has no turnId", 
   } finally { writer.close(); }
 });
 
-it("does not interrupt from a stale row when a terminal observation receipt is waiting or lost", async () => {
+it.each([
+  ["missed completion", true], ["probe error", true], ["probe canceled", true],
+  ["foreign cwd", false], ["duplicate turns", false], ["foreign item", false],
+  ["idle", false], ["out of order", false],
+] as const)("after a lost observation, blocks only a matching terminal snapshot: %s", async (prompt, terminal) => {
   const gate = Promise.withResolvers<void>();
   vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
   try {
     const { turn } = await client.turn_start({
       ...overrides, thread_id: "thread", cwd: root, project_id: "project", effort: "high", summary: "auto",
-      input_items: [{ type: "text", text: "missed completion" }],
+      input_items: [{ type: "text", text: prompt }],
     });
     vi.spyOn(storage, "persist_receipt").mockImplementationOnce(async () => {
       await gate.promise;
@@ -186,9 +190,14 @@ it("does not interrupt from a stale row when a terminal observation receipt is w
     const pending = client.turn_interrupt({ thread_id: "thread", turn_id: turn.id, delivery });
     expect(delivery.before_send).not.toHaveBeenCalled();
     gate.resolve();
-    await expect(pending).rejects.toThrow("not live");
-    expect(storage.get_tracked_turn(turn.id)?.status).toBe("running");
-    expect(delivery.before_send).not.toHaveBeenCalled();
+    if (terminal) {
+      await expect(pending).rejects.toThrow("not live");
+      expect(delivery.before_send).not.toHaveBeenCalled();
+    } else {
+      await expect(pending).resolves.toMatchObject({ method: "turn/interrupt" });
+      expect(delivery.before_send).toHaveBeenCalledOnce();
+    }
+    expect(storage.get_tracked_turn(turn.id)?.status).toBe(terminal ? "running" : "interrupted");
   } finally {
     gate.resolve();
     vi.useRealTimers();

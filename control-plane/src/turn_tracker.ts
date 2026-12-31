@@ -98,6 +98,17 @@ function ms_to_iso(value: unknown): string | null {
   return ms < Date.UTC(10000, 0, 1) ? now_iso(ms).replace(".000000+", "+") : null;
 }
 
+// Use the same evidence rules even if the snapshot cannot be persisted.
+export function snapshot_status(raw: Payload, thread_id: string, turn_id: string, method: string): string | null {
+  if (!item_matches(raw, thread_id, turn_id)) return null;
+  const status = normalize_status(raw.status);
+  // Generic idle alone does not settle a read. Older snapshots can carry
+  // that alias alongside an actual completion time.
+  if (method === "thread/read" && status === "completed" && raw.status !== "completed"
+    && raw.status?.type !== "completed" && !ms_to_iso(raw.completedAt)) return null;
+  return status === "completed" && raw.error ? "failed" : status;
+}
+
 function stable_hash(value: unknown) { return sha256(canonical_json(value)); }
 
 function safe_int(value: unknown, fallback = 0) {
@@ -465,13 +476,8 @@ export class TurnTracker {
     for (const raw of thread.turns) {
       if (!isObject(raw)) continue;
       const turn_id = String(raw.id || raw.turnId || "");
-      if (!turn_id || !item_matches(raw, thread_id, turn_id)) continue;
-      let status = normalize_status(raw.status);
-      // A generic idle indication alone does not settle an attempt. Older
-      // snapshots can carry that alias alongside an actual completion time.
-      if (method === "thread/read" && status === "completed" && raw.status !== "completed"
-        && raw.status?.type !== "completed" && !ms_to_iso(raw.completedAt)) continue;
-      if (status === "completed" && raw.error) status = "failed";
+      if (!turn_id) continue;
+      let status = snapshot_status(raw, thread_id, turn_id, method) ?? "";
       const terminal = COMPLETION_OBSERVED_STATUSES.has(status);
       if (!terminal && !ACTIVE_STATUSES.has(status)) continue;
       const current = this.storage.get_tracked_turn(turn_id);
