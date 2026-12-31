@@ -1,6 +1,8 @@
 import { extname } from "node:path";
 import { readFilePrefix } from "./bounded-read.js";
 
+export const FILE_PREFIX_BYTES = 4096;
+
 const LANGUAGE_BY_EXT: Record<string, string> = {
   ".ts": "typescript",
   ".tsx": "tsx",
@@ -40,10 +42,14 @@ export function isDependencyPath(path: string): boolean {
   return /(^|\/)node_modules(\/|$)/.test(path);
 }
 
-export async function classifyFile(repoPath: string, absolutePath: string) {
-  const { buffer } = await readFilePrefix(absolutePath, 4096);
+export function classifyPrefix(repoPath: string, buffer: Buffer) {
   return {
     language: LANGUAGE_BY_EXT[extname(repoPath).toLowerCase()],
     is_binary: buffer.includes(0)
   };
+}
+
+export async function classifyFile(repoPath: string, absolutePath: string) {
+  const { buffer } = await readFilePrefix(absolutePath, FILE_PREFIX_BYTES);
+  return classifyPrefix(repoPath, buffer);
 }

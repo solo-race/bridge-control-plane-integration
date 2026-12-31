@@ -5,7 +5,7 @@ import {
 } from "../contracts/file-transfer.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
-import { readTransferSnapshot, transferPath } from "./file-transfer-io.js";
+import { readTransferSnapshot, transferChanged, transferPath } from "./file-transfer-io.js";
 import { withUploadStore } from "./file-upload-store.js";
 import { checkUploadTarget, publishUpload } from "./file-upload-target.js";
 import { checkParents, PathSandbox } from "./path-sandbox.js";
@@ -26,23 +26,22 @@ export class FileTransferService {
     try {
       const file = await resolveReviewableFile(new PathSandbox(root), path, request.override_default_excludes);
       await checkParents(root, path, "existing");
-      const snapshot = await readTransferSnapshot(file.absolutePath, file.stat);
+      const range = { offset, length: amount, onlyForSha256: request.expected_sha256 };
+      const snapshot = await readTransferSnapshot(file.absolutePath, file.stat, range, request.expected_sha256);
       if (request.expected_sha256 && request.expected_sha256 !== snapshot.sha256) {
-        throw new RepoReaderError("VALIDATION_ERROR", "File SHA-256 mismatch. Restart the download.", {
-          diagnostics: { reason: "FILE_CHANGED" }
-        });
+        throw transferChanged();
       }
-      if (offset > snapshot.bytes.length) {
+      if (offset > file.stat.size) {
         throw new RepoReaderError("VALIDATION_ERROR", "Offset is beyond the end of the file.");
       }
-      const chunk = snapshot.bytes.subarray(offset, offset + amount);
-      const next = offset + chunk.length;
+      const next = offset + snapshot.bytes.length;
       return {
-        ok: true, path, size_bytes: snapshot.bytes.length, sha256: snapshot.sha256, offset,
-        data_base64: chunk.toString("base64"), chunk_sha256: sha256(chunk),
-        next_offset: next, complete: next === snapshot.bytes.length, warnings: file.warnings
+        ok: true, path, size_bytes: file.stat.size, sha256: snapshot.sha256, offset,
+        data_base64: snapshot.bytes.toString("base64"), chunk_sha256: snapshot.chunkSha256,
+        next_offset: next, complete: next === file.stat.size, warnings: file.warnings
       };
     } catch (error) {
+      if (request.expected_sha256 && isNotFoundError(error)) throw transferChanged();
       throw transferError(error);
     }
   }
@@ -71,9 +70,9 @@ export class FileTransferService {
           await part.discard();
           return { ...result, aborted: true };
         }
-        const target = await checkUploadTarget(root, request);
+        const target = await checkUploadTarget(root, request, chunk && { received: part.received, length: chunk.length });
         if (target.complete) {
-          if (chunk && !chunk.equals(target.bytes.subarray(request.offset!, request.offset! + chunk.length))) {
+          if (chunk && !chunk.equals(target.bytes)) {
             throw new RepoReaderError("VALIDATION_ERROR", "Chunk does not match the completed upload.");
           }
           await part.discard();
