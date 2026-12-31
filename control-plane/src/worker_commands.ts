@@ -100,6 +100,7 @@ export function delivery_hooks(ctx: ToolService, command: WorkerCommand, signal:
     }
   };
   return {
+    signal,
     check,
     before_send: () => storage.transaction(() => {
       check();

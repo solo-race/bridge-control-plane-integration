@@ -5,6 +5,7 @@ import { has_turn_receipt } from "./storage_operations.js";
 // Never accept these hooks from JSON or put them into the queued request.
 export const command_delivery = Symbol("worker_command_delivery");
 export interface CommandDelivery {
+  readonly signal?: AbortSignal;
   check(): void;
   before_send(): void;
   mark(stage: "sent" | "acknowledged" | "rejected"): void;

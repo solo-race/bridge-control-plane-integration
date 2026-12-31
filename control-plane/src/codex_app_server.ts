@@ -18,6 +18,7 @@ import { TurnTracker, type RegisterTurn } from "./turn_tracker.js";
 type Child = ChildProcessWithoutNullStreams;
 type Timeout = number | null;
 interface Timed { timeout_seconds?: Timeout }
+interface ReceiptTarget { turnId?: string; threadId?: string; requestId?: unknown }
 interface Paging extends Timed { limit?: number | null; cursor?: string | null }
 interface ModelOptions { model?: string | null; reasoning_effort?: string | null }
 interface StartOptions extends Timed {
@@ -47,6 +48,23 @@ const RECEIPT_EVENTS = new Set([
   "turn/interrupted", "turn/error", "turn/failed", "turn/updated", "turn/status/updated",
 ]);
 
+// Stop waiting for local evidence, not the write that is preserving it.
+async function wait_for_receipt(receipt: Promise<void>, deadline: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  const remaining = deadline - performance.now();
+  const expired = () => timeout("Control deadline elapsed waiting for a runtime receipt.");
+  if (remaining <= 0) throw expired();
+  const stopped = Promise.withResolvers<never>();
+  const cancel = () => stopped.reject(signal!.reason);
+  const timer = Number.isFinite(remaining) ? setTimeout(() => stopped.reject(expired()), remaining) : undefined;
+  signal?.addEventListener("abort", cancel, { once: true });
+  try { await Promise.race([receipt, stopped.promise]); }
+  finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
+  }
+}
+
 export class CodexAppServerClient {
   process: Child | null = null;
   readonly tracker: TurnTracker;
@@ -60,9 +78,8 @@ export class CodexAppServerClient {
   private readonly probes = new Map<number, Payload>();
   private readonly interrupts = new Map<number, { turn_id: string; reply(rejected: boolean): void }>();
   private readonly uncertain_turns = new Set<string>();
-  private pending_receipts = 0;
+  private readonly receipts = new Map<Promise<void>, ReceiptTarget>();
   private skip_stream_writes = false;
-  private receipt_tail?: Promise<void>;
   private monitor?: NodeJS.Timeout;
   private readonly recent_events: Payload[] = [];
   private starting: Promise<void> | null = null;
@@ -351,25 +368,33 @@ export class CodexAppServerClient {
     }
   }
 
-  get has_pending_receipts(): boolean { return this.pending_receipts > 0; }
+  get has_pending_receipts(): boolean { return this.receipts.size > 0; }
+
+  // A serverRequest/resolved notification may have no turn ID. Match the
+  // exact request on its thread; unrelated turns need not drain first.
+  private blocking_receipt(turnId: string, threadId?: string, requestId?: unknown): Promise<void> | undefined {
+    for (const [receipt, target] of this.receipts) {
+      if ((turnId && target.turnId === turnId)
+        || (requestId != null && target.requestId === requestId && target.threadId === threadId)) return receipt;
+    }
+  }
 
   // Persist only non-repeatable evidence in wire order. Backpressure the
   // stream during contention instead of accumulating an unbounded backlog.
-  private save_received(label: string, save: () => void, on_loss?: () => void): Promise<void> {
+  private save_received(label: string, save: () => void, target: ReceiptTarget = {}, on_loss?: () => void): Promise<void> {
     const child = this.process;
-    if (++this.pending_receipts === RECEIPT_HIGH_WATER) child?.stdout.pause();
-    // Waiters need the result of the target-specific loss handling. A lost
-    // receipt on another turn must not cancel their own timeout response.
-    this.receipt_tail = this.storage.persist_receipt(() => {
+    const receipt = this.storage.persist_receipt(() => {
       if (child === this.process) save();
     }).catch(error => {
       this.last_error = label + " failed: " + message(error);
       if (child === this.process) on_loss?.();
     }).finally(() => {
-      if (--this.pending_receipts === RECEIPT_HIGH_WATER - 1) child?.stdout.resume();
-      if (!this.pending_receipts) this.receipt_tail = undefined;
+      this.receipts.delete(receipt);
+      if (this.receipts.size === RECEIPT_HIGH_WATER - 1) child?.stdout.resume();
     });
-    return this.receipt_tail;
+    this.receipts.set(receipt, target);
+    if (this.receipts.size === RECEIPT_HIGH_WATER) child?.stdout.pause();
+    return receipt;
   }
 
   private audit(direction: string, payload: Payload, received_at: string): void {
@@ -452,7 +477,7 @@ export class CodexAppServerClient {
       const event = id == null ? payload : { jsonrpc: "2.0", method, params };
       this.recent_events.push(event);
       if (this.recent_events.length > 1000) this.recent_events.shift();
-      const turn_id = params.turnId ?? params.turn?.id;
+      const turn_id = String(params.turnId || params.reviewTurnId || params.turn?.id || "");
       const save = () => {
         this.tracker.record_event(event, { received_at });
         if (method.startsWith("turn/")) this.interactions.expire_settled_turn(turn_id);
@@ -461,11 +486,13 @@ export class CodexAppServerClient {
         void this.save_received("interaction resolved", () => {
           const request = this.interactions.server_resolved(params, this.process_generation);
           if (request) this.mark_resolved(request);
-        }, () => this.interactions.server_resolved(params, this.process_generation, false));
+        }, { threadId: params.threadId, requestId: params.requestId }, () => {
+          this.interactions.server_resolved(params, this.process_generation, false);
+        });
       } else if (RECEIPT_EVENTS.has(method)) {
         // If even the receipt budget elapsed, a stale active row cannot
         // authorize another control frame on this turn. Leave other turns alone.
-        void this.save_received("turn receipt", save, () => {
+        void this.save_received("turn receipt", save, { turnId: turn_id }, () => {
           if (turn_id && method.startsWith("turn/")) this.uncertain_turns.add(turn_id);
         });
       } else if (id == null || !is_supported_interaction_method(method))
@@ -501,6 +528,12 @@ export class CodexAppServerClient {
         void this.save_received("turn observation reply", () => {
           if ("error" in payload) this.record_probe(probe, null, "turn_probe_rejected");
           else this.record_probe(probe, payload.result, "turn_not_in_snapshot");
+          this.interactions.expire_settled_turn(probe.turn_id);
+        }, { turnId: probe.turn_id }, () => {
+          const thread = payload.result?.thread;
+          if (thread?.id === probe.thread_id && Array.isArray(thread.turns) && thread.turns.some((turn: Payload) =>
+            turn?.id === probe.turn_id && TURN_COMPLETION_OBSERVED_STATUSES.has(turn.status?.type ?? turn.status)))
+            this.uncertain_turns.add(probe.turn_id);
         });
         return; // Never import or journal the rest of a thread's history.
       }
@@ -514,7 +547,8 @@ export class CodexAppServerClient {
           future.resolve(result);
         }
       } else if (Number.isSafeInteger(payload.id)) {
-        void this.save_received("late turn receipt", () => this.late_turn_receipt(payload, received_at));
+        void this.save_received("late turn receipt", () => this.late_turn_receipt(payload, received_at),
+          { turnId: payload.result?.turnId ?? payload.result?.turn?.id });
         if (payload.result?.thread?.turns) return; // Duplicate or superseded read.
       }
     }
@@ -571,10 +605,14 @@ export class CodexAppServerClient {
       const interaction = this.interactions.create({
         app_server_request_id: id, method, params, process_generation, timeout_seconds,
         send_response: async (result, redacted, reserve, delivery) => {
-          // Another turn can enqueue a receipt while SQLite is busy. Drain
-          // the current tail too, then recheck this one-shot response.
-          while (this.receipt_tail) await this.receipt_tail;
-          if (child !== this.process || !this.running || this.has_pending_receipts || this.process_generation !== process_generation
+          // The timeout decline itself runs after the manual answer window.
+          const remaining = Date.parse(interaction.expiresAt) - Date.now();
+          const deadline = remaining > 0 ? performance.now() + remaining : Infinity;
+          let receipt;
+          while ((receipt = this.blocking_receipt(params.turnId, params.threadId, id)))
+            await wait_for_receipt(receipt, deadline, delivery?.signal);
+          delivery?.signal?.throwIfAborted();
+          if (child !== this.process || !this.running || this.process_generation !== process_generation
             || this.uncertain_turns.has(params.turnId))
             throw app_server_unavailable("The original interaction is not live on this app-server.");
           await this.send({ jsonrpc: "2.0", id, result }, { jsonrpc: "2.0", id, result: redacted }, reserve,
@@ -730,12 +768,15 @@ export class CodexAppServerClient {
   }
 
   async turn_interrupt({ thread_id, turn_id, timeout_seconds = 30, delivery }: Timed & { thread_id: string; turn_id: string; delivery?: CommandDelivery }) {
+    const deadline = timeout_seconds == null ? Infinity : performance.now() + timeout_seconds * 1000;
     delivery?.check();
     // Never auto-start an app-server to interrupt an older process's turn.
     const generation = this.process_generation;
-    while (this.receipt_tail) await this.receipt_tail;
+    let pending;
+    while ((pending = this.blocking_receipt(turn_id))) await wait_for_receipt(pending, deadline, delivery?.signal);
+    delivery?.signal?.throwIfAborted();
     const turn = this.storage.get_tracked_turn(turn_id);
-    if (!this.running || generation !== this.process_generation || this.has_pending_receipts || this.uncertain_turns.has(turn_id)
+    if (!this.running || generation !== this.process_generation || this.uncertain_turns.has(turn_id)
       || !turn || turn.thread_id !== thread_id || turn.process_generation !== generation
       || !TURN_ACTIVE_STATUSES.has(turn.status)) throw send_failed("The target turn is not live on this app-server.");
     const prior = json_loads_dict(turn.interrupt_json);
@@ -758,7 +799,7 @@ export class CodexAppServerClient {
       return this.save_received("interrupt receipt", () => this.storage.run(`UPDATE tracked_turns
         SET interrupt_json = json_set(interrupt_json, ?, ?)
         WHERE turn_id = ? AND thread_id = ? AND process_generation = ? AND interrupt_json ->> 'requestId' = ?`,
-      ["$." + field, at, turn_id, thread_id, generation, id]));
+      ["$." + field, at, turn_id, thread_id, generation, id]), { turnId: turn_id });
     };
     const reserve = (id: number) => {
       // Commit the exact target and the command reservation together, before
@@ -769,6 +810,7 @@ export class CodexAppServerClient {
             AND status = ? AND completed_at IS NULL AND interrupt_json IS ?`,
         [JSON.stringify({ requestedAt: now_iso(), requestId: id }), turn_id, thread_id, generation, turn.status, turn.interrupt_json]);
         if (!saved.changes) throw send_failed("The interrupt target changed before dispatch.");
+        if (performance.now() >= deadline) throw timeout("Interrupt deadline elapsed before dispatch.");
         delivery?.before_send();
       });
       requestId = id;
@@ -779,7 +821,8 @@ export class CodexAppServerClient {
       } });
     };
     try {
-      return as_object(await this.rpc("turn/interrupt", { threadId: thread_id, turnId: turn_id }, timeout_seconds, reserve, on_sent));
+      const remaining = timeout_seconds == null ? null : (deadline - performance.now()) / 1000;
+      return as_object(await this.rpc("turn/interrupt", { threadId: thread_id, turnId: turn_id }, remaining, reserve, on_sent));
     } finally {
       if (requestId != null) await (receipt ?? record(requestId, "unconfirmedAt"));
     }

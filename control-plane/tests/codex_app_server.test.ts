@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { CodexAppServerClient } from "../src/codex_app_server.js";
 import { command_delivery } from "../src/command_delivery.js";
 import { ServerConfig } from "../src/config.js";
+import { PROBE_AFTER_MS } from "../src/execution_observation.js";
 import { McpStorage } from "../src/storage.js";
 import { fixture_executable, remove_fixture } from "./service_fixture.js";
 import { fixture_directory } from "./temp_fixture.js";
@@ -37,6 +38,162 @@ function start_turn(prompt: string) {
 function command() {
   return { check: vi.fn(), before_send: vi.fn(), mark: vi.fn() };
 }
+
+it("sends an interrupt and an answer without draining unrelated turn or request receipts", async () => {
+  config.approval_response_timeout_seconds = 20;
+  const { turn } = await start_turn("hold");
+  await start_turn("approve");
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const [{ interactionId }] = client.interactions.list_interactions();
+  // Hold the completion promises after commit, so the only possible
+  // blocker is the app-server's receipt barrier, not the SQLite writer.
+  const gate = Promise.withResolvers<void>();
+  const persist = storage.persist_receipt.bind(storage);
+  const delayed = vi.spyOn(storage, "persist_receipt").mockImplementation(async save => {
+    const value = await persist(save);
+    await gate.promise;
+    return value;
+  });
+  const interrupt = command(), answer = command();
+  try {
+    await client.request("finish detached review", {}, 2);
+    await client.request("clear question", { requestId: "another" }, 2);
+    await client.request("clear question", { threadId: "another" }, 2);
+    expect(client.has_pending_receipts).toBe(true);
+    delayed.mockRestore();
+    const both = Promise.all([
+      client.turn_interrupt({ thread_id: "thread", turn_id: turn.id, delivery: interrupt }),
+      client.interactions.answer(interactionId, { decision: "decline", [command_delivery]: answer },
+        { current_process_generation: client.process_generation }),
+    ]);
+    try {
+      await vi.waitFor(() => {
+        expect(interrupt.mark).toHaveBeenCalledWith("sent");
+        expect(answer.mark).toHaveBeenCalledWith("sent");
+      });
+      expect(client.has_pending_receipts).toBe(true);
+    } finally {
+      gate.resolve();
+      await both;
+    }
+  } finally {
+    delayed.mockRestore();
+    gate.resolve();
+  }
+});
+
+it("bounds same-turn receipt waits by the inline interrupt deadline and by worker cancellation", async () => {
+  config.approval_response_timeout_seconds = 20;
+  const { turn } = await start_turn("approve");
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const [{ interactionId }] = client.interactions.list_interactions();
+  const writer = new DatabaseSync(storage.path);
+  const controller = new AbortController();
+  const answer = { ...command(), signal: controller.signal };
+  const writes = vi.spyOn(client.process!.stdin, "write");
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    await client.request("turn progress", {}, 4);
+    expect(client.has_pending_receipts).toBe(true);
+    const stopped = vi.fn(), elapsed = vi.fn();
+    const interrupt = client.turn_interrupt({ thread_id: "thread", turn_id: turn.id, timeout_seconds: 0.05 }).catch(elapsed);
+    const reply = Promise.resolve(client.interactions.answer(interactionId,
+      { decision: "accept", [command_delivery]: answer }, { current_process_generation: client.process_generation })).catch(stopped);
+    controller.abort(new Error("worker shutting down"));
+    try {
+      await vi.waitFor(() => {
+        expect(stopped).toHaveBeenCalledWith(controller.signal.reason);
+        expect(elapsed).toHaveBeenCalledWith(expect.objectContaining({ code: "CODEX_TIMEOUT" }));
+      });
+      expect(client.has_pending_receipts).toBe(true);
+    } finally {
+      writer.exec("ROLLBACK");
+      await Promise.all([interrupt, reply]);
+    }
+    await vi.waitFor(() => expect(client.has_pending_receipts).toBe(false));
+    expect(answer.before_send).not.toHaveBeenCalled();
+    expect(writes).not.toHaveBeenCalledWith(expect.stringMatching(/turn\/interrupt|"decision"/), expect.any(Function));
+    expect(storage.get_tracked_turn(turn.id)?.interrupt_json).toBeNull();
+    expect(storage.get_pending_interaction(interactionId)?.status).toBe("pending");
+  } finally { writer.close(); }
+});
+
+it("charges time spent on a same-turn receipt against the subsequent interrupt RPC", async () => {
+  const { turn } = await start_turn("interrupt timeout");
+  const gate = Promise.withResolvers<void>();
+  const persist = storage.persist_receipt.bind(storage);
+  vi.spyOn(storage, "persist_receipt").mockImplementationOnce(async save => {
+    const value = await persist(save);
+    await gate.promise;
+    return value;
+  });
+  await client.request("turn progress", {}, 2);
+  const delivery = command(), failed = vi.fn();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  try {
+    const pending = client.turn_interrupt({ thread_id: "thread", turn_id: turn.id, timeout_seconds: 1, delivery }).catch(failed);
+    await vi.advanceTimersByTimeAsync(700);
+    expect(delivery.before_send).not.toHaveBeenCalled();
+    gate.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(delivery.before_send).toHaveBeenCalledOnce();
+    expect(failed).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(301);
+    expect(failed).toHaveBeenCalledWith(expect.objectContaining({ code: "CODEX_TIMEOUT" }));
+    await pending;
+  } finally {
+    gate.resolve();
+    vi.useRealTimers();
+  }
+});
+
+it("awaits serverRequest/resolved for this request even when it has no turnId", async () => {
+  config.approval_response_timeout_seconds = 20;
+  await start_turn("approve");
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const [{ interactionId }] = client.interactions.list_interactions();
+  const delivery = command();
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    await client.request("clear question", {}, 4);
+    expect(client.has_pending_receipts).toBe(true);
+    writer.exec("ROLLBACK");
+    // The writer is gone but the clear has not finished retrying yet.
+    const reply = client.interactions.answer(interactionId, { decision: "accept", [command_delivery]: delivery },
+      { current_process_generation: client.process_generation });
+    await expect(reply).rejects.toMatchObject({ code: "CODEX_PENDING_INTERACTION_UNAVAILABLE" });
+    expect(delivery.before_send).not.toHaveBeenCalled();
+    expect(storage.get_pending_interaction(interactionId)).toMatchObject({ status: "expired", last_error: "server_request_resolved" });
+  } finally { writer.close(); }
+});
+
+it("does not interrupt from a stale row when a terminal observation receipt is waiting or lost", async () => {
+  const gate = Promise.withResolvers<void>();
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  try {
+    const { turn } = await client.turn_start({
+      ...overrides, thread_id: "thread", cwd: root, project_id: "project", effort: "high", summary: "auto",
+      input_items: [{ type: "text", text: "missed completion" }],
+    });
+    vi.spyOn(storage, "persist_receipt").mockImplementationOnce(async () => {
+      await gate.promise;
+      throw new Error("lost probe receipt");
+    });
+    await vi.advanceTimersByTimeAsync(PROBE_AFTER_MS);
+    await vi.waitFor(() => expect(client.has_pending_receipts).toBe(true));
+    const delivery = command();
+    const pending = client.turn_interrupt({ thread_id: "thread", turn_id: turn.id, delivery });
+    expect(delivery.before_send).not.toHaveBeenCalled();
+    gate.resolve();
+    await expect(pending).rejects.toThrow("not live");
+    expect(storage.get_tracked_turn(turn.id)?.status).toBe("running");
+    expect(delivery.before_send).not.toHaveBeenCalled();
+  } finally {
+    gate.resolve();
+    vi.useRealTimers();
+  }
+});
 
 it("does not replay an unconfirmed interrupt, and binds a late ACK only once to its own command", async () => {
   const { turn } = await start_turn("interrupt late ack");
@@ -450,11 +607,12 @@ it("does not lose the timeout response when unrelated receipts queue on both sid
   expect(client.interactions.list_interactions()[0].status).toBe("auto_declined");
 }, 10_000);
 
-it("still declines the live approval after an unrelated receipt exhausts its write budget", async () => {
+it("declines the live approval before an unrelated receipt exhausts its write budget", async () => {
   config.approval_response_timeout_seconds = 1;
   const { turn } = await start_turn("approve");
   await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
   const writes = vi.spyOn(client.process!.stdin, "write");
+  const receipts = vi.spyOn(storage, "persist_receipt");
   const writer = new DatabaseSync(storage.path);
   try {
     writer.exec("BEGIN IMMEDIATE");
@@ -463,7 +621,9 @@ it("still declines the live approval after an unrelated receipt exhausts its wri
     // The reply itself creates new receipts while this writer is still
     // holding the lock. Observe the handoff, not a briefly empty queue.
     await vi.waitFor(() => expect(writes).toHaveBeenCalledWith(expect.stringContaining('"decision":"decline"'),
-      expect.any(Function)), { timeout: 8000 });
+      expect.any(Function)), { timeout: 3500 });
+    // Keep the writer until the unrelated clear actually loses its receipt.
+    await expect(receipts.mock.results[0].value).rejects.toMatchObject({ errcode: 5 });
   } finally { writer.close(); }
   await vi.waitFor(() => expect(storage.get_tracked_turn(turn.id)?.final_message).toBe("decline"), { timeout: 3000 });
   expect(client.interactions.list_interactions()[0].status).toBe("auto_declined");
