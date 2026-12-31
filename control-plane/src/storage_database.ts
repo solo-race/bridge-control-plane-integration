@@ -154,7 +154,9 @@ export class StorageDatabase {
       let attempts = 0;
       while (performance.now() + BUSY_SLICE_MS <= deadline) {
         attempts++;
-        try { db.exec("BEGIN IMMEDIATE"); }
+        // Same as IMMEDIATE in WAL. With a rollback journal, wait for
+        // readers here rather than risking COMMIT busy after save ran.
+        try { db.exec("BEGIN EXCLUSIVE"); }
         catch (error) {
           if (!is_sqlite_busy(error)) throw error;
           busy = error;

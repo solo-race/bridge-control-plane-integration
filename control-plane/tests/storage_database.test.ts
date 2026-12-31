@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { McpStorage } from "../src/storage.js";
@@ -308,6 +309,27 @@ it("persists runtime receipts synchronously when free and in arrival order after
   } finally {
     writer.close();
     peer.close();
+  }
+});
+
+it.each(["WAL", "DELETE"])("persists a receipt once despite an active %s reader", async mode => {
+  storage.run("CREATE TABLE receipts(n INTEGER)");
+  expect(storage.get("PRAGMA journal_mode=" + mode)).toEqual({ journal_mode: mode.toLowerCase() });
+  const reader = new DatabaseSync(storage.path);
+  const save = vi.fn(() => storage.run("INSERT INTO receipts VALUES (1)"));
+  try {
+    reader.exec("BEGIN; SELECT * FROM receipts");
+    const pending = storage.persist_receipt(save);
+    const callsWithReader = save.mock.calls.length;
+    reader.exec("ROLLBACK");
+    await pending;
+    // WAL writers need not wait. Rollback-journal writers must acquire
+    // the exclusive lock before the non-repeatable callback, not at COMMIT.
+    expect(callsWithReader).toBe(mode === "WAL" ? 1 : 0);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(storage.all("SELECT * FROM receipts")).toEqual([{ n: 1 }]);
+  } finally {
+    reader.close();
   }
 });
 
