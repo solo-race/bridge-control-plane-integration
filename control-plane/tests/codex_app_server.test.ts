@@ -566,6 +566,88 @@ it("does not dispatch from stale rows after a writer outlasts the receipt budget
   expect(storage.get_tracked_turn(next.turn.id)?.status).toBe("interrupted");
 }, 15_000);
 
+it("coalesces duplicate live requests and rejects a consumed request without replaying its decision", async () => {
+  config.approval_response_timeout_seconds = 10;
+  await start_turn("silent approval");
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const [row] = storage.list_pending_interactions();
+  await client.request("repeat question", {}, 2);
+  expect(await client.request("answer count", {}, 2)).toMatchObject({ answers: 0, errors: [] });
+  await client.interactions.answer(row.interaction_id, { decision: "accept" }, { current_process_generation: client.process_generation });
+  await client.request("repeat question", {}, 2);
+  await vi.waitFor(async () => expect(await client.request("answer count", {}, 2)).toMatchObject({
+    answers: 1, errors: [{ id: row.app_server_request_id, code: -32000 }],
+  }));
+  expect(storage.list_pending_interactions()).toMatchObject([{ status: "answered" }]);
+});
+
+it("replies with an error when the preceding turn completion was queued behind a writer", async () => {
+  const { turn } = await start_turn("hold");
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    await client.request("finish", {}, 4);
+    await client.request("repeat question", { id: 47 }, 4);
+    expect(client.has_pending_receipts).toBe(true);
+  } finally { writer.close(); }
+  await vi.waitFor(async () => expect(await client.request("answer count", {}, 2)).toMatchObject({
+    answers: 0, errors: [{ id: 47, code: -32000 }],
+  }), { timeout: 3000 });
+  expect(storage.get_tracked_turn(turn.id)).toMatchObject({ status: "completed", final_message: "late completion" });
+  expect(storage.list_pending_interactions()).toEqual([]);
+});
+
+it("rejects requests targeting another thread or generation on the requesting pipe", async () => {
+  const { turn } = await start_turn("hold");
+  storage.upsert_tracked_turn({ turn_id: "old", thread_id: "thread", status: "running",
+    process_generation: client.process_generation - 1 });
+  await client.request("repeat question", { id: "thread-mismatch", threadId: "another" }, 2);
+  await client.request("repeat question", { id: "generation-mismatch", turnId: "old" }, 2);
+  await vi.waitFor(async () => expect(await client.request("answer count", {}, 2)).toMatchObject({
+    answers: 0, errors: [{ id: "thread-mismatch", code: -32000 }, { id: "generation-mismatch", code: -32000 }],
+  }));
+  expect(storage.get_tracked_turn(turn.id)?.status).toBe("running");
+  expect(storage.get_tracked_turn("old")?.status).toBe("running");
+  expect(storage.list_pending_interactions()).toEqual([]);
+});
+
+it("does not substitute the active turn when a requested turn never registers", async () => {
+  config.approval_response_timeout_seconds = 1;
+  const { turn } = await start_turn("hold");
+  await client.request("repeat question", { id: "unbound", turnId: "absent" }, 2);
+  await vi.waitFor(async () => expect(await client.request("answer count", {}, 2)).toMatchObject({
+    answers: 0, errors: [{ id: "unbound", code: -32000 }],
+  }), { timeout: 2600, interval: 100 });
+  expect(storage.get_tracked_turn(turn.id)?.status).toBe("running");
+  expect(storage.get_tracked_turn("absent")).toBeNull();
+  expect(storage.count_pending_interactions()).toBe(0);
+});
+
+it("sends one generic registration error but never retries an uncertain wire response", async () => {
+  await start_turn("hold");
+  vi.spyOn(storage, "persist_receipt").mockRejectedValueOnce(new Error("private storage failure"));
+  await client.request("repeat question", { id: 0 }, 2);
+  await vi.waitFor(async () => expect(await client.request("answer count", {}, 2)).toMatchObject({
+    answers: 0, errors: [{ id: 0, code: -32603, message: "MCP failed to handle app-server request." }],
+  }));
+  // The original response may have reached the runtime even on a write error.
+  vi.spyOn(client, "respond_success").mockRejectedValueOnce(new Error("uncertain write"));
+  await expect(client.request("custom", {}, 0.1)).rejects.toMatchObject({ code: "CODEX_TIMEOUT" });
+  expect(client.respond_success).toHaveBeenCalledOnce();
+  expect(await client.request("answer count", {}, 2)).toMatchObject({ answers: 0, errors: [{ id: 0 }] });
+});
+
+it("does not silently merge a string RPC id into a pending numeric id", async () => {
+  config.approval_response_timeout_seconds = 10;
+  await start_turn("hold");
+  await client.request("repeat question", { id: 12 }, 2);
+  await client.request("repeat question", { id: "12" }, 2);
+  await vi.waitFor(async () => expect(await client.request("answer count", {}, 2)).toMatchObject({
+    answers: 0, errors: [{ id: "12", code: -32000 }],
+  }));
+  expect(storage.list_pending_interactions()).toMatchObject([{ status: "pending" }]);
+});
+
 it("clears only the matching server request without answering or re-opening it on duplicate frames", async () => {
   config.approval_response_timeout_seconds = 1;
   const { turn } = await start_turn("approve");
@@ -584,6 +666,9 @@ it("clears only the matching server request without answering or re-opening it o
     .toThrow("no longer answerable");
   await new Promise(resolve => setTimeout(resolve, 1100));
   expect(storage.get_tracked_turn(turn.id)).toMatchObject({ status: "running", final_message: null });
+  expect(await client.request("answer count", {}, 2)).toMatchObject({
+    answers: 0, errors: [{ id: storage.get_pending_interaction(interactionId)?.app_server_request_id, code: -32000 }],
+  });
 });
 
 it("routes a secret answer to its own live request but never to the persisted audit trail", async () => {

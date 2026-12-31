@@ -5,7 +5,7 @@ import { ProjectChatCatalog } from "./catalog.js";
 import type { CommandDelivery } from "./command_delivery.js";
 import { isObject, json_loads_dict, now_iso, parse_iso, VERSION, type Payload } from "./common.js";
 import { is_allowed_path, matches_project_root, type ServerConfig } from "./config.js";
-import { app_server_busy, app_server_unavailable, CodexMcpError, send_failed, timeout } from "./errors.js";
+import { app_server_busy, app_server_unavailable, CodexMcpError, pending_interaction_unavailable, send_failed, timeout } from "./errors.js";
 import { execution_json, PROBE_AFTER_MS, PROBE_TIMEOUT_MS } from "./execution_observation.js";
 import { worker_event } from "./logging_utils.js";
 import { is_supported_interaction_method, PendingInteractionManager } from "./pending_interactions.js";
@@ -501,10 +501,8 @@ export class CodexAppServerClient {
         this.best_effort("turn tracker event write", () => this.storage.transaction(save), true);
       if (id != null && this.running) {
         void this.server_request(child, method, id, params, received_at).catch(error => {
-          if (child !== this.process) return;
-          this.last_error = `server request handling failed: ${method}: ${message(error)}`;
-          void this.send({ jsonrpc: "2.0", id, error: { code: -32603, message: "MCP failed to handle app-server request." } })
-            .catch(() => {});
+          // A failed response write does not authorize a second frame.
+          if (child === this.process) this.last_error = `server request handling failed: ${method}: ${message(error)}`;
         });
       }
     } else {
@@ -595,15 +593,22 @@ export class CodexAppServerClient {
     const timeout_seconds = this.config.approval_response_timeout_seconds;
     const process_generation = this.process_generation;
     const interactionId = await this.storage.persist_receipt(() => {
-      if (child !== this.process || !this.running) return;
-      const existing = this.storage.get(`SELECT 1 FROM pending_interactions WHERE process_generation = ?
+      if (child !== this.process || !this.running) throw app_server_unavailable("The requesting app-server exited.");
+      const existing = this.storage.get(`SELECT interaction_id, status FROM pending_interactions WHERE process_generation = ?
         AND app_server_request_id = ? AND thread_id IS ? AND turn_id IS ? LIMIT 1`,
       [process_generation, String(id), params.threadId ?? null, params.turnId ?? null]);
-      if (existing) return;
+      if (existing) {
+        // A duplicate frame for an outstanding RPC already has one resolver.
+        if (existing.status === "pending" && this.interactions.has_live(existing.interaction_id, id)) return null;
+        throw pending_interaction_unavailable("This app-server request is no longer pending.");
+      }
       this.tracker.record_event({ jsonrpc: "2.0", method, params }, { received_at });
       const turn = params.turnId && this.storage.get_tracked_turn(params.turnId);
-      if (turn && (turn.process_generation !== process_generation || !TURN_ACTIVE_STATUSES.has(turn.status)
-        || (params.threadId && turn.thread_id !== params.threadId))) return;
+      // A turn/start reply and its first request can share one stdout read.
+      // Registration may still be pending; reserve() requires the actual turn.
+      if (this.uncertain_turns.has(params.turnId) || (turn && (turn.process_generation !== process_generation
+        || !TURN_ACTIVE_STATUSES.has(turn.status) || turn.completed_at || (params.threadId && turn.thread_id !== params.threadId))))
+        throw pending_interaction_unavailable("The requested turn is not active on this app-server.");
       const interaction = this.interactions.create({
         app_server_request_id: id, method, params, process_generation, timeout_seconds,
         send_response: async (result, redacted, reserve, delivery) => {
@@ -623,16 +628,27 @@ export class CodexAppServerClient {
       });
       this.best_effort("turn tracker event write", () => this.tracker.mark_pending_interaction(method, params));
       return interaction.interactionId;
+    }).catch(error => {
+      if (child !== this.process || !this.running) return;
+      this.last_error = `server request registration failed: ${method}: ${message(error)}`;
+      const rejected = error instanceof CodexMcpError && error.code === "CODEX_PENDING_INTERACTION_UNAVAILABLE";
+      return this.send({ jsonrpc: "2.0", id, error: rejected ? { code: -32000, message: error.message }
+        : { code: -32603, message: "MCP failed to handle app-server request." } });
     });
     if (!interactionId) return;
     try {
       await this.interactions.wait_for_response(interactionId, { timeout_seconds });
       if (child === this.process) this.mark_resolved(params);
     } catch (error) {
-      // The turn may have settled, the owner may have left, or delivery may
-      // be unknown. None permits a second response or an invented failure.
-      if (child === this.process && this.running && !(error instanceof CodexMcpError && error.code === "CODEX_PENDING_INTERACTION_UNAVAILABLE"))
-        this.last_error = message(error);
+      if (child !== this.process || !this.running) return;
+      if (error instanceof CodexMcpError && error.code === "CODEX_PENDING_INTERACTION_UNAVAILABLE") {
+        // Only a failed pre-write check on the timeout response needs an
+        // error frame. Never answer a cleared request or retry a write.
+        if (error.details.reason === "turn_unavailable") {
+          await this.send({ jsonrpc: "2.0", id, error: { code: -32000, message: error.message } });
+          await this.storage.persist_receipt(() => this.interactions.expire_pending(interactionId, process_generation, "turn_unavailable"));
+        }
+      } else this.last_error = message(error);
     }
   }
 

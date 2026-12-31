@@ -52,7 +52,10 @@ export class PendingInteractionManager {
   private readonly sent = new Map<string, SentResponse>();
   constructor(readonly storage: McpStorage) {}
 
-  has_live(interaction_id: string): boolean { return this.live.has(interaction_id); }
+  has_live(interaction_id: string, request_id: unknown): boolean {
+    // SQLite stores text, but JSON-RPC distinguishes 12 from "12".
+    return this.live.get(interaction_id)?.app_server_request_id === request_id;
+  }
 
   create(options: InteractionOptions): Payload {
     const { app_server_request_id, method, params, process_generation, timeout_seconds } = options;
@@ -178,7 +181,7 @@ export class PendingInteractionManager {
           const turn = this.storage.get_tracked_turn(row.turn_id);
           if (!turn || turn.process_generation !== process_generation || (row.thread_id && turn.thread_id !== row.thread_id)
             || !TURN_ACTIVE_STATUSES.has(turn.status) || turn.completed_at)
-            throw pending_interaction_unavailable("The interaction turn is no longer active.", { interaction_id });
+            throw pending_interaction_unavailable("The interaction turn is no longer active.", { interaction_id, reason: "turn_unavailable" });
         }
         delivery?.before_send();
       };
@@ -267,13 +270,17 @@ export class PendingInteractionManager {
   }
 
   private expire(interaction_id: string, live: LiveInteraction, reason: string): void {
+    this.expire_pending(interaction_id, live.process_generation, reason);
+    live.future.reject(pending_interaction_unavailable(reason, { interaction_id }));
+  }
+
+  expire_pending(interaction_id: string, generation: number, reason: string): void {
     const current = this.storage.get_pending_interaction(interaction_id);
-    if (current?.status === "pending" && current.process_generation === live.process_generation) {
+    if (current?.status === "pending" && current.process_generation === generation) {
       this.storage.update_pending_interaction(interaction_id, {
         status: "expired", resolved_at: now_iso(), last_error: reason, event_type: "expired", event_details: { reason },
       });
     }
-    live.future.reject(pending_interaction_unavailable(reason, { interaction_id }));
   }
 
   list_interactions(options: Parameters<McpStorage["list_pending_interactions"]>[0] = {}): Payload[] {

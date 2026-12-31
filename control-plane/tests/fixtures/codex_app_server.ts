@@ -9,6 +9,7 @@ assert.deepEqual(process.argv.slice(2), ["app-server"]);
 let initialized = false;
 let questionId = "";
 let answers = 0;
+const errors: Payload[] = [];
 let turnId = "";
 let lateReceipt: (() => void) | undefined;
 let lateProbe: (() => void) | undefined;
@@ -26,7 +27,7 @@ function finish(text: string) {
 }
 
 for await (const line of createInterface({ input: process.stdin })) {
-  const { id, method, params, result, jsonrpc } = JSON.parse(line);
+  const { id, method, params, result, error, jsonrpc } = JSON.parse(line);
   assert.equal(jsonrpc, "2.0");
   const reply = (value: unknown = {}) => emit({ id, result: value });
   if (method === "initialize") {
@@ -97,9 +98,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "clear question":
       emit({ method: "serverRequest/resolved", params: { threadId: "thread", requestId: questionId, ...params } });
       reply(); break;
-    case "answer count": reply({ answers }); break;
+    case "answer count": reply({ answers, errors }); break;
     case "repeat question":
-      emit({ id: questionId, method: "item/commandExecution/requestApproval", params: { threadId: "thread", turnId } });
+      emit({ id: params.id ?? questionId, method: "item/commandExecution/requestApproval",
+        params: { threadId: params.threadId ?? "thread", turnId: params.turnId ?? turnId } });
       reply(); break;
     case "confirm interrupt":
       event("turn/interrupted");
@@ -208,6 +210,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "thread/goal/clear": reply(true); break;
     case "model/list": reply([{ id: "fixture" }]); break;
     case undefined:
+      if (error) {
+        assert.equal(result, undefined);
+        errors.push({ id, ...error });
+        break;
+      }
       if (id === "unknown") { assert.deepEqual(result, {}); emit({ id: 2, result: {} }); }
       else {
         assert.equal(id, questionId);
