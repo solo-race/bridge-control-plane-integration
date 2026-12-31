@@ -10,7 +10,7 @@ import {
   type AgentRunnerSupervisorState
 } from "./artifact-contracts.js";
 import { atomicWriteJson, hasFsErrorCode } from "../runtime/fs-helpers.js";
-import { recoverStaleMarker, removeClaimedMarker } from "./marker.js";
+import { recoverStaleMarker, removeClaimedMarker, retrySharedRename } from "./marker.js";
 import { assertSafeRunDirectory, createExclusiveRunJson, readSafeRunArtifact, resolveRunsDirectory } from "./safe-artifact.js";
 import { RepoReaderError } from "../runtime/errors.js";
 
@@ -338,22 +338,6 @@ export class DelegationSupervisorStore {
       if (error instanceof SyntaxError || error instanceof z.ZodError
         || error instanceof RepoReaderError && error.code === "AGENT_RUN_ARTIFACT_INVALID") throw mutexUnavailableError();
       throw error;
-    }
-  }
-}
-
-// On Windows a reader of either the state or its mutex can briefly prevent
-// replacement. Retry only that step, never the mutation: writes keep their
-// revision under the mutex, and release rechecks the token on each attempt.
-async function retrySharedRename(action: () => Promise<unknown>): Promise<void> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      await action();
-      return;
-    } catch (error) {
-      if (attempt >= 2 || !hasFsErrorCode(error, "EPERM", "EACCES", "EBUSY")
-        || (error as NodeJS.ErrnoException).syscall !== "rename") throw error;
-      await delay(MUTEX_RETRY_DELAY_MS);
     }
   }
 }

@@ -1,8 +1,24 @@
 import { randomUUID } from "node:crypto";
 import { link, lstat, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
-import { isNotFoundError } from "../runtime/fs-helpers.js";
+import { hasFsErrorCode, isNotFoundError } from "../runtime/fs-helpers.js";
+
+// Windows may briefly deny rename while another handle is closing. Retry
+// only the replacement step, with the same bytes and ownership checks.
+export async function retrySharedRename(action: (retry: boolean) => Promise<unknown>): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await action(attempt > 0);
+      return;
+    } catch (error) {
+      if (attempt >= 2 || !hasFsErrorCode(error, "EPERM", "EACCES", "EBUSY")
+        || (error as NodeJS.ErrnoException).syscall !== "rename") throw error;
+      await delay(20);
+    }
+  }
+}
 
 /** Only stale, unchanged holders may be removed; retry budgets belong to each writer. */
 export async function recoverStaleMarker<T>(
