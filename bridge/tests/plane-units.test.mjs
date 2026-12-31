@@ -21,6 +21,7 @@ describe("plane user units", () => {
     const runner = units["gpt-repo-plane-runner.service"];
     for (const unit of [worker, runner]) {
       expect(unit).toContain("EnvironmentFile=/home/user/.config/plane/runtime.env");
+      expect(unit).toContain('ExecStart="/usr/bin/env" "CODEX_WORKSPACE_BRIDGE_CONFIG=/home/user/repo with spaces/config.local.json"');
       expect(unit).toContain("WorkingDirectory=/home/user/repo with spaces");
       expect(unit).toContain("Restart=on-failure");
       expect(unit).toContain('ExecStartPre="/usr/bin/node" "/home/user/repo with spaces/scripts/plane.mjs" "check-runtime"');
@@ -42,7 +43,7 @@ describe("plane user units", () => {
 
   it("pins the same config for the unified worker and runner after loading the service env file", () => {
     const units = renderPlaneUnits({
-      root: "/opt/bridge", node: "/bin/node", worker: "/opt/control plane/dist/worker.js", unified: true,
+      root: "/opt/bridge", node: "/bin/node", worker: "/opt/control plane/dist/worker.js",
       config: "/repo config/bridge.json", envFile: "/runtime.env", path: "/usr/bin"
     });
     for (const unit of Object.values(units)) {
@@ -57,8 +58,8 @@ describe("plane user units", () => {
       root: "/home/user/%name/$project", node: "/opt/$version/node", worker: "/opt/$version/worker",
       config: "/config", envFile: "/runtime.env", path: "/usr/bin"
     });
-    expect(units["gpt-repo-plane-runner.service"]).toContain('ExecStart="/opt/$version/node" "/home/user/%%name/$$project/dist/runner/main.js"');
-    expect(units["gpt-repo-plane-worker.service"]).toContain('ExecStart="/usr/bin/env" "CODEX_MCP_EXECUTION_MODE=worker" "/opt/$$version/worker"');
+    expect(units["gpt-repo-plane-runner.service"]).toContain('ExecStart="/usr/bin/env" "CODEX_WORKSPACE_BRIDGE_CONFIG=/config" "/opt/$$version/node" "/home/user/%%name/$$project/dist/runner/main.js"');
+    expect(units["gpt-repo-plane-worker.service"]).toContain('ExecStart="/usr/bin/env" "CODEX_WORKSPACE_BRIDGE_CONFIG=/config" "CODEX_MCP_EXECUTION_MODE=worker" "/opt/$$version/worker"');
     expect(() => renderPlaneUnits({
       root: "/path\nbad", node: "/node", worker: "/worker", config: "/config", envFile: "/env", path: "/usr/bin"
     })).toThrow("newline");

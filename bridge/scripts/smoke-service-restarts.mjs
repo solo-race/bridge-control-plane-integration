@@ -164,7 +164,13 @@ try {
       control_plane: { executable: resolve("../../control-plane/dist/server.js") }
     }
   }));
-  for (const service of ["worker", "runner", "bridge"]) await start(service);
+  await start("worker");
+  // A direct runner invocation only has --config. After restart it also
+  // receives the service's explicit binding. Both must reach this worker.
+  delete env.CODEX_WORKSPACE_BRIDGE_CONFIG;
+  await start("runner");
+  env.CODEX_WORKSPACE_BRIDGE_CONFIG = config;
+  await start("bridge");
   const prior = await submit("2026-12-16T120000Z-before-restarts");
   const { next_cursor } = await logs({ service: "runner" });
   for (const service of ["bridge", "runner", "worker"]) {

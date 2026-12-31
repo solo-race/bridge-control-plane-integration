@@ -41,10 +41,12 @@ export class RootRegistry {
     readonly configPath: string | undefined
   ) {}
 
-  static async fromConfig(config: RepoReaderConfigInput, configPath = process.env.CODEX_WORKSPACE_BRIDGE_CONFIG): Promise<RootRegistry> {
+  static async fromConfig(
+    config: RepoReaderConfigInput, configPath = process.env.CODEX_WORKSPACE_BRIDGE_CONFIG,
+    unified = process.env.CODEX_WORKSPACE_BRIDGE_CONFIG !== undefined
+  ): Promise<RootRegistry> {
     const parsed = ConfigSchema.parse(config);
     const repos: RegisteredRepo[] = [];
-    const unified = process.env.CODEX_WORKSPACE_BRIDGE_CONFIG !== undefined;
     for (const repo of parsed.repos) {
       // The unified CLI can run anywhere. A relative remote grant would bind
       // to a different repository every time the operator changed directory.

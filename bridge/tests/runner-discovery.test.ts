@@ -446,7 +446,7 @@ function discover(registry: RootRegistry, repoIds: string[]): DelegationRunDisco
 async function enabledStartup(sandbox: string, root: string) {
   const configPath = join(sandbox, "config.json");
   await writeFile(configPath, `${JSON.stringify({
-    repos: [{ repo_id: "fixture", display_name: "Discovery fixture", root }],
+    repos: [{ repo_id: "fixture", display_name: "Discovery fixture", root, writes: { enabled: true } }],
     delegation_runner: {
       enabled: true,
       repos: ["fixture"],

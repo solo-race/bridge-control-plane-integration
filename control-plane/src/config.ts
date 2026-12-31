@@ -151,11 +151,14 @@ export class ServerConfig {
     const env = process.env;
     const bridge = env.CODEX_WORKSPACE_BRIDGE_CONFIG;
     const file = env.CODEX_CONTROL_PLANE_MCP_CONFIG;
+    if (bridge !== undefined) {
+      for (const key of ["CODEX_CONTROL_PLANE_MCP_CONFIG", "CODEX_MCP_STATE_DB", "CODEX_HOME"]) {
+        const value = env[key];
+        if (value !== undefined && !is_absolute_path(value)) throw new Error(key + " must be absolute when using Bridge.");
+      }
+    }
     let payload: Payload = {};
     if (file) {
-      if (bridge !== undefined && !is_absolute_path(file)) {
-        throw new Error("CODEX_CONTROL_PLANE_MCP_CONFIG must be absolute when using Bridge.");
-      }
       const data: unknown = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
       if (!isObject(data)) throw new Error("Expected a control-plane configuration object.");
       payload = data;
@@ -236,6 +239,9 @@ export class ServerConfig {
 
   private bind_bridge(path: string, state: string | undefined): void {
     if (!is_absolute_path(path)) throw new Error("CODEX_WORKSPACE_BRIDGE_CONFIG must be absolute.");
+    for (const location of [this.codex_home, this.sessions_dir, this.archived_sessions_dir, this.codex_state_db, this.codex_logs_db]) {
+      if (!is_absolute_path(location)) throw new Error("Bridge requires absolute Codex home and state paths.");
+    }
     const { projects, ids } = bridge_grants(JSON.parse(readFileSync(path, "utf8")), path);
     this.bind_projects(projects);
     this.bridge_project_ids = ids;

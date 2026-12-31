@@ -358,9 +358,14 @@ gpt-repo plane worker --config ./config.local.json
 gpt-repo runner start --config ./config.local.json
 ```
 
-For a standalone deployment, `run-codex-runner` (or `node dist/runner/main.js`)
-still accepts `--config`. Unlike the unified CLI, standalone commands do not
-automatically bind the worker to the Bridge config.
+`run-codex-runner --config` (or `node dist/runner/main.js --config`) uses the
+same Bridge binding as `gpt-repo runner start`. An explicitly conflicting
+`CODEX_WORKSPACE_BRIDGE_CONFIG` is an error. Start the worker with
+`gpt-repo plane worker --config` or set that variable to the same absolute
+config path for the worker binary. Use absolute repository roots and enable
+artifact writes for each runner member. Both processes must use the same
+`CODEX_HOME`, runtime config and state DB overrides (absolute paths); without
+a DB override the Plane uses a database specific to the Bridge config.
 
 Behavior worth knowing before you start it:
 
@@ -528,8 +533,8 @@ systemd could not manage the units, not that the runner configuration failed.
    to install both units with the same Bridge binding. The unified CLI locates
    the worker at `control-plane/dist/worker.js` or in `CODEX_WORKSPACE_PLANE_BIN`,
    unless `GPT_REPO_PLANE_WORKER` specifies an absolute worker path.
-   For the standalone `node scripts/plane.mjs install` command instead, supply
-   the separate project registry/roots and put the worker on PATH or set
+   The standalone `node scripts/plane.mjs install` command also pins this
+   binding in both units after loading the env file. Put the worker on PATH or set
    `GPT_REPO_PLANE_WORKER` to its installed absolute executable path.
    The config comes from `GPT_REPO_CONFIG`, its legacy alias, or
    `bridge/config.local.json`. The installer links `~/.local/bin/plane`; ensure that

@@ -3,6 +3,7 @@ import type { AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import type { DelegationRunRecord } from "../delegation/run-store.js";
 import type { RootRegistry } from "../services/root-registry.js";
 import type { ControlPlaneOperation } from "./control-plane-contracts.js";
+import type { PlaneRouting } from "./steering-runtime.js";
 
 export type DelegationRunSelectionInput = {
   repoId: string;
@@ -66,6 +67,7 @@ export type PolledDelegationRun = SubmittedDelegationRun & {
 export type DelegationConsumerControlPlaneOptions = {
   executablePath: string;
   callTimeoutMs?: number;
+  routing?: PlaneRouting;
 };
 
 export type DelegationConsumerOptions = {

@@ -399,8 +399,15 @@ describe("Bridge configuration", () => {
   it.each([
     ["CODEX_WORKSPACE_BRIDGE_CONFIG", ""], ["CODEX_WORKSPACE_BRIDGE_CONFIG", "bridge.json"],
     ["CODEX_CONTROL_PLANE_MCP_CONFIG", "runtime.json"], ["CODEX_MCP_STATE_DB", "central.sqlite"],
+    ["CODEX_CONTROL_PLANE_MCP_CONFIG", ""], ["CODEX_MCP_STATE_DB", ""], ["CODEX_HOME", "relative/home"],
   ])("never falls back to discovery with a relative or empty %s", (key, value) => {
     vi.stubEnv(key, value);
+    expect(() => ServerConfig.load()).toThrow(/absolute/);
+    expect(existsSync(join(home, ".local"))).toBe(false);
+  });
+
+  it("rejects cwd-dependent paths in a shared runtime configuration", () => {
+    runtime({ sessions_dir: "sessions" });
     expect(() => ServerConfig.load()).toThrow(/absolute/);
     expect(existsSync(join(home, ".local"))).toBe(false);
   });

@@ -395,7 +395,7 @@ async function convergeLocalSubmission(
   // must not turn an already accepted submission into a failed run.
   const store = new DelegationRunStore(selected.root);
   try {
-    await recordSteeringRuntime(consumer.registry, selected.repoId, operation.operationId);
+    await recordSteeringRuntime(consumer.registry, selected.repoId, operation.operationId, consumer.requireControlPlane().routing);
   } catch (error) {
     if (!isFileWriteError(error)) throw error;
     if (!status.warnings.includes(STEERING_WRITE_FAILED)) {

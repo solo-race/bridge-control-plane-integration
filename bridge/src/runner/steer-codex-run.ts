@@ -10,7 +10,7 @@ import { hasSecretValue } from "../policies/secret-patterns.js";
 import { WritePolicy } from "../services/write-policy.js";
 import { assertDelegationAuthorization } from "../services/codex-task-policy.js";
 import { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
-import { readSteeringRuntime, STEERING_WRITE_FAILED } from "./steering-runtime.js";
+import { planeRouting, readSteeringRuntime, STEERING_WRITE_FAILED } from "./steering-runtime.js";
 import { matchesPlaneCwd } from "./control-plane-cwd.js";
 import { matchesBoundOperation, matchesSubmissionMode, statusBindingMismatch } from "./delegation-binding.js";
 
@@ -81,7 +81,7 @@ export async function steerCodexRun(
     executablePath: controlPlane.executable,
     callTimeoutMs: controlPlane.call_timeout_ms,
     runner: requestedRunner,
-    routing,
+    routing: routing ?? planeRouting(registry.configPath),
     repository: { repoId, root: repo.root }
   });
   try {

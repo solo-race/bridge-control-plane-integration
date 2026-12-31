@@ -9,6 +9,7 @@ import { resolveRunnerStartup, type RunnerStartupSource } from "../src/runner/ru
 const tempRoots: string[] = [];
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
@@ -87,6 +88,35 @@ describe("runner configuration startup", () => {
     await expectNoArtifacts(sandbox);
   });
 
+  test.each(["codex_app_server", "pi_rpc"])("pins direct and service routing at startup for %s", async (provider) => {
+    const sandbox = await createSandbox("runner-routing-");
+    const { configPath, executablePath } = sandbox;
+    const document = runnerDocument(sandbox, {
+      provider, enabled: true, repos: ["fixture"], control_plane: { executable: executablePath }
+    });
+    await writeConfig(sandbox, document);
+    const db = join(sandbox.sandbox, "state.sqlite");
+    vi.stubEnv("CODEX_MCP_STATE_DB", db);
+    vi.stubEnv("CODEX_MCP_PERMISSION_MODE", "inherit");
+    vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", undefined);
+    const direct = await resolveRunnerStartup({ configPath });
+    vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", configPath);
+    const service = await resolveRunnerStartup({ configPath });
+    vi.stubEnv("CODEX_MCP_STATE_DB", "relative.db");
+    if (!direct.enabled || !service.enabled) throw new Error("Expected enabled runner.");
+    expect(direct.settings.controlPlane.routing).toMatchObject({
+      CODEX_MCP_STATE_DB: db, CODEX_WORKSPACE_BRIDGE_CONFIG: configPath, CODEX_MCP_PERMISSION_MODE: "inherit"
+    });
+    expect(direct.settings).toEqual(service.settings);
+    await expect(resolveRunnerStartup({ configPath })).rejects.toMatchObject({ diagnostics: { reason: "not_absolute" } });
+    vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", configPath + ".other");
+    await expect(resolveRunnerStartup({ configPath })).rejects.toMatchObject({ diagnostics: { reason: "workspace_mismatch" } });
+    vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", undefined);
+    vi.stubEnv("CODEX_MCP_STATE_DB", undefined);
+    await writeConfig(sandbox, { ...document, repos: [{ ...repoSections(sandbox)[0], writes: { enabled: false } }] });
+    await expect(resolveRunnerStartup({ configPath })).rejects.toMatchObject({ diagnostics: { reason: "artifact_writes_denied" } });
+  });
+
   test("accepts Pi as the configured supervisor provider", async () => {
     const sandbox = await createSandbox("runner-config-pi-");
     await writeConfig(sandbox, runnerDocument(sandbox, {
@@ -132,7 +162,7 @@ describe("runner configuration startup", () => {
     await expectNoArtifacts(sandbox);
   });
 
-  test("rejects duplicate worker project overrides only for shared Bridge startup", async ({ onTestFinished }) => {
+  test("rejects duplicate worker project overrides for direct and service startup", async ({ onTestFinished }) => {
     const sandbox = await createSandbox("runner-config-project-ids-");
     const { configPath, executablePath, root } = sandbox;
     const other = join(sandbox.sandbox, "other");
@@ -145,7 +175,9 @@ describe("runner configuration startup", () => {
     await writeConfig(sandbox, { repos, delegation_runner });
     vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", undefined);
     onTestFinished(() => { vi.unstubAllEnvs(); });
-    await expect(resolveRunnerStartup({ configPath })).resolves.toMatchObject({ enabled: true });
+    await expect(resolveRunnerStartup({ configPath })).rejects.toMatchObject({
+      diagnostics: { field: "repos", reason: "duplicate_project_id" }
+    });
 
     vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", configPath);
     const failure = await captureConfigError({ configPath });
@@ -379,7 +411,7 @@ async function createFakeExecutable(directory: string, name: string, launchLogPa
 }
 
 function repoSections(sandbox: Sandbox): Array<Record<string, unknown>> {
-  return [{ repo_id: "fixture", display_name: "Runner fixture", root: sandbox.root }];
+  return [{ repo_id: "fixture", display_name: "Runner fixture", root: sandbox.root, writes: { enabled: true } }];
 }
 
 function runnerDocument(sandbox: Sandbox, runner: Record<string, unknown>): Record<string, unknown> {

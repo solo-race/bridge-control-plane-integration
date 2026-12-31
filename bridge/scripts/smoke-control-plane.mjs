@@ -210,7 +210,11 @@ async function verifySteering(environment) {
     runner: { mode: "queued", requested_runner: "codex_app_server" }
   });
   process.env.CODEX_MCP_STATE_DB = environment.CODEX_MCP_STATE_DB;
+  delete process.env.CODEX_WORKSPACE_BRIDGE_CONFIG;
   const { registry, settings } = await resolveRunnerStartup({ configPath });
+  // Neither provider may re-select an ambient DB after resolving --config.
+  process.env.CODEX_WORKSPACE_BRIDGE_CONFIG = configPath;
+  delete process.env.CODEX_MCP_STATE_DB;
   const consumer = new DelegationConsumer({ registry, controlPlane: settings.controlPlane });
   try {
     await consumer.claim(selection);
@@ -224,7 +228,9 @@ async function verifySteering(environment) {
     assert.equal(invoke("repo_agent_runs", ref).run.control_plane_status, "running");
     const receipt = invoke("repo_steer_codex_turn", { ...ref, message: "Finish now." });
     assert.notEqual(receipt.operationId, submitted.operation.operationId);
-    const adapter = new CodexControlPlaneAdapter({ executablePath, runner: "codex_app_server", repository: { repoId: repo_id, root } });
+    const adapter = new CodexControlPlaneAdapter({
+      executablePath, runner: "codex_app_server", repository: { repoId: repo_id, root }, routing: settings.controlPlane.routing
+    });
     try {
       await adapter.connect();
       let steer;
