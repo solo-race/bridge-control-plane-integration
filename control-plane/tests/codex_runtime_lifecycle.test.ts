@@ -1,6 +1,7 @@
 import { once } from "node:events";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { ServerConfig } from "../src/config.js";
 import { PROBE_AFTER_MS, PROBE_TIMEOUT_MS } from "../src/execution_observation.js";
@@ -24,6 +25,59 @@ async function dispatch(message: string) {
   const status = () => client.operations.codex_get_operation_status({ operation_id });
   return { operation_id, storage, worker, status, task, app: owner.app_server!, client };
 }
+
+it("recovers only the exited generation after a writer outlasts worker shutdown", async () => {
+  const { worker, status, app, storage, operation_id } = await dispatch("ask");
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const { turnId } = status();
+  const [question] = storage.list_pending_interactions({ turn_id: turnId });
+  storage.upsert_tracked_turn({ turn_id: "peer", thread_id: "other", status: "running",
+    process_generation: storage.allocate_app_server_generation() });
+  storage.upsert_tracked_turn({ turn_id: "done", thread_id: "other", status: "completed",
+    process_generation: app.process_generation, completed_at: "then", final_message: "verified" });
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    await worker.service.close();
+    expect(app.running).toBe(false);
+    expect(storage.get_pending_interaction(question.interaction_id)?.status).toBe("pending");
+    expect(storage.list_resource_locks({ operation_id }).length).toBeGreaterThan(0);
+  } finally { writer.close(); }
+
+  storage.run(`CREATE TRIGGER reject_orphan BEFORE UPDATE ON pending_interactions
+    BEGIN SELECT RAISE(ABORT, 'cannot orphan'); END`);
+  expect(() => new ToolService(worker.service.config)).toThrow("cannot orphan");
+  expect(storage.get_tracked_turn(turnId)?.status).toBe("waiting_for_user_input");
+  expect(storage.list_resource_locks({ operation_id }).length).toBeGreaterThan(0);
+  storage.run("DROP TRIGGER reject_orphan");
+
+  const restarted = new ToolService(worker.service.config);
+  onTestFinished(() => restarted.close());
+  expect(storage.get_tracked_turn(turnId)?.status).toBe("unknown_after_app_server_exit");
+  expect(storage.get_pending_interaction(question.interaction_id)?.status).toBe("orphaned_after_app_server_exit");
+  expect(storage.get_prompt_submission_by_operation(operation_id)?.status).toBe("unknown_after_app_server_exit");
+  expect(storage.list_resource_locks({ operation_id })).toEqual([]);
+  expect(storage.get_tracked_turn("peer")?.status).toBe("running");
+  expect(storage.get_tracked_turn("done")).toMatchObject({ status: "completed", completed_at: "then", final_message: "verified" });
+  expect(status()).toMatchObject({
+    status: "unknown_after_app_server_exit", slotState: { claimed: false }, attemptCount: 1,
+    reconciliationState: { trustedTerminal: false }, executionObservation: { state: "unknown", process: { state: "exited" } },
+  });
+  expect(restarted.app_server).toBeNull();
+}, 20_000);
+
+it("flushes an exit at shutdown after a non-busy SQLite error rolls back cleanup", async () => {
+  const { worker, app, status, storage, operation_id } = await dispatch("hold");
+  storage.run(`CREATE TRIGGER reject_exit BEFORE UPDATE OF status ON codex_operations
+    WHEN NEW.status = 'unknown_after_app_server_exit' BEGIN SELECT RAISE(ABORT, 'cannot persist exit'); END`);
+  await app.stop();
+  expect(app.last_error).toContain("cannot persist exit");
+  expect(status()).toMatchObject({ status: "running", slotState: { claimed: true } });
+  storage.run("DROP TRIGGER reject_exit");
+  await worker.service.close();
+  expect(storage.list_resource_locks({ operation_id })).toEqual([]);
+  expect(status()).toMatchObject({ status: "unknown_after_app_server_exit", slotState: { claimed: false } });
+});
 
 it("holds claims on stdout EOF until the owned child actually exits", async () => {
   const { app, worker, status, storage, operation_id } = await dispatch("hold");

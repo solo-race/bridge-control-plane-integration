@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { ProjectChatCatalog } from "./catalog.js";
 import type { CommandDelivery } from "./command_delivery.js";
@@ -48,6 +49,36 @@ const RECEIPT_EVENTS = new Set([
   "turn/interrupted", "turn/error", "turn/failed", "turn/updated", "turn/status/updated",
 ]);
 
+type Exit = Parameters<TurnTracker["mark_active_turns_unknown"]>[0];
+
+function reconcile_exit(tracker: TurnTracker, exit: Exit, interactions?: PendingInteractionManager): void {
+  const { process_generation, reason } = exit;
+  tracker.mark_active_turns_unknown(exit);
+  interactions?.flush_responses(sent => sent.generation === process_generation);
+  tracker.storage.mark_pending_interactions_orphaned({ process_generation, reason, resolved_at: now_iso() });
+}
+
+// A writer can outlive shutdown. The empty file's name is the whole receipt:
+// creation is atomic and concurrent executors can safely replay the same exit.
+const exit_directory = (storage: McpStorage) => storage.path + ".app-server-exits";
+const exit_marker = (storage: McpStorage, exit: Exit) =>
+  join(exit_directory(storage), exit.process_generation + (exit.disconnected ? ".disconnected" : ".exited"));
+
+export function recover_app_server_exits(storage: McpStorage): void {
+  const dir = exit_directory(storage);
+  if (!existsSync(dir)) return;
+  for (const name of readdirSync(dir)) {
+    const match = /^([1-9]\d*)\.(exited|disconnected)$/.exec(name);
+    if (!match) continue;
+    const disconnected = match[2] === "disconnected";
+    storage.transaction(() => reconcile_exit(new TurnTracker(storage), {
+      process_generation: Number(match[1]), disconnected,
+      reason: disconnected ? "Codex app-server disconnected." : "Codex app-server exited.",
+    }));
+    rmSync(join(dir, name), { force: true });
+  }
+}
+
 // Stop waiting for local evidence, not the write that is preserving it.
 async function wait_for_receipt(receipt: Promise<void>, deadline: number, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted();
@@ -82,7 +113,8 @@ export class CodexAppServerClient {
   private readonly receipts = new Map<Promise<void>, ReceiptTarget>();
   private skip_stream_writes = false;
   private monitor?: NodeJS.Timeout;
-  private deferred_exit?: () => void;
+  private deferred_exit?: Exit;
+  private exit_retry?: NodeJS.Timeout;
   private readonly recent_events: Payload[] = [];
   private starting: Promise<void> | null = null;
   private stopping: Promise<void> | null = null;
@@ -172,22 +204,18 @@ export class CodexAppServerClient {
           // Queue behind the final frames and finish before allowing a new
           // generation. An exit cannot replace a received turn/completed.
           const process_generation = this.process_generation;
-          const cleanup = () => {
-            this.tracker.mark_active_turns_unknown({ process_generation, reason, exitCode, signal, disconnected: unconfirmed });
-            // Disconnect invalidates live resolvers immediately, but its
-            // best-effort database update may have hit the same writer.
-            this.interactions.flush_responses(sent => sent.generation === process_generation);
-            this.storage.mark_pending_interactions_orphaned({ process_generation, reason, resolved_at: now_iso() });
-          };
-          await this.save_received("active turn cleanup", cleanup, {}, error => {
-            if (!is_sqlite_busy(error)) return;
-            // Retain only the local exit write, never the RPC. Inline owners
-            // have no worker sweep and the runtime monitor has already stopped.
-            this.deferred_exit = cleanup;
+          const exit = { process_generation, reason, exitCode, signal, disconnected: unconfirmed };
+          const cleanup = () => reconcile_exit(this.tracker, exit, this.interactions);
+          await this.save_received("active turn cleanup", cleanup, {}, () => {
+            this.deferred_exit = exit;
+            this.best_effort("exit marker", () => {
+              mkdirSync(exit_directory(this.storage), { recursive: true });
+              writeFileSync(exit_marker(this.storage, exit), "");
+            });
             if (this.config.execution_mode === "inline") {
               const db = this.storage.connection;
-              this.monitor = setInterval(() => {
-                if (!db.isOpen) clearInterval(this.monitor);
+              this.exit_retry = setInterval(() => {
+                if (!db.isOpen) clearInterval(this.exit_retry);
                 else this.best_effort("deferred exit", () => this.flush_exit());
               }, 2000).unref();
             }
@@ -236,10 +264,22 @@ export class CodexAppServerClient {
   }
 
   flush_exit(): void {
-    if (!this.deferred_exit) return;
-    this.storage.transaction(this.deferred_exit);
+    const exit = this.deferred_exit;
+    if (!exit) return;
+    this.storage.transaction(() => reconcile_exit(this.tracker, exit, this.interactions));
+    rmSync(exit_marker(this.storage, exit), { force: true });
     this.deferred_exit = undefined;
-    clearInterval(this.monitor);
+    clearInterval(this.exit_retry);
+  }
+
+  flush_exit_before_close(): void {
+    clearInterval(this.exit_retry);
+    // One bounded BEGIN after the ordered receipt queue and tasks have drained.
+    try { this.flush_exit(); }
+    catch (error) {
+      worker_event("exit_cleanup_deferred", { generation: this.process_generation }, error);
+      this.deferred_exit = undefined;
+    }
   }
 
   async stop(reason = STOPPED): Promise<void> {

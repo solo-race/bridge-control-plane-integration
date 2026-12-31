@@ -7,7 +7,7 @@ import {
 import { AgentSafeRedactor } from "./agent_safe_redactor.js";
 import { ProjectChatCatalog } from "./catalog.js";
 import { ChatService } from "./chat_service.js";
-import { CodexAppServerClient } from "./codex_app_server.js";
+import { CodexAppServerClient, recover_app_server_exits } from "./codex_app_server.js";
 import { isObject, new_id, now_iso, optional_string, type Payload } from "./common.js";
 import { ServerConfig } from "./config.js";
 import { config_fingerprint } from "./diagnostic_payloads.js";
@@ -74,9 +74,12 @@ export class ToolService {
     this.storage = new McpStorage(config.state_db_path);
     this.storage.connect();
     try {
-      this.startup_recovery = this.can_execute_operations()
-        ? this.storage.recover_startup_operations({ now: now_iso() })
-        : { skipped: true, executionMode: config.execution_mode, reason: "This MCP process is not allowed to execute durable operations." };
+      if (this.can_execute_operations()) {
+        recover_app_server_exits(this.storage);
+        this.startup_recovery = this.storage.recover_startup_operations({ now: now_iso() });
+      } else {
+        this.startup_recovery = { skipped: true, executionMode: config.execution_mode, reason: "This MCP process is not allowed to execute durable operations." };
+      }
     } catch (error) {
       // A failed startup cannot dispatch until recovery has run successfully.
       this.storage.close();
@@ -107,6 +110,7 @@ export class ToolService {
     // pipes must unblock even when their regular deadline is minutes away.
     await Promise.allSettled([this.app_server?.stop(), this.pi_runner?.close(), ...tasks.map(t => t.promise)]);
     this.operation_tasks.clear();
+    this.app_server?.flush_exit_before_close();
     try { this.operations.flush_pi_outcomes(); }
     catch (error) {
       if (!is_sqlite_busy(error)) throw error;
