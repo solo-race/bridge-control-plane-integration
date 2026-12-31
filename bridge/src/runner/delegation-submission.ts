@@ -59,8 +59,10 @@ import {
 
 const WORKER_ADMISSION_MS = 3_000;
 const WORKER_POLL_MS = 250;
+const SUBMIT_BUSY_RETRY_DELAY_MS = 150;
 
-type SubmitRejectionCode = "CODEX_PROJECT_NOT_FOUND" | "INVALID_ARGUMENT" | "CODEX_WORKER_UNAVAILABLE";
+type SubmitRejectionCode = "CODEX_PROJECT_NOT_FOUND" | "INVALID_ARGUMENT" | "CODEX_WORKER_UNAVAILABLE"
+  | "CODEX_STATE_BUSY" | "RUNNER_SUBMIT_NOT_DISPATCHED";
 type SubmissionRejectionCode = SubmitRejectionCode
   | "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
   | "RUNNER_WORKER_CHECK_FAILED"
@@ -126,13 +128,65 @@ function conclusiveSubmitRejection(
   error: RepoReaderError,
   runner: ControlPlaneRunner,
   mayHaveSubmitted: boolean
-): SubmitRejectionCode | undefined {
-  const { tool, upstream_code: code } = error.diagnostics;
+): { code: SubmitRejectionCode; detail?: unknown } | undefined {
+  const { tool, category, dispatched, upstream_code: code, submission_state } = error.diagnostics;
   // A different DB or project binding cannot disprove an earlier submit.
   if (tool !== "codex_submit_task" || mayHaveSubmitted) return undefined;
-  if (code === "CODEX_WORKER_UNAVAILABLE" && error.diagnostics.category === "worker_admission") return code;
-  if (code === "CODEX_PROJECT_NOT_FOUND" || (runner === "pi_rpc" && code === "INVALID_ARGUMENT")) return code;
+  if (dispatched === false || category === "not_connected") return { code: "RUNNER_SUBMIT_NOT_DISPATCHED", detail: error.code };
+  if (code === "CODEX_STATE_BUSY" && category === "sqlite_busy" && submission_state === "not_committed") {
+    return { code, detail: submission_state };
+  }
+  if (code === "CODEX_WORKER_UNAVAILABLE" && category === "worker_admission") return { code, detail: error.diagnostics.worker_reason };
+  if (code === "CODEX_PROJECT_NOT_FOUND" || (runner === "pi_rpc" && code === "INVALID_ARGUMENT")) {
+    return { code, detail: runner === "pi_rpc" ? error.diagnostics.upstream_message : undefined };
+  }
   return undefined;
+}
+
+async function validateSubmissionInputs(
+  consumer: ConsumerSession,
+  selected: EligibleDelegationRun,
+  mayHaveSubmitted: boolean
+): Promise<SubmissionRejectionCode | undefined> {
+  const { manifest } = selected.run;
+  const paths = codexRunPaths(selected.runId);
+  const prompt = await readSafeRunArtifact(selected.root, paths.promptPath, MAX_HANDOFF_BYTES);
+  try {
+    if (!evaluateCodexRunIntegrity(manifest, prompt, paths).integrity.manifest_bound) {
+      throw policyBlocked("handoff_changed", "The bound task changed before submission.");
+    }
+    await assertDelegationAuthorization(selected.root, manifest, consumer.registry.get(selected.repoId).writes ?? {});
+  } catch (error) {
+    // An earlier submit may still be live. A changed policy or task must
+    // prevent its replay without inventing a terminal for that operation.
+    if (mayHaveSubmitted || !(error instanceof RepoReaderError)) throw error;
+    return "RUNNER_HANDOFF_CHANGED_BEFORE_SUBMISSION";
+  }
+  if (!mayHaveSubmitted) {
+    const git = new GitService(selected.root);
+    const gitStatus = await git.status();
+    const [fingerprint, currentPathStates] = await Promise.all([
+      git.worktreeFingerprint(gitStatus.files), git.pathStates(manifest.baseline.initial_changed_paths, true)
+    ]);
+    const changedPaths = indexedBaselineDrift(manifest, currentPathStates);
+    if (gitStatus.head_sha !== manifest.baseline.head_sha
+      || fingerprint !== manifest.baseline.worktree_fingerprint
+      || changedPaths.length > 0) {
+      return runnerFor(selected.run) === "pi_rpc" ? "PI_BASELINE_CHANGED_BEFORE_SUBMISSION" : "CODEX_BASELINE_CHANGED_BEFORE_SUBMISSION";
+    }
+  }
+}
+
+async function stopBeforeSubmission(
+  consumer: ConsumerSession,
+  selected: EligibleDelegationRun,
+  status: AgentRunnerStatus
+): Promise<DelegationSubmissionStop | undefined> {
+  const intent = await loadStopIntent(consumer, selected.repoId, selected.runId);
+  if (intent) return closeStoppedUnboundRun(consumer, selected, status, intent);
+  if (await consumer.remainingRuntimeMs(selected, status) === 0) {
+    return closeStoppedUnboundRun(consumer, selected, status, await requestRuntimeStop(consumer, selected));
+  }
 }
 
 function assertSubmittedOperation(
@@ -303,38 +357,13 @@ export async function reconcileOwnedSubmission(
       if (stopped) return stopped;
     }
     // Revalidate the handoff and baseline *after* any worker startup wait.
-    const paths = codexRunPaths(selected.runId);
-    const prompt = await readSafeRunArtifact(selected.root, paths.promptPath, MAX_HANDOFF_BYTES);
-    try {
-      if (!evaluateCodexRunIntegrity(manifest, prompt, paths).integrity.manifest_bound) {
-        throw policyBlocked("handoff_changed", "The bound task changed before submission.");
-      }
-      await assertDelegationAuthorization(selected.root, manifest, consumer.registry.get(selected.repoId).writes ?? {});
-    } catch (error) {
-      // An earlier submit may still be live. A changed policy or task must
-      // prevent its replay without inventing a terminal for that operation.
-      if (mayHaveSubmitted || !(error instanceof RepoReaderError)) throw error;
-      return await closeRejectedSubmission(consumer, selected, status, "RUNNER_HANDOFF_CHANGED_BEFORE_SUBMISSION");
-    }
-    if (!mayHaveSubmitted) {
-      const git = new GitService(selected.root);
-      const gitStatus = await git.status();
-      const [fingerprint, currentPathStates] = await Promise.all([
-        git.worktreeFingerprint(gitStatus.files), git.pathStates(manifest.baseline.initial_changed_paths, true)
-      ]);
-      const changedPaths = indexedBaselineDrift(manifest, currentPathStates);
-      if (gitStatus.head_sha !== manifest.baseline.head_sha
-        || fingerprint !== manifest.baseline.worktree_fingerprint
-        || changedPaths.length > 0) {
-        return await closeRejectedSubmission(consumer, selected, status,
-          pi ? "PI_BASELINE_CHANGED_BEFORE_SUBMISSION" : "CODEX_BASELINE_CHANGED_BEFORE_SUBMISSION");
-      }
-      if (state.operation_type === "start_chat") {
-        await consumer.refreshOwnedLease(selected);
-        state = await stateStore.update(selected.repoId, selected.runId, pi && projectId === undefined
-          ? { pi_cwd_submission: true }
-          : { project_id: projectId });
-      }
+    const rejection = await validateSubmissionInputs(consumer, selected, mayHaveSubmitted);
+    if (rejection) return await closeRejectedSubmission(consumer, selected, status, rejection);
+    if (!mayHaveSubmitted && state.operation_type === "start_chat") {
+      await consumer.refreshOwnedLease(selected);
+      state = await stateStore.update(selected.repoId, selected.runId, pi && projectId === undefined
+        ? { pi_cwd_submission: true }
+        : { project_id: projectId });
     }
     if (state.resume_from_run_id !== undefined) {
       if (state.resume_thread_id === undefined) {
@@ -369,11 +398,8 @@ export async function reconcileOwnedSubmission(
     // in flight. Do not launch new work to cancel it. If a prior submission
     // is uncertain, retain the original request identity for reconciliation.
     if (!mayHaveSubmitted) {
-      const intent = await loadStopIntent(consumer, selected.repoId, selected.runId);
-      if (intent) return await closeStoppedUnboundRun(consumer, selected, status, intent);
-      if (await consumer.remainingRuntimeMs(selected, status) === 0) {
-        return await closeStoppedUnboundRun(consumer, selected, status, await requestRuntimeStop(consumer, selected));
-      }
+      const stopped = await stopBeforeSubmission(consumer, selected, status);
+      if (stopped) return stopped;
     }
     await attemptStore.beginStart(
       selected.repoId,
@@ -382,35 +408,49 @@ export async function reconcileOwnedSubmission(
       runner
     );
 
+    const piBudget = pi
+      ? (await consumer.runtimeReaderFor(selected.root).read(selected.run, status, [])).effective_max_runtime_ms
+      : null;
+    const request = {
+      workerAdmission: mayHaveSubmitted ? "existing_only" : "require_compatible",
+      resumeThreadId: state.resume_thread_id,
+      threadName: pi
+        ? generatedThreadName(manifest.title, selected.runId)
+        : state.thread_name,
+      model: selected.run.runner.model,
+      reasoning_effort: selected.run.runner.reasoning_effort,
+      sandbox: selected.run.runner.sandbox,
+      approval_policy: selected.run.runner.approval_policy,
+      piProjectId: pi ? projectId : undefined,
+      timeout_seconds: piBudget === null ? undefined : Math.ceil(piBudget / 1_000),
+      provider: selected.run.runner.provider,
+      model_id: selected.run.runner.model_id,
+      thinking_level: selected.run.runner.thinking_level
+    } as const;
     let operation;
-    try {
-      const piBudget = pi
-        ? (await consumer.runtimeReaderFor(selected.root).read(selected.run, status, [])).effective_max_runtime_ms
-        : null;
-      operation = await adapter.submit(selected.runId, {
-        workerAdmission: mayHaveSubmitted ? "existing_only" : "require_compatible",
-        resumeThreadId: state.resume_thread_id,
-        threadName: pi
-          ? generatedThreadName(manifest.title, selected.runId)
-          : state.thread_name,
-        model: selected.run.runner.model,
-        reasoning_effort: selected.run.runner.reasoning_effort,
-        sandbox: selected.run.runner.sandbox,
-        approval_policy: selected.run.runner.approval_policy,
-        piProjectId: pi ? projectId : undefined,
-        timeout_seconds: piBudget === null ? undefined : Math.ceil(piBudget / 1_000),
-        provider: selected.run.runner.provider,
-        model_id: selected.run.runner.model_id,
-        thinking_level: selected.run.runner.thinking_level
-      });
-    } catch (error) {
-      if (status.status !== "claimed" || !(error instanceof RepoReaderError)) throw error;
-      const code = conclusiveSubmitRejection(error, runner, mayHaveSubmitted);
-      if (code === undefined) throw error;
-      await recordLastFailure(consumer, selected, error.diagnostics);
-      const detail = code === "CODEX_WORKER_UNAVAILABLE" ? error.diagnostics.worker_reason
-        : pi ? error.diagnostics.upstream_message : undefined;
-      return await closeRejectedSubmission(consumer, selected, status, code, typeof detail === "string" ? detail : undefined);
+    for (let retries = 0; ; retries++) {
+      try {
+        operation = await adapter.submit(selected.runId, request);
+        break;
+      } catch (error) {
+        if (status.status !== "claimed" || !(error instanceof RepoReaderError)) throw error;
+        const rejected = conclusiveSubmitRejection(error, runner, mayHaveSubmitted);
+        if (!rejected) throw error;
+        const { code, detail } = rejected;
+        await recordLastFailure(consumer, selected, error.diagnostics, retries);
+        // Retry only this process's first transaction, on proof that it did
+        // not commit. A lost response or a restart stays lookup-only.
+        if (code === "CODEX_STATE_BUSY" && retries === 0) {
+          await delay(SUBMIT_BUSY_RETRY_DELAY_MS);
+          const rejection = await validateSubmissionInputs(consumer, selected, false);
+          if (rejection) return await closeRejectedSubmission(consumer, selected, status, rejection);
+          await consumer.refreshOwnedLease(selected);
+          const stopped = await stopBeforeSubmission(consumer, selected, status);
+          if (stopped) return stopped;
+          continue;
+        }
+        return await closeRejectedSubmission(consumer, selected, status, code, typeof detail === "string" ? detail : undefined);
+      }
     }
     assertSubmittedOperation(operation, projectId, state);
 

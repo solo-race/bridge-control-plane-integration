@@ -6,7 +6,7 @@ import { basename, dirname, join } from "node:path";
 import { setTimeout } from "node:timers";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequestSchema, InitializeRequestSchema, ListToolsRequestSchema, McpError } from "@modelcontextprotocol/sdk/types.js";
 
 const scenarioFilePath = process.env.FAKE_CONTROL_PLANE_SCENARIO_FILE;
 const scenario = scenarioFilePath && existsSync(scenarioFilePath)
@@ -60,6 +60,12 @@ const server = new Server(
   { capabilities: { tools: {} } }
 );
 
+if (scenario === "startup-sqlite-busy") {
+  server.setRequestHandler(InitializeRequestSchema, () => {
+    throw new McpError(-32010, "Untrusted DB failure.", { category: "sqlite_busy", lockWaitMs: 315, retryCount: 2 });
+  });
+}
+
 server.setRequestHandler(ListToolsRequestSchema, () => ({
   tools: stableTools.map((name) => ({ name, inputSchema: { type: "object" } }))
 }));
@@ -73,6 +79,12 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
   }
   switch (name) {
     case "codex_health_summary":
+      if (scenario === "late-protocol-error") {
+        // A response for an expired request. The SDK includes the entire
+        // body of unexpected responses in the protocol error message.
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 9999, result: { text: "Untrusted late receipt." } }) + "\n");
+        throw new McpError(-32602, "Untrusted RPC error.");
+      }
       if (piProject) return toolSuccess({ ...validHealth(), overallStatus: "broken" });
       if (scenario === "health-tool-error") {
         return toolError("CODEX_STATE_BUSY", "Raw upstream detail must not be logged.", true);
@@ -406,6 +418,13 @@ function submit(args) {
   if (args.message !== expectedMessage) {
     return toolError("INVALID_ARGUMENT", "Submit message did not reference only the authoritative prompt artifact.");
   }
+  if (scenario === "submit-db-locked" || scenario === "submit-db-unknown"
+    || (scenario.startsWith("submit-db-unlocked") && countCalls("codex_submit_task") === 1)) {
+    return toolError("CODEX_STATE_BUSY", "Untrusted path /private/db.", true, {
+      category: "sqlite_busy", lockWaitMs: 315, retryCount: 2,
+      ...(scenario === "submit-db-unknown" ? {} : { submissionState: "not_committed" })
+    });
+  }
   if (scenario === "submit-failure") {
     return toolError("CODEX_STATE_BUSY", "State DB is busy.", true);
   }
@@ -620,6 +639,7 @@ function writeDurableIdempotencyState() {
 
 function lostAckScenario(value) {
   return value === "submit-lost-ack"
+    || value === "submit-db-unlocked-lost-ack"
     || value === "submit-lost-ack-after-upstream"
     || value === "lost-submit-ack"
     || value === "submit-lost-ack-project-mismatch";

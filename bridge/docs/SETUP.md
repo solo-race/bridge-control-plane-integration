@@ -396,6 +396,12 @@ Behavior worth knowing before you start it:
   work. A full Worker is still compatible: its slot and resource queues apply.
   After a lost submission receipt, the Runner looks up the original request
   only. A missing record in another database is not proof that work stopped.
+- For a local failure, inspect `last_failure.category`: `sqlite_busy` reports
+  state DB contention (with `lock_wait_ms` and `db_retry_count` when measured),
+  `timeout` a call deadline, `mcp_protocol` a protocol error, and
+  `process_exit` a lost MCP process. The Runner retries a new submission once
+  with the same ID only when the Plane confirms it did not commit. An
+  interrupted call, even one that timed out, is not that confirmation.
 - `delegation_runner.max_concurrent_tasks` limits active tasks across the
   daemon. It must be a positive safe integer and defaults to `1`. Set it to
   `2`, for example, to let two independent repositories progress at once.

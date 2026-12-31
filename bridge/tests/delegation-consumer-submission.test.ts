@@ -14,6 +14,7 @@ import {
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationFailureStore } from "../src/delegation/failure-store.js";
+import { CancelIntentStore } from "../src/delegation/cancel-intent-store.js";
 import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
 import { CodexControlPlaneAdapter } from "../src/runner/codex-control-plane-adapter.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
@@ -118,6 +119,107 @@ describe("DelegationConsumer submitClaimed", () => {
     expect((await readCalls(fixture.callLogPath)).some(({ name }) => name === "codex_submit_task")).toBe(false);
     expect(await new ControlPlaneStateStore(fixture.root).read("fixture", runId)).toEqual(state);
     expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", completed_at: null });
+  });
+
+  test.each(["submit-db-unlocked", "submit-db-locked"])("limits a proven rolled-back submit to one identical retry (%s)", async scenario => {
+    const fixture = await createFixture(scenario);
+    const runId = "2026-08-28T130001Z-busy-submit";
+    const consumer = await claimRun(fixture, runId);
+    const result = await consumer.submitClaimed({ repoId: "fixture", runId });
+    const calls = (await readCalls(fixture.callLogPath)).filter(call => call.name === "codex_submit_task");
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.args).toEqual(calls[0]!.args);
+    expect(calls[1]!.args.worker_admission).toBe("require_compatible");
+    const locked = scenario === "submit-db-locked";
+    expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure).toEqual({
+      tool: "codex_submit_task", category: "sqlite_busy", upstream_code: "CODEX_STATE_BUSY",
+      lock_wait_ms: 315, db_retry_count: 2, occurred_at: expect.any(String), retry_count: locked ? 1 : 0
+    });
+    if (locked) {
+      expect(result).toMatchObject({ submissionStopReason: "terminal", status: { status: "failed" } });
+      expect((await readEvents(fixture.root, runId)).at(-1)?.summary).toBe("CODEX_STATE_BUSY: not_committed");
+      expect(await readOptional(fixture.idempotencyStatePath)).toBeUndefined();
+    } else {
+      expect(result).toMatchObject({ operation: { operationId: "operation-1" } });
+    }
+  });
+
+  test.each(["submit-db-unknown", "submit-db-locked"])("never retries without rollback evidence for every attempt (%s)", async scenario => {
+    const fixture = await createFixture(scenario);
+    const runId = "2026-08-28T130001Z-busy-uncertain";
+    const consumer = await claimRun(fixture, runId);
+    const recovering = scenario === "submit-db-locked";
+    if (recovering) await new ControlPlaneStateStore(fixture.root).create({
+      repo_id: "fixture", run_id: runId, provider: "codex_app_server", project_id: "canonical-project"
+    });
+    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED", diagnostics: { category: "sqlite_busy" }
+    });
+    const calls = (await readCalls(fixture.callLogPath)).filter(call => call.name === "codex_submit_task");
+    expect(calls.map(call => call.args.worker_admission)).toEqual([recovering ? "existing_only" : "require_compatible"]);
+    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", completed_at: null });
+  });
+
+  test("a lost acknowledgement on the busy retry permits only a read of the original operation", async () => {
+    const fixture = await createFixture("submit-db-unlocked-lost-ack");
+    const runId = "2026-08-28T130001Z-busy-lost-ack";
+    const consumer = await claimRun(fixture, runId);
+    const input = { repoId: "fixture", runId };
+    await expect(consumer.submitClaimed(input)).rejects.toMatchObject({ code: "RUNNER_CONTROL_PLANE_PROCESS_EXITED" });
+    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", completed_at: null });
+    await expect(consumer.reconcileSubmission(input)).resolves.toMatchObject({ operation: { operationId: "operation-1" } });
+    const calls = (await readCalls(fixture.callLogPath)).filter(call => call.name === "codex_submit_task");
+    expect(calls.map(call => call.args.worker_admission)).toEqual(["require_compatible", "require_compatible", "existing_only"]);
+    expect(calls[1]!.args).toEqual(calls[0]!.args);
+    expect(calls[2]!.args).toEqual({ ...calls[0]!.args, worker_admission: "existing_only" });
+    expect(JSON.parse(await readFile(fixture.idempotencyStatePath, "utf8")).operations).toHaveLength(1);
+  });
+
+  test("a cancellation during a proven failed write prevents the busy retry", async () => {
+    const fixture = await createFixture("submit-db-unlocked");
+    const runId = "2026-08-28T130001Z-busy-stop";
+    const consumer = await claimRun(fixture, runId);
+    const input = { repoId: "fixture", runId };
+    const submit = CodexControlPlaneAdapter.prototype.submit;
+    const spy = vi.spyOn(CodexControlPlaneAdapter.prototype, "submit")
+      .mockImplementationOnce(async function (this: CodexControlPlaneAdapter, ...args) {
+        try {
+          return await submit.apply(this, args);
+        } finally {
+          await new CancelIntentStore(fixture.root).requestCancel({ ...input, reason: "cancel_requested" });
+        }
+      });
+    try {
+      await expect(consumer.submitClaimed(input)).resolves.toMatchObject({
+        submissionStopReason: "stopped", status: { status: "interrupted" }
+      });
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(await readOptional(fixture.idempotencyStatePath)).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test.each(["process_exit", "not_connected"])("rejects only a first submission known not to have been dispatched (%s)", async category => {
+    const fixture = await createFixture();
+    const runId = "2026-08-28T130001Z-before-dispatch";
+    const consumer = await claimRun(fixture, runId);
+    const error = new RepoReaderError(category === "process_exit" ? "RUNNER_CONTROL_PLANE_PROCESS_EXITED" : "RUNNER_CONTROL_PLANE_CALL_FAILED",
+      "Untrusted process error.", {
+        diagnostics: { tool: "codex_submit_task", category, ...(category === "process_exit" ? { dispatched: false } : {}) }
+      });
+    const spy = vi.spyOn(CodexControlPlaneAdapter.prototype, "submit").mockRejectedValueOnce(error);
+    try {
+      await expect(consumer.submitClaimed({ repoId: "fixture", runId })).resolves.toMatchObject({
+        submissionStopReason: "terminal", status: { status: "failed" }
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await readEvents(fixture.root, runId)).at(-1)?.summary).toBe("RUNNER_SUBMIT_NOT_DISPATCHED: " + error.code);
+    expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure)
+      .toMatchObject({ category, tool: "codex_submit_task", retry_count: 0 });
+    expect((await readCalls(fixture.callLogPath)).some(call => call.name === "codex_submit_task")).toBe(false);
   });
 
   test("records a first-contact failure without inventing a tool or storing the executable path", async () => {

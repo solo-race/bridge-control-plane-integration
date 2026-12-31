@@ -15,9 +15,11 @@ export const AgentRunFailureSchema = z.object({
     "tool_result", "schema", "upstream_error", "not_found", "invalid_request", "health", "preflight",
     "approved_root", "configuration", "project_identity", "operation_identity",
     "pending_interaction", "answer_delivery", "answer_command_pending", "answer_command_failed",
-    "interrupt_failed", "worker_admission", "submission_unconfirmed", "unknown"
+    "interrupt_failed", "worker_admission", "submission_unconfirmed", "sqlite_busy", "unknown"
   ]),
   worker_reason: WorkerUnavailableReasonSchema.optional(),
+  lock_wait_ms: z.number().int().nonnegative().optional(),
+  db_retry_count: z.number().int().nonnegative().optional(),
   upstream_code: z.string().regex(/^[A-Z][A-Z0-9_]{0,199}$/).refine(code => !hasSecretValue(code)).nullable(),
   occurred_at: z.string().max(64).datetime(),
   retry_count: z.number().int().nonnegative()

@@ -255,6 +255,31 @@ describe("CodexControlPlaneAdapter", () => {
     } satisfies Partial<RepoReaderError>);
   });
 
+  it("distinguishes database contention during initialization from an SDK timeout", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { adapter } = await createAdapter("startup-sqlite-busy");
+    await expect(adapter.connect()).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_STARTUP_FAILED", retryable: true,
+      diagnostics: { category: "sqlite_busy", upstream_code: "CODEX_STATE_BUSY", lock_wait_ms: 315, db_retry_count: 2 }
+    });
+    expect(JSON.stringify(log.mock.calls)).not.toContain("Untrusted");
+  });
+
+  it("reports protocol failures without logging SDK error messages or late responses", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { adapter } = await createAdapter("late-protocol-error");
+    await adapter.connect();
+    for (let call = 0; call < 2; call++) {
+      await expect(adapter.health()).rejects.toMatchObject({
+        code: "RUNNER_CONTROL_PLANE_CALL_FAILED", diagnostics: { category: "mcp_protocol" }
+      });
+    }
+    const logs = log.mock.calls.map(([line]) => JSON.parse(line));
+    expect(logs.filter(row => row.event === "plane_protocol_error")).toHaveLength(1);
+    expect(logs.at(-1)).toMatchObject({ event: "plane_rpc_failed", category: "mcp_protocol" });
+    expect(JSON.stringify(logs)).not.toContain("Untrusted");
+  });
+
   it("classifies other upstream MCP tool failures without exposing their message", async () => {
     const { adapter } = await createAdapter("valid");
     await adapter.connect();

@@ -1,7 +1,6 @@
 import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { StringDecoder } from "node:string_decoder";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
@@ -94,16 +93,15 @@ export class ControlPlaneClient {
   }
 
   async call(tool: ControlPlaneToolName, args: Record<string, unknown>, timeoutMs = this.callTimeoutMs): Promise<Record<string, unknown>> {
+    const started = performance.now();
     try {
       return await this.dispatch(tool, args, Math.min(this.callTimeoutMs, timeoutMs));
     } catch (error) {
-      const { category, upstream_code } = error instanceof RepoReaderError ? error.diagnostics : {};
       serviceEvent("plane_rpc_failed", {
-        runner: this.runner, tool,
+        runner: this.runner, tool, elapsed_ms: Math.round(performance.now() - started),
         operation_id: typeof args.operation_id === "string" ? args.operation_id : undefined,
-        category: typeof category === "string" ? category : undefined,
-        upstream_code: typeof upstream_code === "string" ? upstream_code : undefined
-      }, error);
+        ...failureFields(error)
+      }, error instanceof RepoReaderError ? error : undefined);
       throw error;
     }
   }
@@ -138,7 +136,6 @@ export class ControlPlaneClient {
     } catch (error) {
       if (error instanceof RepoReaderError) throw error;
       if (this.connectionState() === "exited") throw processExitedError(tool);
-      serviceEvent("plane_transport_error", { runner: this.runner, tool }, error);
       const timedOut = isMcpTimeout(error);
       const protocolError = error instanceof McpError || error instanceof ZodError;
       throw new RepoReaderError(
@@ -165,7 +162,6 @@ export class ControlPlaneClient {
   }
 
   private async start(): Promise<void> {
-    let client: Client | undefined;
     let transport: ControlPlaneTransport | undefined;
     try {
       const { executable, args } = await validateExecutable(this.executablePath);
@@ -174,24 +170,21 @@ export class ControlPlaneClient {
         args,
         cwd: tmpdir(),
         env: controlPlaneEnvironment(this.runner, this.routing),
-        stderr: "pipe"
-      });
-      // Only keep a bounded prefix for an exception headline if the child
-      // dies. Never relay raw stderr, possibly split across secret values.
-      let stderr = "";
-      const decoder = new StringDecoder("utf8");
-      transport.stderr?.on("data", (chunk: Buffer) => {
-        if (stderr.length < 4096) stderr += decoder.write(chunk).slice(0, 4096 - stderr.length);
+        stderr: "ignore"
       });
       transport.onclose = () => {
         if (this.transport === transport && (this.state === "connecting" || this.state === "connected")) {
-          const cause = stderr.split(/\r?\n/).find(line => /^[A-Za-z]*Error( \[\w+\])?:/.test(line));
-          serviceEvent("plane_process_exit", { runner: this.runner, phase: this.state, cause });
+          serviceEvent("plane_process_exit", { runner: this.runner, phase: this.state });
           this.state = "exited";
         }
       };
-      client = new Client({ name: "gpt-repo-mcp-control-plane-adapter", version: "1.0.0" });
-      client.onerror = error => serviceEvent("plane_protocol_error", { runner: this.runner }, error);
+      const client = new Client({ name: "gpt-repo-mcp-control-plane-adapter", version: "1.0.0" });
+      // SDK exceptions for late responses can quote the entire original
+      // frame. Report the symptom once per connection, never the payload.
+      client.onerror = () => {
+        serviceEvent("plane_protocol_error", { runner: this.runner });
+        client.onerror = undefined;
+      };
       this.client = client;
       this.transport = transport;
       await client.connect(transport, { timeout: this.callTimeoutMs });
@@ -199,7 +192,7 @@ export class ControlPlaneClient {
       this.state = "connected";
     } catch (error) {
       const failure = startupError(error, transport, this.state);
-      serviceEvent("plane_startup_failed", { runner: this.runner, category: String(failure.diagnostics.category) }, error);
+      serviceEvent("plane_startup_failed", { runner: this.runner, ...failureFields(failure) }, failure);
       await transport?.close().catch(() => undefined);
       this.client = undefined;
       this.transport = undefined;
@@ -247,7 +240,33 @@ class ControlPlaneTransport extends StdioClientTransport {
   }
 }
 
+function failureFields(error: unknown) {
+  const { category, upstream_code, lock_wait_ms, db_retry_count } = error instanceof RepoReaderError ? error.diagnostics : {};
+  return {
+    category: typeof category === "string" ? category : undefined,
+    upstream_code: typeof upstream_code === "string" ? upstream_code : undefined,
+    lock_wait_ms: typeof lock_wait_ms === "number" ? lock_wait_ms : undefined,
+    db_retry_count: typeof db_retry_count === "number" ? db_retry_count : undefined
+  };
+}
+
+function sqliteBusyDiagnostics(details: unknown) {
+  if (!isRecord(details) || details.category !== "sqlite_busy") return;
+  const { lockWaitMs, retryCount } = details;
+  return {
+    category: "sqlite_busy",
+    ...(typeof lockWaitMs === "number" && Number.isSafeInteger(lockWaitMs) && lockWaitMs >= 0 ? { lock_wait_ms: lockWaitMs } : {}),
+    ...(typeof retryCount === "number" && Number.isSafeInteger(retryCount) && retryCount >= 0 ? { db_retry_count: retryCount } : {})
+  };
+}
+
 function startupError(error: unknown, transport: ControlPlaneTransport | undefined, state: ConnectionState): RepoReaderError {
+  // Only a typed Plane response establishes contention, even if the
+  // server exits immediately after writing the initialize error.
+  const busy = error instanceof McpError && error.code === -32010 && sqliteBusyDiagnostics(error.data);
+  if (busy) return new RepoReaderError("RUNNER_CONTROL_PLANE_STARTUP_FAILED", "Codex control-plane state DB is busy.", {
+    retryable: true, diagnostics: { ...busy, upstream_code: "CODEX_STATE_BUSY" }
+  });
   const errno = error instanceof Error && "code" in error ? error.code : undefined;
   let category = "spawn";
   let message = "Could not start the Codex control-plane MCP process.";
@@ -315,6 +334,17 @@ function upstreamCallError(tool: ControlPlaneToolName, payload: Record<string, u
   }
   const upstreamCode = parsed.data.error.code;
   const details = parsed.data.error.details;
+  const busy = upstreamCode === "CODEX_STATE_BUSY" && sqliteBusyDiagnostics(details);
+  if (busy) {
+    return new RepoReaderError("RUNNER_CONTROL_PLANE_CALL_FAILED", "Codex control-plane state DB is busy.", {
+      retryable: true,
+      diagnostics: {
+        ...busy, tool, upstream_code: upstreamCode,
+        ...(tool === "codex_submit_task" && isRecord(details) && details.submissionState === "not_committed"
+          ? { submission_state: "not_committed" } : {})
+      }
+    });
+  }
   const workerReason = upstreamCode === "CODEX_WORKER_UNAVAILABLE" && isRecord(details)
     ? WorkerUnavailableReasonSchema.safeParse(details.reason).data : undefined;
   const diagnostics = {

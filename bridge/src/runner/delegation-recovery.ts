@@ -67,7 +67,7 @@ export async function recordLastFailure(
   // A local checkpoint or reconciliation error isn't another failed tool.
   // Startup failures, on the other hand, occur before a tool can be called.
   if (!tool && ![
-    "spawn", "permission_denied", "process_exit", "timeout", "not_connected", "mcp_protocol", "approved_root", "configuration"
+    "spawn", "permission_denied", "process_exit", "timeout", "not_connected", "mcp_protocol", "approved_root", "configuration", "sqlite_busy"
   ].includes(category)) return;
   const occurred_at = consumer.now().toISOString();
   await consumer.refreshOwnedLease(target);
@@ -85,6 +85,10 @@ export async function recordLastFailure(
       last_failure: {
         tool, category, occurred_at, retry_count,
         ...(workerReason ? { worker_reason: workerReason } : {}),
+        ...(category === "sqlite_busy" ? {
+          lock_wait_ms: fields.lock_wait_ms.safeParse(diagnostics.lock_wait_ms).data,
+          db_retry_count: fields.db_retry_count.safeParse(diagnostics.db_retry_count).data
+        } : {}),
         upstream_code: fields.upstream_code.safeParse(diagnostics.upstream_code).data ?? null
       }
     });
