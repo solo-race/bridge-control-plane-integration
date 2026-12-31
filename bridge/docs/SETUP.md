@@ -390,10 +390,13 @@ Behavior worth knowing before you start it:
 - Configuration is read once at startup; restart the process to apply changes.
 - Start the matching Worker before the Runner. For each new Codex or Pi task,
   the Runner waits up to three seconds (less for short runtime budgets) for
-  a fresh, compatible Worker. A missing Worker fails the **unsubmitted** run
-  with `CODEX_WORKER_UNAVAILABLE`; a failed status probe reports
-  `RUNNER_WORKER_CHECK_FAILED`. Inspect `last_failure` before queuing new
-  work. A full Worker is still compatible: its slot and resource queues apply.
+  a fresh, compatible Worker. Each read-only probe gets at most one second.
+  Retryable timeouts and SQLite contention share the original three-second
+  limit with all other probes and poll delays. A recorded stop takes priority,
+  including during a failed probe or between attempts. If no compatible Worker
+  appears, the **unsubmitted** run fails with `CODEX_WORKER_UNAVAILABLE`;
+  if the probe itself keeps failing, it reports `RUNNER_WORKER_CHECK_FAILED`.
+  A full Worker is still compatible: its slot and resource queues apply.
   After a lost submission receipt, the Runner looks up the original request
   only. A missing record in another database is not proof that work stopped.
 - For a local failure, inspect `last_failure.category`: `sqlite_busy` reports
