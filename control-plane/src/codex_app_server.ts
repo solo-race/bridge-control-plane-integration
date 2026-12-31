@@ -560,7 +560,9 @@ export class CodexAppServerClient {
       const interaction = this.interactions.create({
         app_server_request_id: id, method, params, process_generation, timeout_seconds,
         send_response: async (result, redacted, reserve, delivery) => {
-          if (this.receipt_tail) await this.receipt_tail;
+          // Another turn can enqueue a receipt while SQLite is busy. Drain
+          // the current tail too, then recheck this one-shot response.
+          while (this.receipt_tail) await this.receipt_tail;
           if (child !== this.process || !this.running || this.has_pending_receipts || this.process_generation !== process_generation
             || this.uncertain_turns.has(params.turnId))
             throw app_server_unavailable("The original interaction is not live on this app-server.");
@@ -720,7 +722,7 @@ export class CodexAppServerClient {
     delivery?.check();
     // Never auto-start an app-server to interrupt an older process's turn.
     const generation = this.process_generation;
-    if (this.receipt_tail) await this.receipt_tail;
+    while (this.receipt_tail) await this.receipt_tail;
     const turn = this.storage.get_tracked_turn(turn_id);
     if (!this.running || generation !== this.process_generation || this.has_pending_receipts || this.uncertain_turns.has(turn_id)
       || !turn || turn.thread_id !== thread_id || turn.process_generation !== generation

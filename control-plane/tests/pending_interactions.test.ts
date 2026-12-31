@@ -120,3 +120,22 @@ it("auto-declines on timeout and never accepts an answer after expiry", async ()
   expect(() => manager.answer(expired.interactionId, { decision: "accept" }, generation)).toThrow(/expired/);
   expect(interaction_row_to_tool(storage.get_pending_interaction(expired.interactionId)!)).toMatchObject({ status: "expired", terminal: true });
 });
+
+it("does not let a late human answer suppress the live server's timeout decline", async () => {
+  vi.useFakeTimers();
+  const frames: unknown[] = [];
+  const { interactionId: id } = manager.create({
+    ...request, params: { threadId: "thread" },
+    send_response: async (response, _redacted, reserve) => { reserve(); frames.push(response); },
+  });
+  const waiter = manager.wait_for_response(id, request);
+  vi.setSystemTime(Date.now() + 1100);
+  expect(() => manager.answer(id, { decision: "accept" }, generation)).toThrow(/expired/);
+  expect(manager.list_interactions()[0]).toMatchObject({
+    status: "pending", terminal: false, answerWindowExpired: true, recommendedAction: "inspect_diagnostics",
+  });
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(await waiter).toEqual({ decision: "decline" });
+  expect(frames).toEqual([{ decision: "decline" }]);
+  expect(storage.get_pending_interaction(id)?.status).toBe("auto_declined");
+});

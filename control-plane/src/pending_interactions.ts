@@ -101,15 +101,6 @@ export class PendingInteractionManager {
     );
     const live = this.live.get(interaction_id);
     if (live?.sending) throw pending_interaction_unavailable("An answer is already in flight.", { interaction_id });
-    const expires = parse_iso(row.expires_at);
-    if (expires != null && expires <= Date.now()) {
-      const reason = "Pending interaction expired before the MCP client answered.";
-      this.storage.update_pending_interaction(interaction_id, {
-        status: "expired", resolved_at: now_iso(), auto_resolved: false, last_error: reason,
-        event_type: "expired", event_details: { reason: "answer_after_expiry" },
-      });
-      throw pending_interaction_unavailable(reason, { interaction_id, status: "expired" });
-    }
     if (row.process_generation != null && row.process_generation !== current_process_generation) {
       throw pending_interaction_unavailable("Pending interaction belongs to a previous app-server generation.", {
         interaction_id, process_generation: row.process_generation, current_process_generation,
@@ -117,6 +108,16 @@ export class PendingInteractionManager {
     }
     if (!live || live.process_generation !== current_process_generation) {
       throw pending_interaction_unavailable("Pending interaction is not live in this MCP process.", { interaction_id });
+    }
+    const expires = parse_iso(row.expires_at);
+    if (expires != null && expires <= Date.now()) {
+      const reason = "Pending interaction expired before the MCP client answered.";
+      // A late answer must not suppress the live server's timeout response.
+      if (!live.send_response) this.storage.update_pending_interaction(interaction_id, {
+        status: "expired", resolved_at: now_iso(), auto_resolved: false, last_error: reason,
+        event_type: "expired", event_details: { reason: "answer_after_expiry" },
+      });
+      throw pending_interaction_unavailable(reason, { interaction_id, status: "expired" });
     }
     const { method, params } = live;
     const response = build_response_for_answer(method, params, args);
@@ -154,7 +155,7 @@ export class PendingInteractionManager {
     }
     let reserved = false;
     const reserve = () => {
-      this.storage.transaction(() => {
+      const check = () => {
         const row = pending();
         if (this.live.get(interaction_id) !== live || live.sending || (!automatic && (parse_iso(row.expires_at) ?? 0) <= Date.now()))
           throw pending_interaction_unavailable("Interaction already answered or expired.", { interaction_id });
@@ -165,7 +166,12 @@ export class PendingInteractionManager {
             throw pending_interaction_unavailable("The interaction turn is no longer active.", { interaction_id });
         }
         delivery?.before_send();
-      });
+      };
+      // The timeout response has no command claim to update. Recheck the
+      // original live resolver and turn synchronously without taking a WAL
+      // write lock; the handoff evidence below has its own receipt budget.
+      if (automatic) check();
+      else this.storage.transaction(check);
       reserved = live.sending = true;
     };
     return send_response(response, redacted, reserve, delivery).then(async () => {
@@ -371,6 +377,9 @@ export function interaction_row_to_tool(row: Payload): Payload {
   const response = json_object(row.response_json);
   const method = String(row.method || "");
   const status = String(row.status || "");
+  // An elapsed deadline rules out a manual answer, not proof that the
+  // default response was delivered (its receipt may still be pending).
+  const overdue = status === "pending" && (parse_iso(row.expires_at) ?? Infinity) <= Date.now();
   const risk = json_object(row.risk_summary_json);
   const schema = json_object(row.answer_schema_json);
   return {
@@ -380,7 +389,8 @@ export function interaction_row_to_tool(row: Payload): Payload {
     status, terminal: PENDING_INTERACTION_TERMINAL_STATUSES.has(status), prompt: prompt_for(method, params),
     availableDecisions: redact_sensitive_payload(params.availableDecisions ?? null), questions: questions_for_tool(params.questions),
     answerSchema: Object.keys(schema).length ? schema : answer_schema_for_method(method, params),
-    recommendedAction: row.recommended_action || recommended_action_for_status(status),
+    ...(overdue && { answerWindowExpired: true }),
+    recommendedAction: overdue ? "inspect_diagnostics" : row.recommended_action || recommended_action_for_status(status),
     riskSummary: Object.keys(risk).length ? risk : risk_summary_for_method(method, params),
     expires_at: row.expires_at ?? null, expiresAt: row.expires_at ?? null,
     created_at: row.created_at ?? null, createdAt: row.created_at ?? null,

@@ -395,6 +395,40 @@ it("auto-declines an unanswered approval without blocking unrelated requests", a
   expect(client.interactions.list_interactions()[0].status).toBe("auto_declined");
 });
 
+it("delivers a single timeout decline when another SQLite writer spans the approval deadline", async () => {
+  config.approval_response_timeout_seconds = 1;
+  const { turn } = await start_turn("approve");
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const [{ interactionId }] = client.interactions.list_interactions();
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    await new Promise(resolve => setTimeout(resolve, 1800));
+    expect(storage.get_pending_interaction(interactionId)?.status).toBe("pending");
+  } finally { writer.close(); }
+  await vi.waitFor(() => expect(storage.get_tracked_turn(turn.id)?.final_message).toBe("decline"), { timeout: 3000 });
+  expect(storage.get_pending_interaction(interactionId)).toMatchObject({ status: "auto_declined", auto_resolved: 1 });
+  expect(storage.count_tracked_turn_messages(turn.id, "thread")).toBe(1);
+  expect(() => client.interactions.answer(interactionId, { decision: "accept" }, { current_process_generation: 1 }))
+    .toThrow("no longer answerable");
+}, 10_000);
+
+it("does not lose the timeout response when unrelated receipts queue on both sides of the deadline", async () => {
+  const { turn } = await start_turn("approve");
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const [{ expiresAt }] = client.interactions.list_interactions();
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    await client.request("clear question", { requestId: "other" }, 4);
+    expect(client.has_pending_receipts).toBe(true);
+    await new Promise(resolve => setTimeout(resolve, Date.parse(expiresAt) + 150 - Date.now()));
+    await client.request("clear question", { requestId: "another" }, 4);
+  } finally { writer.close(); }
+  await vi.waitFor(() => expect(storage.get_tracked_turn(turn.id)?.final_message).toBe("decline"), { timeout: 3000 });
+  expect(client.interactions.list_interactions()[0].status).toBe("auto_declined");
+}, 10_000);
+
 it("rejects a busy restart, force-orphans live interactions and ignores stale-generation replies", async () => {
   const { turn } = await start_turn("ask");
   await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
