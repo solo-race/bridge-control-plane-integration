@@ -7,14 +7,14 @@ import {
 } from "../src/tool_schemas.js";
 
 // Pin the public contract, including the non-passive repair annotation.
-const surfaceHash = "2455924af1668e86f04b004d9d3310901ec2713e1fa2f81c8ec5e68b00a8c622";
-const compactHash = "2326690e0eee1103dcd62179cd449b5a37f556a0b423884c99224c5082707710";
+const surfaceHash = "1a5bec4e35b1520356893134944bce1254dea20ecb223ded9355c5d309c7f926";
+const compactHash = "670ce0a6d16ff0107b322e4fe27ab70ed22c47f18750084e70d48d46d621b17a";
 
 describe("MCP tool surface", () => {
   it("preserves every tool description, input/output schema, annotation, guide field and the listing order", () => {
     expect(tool_surface_hash()).toBe(surfaceHash);
     expect(sha256(canonical_json(tools_list_payload()))).toBe(
-      "bac38da73a3fd71a5bd4bb841e2e34c3b64e50d80b160c90a8874c0d1a34764a",
+      "d99a1f66eec7e23aee45cabec917ac1064f0a221ba61a68f1d010277ad31ef6b",
     );
     expect([...STABLE_TOOLS].some(name => COMPATIBILITY_TOOLS.has(name))).toBe(false);
     expect(new Set(TOOLS.map(tool => tool.name))).toEqual(new Set([...STABLE_TOOLS, ...COMPATIBILITY_TOOLS]));
@@ -35,7 +35,11 @@ describe("MCP tool surface", () => {
     expect(submit.inputSchema.required).toEqual(["operation_type"]);
     expect(submit.inputSchema.properties).toMatchObject({
       runner: { enum: ["codex_app_server", "pi_rpc"], default: "codex_app_server" },
+      worker_admission: { enum: ["require_compatible", "existing_only"] },
       sandbox: { default: "read-only" }, approval_policy: { default: "on-request" },
+    });
+    expect(byName.codex_get_worker_status.inputSchema.properties.runner).toEqual({
+      type: "string", enum: ["codex_app_server", "pi_rpc"], default: "codex_app_server",
     });
     expect(submit.annotations.codexMcp).toMatchObject({ preferred: true, mayStartTurn: true, idempotency: "required" });
     expect(byName.codex_start_chat.annotations.codexMcp.preferred).toBe(false);
@@ -61,10 +65,10 @@ describe("MCP tool surface", () => {
 
   it("includes examples and client identity in the guide hash, not the surface hash", () => {
     const full = codex_get_agent_contract({ detail: "full" });
-    expect(full.guideHash).toBe("609e270a14cde83c42abbcc901c757f39cba8991e6ae26515fb79bbb2b701c04");
+    expect(full.guideHash).toBe("53153445ac10eebc281b01b4fad0a9e40285766ce71e7dc00a19f2a29b4d7b06");
     expect(full.agentContract.examples?.safeRecovery.repairDryRun.arguments.dry_run).toBe(true);
     const compact = codex_get_agent_contract({ include_examples: true });
-    expect(compact.guideHash).toBe("fddb0a7e61644bfc3f3907643191e1b4dfc3bf5120675b8b3cc0b56a4d08290c");
+    expect(compact.guideHash).toBe("1fac76ca1d6deafc6e13adfdd002d2fe838b5f8c0dc2ff194a3fbbb970901972");
     expect(compact.agentContract.examples).toEqual(full.agentContract.examples);
     const custom = codex_get_agent_contract({ client_type: " bridge " }).agentContract;
     expect(custom.clientType).toBe("bridge");
