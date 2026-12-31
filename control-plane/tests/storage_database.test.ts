@@ -44,25 +44,30 @@ it("does not provision retired tables or remove data from older databases", () =
 it("opens a current WAL database without a writer lock, but waits for a required migration", () => {
   storage.connect();
   const peer = new McpStorage(storage.path);
-  const migration = vi.spyOn(peer, "transaction");
+  const exec = vi.spyOn(DatabaseSync.prototype, "exec");
   try {
     storage.transaction(() => {
+      exec.mockClear();
       expect(peer.get("SELECT COUNT(*) n FROM codex_workers")).toEqual({ n: 0 });
-      expect(migration).not.toHaveBeenCalled();
+      expect(exec.mock.calls).toEqual([["PRAGMA busy_timeout=100"], ["PRAGMA synchronous=NORMAL"]]);
     });
     peer.close();
     storage.connection.exec("DROP INDEX idx_codex_workers_status");
     storage.transaction(() => {
+      exec.mockClear();
       let error;
       try { peer.connect(); } catch (cause) { error = cause; }
       expect(error).toMatchObject({ errcode: 5 });
       expect(sqlite_busy_details(error)).toMatchObject({ category: "sqlite_busy", lockWaitMs: expect.any(Number) });
-      expect(migration).toHaveBeenCalledTimes(1);
+      expect(exec).toHaveBeenCalledWith("BEGIN EXCLUSIVE");
+      expect(exec).not.toHaveBeenCalledWith("COMMIT");
     });
+    exec.mockClear();
     peer.connect();
-    expect(migration).toHaveBeenCalledTimes(2);
+    expect(exec).toHaveBeenCalledWith("COMMIT");
     expect(storage.get("SELECT 1 FROM sqlite_schema WHERE name='idx_codex_workers_status'")).not.toBeNull();
   } finally {
+    exec.mockRestore();
     peer.close();
   }
 });
@@ -71,17 +76,58 @@ it("rechecks the schema after a competing connection finishes the migration", ()
   storage.connection.exec("DROP INDEX idx_codex_workers_status");
   storage.close();
   const peer = new McpStorage(storage.path);
-  const transaction = peer.transaction.bind(peer);
-  vi.spyOn(peer, "transaction").mockImplementationOnce(operation => {
-    storage.connect();
-    const exec = vi.spyOn(peer.connection, "exec");
-    const result = transaction(operation);
-    expect(exec.mock.calls).toEqual([["BEGIN IMMEDIATE"], ["COMMIT"]]);
-    return result;
+  const statements: string[] = [];
+  const exec = DatabaseSync.prototype.exec;
+  const spy = vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (this: DatabaseSync, sql) {
+    if (this === peer.connection) {
+      if (sql.startsWith("BEGIN")) storage.connect();
+      statements.push(sql);
+    }
+    exec.call(this, sql);
   });
   try {
     peer.connect();
-    expect(peer.transaction).toHaveBeenCalledTimes(1);
+    expect(statements.filter(sql => !sql.startsWith("PRAGMA"))).toEqual(["BEGIN EXCLUSIVE", "COMMIT"]);
+    expect(peer.get("SELECT 1 FROM sqlite_schema WHERE name='idx_codex_workers_status'")).not.toBeNull();
+  } finally {
+    spy.mockRestore();
+    peer.close();
+  }
+});
+
+it("applies the open budget to the first read behind a rollback-journal writer", () => {
+  storage.connection.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
+  const peer = new McpStorage(storage.path);
+  try {
+    let error;
+    try { peer.connect(); } catch (cause) { error = cause; }
+    expect(error).toMatchObject({ errcode: 5 });
+    const details = sqlite_busy_details(error);
+    expect(details.retryCount).toBeGreaterThan(0);
+    expect(details.retryCount).toBeLessThanOrEqual(3);
+    expect(details.lockWaitMs).toBeLessThan(1000);
+    storage.connection.exec("ROLLBACK");
+    expect(peer.get("PRAGMA journal_mode")).toEqual({ journal_mode: "wal" });
+  } finally {
+    peer.close();
+  }
+});
+
+it("opens for reading behind a DELETE reader, but secures a migration before doing any DDL", () => {
+  storage.connection.exec("PRAGMA journal_mode=DELETE; BEGIN; SELECT * FROM sqlite_schema");
+  const peer = new McpStorage(storage.path);
+  try {
+    expect(peer.get("PRAGMA journal_mode")).toEqual({ journal_mode: "delete" });
+    peer.close();
+    storage.connection.exec("ROLLBACK; DROP INDEX idx_codex_workers_status; BEGIN; SELECT * FROM sqlite_schema");
+    const exec = vi.spyOn(DatabaseSync.prototype, "exec");
+    try {
+      expect(() => peer.connect()).toThrow(/database is locked/);
+      expect(exec.mock.calls.some(([sql]) => sql.includes("CREATE TABLE"))).toBe(false);
+    } finally {
+      exec.mockRestore();
+    }
+    storage.connection.exec("ROLLBACK");
     expect(peer.get("SELECT 1 FROM sqlite_schema WHERE name='idx_codex_workers_status'")).not.toBeNull();
   } finally {
     peer.close();

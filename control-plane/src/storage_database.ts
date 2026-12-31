@@ -90,13 +90,24 @@ export class StorageDatabase {
     const start = performance.now();
     try {
       db.exec("PRAGMA busy_timeout=" + BUSY_SLICE_MS);
-      // WAL persists across connections, synchronous does not.
-      if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal") {
-        try { db.exec("PRAGMA journal_mode=WAL"); }
-        catch { /* Best effort on filesystems that do not support WAL. */ }
-      }
-      db.exec("PRAGMA synchronous=NORMAL");
-      if (!schema_is_current(db)) this.transaction(() => {
+      // Two first openers can contend even on the initial read. Share one
+      // budget through lock acquisition, without replaying migration writes.
+      let configured = false;
+      const migrate = with_busy_retry("open", () => {
+        if (!configured) {
+          if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal") {
+            try { db.exec("PRAGMA journal_mode=WAL"); }
+            catch { /* An existing rollback journal is also usable. */ }
+          }
+          db.exec("PRAGMA synchronous=NORMAL");
+          configured = true;
+        }
+        if (schema_is_current(db)) return false;
+        // In rollback mode a reader can block COMMIT after BEGIN IMMEDIATE.
+        db.exec("BEGIN EXCLUSIVE");
+        return true;
+      });
+      if (migrate) this.commit(db, () => {
         // Another process may have migrated while we waited for the lock.
         if (!schema_is_current(db)) initialize_schema(db);
       });
