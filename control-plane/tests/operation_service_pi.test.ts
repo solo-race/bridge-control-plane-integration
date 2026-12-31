@@ -562,13 +562,14 @@ it.each(["cancel during setup", "handled"])("keeps the known Pi outcome after th
 });
 
 it.each([
-  ["setup", "failed"], ["answer", "completed"], ["exit before ack", "unknown_after_app_server_exit"],
-])("reconciles a rejected Pi final write after %s without replay", async (message, expected) => {
+  ["setup", "failed", "ABORT"], ["answer", "completed", "ABORT"],
+  ["exit before ack", "unknown_after_app_server_exit", "ABORT"], ["answer", "completed", "ROLLBACK"],
+])("reconciles a rejected Pi final write after %s (%s, %s) without replay", async (message, expected, action) => {
   const { worker, storage, submit, commands, root, touch, status } = pi();
   if (message === "setup") touch("startup-approval");
   const id = submit(message).operationId;
   storage.connection.exec(`CREATE TRIGGER reject_final BEFORE UPDATE ON codex_operations
-    WHEN NEW.completed_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'reject final'); END`);
+    WHEN NEW.completed_at IS NOT NULL BEGIN SELECT RAISE(${action}, 'reject final'); END`);
   worker.schedule_startable_operations();
   try {
     await expect(worker.service.operation_tasks.get(id)!.promise).rejects.toMatchObject({ errcode: 1811 });
