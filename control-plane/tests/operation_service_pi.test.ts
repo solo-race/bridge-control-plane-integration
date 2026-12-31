@@ -561,6 +561,19 @@ it.each(["cancel during setup", "handled"])("keeps the known Pi outcome after th
   expect(commands().map(command => command.type)).toEqual(cancel ? ["get_state"] : ["get_state", "prompt", "get_state"]);
 });
 
+it("flushes a known Pi outcome on clean shutdown before the next scheduling pass", async () => {
+  const { worker, status, run, commands } = pi();
+  const owner = worker.service.storage;
+  const persist = owner.persist_receipt.bind(owner);
+  vi.spyOn(owner, "persist_receipt").mockImplementationOnce(persist)
+    .mockRejectedValueOnce(Object.assign(new Error("database is locked"), { errcode: 5 }));
+  const { operationId: id } = await run("handled");
+  expect(status(id)).toMatchObject({ status: "running", slotState: { claimed: true } });
+  await worker.service.close();
+  expect(status(id)).toMatchObject({ status: "completed", slotState: { claimed: false }, attemptCount: 1 });
+  expect(commands().filter(command => command.type === "prompt")).toHaveLength(1);
+});
+
 it("does not apply a delayed Pi outcome to a replacement worker's lease", async () => {
   const { worker, storage, status, run, commands } = pi();
   const owner = worker.service.storage;

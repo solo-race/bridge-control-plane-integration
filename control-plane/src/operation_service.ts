@@ -84,13 +84,18 @@ export class OperationService extends OperationStatus {
   }
 
   recover_pi_operations(now: string): void {
+    this.flush_pi_outcomes();
+    this.ctx.storage.recover_expired_pi_operations({ now });
+  }
+
+  flush_pi_outcomes(operation_id?: string): void {
     // A locked database can outlast the receipt budget. Reconcile the
     // original attempt on the next scheduling pass, never rerun its prompt.
     for (const [id, save] of this.pending_pi_outcomes) {
+      if (operation_id && id !== operation_id) continue;
       save();
       this.pending_pi_outcomes.delete(id);
     }
-    this.ctx.storage.recover_expired_pi_operations({ now });
   }
 
   private fail_if_exhausted(operation_id: string): void {

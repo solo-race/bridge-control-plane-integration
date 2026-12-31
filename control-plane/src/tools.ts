@@ -107,7 +107,11 @@ export class ToolService {
     // pipes must unblock even when their regular deadline is minutes away.
     await Promise.allSettled([this.app_server?.stop(), this.pi_runner?.close(), ...tasks.map(t => t.promise)]);
     this.operation_tasks.clear();
-    this.storage.close();
+    try { this.operations.flush_pi_outcomes(); }
+    catch (error) {
+      if (!is_sqlite_busy(error)) throw error;
+      log.warning("Pi outcome still blocked at shutdown; keeping the operation unconfirmed.");
+    } finally { this.storage.close(); }
   }
 
   private delegated_compatibility_write_payload(name: string, args: Payload): Payload {

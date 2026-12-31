@@ -180,6 +180,11 @@ async function wait(service: ToolService, operationId: string, seconds: number, 
   const deadline = performance.now() + seconds * 1000;
   for (;;) {
     signal.throwIfAborted();
+    // The foreground owner does not run the central scheduling sweep.
+    if (worker) {
+      try { service.operations.flush_pi_outcomes(operationId); }
+      catch (error) { if (!is_sqlite_busy(error)) throw error; }
+    }
     const state = status(service, operationId);
     if (OPERATION_TERMINAL_STATUSES.has(state.status)) {
       const ok = state.status === "completed";
