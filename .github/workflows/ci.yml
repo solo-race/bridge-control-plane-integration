@@ -42,6 +42,7 @@ jobs:
         run: pwsh -NoProfile -File bridge/tests/windows-mcp-process.test.ps1
       - run: corepack pnpm --dir control-plane run build
       - run: node bridge/scripts/smoke-build-status.mjs
+      - run: node bridge/scripts/smoke-config.mjs
       - name: Check Bridge against the local control plane
         working-directory: bridge
         run: node --import tsx scripts/smoke-control-plane.mjs

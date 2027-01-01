@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { migrateConfig } from "./migrate.js";
 import { planeStatus } from "../runner/build-status.js";
 import { BUILD } from "../runtime/build.js";
 
@@ -62,6 +63,7 @@ const usage = [
   "  gpt-repo mcp mode <repo_id> read|write|ship [--reset-overrides]",
   "  gpt-repo mcp remove <repo_id>",
   "  gpt-repo mcp list|check|doctor",
+  "  gpt-repo config migrate --config <file.json> [--grant-ship] [--write --confirm-idle]",
   "  gpt-repo mcp http",
   "  gpt-repo mcp stdio [--enable-delegation]",
   "  gpt-repo tools catalog",
@@ -108,6 +110,7 @@ export async function runConnectGptCli(argv: string[], io: CliIo = defaultIo()):
       cwd: io.cwd,
       defaultPath: join(io.installationRoot ?? io.cwd, "config.local.toml")
     });
+    if (args[0] === "config" && args[1] === "migrate") return await migrateConfig(configPath, args.slice(2), io);
     if (args[0] === "plane" && args[1] === "status") {
       if (args.length !== 2) throw new CliError("Usage: gpt-repo plane status [--config <path>]");
       io.stdout(JSON.stringify(await planeStatus(configPath, io.env)));

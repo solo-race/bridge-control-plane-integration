@@ -163,13 +163,7 @@ export class ServerConfig {
         if (value !== undefined && !is_absolute_path(value)) throw new Error(key + " must be absolute when using Bridge.");
       }
     }
-    let payload: Payload = {};
-    if (file) {
-      const data: unknown = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
-      if (!isObject(data)) throw new Error("Expected a control-plane configuration object.");
-      payload = data;
-    }
-
+    const payload = plane_payload(file);
     const home = env.CODEX_HOME || payload.codex_home || DEFAULT_CODEX_HOME;
     const root = env.CODEX_PROJECTS_ROOT || payload.projects_root || base_dir;
     const state = env.CODEX_MCP_STATE_DB || payload.state_db_path;
@@ -263,7 +257,7 @@ export class ServerConfig {
     // The worker and its stdio clients may start in different directories.
     if (state === undefined) {
       const id = document.delegation_runner.state_id ?? sha256(normcase(realpathSync.native(path)));
-      const dir = join(homedir(), ".local", "state", "codex-workspace", "bridge", id);
+      const dir = bridge_state_dir(id);
       mkdirSync(dir, { mode: 0o700, recursive: true });
       this.state_db_path = join(dir, "operations.sqlite3");
     }
@@ -511,4 +505,29 @@ export function discover_codex_binary(payload: Payload = {}): string {
   if (existsSync(DEFAULT_REAL_CODEX)) return DEFAULT_REAL_CODEX;
   if (existsSync(DEFAULT_SANDBOX_CODEX)) return DEFAULT_SANDBOX_CODEX;
   return configured || DEFAULT_REAL_CODEX;
+}
+
+function plane_payload(file?: string): Payload {
+  let payload: Payload = {};
+  if (file) {
+    const data: unknown = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+    if (!isObject(data)) throw new Error("Expected a control-plane configuration object.");
+    payload = data;
+  }
+
+  return payload;
+}
+
+function bridge_state_dir(id: string) {
+  return join(homedir(), ".local", "state", "codex-workspace", "bridge", id);
+}
+
+// Resolve without binding projects, creating directories or initializing storage.
+export function migration_state_path(id: string): string {
+  const file = process.env.CODEX_CONTROL_PLANE_MCP_CONFIG;
+  if (file !== undefined && !is_absolute_path(file)) throw new Error("Expected an absolute Plane configuration path.");
+  const state = process.env.CODEX_MCP_STATE_DB || plane_payload(file).state_db_path;
+  if (state === undefined) return join(bridge_state_dir(id), "operations.sqlite3");
+  if (typeof state !== "string" || !is_absolute_path(state)) throw new Error("Expected an absolute Plane database path.");
+  return config_path(state);
 }

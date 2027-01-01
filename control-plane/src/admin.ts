@@ -1,10 +1,14 @@
 #!/usr/bin/env node
 import { print_version } from "./build.js";
+import { lstatSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { OPERATION_TERMINAL_STATUSES } from "./statuses.js";
+import { worker_row_to_tool } from "./worker_service.js";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { isObject, type Payload } from "./common.js";
-import { is_absolute_path, ServerConfig } from "./config.js";
+import { is_absolute_path, migration_state_path, ServerConfig } from "./config.js";
 import { absolute_path, doctor_hooks, hook_status, install_hooks } from "./hook_installer.js";
 import { SERVER_NAME } from "./tool_schemas.js";
 
@@ -75,13 +79,14 @@ function protocol_smoke({ state_db, bridge_server: bridge }: {
 }
 
 function parse_options([command, ...args]: string[], bridge: boolean) {
-  if (!["init", "doctor", "print-config"].includes(command)) throw new Error("Expected an admin command.");
+  if (!["init", "doctor", "print-config", "check-idle"].includes(command)) throw new Error("Expected an admin command.");
   const { values } = parseArgs({ args, options: {
-    "skip-hooks": { type: "boolean" }, "skip-smoke": { type: "boolean" }, "state-db": { type: "string" },
+    "state-id": { type: "string" }, "skip-hooks": { type: "boolean" }, "skip-smoke": { type: "boolean" }, "state-db": { type: "string" },
     "codex-home": { type: "string" }, "projects-root": { type: "string" }, "allowed-root": { type: "string", multiple: true },
   } });
   // In Bridge mode the worker and the client must use the same projects and DB.
   const allowed = new Set<string>();
+  if (command === "check-idle" && bridge) allowed.add("state-id");
   if (command === "init") allowed.add("skip-hooks");
   if (command !== "print-config") allowed.add("skip-smoke");
   if (!bridge) {
@@ -96,6 +101,24 @@ function parse_options([command, ...args]: string[], bridge: boolean) {
 }
 
 function execute({ command, values }: ReturnType<typeof parse_options>, path?: string): Payload {
+  if (command === "check-idle") {
+    const id = values["state-id"];
+    if (!id || !/^[a-f0-9]{64}$/.test(id)) throw new Error("Expected the Bridge state ID.");
+    const database = migration_state_path(id);
+    if (!lstatSync(database, { throwIfNoEntry: false })) return { ok: true, database: "absent" };
+    const db = new DatabaseSync(database, { readOnly: true });
+    try {
+      const terminal = [...OPERATION_TERMINAL_STATUSES];
+      const active = db.prepare(`SELECT 1 FROM codex_operations WHERE status NOT IN (${terminal.map(() => "?")}) LIMIT 1`).get(...terminal);
+      const workers = db.prepare("SELECT * FROM codex_workers WHERE status = 'running'").all();
+      if (active || workers.some(row => worker_row_to_tool(row).effectiveStatus === "running")) {
+        throw new Error("Drain pending operations and stop the Worker before migration.");
+      }
+      return { ok: true, idle: true };
+    } finally {
+      db.close();
+    }
+  }
   const config = path !== undefined ? ServerConfig.load() : undefined;
   const bridge = config ? bridge_server(path!, config) : undefined;
   const codex_home = config?.codex_home ?? values["codex-home"];
