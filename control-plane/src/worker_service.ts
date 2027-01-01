@@ -1,4 +1,4 @@
-import { command_delivery, command_target_changed, type CommandDelivery } from "./command_delivery.js";
+import { command_delivery, type CommandDelivery } from "./command_delivery.js";
 import {
   bounded_int, canonical_json, isObject, json_loads_dict, optional_string, parse_iso, required_string, stored_resource_keys, type Payload,
 } from "./common.js";
@@ -12,6 +12,7 @@ import {
   ACTIVE_QUEUE_STATUSES, OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES, queued_reason_action, TURN_ACTIVE_STATUSES,
 } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
+import { INTERACTION_ROWS } from "./storage_diagnostics.js";
 import type { ToolService } from "./tools.js";
 import { local_process_exited, reconcile_command, worker_command } from "./worker_commands.js";
 
@@ -177,22 +178,29 @@ export class WorkerService {
       ORDER BY o.rowid DESC LIMIT ?`,
     [id, operation.project_id, operation.cwd, thread, turn, generation, generation, steerId, steerId, limit + 1]);
     const rows = steerId ? [] : storage.all(`
-      SELECT c.* FROM codex_worker_commands c WHERE
+      SELECT c.*, i.interaction_id, i.thread_id, i.turn_id, i.process_generation,
+        i.status AS interaction_status, i.resolved_at
+      FROM codex_worker_commands c
+      LEFT JOIN ${INTERACTION_ROWS} i ON c.command_type = 'codex_answer_pending_interaction'
+        AND i.interaction_id = c.request_json ->> '$.arguments.interaction_id'
+        AND i.turn_id = ? AND i.thread_id = ? AND i.process_generation = ?
+      WHERE
         (c.command_type = 'codex_interrupt_turn' AND c.request_json ->> '$.arguments.operation_id' = ?)
-        OR (c.command_type = 'codex_answer_pending_interaction' AND c.request_json ->> '$.arguments.interaction_id' IN (
-          SELECT interaction_id FROM pending_interactions WHERE turn_id = ? AND thread_id = ? AND process_generation = ?
-        ))
-      ORDER BY c.rowid DESC LIMIT ?`, [id, turn, thread, generation, limit + 1]);
+        OR i.interaction_id IS NOT NULL
+      ORDER BY c.rowid DESC LIMIT ?`, [turn, thread, generation, id, limit + 1]);
+    const interactions = new Map(rows.filter(row => row.interaction_id).map(row => [row.interaction_id, {
+      interaction_id: row.interaction_id, thread_id: row.thread_id, turn_id: row.turn_id,
+      process_generation: row.process_generation, status: row.interaction_status, resolved_at: row.resolved_at,
+    }]));
+    const lookup = lifecycle.control_receipt_lookup(interactions);
     const commands: Payload[] = [];
     for (const row of rows.slice(0, limit)) {
       const command = worker_command(row);
       const { binding } = command.request;
       if (!binding || (binding.generation != null && binding.generation !== generation)
-        || command_target_changed(storage, command.request) || !lifecycle.can_read_worker_command(row)) continue;
-      const current = reconcile_command(this.ctx, command);
-      if (current !== row && !lifecycle.can_read_worker_command(current)) continue;
-      const result = json_loads_dict(current.result_json), delivery = json_loads_dict(current.delivery_json);
-      const interaction = command.answer && storage.get_pending_interaction(command.args.interaction_id);
+        || !lifecycle.can_read_worker_command(row, lookup)) continue;
+      const result = json_loads_dict(row.result_json), delivery = json_loads_dict(row.delivery_json);
+      const interaction = command.answer && interactions.get(command.args.interaction_id);
       if (command.answer) {
         if (!interaction || interaction.turn_id !== turn || interaction.thread_id !== thread || interaction.process_generation !== generation
           || (result.answered && result.interaction?.interactionId !== interaction.interaction_id)) continue;
@@ -200,8 +208,8 @@ export class WorkerService {
         || (result.threadId && result.threadId !== thread)) continue;
       const evidence = command.answer ? ["answered"] : ["requestAccepted", "interrupted", "terminalConfirmed"];
       commands.push({
-        operationId: id, commandId: current.command_id, commandType: current.command_type, status: command_status(current),
-        createdAt: current.created_at, completedAt: current.completed_at,
+        operationId: id, commandId: row.command_id, commandType: row.command_type, status: command_status(row),
+        createdAt: row.created_at, completedAt: row.completed_at,
         delivery: Object.fromEntries(["claimedAt", "dispatchingAt", "sentAt", "acknowledgedAt", "rejectedAt", "reason"]
           .filter(key => typeof delivery[key] === "string").map(key => [key, delivery[key]])),
         ...(interaction ? { interactionId: interaction.interaction_id, interactionStatus: interaction.status,

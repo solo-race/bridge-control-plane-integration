@@ -1,5 +1,5 @@
 import { build_post_repair_guidance, guidance_text } from "./agent_guidance.js";
-import { command_binding, command_delivery, command_target_changed } from "./command_delivery.js";
+import { command_binding, command_delivery, command_target_changed, type CommandTargetLookup } from "./command_delivery.js";
 import {
   bounded_int, canonical_json, isObject, json_loads_dict, new_id, now_iso, optional_string, required_string, type Payload,
 } from "./common.js";
@@ -14,6 +14,29 @@ import { INTERACTION_ROWS } from "./storage_diagnostics.js";
 import { has_turn_receipt } from "./storage_operations.js";
 import type { ToolService } from "./tools.js";
 import { command_signal, type CommandArgs } from "./worker_service.js";
+
+type RecordedProjectLookup = Pick<ToolService["catalog"], "require_recorded_project">;
+type CommandReadLookup = CommandTargetLookup & RecordedProjectLookup & Pick<ToolService["catalog"], "require_bound_thread"> & {
+  require_workflow(workflow_id: string): Payload;
+};
+
+function memoize_read<Args extends unknown[], Value>(read: (...args: Args) => Value): (...args: Args) => Value {
+  const results = new Map<string, { value: Value } | { denied: CodexMcpError }>();
+  return (...args) => {
+    const key = JSON.stringify(args);
+    let result = results.get(key);
+    if (!result) {
+      try { result = { value: read(...args) }; }
+      catch (error) {
+        if (!(error instanceof CodexMcpError)) throw error;
+        result = { denied: error };
+      }
+      results.set(key, result);
+    }
+    if ("denied" in result) throw result.denied;
+    return result.value;
+  };
+}
 
 interface Thread {
   thread_id: string;
@@ -50,31 +73,48 @@ function interrupt_delivery(args: CommandArgs, timeoutMs: number) {
 export class ThreadLifecycleService {
   constructor(readonly ctx: ToolService) {}
 
-  private can_access_interaction(row: Payload, project_id?: string | null): boolean {
+  // Share only this poll's reads. Authorization/attempt checks are the same
+  // as for a single receipt; dispatch still resolves fresh rows separately.
+  control_receipt_lookup(interactions: ReadonlyMap<string, Payload>): CommandReadLookup {
+    const { catalog, storage } = this.ctx;
+    return {
+      get_operation: memoize_read(storage.get_operation.bind(storage)),
+      get_tracked_turn: memoize_read(storage.get_tracked_turn.bind(storage)),
+      require_workflow: memoize_read(this.require_workflow.bind(this)),
+      require_bound_thread: memoize_read(catalog.require_bound_thread.bind(catalog)),
+      require_recorded_project: memoize_read(catalog.require_recorded_project.bind(catalog)),
+      get_pending_interaction: interaction_id => interactions.get(interaction_id) ?? null,
+    };
+  }
+
+  private can_access_interaction(row: Payload, project_id?: string | null, scoped?: CommandReadLookup): boolean {
     const { config, storage, catalog } = this.ctx;
     if (config.bound_projects === null) return true;
     // Thread IDs can be reused. The request must belong to its own recorded
     // attempt, not just the latest turn on a currently authorized thread.
-    const turn = row.turn_id && storage.get_tracked_turn(row.turn_id);
+    const turn = row.turn_id && (scoped ?? storage).get_tracked_turn(row.turn_id);
     if (!turn || (project_id && project_id !== turn.project_id) || (row.thread_id && row.thread_id !== turn.thread_id)
       || (turn.process_generation != null && row.process_generation !== turn.process_generation)) return false;
-    return !!catalog.recorded_project(turn.project_id, turn.project_path);
+    return !!(scoped ? scoped.require_recorded_project(turn.project_id, turn.project_path)
+      : catalog.recorded_project(turn.project_id, turn.project_path));
   }
 
   // A command may retain transcript or interaction text long after the
   // target's grant changes. Check the original row even when the public
   // result was omitted, truncated, or redacted.
-  can_read_worker_command(row: Payload): boolean {
+  can_read_worker_command(row: Payload, scoped?: CommandReadLookup): boolean {
     const { catalog, config, storage } = this.ctx;
-    if (config.bound_projects === null) return true;
+    const lookup = scoped ?? storage;
+    if (config.bound_projects === null && !scoped) return true;
     const type = row.command_type;
     const request = json_loads_dict(row.request_json);
     const args = request.arguments;
-    if (!isObject(args) || (request.binding && command_target_changed(storage, request))) return false;
+    if (!isObject(args) || (request.binding && command_target_changed(lookup, scoped ? { ...request, toolName: type } : request))) return false;
+    if (config.bound_projects === null) return true;
     try {
       if (type === "codex_answer_pending_interaction") {
-        const interaction = storage.get_pending_interaction(required_string(args, "interaction_id"));
-        return !!interaction && this.can_access_interaction(interaction);
+        const interaction = lookup.get_pending_interaction(required_string(args, "interaction_id"));
+        return !!interaction && this.can_access_interaction(interaction, null, scoped);
       }
       if (type === "codex_interrupt_turn") {
         const result = json_loads_dict(row.result_json);
@@ -82,7 +122,7 @@ export class ThreadLifecycleService {
           if (result.operationId && result.operationId !== args.operation_id) return false;
           // A queued command may predate turn/start. Follow only that
           // operation's own receipt, including its generation and grant.
-          const { turn, operation } = this.resolve_interrupt_target(args);
+          const { turn, operation } = this.resolve_interrupt_target(args, scoped);
           const row = turn ?? operation;
           return (!result.turnId || result.turnId === row.turn_id) && (!result.threadId || result.threadId === row.thread_id);
         }
@@ -90,7 +130,7 @@ export class ThreadLifecycleService {
         const thread_id = optional_string(args.thread_id) ?? optional_string(result.threadId);
         if (!turn_id || !thread_id || (result.turnId && result.turnId !== turn_id)
           || (result.threadId && result.threadId !== thread_id)) return false;
-        const turn = storage.get_tracked_turn(turn_id);
+        const turn = lookup.get_tracked_turn(turn_id);
         if (!turn || turn.thread_id !== thread_id) return false;
         catalog.require_recorded_project(turn.project_id, turn.project_path);
         this.require_command_binding(args, turn.project_id);
@@ -122,12 +162,12 @@ export class ThreadLifecycleService {
     }
   }
 
-  private require_command_binding(args: Payload, project_id: string): void {
+  private require_command_binding(args: Payload, project_id: string, catalog: RecordedProjectLookup = this.ctx.catalog): void {
     if (this.ctx.config.bound_projects === null) return;
     if (args.project_id != null && args.project_id !== project_id) {
       throw invalid_argument("Worker command no longer matches its recorded project.");
     }
-    if (args.cwd != null) this.ctx.catalog.require_recorded_project(project_id, args.cwd);
+    if (args.cwd != null) catalog.require_recorded_project(project_id, args.cwd);
   }
 
   visible_interactions({ thread_id, turn_id, project_id, status = "pending", limit = 20 }: InteractionFilter): Payload[] {
@@ -266,10 +306,10 @@ export class ThreadLifecycleService {
     return client.interactions.answer(interaction_id, args, { current_process_generation: client.process_generation });
   }
 
-  private require_operation(operation_id: string): Payload {
-    const row = this.ctx.storage.get_operation(operation_id);
+  private require_operation(operation_id: string, scoped?: CommandReadLookup): Payload {
+    const row = (scoped ?? this.ctx.storage).get_operation(operation_id);
     if (!row) throw invalid_argument("Codex operation was not found.", { operation_id });
-    if (this.ctx.config.bound_projects !== null) this.ctx.catalog.require_recorded_project(row.project_id, row.cwd);
+    if (this.ctx.config.bound_projects !== null) (scoped ?? this.ctx.catalog).require_recorded_project(row.project_id, row.cwd);
     return row;
   }
 
@@ -421,7 +461,10 @@ export class ThreadLifecycleService {
     };
   }
 
-  private resolve_interrupt_target(args: Payload) {
+  private resolve_interrupt_target(args: Payload, scoped?: CommandReadLookup) {
+    const lookup = scoped ?? this.ctx.storage;
+    const catalog = scoped ?? this.ctx.catalog;
+    const require_workflow = (id: string) => scoped ? scoped.require_workflow(id) : this.require_workflow(id);
     let threadId = optional_string(args.thread_id);
     let turnId = optional_string(args.turn_id);
     const explicitTurn = !!turnId;
@@ -430,9 +473,9 @@ export class ThreadLifecycleService {
     let source = "direct";
     const bound = this.ctx.config.bound_projects !== null;
     let project_id: string | null = null;
-    let operation = operationId ? this.require_operation(operationId) : null;
+    let operation = operationId ? this.require_operation(operationId, scoped) : null;
     if (operation && (operation_request_from_row(operation).runner === "pi_rpc" || !has_turn_receipt(operation))) {
-      this.require_command_binding(args, operation.project_id);
+      this.require_command_binding(args, operation.project_id, catalog);
       for (const field of ["thread_id", "turn_id", "workflow_id"]) {
         if (args[field] != null && args[field] !== "" && args[field] !== operation[field]) {
           throw invalid_argument("Interrupt target does not match the operation.", { field });
@@ -441,7 +484,7 @@ export class ThreadLifecycleService {
       return { operation, turn: null, target: null };
     }
     if (workflowId) {
-      const workflow = this.require_workflow(workflowId);
+      const workflow = require_workflow(workflowId);
       if (threadId && workflow.thread_id !== threadId) throw invalid_argument("Interrupt target does not match the workflow.");
       project_id = workflow.project_id;
       source = "workflow";
@@ -451,12 +494,12 @@ export class ThreadLifecycleService {
         ?? optional_string(workflow.execution_operation_id) ?? optional_string(workflow.plan_operation_id);
     }
     if (operationId) {
-      operation ??= this.require_operation(operationId);
+      operation ??= this.require_operation(operationId, scoped);
       if ((bound && project_id && operation.project_id !== project_id) || (threadId && operation.thread_id !== threadId)
         || (explicitTurn && operation.turn_id !== turnId) || (workflowId && operation.workflow_id !== workflowId)) {
         throw invalid_argument("Interrupt target does not match the operation.");
       }
-      if (bound && !workflowId && operation.workflow_id) this.require_workflow(operation.workflow_id);
+      if (bound && !workflowId && operation.workflow_id) require_workflow(operation.workflow_id);
       if (!explicitTurn && source === "workflow" && turnId !== operation.turn_id) source += "+active_turn";
       project_id = operation.project_id;
       if (source === "direct") source = "operation";
@@ -464,7 +507,7 @@ export class ThreadLifecycleService {
       turnId = optional_string(operation.turn_id);
       workflowId ??= optional_string(operation.workflow_id);
     }
-    let turn = turnId ? this.ctx.storage.get_tracked_turn(turnId) : null;
+    let turn = turnId ? lookup.get_tracked_turn(turnId) : null;
     threadId ??= optional_string(turn?.thread_id);
     if (threadId && !explicitTurn && !operationId) {
       const active = this.ctx.operations.targets.active_turn_for_thread(threadId);
@@ -483,12 +526,12 @@ export class ThreadLifecycleService {
     const generation = operation?.app_server_generation;
     if (generation != null && turn.process_generation !== generation) throw invalid_argument("Interrupt target process changed.");
     if (bound) {
-      const project = this.ctx.catalog.require_bound_thread(threadId, project_id);
+      const project = catalog.require_bound_thread(threadId, project_id);
       if (turn.project_id !== project.project_id) {
         throw invalid_argument("Interrupt target does not match the thread.");
       }
-      this.ctx.catalog.require_recorded_project(turn.project_id, turn.project_path);
-      this.require_command_binding(args, turn.project_id);
+      catalog.require_recorded_project(turn.project_id, turn.project_path);
+      this.require_command_binding(args, turn.project_id, catalog);
     }
     return { target, operation, turn };
   }

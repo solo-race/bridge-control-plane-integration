@@ -21,7 +21,9 @@ export function command_binding(operation: Payload | null, turn: Payload | null)
   };
 }
 
-export function command_target_changed(storage: McpStorage, request: Payload): boolean {
+export type CommandTargetLookup = Pick<McpStorage, "get_operation" | "get_tracked_turn" | "get_pending_interaction">;
+
+export function command_target_changed(storage: CommandTargetLookup, request: Payload): boolean {
   const { binding, arguments: args } = request;
   if (request.toolName === "codex_answer_pending_interaction") {
     const interaction = storage.get_pending_interaction(args.interaction_id);
