@@ -62,7 +62,8 @@ function worktree_command(command: unknown): boolean {
   if (typeof command !== "string") return false;
   // Unwrap the shell's command argument, not arbitrary arguments such as
   // a commit message or a search pattern. Keep quoted arguments together.
-  const tokens = /"[^"]*"|'[^']*'|[^\s"';&|()]+|[;&|()\n]/g;
+  // Adjacent fragments such as user.name="A B" form one Git option value.
+  const tokens = /(?:"[^"]*"|'[^']*'|[^\s"';&|()])+|[;&|()\n]/g;
   let words = command.match(tokens) ?? [];
   if (/(?:^|[\\/])(?:(?:ba|z)?sh|pwsh|powershell|cmd)(?:\.exe)?["']?$/i.test(words[0] ?? "")) {
     const flag = words.findIndex(word => /^(?:-l?c|-command|\/c)$/i.test(word));
@@ -79,8 +80,10 @@ function worktree_command(command: unknown): boolean {
     start = false;
     if (!/(?:^|[\\/])git(?:\.exe)?$/i.test(word)) continue;
     let j = i + 1;
-    while (words[j]?.startsWith("-")) {
-      j += /^(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env)$/.test(words[j]) ? 2 : 1;
+    while (words[j]) {
+      const option = words[j].replace(/^["']|["']$/g, "");
+      if (!option.startsWith("-")) break;
+      j += /^(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env)$/.test(option) ? 2 : 1;
     }
     if (/^["']?worktree["']?$/i.test(words[j])
         && /^["']?(?:add|move|remove|lock|unlock|prune|repair)["']?$/i.test(words[j + 1])) return true;
