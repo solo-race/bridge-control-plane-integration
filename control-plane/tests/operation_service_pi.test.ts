@@ -394,7 +394,11 @@ it.each(["ack only", "exit"])("does not infer Pi cancellation from %s when the b
       requestedAt: expect.any(String), acknowledgedAt: expect.any(String),
     }));
     expect(read()).toMatchObject({ status: "running", slotState: { claimed: true }, reconciliationState: { trustedTerminal: false } });
-    await vi.advanceTimersByTimeAsync(43200 * 1000);
+    // Let the real child answer its quiet probe before the simulated
+    // deadline closes stdout underneath that write.
+    await vi.advanceTimersByTimeAsync(PROBE_AFTER_MS);
+    await seen({ reason: "pi_settlement_missing" });
+    await vi.advanceTimersByTimeAsync(43200 * 1000 - PROBE_AFTER_MS);
   }
   await done;
   const result = read();
