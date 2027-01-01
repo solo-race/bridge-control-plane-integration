@@ -186,6 +186,7 @@ export class GitReviewService {
   }
 
   private exclusionReason(path: StatusFile): string | undefined {
+    if (path.path.endsWith("/")) return "NESTED_CHECKOUT_EXCLUDED";
     if (isLocalCodexArtifactPath(path.path)) {
       return "LOCAL_CODEX_ARTIFACT_EXCLUDED";
     }

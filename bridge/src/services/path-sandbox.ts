@@ -171,8 +171,13 @@ export async function checkParents(approvedRoot: string, path: string, mode: "ex
     if (stat?.isSymbolicLink() || await realpath(absolute) !== absolute) {
       throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "Symbolic link parents are not allowed.");
     }
-    if ((stat && !stat.isDirectory()) || (await sandbox.classifyBoundary(parent)).kind !== "normal") {
+    if (stat && !stat.isDirectory()) {
       throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Not a directory in this repository: ${parent}`);
+    }
+    if ((await sandbox.classifyBoundary(parent)).kind !== "normal") {
+      throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Not a directory in this repository: ${parent}`, {
+        diagnostics: { nested_checkout: parent }
+      });
     }
   }
   return root;

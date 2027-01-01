@@ -50,9 +50,8 @@ export class GitService {
       this.gitText(["rev-parse", "HEAD"], SMALL_GIT_LIMIT),
       this.gitText(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", ".", ...delegationControlArtifactGitExcludes()], STATUS_LIMIT)
     ]);
-    const files = parseStatus(porcelain)
-      .filter((file) => !isDelegationControlArtifact(file.path) && !isDelegationControlArtifact(file.original_path ?? ""));
-    await this.assertWorktreePaths(files.flatMap(({ path, original_path }) => original_path ? [path, original_path] : [path]));
+    const files = await this.statusPaths(parseStatus(porcelain)
+      .filter((file) => !isDelegationControlArtifact(file.path) && !isDelegationControlArtifact(file.original_path ?? "")));
     const counts: Record<string, number> = {};
     for (const file of files) {
       const key = `${file.index}${file.worktree}`.trim() || "clean";
@@ -246,6 +245,38 @@ export class GitService {
     for (const parent of parents) {
       if (parent !== ".") await checkParents(this.root, validateRepoPath(parent) + "/_", "allow_missing");
     }
+  }
+
+  private async statusPaths(files: StatusFile[]) {
+    const checked = new Map<string, string | undefined>();
+    const seen = new Set<string>();
+    const visible: StatusFile[] = [];
+    for (const file of files) {
+      if (file.index !== "?") {
+        visible.push(file);
+        continue;
+      }
+      // Git normally lists an untracked checkout as "dir/". A partial or
+      // stale .git marker can make Git enumerate its contents instead.
+      const parent = posix.dirname(file.path);
+      if (parent !== "." && !checked.has(parent)) {
+        try {
+          await this.assertWorktreePaths([file.path]);
+          checked.set(parent, undefined);
+        } catch (error) {
+          const boundary = error instanceof RepoReaderError && error.diagnostics.nested_checkout;
+          if (typeof boundary !== "string") throw error;
+          checked.set(parent, boundary + "/");
+        }
+      }
+      const path = checked.get(parent) ?? file.path;
+      if (!seen.has(path)) visible.push({ ...file, path });
+      seen.add(path);
+    }
+    // Never hide an overlapping tracked change or an index entry.
+    await this.assertWorktreePaths(files.filter(file => file.index !== "?")
+      .flatMap(({ path, original_path }) => original_path ? [path, original_path] : [path]));
+    return visible;
   }
 
   private async diffPathNames(options: { base?: string; compare?: string; staged?: boolean }, paths?: string[]): Promise<string[]> {

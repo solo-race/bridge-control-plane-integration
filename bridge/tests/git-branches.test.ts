@@ -2,6 +2,8 @@ import { mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promise
 import { join } from "node:path";
 import { describe, expect, onTestFinished, test } from "vitest";
 import { GitService } from "../src/services/git-service.js";
+import { GitReviewService } from "../src/services/git-review-service.js";
+import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { toolContracts } from "../src/tools/contracts.js";
 import {
@@ -126,7 +128,11 @@ describe("registered Git worktrees", { timeout: 15_000 }, () => {
     }
     expect(await readFile(join(linked, "drafts/notes.txt"), "utf8")).toBe("private draft");
     expect((await fetch("ordinary/note.txt")).structuredContent).toMatchObject({ text: "ordinary" });
-    expect((await gitStatusHandler({ repo_id: "main" }, context)).isError).toBeUndefined();
+    const status = await gitStatusHandler({ repo_id: "main" }, context);
+    expect(status.isError).toBeUndefined();
+    expect(JSON.stringify(status)).not.toContain("notes.txt");
+    const manifest = await writeQueuedV3Run(root, "2026-12-20T120000Z-linked", { repo_id: "main" });
+    expect(JSON.stringify(manifest.baseline)).not.toContain(path);
     context.registry = await RootRegistry.fromConfig({ repos: [parent, { repo_id: "docs", display_name: "Docs", root: linked, operations }] });
     expect((await fetch(`${path}/drafts/notes.txt`)).isError).toBe(true);
     expect((await fetchFileHandler({ repo_id: "docs", path: "drafts/notes.txt" }, context)).structuredContent)
@@ -135,6 +141,24 @@ describe("registered Git worktrees", { timeout: 15_000 }, () => {
     expect((await writeStageCommitHandler(commit, context)).structuredContent)
       .toMatchObject({ committed_paths: ["drafts/notes.txt"], commit_sha: await git(linked, "rev-parse", "HEAD") });
     expect(await git(root, "rev-parse", "HEAD")).toBe(base);
+  });
+
+  test("a partial checkout marker cannot expose untracked files or prevent an unrelated task", async () => {
+    const { root } = await fixture();
+    const boundary = "vendor/nested";
+    await mkdir(join(root, boundary, ".git"), { recursive: true });
+    await writeFile(join(root, boundary, "private.md"), "hidden");
+    await writeFile(join(root, boundary, "other.md"), "hidden");
+    const gitService = new GitService(root);
+    const status = await gitService.status();
+    expect(status.files).toEqual([{ index: "?", worktree: "?", path: boundary + "/" }]);
+    expect(status.clean).toBe(false);
+    const review = await new GitReviewService(root).review({ repo_id: "main", mode: "commit_plan" });
+    expect(review.recommendation.recommended_stage_paths).toEqual([]);
+    expect(review.recommendation.excluded_paths).toEqual([{ path: boundary + "/", reason: "NESTED_CHECKOUT_EXCLUDED" }]);
+    const manifest = await writeQueuedV3Run(root, "2026-12-20T120000Z-partial", { repo_id: "main" });
+    expect(manifest.baseline.initial_changed_paths).toEqual([]);
+    expect(manifest.baseline.worktree_fingerprint).toEqual(await gitService.worktreeFingerprint());
   });
 
   test("Git cannot diff, hash, or stage an overlapping tracked path inside a nested worktree", async () => {

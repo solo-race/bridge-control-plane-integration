@@ -119,7 +119,7 @@ export class DelegationV3TaskService {
     const initialChangedPaths = status.files
       .flatMap((file) => [file.original_path, file.path])
       .filter((path): path is string => typeof path === "string")
-      .filter((path) => !isRunMetadata(path));
+      .filter((path) => !path.endsWith("/") && !isRunMetadata(path));
     const paths = [...new Set(initialChangedPaths)].sort((left, right) => left.localeCompare(right));
     const [worktreeFingerprint, initialPathStates] = await Promise.all([
       this.git.worktreeFingerprint(status.files),
