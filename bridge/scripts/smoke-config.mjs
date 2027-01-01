@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
@@ -86,10 +87,13 @@ try {
   } finally { db.close(); }
   const steering = join(home, ".local", "state", "codex-workspace", "steering");
   mkdirSync(steering, { recursive: true });
-  const key = createHash("sha256").update(JSON.stringify([realpathSync(json), "write"])).digest("hex");
+  // Match routingPath's native resolution; Windows TEMP can use an 8.3 alias.
+  const key = createHash("sha256").update(JSON.stringify([await realpath(json), "write"])).digest("hex");
   const binding = join(steering, key + ".json");
   writeFileSync(binding, JSON.stringify({ operationId: "fixture", routing: { CODEX_MCP_STATE_DB: state } }));
-  assert.match(command(json, ...apply).stderr, /Runner's state environment/);
+  const conflict = command(json, ...apply);
+  assert.equal(conflict.status, 1, conflict.stdout + conflict.stderr);
+  assert.match(conflict.stderr, /Runner's state environment: CODEX_MCP_STATE_DB/);
   assert.equal(existsSync(migrated), false);
   writeFileSync(binding, JSON.stringify({ operationId: "fixture", routing: {} }));
   run(json, ...apply);

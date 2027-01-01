@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
-import { readSteeringRuntime, recordSteeringRuntime } from "../src/runner/steering-runtime.js";
+import { checkMigrationRouting, readSteeringRuntime, recordSteeringRuntime } from "../src/runner/steering-runtime.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 
 test("only the matching operation can reuse the runner's private Plane selectors", async ({ onTestFinished }) => {
@@ -28,6 +28,8 @@ test("only the matching operation can reuse the runner's private Plane selectors
   vi.stubEnv("CODEX_MCP_ALLOWED_APPROVAL_POLICIES", "on-request");
   expect(await readSteeringRuntime(registry, "repo", "op-1")).toBeUndefined();
   await recordSteeringRuntime(registry, "repo", "op-1");
+  await expect(checkMigrationRouting(registry, {})).rejects.toThrow("Runner's state environment: CODEX_MCP_STATE_DB");
+  await checkMigrationRouting(registry, { CODEX_MCP_STATE_DB: db });
   vi.stubEnv("CODEX_MCP_STATE_DB", undefined);
   vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", undefined);
   expect(await readSteeringRuntime(registry, "repo", "op-1")).toMatchObject({
