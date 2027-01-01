@@ -36,8 +36,9 @@ describe("runner daemon entrypoint", () => {
   test("reports bounded usage errors without touching the repository", async () => {
     const sandbox = await createSandbox("runner-entrypoint-usage-");
     await writeConfig(sandbox, runnerDocument(sandbox, { enabled: true, repos: ["fixture"] }));
-    const scenarios: Array<{ name: string; argv: string[]; message: string }> = [
+    const scenarios: Array<{ name: string; argv: string[]; env?: NodeJS.ProcessEnv; message: string }> = [
       { name: "no options", argv: [], message: "Missing required option: --config." },
+      { name: "blank config environment", argv: [], env: { GPT_REPO_CONFIG: "  ", REPO_READER_CONFIG: " " }, message: "Missing required option: --config." },
       { name: "unknown option", argv: ["--root", sandbox.root], message: "Unknown option: --root" },
       { name: "task-only value", argv: ["--repo=fixture"], message: "Unknown option: --repo" },
       { name: "cancel-only flag", argv: ["--clear-admission-block"], message: "Unknown option: --clear-admission-block" },
@@ -58,7 +59,7 @@ describe("runner daemon entrypoint", () => {
       const cli = captureCli();
       const code = await runRunnerMain(scenario.argv, {
         cwd: sandbox.sandbox,
-        env: {},
+        env: scenario.env ?? {},
         stdout: cli.stdout,
         stderr: cli.stderr
       });

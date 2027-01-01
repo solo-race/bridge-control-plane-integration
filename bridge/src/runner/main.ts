@@ -2,7 +2,7 @@
 import { printBuild } from "../runtime/build.js";
 
 import { isDirectCliEntry } from "../cli/entrypoint.js";
-import { resolveConfigPath } from "../config/path.mjs";
+import { configFromEnv, resolveConfigPath } from "../config/path.mjs";
 import { CliUsageError, controlPlaneOption, parseRunOptions } from "../cli/run-options.js";
 import { serviceEvent } from "../runtime/telemetry.js";
 import { redactDiagnostic } from "../runtime/diagnostics.js";
@@ -44,7 +44,7 @@ export async function runRunnerMain(argv: string[], io: RunnerMainIo = {}): Prom
     });
     if (!startup.enabled) {
       if (startup.reason === "missing_configuration"
-        && !values.has("--config") && !env.GPT_REPO_CONFIG && !env.REPO_READER_CONFIG) {
+        && !values.has("--config") && !configFromEnv(env)) {
         throw new CliUsageError("Missing required option: --config.");
       }
       stdout(JSON.stringify({ status: "disabled", reason: startup.reason }));
