@@ -179,7 +179,7 @@ async function projectInteraction(
   requestedTurnIndex = 1
 ): Promise<SubmittedDelegationRun> {
   const stateStore = new ControlPlaneStateStore(observed.root);
-  const interactionStore = new DelegationInteractionStore(observed.root);
+  const interactionStore = new DelegationInteractionStore(observed.root, consumer.now);
   const state = await stateStore.read(observed.repoId, observed.runId);
   if (state === undefined || state.operation_id === null) {
     throw pendingInteractionProjectionInvalid("binding_missing");
@@ -200,7 +200,7 @@ async function projectInteraction(
 
   const localTurnIndex = sameBinding ? previous!.turn_index : requestedTurnIndex;
 
-  const createdAt = sameBinding ? previous!.created_at : new Date().toISOString();
+  const createdAt = sameBinding ? previous!.created_at : consumer.now().toISOString();
   const normalized = normalizePendingInteractionProjection({
     repo_id: observed.repoId,
     run_id: observed.runId,
@@ -257,7 +257,7 @@ async function projectInteraction(
   if (observed.status.status !== "awaiting_input") {
     await consumer.refreshOwnedLease(observed);
     const status = await store.writeStatus(
-      buildObservedLifecycleStatus(observed.status, "awaiting_input", new Date().toISOString())
+      buildObservedLifecycleStatus(observed.status, "awaiting_input", consumer.now().toISOString())
     );
     mapped = { ...observed, status };
   }
@@ -353,7 +353,8 @@ async function ensureProjectionSession(
   if (existing?.turn_index === projection.turn_index) return;
 
   const warnings: string[] = [];
-  const runtime = await consumer.runtimeReaderFor(observed.root).read(
+  const checkpoint = consumer.now();
+  const runtime = await consumer.runtimeReaderFor(observed.root, () => checkpoint).read(
     observed.run,
     observed.status,
     warnings
@@ -380,7 +381,7 @@ async function ensureProjectionSession(
   // accumulator at the same boundary so the interval is never counted in both
   // places, and anchor it here so the parked interval stays uncharged.
   await reanchorAttemptRuntime(consumer.attemptsFor(observed.root), observed.repoId, observed.runId, {
-    now: consumer.now(),
+    now: checkpoint,
     absorbed: true
   });
 }

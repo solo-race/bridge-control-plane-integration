@@ -62,6 +62,8 @@ export function publicAgentRunnerMetadata(metadata: AgentRunnerMetadata, warning
   return {
     mode: "queued",
     ...(metadata.requested_runner ? { requested_runner: metadata.requested_runner } : {}),
+    ...(metadata.sandbox ? { sandbox: metadata.sandbox } : {}),
+    ...(metadata.approval_policy ? { approval_policy: metadata.approval_policy } : {}),
     ...(metadata.resume_from_run_id === undefined ? {} : { resume_from_run_id: metadata.resume_from_run_id }),
     ...(metadata.auto_start === undefined ? {} : { auto_start: metadata.auto_start }),
     ...(metadata.max_runtime_ms === undefined ? {} : { max_runtime_ms: metadata.max_runtime_ms }),

@@ -177,6 +177,28 @@ const ObservationTime = z.string().max(64).datetime({ offset: true }).nullish();
 const ObservationCode = z.string().max(200).regex(/^[a-zA-Z][a-zA-Z0-9_./-]*$/)
   .refine((value) => findSecretValues(value).length === 0).nullish();
 const TimestampCorrection = { timestampCorrected: z.boolean().optional() };
+const WorkerIssue = z.object({
+  effectiveStatus: z.enum(["degraded", "stale", "exited", "stopped"]),
+  lastHeartbeatAt: ObservationTime,
+  ...TimestampCorrection
+});
+
+const Sandbox = z.enum(["read-only", "workspace-write", "danger-full-access"]);
+const Approval = z.enum(["never", "on-request", "on-failure", "untrusted"]);
+// Null effective means native defaults; null applied means no confirmation.
+// Never turn a requested value or an echoed config object into a receipt.
+const RuntimePolicy = z.object({
+  mode: z.enum(["default", "plan"]),
+  source: z.enum(["codex", "configured"]),
+  requestedSandbox: Sandbox.or(z.literal("respect_existing")).nullable(),
+  requestedApprovalPolicy: Approval.or(z.enum(["respect_existing", "never_auto_approve"])).nullable(),
+  effectiveSandbox: Sandbox.nullable(),
+  effectiveApprovalPolicy: Approval.nullable(),
+  appliedSandbox: Sandbox.nullable(),
+  appliedApprovalPolicy: Approval.nullable(),
+  appliedSource: z.enum(["thread/start", "thread/resume", "thread/fork"]).nullable(),
+  runtimePolicyAdjusted: z.boolean()
+}).refine(p => p.appliedSource !== null || (p.appliedSandbox === null && p.appliedApprovalPolicy === null));
 
 // Queue capacity, submitter/worker compatibility and query/operation mismatch
 // are independent signals. Keep the codes, not worker identities or fingerprints.
@@ -196,6 +218,16 @@ const QueueDiagnosticsSchema = z.object({
 });
 
 export const ControlPlaneObservationSchema = z.object({
+  runtimePolicy: RuntimePolicy.optional().catch(undefined),
+  timing: z.object({
+    createdAt: ObservationTime,
+    dispatchedAt: ObservationTime,
+    completedAt: ObservationTime,
+    turnStartedAt: ObservationTime,
+    turnCompletedAt: ObservationTime,
+    ...TimestampCorrection
+  }).optional(),
+  workerState: WorkerIssue.optional(),
   queueState: QueueDiagnosticsSchema.optional(),
   configRecoveryState: z.object({ state: z.literal("mismatch") }).optional().catch(undefined),
   executionObservation: z.object({
@@ -293,7 +325,19 @@ const ControlPlaneOperationFieldsSchema = z.object({
   threadId: NullableIdSchema,
   ...TurnIdentity.shape,
   workflowId: NullableIdSchema,
-  ...ControlPlaneObservationSchema.shape,
+  ...ControlPlaneObservationSchema.omit({ timing: true }).shape,
+  createdAt: ObservationTime,
+  startedAt: ObservationTime,
+  completedAt: ObservationTime,
+  ...TimestampCorrection,
+  turnStatus: z.object({
+    threadId: BoundedIdSchema,
+    turnId: BoundedIdSchema,
+    startedAt: ObservationTime,
+    completedAt: ObservationTime,
+    ...TimestampCorrection
+  }).optional().catch(undefined),
+  workerState: WorkerIssue.extend({ workerId: BoundedIdSchema }).optional().catch(undefined),
   queueState: QueueDiagnosticsSchema.extend({ workerId: NullableIdSchema.optional() }).optional(),
   sessionResult: ControlPlaneSessionResultSchema.nullish(),
   executionEvidence: ControlPlaneExecutionEvidenceSchema.nullish(),
@@ -308,6 +352,23 @@ const ControlPlaneOperationFieldsSchema = z.object({
   recommendedPollAfterSeconds: z.number().int().nonnegative().max(86_400),
   pollRecommended: z.boolean()
 }).passthrough().superRefine(checkTurnIdentity);
+
+// Plane starts the operation clock on its first dispatch, before the App
+// Server starts a turn. Neither wall interval measures active model time.
+function operationTiming(value: z.output<typeof ControlPlaneOperationFieldsSchema>) {
+  const turn = value.turnStatus && value.turnStatus.threadId === value.threadId
+    && value.turnStatus.turnId === (value.turnId ?? value.turn_id) ? value.turnStatus : undefined;
+  if (!value.createdAt && !value.startedAt && !value.completedAt && !turn?.startedAt && !turn?.completedAt
+    && !value.timestampCorrected && !turn?.timestampCorrected) return;
+  return {
+    createdAt: value.createdAt ?? null,
+    dispatchedAt: value.startedAt ?? null,
+    completedAt: value.completedAt ?? null,
+    turnStartedAt: turn?.startedAt ?? null,
+    turnCompletedAt: value.reconciliationState?.trustedTerminal ? turn?.completedAt ?? null : null,
+    ...(value.timestampCorrected || turn?.timestampCorrected ? { timestampCorrected: true } : {})
+  };
+}
 
 const projectControlPlaneOperation = (value: z.output<typeof ControlPlaneOperationFieldsSchema>) => ({
   operationId: value.operationId,
@@ -326,7 +387,13 @@ const projectControlPlaneOperation = (value: z.output<typeof ControlPlaneOperati
   threadId: value.threadId,
   turnId: value.turnId ?? value.turn_id ?? null,
   workflowId: value.workflowId,
-  ...controlPlaneObservation(value),
+  ...controlPlaneObservation({
+    ...value, timing: operationTiming(value),
+    // A worker heartbeat is not turn liveness. Only report an observed issue
+    // with the worker assigned to this operation, never an identity.
+    workerState: value.workerState && value.workerState.workerId === value.queueState?.workerId
+      && !value.reconciliationState?.trustedTerminal ? WorkerIssue.parse(value.workerState) : undefined
+  }),
   ...(value.queueState === undefined ? {} : { queueState: value.queueState }),
   ...(value.sessionResult ? { sessionResult: value.sessionResult } : {}),
   ...(value.executionEvidence ? { executionEvidence: value.executionEvidence } : {}),
@@ -340,8 +407,11 @@ const projectControlPlaneOperation = (value: z.output<typeof ControlPlaneOperati
   pollRecommended: value.pollRecommended
 });
 
-export function controlPlaneObservation(value: ControlPlaneObservation & { status?: string }): ControlPlaneObservation {
+export function controlPlaneObservation(value: ControlPlaneObservation & { status?: string; runner?: string }): ControlPlaneObservation {
   return {
+    ...(value.runner !== "pi_rpc" && value.runtimePolicy ? { runtimePolicy: value.runtimePolicy } : {}),
+    ...(value.timing ? { timing: value.timing } : {}),
+    ...(value.workerState ? { workerState: value.workerState } : {}),
     // Scheduling readiness is not evidence about an already running or settled turn.
     ...(value.status === "queued" && value.queueState ? { queueState: QueueDiagnosticsSchema.parse(value.queueState) } : {}),
     ...(value.configRecoveryState === undefined ? {} : { configRecoveryState: value.configRecoveryState }),

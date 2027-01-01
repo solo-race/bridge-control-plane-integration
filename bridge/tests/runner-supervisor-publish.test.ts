@@ -734,7 +734,8 @@ describe("public supervisor projection", () => {
     expect(serialized).not.toContain("publisher_pid");
     expect(serialized).not.toContain("gpt-repo-runner");
     expect(serialized).not.toContain(hostname());
-    expect(serialized).not.toContain("operation_id");
+    expect(detail.run?.operation_id).toBe("operation-1");
+    expect(serialized.replace('"operation_id":"operation-1"', "")).not.toContain("operation_id");
     expect(serialized).not.toContain("thread_id");
     expect(serialized).not.toContain("turn_id");
     const supervisorPayload = JSON.stringify(list.supervisor);

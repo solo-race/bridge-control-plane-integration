@@ -46,20 +46,30 @@ describe("DelegationConsumer polling", () => {
       runtime_active_ms: hour, runtime_active_at: "2026-12-20T11:00:00.000Z"
     });
     await consumer[method]({ repoId: "fixture", runId });
-    const detail = await new AgentRunsService(fixture.root, new PathSandbox(fixture.root), { now })
-      .read({ repo_id: "fixture", run_id: runId });
+    const service = new AgentRunsService(fixture.root, new PathSandbox(fixture.root), { now });
+    const detail = await service.read({ repo_id: "fixture", run_id: runId });
     expect(detail.run?.runtime).toMatchObject({ active_runtime_ms: hours * hour, remaining_runtime_ms: (4 - hours) * hour });
+    const expected = {
+      createdAt: "2026-12-20T10:00:01Z", dispatchedAt: "2026-12-20T10:06:00Z", completedAt: "2026-12-20T12:01:00Z",
+      turnStartedAt: "2026-12-20T10:07:00Z",
+      turnCompletedAt: scenario === "observation-late-trusted" ? "2026-12-20T12:00:00.000000+00:00" : null
+    };
+    expect(detail.run?.control_plane?.timing).toEqual(expected);
+    expect((await service.read({ repo_id: "fixture" })).runs?.[0]?.control_plane?.timing).toEqual(expected);
+    expect(JSON.stringify(detail)).not.toContain("private upstream detail");
   }, 30_000);
 
   test("retains 11h48m accrued before a terminal poll in both public projections", async () => {
     const fixture = await createFixture("operation-status-failed");
     const runId = "2026-12-20T120000Z-long-run";
     const duration = (11 * 60 + 48) * 60_000;
-    let clock = Date.now();
+    let clock = Date.parse("2026-12-20T12:00:00Z");
     const { consumer } = await prepareSubmitted(fixture, runId, undefined, () => new Date(clock));
     const attempts = new DelegationAttemptStore(fixture.root);
     const submitted = (await attempts.read("fixture", runId))!;
     const start = Date.parse(submitted.started_at);
+    expect(start).toBe(clock);
+    expect((await readEvents(fixture.root, runId)).map((event) => Date.parse(event.timestamp))).toEqual([clock, clock]);
     await attempts.write({ ...submitted, updated_at: new Date(start + 516).toISOString() });
     clock = start + duration;
     expect((await pollSubmitted(consumer, runId)).stopReason).toBe("failed");
@@ -69,6 +79,8 @@ describe("DelegationConsumer polling", () => {
     });
     const detail = await service.read({ repo_id: "fixture", run_id: runId });
     const list = await service.read({ repo_id: "fixture" });
+    expect(detail.run?.completed_at).toBe(new Date(clock).toISOString());
+    expect(detail.run?.events.at(-1)?.timestamp).toBe(detail.run?.completed_at);
     expect(detail.run?.runtime).toMatchObject({ active_runtime_ms: duration, remaining_runtime_ms: null });
     expect(list.runs?.[0]?.runtime).toEqual(detail.run?.runtime);
   });

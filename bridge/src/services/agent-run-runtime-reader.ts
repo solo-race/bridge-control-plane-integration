@@ -29,21 +29,27 @@ export class AgentRunRuntimeReader {
     let activeRuntimeMs = 0;
     let persistedMaxRuntimeMs: number | undefined;
     let sessionFound = false;
+    const provider = status?.runner ?? record.runner.requested_runner;
     try {
       const session = await this.interactions.readSession(record.repo_id, record.run_id);
-      sessionFound = session !== undefined;
-      activeRuntimeMs = session?.active_runtime_ms ?? 0;
-      persistedMaxRuntimeMs = session?.max_runtime_ms;
+      if (session && session.provider !== provider) {
+        warnings.push("AGENT_RUN_RUNTIME_INVALID");
+      } else if (session) {
+        sessionFound = true;
+        activeRuntimeMs = session.active_runtime_ms;
+        persistedMaxRuntimeMs = session.max_runtime_ms;
+      }
     } catch (error) {
       if (!isArtifactReadError(error)) throw error;
       warnings.push("AGENT_RUN_RUNTIME_INVALID");
     }
 
-    const effectiveStatus = status?.status ?? record.runner.mode;
     try {
       const attempt = await this.attempts.read(record.repo_id, record.run_id);
-      if (attempt && attempt.provider === status?.runner) {
-        if (CHARGEABLE_RUNTIME_STATUSES[effectiveStatus] === true) {
+      if (attempt && attempt.provider !== provider) {
+        warnings.push("AGENT_RUN_RUNTIME_INVALID");
+      } else if (attempt && status) {
+        if (CHARGEABLE_RUNTIME_STATUSES[status.status] === true) {
           // The contract total: the session checkpoint plus the attempt charge.
           // The anchor never rewinds past `started_at`, so a retry, restart, or
           // projection checkpoint cannot count the same interval twice.

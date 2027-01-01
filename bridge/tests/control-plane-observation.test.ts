@@ -16,7 +16,7 @@ import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 const runId = "2026-12-20T120000Z-observation";
 const at = "2026-12-20T12:01:03.123000+00:00";
 const metadata = {
-  ok: true, operationId: "private-op", clientRequestId: `gpt-repo:fixture:${runId}`, operationType: "start_chat",
+  ok: true, operationId: "public-op", clientRequestId: `gpt-repo:fixture:${runId}`, operationType: "start_chat",
   status: "unknown_after_app_server_exit", phase: "unknown_after_app_server_exit", projectId: "private-project",
   chatId: "private-chat", threadId: "private-thread", turnId: "private-turn", workflowId: null,
   nextRecommendedAction: "inspect_diagnostics", recommendedPollAfterSeconds: 0, pollRecommended: false
@@ -41,6 +41,72 @@ const current = {
 } as const;
 
 describe("Plane operation status observations", () => {
+  test("keeps dispatch, bound turn and settlement clocks distinct without trusting a supplied timing projection", () => {
+    const timing = (turnStatus: unknown) => ControlPlaneOperationResponseSchema.parse({
+      ...metadata, status: "completed", createdAt: at, startedAt: null, completedAt: at,
+      reconciliationState: { trustedTerminal: true }, turnStatus, timing: { dispatchedAt: at, turnStartedAt: at }
+    }).timing;
+    const turn = { threadId: metadata.threadId, turnId: metadata.turnId, startedAt: at, completedAt: null, timestampCorrected: true };
+    expect(timing(turn)).toEqual({
+      createdAt: at, dispatchedAt: null, completedAt: at, turnStartedAt: at, turnCompletedAt: null, timestampCorrected: true
+    });
+    for (const change of [{ threadId: "other" }, { turnId: "other" }, { startedAt: "not a date" }]) {
+      expect(timing({ ...turn, ...change })).toEqual({
+        createdAt: at, dispatchedAt: null, completedAt: at, turnStartedAt: null, turnCompletedAt: null
+      });
+    }
+  });
+
+  test("reports problems only for the assigned worker, never its identity or a false live turn", () => {
+    const observed = (workerId: string, effectiveStatus: string, trustedTerminal = false) =>
+      controlPlaneObservation(ControlPlaneOperationResponseSchema.parse({
+        ...metadata, status: trustedTerminal ? "completed" : "queued", createdAt: at,
+        workerState: { workerId, effectiveStatus, lastHeartbeatAt: at, hostname: "private" },
+        queueState: { queueStatus: "queued", workerId: "private-worker" },
+        reconciliationState: { trustedTerminal }
+      }));
+    const stalled = observed("private-worker", "stale");
+    expect(stalled.workerState).toEqual({ effectiveStatus: "stale", lastHeartbeatAt: at });
+    expect(JSON.stringify(stalled)).not.toContain("private");
+    expect(publicAgentRunObservation("queued", stalled, new Date(at)).activity).toBe("not_started");
+    expect(observed("private-worker", "running").workerState).toBeUndefined();
+    expect(observed("other", "stopped").workerState).toBeUndefined();
+    expect(observed("private-worker", "exited", true).workerState).toBeUndefined();
+  });
+
+  test("preserves explicit, resolved and confirmed permissions separately through terminal reads", async () => {
+    const { root } = await createRepoFixture();
+    const input = { repo_id: "fixture", run_id: runId };
+    await writeQueuedV3Run(root, runId, { sandbox: "danger-full-access" });
+    const queued = {
+      mode: "default", source: "codex", requestedSandbox: "danger-full-access", requestedApprovalPolicy: null,
+      effectiveSandbox: "danger-full-access", effectiveApprovalPolicy: null,
+      appliedSandbox: null, appliedApprovalPolicy: null, appliedSource: null, runtimePolicyAdjusted: false
+    };
+    const applied = { ...queued, appliedSandbox: "read-only", appliedApprovalPolicy: "on-request", appliedSource: "thread/start" };
+    const store = new ControlPlaneStateStore(root);
+    const policy = (runtimePolicy: unknown, runner = "codex_app_server") => controlPlaneObservation(
+      ControlPlaneOperationResponseSchema.parse({ ...metadata, status: "failed", runtimePolicy, runner })
+    );
+    const service = new AgentRunsService(root, new PathSandbox(root));
+    await store.create({
+      ...input, provider: "codex_app_server", operation_id: metadata.operationId, project_id: metadata.projectId,
+      last_external_status: "queued", observation: policy(queued)
+    });
+    expect((await service.read(input)).run?.control_plane?.runtimePolicy).toEqual(queued);
+    await store.update({ ...input, last_external_status: "failed",
+      observation: policy({ ...applied, writableRoots: ["/private/dir"], approvalPolicy: "never" }) });
+    for (const run of [(await service.read(input)).run, (await service.read({ repo_id: "fixture" })).runs?.[0]]) {
+      expect(run?.operation_id).toBe(metadata.operationId);
+      expect(run?.control_plane?.runtimePolicy).toEqual(applied);
+      expect(run?.runner.sandbox).toBe("danger-full-access");
+      expect(JSON.stringify(run)).not.toContain("/private/dir");
+    }
+    expect(policy({ ...applied, appliedSource: null })).toEqual({});
+    expect(policy({ ...applied, appliedApprovalPolicy: "/private/dir" })).toEqual({});
+    expect(policy(applied, "pi_rpc")).toEqual({});
+  });
+
   test("separates query mismatch, worker compatibility and slot pressure without publishing identities", () => {
     const observed = (compatible: boolean) => controlPlaneObservation(ControlPlaneOperationResponseSchema.parse({
       ...metadata, status: "queued", phase: "queued",
@@ -147,8 +213,24 @@ describe("Plane operation status observations", () => {
     const service = new AgentRunsService(root, new PathSandbox(root), { now: () => new Date("2027-03-10T11:00:00Z") });
     const run = AgentRunsResultSchema.parse(await service.read({ repo_id: "fixture", run_id: runId })).run;
     expect(run?.control_plane).toEqual({ ...facts, activity: "process_exited" });
+    expect(run?.operation_id).toBe(metadata.operationId);
     expect(JSON.stringify(run)).not.toContain("private-");
   });
+
+  test.each(["/private/operation", "sk-" + "x".repeat(25), "a".repeat(129)])(
+    "omits an unsafe main operation identifier", async operation_id => {
+      const { root } = await createRepoFixture();
+      await writeQueuedV3Run(root, runId, { runner: "codex_app_server" });
+      const input = { repo_id: "fixture", run_id: runId };
+      await new ControlPlaneStateStore(root).create({
+        ...input, provider: "codex_app_server", operation_id, project_id: metadata.projectId, last_external_status: "running"
+      });
+      const result = await new AgentRunsService(root, new PathSandbox(root)).read(input);
+      expect(result.run?.operation_id).toBeUndefined();
+      expect(result.warnings).toContain("AGENT_RUN_OPERATION_ID_OMITTED");
+      expect(JSON.stringify(result)).not.toContain(operation_id);
+    }
+  );
 
   test.each(["waiting_for_model", "executing_tool", "generating", "background", "settling"])(
     "distinguishes fresh %s observations from expired activity without a new poll", (stage) => {

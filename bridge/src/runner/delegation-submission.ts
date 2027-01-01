@@ -62,7 +62,7 @@ const WORKER_PROBE_MS = 1_000;
 const WORKER_POLL_MS = 250;
 const SUBMIT_BUSY_RETRY_DELAY_MS = 150;
 
-type SubmitRejectionCode = "CODEX_PROJECT_NOT_FOUND" | "INVALID_ARGUMENT" | "CODEX_WORKER_UNAVAILABLE"
+type SubmitRejectionCode = "CODEX_PROJECT_NOT_FOUND" | "INVALID_ARGUMENT" | "CODEX_WORKER_UNAVAILABLE" | "CODEX_PERMISSION_DENIED"
   | "CODEX_STATE_BUSY" | "RUNNER_SUBMIT_NOT_DISPATCHED";
 type SubmissionRejectionCode = SubmitRejectionCode
   | "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
@@ -144,6 +144,7 @@ function conclusiveSubmitRejection(
     return { code, detail: submission_state };
   }
   if (code === "CODEX_WORKER_UNAVAILABLE" && category === "worker_admission") return { code, detail: error.diagnostics.worker_reason };
+  if (code === "CODEX_PERMISSION_DENIED" && category === "permission_denied") return { code, detail: error.diagnostics.field };
   if (code === "CODEX_PROJECT_NOT_FOUND" || (runner === "pi_rpc" && code === "INVALID_ARGUMENT")) {
     return { code, detail: runner === "pi_rpc" ? error.diagnostics.upstream_message : undefined };
   }
@@ -530,13 +531,14 @@ async function convergeLocalSubmission(
 
   let nextStatus = status;
   if (status.status === "claimed") {
-    nextStatus = await store.writeStatus(buildObservedLifecycleStatus(status, "running", new Date().toISOString()));
+    nextStatus = await store.writeStatus(buildObservedLifecycleStatus(status, "running", consumer.now().toISOString()));
   }
   if (nextStatus.status === "running") {
     await store.appendEventIfAbsent({
       repo_id: selected.repoId,
       run_id: selected.runId,
-      event_type: "started"
+      event_type: "started",
+      timestamp: nextStatus.updated_at
     });
   }
   return buildSubmittedObservation(selected, nextStatus, operation);

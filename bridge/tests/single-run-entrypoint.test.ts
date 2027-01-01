@@ -146,6 +146,7 @@ describe("single-run entrypoint", () => {
         ok: true,
         mode: "detail",
         run: {
+          operation_id: "operation-1",
           effective_status: "completed",
           manifest_version: 3,
           result_presence: { result_json: false, reviewable: true },
@@ -179,7 +180,7 @@ describe("single-run entrypoint", () => {
     expect(await readOptional(join(fixture.root, ".chatgpt", "validation", "latest.json"))).toBeUndefined();
     const publicResponses = JSON.stringify({ agentRuns: agentRunsResult, review: reviewResult });
     expect(publicResponses).not.toContain(fixture.root);
-    expect(publicResponses).not.toMatch(/operation-|thread-|turn-|workflow-/);
+    expect(publicResponses.replace('"operation_id":"operation-1"', "")).not.toMatch(/operation-|thread-|turn-|workflow-/);
     expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
       "codex_health_summary",
       "codex_preflight_project_run",

@@ -519,6 +519,25 @@ describe("AgentRunsService", () => {
     expect(detail.warnings).toContain("AGENT_RUN_INTERACTION_INVALID");
   });
 
+  test("does not attribute another provider's runtime, cap or pending prompt to the run", async () => {
+    const { root } = await createRepoFixture();
+    const turn = { repo_id: "fixture", run_id: RUN_B, turn_index: 1 };
+    await writeRun(root, RUN_B, { mode: "queued", requested_runner: "codex_sdk", max_runtime_ms: 30_000 });
+    await writeStatus(root, RUN_B, "fixture", "awaiting_input");
+    const store = new AgentRunnerInteractionStore(root);
+    await store.writeSession({
+      ...turn, provider: "pi_rpc", thread_id: "foreign", last_consumed_reply_turn_index: null,
+      active_runtime_ms: 5_000, max_runtime_ms: 10_000, created_at: "2026-07-13T10:00:00.000Z"
+    });
+    await store.writeQuestion({ ...turn, questions: [{ question_id: "q-1", prompt: "Foreign prompt?" }] });
+    const detail = await service(root).read({ repo_id: "fixture", run_id: RUN_B });
+    expect(detail.run?.runtime).toMatchObject({ active_runtime_ms: 0, effective_max_runtime_ms: 30_000 });
+    expect(detail.run?.interaction).toBeUndefined();
+    expect(detail.next_tool_payloads.repo_write_agent_reply).toBeUndefined();
+    expect(detail.warnings).toEqual(expect.arrayContaining(["AGENT_RUN_RUNTIME_INVALID", "AGENT_RUN_INTERACTION_INVALID"]));
+    expect(JSON.stringify(detail)).not.toContain("Foreign prompt?");
+  });
+
   test("never trusts mismatched status or event identities", async () => {
     const fixture = await createRepoFixture();
     await writeRun(fixture.root, RUN_B, { mode: "queued", requested_runner: "codex_sdk" });

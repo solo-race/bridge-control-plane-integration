@@ -11,6 +11,7 @@ import { RepoInputSchema } from "./repo.contract.js";
 import { ControlPlaneOperationStatusValueSchema } from "../runner/control-plane-contracts.js";
 import { CancelIntentReasonSchema, CancelIntentStateSchema } from "../delegation/cancel-intent-store.js";
 import { AgentRunFailureSchema } from "../delegation/failure-store.js";
+import { hasSecretValue } from "../policies/secret-patterns.js";
 
 export const AgentRunEffectiveStatusSchema = z.enum([
   "manual",
@@ -111,8 +112,13 @@ const AgentRunnerSupervisorPublicStateSchema = z.object({
   warnings: z.array(z.string().max(500))
 }).strict();
 
+export const AgentRunOperationIdSchema = z.string().max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/)
+  .refine(value => !hasSecretValue(value));
+
 export const AgentRunSummarySchema = z.object({
   run_id: AgentRunnerRunIdSchema,
+  operation_id: AgentRunOperationIdSchema.optional()
+    .describe("Bound main Plane operation for repo_agent_operation and service log filters."),
   revision: z.number().int().nonnegative().optional(),
   title: z.string().max(160).optional(),
   thread_name: z.string().min(1).max(200).optional()

@@ -63,17 +63,23 @@ describe("DelegationConsumer answer consumption", () => {
     const now = () => new Date(clock);
     const consumer = await prepareWaiting(fixture, runId, now);
     const checkpoint = (await new DelegationInteractionStore(fixture.root).readSession("fixture", runId))!;
+    expect(checkpoint.created_at).toBe(now().toISOString());
+    expect((await readStatus(fixture.root, runId)).updated_at).toBe(now().toISOString());
     const runtime = new AgentRunRuntimeReader(fixture.root, { now });
     clock += 2 * 60 * 60_000;
     await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
     const resumed = await consumer.consumePendingReply(input);
     expect(resumed.status.status).toBe("running");
+    expect(resumed.status.updated_at).toBe(now().toISOString());
+    expect((await readEvents(fixture.root, runId)).slice(-2).map((event) => event.timestamp))
+      .toEqual([now().toISOString(), now().toISOString()]);
     clock += 7_000;
     expect((await runtime.read(resumed.run, resumed.status, [])).active_runtime_ms)
       .toBe(checkpoint.active_runtime_ms + 7_000);
     await setScenario(fixture, "operation-status-failed");
     const terminal = await consumer.pollSubmitted(input);
     expect(terminal.status.status).toBe("failed");
+    expect(terminal.status.completed_at).toBe(now().toISOString());
     clock += 24 * 60 * 60_000;
     expect((await runtime.read(terminal.run, terminal.status, [])).active_runtime_ms)
       .toBe(checkpoint.active_runtime_ms + 7_000);

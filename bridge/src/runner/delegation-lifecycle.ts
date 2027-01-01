@@ -146,7 +146,7 @@ export async function applyLifecycleStatus(
     throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "Runner status changed during terminal observation.");
   }
   const publish = async (outcome: TerminalTransition, summary?: string) => {
-    const lifecycle = buildObservedLifecycleStatus(subject.status, outcome, new Date().toISOString());
+    const lifecycle = buildObservedLifecycleStatus(subject.status, outcome, consumer.now().toISOString());
     const status = await store.writeStatus(evidence === undefined ? lifecycle : {
       ...lifecycle,
       ...evidence.fields,
@@ -187,7 +187,8 @@ export async function mapAwaitingInputToRunning(
   if (phase === "recovery_pending" || (executionObservation !== undefined && snapshot.executionObservation?.state !== "current")) {
     return observed;
   }
-  const timestamp = new Date().toISOString();
+  const resumedAt = consumer.now();
+  const timestamp = resumedAt.toISOString();
   await consumer.refreshOwnedLease(observed);
   // The interval this run spent parked is never charged: moving the attempt's
   // anchor to the resume boundary keeps it out of the next accrual while
@@ -196,7 +197,7 @@ export async function mapAwaitingInputToRunning(
     consumer.attemptsFor(observed.root),
     observed.repoId,
     observed.runId,
-    { now: consumer.now() }
+    { now: resumedAt }
   );
   const store = new DelegationRunStore(observed.root);
   const status = await store.writeStatus(

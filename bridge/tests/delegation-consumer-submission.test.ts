@@ -22,6 +22,8 @@ import { CodexControlPlaneAdapter } from "../src/runner/codex-control-plane-adap
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { ConsumerSession } from "../src/runner/delegation-session.js";
 import { RepoReaderError } from "../src/runtime/errors.js";
+import { AgentRunsService } from "../src/services/agent-runs-service.js";
+import { PathSandbox } from "../src/services/path-sandbox.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
@@ -36,6 +38,43 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer submitClaimed", () => {
+  test.each([false, true])("does not retry a denied permission or settle a prior uncertain submit (replay=%s)", async replay => {
+    const fixture = await createFixture("submit-denied");
+    const input = { repoId: "fixture", runId: "2026-08-28T130100Z-denied" };
+    const request = { sandbox: "danger-full-access", approval_policy: "never" } as const;
+    await writeQueuedV3Run(fixture.root, input.runId, request);
+    const consumer = createConsumer(fixture);
+    await consumer.claim(input);
+    if (replay) {
+      await new ControlPlaneStateStore(fixture.root).create({
+        repo_id: input.repoId, run_id: input.runId, provider: "codex_app_server", project_id: "canonical-project"
+      });
+      await expect(consumer.reconcileSubmission(input)).rejects.toMatchObject({
+        code: "RUNNER_CONTROL_PLANE_INVALID_REQUEST", retryable: false,
+        diagnostics: { category: "permission_denied", upstream_code: "CODEX_PERMISSION_DENIED", field: "sandbox" }
+      });
+      expect(await readStatus(fixture.root, input.runId)).toMatchObject({ status: "claimed", completed_at: null });
+    } else {
+      await expect(consumer.submitClaimed(input)).resolves.toMatchObject({
+        submissionStopReason: "terminal", status: { status: "failed" }
+      });
+      expect((await readEvents(fixture.root, input.runId)).at(-1)?.summary).toBe("CODEX_PERMISSION_DENIED: sandbox");
+    }
+    const summary = (await new AgentRunsService(fixture.root, new PathSandbox(fixture.root))
+      .read({ repo_id: input.repoId, run_id: input.runId })).run;
+    expect(summary).toMatchObject({
+      runner: request,
+      last_failure: { tool: "codex_submit_task", category: "permission_denied", upstream_code: "CODEX_PERMISSION_DENIED", retry_count: 0 }
+    });
+    expect(summary).not.toHaveProperty("operation_id");
+    expect(summary?.control_plane?.runtimePolicy).toBeUndefined();
+    expect(JSON.stringify(summary)).not.toContain("/private/config");
+    const submits = (await readCalls(fixture.callLogPath)).filter(call => call.name === "codex_submit_task");
+    expect(submits).toHaveLength(1);
+    expect(submits[0]!.args).toMatchObject({ ...request, worker_admission: replay ? "existing_only" : "require_compatible" });
+    expect(await readOptional(fixture.idempotencyStatePath)).toBeUndefined();
+  });
+
   test.each(["no_live_worker", "stale_heartbeat", "config_fingerprint_mismatch", "worker_unavailable"])(
     "rejects %s before creating a submit target, without spending a research attempt", async (reason) => {
       const fixture = await createFixture("worker-deny-" + reason);

@@ -133,11 +133,11 @@ test.each([
   });
   const status = await agentRunsHandler(toolTarget, { registry: f.registry });
   expect(status.structuredContent).toMatchObject({
-    run: { control_plane_status: "completed", status: {
+    run: { operation_id: "operation-1", control_plane_status: "completed", status: {
       runner: "pi_rpc", status: "completed", result_found: false, changed_paths: changed
     } }
   });
-  expect(JSON.stringify(status.structuredContent)).not.toMatch(/operation-1|worker-project-key/);
+  expect(JSON.stringify(status.structuredContent).replace('"operation_id":"operation-1"', "")).not.toMatch(/operation-1|worker-project-key/);
   const review = await codexReviewHandler(toolTarget, { registry: f.registry });
   expect(review.structuredContent).toMatchObject({
     status: "completed", changed_paths: changed, execution: { outcome: "completed", trusted_terminal: true }

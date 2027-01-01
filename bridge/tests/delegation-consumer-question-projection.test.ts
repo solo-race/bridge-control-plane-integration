@@ -375,7 +375,8 @@ describe("DelegationConsumer question projection", () => {
       turn_index: 1,
       questions: [{ question_id: "q-1", prompt: "Proceed?", options: ["yes", "no"] }]
     });
-    expect(JSON.stringify(result)).not.toContain("operation-1");
+    expect(result.run?.operation_id).toBe("operation-1");
+    expect(JSON.stringify(result).replace('"operation_id":"operation-1"', "")).not.toContain("operation-1");
     expect(JSON.stringify(result)).not.toContain("thread-1");
     expect(JSON.stringify(result)).not.toContain("turn-1");
     expect(JSON.stringify(result)).not.toContain("upstream");

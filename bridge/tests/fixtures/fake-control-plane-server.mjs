@@ -274,6 +274,12 @@ server.setRequestHandler(CallToolRequestSchema, (request, { requestId }) => {
       if (scenario === "observation-late-trusted" || scenario === "observation-late-untrusted") {
         return toolSuccess({
           ...operationWithStatus(operation, "failed"),
+          createdAt: "2026-12-20T10:00:01Z", startedAt: "2026-12-20T10:06:00Z", completedAt: "2026-12-20T12:01:00Z",
+          threadId: "thread-1", turnId: "turn-1",
+          turnStatus: {
+            threadId: "thread-1", turnId: "turn-1", startedAt: "2026-12-20T10:07:00Z",
+            completedAt: "2026-12-20T12:00:00.000000+00:00", lastError: "private upstream detail"
+          },
           reconciliationState: {
             trustedTerminal: scenario === "observation-late-trusted", terminalEventAt: "2026-12-20T12:00:00.000000+00:00"
           }
@@ -440,6 +446,10 @@ function submit(args) {
   const expectedMessage = `Read and execute .chatgpt/codex-runs/${identityMatch[2]}/PROMPT.md. Stay within the assigned permissions and exclusions.`;
   if (args.message !== expectedMessage) {
     return toolError("INVALID_ARGUMENT", "Submit message did not reference only the authoritative prompt artifact.");
+  }
+  if (scenario === "submit-denied") {
+    return toolError("CODEX_PERMISSION_DENIED", "Untrusted path /private/config.", true,
+      { field: "sandbox", allowed: ["read-only"] });
   }
   if (scenario === "submit-db-locked" || scenario === "submit-db-unknown"
     || (scenario.startsWith("submit-db-unlocked") && countCalls("codex_submit_task") === 1)) {

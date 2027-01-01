@@ -56,8 +56,9 @@ export function publicAgentRunObservation(status: Status, snapshot: Snapshot, no
   if (exited) result.activity = "process_exited";
   else if (settled) result.activity = "settled";
   else if (failed) result.activity = "communication_failed";
-  else if (observed?.state === "not_started") result.activity = "not_started";
-  else if (current) {
+  else if (observed?.state === "not_started" || (!observed && status === "queued" && snapshot.queueState?.queueStatus === "queued")) {
+    result.activity = "not_started";
+  } else if (current) {
     const stage = status === "waiting_for_approval" || status === "waiting_for_user_input" ? status : observed.stage;
     switch (stage) {
       case "waiting_for_model":

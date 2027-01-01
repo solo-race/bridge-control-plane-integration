@@ -39,7 +39,7 @@ export class DelegationConsumer {
       // claim: rejection must leave every lifecycle artifact byte-identical.
       if (!acquiredLease) await this.session.refreshOwnedLease(current);
 
-      const timestamp = new Date().toISOString();
+      const timestamp = this.session.now().toISOString();
       const store = new DelegationRunStore(current.root);
       const status = await store.writeStatus(buildClaimedStatus(current, timestamp));
       await store.appendEvent({

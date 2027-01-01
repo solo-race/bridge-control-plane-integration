@@ -360,6 +360,13 @@ function upstreamCallError(tool: ControlPlaneToolName, payload: Record<string, u
   }
   const upstreamCode = parsed.data.error.code;
   const details = parsed.data.error.details;
+  if (upstreamCode === "CODEX_PERMISSION_DENIED") {
+    const field = isRecord(details) && (details.field === "sandbox" || details.field === "approval_policy")
+      ? details.field : undefined;
+    return new RepoReaderError("RUNNER_CONTROL_PLANE_INVALID_REQUEST", "Local Codex policy denied the requested permissions.", {
+      diagnostics: { category: "permission_denied", tool, upstream_code: upstreamCode, ...(field ? { field } : {}) }
+    });
+  }
   const busy = upstreamCode === "CODEX_STATE_BUSY" && sqliteBusyDiagnostics(details);
   if (busy) {
     return new RepoReaderError("RUNNER_CONTROL_PLANE_CALL_FAILED", "Codex control-plane state DB is busy.", {
