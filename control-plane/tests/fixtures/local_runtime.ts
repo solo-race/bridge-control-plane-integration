@@ -48,7 +48,8 @@ async function codex(workspace: string) {
       assert.equal(params.threadId, ids.threadId);
       const prompt = params.input[0].text;
       if (prompt === "stall before acceptance") continue;
-      if (ask && prompt.includes("/" + ask + "/PROMPT.md")) {
+      const scopedCommit = ask && prompt.includes("/" + ask + "/PROMPT.md");
+      if (scopedCommit) {
         assert.deepEqual(sandbox, { type: "dangerFullAccess" });
         assert.deepEqual(params.sandboxPolicy, sandbox);
         assert.equal(params.approvalPolicy, "never");
@@ -57,8 +58,8 @@ async function codex(workspace: string) {
         assert.match(task, /Git writes: only ordinary commits/);
       }
       reply({ turn: { id: ids.turnId } });
-      if (prompt === "ask" || (ask && prompt.includes("/" + ask + "/PROMPT.md"))) {
-        emit({ id: "question", method: "item/tool/requestUserInput",
+      if (prompt === "ask" || scopedCommit) {
+        emit({ id: scopedCommit ? "commit-question" : "question", method: "item/tool/requestUserInput",
           params: { ...ids, questions: [{ id: "q", question: "Which file?" }] } });
       } else if (prompt === "approve" || (cancel && prompt.includes("/" + cancel + "/PROMPT.md"))) {
         emit({ id: "approval", method: "item/commandExecution/requestApproval", params: ids });
@@ -78,8 +79,8 @@ async function codex(workspace: string) {
       assert.equal(params.turnId, ids.turnId);
       emit({ method: "turn/completed", params: { ...ids, turn: { id: ids.turnId, status: "interrupted" } } });
       reply();
-    } else if (id === "question") {
-      if (ask) {
+    } else if (id === "question" || id === "commit-question") {
+      if (id === "commit-question") {
         assert.deepEqual(result.answers, { q: { answers: ["README.md"] } });
         // This fixture stands in for the agent, not for Git or the Runner.
         const readme = join(workspace, "README.md");
