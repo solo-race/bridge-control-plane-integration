@@ -51,12 +51,37 @@ const STOPPED = "Codex app-server was stopped by MCP server.";
 // task or the model's explanation. This is not a shell or OS sandbox.
 function requests_worktree_change(params: Payload) {
   const actions = Array.isArray(params.commandActions) ? params.commandActions : [];
-  return [params.command, ...actions.map(action => action?.command)].some(command => {
-    if (typeof command !== "string") return false;
-    const words = command.replace(/["']/g, "");
-    return /\bgit(?:\.exe)?\s+(?:-|worktree\b)/i.test(words)
-      && /\sworktree\s+(?:add|move|remove|lock|unlock|prune|repair)\b/i.test(words);
-  });
+  return [params.command, ...actions.map(action => action?.command)].some(worktree_command);
+}
+
+function worktree_command(command: unknown): boolean {
+  if (typeof command !== "string") return false;
+  // Unwrap the shell's command argument, not arbitrary arguments such as
+  // a commit message or a search pattern. Keep quoted arguments together.
+  const tokens = /"[^"]*"|'[^']*'|[^\s"';&|()]+|[;&|()\n]/g;
+  let words = command.match(tokens) ?? [];
+  if (/(?:^|[\\/])(?:(?:ba|z)?sh|pwsh|powershell|cmd)(?:\.exe)?["']?$/i.test(words[0] ?? "")) {
+    const flag = words.findIndex(word => /^(?:-l?c|-command|\/c)$/i.test(word));
+    if (flag !== -1) {
+      const body = words.slice(flag + 1).join(" ").replace(/^(['"])([\s\S]*)\1$/, "$2");
+      words = body.match(tokens) ?? [];
+    }
+  }
+  let start = true;
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i].replace(/^["']|["']$/g, "");
+    if (/^[;&|()\n]$/.test(words[i])) { start = true; continue; }
+    if (!start || /^(?:env|command|exec|[A-Za-z_]\w*=.*)$/.test(word)) continue;
+    start = false;
+    if (!/(?:^|[\\/])git(?:\.exe)?$/i.test(word)) continue;
+    let j = i + 1;
+    while (words[j]?.startsWith("-")) {
+      j += /^(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env)$/.test(words[j]) ? 2 : 1;
+    }
+    if (/^["']?worktree["']?$/i.test(words[j])
+        && /^["']?(?:add|move|remove|lock|unlock|prune|repair)["']?$/i.test(words[j + 1])) return true;
+  }
+  return false;
 }
 
 const RECEIPT_HIGH_WATER = 32;

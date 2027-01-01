@@ -837,6 +837,9 @@ it("does not bind an old receipt from another request on the same connection", a
 
 it.each([
   [{ command: "git worktree add -b feature ../new" }, "decline"],
+  [{ command: "git status && git -c advice.detachedHead=false worktree add ../new" }, "decline"],
+  [{ command: 'pwsh -NoProfile -Command "git worktree prune"' }, "decline"],
+  [{ command: "cmd.exe /d /c git.exe worktree add feature" }, "decline"],
   [{ command: '/bin/sh -lc \'git -C "repo path" worktree add ../other\'' }, "decline"],
   [{ command: '& "C:\\Program Files\\Git\\bin\\git.exe" worktree remove other', availableDecisions: ["accept", "cancel"] }, "cancel"],
   [{ commandActions: [{ type: "unknown", command: "git worktree move old new" }] }, "decline"],
@@ -852,6 +855,10 @@ it.each([
 it.each([
   [true, "git switch -c feature/worktree"],
   [true, "git commit -m 'Test git worktree support'"],
+  [true, "git commit -m 'Document git worktree add'"],
+  [true, "rg 'git worktree add' docs"],
+  [true, "git -C . worktree list --porcelain"],
+  [true, `/bin/sh -lc 'git commit -m "Document git worktree add"'`],
   [true, "git add -- src/worktree.ts"],
   [false, "git worktree add ../other"],
 ] as const)("leaves unrelated approvals pending (Bridge=%s, %s)", async (bridge, command) => {
