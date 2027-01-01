@@ -1,3 +1,4 @@
+import { BUILD } from "./build.js";
 import { createHash, randomUUID } from "node:crypto";
 import { invalid_argument } from "./errors.js";
 
@@ -5,7 +6,7 @@ import { invalid_argument } from "./errors.js";
 // fields before using them; keep domain objects (config, clients, etc.) typed.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type Payload = Record<string, any>;
-export const VERSION = "0.2.1";
+export const VERSION = BUILD.version;
 
 export function isObject(value: unknown): value is Payload {
   return value !== null && typeof value === "object" && !Array.isArray(value);

@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { planeStatus } from "../runner/build-status.js";
+import { BUILD } from "../runtime/build.js";
 
 import { readFile, realpath, stat } from "node:fs/promises";
 import { createInterface } from "node:readline/promises";
@@ -70,6 +72,7 @@ const usage = [
   "  gpt-repo runner start [--control-plane <absolute-path>]",
   "  gpt-repo runner run --repo <repo_id> --run <run_id> [--call-timeout-ms <ms>]",
   "  gpt-repo runner cancel --repo <repo_id> --run <run_id> [--clear-admission-block]",
+  "  gpt-repo plane status [--config <path>] | --version",
   "  gpt-repo plane worker [--observe] [--interval-seconds <seconds>]",
   "  gpt-repo plane service install <env-file> | start | stop | status | logs | enable | disable",
   "  gpt-repo plane admin init|doctor|print-config [--config <path>]   (requires an enabled runner)",
@@ -85,6 +88,10 @@ const usage = [
 
 export async function runConnectGptCli(argv: string[], io: CliIo = defaultIo()): Promise<number> {
   try {
+    if (argv.length === 1 && argv[0] === "--version") {
+      io.stdout(JSON.stringify(BUILD));
+      return 0;
+    }
     if ((argv.length === 1 && ["help", "--help", "-h"].includes(argv[0]))
       || (argv.length === 2 && ["mcp", "runner", "delegate", "tools", "plane"].includes(argv[0])
         && ["--help", "-h"].includes(argv[1]))) {
@@ -101,6 +108,11 @@ export async function runConnectGptCli(argv: string[], io: CliIo = defaultIo()):
       cwd: io.cwd,
       defaultPath: join(io.installationRoot ?? io.cwd, "config.local.json")
     });
+    if (args[0] === "plane" && args[1] === "status") {
+      if (args.length !== 2) throw new CliError("Usage: gpt-repo plane status [--config <path>]");
+      io.stdout(JSON.stringify(await planeStatus(configPath, io.env)));
+      return 0;
+    }
     const action = configuredAction(args, configPath, io.env);
     if (action) return await runAction(action, io.cwd);
 

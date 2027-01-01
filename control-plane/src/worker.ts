@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { BUILD, print_version } from "./build.js";
 import { accessSync, constants, statSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, parse, sep } from "node:path";
@@ -96,7 +97,7 @@ export class CentralWorker {
     const { config, pi_runner } = this.service;
     // Report what this worker can launch without starting either runtime.
     // null distinguishes a disabled Pi backend from a broken launcher.
-    return { codex_app_server: executable(config.codex_binary_path), pi_rpc: pi_runner && executable(pi_runner.executable) };
+    return { build: BUILD, codex_app_server: executable(config.codex_binary_path), pi_rpc: pi_runner && executable(pi_runner.executable) };
   }
 
   heartbeat({ status, role, last_error }: { status: string; role: string; last_error: string | null }): void {
@@ -617,7 +618,7 @@ async function async_main(argv = process.argv.slice(2)): Promise<number> {
   }
 }
 
-if (import.meta.main) {
+if (import.meta.main && !print_version()) {
   try { process.exitCode = await async_main(); }
   catch (error) {
     worker_event("failed", {}, error);

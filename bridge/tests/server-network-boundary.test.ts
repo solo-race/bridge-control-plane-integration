@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, onTestFinished, test } from "vitest";
-import packageJson from "../package.json" with { type: "json" };
+import { BUILD } from "../src/runtime/build.js";
 import { MAX_CHUNK_BYTES } from "../src/contracts/file-transfer.contract.js";
 import { resolveServerHost } from "../src/runtime/network-boundary.js";
 import { PNG_FIXTURE } from "./fixtures/bitmap-previews.js";
@@ -126,7 +126,7 @@ describe("server network boundary", { timeout: 25_000 }, () => {
         supportedVersions: [MODERN_PROTOCOL_VERSION],
         capabilities: { tools: expect.any(Object) },
         instructions: expect.any(String),
-        _meta: { "io.modelcontextprotocol/serverInfo": { name: "gpt-repo-mcp", version: packageJson.version } }
+        _meta: { "io.modelcontextprotocol/serverInfo": { name: "gpt-repo-mcp", version: BUILD.version } }
       }
     });
 

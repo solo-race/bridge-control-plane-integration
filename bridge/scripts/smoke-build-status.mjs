@@ -1,0 +1,104 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import process from "node:process";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath, URL } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+const source = fileURLToPath(new URL("../../", import.meta.url));
+const home = await mkdtemp(join(tmpdir(), "build fixture "));
+const config = join(home, "config.json");
+const cli = join(home, "bridge/dist/cli/connect-gpt.js");
+const plane = join(home, "control-plane/dist/server.js");
+const env = {
+  HOME: home, USERPROFILE: home, TMPDIR: home, TEMP: home, TMP: home,
+  PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT,
+  CODEX_WORKSPACE_BRIDGE_CONFIG: config, GPT_REPO_CONFIG: config,
+  CODEX_MCP_STATE_DB: join(home, "operations.sqlite3"),
+  CODEX_CONTROL_PLANE_MCP_LOG: join(home, "plane.log"), PORT: "0"
+};
+const children = [];
+function start(file, ...args) {
+  const child = spawn(process.execPath, [file, ...args], { env, cwd: home, stdio: ["ignore", "ignore", "pipe"] });
+  child.stderr.on("data", chunk => {
+    const port = chunk.toString().match(/listening on http:\/\/127\.0\.0\.1:(\d+)/)?.[1];
+    if (port) env.PORT = port;
+  });
+  children.push(child);
+}
+function invoke(file, ...args) {
+  return JSON.parse(execFileSync(process.execPath, [file, ...args], { cwd: home, env, encoding: "utf8", timeout: 20000 }));
+}
+try {
+  await symlink(join(source, "node_modules"), join(home, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+  // No config, no usable DB and no Git metadata for version queries.
+  await mkdir(env.CODEX_MCP_STATE_DB);
+  for (const module of ["bridge", "control-plane"]) {
+    const directory = join(home, module);
+    await cp(join(source, module, "dist"), join(directory, "dist"), { recursive: true });
+    const pkg = JSON.parse(await readFile(join(source, module, "package.json"), "utf8"));
+    await writeFile(join(directory, "package.json"), JSON.stringify(pkg));
+    const metadata = join(directory, "dist/build.json");
+    const build = JSON.parse(await readFile(metadata, "utf8"));
+    for (const bin of new Set(Object.values(pkg.bin))) {
+      assert.deepEqual(invoke(join(directory, bin), "--version"), build);
+    }
+  }
+  await rm(env.CODEX_MCP_STATE_DB, { recursive: true });
+  const root = join(home, "repo");
+  await mkdir(root);
+  await writeFile(config, JSON.stringify({
+    repos: [{ repo_id: "test", display_name: "test", root, allow_non_git: true, writes: { enabled: true, allowed_globs: ["**"] } }],
+    delegation_runner: { enabled: true, repos: ["test"], scan_interval_ms: 1000, control_plane: { executable: plane } }
+  }));
+  start(join(home, "bridge/dist/server.js"));
+  start(join(home, "bridge/dist/runner/main.js"), "--config", config);
+  start(join(home, "control-plane/dist/worker.js"));
+  const roles = ["bridge", "runner", "worker"];
+  let status;
+  for (let n = 0; n < 20; ++n) {
+    await delay(250);
+    for (const child of children) assert.equal(child.exitCode, null, "fixture process exited");
+    if (env.PORT === "0") continue;
+    status = invoke(cli, "plane", "status");
+    if (roles.every(role => status[role].state === "current")) break;
+  }
+  for (const role of roles) assert.equal(status?.[role].state, "current", JSON.stringify(status));
+  // Re-run the actual build metadata stage in a source archive without Git,
+  // while the three original processes keep publishing their startup builds.
+  const generator = join(home, "scripts/build-info.mjs");
+  await cp(join(source, "scripts/build-info.mjs"), generator);
+  for (const module of ["bridge", "control-plane"]) {
+    execFileSync(process.execPath, [generator], { cwd: join(home, module), env });
+  }
+  const stale = invoke(cli, "plane", "status");
+  const client = new Client({ name: "fixture", version: "1" });
+  try {
+    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${env.PORT}/mcp`)));
+    const response = await client.callTool({ name: "repo_agent_runs", arguments: { repo_id: "test", include_builds: true } });
+    assert.equal(response.isError === true, false);
+    assert.deepEqual(response.structuredContent.builds, stale);
+  } finally {
+    await client.close();
+  }
+  for (const role of roles) {
+    assert.deepEqual(stale[role].running, status[role].running);
+    assert.equal(stale[role].state, "restart_required");
+    assert.equal(stale[role].installed.release, null);
+    assert.equal(stale[role].installed.sha, null);
+  }
+  process.stdout.write("Verified offline versions, live heartbeats and old processes after replacement.\n");
+} finally {
+  await Promise.all(children.map(async child => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const closed = once(child, "close");
+    child.kill();
+    await closed;
+  }));
+  await rm(home, { recursive: true, force: true, maxRetries: 4 });
+}

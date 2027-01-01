@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { print_version } from "./build.js";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -132,7 +133,7 @@ function write_frame(output: Writable, response: Payload): Promise<void> {
   });
 }
 
-if (import.meta.main) {
+if (import.meta.main && !print_version()) {
   const { configure_logging } = await import("./logging_utils.js");
   const { ToolService } = await import("./tools.js");
   configure_logging(join(import.meta.dirname, ".."));

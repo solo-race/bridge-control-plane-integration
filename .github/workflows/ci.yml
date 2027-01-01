@@ -41,6 +41,7 @@ jobs:
         if: runner.os == 'Windows'
         run: pwsh -NoProfile -File bridge/tests/windows-mcp-process.test.ps1
       - run: corepack pnpm --dir control-plane run build
+      - run: node bridge/scripts/smoke-build-status.mjs
       - name: Check Bridge against the local control plane
         working-directory: bridge
         run: node --import tsx scripts/smoke-control-plane.mjs
@@ -115,7 +116,7 @@ jobs:
           }
           const input = '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n';
           const reply = execFileSync(pkg.bin[pkg.name], { input, encoding: 'utf8', timeout: 30000 });
-          assert.deepEqual(JSON.parse(reply).result.serverInfo, { name: pkg.name, version: pkg.version });
+          assert.deepEqual(JSON.parse(reply).result.serverInfo, { name: pkg.name, version: JSON.parse(readFileSync("dist/build.json", "utf8")).version });
           NODE
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'

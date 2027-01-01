@@ -356,7 +356,7 @@ function isStale(state: AgentRunnerSupervisorState, nowMs: number): boolean {
  * clean-stop proof a successor must not wait out, and a dead `publisher_pid` is
  * the crash proof.
  */
-function isOwnedProcessLive(state: AgentRunnerSupervisorState, nowMs: number): boolean {
+export function isOwnedProcessLive(state: AgentRunnerSupervisorState, nowMs: number): boolean {
   return !isStale(state, nowMs)
     && state.status !== "stopped"
     && isPublisherProcessAlive(state.publisher_pid);

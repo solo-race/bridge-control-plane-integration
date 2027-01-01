@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { print_version } from "./build.js";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
@@ -319,4 +320,4 @@ export function main(args = process.argv.slice(2)): number {
   return result.ok ? 0 : 1;
 }
 
-if (import.meta.main) process.exitCode = main();
+if (import.meta.main && !print_version()) process.exitCode = main();

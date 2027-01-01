@@ -1,3 +1,4 @@
+import { BuildReportSchema } from "../runtime/build.js";
 import { z } from "zod";
 import {
   AgentRunnerEventSchema,
@@ -34,6 +35,7 @@ export const AgentRunEffectiveStatusSchema = z.enum([
 const CursorSchema = z.string().min(1).max(2_048);
 
 export const AgentRunsInputSchema = RepoInputSchema.extend({
+  include_builds: z.boolean().optional().describe("Check Bridge, Runner and Worker builds via local heartbeat and configured MCP status."),
   run_id: AgentRunnerRunIdSchema.optional()
     .describe("Optional exact run id. Omit for a newest-first paginated list."),
   statuses: z.array(AgentRunEffectiveStatusSchema).min(1).max(AgentRunEffectiveStatusSchema.options.length).optional()
@@ -179,6 +181,7 @@ const CodexReviewToolPayloadSchema = z.object({
 }).strict();
 
 export const AgentRunsResultSchema = z.object({
+  builds: BuildReportSchema.optional(),
   ok: z.literal(true),
   repo_id: z.string(),
   mode: z.enum(["list", "detail"]),

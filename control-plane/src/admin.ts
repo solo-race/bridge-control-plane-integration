@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { print_version } from "./build.js";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -140,4 +141,4 @@ export function main(args = process.argv.slice(2)): number {
   return result.ok ? 0 : 1;
 }
 
-if (import.meta.main) process.exitCode = main();
+if (import.meta.main && !print_version()) process.exitCode = main();

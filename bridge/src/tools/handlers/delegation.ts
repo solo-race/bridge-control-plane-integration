@@ -1,3 +1,4 @@
+import { repoBuildStatus } from "../../runner/build-status.js";
 import { cancelCodexRun } from "../../runner/cancel-codex-run.js";
 import { readAgentOperation, steerCodexRun } from "../../runner/steer-codex-run.js";
 import { AgentReplyService } from "../../services/agent-reply-service.js";
@@ -39,6 +40,7 @@ export const writeCodexTaskHandler: ToolHandler = async (input, context) => safe
 export const agentRunsHandler: ToolHandler = async (input, context) => safeTool<AgentRunsInput>("repo_agent_runs", input, async (args) => {
   const repo = context.registry.get(args.repo_id);
   const result = await new AgentRunsService(repo.root, new PathSandbox(repo.root)).read(args);
+  if (args.include_builds) result.builds = await repoBuildStatus(context.registry, args.repo_id);
   audit({ tool: "repo_agent_runs", repo_id: args.repo_id, run_id: args.run_id, counts: { matched: result.matched_count, returned: result.returned_count }, truncated: result.truncated, warnings: result.warnings });
   return createSuccessEnvelope(result, result.mode === "detail" ? `Read agent run ${result.run?.run_id}.` : `Returned ${result.returned_count} agent runs.`, { warnings: result.warnings, truncated: result.truncated });
 });

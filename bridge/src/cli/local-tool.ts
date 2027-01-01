@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { isRecord } from "../runtime/is-record.js";
-import packageJson from "../../package.json" with { type: "json" };
+import { BUILD } from "../runtime/build.js";
 import { createRuntimeContext, resolveLocalConfigPath } from "../runtime/bootstrap.js";
 import { redactSensitiveText, createErrorEnvelope } from "../runtime/result-envelope.js";
 import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
@@ -45,7 +45,7 @@ export async function main(
 
   try {
     if (command === "--version" && argv.length === 1) {
-      stdout.write(`${packageJson.version}\n`);
+      stdout.write(`${JSON.stringify(BUILD)}\n`);
       return EXIT_SUCCESS;
     }
 
@@ -84,7 +84,7 @@ export async function main(
 export function buildCatalog(): LocalCatalog {
   return {
     protocol_version: LOCAL_PROTOCOL_VERSION,
-    package_version: packageJson.version,
+    package_version: BUILD.version,
     tools: toolRegistry.map((tool) => ({
       name: tool.name,
       title: tool.title,

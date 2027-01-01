@@ -1,3 +1,6 @@
+import { realpathSync } from "node:fs";
+import { sha256 } from "./runtime/sha256.js";
+import { BUILD } from "./runtime/build.js";
 import express, { type Request, type Response } from "express";
 import type { RuntimeContext } from "./runtime/context.js";
 import { createRuntimeContext, resolveServerConfigPath } from "./runtime/bootstrap.js";
@@ -11,6 +14,11 @@ import {
   type McpRequestErrorCategory,
   type RequestTelemetryContext
 } from "./runtime/telemetry.js";
+
+if (process.argv.length === 3 && process.argv[2] === "--version") {
+  console.log(JSON.stringify(BUILD));
+  process.exit(0);
+}
 
 const port = Number(process.env.PORT ?? 8787);
 const host = resolveServerHost(process.env);
@@ -43,8 +51,10 @@ app.use(express.json({ limit: MCP_REQUEST_BODY_LIMIT }));
 
 const mcpRoutePatterns = buildMcpRoutePatterns(publicPathToken);
 
-app.get("/health", (_req, res) => {
-  res.json({ ok: true, name: "gpt-repo-mcp" });
+const configId = configPath && sha256(realpathSync.native(configPath));
+app.get("/health", (req, res) => {
+  const expected = req.get("X-Bridge-Config");
+  res.json({ ok: true, name: "gpt-repo-mcp", build: BUILD, ...(expected ? { config_match: configId === expected } : {}) });
 });
 
 function createMcpRequestContext(req: Request): RequestTelemetryContext {

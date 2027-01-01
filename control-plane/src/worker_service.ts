@@ -1,3 +1,4 @@
+import { BUILD } from "./build.js";
 import { command_delivery, type CommandDelivery } from "./command_delivery.js";
 import {
   bounded_int, canonical_json, isObject, json_loads_dict, optional_string, parse_iso, required_string, stored_resource_keys, type Payload,
@@ -74,7 +75,7 @@ export class WorkerService {
     const recentCommands = args.include_recent_commands ? this.recent_commands(limit) : [];
     const admission = this.worker_admission(args.runner === undefined ? "codex_app_server" : args.runner);
     return {
-      ok: true, executionMode: this.ctx.config.execution_mode, workerOwner: this.ctx.worker_owner,
+      ok: true, serverBuild: BUILD, executionMode: this.ctx.config.execution_mode, workerOwner: this.ctx.worker_owner,
       configFingerprint: this.ctx.config_fingerprint, startupRecovery: this.ctx.startup_recovery, workers, recentCommands, admission,
       nextRecommendedAction: admission.ready ? "none" : "inspect_worker_health", recommendedPollAfterSeconds: 10, pollRecommended: !admission.ready,
     };
@@ -235,7 +236,7 @@ export function worker_row_to_tool(row: Payload): Payload {
   const stale = age === null || age < 0 || age >= 20_000;
   const runners = json_loads_dict(row.runners_json);
   return {
-    workerId: row.worker_id, role: row.role, status: row.status,
+    workerId: row.worker_id, role: row.role, status: row.status, build: runners.build ?? null,
     effectiveStatus: row.status !== "running" ? row.status : stale ? "stale" : local_process_exited(row) ? "exited" : "running",
     runners: typeof runners.codex_app_server === "boolean" ? {
       codex_app_server: runners.codex_app_server, pi_rpc: typeof runners.pi_rpc === "boolean" ? runners.pi_rpc : null,

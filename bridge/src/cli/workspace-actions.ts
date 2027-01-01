@@ -21,6 +21,9 @@ export function directPlaneAction([group, action, ...args]: string[], env: Envir
     }
     return { ...planeCommand(planeBinary("codex-control-plane-mcp-local", env), [action, ...args]), env: local };
   }
+  if (group === "plane" && action === "--version" && args.length === 0) {
+    return { ...planeCommand(planeBinary("codex-control-plane-mcp", env), [action]), env };
+  }
   if (group === "plane" && action === "hooks") {
     return { ...planeCommand(planeBinary("codex-control-plane-mcp-hooks", env), args), env };
   }

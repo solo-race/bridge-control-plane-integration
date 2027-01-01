@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { print_version } from "./build.js";
 // Local delegation uses the current Git worktree, never the remote registry.
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -424,4 +425,4 @@ async function main(argv = process.argv.slice(2)): Promise<number> {
   return output[0];
 }
 
-if (import.meta.main) process.exitCode = await main();
+if (import.meta.main && !print_version()) process.exitCode = await main();

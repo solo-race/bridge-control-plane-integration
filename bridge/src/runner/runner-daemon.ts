@@ -1,3 +1,4 @@
+import { BUILD } from "../runtime/build.js";
 import { serviceEvent } from "../runtime/telemetry.js";
 import { hostname } from "node:os";
 import type { RunnerStartupEnabled } from "./runner-config.js";
@@ -700,6 +701,7 @@ export class DelegationRunnerDaemon {
       // `blocked_run_ids` is deliberately omitted: the record keeps the block it
       // already carries, and this daemon adds ids only through the store's
       // atomic add, so no pass can re-block a run an operator cleared.
+      build: BUILD,
       publisher_id: this.publisherId,
       publisher_pid: process.pid
     };

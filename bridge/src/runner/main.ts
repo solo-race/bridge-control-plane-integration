@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { BUILD } from "../runtime/build.js";
 
 import { isDirectCliEntry } from "../cli/entrypoint.js";
 import { resolveConfigPath } from "../config/store.js";
@@ -31,6 +32,10 @@ export async function runRunnerMain(argv: string[], io: RunnerMainIo = {}): Prom
   const cwd = io.cwd ?? process.cwd();
   const env = io.env ?? process.env;
   const stdout = io.stdout ?? ((line: string) => process.stdout.write(`${line}\n`));
+  if (argv.length === 1 && argv[0] === "--version") {
+    stdout(JSON.stringify(BUILD));
+    return 0;
+  }
   const stderr = io.stderr ?? ((line: string) => process.stderr.write(`${line}\n`));
 
   try {

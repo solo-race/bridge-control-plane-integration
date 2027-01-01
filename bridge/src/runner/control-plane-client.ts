@@ -1,3 +1,4 @@
+import { BUILD } from "../runtime/build.js";
 import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -178,7 +179,7 @@ export class ControlPlaneClient {
           this.state = "exited";
         }
       };
-      const client = new Client({ name: "gpt-repo-mcp-control-plane-adapter", version: "1.0.0" });
+      const client = new Client({ name: "gpt-repo-mcp-control-plane-adapter", version: BUILD.version });
       // SDK exceptions for late responses can quote the entire original
       // frame. Report the symptom once per connection, never the payload.
       client.onerror = () => {

@@ -183,6 +183,9 @@ function checkRuntime() {
 }
 
 export function planeMain(args) {
+  if (args.length === 1 && args[0] === "--version") {
+    return run(process.execPath, [join(root, "dist/cli/connect-gpt.js"), "--version"]);
+  }
   if (process.platform !== "linux") throw new Error("plane uses Linux systemd user services.");
   if (args[0] === "check-runtime" && args.length === 1) return checkRuntime();
   if (args[0] === "install" && args.length === 2) return install(args[1]);
@@ -194,8 +197,11 @@ export function planeMain(args) {
     case "stop":
       requireSuccess(systemctl("stop", runnerUnit));
       return systemctl("stop", workerUnit);
-    case "status":
-      return systemctl("status", "--no-pager", ...units);
+    case "status": {
+      const status = run(process.execPath, [join(root, "dist/cli/connect-gpt.js"), "plane", "status"]);
+      const services = systemctl("status", "--no-pager", ...units);
+      return status || services;
+    }
     case "logs":
       return run("journalctl", ["--user", "-u", workerUnit, "-u", runnerUnit, "-n", "100", "--no-pager"]);
     case "enable":

@@ -1,3 +1,4 @@
+import { BuildSchema } from "../runtime/build.js";
 import { z } from "zod";
 import {
   ControlPlaneExecutionEvidenceSchema,
@@ -243,6 +244,7 @@ export const AgentRunnerSupervisorStateSchema = z.object({
    */
   blocked_run_ids: z.array(AgentRunnerRunIdSchema).max(MAX_BLOCKED_ADMISSION_RUNS).default([]),
   upstream_status: z.enum(["unknown", "healthy", "degraded"]).default("unknown"),
+  build: BuildSchema.optional(),
   publisher_id: BoundedSupervisorPublisherIdSchema.optional(),
   publisher_pid: BoundedSupervisorPublisherPidSchema.optional()
 }).strict();

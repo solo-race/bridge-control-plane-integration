@@ -1,5 +1,6 @@
 {
   "workspaces": {
+    ".": { "entry": ["scripts/build-info.mjs!"] },
     "bridge": {
       "entry": [
         "src/cli/{connect-gpt,local-tool,stdio-mcp,run-codex-task,run-codex-cancel}.ts!",
