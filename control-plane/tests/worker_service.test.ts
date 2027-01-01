@@ -96,6 +96,18 @@ it("does not admit on an observe, degraded, legacy or invalid worker, or a recen
   expect(await service.call("codex_get_worker_status", { runner: "unregistered" })).toMatchObject({ error: { code: "INVALID_ARGUMENT" } });
 });
 
+it("only reports builds from live workers bound to the same config", () => {
+  const { service, storage } = service_fixture({ execution_mode: "client" });
+  addWorker(storage, "different");
+  addWorker(storage, "stale", 130);
+  addWorker(storage, "observe", 0, "observe");
+  storage.run("UPDATE codex_workers SET config_fingerprint = ? WHERE worker_id != 'different'", [service.config_fingerprint]);
+  storage.run("UPDATE codex_workers SET runners_json = ?", [JSON.stringify({ build: BUILD })]);
+  expect(service.worker.codex_get_worker_status({}).liveWorkerBuilds).toEqual([]);
+  addWorker(storage, service.config_fingerprint);
+  expect(service.worker.codex_get_worker_status({}).liveWorkerBuilds).toEqual([null]);
+});
+
 it("checks the requested runner across the full worker set, not just the returned page", async () => {
   const { service, storage } = service_fixture({ execution_mode: "client", pi_binary_path: process.execPath });
   const status = (runner: string) => service.call("codex_get_worker_status", { runner, limit: 1 });

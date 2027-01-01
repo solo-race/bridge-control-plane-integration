@@ -23,10 +23,12 @@ const ComponentSchema = z.object({
   state: z.enum(["current", "restart_required", "mixed", "unknown"])
 }).strict();
 
+const ProbedComponentSchema = ComponentSchema.extend({ error: z.string().optional() });
+
 export const BuildReportSchema = z.object({
-  bridge: ComponentSchema,
+  bridge: ProbedComponentSchema,
   runner: ComponentSchema,
-  worker: ComponentSchema.extend({ error: z.string().optional() }),
+  worker: ProbedComponentSchema,
   mixed: z.boolean().nullable()
 }).strict();
 

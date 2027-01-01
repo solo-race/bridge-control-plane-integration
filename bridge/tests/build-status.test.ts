@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { planeStatus, repoBuildStatus } from "../src/runner/build-status.js";
 import { ControlPlaneClient } from "../src/runner/control-plane-client.js";
-import { buildReport } from "../src/runtime/build.js";
+import { buildReport, BuildReportSchema } from "../src/runtime/build.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 
 const build = { version: "1.0.0", release: "1.0.0", sha: "a".repeat(40), dirty: false, built_at: "2026-01-01T00:00:00Z" };
@@ -25,7 +25,7 @@ test("identity ignores property order; build time distinguishes artifacts, not r
   expect(buildReport(build, [{ ...later, dirty: true }]).mixed).toBe(true);
 });
 
-test("invalid worker response reports an error instead of assuming the returned page is complete", async () => {
+test("worker reports accept legacy pages without hiding malformed or incomplete results", async () => {
   const home = await mkdtemp(join(tmpdir(), "build-status-"));
   try {
     const config = join(home, "config.json");
@@ -37,12 +37,44 @@ test("invalid worker response reports an error instead of assuming the returned 
     }));
     const registry = await RootRegistry.fromFile(config);
     vi.spyOn(ControlPlaneClient.prototype, "connect").mockResolvedValue();
-    vi.spyOn(ControlPlaneClient.prototype, "call").mockResolvedValue({ serverBuild: build, workers: [] });
-    const { worker } = await repoBuildStatus(registry, "test");
-    expect(worker).toMatchObject({ state: "unknown", error: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID" });
+    const call = vi.spyOn(ControlPlaneClient.prototype, "call");
+    const worker = async () => BuildReportSchema.parse(await repoBuildStatus(registry, "test")).worker;
+    const current = { role: "worker", configFingerprint: "ours", effectiveStatus: "running", build };
+    const serverBuild = { ...build, built_at: "2026-02-01T00:00:00Z" };
+    const legacy = { serverBuild, configFingerprint: "ours", workers: [
+      current, { ...current, configFingerprint: "other", build: serverBuild },
+      { ...current, effectiveStatus: "stale", build: serverBuild }, { ...current, role: "observe", build: serverBuild }
+    ] };
+    call.mockResolvedValueOnce(legacy)
+      .mockResolvedValueOnce({ ...legacy, liveWorkerBuilds: [serverBuild] })
+      .mockResolvedValueOnce({ ...legacy, workers: Array(100).fill(current) })
+      .mockResolvedValueOnce({ ...legacy, liveWorkerBuilds: "invalid" })
+      .mockResolvedValueOnce({ serverBuild, workers: [] });
+    expect(await worker()).toEqual({ state: "restart_required", running: [build], installed: serverBuild });
+    expect(await worker()).toEqual({ state: "current", running: [serverBuild], installed: serverBuild });
+    expect(await worker()).toMatchObject({ state: "unknown", running: [build], error: "WORKER_PAGE_LIMIT" });
+    for (let i = 0; i < 2; i++) {
+      expect(await worker()).toMatchObject({ state: "unknown", error: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID" });
+    }
   } finally {
     await rm(home, { recursive: true, force: true });
   }
+});
+
+test("health reports DNS, transport and timeout errors as schema-valid status, but propagates programming errors", async () => {
+  const config = join(import.meta.dirname, "../config.example.toml");
+  const fetch = vi.spyOn(globalThis, "fetch");
+  const status = async () => BuildReportSchema.parse(await planeStatus(config, {}));
+  for (const code of ["ENOTFOUND", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"]) {
+    fetch.mockRejectedValueOnce(new TypeError("fetch failed", { cause: Object.assign(new Error(), { code }) }));
+    expect((await status()).bridge).toMatchObject({ state: "unknown", error: code });
+  }
+  const timeout = AbortSignal.abort(new DOMException("timeout", "TimeoutError"));
+  vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(timeout);
+  fetch.mockRejectedValueOnce(timeout.reason);
+  expect((await status()).bridge.error).toBe("HEALTH_TIMEOUT");
+  fetch.mockRejectedValueOnce(new TypeError("unexpected"));
+  await expect(status()).rejects.toThrow("unexpected");
 });
 
 test("health uses the service address and distinguishes unavailable, mismatched and malformed responses", async () => {

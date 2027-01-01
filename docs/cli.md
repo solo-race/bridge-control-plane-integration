@@ -239,6 +239,9 @@ as the service. The CLI does not source service environment files. Check
 shows systemd status. For remote checks request `include_builds: true` on
 `repo_agent_runs` for an authorized repo. This queries the configured private
 Plane MCP server, not a model. A newly started MCP server is not the worker.
+With older Plane servers, only matching live worker heartbeats on the first
+page are available. `worker.error: WORKER_PAGE_LIMIT` means the page was full:
+reported identities are real, but the list may be incomplete.
 
 Compare each component's `running` and `installed`: `current`, `restart_required`,
 `mixed` or `unknown`. Missing evidence (e.g. old heartbeats or stdio-only
