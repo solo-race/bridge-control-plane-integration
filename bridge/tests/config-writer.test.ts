@@ -40,6 +40,8 @@ test("edits membership and mode without losing comments, unrelated settings, BOM
   expect(await readConfigDocument(path)).toEqual(config);
   const result = await readFile(path, "utf8");
   expect(result.startsWith("\ufeff# 中文说明")).toBe(true);
+  expect(result).toContain('[[repos]] # registered\r\nmode = "ship"\r\n');
+  expect(result).toContain("display_name = '''multi\r\n[[repos]]\r\nline'''\r\n");
   expect(result).toContain("root = 'C:\\src\\#name' # path note");
   expect(result).toContain("max_concurrent_tasks   =   2 # cap\r\n[limits]\r\nmax_files = 42  # unrelated   ");
   expect(result).not.toMatch(/(?<!\r)\n/);

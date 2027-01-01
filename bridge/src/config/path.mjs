@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 
 /** @param {NodeJS.ProcessEnv} env */
 export function configFromEnv(env) {
-  return [env.GPT_REPO_CONFIG, env.REPO_READER_CONFIG].find(path => path?.trim());
+  return env.GPT_REPO_CONFIG?.trim() || env.REPO_READER_CONFIG?.trim() || undefined;
 }
 
 /** @param {{cliConfigPath?: string, defaultPath?: string, env: NodeJS.ProcessEnv, cwd: string}} options */

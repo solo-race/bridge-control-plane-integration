@@ -143,6 +143,11 @@ test("prefer the single existing default; require explicit selection on conflict
   expect(resolveConfigPath({ cwd, env: { GPT_REPO_CONFIG: "", REPO_READER_CONFIG: "  " } })).toBe(json);
   expect(resolveConfigPath({ cwd, env: { GPT_REPO_CONFIG: "  ", REPO_READER_CONFIG: "relative.toml" } }))
     .toBe(join(cwd, "relative.toml"));
+  expect(resolveConfigPath({ cwd, env: { GPT_REPO_CONFIG: "\t my config.toml  ", REPO_READER_CONFIG: json } }))
+    .toBe(join(cwd, "my config.toml"));
+  expect(resolveConfigPath({ cwd, env: { GPT_REPO_CONFIG: " ", REPO_READER_CONFIG: "  " + json + "\t" } }))
+    .toBe(json);
+  expect(resolveConfigPath({ cwd, env: {}, cliConfigPath: " explicit.toml" })).toBe(join(cwd, " explicit.toml"));
   await writeFile(toml, "");
   expect(() => resolveConfigPath(options)).toThrow(/Both.*--config/);
   const env = { REPO_READER_CONFIG: json, GPT_REPO_CONFIG: toml };
@@ -187,7 +192,7 @@ test.each(["typo = true", "writes = 2026-01-01", "operations = 1", "mode = 'unkn
 test("preserves JSON error locations but not input snippets", async () => {
   const file = join(await mkdtemp(join(tmpdir(), "config-invalid-")), "config.json");
   await writeFile(file, '{\n"repos": [],\n}');
-  await expect(loadConfig(file)).rejects.toThrow(/line 3 column 1/);
+  await expect(loadConfig(file)).rejects.toThrow(/at position 15(?: \(line 3 column 1\))?\.$/);
   await writeFile(file, '{"data": samplePrivateValue}');
-  await expect(loadConfig(file)).rejects.toThrow(/^Invalid JSON configuration\.$/);
+  await expect(loadConfig(file)).rejects.toThrow(/^Invalid JSON configuration(?: at position 9(?: \(line 1 column 10\))?)?\.$/);
 });
