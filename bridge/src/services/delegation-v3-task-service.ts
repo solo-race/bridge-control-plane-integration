@@ -23,6 +23,7 @@ import { delegationBaselineSha256V3, delegationTaskSha256V3 } from "./delegation
 import { renderDelegationPromptV3 } from "./delegation-v3-renderer.js";
 import { FileWriter } from "./file-writer.js";
 import { GitService } from "./git-service.js";
+import type { OperationsPolicyConfig } from "./operations-policy.js";
 import type { PathSandbox } from "./path-sandbox.js";
 import type { WritePolicy } from "./write-policy.js";
 
@@ -34,7 +35,8 @@ export class DelegationV3TaskService {
     private readonly root: string,
     sandbox: PathSandbox,
     private readonly writePolicy: WritePolicy,
-    private readonly now: () => Date = () => new Date()
+    private readonly now: () => Date = () => new Date(),
+    private readonly operations?: OperationsPolicyConfig
   ) {
     this.writer = new FileWriter(root, sandbox, writePolicy);
     this.git = new GitService(root);
@@ -43,12 +45,13 @@ export class DelegationV3TaskService {
   private async resolveTask(input: DelegationTaskV3ToolInput) {
     // Never derive a public id, path or thread title from a private prompt.
     const runId = input.run_id ?? createCodexRunId(`task-${randomUUID()}`, this.now());
-    const task = DelegationTaskV3Schema.parse({ ...input, run_id: runId });
+    // Default only new handoffs. Stored pre-grant tasks must retain their exact hashes.
+    const task = DelegationTaskV3Schema.parse({ ...input, run_id: runId, git_commit: input.git_commit ?? false });
     const { runner, repo_id } = task;
     if (runner.resume_from_run_id !== undefined) {
       await readResumeSourceBinding(this.root, repo_id, runId, runner.resume_from_run_id, runner.requested_runner);
     }
-    const authorization = await resolveDelegationAuthorization(this.root, task, this.writePolicy);
+    const authorization = await resolveDelegationAuthorization(this.root, task, this.writePolicy, this.operations);
     const paths = codexRunPaths(runId);
     const prepared = DelegationPreparedResultV3Schema.parse({
       ok: true, schema_version: 3, repo_id, run_id: runId, authorization,

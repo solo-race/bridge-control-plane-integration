@@ -622,6 +622,14 @@ with `repo_id` and `runner.requested_runner`. Use the same input for the write
 tool. Optional `authorization_scope` and `forbidden_paths` can only narrow
 the repository write policy. The prompt cannot expand it.
 
+To authorize ordinary staged commits, describe the desired commits in the
+prompt and set `git_commit: true` at the top level. This requires a nonempty
+write scope and local operations, staging and commit grants. The Runner checks
+again before submit or steer. The agent may use Git to stage and commit only
+its scoped changes, never edit Git internals, rewrite history or push. This is a
+task instruction, not a sandbox change or automatic commit. Push remains a
+separate explicit Bridge operation.
+
 ```json
 {
   "repo_id": "demo",

@@ -5,11 +5,23 @@ type Handoff = Pick<QueuedDelegationRunManifestV3, "task" | "authorization" | "t
 // The request is opaque. Show the already resolved permissions, never derive
 // them from the request or from the previous conversation.
 export function renderDelegationPromptV3({ task, authorization, task_sha256, baseline_sha256 }: Handoff): string {
+  const { git } = authorization;
+  const exclusions = JSON.stringify(authorization.effective_forbidden_paths);
+  // Older queued prompts are integrity-checked byte for byte.
+  const permissions = git ? [
+    `Forbidden file paths (direct edits): ${exclusions}`,
+    git.commit
+      ? `Git writes: only ordinary commits of this task's allowed changes, at most ${git.max_paths_per_operation} paths per operation. Stage explicit files with git add -- <paths>. Verify the staged diff contains only your changes before git commit. Never include pre-existing or unrelated changes. Git itself may update .git metadata for these operations.`
+      : "No Git writes: do not stage or commit changes.",
+    "Repository and runtime permissions still apply. Never edit .git or .chatgpt directly. Do not push, deploy, force, amend, reset, rebase, rewrite history or change Git configuration."
+  ] : [
+    `Forbidden paths: ${exclusions}`,
+    "Repository and runtime permissions still apply. Do not edit .chatgpt/**, push or deploy."
+  ];
   return [
     `Run: ${task.run_id}`,
     `Allowed changes: ${JSON.stringify(authorization.effective_scope)}`,
-    `Forbidden paths: ${JSON.stringify(authorization.effective_forbidden_paths)}`,
-    "Repository and runtime permissions still apply. Do not edit .chatgpt/**, push or deploy.",
+    ...permissions,
     "Report the outcome in your final response. The runner records the execution.",
     `<!-- task:${task_sha256} baseline:${baseline_sha256} -->`,
     "",

@@ -70,7 +70,7 @@ export async function steerCodexRun(
   if (!matchesSubmissionMode(run, state)) {
     throw rejected(`Control Plane operation binding does not match the selected ${backend} run.`);
   }
-  await assertDelegationAuthorization(repo.root, run.manifest, repo.writes);
+  await assertDelegationAuthorization(repo.root, run.manifest, repo.writes, repo.operations);
 
   // Same-environment deployments need no private binding.
   const routing = await readSteeringRuntime(registry, repoId, state.operation_id);

@@ -2178,6 +2178,7 @@ describe("tool registry contracts", () => {
           "inputKeys": [
             "authorization_scope",
             "forbidden_paths",
+            "git_commit",
             "prompt",
             "repo_id",
             "run_id",
@@ -2209,6 +2210,7 @@ describe("tool registry contracts", () => {
             "authorization_scope",
             "dry_run",
             "forbidden_paths",
+            "git_commit",
             "prompt",
             "reason",
             "repo_id",

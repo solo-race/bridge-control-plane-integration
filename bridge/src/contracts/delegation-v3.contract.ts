@@ -44,6 +44,7 @@ export const DelegationTaskV3ToolInputSchema = z.object({
   runner: DelegationRunnerV3Schema,
   authorization_scope: Patterns.min(1).optional().describe("Optionally narrow repository write permissions to these paths or globs."),
   forbidden_paths: Patterns.default([]).describe("Additional exclusions. Repository and server restrictions always apply."),
+  git_commit: z.boolean().optional().describe("Set true only for user-authorized ordinary commits within scope. Requires local stage and commit permissions. Never grants push, history changes or direct .git writes."),
   run_id: AgentRunnerRunIdSchema.optional().describe("Stable repository-local id. Generated when omitted.")
 }).strict();
 
@@ -89,7 +90,13 @@ const Authorization = z.object({
   caller_scope: z.array(Pattern).max(50),
   effective_scope: z.array(Pattern).max(200),
   caller_forbidden_paths: z.array(Pattern).max(50),
-  effective_forbidden_paths: z.array(Pattern).max(256)
+  effective_forbidden_paths: z.array(Pattern).max(256),
+  git: z.object({
+    commit: z.boolean(),
+    push: z.literal(false),
+    dangerous: z.literal(false),
+    max_paths_per_operation: z.number().int().positive().optional()
+  }).strict().refine((git) => git.commit === (git.max_paths_per_operation !== undefined)).optional()
 }).strict();
 
 export const DelegationRunManifestV3Schema = z.object({
@@ -102,7 +109,8 @@ export const DelegationRunManifestV3Schema = z.object({
   if (task.repo_id !== repo_id || task.run_id !== run_id) {
     context.addIssue({ code: "custom", path: ["task"], message: "Manifest identity must match the task." });
   }
-  if (!samePatterns(task.authorization_scope ?? [], authorization.caller_scope)
+  if (task.git_commit !== authorization.git?.commit
+    || !samePatterns(task.authorization_scope ?? [], authorization.caller_scope)
     || (task.authorization_scope && !samePatterns(task.authorization_scope, authorization.effective_scope))
     || !samePatterns(task.forbidden_paths, authorization.caller_forbidden_paths)
     || task.forbidden_paths.some((path) => !authorization.effective_forbidden_paths.includes(path))) {

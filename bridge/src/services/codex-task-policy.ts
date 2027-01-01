@@ -2,16 +2,17 @@ import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import ignore from "ignore";
-import type { DelegationRunManifestV3, DelegationTaskV3 } from "../contracts/delegation-v3.contract.js";
+import type { DelegationRunManifestV3, DelegationTaskV3, QueuedDelegationRunManifestV3 } from "../contracts/delegation-v3.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { codexRunPaths } from "./codex-run-paths.js";
 import { globCovers, matchesGlob } from "./glob-service.js";
 import { isHardSecretPath } from "./ignore-engine.js";
+import { OperationsPolicy, type OperationsPolicyConfig } from "./operations-policy.js";
 import { checkParents, validateRepoPath } from "./path-sandbox.js";
 import { WritePolicy, type WritePolicyConfig } from "./write-policy.js";
 
-type Authorization = DelegationRunManifestV3["authorization"];
+type Authorization = QueuedDelegationRunManifestV3["authorization"];
 
 const RESERVED = [
   ".env*", ".git", ".git/**", ".chatgpt", ".chatgpt/**",
@@ -62,7 +63,8 @@ async function checkScopePath(root: string, pattern: string) {
 export async function resolveDelegationAuthorization(
   root: string,
   task: DelegationTaskV3,
-  policy: WritePolicy
+  policy: WritePolicy,
+  operations?: OperationsPolicyConfig
 ): Promise<Authorization> {
   const paths = codexRunPaths(task.run_id);
   for (const path of [paths.promptPath, paths.manifestPath]) {
@@ -88,12 +90,26 @@ export async function resolveDelegationAuthorization(
     }
     await checkScopePath(root, pattern);
   }
+  // Scope entries are globs, not a list of staged files. Apply the limit to
+  // actual paths in each commit, not to the number of granted patterns.
+  const git = task.git_commit === undefined ? undefined : resolveGitGrant(task.git_commit, scope, operations);
   return {
     caller_scope: task.authorization_scope ?? [],
     effective_scope: scope,
     caller_forbidden_paths: task.forbidden_paths,
-    effective_forbidden_paths: forbidden
+    effective_forbidden_paths: forbidden,
+    ...(git ? { git } : {})
   };
+}
+
+function resolveGitGrant(commit: boolean, scope: string[], operations?: OperationsPolicyConfig): Authorization["git"] {
+  if (!commit) return { commit, push: false, dangerous: false };
+  const config = new OperationsPolicy(operations).config;
+  if (!config.enabled || !config.git_stage_enabled || !config.git_commit_enabled || !scope.length) {
+    throw new RepoReaderError("RUNNER_POLICY_BLOCKED",
+      "git_commit requires a writable task scope and local operations.enabled, git_stage_enabled and git_commit_enabled.");
+  }
+  return { commit, push: false, dangerous: false, max_paths_per_operation: config.max_paths_per_operation };
 }
 
 // Recompute against current local policy immediately before a new submission.
@@ -102,10 +118,11 @@ export async function resolveDelegationAuthorization(
 export async function assertDelegationAuthorization(
   root: string,
   manifest: DelegationRunManifestV3,
-  writes?: WritePolicyConfig
+  writes?: WritePolicyConfig,
+  operations?: OperationsPolicyConfig
 ): Promise<void> {
   if (manifest.historical || !isDeepStrictEqual(
-    await resolveDelegationAuthorization(root, manifest.task, new WritePolicy(writes)), manifest.authorization
+    await resolveDelegationAuthorization(root, manifest.task, new WritePolicy(writes), operations), manifest.authorization
   )) {
     throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "Delegation authorization no longer matches repository policy.");
   }

@@ -1296,6 +1296,7 @@ describe("MCP contract", () => {
             "inputKeys": [
               "authorization_scope",
               "forbidden_paths",
+              "git_commit",
               "prompt",
               "repo_id",
               "run_id",
@@ -1327,6 +1328,7 @@ describe("MCP contract", () => {
               "authorization_scope",
               "dry_run",
               "forbidden_paths",
+              "git_commit",
               "prompt",
               "reason",
               "repo_id",

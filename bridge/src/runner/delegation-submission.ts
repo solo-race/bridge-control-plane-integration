@@ -162,7 +162,8 @@ async function validateSubmissionInputs(
     if (!evaluateCodexRunIntegrity(manifest, prompt, paths).integrity.manifest_bound) {
       throw policyBlocked("handoff_changed", "The bound task changed before submission.");
     }
-    await assertDelegationAuthorization(selected.root, manifest, consumer.registry.get(selected.repoId).writes ?? {});
+    const repo = consumer.registry.get(selected.repoId);
+    await assertDelegationAuthorization(selected.root, manifest, repo.writes, repo.operations);
   } catch (error) {
     // An earlier submit may still be live. A changed policy or task must
     // prevent its replay without inventing a terminal for that operation.

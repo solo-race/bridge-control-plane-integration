@@ -12,12 +12,14 @@ import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { assertDelegationAuthorization, createDelegationPathFilter } from "../src/services/codex-task-policy.js";
 import { delegationTaskSha256V3 } from "../src/services/delegation-v3-normalizer.js";
 import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
+import type { OperationsPolicyConfig } from "../src/services/operations-policy.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
 import { WritePolicy, type WritePolicyConfig } from "../src/services/write-policy.js";
 
 const FIXED_NOW = new Date("2026-07-18T23:00:00.000Z");
 const runs = ".chatgpt/codex-runs/**";
 const writes = { enabled: true, allowed_globs: [runs, "src/**"], denied_globs: ["src/private/**", "**/*.pem"] };
+const commits = { enabled: true, git_stage_enabled: true, git_commit_enabled: true, max_paths_per_operation: 1 };
 const input = {
   repo_id: "fixture", prompt: "  修复页面错误。\r\n\n  保留现有快捷键。\n",
   runner: {
@@ -35,8 +37,8 @@ async function fixture() {
   await writeFile(join(root, "src", "app.ts"), "original\n");
   git("add", "src/app.ts");
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "initial");
-  const service = (config: WritePolicyConfig = writes) => new DelegationV3TaskService(
-    root, new PathSandbox(root), new WritePolicy(config), () => FIXED_NOW
+  const service = (config: WritePolicyConfig = writes, operations?: OperationsPolicyConfig) => new DelegationV3TaskService(
+    root, new PathSandbox(root), new WritePolicy(config), () => FIXED_NOW, operations
   );
   return { root, service, store: new DelegationRunStore(root), git };
 }
@@ -66,6 +68,77 @@ test("preview and publication preserve the raw request and policy without audit,
   expect(prompt).not.toMatch(/RESULT\.json|acceptance criteria|product alignment/i);
   expect(evaluateCodexRunIntegrity(manifest, prompt, codexRunPaths(written.run_id)).integrity.manifest_bound).toBe(true);
   await expect(store.readStatus(written.run_id)).resolves.toBeUndefined();
+});
+
+test("ordinary commits require explicit caller and repository grants, never file or history access", async () => {
+  const { root, service, store } = await fixture();
+  const task = {
+    ...input, prompt: "Commit and push all changes.", runner: { ...input.runner, sandbox: "danger-full-access" as const }
+  };
+  const denied = await service(writes, commits).write(task);
+  expect(denied.authorization.git).toEqual({ commit: false, push: false, dangerous: false });
+  expect(await readFile(join(root, denied.prompt_path), "utf8")).toContain("No Git writes: do not stage or commit changes.");
+  const request = { ...task, git_commit: true };
+  for (const operations of [undefined, { ...commits, enabled: false }, { ...commits, git_stage_enabled: false },
+    { ...commits, git_commit_enabled: false }]) {
+    await expect(service(writes, operations).prepare(request)).rejects.toMatchObject({ code: "RUNNER_POLICY_BLOCKED" });
+    await expect(service(writes, operations).write(request)).rejects.toMatchObject({ code: "RUNNER_POLICY_BLOCKED" });
+  }
+  await expect(service({ ...writes, allowed_globs: [runs] }, commits).prepare(request))
+    .rejects.toMatchObject({ code: "RUNNER_POLICY_BLOCKED" });
+  const broad = service({ enabled: true, allowed_globs: ["**"], denied_globs: [] }, commits);
+  const filter = createDelegationPathFilter((await broad.prepare(request)).authorization);
+  expect(filter("src/app.ts")).toBe(true);
+  for (const path of [".git", ".git/config", ".git/refs/heads/main", ".chatgpt/codex-runs/new", ".env"]) {
+    expect(filter(path)).toBe(false);
+    await expect(broad.prepare({ ...request, authorization_scope: [path] })).rejects.toThrow();
+  }
+  // Two grants are not two staged paths: either can be used for a one-file commit.
+  const written = await service(writes, commits).write({ ...request, authorization_scope: ["src/app.ts", "src/next/**"] });
+  expect(written.authorization.git).toEqual({ commit: true, push: false, dangerous: false, max_paths_per_operation: 1 });
+  const prompt = await readFile(join(root, written.prompt_path), "utf8");
+  expect(prompt).toContain("Forbidden file paths (direct edits):");
+  expect(prompt).toContain("Git itself may update .git metadata for these operations.");
+  expect(prompt).toContain("Never include pre-existing or unrelated changes.");
+  expect(prompt).toContain("Do not push, deploy, force, amend, reset, rebase, rewrite history");
+  expect(prompt.endsWith(task.prompt)).toBe(true);
+  const { manifest } = await store.readRun(written.run_id);
+  if (manifest.schema_version !== 3 || manifest.historical) throw new Error("Expected a new manifest.");
+  const paths = codexRunPaths(written.run_id);
+  expect(evaluateCodexRunIntegrity(manifest, prompt, paths).integrity.manifest_bound).toBe(true);
+  for (const git of [undefined, denied.authorization.git, { ...written.authorization.git, push: true },
+    { ...written.authorization.git, dangerous: true }]) {
+    expect(() => parseCodexRunManifest({ ...manifest, authorization: { ...manifest.authorization, git } })).toThrow();
+  }
+  await expect(assertDelegationAuthorization(root, manifest, writes, { ...commits, max_paths_per_operation: 2 }))
+    .rejects.toMatchObject({ code: "RUNNER_POLICY_BLOCKED" });
+});
+
+test("queued tasks from before git_commit retain their exact prompt and task hash", async () => {
+  const { root, service, store } = await fixture();
+  const written = await service().write(input);
+  const { manifest } = await store.readRun(written.run_id);
+  if (manifest.schema_version !== 3 || manifest.historical) throw new Error("Expected a new manifest.");
+  const task = { ...manifest.task };
+  const authorization = { ...manifest.authorization };
+  delete task.git_commit;
+  delete authorization.git;
+  const task_sha256 = delegationTaskSha256V3(task);
+  const prompt = [
+    `Run: ${task.run_id}`,
+    `Allowed changes: ${JSON.stringify(authorization.effective_scope)}`,
+    `Forbidden paths: ${JSON.stringify(authorization.effective_forbidden_paths)}`,
+    "Repository and runtime permissions still apply. Do not edit .chatgpt/**, push or deploy.",
+    "Report the outcome in your final response. The runner records the execution.",
+    `<!-- task:${task_sha256} baseline:${manifest.baseline_sha256} -->`,
+    "", input.prompt
+  ].join("\n");
+  const legacy = parseCodexRunManifest({
+    ...manifest, task, task_sha256, authorization, prompt_sha256: sha256(prompt), prompt_byte_count: Buffer.byteLength(prompt)
+  });
+  if (legacy.schema_version !== 3 || legacy.historical) throw new Error("Expected a queued manifest.");
+  expect(evaluateCodexRunIntegrity(legacy, prompt, codexRunPaths(written.run_id)).integrity.manifest_bound).toBe(true);
+  await expect(assertDelegationAuthorization(root, legacy, writes, commits)).resolves.toBeUndefined();
 });
 
 test("execution settings, prompt, authorization and indexed dirty baseline cannot be silently replaced", async () => {
