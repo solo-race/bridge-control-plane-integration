@@ -451,6 +451,17 @@ describe("FileWriter", () => {
     })).rejects.toMatchObject({ code: "WRITE_DENIED_GLOB" });
   });
 
+  test("broad write globs never grant direct Git metadata edits or new worktree pointers", async () => {
+    const { root } = await createRepoFixture();
+    const writer = createWriter(root, { enabled: true, allowed_globs: ["**"], denied_globs: [] });
+    for (const path of [".git/worktrees/example/gitdir", ".git/HEAD", "src/.Git", "docs/.git/config"]) {
+      await expect(writer.write({ path, content: "pointer", create_dirs: true }))
+        .rejects.toMatchObject({ code: "WRITE_DENIED_GLOB" });
+    }
+    await expect(stat(join(root, ".git/worktrees/example"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(writer.write({ path: ".gitignore", content: "cache/\n" })).resolves.toMatchObject({ ok: true });
+  });
+
   test("broad write policy rejects nested dependency and generated paths", async () => {
     const fixture = await createRepoFixture();
     const writer = createWriter(fixture.root, { enabled: true, allowed_globs: ["**"] });

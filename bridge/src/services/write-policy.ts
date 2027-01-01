@@ -44,7 +44,9 @@ export class WritePolicy {
     if (options.bytes > this.config.max_bytes_per_write) {
       throw new RepoReaderError("SIZE_LIMIT_EXCEEDED", `Write exceeds max_bytes_per_write: ${options.path}`);
     }
-    if (this.deniedMatcher.ignores(options.path)) {
+    // Only Git operations may update metadata. A broad write glob cannot
+    // grant direct access to refs, hooks or a linked checkout's .git file.
+    if (options.path.toLowerCase().split("/").includes(".git") || this.deniedMatcher.ignores(options.path)) {
       throw new RepoReaderError("WRITE_DENIED_GLOB", `Path is denied by write policy: ${options.path}`);
     }
     if (isHardSecretPath(options.path)) {
