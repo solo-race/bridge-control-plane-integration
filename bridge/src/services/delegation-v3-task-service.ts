@@ -68,6 +68,8 @@ export class DelegationV3TaskService {
   async write(input: DelegationTaskV3WriteToolInput) {
     const { dry_run = false, reason, ...request } = DelegationTaskV3WriteToolInputSchema.parse(input);
     const { task, prepared, paths } = await this.resolveTask(request);
+    // Reject redirected run directories before Git inspects the baseline.
+    await resolveRunsDirectory(this.root);
     const baseline = await this.captureBaseline();
     const handoff = {
       task, authorization: prepared.authorization,
@@ -93,7 +95,6 @@ export class DelegationV3TaskService {
     const file = { action: "write", create_dirs: true, expected_missing: true, reason } as const;
     const promptFile = { ...file, path: paths.promptPath, content: prompt };
     const manifestFile = { ...file, path: paths.manifestPath, content: manifestText };
-    await resolveRunsDirectory(this.root);
     await this.writer.write({ ...promptFile, dry_run: true });
     await this.writer.write({ ...manifestFile, dry_run: true });
     if (dry_run) return DelegationWriteResultV3Schema.parse({ ...prepared, dry_run, written_paths: [] });

@@ -133,6 +133,9 @@ describe("registered Git worktrees", { timeout: 15_000 }, () => {
     expect(JSON.stringify(status)).not.toContain("notes.txt");
     const manifest = await writeQueuedV3Run(root, "2026-12-20T120000Z-linked", { repo_id: "main" });
     expect(JSON.stringify(manifest.baseline)).not.toContain(path);
+    expect(JSON.stringify(manifest.baseline)).not.toContain("notes.txt");
+    await writeFile(join(linked, "drafts/unrelated.txt"), "updated outside parent scope");
+    expect(await new GitService(root).worktreeFingerprint()).toBe(manifest.baseline.worktree_fingerprint);
     context.registry = await RootRegistry.fromConfig({ repos: [parent, { repo_id: "docs", display_name: "Docs", root: linked, operations }] });
     expect((await fetch(`${path}/drafts/notes.txt`)).isError).toBe(true);
     expect((await fetchFileHandler({ repo_id: "docs", path: "drafts/notes.txt" }, context)).structuredContent)

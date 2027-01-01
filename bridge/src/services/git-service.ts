@@ -180,9 +180,13 @@ export class GitService {
   async worktreeFingerprint(statusFiles?: readonly StatusFile[]): Promise<string> {
     const files = statusFiles ?? (await this.status()).files;
     const paths = files.flatMap(({ original_path, path }) => original_path ? [original_path, path] : [path]);
-    const states = await this.pathStates(paths.filter((path) => !path.startsWith(".chatgpt/")));
-    if (states.length === 0) return "clean";
+    // Never follow a trailing separator into an opaque checkout or junction.
+    // Its presence matters, but its contents aren't part of this worktree.
+    const visible = paths.filter((path) => !path.startsWith(".chatgpt/"));
+    if (visible.length === 0) return "clean";
+    const states = await this.pathStates(visible.filter(path => !path.endsWith("/")));
     const hash = createHash("sha256");
+    for (const boundary of visible.filter(path => path.endsWith("/")).sort()) hash.update(boundary).update("\0");
     for (const state of states) hash.update(JSON.stringify(state)).update("\0");
     return hash.digest("hex");
   }
@@ -257,14 +261,15 @@ export class GitService {
         continue;
       }
       // Git normally lists an untracked checkout as "dir/". A partial or
-      // stale .git marker can make Git enumerate its contents instead.
+      // stale .git marker or Windows junction can make Git enumerate its
+      // contents instead. Collapse only untracked descendants to the boundary.
       const parent = posix.dirname(file.path);
       if (parent !== "." && !checked.has(parent)) {
         try {
           await this.assertWorktreePaths([file.path]);
           checked.set(parent, undefined);
         } catch (error) {
-          const boundary = error instanceof RepoReaderError && error.diagnostics.nested_checkout;
+          const boundary = error instanceof RepoReaderError && error.diagnostics.opaque_parent;
           if (typeof boundary !== "string") throw error;
           checked.set(parent, boundary + "/");
         }
