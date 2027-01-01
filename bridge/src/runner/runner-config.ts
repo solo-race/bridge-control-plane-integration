@@ -6,7 +6,8 @@ import {
   type DelegationRunnerConfig,
   type ValidatedRepoReaderConfig
 } from "../config/schema.js";
-import { readConfigDocument, resolveConfigPath } from "../config/store.js";
+import { resolveConfigPath } from "../config/path.mjs";
+import { readConfigDocument } from "../config/store.js";
 import { runnerProjectIdIssue, runnerRepoIssue } from "../config/validation.js";
 import { RUNNER_LOCK_STALE_AFTER_MS } from "../delegation/runner-lock-store.js";
 import { RepoReaderError } from "../runtime/errors.js";

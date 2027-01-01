@@ -1,11 +1,14 @@
 import { lstatSync } from "node:fs";
 import { resolve } from "node:path";
 
+/** @param {NodeJS.ProcessEnv} env */
+export function configFromEnv(env) {
+  return [env.GPT_REPO_CONFIG, env.REPO_READER_CONFIG].find(path => path?.trim());
+}
+
 /** @param {{cliConfigPath?: string, defaultPath?: string, env: NodeJS.ProcessEnv, cwd: string}} options */
 export function resolveConfigPath(options) {
-  const selected = options.cliConfigPath
-    ?? options.env.GPT_REPO_CONFIG
-    ?? options.env.REPO_READER_CONFIG;
+  const selected = options.cliConfigPath ?? configFromEnv(options.env);
   if (selected !== undefined) return resolve(options.cwd, selected);
   const path = resolve(options.cwd, options.defaultPath ?? "./config.local.toml");
   if (!path.endsWith("config.local.toml")) return path;

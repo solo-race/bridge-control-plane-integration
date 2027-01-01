@@ -2,7 +2,8 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { loadConfig, resolveConfigPath } from "../src/config/store.js";
+import { resolveConfigPath } from "../src/config/path.mjs";
+import { loadConfig } from "../src/config/store.js";
 
 describe("config store", () => {
   test.each([
@@ -139,6 +140,9 @@ test("prefer the single existing default; require explicit selection on conflict
   expect(resolveConfigPath(options)).toBe(toml);
   await writeFile(json, "{}");
   expect(resolveConfigPath(options)).toBe(json);
+  expect(resolveConfigPath({ cwd, env: { GPT_REPO_CONFIG: "", REPO_READER_CONFIG: "  " } })).toBe(json);
+  expect(resolveConfigPath({ cwd, env: { GPT_REPO_CONFIG: "  ", REPO_READER_CONFIG: "relative.toml" } }))
+    .toBe(join(cwd, "relative.toml"));
   await writeFile(toml, "");
   expect(() => resolveConfigPath(options)).toThrow(/Both.*--config/);
   const env = { REPO_READER_CONFIG: json, GPT_REPO_CONFIG: toml };
@@ -179,3 +183,11 @@ test.each(["typo = true", "writes = 2026-01-01", "operations = 1", "mode = 'unkn
     await expect(loadConfig(file)).rejects.toThrow();
   }
 );
+
+test("preserves JSON error locations but not input snippets", async () => {
+  const file = join(await mkdtemp(join(tmpdir(), "config-invalid-")), "config.json");
+  await writeFile(file, '{\n"repos": [],\n}');
+  await expect(loadConfig(file)).rejects.toThrow(/line 3 column 1/);
+  await writeFile(file, '{"data": samplePrivateValue}');
+  await expect(loadConfig(file)).rejects.toThrow(/^Invalid JSON configuration\.$/);
+});

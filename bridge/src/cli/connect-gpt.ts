@@ -10,13 +10,9 @@ import { fileURLToPath } from "node:url";
 import { withConfigLock } from "../config/lock.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { DelegationRunnerRepoIdSchema, RepoReaderConfigSchema, type RepoReaderConfigDocument } from "../config/schema.js";
-import {
-  configExposureIssue,
-  loadConfig,
-  readConfigDocument,
-  resolveConfigPath,
-  writeConfigAtomic
-} from "../config/store.js";
+import { resolveConfigPath } from "../config/path.mjs";
+import { configExposureIssue, loadConfig, readConfigDocument } from "../config/store.js";
+import { writeConfigAtomic } from "../config/writer.js";
 import { runnerProjectIdIssue, runnerRepoIssue, validateConfigDocument } from "../config/validation.js";
 import { runDoctor, type DoctorChecks } from "./connect-gpt-doctor.js";
 import { isDirectCliEntry } from "./entrypoint.js";
@@ -209,6 +205,7 @@ async function handleAdd(args: string[], configPath: string, io: CliIo): Promise
   }
   const displayName = options.displayNameOverride ?? inferredName;
 
+  // Taking the lock creates the parent directory, even on a rejected grant.
   const issue = await configExposureIssue(configPath, [candidateRoot]);
   if (issue) throw new CliError(issue.message);
   await withConfigLock(configPath, async () => {
@@ -235,7 +232,12 @@ async function handleAdd(args: string[], configPath: string, io: CliIo): Promise
       ...(options.allowNonGit ? { allow_non_git: true } : {})
     });
     if (mode === "ship") grantShip(config, inferredId);
-    await writeConfigAtomic(configPath, config);
+    const parsed = RepoReaderConfigSchema.parse(config);
+    if (mode === "ship") {
+      const issue = runnerProjectIdIssue(parsed, parsed.delegation_runner!.repos) ?? runnerRepoIssue(parsed, inferredId);
+      if (issue) throw new CliError(issue.message);
+    }
+    await writeConfigAtomic(configPath, config, parsed);
   });
 
   io.stdout(`Added repo_id=${inferredId}`);
@@ -249,9 +251,6 @@ function grantShip(config: RepoReaderConfigDocument, id: string) {
   const runner = config.delegation_runner ??= {};
   const ids = runner.repos ??= [];
   if (!ids.includes(id)) ids.push(id);
-  const parsed = RepoReaderConfigSchema.parse(config);
-  const issue = runnerProjectIdIssue(parsed, ids) ?? runnerRepoIssue(parsed, id);
-  if (issue) throw new CliError(issue.message);
 }
 
 function revoke(config: RepoReaderConfigDocument, id: string) {
@@ -287,7 +286,7 @@ async function handleMode(args: string[], configPath: string, io: CliIo) {
   }
   const result = await validateConfigDocument(config, configPath);
   if (result.issues.length) throw new CliError(result.issues[0].message);
-  await writeConfigAtomic(configPath, config);
+  await writeConfigAtomic(configPath, config, result.config);
   io.stdout(`Updated repo_id=${id} mode=${mode}. Restart services to apply.`);
   return 0;
 }

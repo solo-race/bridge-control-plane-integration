@@ -2,7 +2,7 @@
 import { BUILD } from "../runtime/build.js";
 
 import { isDirectCliEntry } from "../cli/entrypoint.js";
-import { resolveConfigPath } from "../config/store.js";
+import { resolveConfigPath } from "../config/path.mjs";
 import { CliUsageError, controlPlaneOption, parseRunOptions } from "../cli/run-options.js";
 import { serviceEvent } from "../runtime/telemetry.js";
 import { redactDiagnostic } from "../runtime/diagnostics.js";

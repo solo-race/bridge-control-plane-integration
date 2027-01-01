@@ -2,7 +2,8 @@ import { mkdtemp, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
-import { readConfigDocument, writeConfigAtomic } from "../src/config/store.js";
+import { readConfigDocument } from "../src/config/store.js";
+import { writeConfigAtomic } from "../src/config/writer.js";
 
 async function fixture(name = "config.local.toml") {
   return join(await mkdtemp(join(tmpdir(), "config-write-")), name);
@@ -61,6 +62,31 @@ test("refuses unsupported inline editing instead of silently rewriting the docum
   await expect(writeConfigAtomic(path, { repos: [{ repo_id: "x", root: "/x", mode: "ship" }] }))
     .rejects.toThrow(/Cannot safely edit/);
   expect(await readFile(path, "utf8")).toBe(source);
+});
+
+test("edits dotted keys and large lists, keeping comments but not quoted # data", async () => {
+  const path = await fixture();
+  const list = Array.from({ length: 1000 }, (_, i) => `  "x${i}#private", # keep ${i}\n`).join("");
+  await writeFile(path, [
+    `delegation_runner.repos = [\n${list}] # end`,
+    "delegation_runner.max_concurrent_tasks = 2",
+    "[[repos]]",
+    "repo_id = 'x'",
+    "root = '/a'",
+    'display_name = """a \\" #data\n[[repos]]\nend"""" # name',
+    "writes.allowed_globs = ['#path'] # policy"
+  ].join("\n"));
+  const config = {
+    repos: [{ repo_id: "x", root: "/a", mode: "ship" as const, display_name: 'a " #data\n[[repos]]\nend"' }],
+    delegation_runner: { enabled: true, repos: ["x"], max_concurrent_tasks: 2 }
+  };
+  await writeConfigAtomic(path, config);
+  expect(await readConfigDocument(path)).toEqual(config);
+  const result = await readFile(path, "utf8");
+  expect(result.match(/# keep /g)).toHaveLength(1000);
+  expect(result).toContain("# end");
+  expect(result).toContain("# policy");
+  expect(result).not.toMatch(/#private|#path/);
 });
 
 test.each(["config.local.json", "config.local.toml"])("adds and removes the last repo in %s", async name => {

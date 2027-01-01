@@ -21,19 +21,23 @@ if (-not (Test-Path $config.ProjectRoot)) {
     throw "Project root not found: $($config.ProjectRoot)"
 }
 
-$configPath = $config.ConfigPath
-if (-not $configPath) { $configPath = $env:GPT_REPO_CONFIG }
-if (-not $configPath) { $configPath = $env:REPO_READER_CONFIG }
-if (-not $configPath) {
-    $configPath = Join-Path $config.ProjectRoot 'config.local.toml'
-    $legacy = Join-Path $config.ProjectRoot 'config.local.json'
-    if (Test-Path -LiteralPath $legacy) {
-        if (Test-Path -LiteralPath $configPath) { throw 'Both config.local files exist. Set GPT_REPO_CONFIG explicitly.' }
-        $configPath = $legacy
-    }
+# Invoke the same resolver as the CLI before switching to the installation
+# directory. Base64 avoids lossy native stdout decoding on Windows PowerShell.
+$resolver = Join-Path $config.ProjectRoot 'src/config/path.mjs'
+$default = Join-Path $config.ProjectRoot 'config.local.toml'
+$resolvePath = @'
+const { resolveConfigPath } = require(process.argv[1]);
+try {
+    const path = resolveConfigPath({ env: process.env, cwd: process.cwd(), defaultPath: process.argv[2], cliConfigPath: process.argv[3] || undefined });
+    console.log(Buffer.from(path).toString('base64'));
+} catch (error) {
+    console.log(error.message);
+    process.exitCode = 1;
 }
-if (-not [IO.Path]::IsPathRooted($configPath)) { $configPath = Join-Path $config.ProjectRoot $configPath }
-$configPath = [IO.Path]::GetFullPath($configPath)
+'@
+$selected = & $config.RuntimePath -e $resolvePath $resolver $default $config.ConfigPath
+if ($LASTEXITCODE -ne 0) { throw "Cannot resolve MCP config: $selected" }
+$configPath = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($selected))
 
 if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
     throw "MCP config not found: $configPath"

@@ -19,6 +19,9 @@ $unrelated = $null
 
 New-Item -ItemType Directory -Path $fixture | Out-Null
 try {
+    $configDir = Join-Path $fixture 'src/config'
+    New-Item -ItemType Directory -Path $configDir -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $scripts '../src/config/path.mjs') -Destination $configDir
     foreach ($name in 'start-mcp.ps1', 'stop-mcp.ps1', 'status-mcp.ps1', 'mcp-process.ps1') {
         Copy-Item -LiteralPath (Join-Path $scripts $name) -Destination $fixture
     }
@@ -41,8 +44,20 @@ try {
     $conflict = $false
     try { & $start } catch { $conflict = $_.Exception.Message.Contains('Both config.local') }
     Assert-True $conflict 'Ambiguous startup should be rejected.'
-    Remove-Item -LiteralPath (Join-Path $fixture 'config.local.json')
     Set-Content -LiteralPath (Join-Path $fixture 'worker.cjs') -Value 'setTimeout(() => {}, 60000);'
+    $relativeName = 'relative 目录.toml'
+    Set-Content -LiteralPath (Join-Path $fixture $relativeName) -Value 'repos = []'
+    $env:GPT_REPO_CONFIG = '  '
+    $env:REPO_READER_CONFIG = Join-Path (Split-Path $fixture -Leaf) $relativeName
+    Push-Location (Split-Path $fixture)
+    try {
+        & $start
+        Assert-True ($env:GPT_REPO_CONFIG -eq (Join-Path $fixture $relativeName)) 'Relative path must resolve against the caller directory.'
+        & $stop
+    } finally { Pop-Location }
+    $env:GPT_REPO_CONFIG = $null
+    $env:REPO_READER_CONFIG = $null
+    Remove-Item -LiteralPath (Join-Path $fixture 'config.local.json')
 
     # A legacy record pointing at this shell must be ignored by start and
     # status, and removed by stop without terminating the shell.
@@ -90,7 +105,9 @@ finally {
     $env:REPO_READER_CONFIG = $oldLegacy
     $env:GPT_REPO_CONFIG = $oldConfig
     $env:PORT = $oldPort
-    # All fixture files are flat; avoid recursive deletion.
+    Remove-Item -LiteralPath (Join-Path $configDir 'path.mjs')
+    Remove-Item -LiteralPath $configDir
+    Remove-Item -LiteralPath (Join-Path $fixture 'src')
     Get-ChildItem -LiteralPath $fixture -File | Remove-Item -Force
     Remove-Item -LiteralPath $fixture
 }

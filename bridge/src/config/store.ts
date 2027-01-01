@@ -1,11 +1,9 @@
-export { resolveConfigPath } from "./path.mjs";
 import { readFile, realpath } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { parseConfigDocument } from "./document.mjs";
-import { writeConfig } from "./writer.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { isPathWithinRoot } from "../services/path-sandbox.js";
-import { RepoReaderConfigSchema, type RepoReaderConfig, type RepoReaderConfigDocument } from "./schema.js";
+import { RepoReaderConfigSchema, type RepoReaderConfig } from "./schema.js";
 
 export async function loadConfig(configPath: string): Promise<RepoReaderConfig> {
   try {
@@ -44,8 +42,4 @@ export async function configExposureIssue(configPath: string, canonicalRoots: It
       };
     }
   }
-}
-
-export async function writeConfigAtomic(configPath: string, config: RepoReaderConfigDocument): Promise<void> {
-  await writeConfig(configPath, config);
 }

@@ -1,42 +1,48 @@
 import { lstat, readFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
-import { parse, stringify, TomlError } from "smol-toml";
+import { parse, stringify } from "smol-toml";
 import { atomicWriteFile, isNotFoundError } from "../runtime/fs-helpers.js";
 import { parseConfigDocument } from "./document.mjs";
-import { RepoReaderConfigSchema, type RepoReaderConfigDocument } from "./schema.js";
+import { RepoReaderConfigSchema, type RepoReaderConfig, type RepoReaderConfigDocument } from "./schema.js";
 
 type Document = RepoReaderConfigDocument;
 const unsupported = "Cannot safely edit this TOML layout without losing content. Edit it manually using [[repos]] and [delegation_runner].";
 
-// smol-toml doesn't expose source ranges. Ask it for complete statements so
-// headers inside multiline values can never be mistaken for real tables.
+// The document is already valid. Locate statement and comment spans in one
+// pass; smol-toml still decodes the keys, including quoted and dotted ones.
 function* statements(source: string) {
-  let text = "";
-  for (const line of source.split(/(?<=\n)/)) {
-    text += line;
-    try {
+  let start = 0, depth = 0;
+  let quote = "", comments = "";
+  for (let i = 0; i < source.length; i++) {
+    const char = source[i];
+    if (quote) {
+      if (quote[0] === '"' && char === "\\") i++;
+      else if (source.startsWith(quote, i)) {
+        i += quote.length - 1;
+        // Multiline strings may close with up to two extra literal quotes.
+        if (quote.length === 3) while (source[i + 1] === char) i++;
+        quote = "";
+      }
+    } else if (char === '"' || char === "'") {
+      quote = source.startsWith(char.repeat(3), i) ? char.repeat(3) : char;
+      i += quote.length - 1;
+    } else if (char === "#") {
+      let at = i;
+      while (source[at - 1] === " " || source[at - 1] === "\t") at--;
+      const newline = source.indexOf("\n", i);
+      i = newline < 0 ? source.length - 1 : newline;
+      comments += source.slice(at, i + 1);
+    } else if (char === "[" || char === "{") depth++;
+    else if (char === "]" || char === "}") depth--;
+    if (!quote && !depth && (source[i] === "\n" || i + 1 === source.length)) {
+      const text = source.slice(start, i + 1);
       const value = parse(text);
-      yield { text, value, key: Object.keys(value)[0] };
-      text = "";
-    } catch (error) {
-      if (!(error instanceof TomlError)) throw error;
+      yield { text, comments, value, key: Object.keys(value)[0] };
+      start = i + 1;
+      comments = "";
     }
   }
-  if (text) throw new Error(unsupported);
-}
-
-// A # in a path or name is data: inserting a character after it changes
-// the parsed statement. Keep only real comments from replaced statements.
-function comments(text: string, value: unknown) {
-  let result = "";
-  for (let i = text.indexOf("#"); i !== -1; i = text.indexOf("#", i + 1)) {
-    if (!isDeepStrictEqual(value, parse(text.slice(0, i + 1) + "x" + text.slice(i + 1)))) continue;
-    const end = text.indexOf("\n", i);
-    result += text.slice(0, i).match(/[ \t]*$/)![0] + text.slice(i, end === -1 ? text.length : end + 1);
-    if (end === -1) break;
-    i = end;
-  }
-  return result;
+  if (start !== source.length) throw new Error(unsupported);
 }
 
 function editToml(source: string, previous: Document, next: Document): string {
@@ -49,7 +55,8 @@ function editToml(source: string, previous: Document, next: Document): string {
   let output = "";
   let index = -1;
   let section = "top";
-  for (const { text, value, key } of statements(source)) {
+  let dottedRunnerSeen = false;
+  for (const { text, value, key, comments } of statements(source)) {
     if (!key) {
       output += text;
       continue;
@@ -68,6 +75,7 @@ function editToml(source: string, previous: Document, next: Document): string {
 
     const old = oldRepos[index];
     const repo = old && repos.get(old.repo_id);
+    const dotted = section === "top" && key === "delegation_runner" && text.split("=", 1)[0].includes(".");
     let replacement: string | undefined;
     let insert = "";
     if (section === "repo" || section === "policy") {
@@ -82,19 +90,19 @@ function editToml(source: string, previous: Document, next: Document): string {
       }
     } else if (section === "drop" || (section === "top" && key === "repos" && !oldRepos.length && repos.size)) {
       replacement = "";
-    } else if (section === "runner" && runner) {
+    } else if (runner && (section === "runner" || dotted)) {
+      const name = dotted ? Object.keys(value[key] as object)[0] : key;
       for (const field of ["enabled", "repos"] as const) {
         if (isDeepStrictEqual(runner[field], before?.[field])) continue;
-        if (header && before?.[field] === undefined) insert += encode({ [field]: runner[field] });
-        if (key === field) replacement = encode({ [field]: runner[field] });
+        const line = (dotted ? "delegation_runner." : "") + encode({ [field]: runner[field] });
+        if ((header || (dotted && !dottedRunnerSeen)) && before?.[field] === undefined) insert += line;
+        if (name === field) replacement = line;
       }
+      if (dotted) dottedRunnerSeen = true;
     }
 
     if (replacement === undefined) output += text;
-    else {
-      const kept = comments(text, value);
-      output += kept ? replacement.trimEnd() + kept : replacement;
-    }
+    else output += comments ? replacement.trimEnd() + comments : replacement;
     if (insert) output += (output.endsWith("\n") ? "" : newline) + insert;
   }
 
@@ -112,8 +120,9 @@ function editToml(source: string, previous: Document, next: Document): string {
 }
 
 /** Caller holds the config edit lock from initial read through atomic rename. */
-export async function writeConfig(configPath: string, config: Document): Promise<void> {
-  const expected = RepoReaderConfigSchema.parse(config);
+export async function writeConfigAtomic(
+  configPath: string, config: Document, expected: RepoReaderConfig = RepoReaderConfigSchema.parse(config)
+): Promise<void> {
   const toml = configPath.toLowerCase().endsWith(".toml");
   let mode = 0o600;
   let source = "";

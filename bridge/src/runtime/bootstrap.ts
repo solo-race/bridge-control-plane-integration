@@ -2,7 +2,7 @@ import { CodeIntelligenceService } from "../services/code-intelligence-service.j
 import { createCodebaseMemoryClientFactory } from "../services/codebase-memory-client.js";
 import { RootRegistry } from "../services/root-registry.js";
 import { ServiceLogsService } from "../services/service-logs-service.js";
-import { resolveConfigPath } from "../config/store.js";
+import { configFromEnv, resolveConfigPath } from "../config/path.mjs";
 import { fileURLToPath } from "node:url";
 import type { RuntimeContext } from "./context.js";
 
@@ -31,7 +31,7 @@ export async function createRuntimeContext(configPath?: string): Promise<Runtime
 }
 
 export function resolveServerConfigPath(env: NodeJS.ProcessEnv): string | undefined {
-  return env.GPT_REPO_CONFIG ?? env.REPO_READER_CONFIG;
+  return configFromEnv(env);
 }
 
 /**

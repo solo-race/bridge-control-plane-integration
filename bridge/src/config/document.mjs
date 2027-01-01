@@ -5,7 +5,12 @@ export function parseConfigDocument(path, raw) {
   const text = raw.replace(/^\uFEFF/, "");
   if (!path.toLowerCase().endsWith(".toml")) {
     try { return JSON.parse(text); }
-    catch { throw new SyntaxError("Invalid JSON configuration."); }
+    catch (error) {
+      // V8 may include raw input in the message. Keep only the source location.
+      if (!(error instanceof SyntaxError)) throw error;
+      const location = error.message.match(/position \d+(?: \(line \d+ column \d+\))?$/)?.[0];
+      throw new SyntaxError(`Invalid JSON configuration${location ? " at " + location : ""}.`);
+    }
   }
   // A parser diagnostic can quote entire lines of the operator's configuration.
   let parsed;

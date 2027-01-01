@@ -392,6 +392,23 @@ describe("connect-gpt config CLI", () => {
     expect(secondAdd.stderr).toContain("Duplicate repo_id: \"same-id\".");
   });
 
+  test("ship add and mode reject a colliding project ID without writing either grant", async ({ onTestFinished }) => {
+    const cwd = await mkdtemp(join(tmpdir(), "ship-collision-"));
+    onTestFinished(() => rm(cwd, { recursive: true, force: true }));
+    const file = join(cwd, "config.local.json");
+    const first = { repo_id: "a", root: join(cwd, "a"), pi_project_id: "b", mode: "write" };
+    const second = { repo_id: "b", root: join(cwd, "b"), mode: "read" };
+    for (const repo of [first, second]) await mkdir(join(repo.root, ".git"), { recursive: true });
+    for (const action of ["add", "mode"]) {
+      const before = JSON.stringify({ repos: action === "add" ? [first] : [first, second], delegation_runner: { repos: ["a"] } });
+      await writeFile(file, before);
+      const args = action === "add" ? ["add", "b", "--mode", "ship"] : ["mode", "b", "ship"];
+      const result = await runCli(["mcp", ...args], cwd);
+      expect(result.stderr).toContain("share a control-plane project ID");
+      await expect(readFile(file, "utf8")).resolves.toBe(before);
+    }
+  });
+
   test("rejects duplicate root during add", async () => {
     const sandbox = await mkdtemp(join(tmpdir(), "connect-gpt-cli-"));
     const configPath = join(sandbox, "config.local.json");

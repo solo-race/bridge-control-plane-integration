@@ -43,7 +43,7 @@ export async function runDoctor(configPath: string, io: DoctorIo): Promise<numbe
   let configRepoCount = 0;
   try {
     const document = await readConfigDocument(configPath);
-    io.stdout(`${basename(configPath) === "config.local.json" ? "PASS config.local.json found" : `PASS config found: ${basename(configPath)}`}`);
+    io.stdout(`PASS ${basename(configPath)} found`);
 
     const result = await validateConfigDocument(document, configPath);
     if (result.issues.length > 0) {
