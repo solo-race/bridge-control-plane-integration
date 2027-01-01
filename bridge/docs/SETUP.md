@@ -122,7 +122,11 @@ Permission mode summary:
 | --- | --- |
 | `read` | Read-only repository tools; writes and local operations stay disabled. |
 | `write` | Read tools plus broad repo-local writes guarded by hard denied paths, secret checks, path sandboxing, and size limits. |
-| `ship` | Same write policy as `write`, plus validation, stage, commit, recover, cleanup, and explicit Git fetch, pull, and push. |
+| `ship` | Same write policy as `write`, plus validation, local branch creation, stage, commit, recover, cleanup, and explicit Git fetch, pull, and push. |
+
+New `ship` registrations set `operations.git_branch_enabled` to allow creating a
+branch at the current tip in the registered checkout. Existing registrations
+do not gain this permission on upgrade. No mode grants worktree creation.
 
 ### Git remote setup
 
@@ -133,14 +137,16 @@ Use a configured remote (default `origin`) and make sure Git can authenticate
 non-interactively as the account running Bridge.
 For GitHub over HTTPS, for example, sign in locally with `gh auth login` and
 configure the helper with `gh auth setup-git`. Do not send credentials in
-tool calls. Git and the remote host handle access; no extra Bridge grant is
-required.
+tool calls. Git and the remote host handle authentication.
 
 Existing `ship` configurations already enable [Git sync](TOOL_SURFACE.md#sync-git).
 For manual configurations, this means `enabled`, `git_stage_enabled`,
 `git_commit_enabled`, and `cleanup_enabled` are all true under `operations`. Check
-`repo_policy_explain` → `operations.git_remote_available`; this is a reported
-capability, not a configuration key.
+`repo_policy_explain` → `operations.git_remote_available` (reported capability)
+and `operations.git_push_mode`. In a ship repository the latter defaults to
+`normal`. Set it to `disabled` to keep fetch, pull and local commits without
+push, or to `force-with-lease` to additionally permit a separately requested,
+lease-checked rewrite. It never grants remote access outside ship mode.
 
 ## List Repositories
 
@@ -294,13 +300,13 @@ Even a read-only review needs writes for task artifacts under
 `.chatgpt/codex-runs/`. Stdio uses that existing queue; only the separate
 runner and Control Plane execute work. The flag adds just
 `repo_prepare_codex_task`, `repo_write_codex_task`, `repo_agent_runs`,
-`repo_codex_review` and `repo_cancel_codex_task`
+`repo_agent_operation`, `repo_codex_review` and `repo_cancel_codex_task`
 to the default tools. It grants no permissions.
 
 Ubuntu acceptance, in one SpineCodex session:
 
 1. Stop the HTTP bridge and tunnel. Leave the local runner and Control Plane
-   worker running. Connect over stdio and check the five additional tools.
+   worker running. Connect over stdio and check the six additional tools.
 2. Preview a new review with `repo_prepare_codex_task` and
    `"runner":{"mode":"queued","requested_runner":"pi_rpc"}`. Name the files to
    inspect in the prompt, give a narrow `authorization_scope` and forbid edits.
@@ -450,9 +456,29 @@ In the `repo_write_codex_task` payload, request permissions for this run:
 Both options are optional. `sandbox` accepts `read-only`, `workspace-write`,
 or `danger-full-access` (no Codex sandbox). `approval_policy` accepts `on-request`,
 `on-failure`, `untrusted`, or `never`. Omit either to use the runtime's defaults.
-With `CODEX_MCP_PERMISSION_MODE=inherit`, Codex resolves permissions from its own
-configuration and session instead of applying these overrides. Runtime permissions
-do not change the task's authorized paths.
+The default is inheritance unless local defaults are configured. Even with
+`CODEX_MCP_PERMISSION_MODE=inherit`, explicit fields override inherited defaults.
+Set the same optional comma-separated `CODEX_MCP_ALLOWED_SANDBOXES` and
+`CODEX_MCP_ALLOWED_APPROVAL_POLICIES` on the client and worker to limit them.
+An excluded setting or an unconfirmed explicit override fails before model input.
+The App Server still enforces its local policy. Runtime permissions do not grant
+Bridge any new paths, Git capabilities or operating-system privileges.
+
+For a deployment that must prevent unapproved worktree changes, enforce the
+restriction in Codex, not by matching Git commands in approval prompts. Use a
+working OS sandbox with `workspace-write` or `read-only`, keep the Git
+metadata (including the common Git directory of a linked checkout) protected,
+and limit writable roots to the checkout and required scratch locations. Use
+`on-request` with `approvals_reviewer = "user"`; review the requested action
+and any expanded filesystem access before granting it. Decline requests that
+would manage worktrees or whose effects cannot be determined. Legitimate Git
+operations that need to write protected metadata can use a one-time approval.
+
+Use [Codex administrator requirements](https://developers.openai.com/codex/config-reference)
+to restrict sandbox modes and approval reviewers; make sure other enabled
+tools or MCP servers cannot write those paths outside that boundary. Full
+Access and inherited unrestricted policies do not provide this protection.
+Bridge does not attest the host sandbox or apply Codex permissions to Pi.
 
 ### Queue a new Pi task
 
@@ -680,7 +706,10 @@ Recording the request is the whole local effect:
 - Repeating the command is idempotent: the first request wins, so later requests
   return the same `requested_at` without a second artifact write.
 - `repo_agent_runs` shows delivery in `run.cancel` and Plane interruption
-  timestamps in `run.control_plane.interruptState`. The private stop record is
+  timestamps in `run.control_plane.interruptState`. Use
+  [`repo_agent_operation`](TOOL_SURFACE.md#repo_agent_operation) with
+  `run.operation_id` for Worker claim, dispatch, ACK and effect evidence.
+  The private stop record is
   hidden from generic read, search, tree, status and diff views.
 
 What the lease-holding runner does with a recorded intent:
@@ -808,6 +837,7 @@ Enable them per repo in `config.local.json`:
       },
       "operations": {
         "enabled": true,
+        "git_branch_enabled": true,
         "git_stage_enabled": true,
         "git_commit_enabled": true,
         "validation_enabled": true,

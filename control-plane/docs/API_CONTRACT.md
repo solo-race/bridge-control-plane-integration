@@ -134,39 +134,69 @@ interactions, workflow plans and diagnostic evidence, including raw audits.
 
 ## Write policy
 
-Unless permission inheritance is enabled, server-level default write policy is
-configured by environment/config:
-
-- `CODEX_MCP_DEFAULT_SANDBOX`, default `read-only`
-- `CODEX_MCP_DEFAULT_APPROVAL_POLICY`, default `on-request`
-- JSON config fields `default_sandbox_policy` and `default_approval_policy`
-
-Explicit tool arguments always win over server defaults. A client may submit one
-task with a stricter or more permissive policy without changing the server
-configuration.
-
-Plan Mode has a sandbox floor. When `codex_start_plan_workflow` or
-`codex_submit_task` with `collaboration_mode="plan"` resolves to `read-only`,
-MCP sends `workspace-write` to app-server instead. Status output includes
-`requestedSandbox`, `effectiveSandbox`, `runtimePolicyAdjusted`, and
-`runtimePolicy` so clients can audit the adjustment. Non-plan write operations
-keep normal sandbox semantics.
-
 ### Native permission inheritance
 
-`CODEX_MCP_PERMISSION_MODE=inherit` opts into Codex App Server permission
-resolution. MCP does not send `sandbox`, `sandboxPolicy`, `permissions`, or
-`approvalPolicy` on `thread/start`, `thread/resume`, or `turn/start`. The
-app server resolves permissions for the working directory, Codex configuration,
-and session history. MCP neither selects a named permissions profile nor maps
-repositories to profiles. Its existing project authorization still applies.
+The MCP server and worker inherit omitted permissions from Codex by default.
+Set `CODEX_MCP_PERMISSION_MODE` to `inherit` or `configured` on both processes.
+Explicit MCP defaults select `configured` unless the mode is set. These are
+`CODEX_MCP_DEFAULT_SANDBOX` and `CODEX_MCP_DEFAULT_APPROVAL_POLICY` (JSON
+`default_sandbox_policy` and `default_approval_policy`). Configured mode uses
+`read-only` and `on-request` for unset defaults. Finish queued operations before
+changing mode, defaults, allowlists or worker version.
 
-MCP still accepts the existing policy inputs for clients, but neither
-`sandbox` nor `approval_policy` overrides Codex permissions in this mode.
-The MCP write defaults and Plan Mode sandbox floor do not apply. A null
-effective policy in an MCP response means MCP did not set an override, not
-that the Codex session is unrestricted. The submitting MCP server and worker
-must use the same mode; finish queued work before switching.
+- `sandbox`: `read-only`, `workspace-write`, or `danger-full-access`.
+- `approval_policy`: `on-request`, `on-failure`, `untrusted`, or `never`.
+- Omit a field or pass null to use its default. Where supported,
+  `respect_existing` leaves the field to Codex even in configured mode;
+  `never_auto_approve` maps to `never`. Steering cannot change permissions.
+- Optional nonempty JSON arrays `allowed_sandboxes` and
+  `allowed_approval_policies` (or comma-separated `CODEX_MCP_ALLOWED_SANDBOXES`
+  and `CODEX_MCP_ALLOWED_APPROVAL_POLICIES`) constrain **both** requested and
+  inherited values. Without a list, Codex remains the authority for that field.
+  These limits do not change the project allowlist or grant host privileges.
+- A disallowed override fails before queueing (`CODEX_PERMISSION_DENIED`).
+  A replay with changed permission inputs is rejected, not resubmitted.
+  App Server rejection, missing required evidence or a policy mismatch fails
+  the operation before model input. Inspect `lastError` and `runtimePolicy`.
+  For a failed operation with no turn, `reconciliationState.preTurnRejection`
+  distinguishes a local or attestation refusal (`CODEX_PERMISSION_DENIED`)
+  from a matched thread RPC error (`CODEX_SEND_FAILED`, with its method).
+  Only the former establishes a policy refusal. A timeout, malformed reply
+  or error text alone is not authoritative. Neither code implies a turn ran.
+  Upgrade client and worker together: both permission modes now require a
+  matching permission contract in the worker fingerprint.
+
+In Bridge mode (`CODEX_WORKSPACE_BRIDGE_CONFIG`), Codex's sandbox and native
+approval policy govern Git and other execution. An authorized Plane operator
+reviews command, file and permission requests for the recorded turn; they are
+not answerable through Bridge's `repo_write_agent_reply`. To prevent unapproved
+worktree changes, protect the checkout's Git metadata (including the common Git
+directory) with a bounded host sandbox and require explicit authorization for
+expanded access. Full Access and unrestricted inherited policies do not provide
+that boundary.
+
+For example, requesting Full Access without an approval override in inheritance
+mode may produce this `codex_get_operation_status` block:
+
+```json
+{
+  "runtimePolicy": {
+    "mode": "default", "source": "codex", "runtimePolicyAdjusted": false,
+    "requestedSandbox": "danger-full-access", "requestedApprovalPolicy": null,
+    "effectiveSandbox": "danger-full-access", "effectiveApprovalPolicy": null,
+    "appliedSandbox": "danger-full-access", "appliedApprovalPolicy": "on-request",
+    "appliedSource": "thread/start"
+  }
+}
+```
+
+`requested*` is the original request; `effective*` is what Plane resolved to
+send (null = omit). `applied*` comes only from the matching `thread/start`,
+`thread/resume` or `thread/fork` response's `sandbox.type` and `approvalPolicy`.
+Null means unknown, not unrestricted. A requested or locally restricted field
+must be confirmed. A turn reuses the confirmed sandbox policy for overrides;
+`turn/start` does not itself attest permissions. Neither the profile contents
+nor paths from the sandbox are exposed in this block.
 
 ## Execution modes and central worker
 
@@ -294,6 +324,28 @@ command is not proof of interruption. Check `result.requestAccepted`,
 `result.terminalConfirmed` and `result.interrupted`, then read the operation.
 See [command delivery evidence](EXECUTION_LIFECYCLE.md#command-delivery-evidence).
 
+Pass `include_controls: true` to `codex_get_operation_status` on a task to
+inspect its current attempt's most recent 20 steer operations and 20 directed
+commands. `controls.truncated` indicates an older page was omitted. To look
+up one steer (even outside the page), supply its `steer_operation_id` along
+with the task's `operation_id`. This selects only a matching steer; a foreign
+ID yields no receipt. The default poll does not collect this history.
+
+- `controls.steers[]` includes the operation ID, recorded status, enqueue,
+  claim and start times, and `steerState` below. The task status, not the
+  control row, is the current evidence for the targeted turn.
+- `controls.commands[]` contains only IDs, command type/status, timestamps,
+  `delivery` milestones/reason and boolean `result` evidence. An answer
+  also includes its interaction ID, current status and resolution time.
+  The server request response travels one way: a successful pipe write
+  does not generate a second app-server RPC acknowledgement.
+- No instructions, answers, command output or logs are copied into
+  `controls`. This history reports persisted command evidence; it neither
+  settles nor sends commands. If a command remains queued or running and
+  the Worker is unavailable, use `codex_get_worker_command_status` with its
+  ID for targeted recovery. A missing milestone is not evidence that a write
+  did not occur.
+
 ## External live-test client
 
 The [external client](EXTERNAL_MCP_CLIENT.md) is a checkout-only development
@@ -393,6 +445,9 @@ Status payloads for `steer_turn` include normal operation fields plus:
 - `steerState.targetThreadId`
 - `steerState.targetTurnId`
 - `steerState.clientUserMessageId`
+- `steerState.dispatchingAt`, `sentAt`, `acknowledgedAt`, `rejectedAt` when
+  recorded (otherwise null). Acceptance means the app-server confirmed
+  delivery; neither acceptance nor completion proves the model followed it.
 
 If the target turn is missing, MCP returns `CODEX_TURN_NOT_FOUND`. If the target
 turn is terminal or belongs to another thread, MCP returns `INVALID_ARGUMENT`.
@@ -417,9 +472,8 @@ Inputs specific to `fork_thread`:
 - `model`: optional model override.
 - `approval_policy`: optional approval policy for the fork and first turn.
 - `sandbox`: optional sandbox mode for the fork and first turn.
-- `fork_config`: optional object passed to app-server as `config`. It is not
-  forwarded in inherit mode because free-form Codex config can override
-  permissions.
+- `fork_config`: optional string fields `model_reasoning_effort` and
+  `model_reasoning_summary` only. Other fields could bypass permission checks.
 - `ephemeral`: default `false`.
 
 Status payloads for `fork_thread` include normal operation fields plus:
@@ -492,16 +546,16 @@ destructive action and needs a separate confirmation and threat model.
 3. Approve with `codex_approve_plan` only after the plan is valid for the task.
 4. Poll the same workflow until the final report is ready.
 
-With MCP-managed policy, if the Plan Mode caller passes `read-only`, or the
-server default is `read-only`, MCP raises the effective sandbox to
-`workspace-write`. More permissive values are passed through. The workflow ack
-and later status include:
+In configured mode only, an omitted sandbox uses at least `workspace-write`
+for Plan Mode. `runtimePolicyAdjusted` marks a raised default. Explicit
+`read-only` is never raised. The workflow reports the current operation's
+`runtimePolicy`; use `planOperation` and `executionOperation` for each phase.
 
-- `requestedSandbox`: sandbox requested by the caller or server default.
-- `effectiveSandbox`: sandbox sent to app-server.
-- `runtimePolicyAdjusted`: `true` when MCP raised `read-only` to
-  `workspace-write`.
-- `runtimePolicy`: compact policy block with approval policy and sandbox floor.
+New policy receipts omit the legacy Plan-only fields `sandboxFloor`,
+`sandboxPolicyAdjusted`, `approvalPolicyAdjusted`, and `adjustmentReason`.
+Use `runtimePolicyAdjusted` and the requested, effective, and applied policy
+fields instead. Historical receipts can still include the legacy fields; an
+older receipt without applied values does not confirm the runtime's policy.
 
 `latestPlan` includes quality fields:
 
@@ -562,7 +616,7 @@ plan hash without starting execution. It is idempotent for the same workflow and
 candidate hash. After adoption, poll `codex_get_workflow_status` again and use
 the normal approve path.
 
-When a workflow using MCP-managed policy has already failed or become orphaned
+When a workflow has already failed or become orphaned
 because of a bad runtime policy, use `codex_repair_issue` with
 `action="retry_workflow_with_runtime_policy"`. The action defaults to
 `dry_run=true`.
@@ -609,6 +663,9 @@ Inputs:
 - `delivery`: optional `inline` or `detached`.
 - `client_request_id`: strict start idempotency key.
 - `model`, `sandbox`, and `approval_policy`: optional per-call overrides.
+  Use `delivery="inline"` for permission overrides, configured defaults or
+  local allowlists. A detached review cannot report its own thread policy;
+  with native inheritance its applied fields remain unknown.
 
 Target mapping to app-server:
 

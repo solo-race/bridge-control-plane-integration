@@ -75,8 +75,9 @@ last scan and claim, the single active run, upstream worker status, bounded
 warning codes, the runs whose expired recovery window blocks new work for that
 repository, plus the publisher identity used to keep one daemon per
 repository. `repo_agent_runs` reports the record as readiness, liveness,
-upstream status, and the admission block, and never exposes the publisher
-identity, upstream operation, thread, or turn identifiers.
+upstream status, and the admission block. It omits the publisher identity,
+thread and turn identifiers. A bound run can separately report its main
+`operation_id` for [control receipts](TOOL_SURFACE.md#repo_agent_operation).
 
 Delegation artifacts are local working state under `.chatgpt/` and should not
 be committed or published. Generic read, search, tree, status, and diff views
@@ -118,7 +119,10 @@ last recorded upstream status (`control_plane_status`) from live activity:
 - `runtime.active_runtime_ms` combines session checkpoints and the attempt's
   outstanding charge. Parked user-input time is excluded. A known trusted
   terminal event caps the final interval; reading a terminal run later does
-  not add time.
+  not add time. New sessions record the absorbed status revision so a restart
+  during a pause cannot count the same interval twice. See
+  [run diagnostics](TOOL_SURFACE.md#repo_agent_runs) for dispatch, turn
+  and permission evidence.
 
 In detail, `run.status.execution` records operation status, process exit code
 when known, session delivery, [observed actions](../../control-plane/docs/API_CONTRACT.md#observed-actions),
@@ -138,6 +142,9 @@ An unsubmitted queue entry can be stopped locally without claiming a Plane turn.
 `unknown` or `not_observed`. Tests can fail on a completed turn. The report,
 `git_diff`, artifact hashes and warnings are evidence, not a score. A healthy
 service or a successful log query says nothing about the turn's outcome.
+Artifact metadata is not a copy of the files. Run-scoped
+[downloads](TOOL_SURFACE.md#repo_download_file) check the recorded SHA-256
+and keep delivery receipts outside the checkout, independent of task state.
 
 `repo_write_agent_reply` requires the exact run, turn index, question hash, and
 one answer for every current question. It rejects stale and duplicate replies

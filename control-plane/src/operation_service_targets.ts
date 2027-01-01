@@ -3,7 +3,7 @@ import { canonical_existing_path, is_allowed_path, is_directory, path_key, proje
 import { busy, invalid_argument, project_not_found, thread_not_found, turn_not_found } from "./errors.js";
 import { operation_request_from_row } from "./operation_payloads.js";
 import { OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES } from "./statuses.js";
-import { PI_SELECTION_FIELDS } from "./tool_inputs.js";
+import { PI_SELECTION_FIELDS, require_same_permissions } from "./tool_inputs.js";
 import type { ToolService } from "./tools.js";
 
 /** Resolve a target from trusted local records, never from the queued request alone. */
@@ -216,7 +216,7 @@ export class OperationTargets {
         throw invalid_argument("This client request ID belongs to a different task target.");
       }
     }
-    if (runner !== "pi_rpc") return;
+    if (runner !== "pi_rpc") return require_same_permissions(request, args);
     const chat = optional_string(args.chat_id);
     const project = optional_string(args.project_id);
     const same = operation_type === "start_chat"

@@ -77,8 +77,12 @@ export function config_fingerprint_summary(config: ServerConfig): Payload {
     stateDbPath: config_path(config.state_db_path),
     codexBinaryPath: config_path(config.codex_binary_path),
     allowedRoots: config.allowed_roots.map(path => config_path(path)),
-    ...(config.inherit_permissions && { permissionMode: "inherit" }),
-    // Preserve the durable identity for stock defaults and inherited policy.
+    // Pre-receipt workers could ignore overrides or widen configured Plan
+    // permissions. Neither mode can safely share claims with those workers.
+    permissionContract: 2,
+    permissionMode: config.inherit_permissions ? "inherit" : "configured",
+    ...(config.allowed_sandboxes && { allowedSandboxes: config.allowed_sandboxes }),
+    ...(config.allowed_approval_policies && { allowedApprovalPolicies: config.allowed_approval_policies }),
     // Only effective overrides participate; neither process can silently
     // resolve a missing permission against a different default.
     ...(!config.inherit_permissions && config.default_approval_policy !== "on-request"

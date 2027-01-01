@@ -2,6 +2,7 @@ import { AGENT_RUNNER_RUNS_DIR } from "./delegation-control-artifacts.js";
 
 export const DEFAULT_OPERATIONS_POLICY = {
   enabled: false,
+  git_branch_enabled: false,
   git_stage_enabled: false,
   git_commit_enabled: false,
   validation_enabled: false,
@@ -22,6 +23,7 @@ export const DEFAULT_OPERATIONS_POLICY = {
 };
 
 export const SHIP_VALIDATION_TEST_PATH_GLOBS = ["tests/**", "**/*.test.ts", "**/*.spec.ts"];
+export const GIT_PUSH_MODES = ["disabled", "normal", "force-with-lease"] as const;
 
 // The CLI persists capabilities, not a mode name. Validation can be opted out of independently.
 export function hasShipOperations(operations?: Partial<Record<

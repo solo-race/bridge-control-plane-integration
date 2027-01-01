@@ -66,6 +66,8 @@ export class DiagnosticReads extends DiagnosticEvidence {
     const { config } = this.ctx;
     return {
       defaultModel: config.default_model,
+      permissionMode: config.inherit_permissions ? "inherit" : "configured",
+      allowedSandboxes: config.allowed_sandboxes, allowedApprovalPolicies: config.allowed_approval_policies,
       defaultApprovalPolicy: config.inherit_permissions ? null : config.default_approval_policy,
       defaultSandboxPolicy: config.inherit_permissions ? null : config.default_sandbox_policy,
       startAppServerForReadTools: false, // Retain the v1 passive-read hint for clients, not as a setting.

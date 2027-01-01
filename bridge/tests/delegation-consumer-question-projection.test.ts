@@ -6,7 +6,7 @@ import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
-import { runPaths } from "../src/delegation/run-store.js";
+import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
 import { normalizePendingInteractionProjection } from "../src/runner/question-artifact-projection.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
@@ -375,7 +375,8 @@ describe("DelegationConsumer question projection", () => {
       turn_index: 1,
       questions: [{ question_id: "q-1", prompt: "Proceed?", options: ["yes", "no"] }]
     });
-    expect(JSON.stringify(result)).not.toContain("operation-1");
+    expect(result.run?.operation_id).toBe("operation-1");
+    expect(JSON.stringify(result).replace('"operation_id":"operation-1"', "")).not.toContain("operation-1");
     expect(JSON.stringify(result)).not.toContain("thread-1");
     expect(JSON.stringify(result)).not.toContain("turn-1");
     expect(JSON.stringify(result)).not.toContain("upstream");
@@ -386,6 +387,16 @@ describe("DelegationConsumer question projection", () => {
     expect(stopping.run?.cancel?.state).toBe("requested");
     expect(stopping.run?.interaction).toBeUndefined();
     expect(stopping.next_tool_payloads.repo_write_agent_reply).toBeUndefined();
+  });
+
+  test("projects a user question while leaving the concurrent permission request to the Plane operator", async () => {
+    const fixture = await createFixture("projection-with-permission");
+    const runId = "2026-09-05T100002Z-projection-permission";
+    const consumer = await submit(fixture, runId);
+    await expect(consumer.observeAndMapSubmitted({ repoId: "fixture", runId })).resolves.toMatchObject({
+      status: { status: "awaiting_input" }
+    });
+    expect((await readControlPlaneState(fixture.root, runId))?.projection?.interaction_id).toBe("interaction-input");
   });
 
   test("selects one stable interaction and does not advance from a local reply", async () => {
@@ -607,6 +618,44 @@ describe("DelegationConsumer question projection", () => {
     }
   });
 
+  test.each([
+    ["reconcile", false], ["reconcile", true], ["poll", false], ["poll", true]
+  ] as const)("a crash after session publication cannot double charge or interrupt a parked run (%s, reset=%s)", async (entry, reset) => {
+    const fixture = await createFixture("projection-valid");
+    const runId = "2026-09-05T100012Z-projection-clock";
+    const input = { repoId: "fixture", runId };
+    let clock = Date.now();
+    const now = () => new Date(clock);
+    await writeQueuedV3Run(fixture.root, runId, { runner: "codex_app_server", max_runtime_ms: 60_000 });
+    const consumer = await restartConsumer(fixture, now);
+    await consumer.claim(input);
+    const running = await consumer.submitClaimed(input);
+    const attempts = new DelegationAttemptStore(fixture.root);
+    clock += 40_000;
+    const projected = await consumer.observeAndMapSubmitted(input);
+    expect(projected.status.status).toBe("awaiting_input");
+    await consumer.close();
+    // Recreate the two durable write boundaries: session is published, but
+    // the attempt reset and the lifecycle transition are separate writes.
+    await new DelegationRunStore(fixture.root).writeStatus(running.status);
+    if (!reset) await attempts.write({ ...(await attempts.read("fixture", runId))!, runtime_active_ms: 40_000 });
+    clock += 3_600_000;
+    const runs = new AgentRunsService(fixture.root, new PathSandbox(fixture.root), { now });
+    const budget = async () => (await runs.read({ repo_id: "fixture", run_id: runId })).run?.runtime;
+    expect(await budget()).toMatchObject({ active_runtime_ms: 40_000, remaining_runtime_ms: 20_000 });
+    const restarted = await restartConsumer(fixture, now);
+    if (entry === "poll") {
+      await restarted.acquireLease(input);
+      expect((await restarted.observeSubmitted(input)).status.status).toBe("running");
+      expect((await restarted.pollSubmitted(input)).status.status).toBe("awaiting_input");
+    } else {
+      expect((await restarted.reconcileSubmission(input)).status.status).toBe("awaiting_input");
+    }
+    expect(await new CancelIntentStore(fixture.root).read("fixture", runId)).toBeUndefined();
+    expect((await attempts.read("fixture", runId))?.runtime_active_ms).toBe(0);
+    expect(await budget()).toMatchObject({ active_runtime_ms: 40_000, remaining_runtime_ms: 20_000 });
+  });
+
   test("does not write projection artifacts after the run lease is lost", async () => {
     const fixture = await createFixture("projection-valid");
     const runId = "2026-09-05T100012Z-projection-lease-loss";
@@ -684,8 +733,9 @@ async function submit(fixture: { root: string; registry: RootRegistry; executabl
   return consumer;
 }
 
-async function restartConsumer(fixture: { registry: RootRegistry; executablePath: string }): Promise<DelegationConsumer> {
+async function restartConsumer(fixture: { registry: RootRegistry; executablePath: string }, now?: () => Date): Promise<DelegationConsumer> {
   const consumer = new DelegationConsumer({
+    now,
     registry: fixture.registry,
     controlPlane: { executablePath: fixture.executablePath, callTimeoutMs: 5_000 }
   });

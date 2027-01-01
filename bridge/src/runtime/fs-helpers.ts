@@ -17,8 +17,10 @@ export async function atomicWriteJson(path: string, value: unknown): Promise<voi
   await atomicWriteFile(path, Buffer.from(`${JSON.stringify(value, null, 2)}\n`, "utf8"));
 }
 
-export async function atomicWriteFile(path: string, content: Buffer | string, existingMode?: number): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
+export async function atomicWriteFile(
+  path: string, content: Buffer | string, existingMode?: number, { createParents = true } = {}
+): Promise<void> {
+  if (createParents) await mkdir(dirname(path), { recursive: true });
   const tempPath = `${path}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   try {
     if (existingMode !== undefined && process.platform !== "win32") {

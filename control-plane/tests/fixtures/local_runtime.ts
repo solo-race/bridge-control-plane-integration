@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Minimal Codex/Pi child for the local CLI and Bridge smokes. Not an MCP server.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { createInterface } from "node:readline";
@@ -20,6 +21,7 @@ function emit(payload: Payload) {
 
 async function codex(workspace: string) {
   let ids = { threadId: "", turnId: "" };
+  let sandbox = { type: "readOnly" };
   const { WORKER_SMOKE_QUESTION_RUN: ask, WORKER_SMOKE_STEER_RUN: steer, WORKER_SMOKE_CANCEL_RUN: cancel } = process.env;
   function item(item: Payload) { emit({ method: "item/completed", params: { ...ids, item } }); }
   function finish(text?: string) {
@@ -34,7 +36,10 @@ async function codex(workspace: string) {
     else if (method === "thread/start") {
       assert.equal(params.cwd, workspace);
       ids = { threadId: randomUUID(), turnId: randomUUID() };
-      reply({ thread: { id: ids.threadId } });
+      assert(!("sandboxPolicy" in params));
+      sandbox = { type: params.sandbox === "danger-full-access" ? "dangerFullAccess"
+        : params.sandbox === "workspace-write" ? "workspaceWrite" : "readOnly" };
+      reply({ thread: { id: ids.threadId }, sandbox, approvalPolicy: params.approvalPolicy ?? "on-request" });
     } else if (method === "thread/name/set") {
       assert.equal(params.threadId, ids.threadId);
       reply();
@@ -43,9 +48,18 @@ async function codex(workspace: string) {
       assert.equal(params.threadId, ids.threadId);
       const prompt = params.input[0].text;
       if (prompt === "stall before acceptance") continue;
+      const scopedCommit = ask && prompt.includes("/" + ask + "/PROMPT.md");
+      if (scopedCommit) {
+        assert.deepEqual(sandbox, { type: "dangerFullAccess" });
+        assert.deepEqual(params.sandboxPolicy, sandbox);
+        assert.equal(params.approvalPolicy, "never");
+        const task = readFileSync(join(workspace, ".chatgpt", "codex-runs", ask, "PROMPT.md"), "utf8");
+        assert.match(task, /Allowed changes: \["README\.md"\]/);
+        assert.match(task, /Git writes: only ordinary commits/);
+      }
       reply({ turn: { id: ids.turnId } });
-      if (prompt === "ask" || (ask && prompt.includes("/" + ask + "/PROMPT.md"))) {
-        emit({ id: "question", method: "item/tool/requestUserInput",
+      if (prompt === "ask" || scopedCommit) {
+        emit({ id: scopedCommit ? "commit-question" : "question", method: "item/tool/requestUserInput",
           params: { ...ids, questions: [{ id: "q", question: "Which file?" }] } });
       } else if (prompt === "approve" || (cancel && prompt.includes("/" + cancel + "/PROMPT.md"))) {
         emit({ id: "approval", method: "item/commandExecution/requestApproval", params: ids });
@@ -56,7 +70,7 @@ async function codex(workspace: string) {
           ? { type: "fileChange", changes: [{ path: "output.txt" }], status: "completed" }
           : { type: "plan", id: "one", text: "Only a plan" });
         finish();
-      } else finish(params.sandboxPolicy.type + ": " + prompt);
+      } else finish((params.sandboxPolicy ?? sandbox).type + ": " + prompt);
     } else if (method === "turn/steer") {
       assert.equal(params.expectedTurnId, ids.turnId);
       reply(ids);
@@ -65,9 +79,16 @@ async function codex(workspace: string) {
       assert.equal(params.turnId, ids.turnId);
       emit({ method: "turn/completed", params: { ...ids, turn: { id: ids.turnId, status: "interrupted" } } });
       reply();
-    } else if (id === "question") {
-      if (ask) {
+    } else if (id === "question" || id === "commit-question") {
+      if (id === "commit-question") {
         assert.deepEqual(result.answers, { q: { answers: ["README.md"] } });
+        // This fixture stands in for the agent, not for Git or the Runner.
+        const readme = join(workspace, "README.md");
+        assert.equal(readFileSync(readme, "utf8"), "# Fixture\n");
+        appendFileSync(readme, "README.md\n");
+        const git = (...args: string[]) => execFileSync("git", args, { cwd: workspace });
+        git("add", "--", "README.md");
+        git("-c", "user.name=fixture", "-c", "user.email=fixture@example.org", "commit", "-qm", "scoped update", "--", "README.md");
         item({ type: "commandExecution", id: "test-1", command: "node --test", status: "completed", exitCode: 0 });
       }
       finish(result.answers.q.answers[0]);

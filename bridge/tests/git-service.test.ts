@@ -21,7 +21,11 @@ describe("GitService", () => {
     await git(root, ["switch", "main"]);
     await git(root, ["commit", "--allow-empty", "-m", "Local one"]);
 
-    const counts = { origin_ref: "refs/remotes/origin/main", ahead: 1, behind: 2 };
+    const counts = {
+      source_ref: "HEAD", source_sha: await git(root, ["rev-parse", "main"]),
+      origin_ref: "refs/remotes/origin/main", remote_sha: await git(root, ["rev-parse", "tracking-fixture"]),
+      ahead: 1, behind: 2
+    };
     expect(await service.aheadBehind()).toEqual(counts);
     await expect(service.aheadBehind("missing")).rejects.toMatchObject({ code: "GIT_ERROR" });
 
@@ -164,5 +168,6 @@ async function createGitFixture() {
 }
 
 async function git(cwd: string, args: string[]) {
-  await execFileAsync("git", args, { cwd, env: { PATH: process.env.PATH ?? "" } });
+  const { stdout } = await execFileAsync("git", args, { cwd, env: { PATH: process.env.PATH ?? "" } });
+  return stdout.trim();
 }

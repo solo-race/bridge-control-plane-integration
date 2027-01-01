@@ -1,7 +1,7 @@
 import { sha256 } from "../runtime/sha256.js";
 import type { CodexRunManifest } from "./codex-run-manifest.js";
 import { delegationBaselineSha256V3, delegationTaskSha256V3 } from "./delegation-v3-normalizer.js";
-import { renderDelegationPromptV3 } from "./delegation-v3-renderer.js";
+import { matchesDelegationPromptV3 } from "./delegation-v3-renderer.js";
 
 // Submission-only integrity check. Historical records are never re-rendered
 // or judged against the current prompt format.
@@ -22,6 +22,6 @@ export function evaluateCodexRunIntegrity(
   if (delegationTaskSha256V3(manifest.task) !== manifest.task_sha256) warnings.push("DELEGATION_V3_TASK_BINDING_MISMATCH");
   if (prompt === undefined) warnings.push("CODEX_PROMPT_MISSING");
   else if (sha256(prompt) !== manifest.prompt_sha256 || Buffer.byteLength(prompt) !== manifest.prompt_byte_count
-    || renderDelegationPromptV3(manifest) !== prompt) warnings.push("CODEX_MANIFEST_PROMPT_BINDING_MISMATCH");
+    || !matchesDelegationPromptV3(manifest, prompt)) warnings.push("CODEX_MANIFEST_PROMPT_BINDING_MISMATCH");
   return { integrity: { manifest_bound: warnings.length === 0 }, warnings };
 }

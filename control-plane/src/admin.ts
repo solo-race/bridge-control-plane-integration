@@ -49,6 +49,7 @@ function bridge_server(path: string, config: ServerConfig): ServerEntry {
     "CODEX_CONTROL_PLANE_MCP_CONFIG", "CODEX_MCP_PERMISSION_MODE", "CODEX_MCP_PI_BINARY", "CODEX_BINARY_PATH",
     "CODEX_MCP_DEFAULT_MODEL", "CODEX_MCP_DEFAULT_EFFORT", "CODEX_MCP_DEFAULT_APPROVAL_POLICY",
     "CODEX_MCP_DEFAULT_SANDBOX", "CODEX_MCP_DEFAULT_SANDBOX_POLICY",
+    "CODEX_MCP_ALLOWED_SANDBOXES", "CODEX_MCP_ALLOWED_APPROVAL_POLICIES",
   ]) {
     const value = process.env[key];
     if (value !== undefined) env[key] = value;

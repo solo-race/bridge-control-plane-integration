@@ -6,6 +6,7 @@ import { CodexAppServerClient } from "../src/codex_app_server.js";
 import { command_delivery } from "../src/command_delivery.js";
 import { ServerConfig } from "../src/config.js";
 import { PROBE_AFTER_MS } from "../src/execution_observation.js";
+import { COMMAND_APPROVAL_METHOD, FILE_APPROVAL_METHOD, PERMISSIONS_APPROVAL_METHOD } from "../src/pending_interactions.js";
 import { McpStorage } from "../src/storage.js";
 import { fixture_executable, remove_fixture } from "./service_fixture.js";
 import { fixture_directory } from "./temp_fixture.js";
@@ -28,9 +29,9 @@ afterEach(async () => {
   await remove_fixture(root);
 });
 
-function start_turn(prompt: string) {
+function start_turn(prompt: string, approval_policy = overrides.approval_policy) {
   return client.turn_start({
-    ...overrides, thread_id: "thread", chat_id: "chat", cwd: root, effort: "high", summary: "auto",
+    ...overrides, approval_policy, thread_id: "thread", chat_id: "chat", cwd: root, effort: "high", summary: "auto",
     input_items: [{ type: "text", text: prompt }],
   });
 }
@@ -345,32 +346,42 @@ it("single-flights concurrent initialization and handles out-of-order, large and
   expect(events.findIndex(e => e.method === "initialized")).toBeLessThan(events.findIndex(e => e.method === "slow"));
 });
 
-it("allows model settings without bypassing permission inheritance on start, resume, turn or fork", async () => {
-  config.inherit_permissions = true;
-  const start = await client.thread_start({ ...overrides, cwd: root, reasoning_effort: "high" });
+it("omits inherited fields and sends explicit permissions in the correct thread and turn wire formats", async () => {
+  const start = await client.thread_start({
+    cwd: root, model: "custom", reasoning_effort: "high", approval_policy: null, sandbox_policy: null,
+  });
   expect(start.params).toEqual({
     cwd: root, serviceName: "codex-control-plane-mcp", model: "custom", config: { model_reasoning_effort: "high" },
   });
   const resume = await client.thread_resume("thread", root, 3, { model: "custom", reasoning_effort: "high" });
   expect(resume.params).toEqual({ threadId: "thread", cwd: root, model: "custom", config: { model_reasoning_effort: "high" } });
+  const explicit = await client.thread_start({ ...overrides, cwd: root });
+  expect(explicit.params).toMatchObject({ approvalPolicy: "never", sandbox: "workspace-write" });
+  expect(explicit.params).not.toHaveProperty("sandboxPolicy");
+  expect((await client.thread_resume("thread", root, 3, { sandbox_policy: { type: "dangerFullAccess" } })).params)
+    .toEqual({ threadId: "thread", cwd: root, sandbox: "danger-full-access" });
+  expect(() => client.thread_fork({ thread_id: "thread", config: { default_permissions: "other" } })).toThrow("fork_config");
   const fork = await client.thread_fork({
-    thread_id: "thread", cwd: root, approval_policy: "never", sandbox: "workspace-write", config: { default_permissions: "other" },
+    thread_id: "thread", cwd: root, approval_policy: "never", sandbox: "workspace-write", config: { model_reasoning_effort: "high" },
   });
-  expect(fork.params).toEqual({ threadId: "thread", cwd: root, ephemeral: false });
+  expect(fork.params).toEqual({
+    threadId: "thread", cwd: root, ephemeral: false, approvalPolicy: "never", sandbox: "workspace-write",
+    config: { model_reasoning_effort: "high" },
+  });
   const started = await start_turn("hold");
   expect(started.params).toEqual({
     threadId: "thread", cwd: root, model: "custom", effort: "high", summary: "auto", input: [{ type: "text", text: "hold" }],
+    approvalPolicy: "never", sandboxPolicy: overrides.sandbox_policy,
   });
   expect(storage.get_tracked_turn(started.turn.id)).toMatchObject({
     status: "running", process_generation: 1, request_id: String(started._requestId), chat_id: "chat", project_path: root,
   });
   await client.turn_interrupt({ thread_id: "thread", turn_id: started.turn.id });
   expect(storage.get_tracked_turn(started.turn.id)?.status).toBe("interrupted");
-  config.inherit_permissions = false;
-  const explicit = await client.thread_start({ ...overrides, cwd: root });
-  expect(explicit.params).toMatchObject({ approvalPolicy: "never", sandboxPolicy: overrides.sandbox_policy });
-  expect((await client.thread_fork({ thread_id: "thread", sandbox: "read-only", config: { a: 1 } })).params)
-    .toMatchObject({ sandbox: "read-only", config: { a: 1 } });
+  config.allowed_sandboxes = ["read-only"];
+  expect(() => client.thread_start({ ...overrides, cwd: root })).toThrow("Local policy denies sandbox");
+  expect(() => client.thread_fork({ thread_id: "thread", sandbox: "workspace-write" })).toThrow("Local policy denies sandbox");
+  await expect(start_turn("must not run")).rejects.toThrow("Local policy denies sandbox");
 });
 
 it("tracks start/steer, late registration, snapshots and first-message delivery", async () => {
@@ -765,10 +776,19 @@ it("sends one generic registration error but never retries an uncertain wire res
     answers: 0, errors: [{ id: 0, code: -32603, message: "MCP failed to handle app-server request." }],
   }));
   // The original response may have reached the runtime even on a write error.
-  vi.spyOn(client, "respond_success").mockRejectedValueOnce(new Error("uncertain write"));
-  await expect(client.request("custom", {}, 0.1)).rejects.toMatchObject({ code: "CODEX_TIMEOUT" });
-  expect(client.respond_success).toHaveBeenCalledOnce();
-  expect(await client.request("answer count", {}, 2)).toMatchObject({ answers: 0, errors: [{ id: 0 }] });
+  const stdin: { write(line: string, callback: (error?: Error | null) => void): boolean } = client.process!.stdin;
+  const write = stdin.write.bind(stdin);
+  const writes = vi.spyOn(stdin, "write").mockImplementation((chunk, callback) => {
+    if (JSON.parse(chunk).id === "unknown")
+      return write(chunk, error => callback(error ?? new Error("uncertain write")));
+    return write(chunk, callback);
+  });
+  await client.request("custom", {}, 1);
+  await vi.waitFor(() => expect(client.last_error).toContain("uncertain write"));
+  expect(writes.mock.calls.filter(([chunk]) => JSON.parse(chunk).id === "unknown")).toHaveLength(1);
+  expect(await client.request("answer count", {}, 2)).toMatchObject({
+    answers: 0, errors: [{ id: 0 }, { id: "unknown", code: -32601, message: "Unsupported app-server request." }],
+  });
 });
 
 it("does not silently merge a string RPC id into a pending numeric id", async () => {
@@ -823,6 +843,26 @@ it("does not bind an old receipt from another request on the same connection", a
   const original = storage.get_tracked_turn(first.turn.id);
   await expect(start_turn("prior receipt")).rejects.toThrow("another request");
   expect(storage.get_tracked_turn(first.turn.id)).toEqual(original);
+});
+
+it.each([
+  { method: COMMAND_APPROVAL_METHOD, params: { command: "git worktree list --porcelain" }, answer: { decision: "accept" } },
+  { method: COMMAND_APPROVAL_METHOD, params: { command: "git commit -m 'Document git worktree add'" }, answer: { decision: "accept" } },
+  { method: COMMAND_APPROVAL_METHOD, params: { command: "git worktree add ../other" }, answer: { decision: "decline" } },
+  { method: COMMAND_APPROVAL_METHOD, params: { commandActions: [{ type: "unknown" }] }, answer: { decision: "decline" } },
+  { method: FILE_APPROVAL_METHOD, params: { reason: "Write protected files?" }, answer: { decision: "decline" } },
+  { method: PERMISSIONS_APPROVAL_METHOD, params: { reason: "Request filesystem access" }, answer: { permissions: {}, scope: "turn" } },
+])("routes $method ($params) through the native approval flow for a Bridge turn", async ({ method, params, answer }) => {
+  config.bridge_project_ids = { demo: "project" };
+  config.approval_response_timeout_seconds = 30;
+  const { turn } = await start_turn("approval:" + JSON.stringify({ method, params }), "on-request");
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const [interaction] = client.interactions.list_interactions();
+  expect(interaction).toMatchObject({ method, turnId: turn.id, status: "pending" });
+  expect(await client.request("answer count", {}, 2)).toMatchObject({ answers: 0, errors: [] });
+  expect(await client.interactions.answer(interaction.interactionId, answer,
+    { current_process_generation: client.process_generation })).toMatchObject({ answered: true });
+  expect(await client.request("answer count", {}, 2)).toMatchObject({ answers: 1, errors: [], lastAnswer: answer });
 });
 
 it("auto-declines an unanswered approval without blocking unrelated requests", async () => {

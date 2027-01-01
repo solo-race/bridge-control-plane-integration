@@ -148,15 +148,15 @@ const INPUT_SCHEMAS: Record<ToolName, InputSchema> = {
     },
     first_message_max_chars: messageChars,
     approval_policy: {
-      type: "string",
-      enum: ["never", "on-request", "on-failure", "untrusted", "respect_existing", "never_auto_approve"],
-      default: "on-request",
+      type: ["string", "null"],
+      enum: ["never", "on-request", "on-failure", "untrusted", "respect_existing", "never_auto_approve", null],
+      default: null,
     },
     collaboration_mode: { type: ["string", "null"], enum: ["default", "plan", null], default: null },
     sandbox: {
-      type: "string",
-      enum: ["danger-full-access", "workspace-write", "read-only", "respect_existing"],
-      default: "read-only",
+      type: ["string", "null"],
+      enum: ["danger-full-access", "workspace-write", "read-only", "respect_existing", null],
+      default: null,
     },
   }, ["chat_id", "message"]),
   codex_start_chat: schema({
@@ -168,9 +168,9 @@ const INPUT_SCHEMAS: Record<ToolName, InputSchema> = {
     sandbox: {
       type: ["string", "null"],
       enum: ["read-only", "workspace-write", "danger-full-access", null],
-      default: "read-only",
+      default: null,
     },
-    approval_policy: { type: ["string", "null"], enum: ["never", "on-request", "on-failure", "untrusted", null], default: "on-request" },
+    approval_policy: { type: ["string", "null"], enum: ["never", "on-request", "on-failure", "untrusted", null], default: null },
     collaboration_mode: { type: ["string", "null"], enum: ["default", "plan", null], default: null },
     timeout_seconds: startTimeout,
     first_message_timeout_seconds: {
@@ -191,9 +191,9 @@ const INPUT_SCHEMAS: Record<ToolName, InputSchema> = {
     sandbox: {
       type: ["string", "null"],
       enum: ["read-only", "workspace-write", "danger-full-access", null],
-      default: "read-only",
+      default: null,
     },
-    approval_policy: { type: ["string", "null"], enum: ["never", "on-request", "on-failure", "untrusted", null], default: "on-request" },
+    approval_policy: { type: ["string", "null"], enum: ["never", "on-request", "on-failure", "untrusted", null], default: null },
     client_request_id: optionalString,
     goal: {
       type: ["string", "null"],
@@ -237,9 +237,9 @@ const INPUT_SCHEMAS: Record<ToolName, InputSchema> = {
     sandbox: {
       type: ["string", "null"],
       enum: ["read-only", "workspace-write", "danger-full-access", null],
-      default: "read-only",
+      default: null,
     },
-    approval_policy: { type: ["string", "null"], enum: ["never", "on-request", "on-failure", "untrusted", null], default: "on-request" },
+    approval_policy: { type: ["string", "null"], enum: ["never", "on-request", "on-failure", "untrusted", null], default: null },
     timeout_seconds: startTimeout,
     first_message_max_chars: messageChars,
   }, ["target_type"]),
@@ -282,14 +282,14 @@ const INPUT_SCHEMAS: Record<ToolName, InputSchema> = {
       description: "Optional JSON Schema passed to app-server outputSchema for the execution turn final assistant message.",
     },
     approval_policy: {
-      type: "string",
-      enum: ["never", "on-request", "on-failure", "untrusted", "respect_existing", "never_auto_approve"],
-      default: "on-request",
+      type: ["string", "null"],
+      enum: ["never", "on-request", "on-failure", "untrusted", "respect_existing", "never_auto_approve", null],
+      default: null,
     },
     sandbox: {
-      type: "string",
-      enum: ["danger-full-access", "workspace-write", "read-only", "respect_existing"],
-      default: "read-only",
+      type: ["string", "null"],
+      enum: ["danger-full-access", "workspace-write", "read-only", "respect_existing", null],
+      default: null,
     },
     timeout_seconds: startTimeout,
     first_message_max_chars: messageChars,
@@ -335,14 +335,14 @@ const INPUT_SCHEMAS: Record<ToolName, InputSchema> = {
     },
     first_message_max_chars: messageChars,
     approval_policy: {
-      type: "string",
-      enum: ["never", "on-request", "on-failure", "untrusted", "respect_existing", "never_auto_approve"],
-      default: "on-request",
+      type: ["string", "null"],
+      enum: ["never", "on-request", "on-failure", "untrusted", "respect_existing", "never_auto_approve", null],
+      default: null,
     },
     sandbox: {
-      type: "string",
-      enum: ["danger-full-access", "workspace-write", "read-only", "respect_existing"],
-      default: "read-only",
+      type: ["string", "null"],
+      enum: ["danger-full-access", "workspace-write", "read-only", "respect_existing", null],
+      default: null,
     },
   }),
   codex_submit_task: schema({
@@ -480,7 +480,10 @@ const INPUT_SCHEMAS: Record<ToolName, InputSchema> = {
       enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max", null],
       description: "Native Pi thinking level for pi_rpc. The selected model must support it.",
     },
-    fork_config: { type: ["object", "null"], default: null, additionalProperties: true },
+    fork_config: {
+      type: ["object", "null"], default: null, additionalProperties: false,
+      properties: { model_reasoning_effort: { type: "string" }, model_reasoning_summary: { type: "string" } },
+    },
     ephemeral: { type: "boolean", default: false },
     output_schema: {
       type: ["object", "null"],
@@ -492,12 +495,12 @@ const INPUT_SCHEMAS: Record<ToolName, InputSchema> = {
     approval_policy: {
       type: ["string", "null"],
       enum: ["never", "on-request", "on-failure", "untrusted", "respect_existing", "never_auto_approve", null],
-      default: "on-request",
+      default: null,
     },
     sandbox: {
       type: ["string", "null"],
       enum: ["read-only", "workspace-write", "danger-full-access", "respect_existing", null],
-      default: "read-only",
+      default: null,
     },
     force: { type: "boolean", default: false },
     timeout_seconds: {
@@ -510,6 +513,8 @@ const INPUT_SCHEMAS: Record<ToolName, InputSchema> = {
   }, ["operation_type"]),
   codex_get_operation_status: schema({
     operation_id: nonemptyString,
+    include_controls: { type: "boolean", default: false, description: "Include bounded delivery receipts for controls on this attempt." },
+    steer_operation_id: { type: "string", minLength: 1, description: "Select only this steer of the requested operation." },
     last_messages: { type: "integer", minimum: 1, maximum: 50, default: 10 },
     message_max_chars: messageChars,
     progress_events: { type: "integer", minimum: 0, maximum: 100, default: 10 },

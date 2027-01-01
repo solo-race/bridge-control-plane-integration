@@ -81,9 +81,8 @@ Recommended first-run posture:
 
 - use `read-only` for untrusted repositories;
 - use `on-request` approval when testing new workflows;
-- when MCP manages the policy, it raises a Plan Mode `read-only` sandbox to
-  `workspace-write` and reports the adjustment. This does not happen in
-  [inheritance mode](#native-permission-inheritance);
+- use [local allowlists](#native-permission-inheritance) to constrain both
+  explicit permission requests and inherited settings;
 - keep `state/`, `logs/`, `.env`, and `.codex/` private.
 
 ## What it does
@@ -96,8 +95,7 @@ Recommended first-run posture:
 - Durable `turn/steer` for adding context to an active turn without creating a second turn.
 - Durable `thread/fork` for branching an existing thread, with or without an initial message.
 - Plan Mode workflows: start plan, poll, approve, execute, read final report.
-- Plan Mode runtime floor under MCP-managed policy: `workspace-write`, with
-  `runtimePolicyAdjusted` in status when MCP raises a `read-only` request.
+- Queryable requested, resolved, and App Server-reported Codex permissions.
 - Code review workflows through app-server `review/start`, with polling and final report capture.
 - Structured final reports with `output_schema`.
 - Thread lifecycle tools for archive, unarchive, and pollable compaction.
@@ -271,8 +269,9 @@ presence of a process. A scheduling Worker must report a usable launcher,
 matching configuration and a heartbeat less than 20 seconds old. Readiness
 does not reserve capacity or prove that a particular turn is alive. Upgrade
 the Worker and client together: older Workers do not report capabilities.
-Drain the queue before changing versions or permission settings; non-default
-approval and sandbox defaults now participate in the fingerprint.
+Drain the queue before changing versions or permission settings. Permission
+mode, allowlists and configured defaults participate in the worker fingerprint.
+An older inheriting worker cannot verify overrides and is not compatible.
 
 Bridge requests `worker_admission="require_compatible"` on first submission.
 The database transaction rechecks readiness before creating new work.
@@ -476,13 +475,10 @@ codex_get_workflow_status(workflowId)
   -> finalReport
 ```
 
-When MCP manages the policy, Plan Mode has a runtime floor. The default write
-policy is `read-only` and `on-request`, but Plan Mode needs a writable workspace
-on Windows. If the caller or server default resolves to `read-only`, MCP sends
-`workspace-write` to `codex-app-server` and returns `requestedSandbox`,
-`effectiveSandbox`, and `runtimePolicyAdjusted` in workflow and operation
-status. In inheritance mode, Codex resolves the permissions and MCP does not
-raise them.
+In configured mode, Plan Mode uses at least `workspace-write` **only when
+sandbox is omitted**. An explicit `read-only` request stays read-only, even
+if that prevents a Windows plan from running. In inheritance mode Codex
+resolves omitted fields. The operation and workflow expose `runtimePolicy`.
 
 Mirror a workflow goal into Codex Desktop when the client has one:
 
@@ -516,9 +512,10 @@ codex_get_workflow_status(workflowId)
   -> reviewThreadId + reviewTurnId + finalReport
 ```
 
-Review workflows do not write files by themselves. They run inside the selected
-Codex sandbox and approval policy. Use `client_request_id` when a caller may
-retry the start request after a transport timeout.
+Use `delivery="inline"` with explicit or locally constrained permissions.
+A detached review runs on another thread whose policy cannot be verified;
+it is available only with unconstrained native inheritance. Pass the same
+`client_request_id` and permissions when recovering a lost response.
 
 Handle approvals and questions:
 
@@ -552,7 +549,7 @@ recovery, collect diagnostics, and ask a human. Do not create a new
 `client_request_id` after a timeout unless the guidance explicitly says to start
 a replacement workflow.
 
-For a broken Plan Mode workflow with MCP-managed policy, use
+For a broken Plan Mode workflow, use
 `retry_workflow_with_runtime_policy`. It creates a new workflow with the selected
 sandbox and approval policy, links it to the old workflow through
 `workflowRetryState`, and does not revive the old terminal turn.
@@ -811,10 +808,9 @@ Common variables:
 - `CODEX_MCP_HOOK_HISTORY_MAX_TEXT_CHARS`: per-message hook capture limit.
 - `CODEX_KB_HISTORY_PROJECTS_ROOT`: optional legacy normalized KB history root.
 - `CODEX_BINARY_PATH`: optional explicit Codex binary path.
-- `CODEX_MCP_PERMISSION_MODE=inherit`: opt in to
-  [native permission inheritance](#native-permission-inheritance).
-- `CODEX_MCP_DEFAULT_SANDBOX`: default write sandbox. Defaults to `read-only`.
-- `CODEX_MCP_DEFAULT_APPROVAL_POLICY`: default write approval policy. Defaults to `on-request`.
+- `CODEX_MCP_PERMISSION_MODE`: [inherit or configured](#native-permission-inheritance).
+- `CODEX_MCP_DEFAULT_SANDBOX` and `CODEX_MCP_DEFAULT_APPROVAL_POLICY`: configured defaults.
+- `CODEX_MCP_ALLOWED_SANDBOXES` and `CODEX_MCP_ALLOWED_APPROVAL_POLICIES`: optional comma-separated allowlists.
 - `CODEX_MCP_DEFAULT_MODEL`: default Codex model passed to app-server.
 - `CODEX_MCP_DEFAULT_EFFORT`: default effort level.
 - `CODEX_MCP_MAX_IMAGE_INPUT_ITEMS`: max image attachments per `codex_submit_task`. Defaults to `10`.
@@ -830,14 +826,6 @@ Common variables:
 - `DEEPSEEK_ENV_PATH`: optional `.env` file for DeepSeek summary settings.
 - `DEEPSEEK_SUMMARY_ENABLED`: enables or disables remote summary calls.
 
-When MCP manages the policy (the default), the write policy values are defaults,
-not hard limits. A client call can pass `sandbox` or `approval_policy` explicitly
-when a trusted workflow needs a different posture.
-
-Plan Mode is the exception to pure pass-through behavior: `read-only` is treated
-as too restrictive for Plan Mode on Windows and is raised to `workspace-write`.
-More permissive per-call values, such as `workspace-write`, are passed through.
-
 Make a private copy of the example and replace every placeholder with a real
 absolute path (JSON values do not expand `%USERPROFILE%`):
 
@@ -852,23 +840,34 @@ See [examples/codex-control-plane-mcp.config.json](examples/codex-control-plane-
 
 ### Native permission inheritance
 
-Set `CODEX_MCP_PERMISSION_MODE=inherit` in the MCP server environment. In
-central worker mode, set it for both the submitting MCP server and the worker.
-Finish any pending work before switching modes; workers do not claim queued
-operations from the other mode by default.
+By default, Codex resolves omitted fields from its local configuration,
+working directory and session. `sandbox` and `approval_policy` override
+**only the fields supplied**. For example, `{"sandbox":"workspace-write"}`
+leaves approval to Codex. `danger-full-access` requests Full Access from
+Codex, not administrator privileges or extra Bridge file access.
 
-The Control Plane omits `sandbox`, `sandboxPolicy`, `permissions`, and
-`approvalPolicy` when starting or resuming a thread or starting a turn.
-Codex App Server resolves the effective permissions from the task's working
-directory, Codex configuration, and session history. Repositories can use
-different profiles without selecting a global profile or maintaining a
-repository-to-profile map in MCP. The existing MCP project allowlist still
-applies.
+Setting either MCP default (as in the example above) selects `configured`
+mode, which fills omitted fields with the configured values or `read-only`
+and `on-request`. Set `CODEX_MCP_PERMISSION_MODE=inherit` to ignore those
+defaults. The isolated local CLI keeps its separate read-only default.
 
-MCP sandbox and approval defaults, per-call `sandbox` and `approval_policy`
-overrides, and the Plan Mode sandbox floor do not apply in this mode. The
-free-form `fork_config` is also not forwarded because it can override Codex
-configuration, including permissions. Configure permissions in Codex instead.
+By themselves, defaults are not security limits. To restrict permissions
+beyond native Codex policy, use local allowlists on **both client and worker**.
+For example, this JSON config excludes Full Access:
+
+```json
+{
+  "allowed_sandboxes": ["read-only", "workspace-write"],
+  "allowed_approval_policies": ["on-request", "untrusted"]
+}
+```
+
+A blocked request returns `CODEX_PERMISSION_DENIED` before queueing. A mismatch
+or missing required confirmation fails the operation before any model input.
+Check `codex_get_operation_status(operation_id=...)` → `runtimePolicy`:
+`requested*` records caller intent, `effective*` records Plane overrides
+(null means inherit), and `applied*` records the actual thread reply (null
+means unknown). See the [wire contract](docs/API_CONTRACT.md#write-policy).
 
 ## Reliability model
 

@@ -16,6 +16,7 @@ describe("PolicyExplainService", () => {
       },
       operations: {
         enabled: true,
+        git_branch_enabled: false,
         git_stage_enabled: true,
         git_commit_enabled: true,
         validation_enabled: true,
@@ -55,6 +56,7 @@ describe("PolicyExplainService", () => {
       },
       operations: {
         enabled: false,
+        git_branch_enabled: false,
         git_stage_enabled: false,
         git_commit_enabled: false,
         validation_enabled: false,
@@ -94,6 +96,7 @@ describe("PolicyExplainService", () => {
       },
       operations: {
         enabled: false,
+        git_branch_enabled: false,
         git_stage_enabled: false,
         git_commit_enabled: false,
         validation_enabled: false,
@@ -119,6 +122,7 @@ describe("PolicyExplainService", () => {
       code: "OPERATIONS_DISABLED"
     });
     expect(result.operations.git_remote_available).toBe(false);
+    expect(result.operations.git_push_mode).toBe("disabled");
     expect(result.guidance).toContain("Use --mode ship for trusted repositories to enable validation, stage, commit, recover, cleanup and explicit Git fetch, pull and push.");
     const overview = service.explain({});
     expect(overview.cleanup.notes).toContainEqual(expect.stringContaining("Git fetch, pull and push"));
@@ -138,6 +142,7 @@ describe("PolicyExplainService", () => {
       },
       operations: {
         enabled: true,
+        git_branch_enabled: false,
         git_stage_enabled: true,
         git_commit_enabled: true,
         validation_enabled: true,
@@ -171,6 +176,7 @@ describe("PolicyExplainService", () => {
       },
       operations: {
         enabled: true,
+        git_branch_enabled: false,
         git_stage_enabled: true,
         git_commit_enabled: true,
         validation_enabled: false,
@@ -185,6 +191,8 @@ describe("PolicyExplainService", () => {
 
     expect(result.requested_operation).toBe("validation");
     expect(result.operations.git_remote_available).toBe(true);
+    expect(result.operations.git_push_mode).toBe("normal");
+    expect(result.operations.git_branch_enabled).toBe(false);
     expect(result.summary).toContain("validation policy for this repository");
     expect(result.validation).toMatchObject({
       allowed: false,

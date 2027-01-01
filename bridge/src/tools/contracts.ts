@@ -1,4 +1,5 @@
 import type { z } from "zod";
+import { AgentOperationInputSchema, AgentOperationResultSchema } from "../contracts/agent-operation.contract.js";
 import { AgentRunsInputSchema, AgentRunsResultSchema } from "../contracts/agent-runs.contract.js";
 import { AgentReplyInputSchema, AgentReplyResultSchema } from "../contracts/agent-reply.contract.js";
 import { ChangePlanInputSchema, ChangePlanResultSchema } from "../contracts/change-plan.contract.js";
@@ -20,8 +21,15 @@ import { DownloadFileInputSchema, DownloadFileResultSchema, UploadFileInputSchem
 import { FetchFileInputSchema, FileContentSchema, ReadManyInputSchema, ReadManyResultSchema } from "../contracts/file.contract.js";
 import { FailureDiagnoseInputSchema, FailureDiagnoseResultSchema } from "../contracts/failure-diagnose.contract.js";
 import { GitCommitInputSchema, GitCommitResultSchema, GitRecoverInputSchema, GitRecoverResultSchema, GitRestorePathsInputSchema, GitRestorePathsResultSchema, GitStageCommitInputSchema, GitStageCommitResultSchema, GitStageInputSchema, GitStageResultSchema, GitUnstageInputSchema, GitUnstageResultSchema } from "../contracts/git-operations.contract.js";
-import { GitAheadBehindInputSchema, GitAheadBehindResultSchema, GitDiffInputSchema, GitDiffResultSchema, GitStatusInputSchema, GitStatusResultSchema } from "../contracts/git.contract.js";
-import { GitFetchInputSchema, GitFetchResultSchema, GitPullInputSchema, GitPullResultSchema, GitPushInputSchema, GitPushResultSchema } from "../contracts/git-remote.contract.js";
+import {
+  GitAheadBehindInputSchema, GitAheadBehindResultSchema, GitBranchesInputSchema, GitBranchesResultSchema,
+  GitCreateBranchInputSchema, GitCreateBranchResultSchema, GitDiffInputSchema, GitDiffResultSchema,
+  GitStatusInputSchema, GitStatusResultSchema
+} from "../contracts/git.contract.js";
+import {
+  GitFetchInputSchema, GitFetchResultSchema, GitPullInputSchema, GitPullResultSchema, GitPushInputSchema, GitPushResultSchema,
+  GitOperationInputSchema, GitOperationResultSchema, GitStartInputSchema
+} from "../contracts/git-remote.contract.js";
 import { GitReviewInputSchema, GitReviewResultSchema } from "../contracts/git-review.contract.js";
 import { HandoffInputSchema, HandoffResultSchema } from "../contracts/handoff.contract.js";
 import { ImagePreviewInputSchema, ImagePreviewResultSchema } from "../contracts/image-preview.contract.js";
@@ -123,6 +131,14 @@ export const toolContracts = {
     input: GitStatusInputSchema,
     output: GitStatusResultSchema
   },
+  repo_git_branches: {
+    input: GitBranchesInputSchema,
+    output: GitBranchesResultSchema
+  },
+  repo_git_create_branch: {
+    input: GitCreateBranchInputSchema,
+    output: GitCreateBranchResultSchema
+  },
   repo_git_ahead_behind: {
     input: GitAheadBehindInputSchema,
     output: GitAheadBehindResultSchema
@@ -138,6 +154,14 @@ export const toolContracts = {
   repo_git_push: {
     input: GitPushInputSchema,
     output: GitPushResultSchema
+  },
+  repo_git_start: {
+    input: GitStartInputSchema,
+    output: GitOperationResultSchema
+  },
+  repo_git_operation: {
+    input: GitOperationInputSchema,
+    output: GitOperationResultSchema
   },
   repo_git_diff: {
     input: GitDiffInputSchema,
@@ -202,6 +226,10 @@ export const toolContracts = {
   repo_agent_runs: {
     input: AgentRunsInputSchema,
     output: AgentRunsResultSchema
+  },
+  repo_agent_operation: {
+    input: AgentOperationInputSchema,
+    output: AgentOperationResultSchema
   },
   repo_write_agent_reply: {
     input: AgentReplyInputSchema,

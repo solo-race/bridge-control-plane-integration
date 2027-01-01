@@ -4,14 +4,14 @@ import {
   bounded_int, canonical_json, isObject, json_loads_dict, new_id, now_iso, optional_string, required_string, type Payload,
 } from "./common.js";
 import { canonical_existing_path, is_allowed_path, project_id_for_path } from "./config.js";
-import { invalid_argument, project_not_found, send_failed } from "./errors.js";
+import { invalid_argument, permission_denied, project_not_found, send_failed } from "./errors.js";
 import {
-  extract_review_thread_id, extract_review_turn_id, extract_thread_id, operation_request_from_row,
+  extract_review_thread_id, extract_review_turn_id, extract_thread_id, operation_request_from_row, pre_turn_rejection,
   review_target_from_args, review_target_label, review_turn_initial_status, turn_status_has_trusted_terminal_evidence,
 } from "./operation_payloads.js";
 import { OPERATION_TERMINAL_STATUSES, TURN_TERMINAL_STATUSES } from "./statuses.js";
 import {
-  approval_policy_for_start, DEFAULT_TOOL_START_TIMEOUT_SECONDS, sandbox_policy, sandbox_value_from_policy,
+  DEFAULT_TOOL_START_TIMEOUT_SECONDS, record_applied_policy, runtime_policy, runtime_policy_public_fields, sandbox_policy,
 } from "./tool_inputs.js";
 import type { ToolService } from "./tools.js";
 import { import_transcript_summary_to_tracking } from "./transcript_importer.js";
@@ -25,6 +25,18 @@ import {
 
 export class ReviewService {
   constructor(readonly ctx: ToolService) {}
+
+  private review_policy(args: Payload, delivery: string): Payload {
+    const { config } = this.ctx;
+    const policy = runtime_policy(args, config);
+    // review/start cannot set or attest permissions on the separate thread.
+    // Never present the source thread's settings as the detached review's.
+    if (delivery === "detached" && (policy.effectiveSandbox != null || policy.effectiveApprovalPolicy != null
+      || config.allowed_sandboxes || config.allowed_approval_policies)) {
+      throw permission_denied("Cannot verify permissions on a detached review. Use delivery=inline.");
+    }
+    return policy;
+  }
 
   private update_operation_request_fields(operation_id: string, fields: Payload): void {
     const { storage } = this.ctx;
@@ -73,8 +85,8 @@ export class ReviewService {
     if (!["inline", "detached"].includes(delivery)) throw invalid_argument("Unsupported review delivery.", { delivery });
     let source = optional_string(args._review_source_thread_id) || optional_string(args.thread_id);
     const model = optional_string(args.model);
-    const approval_policy = config.inherit_permissions ? null : approval_policy_for_start(args.approval_policy, config.default_approval_policy);
-    const sandbox = config.inherit_permissions ? null : sandbox_policy(args.sandbox) || config.default_sandbox_policy;
+    const policy = this.review_policy(args, delivery);
+    const options = { model, approval_policy: policy.effectiveApprovalPolicy, sandbox_policy: sandbox_policy(policy.effectiveSandbox) };
     const signal = this.ctx.operation_tasks.get(operation_id)?.controller.signal;
     signal?.throwIfAborted();
     const client = await this.ctx.app();
@@ -84,7 +96,9 @@ export class ReviewService {
       else catalog.require_recorded_project(project_id, cwd);
     }
     let generation = client.process_generation;
-    if (!source) {
+    if (source) lifecycle.assert_thread_lifecycle_safe(source);
+    if (!source || delivery === "inline") {
+      const resume = !!source;
       const starting = {
         status: "starting_thread", phase: "starting_thread", updated_at: now_iso(), app_server_generation: generation,
       };
@@ -92,30 +106,39 @@ export class ReviewService {
         storage.update_dispatch(operation_id, this.ctx.worker_owner, { ...starting, project_id, cwd });
         if (workflow_id) storage.update_workflow(workflow_id, starting);
       });
-      const thread = await client.thread_start({ cwd, approval_policy, sandbox_policy: sandbox, model, timeout_seconds });
+      const thread = source ? await client.thread_resume(source, cwd, timeout_seconds, options)
+        : await client.thread_start({ cwd, ...options, timeout_seconds });
+      if (source && extract_thread_id(thread) !== source) throw permission_denied("thread/resume did not confirm the review source.");
       source = extract_thread_id(thread);
       if (!source) throw send_failed("thread/start did not return thread id for review workflow.");
       generation = thread._processGeneration || client.process_generation;
+      const denial = delivery === "inline" ? record_applied_policy(policy, config, thread, resume ? "thread/resume" : "thread/start") : null;
       // Save a newly created source independently of review/start so a retry
       // before the review request does not create another source thread.
       await storage.persist_receipt(() => {
-        const fields = { updated_at: now_iso(), app_server_generation: generation };
+        const fields = {
+          updated_at: now_iso(), app_server_generation: generation,
+          ...(denial && { status: "failed", phase: "failed", last_error: denial.message, completed_at: now_iso(), next_attempt_at: null }),
+        };
         this.update_operation_request_fields(operation_id, {
-          _review_source_thread_id: source, thread_id: source, _review_source_known: true,
+          _review_source_thread_id: source, thread_id: source, _review_source_known: true, _runtime_policy: policy,
         });
-        storage.update_dispatch(operation_id, this.ctx.worker_owner, { chat_id: source, ...fields });
+        storage.update_dispatch(operation_id, this.ctx.worker_owner, {
+          chat_id: source, ...fields, ...(denial && pre_turn_rejection(denial)),
+        });
         if (workflow_id) {
           storage.update_workflow(workflow_id, { review_source_thread_id: source, ...fields });
-          storage.record_workflow_event(workflow_id, {
+          if (!resume) storage.record_workflow_event(workflow_id, {
             event_type: "review_source_thread_started", message: "Source thread created for code review workflow.",
             details: { sourceThreadId: source }, created_at: fields.updated_at,
           });
         }
       });
+      if (denial) throw denial;
       // Keep the acknowledged source for recovery, but don't start a review
       // if the worker stopped or the checkout changed during thread/start.
       signal?.throwIfAborted();
-      if (config.bound_projects !== null) catalog.require_recorded_project(project_id, cwd);
+      if (config.bound_projects !== null) this.require_source_binding(operation_id, source, project_id, cwd);
     }
 
     lifecycle.assert_thread_lifecycle_safe(source);
@@ -156,6 +179,11 @@ export class ReviewService {
       const { workflow_id, project_id, cwd, chat_id: source, app_server_generation: generation } = row;
       const { _review_target: target, _review_delivery: delivery, model, approval_policy } = operation_request_from_row(row);
       const thread_id = optional_string(extract_review_thread_id(response)) || (delivery === "inline" ? source : null);
+      // Only the inline source carries an applied permission receipt. A
+      // different thread is not an ACK, nor evidence that dispatch failed.
+      if (delivery === "inline" && thread_id !== source) {
+        throw send_failed("review/start did not confirm the inline review source.");
+      }
       if (!thread_id || (delivery === "detached" && thread_id === source)) {
         throw send_failed("review/start did not identify the detached review thread.");
       }
@@ -202,9 +230,10 @@ export class ReviewService {
       last_messages: 10, message_max_chars: bounded_int(args.first_message_max_chars ?? 8000, 500, 200000),
       include_events: true,
     };
-    const replay = (workflow: Payload) => ({
-      ...workflows.workflow_status_payload(workflow, statusOptions), idempotent: true, idempotencyScope: "start",
-    });
+    const replay = (workflow: Payload) => {
+      workflows.require_replay_permissions(workflow, workflow.review_operation_id, args);
+      return { ...workflows.workflow_status_payload(workflow, statusOptions), idempotent: true, idempotencyScope: "start" };
+    };
     const existing = client_request_id && storage.get_workflow_by_client_request_id(client_request_id);
     if (existing) return replay(existing);
 
@@ -238,6 +267,7 @@ export class ReviewService {
     project_id ||= project_id_for_path(cwd);
     const delivery = optional_string(args.delivery) || (source ? "detached" : "inline");
     if (!["inline", "detached"].includes(delivery)) throw invalid_argument("Unsupported review delivery.", { delivery });
+    const policy = this.review_policy(args, delivery);
     const workflow_id = new_id("wf_");
     const operation_id = randomUUID();
     const now = now_iso();
@@ -246,8 +276,7 @@ export class ReviewService {
       base_branch: optional_string(args.base_branch), commit_sha: optional_string(args.commit_sha),
       commit_title: optional_string(args.commit_title), instructions: optional_string(args.instructions),
       delivery, model: optional_string(args.model),
-      sandbox: config.inherit_permissions ? null : args.sandbox || sandbox_value_from_policy(config.default_sandbox_policy),
-      approval_policy: config.inherit_permissions ? null : args.approval_policy || config.default_approval_policy,
+      sandbox: policy.effectiveSandbox, approval_policy: policy.effectiveApprovalPolicy, _runtime_policy: policy,
       timeout_seconds: args.timeout_seconds ?? DEFAULT_TOOL_START_TIMEOUT_SECONDS, _operation_id: operation_id,
       _review_target: target, _review_delivery: delivery, _review_source_thread_id: source,
       _review_source_known: !!source, _resolved_project_path: cwd,
@@ -374,6 +403,7 @@ export class ReviewService {
       clientRequestId: workflow.client_request_id, latestReportHash: report?.hash ?? null,
       reviewTarget: workflow_review_target(workflow), reviewDelivery: workflow.review_delivery,
       reviewOperation: operation, workflowOperationQueueState: queue, reviewTurn: turn,
+      ...runtime_policy_public_fields(operation?.runtimePolicy),
       planOperation: null, executionOperation: null, planTurn: null, executionTurn: null, plans: [], latestPlan: null,
       finalReport: report?.payload ?? null, threadGoal: workflows.workflow_goal_status(workflow), pendingInteractions: pending,
       nextRecommendedAction: workflow_action_with_queue_pressure(action, queue),

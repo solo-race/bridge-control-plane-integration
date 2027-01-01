@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
@@ -27,7 +28,9 @@ const questionRun = "2026-12-16T120001Z-contract-question";
 const steerRun = "2026-12-16T120002Z-contract-steer";
 const cancelRun = "2026-12-16T120003Z-contract-cancel";
 const repos = ["approved", "exposed-only"].map(repo_id => ({
-  repo_id, display_name: repo_id, root: join(home, repo_id), allow_non_git: true, writes: { enabled: true, allowed_globs: ["README.md", ".chatgpt/codex-runs/**"] }
+  repo_id, display_name: repo_id, root: join(home, repo_id), allow_non_git: true,
+  writes: { enabled: true, allowed_globs: ["README.md", ".chatgpt/codex-runs/**"] },
+  ...(repo_id === "approved" && { operations: { enabled: true, git_stage_enabled: true, git_commit_enabled: true } })
 }));
 
 try {
@@ -63,6 +66,7 @@ try {
   assert.equal(startup.enabled, true);
   assert.deepEqual(startup.settings.repoIds, ["approved"]);
   assert.deepEqual(startup.registry.list().map(repo => repo.repo_id), ["approved", "exposed-only"]);
+  await verifyPermissionPreflight();
   const queued = [];
   for (const [runner, label] of [["codex_app_server", "codex"], ["pi_rpc", "pi"]]) {
     const runId = `2026-12-16T120000Z-contract-${label}`;
@@ -125,6 +129,39 @@ function rejectedByPolicy(error) {
   return ["CODEX_PROJECT_NOT_FOUND", "INVALID_ARGUMENT"].includes(error.diagnostics?.upstream_code);
 }
 
+// Implicit configured defaults (read-only / on-request) are both disallowed.
+// Exercise real Plane validation without scheduling work on the shared worker.
+async function verifyPermissionPreflight() {
+  const adapter = new CodexControlPlaneAdapter({
+    executablePath, runner: "codex_app_server", repository: { repoId: "approved", root: repos[0].root },
+    routing: {
+      CODEX_WORKSPACE_BRIDGE_CONFIG: configPath, CODEX_MCP_STATE_DB: join(home, "permissions.sqlite3"),
+      CODEX_MCP_PERMISSION_MODE: "configured", CODEX_MCP_ALLOWED_SANDBOXES: "workspace-write",
+      CODEX_MCP_ALLOWED_APPROVAL_POLICIES: "never"
+    }
+  });
+  const denied = field => error => error.diagnostics?.upstream_code === "CODEX_PERMISSION_DENIED"
+    && error.diagnostics.field === field && !error.retryable;
+  const request = { sandbox: "workspace-write", approval_policy: "never" };
+  const runId = "2026-12-16T120000Z-contract-permission";
+  try {
+    await adapter.connect();
+    await assert.rejects(adapter.preflight(), denied("sandbox"));
+    await assert.rejects(adapter.preflight({ sandbox: request.sandbox }), denied("approval_policy"));
+    await assert.rejects(adapter.submit(runId), denied("sandbox"));
+    assert.equal((await adapter.preflight(request)).ok, true);
+    const queued = await adapter.submit(runId, request);
+    assert.equal(queued.status, "queued");
+    assert.equal(queued.runtimePolicy.effectiveSandbox, request.sandbox);
+    assert.equal(queued.runtimePolicy.effectiveApprovalPolicy, request.approval_policy);
+    assert.equal(queued.runtimePolicy.appliedSandbox, null);
+    assert.equal(queued.runtimePolicy.appliedApprovalPolicy, null);
+    process.stdout.write("Verified explicit permission overrides and definitive preflight/submit denials.\n");
+  } finally {
+    await adapter.close();
+  }
+}
+
 async function verifyWorker(queued, environment) {
   // The CLI must resolve --config itself, without inheriting the MCP client's
   // CODEX_WORKSPACE_BRIDGE_CONFIG or a CODEX_MCP_STATE_DB override.
@@ -169,7 +206,7 @@ async function verifyWorker(queued, environment) {
     }
     assert.equal(workers.size, 1, "both tasks must be delivered by the same central worker");
     for (const { routing, reason } of [
-      { routing: { CODEX_MCP_PERMISSION_MODE: "inherit" }, reason: "config_fingerprint_mismatch" },
+      { routing: { CODEX_MCP_PERMISSION_MODE: "configured" }, reason: "config_fingerprint_mismatch" },
       { routing: { CODEX_MCP_STATE_DB: join(home, "empty.sqlite3") }, reason: "no_live_worker" }
     ]) {
       const other = new CodexControlPlaneAdapter({
@@ -273,6 +310,15 @@ async function verifySteering(environment) {
       } while (Date.now() < deadline);
       assert.equal(steer.steerState?.accepted, true, JSON.stringify(steer));
       assert.equal(steer.steerState.targetTurnId, observed.operation.turnId);
+      const selected = invoke("repo_agent_operation", { ...ref, operation_id: receipt.operationId });
+      assert.equal(selected.operation_id, submitted.operation.operationId);
+      assert.equal(selected.controls.steers.length, 1);
+      const [delivery] = selected.controls.steers;
+      assert.equal(delivery.operationId, receipt.operationId);
+      assert.ok(delivery.claimedAt && delivery.steerState.dispatchingAt && delivery.steerState.sentAt);
+      assert.ok(delivery.steerState.accepted && delivery.steerState.acknowledgedAt);
+      assert.equal(delivery.steerState.targetTurnId, observed.operation.turnId);
+      assert.doesNotMatch(JSON.stringify(selected), /Finish now|agent_id|request_json/);
     } finally {
       await adapter.close();
     }
@@ -357,6 +403,15 @@ async function verifyCancellation(invoke, consumer, runner) {
   assert.equal(run.cancel.interrupt_attempts, 1);
   assert.equal(run.control_plane.reconciliationState.trustedTerminal, true);
   assert.ok(run.control_plane.interruptState.confirmedAt);
+  const observed = invoke("repo_agent_operation", { ...ref, operation_id: run.operation_id });
+  assert.equal(observed.status, "interrupted");
+  assert.equal(observed.reconciliationState.trustedTerminal, true);
+  assert.ok(observed.interruptState.confirmedAt);
+  assert.equal(observed.controls.commands.length, 1);
+  const [command] = observed.controls.commands;
+  assert.equal(command.commandType, "codex_interrupt_turn");
+  assert.ok(command.delivery.claimedAt && command.delivery.dispatchingAt && command.delivery.sentAt);
+  assert.ok(command.delivery.acknowledgedAt);
   assert.equal(invoke("repo_cancel_codex_task", ref).cancel_state, "already_terminal");
   process.stdout.write(`Verified ${runner} Bridge cancellation during ${waiting.control_plane.activity} and Plane interrupt confirmation.\n`);
 }
@@ -368,6 +423,8 @@ async function verifyQuestionRoundTrip(env) {
   await writeFile(join(root, "README.md"), "# Fixture\n");
   git("add", "README.md");
   git("-c", "user.name=fixture", "-c", "user.email=fixture@example.org", "commit", "-qm", "base");
+  const head = () => git("rev-parse", "HEAD").toString().trim();
+  const initial = head();
 
   const ref = { repo_id, run_id: questionRun };
   const call = (args, payload, expectedExit = 0) => {
@@ -380,14 +437,25 @@ async function verifyQuestionRoundTrip(env) {
   };
   const invoke = (name, payload) => call(["tools", "invoke", name], payload).structuredContent;
   const run = ["runner", "run", "--repo", repo_id, "--run", questionRun];
-  invoke("repo_write_codex_task", {
-    ...ref, prompt: "Ask which file to inspect, then report the answer.", authorization_scope: ["README.md"],
-    runner: { mode: "queued", requested_runner: "codex_app_server" }
+  const queued = invoke("repo_write_codex_task", {
+    ...ref, prompt: "Ask which file to update, append the answer and commit that file only.",
+    authorization_scope: ["README.md"], git_commit: true,
+    runner: { mode: "queued", requested_runner: "codex_app_server", sandbox: "danger-full-access", approval_policy: "never" }
   });
+  assert.equal(queued.authorization.git.commit, true);
+  assert.equal(queued.authorization.git.push, false);
   assert.equal(call(run).status, "awaiting_input");
-  const { interaction } = invoke("repo_agent_runs", ref).run;
+  const { interaction, control_plane } = invoke("repo_agent_runs", ref).run;
+  const policy = control_plane.runtimePolicy;
+  assert.equal(policy.source, "codex");
+  assert.equal(policy.appliedSource, "thread/start");
+  for (const stage of ["requested", "effective", "applied"]) {
+    assert.equal(policy[stage + "Sandbox"], "danger-full-access");
+    assert.equal(policy[stage + "ApprovalPolicy"], "never");
+  }
+  assert.equal(head(), initial);
   assert.deepEqual(interaction.questions, [{ question_id: "q-1", prompt: "Which file?" }]);
-  invoke("repo_write_agent_reply", {
+  const reply = invoke("repo_write_agent_reply", {
     ...ref, turn_index: interaction.turn_index, expected_question_sha256: interaction.question_sha256,
     answers: [{ question_id: "q-1", answer: "README.md" }]
   });
@@ -396,12 +464,48 @@ async function verifyQuestionRoundTrip(env) {
   const settled = call(run);
   assert.equal(settled.upstreamStatus, "completed");
   assert.equal(settled.status, "completed");
-  const { execution, commit } = invoke("repo_agent_runs", ref).run.status;
+  const completed = invoke("repo_agent_runs", ref).run;
+  const { execution, commit, head_before, head_after } = completed.status;
+  assert.deepEqual(completed.control_plane.runtimePolicy, policy);
+  assert.equal(head_before, initial);
+  assert.notEqual(head_after, initial);
+  assert.equal(head_after, head());
+  assert.equal(git("diff", "--name-only", initial, head_after).toString().trim(), "README.md");
   assert.equal(execution.report, "README.md");
   assert.equal(execution.tests, "passed");
   assert.equal(execution.evidence.actions[0].exitCode, 0);
   assert.equal(commit, undefined);
   assert.equal(execution.trusted_terminal, true);
   assert.deepEqual(invoke("repo_codex_review", ref).execution, execution);
+  const { operation_id } = completed;
+  assert.deepEqual(reply.next_tool_payloads.repo_agent_operation, { ...ref, operation_id });
+  const observed = invoke("repo_agent_operation", reply.next_tool_payloads.repo_agent_operation);
+  assert.deepEqual(observed.runtimePolicy, policy);
+  assert.equal(observed.controls.commands.length, 1);
+  const [command] = observed.controls.commands;
+  assert.equal(command.commandType, "codex_answer_pending_interaction");
+  assert.ok(command.delivery.claimedAt && command.delivery.dispatchingAt && command.delivery.sentAt);
+  assert.equal(command.interactionStatus, "answered");
+  assert.equal(command.result.answered, true);
+  assert.doesNotMatch(JSON.stringify(observed), /README\.md|Which file|raw_response/);
   process.stdout.write("Verified remote Codex question, worker reply and frozen execution evidence.\n");
+
+  // Each invoke starts a separate Bridge process. A failed delivery must
+  // leave both the completed operation and the real commit untouched.
+  const file = { ...ref, path: "README.md" };
+  const original = "# Fixture\nREADME.md\n";
+  const sha256 = createHash("sha256").update(original).digest("hex");
+  assert.deepEqual(execution.artifacts, [{ path: file.path, sha256 }]);
+  await writeFile(join(root, file.path), "different bytes\n");
+  assert.equal(call(["tools", "invoke", "repo_download_file"], file, 1).isError, true);
+  const missing = invoke("repo_download_file", { ...file, max_bytes: 0 });
+  assert.equal(missing.delivery.last_error.code, "FILE_CHANGED");
+  assert.equal(missing.sha256, sha256);
+  await writeFile(join(root, file.path), original);
+  const sent = invoke("repo_download_file", file);
+  assert.equal(Buffer.from(sent.data_base64, "base64").toString(), original);
+  assert.equal(invoke("repo_download_file", { ...file, max_bytes: 0 }).delivery.last_prepared_chunk.chunk_sha256, sha256);
+  assert.deepEqual(invoke("repo_agent_runs", ref).run.status, completed.status);
+  assert.equal(head(), head_after);
+  process.stdout.write("Verified explicit Full Access receipt, scoped Git commit and independent file retry.\n");
 }

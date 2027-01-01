@@ -29,6 +29,8 @@ import type { RunnerDaemonResult } from "../src/runner/runner-daemon.js";
 import { ObservingDaemon } from "./fixtures/observing-daemon.js";
 import type { DelegationRunnerSettings, RunnerStartupEnabled } from "../src/runner/runner-config.js";
 import { RootRegistry } from "../src/services/root-registry.js";
+import { AgentRunsService } from "../src/services/agent-runs-service.js";
+import { PathSandbox } from "../src/services/path-sandbox.js";
 import {
   createFakeControlPlane,
   type FakeControlPlane,
@@ -79,6 +81,33 @@ afterEach(async () => {
 });
 
 describe("runner daemon bounded recovery", () => {
+  test("freezes the claimed budget at recovery exhaustion without implying a successful start", async () => {
+    const runId = "2026-09-16T122000Z-recovery-runtime";
+    const fixture = await expiredFixture(runId);
+    const { root } = repoOf(fixture);
+    const attempt = (await readAttempt(fixture, runId))!;
+    let clock = Date.parse(attempt.started_at) + 900_000;
+    const now = () => new Date(clock);
+    const consumer = new DelegationConsumer({ registry: fixture.registry, now });
+    const runs = new AgentRunsService(root, new PathSandbox(root), { now });
+    const charged = async () => (await runs.read({ repo_id: REPO_ID, run_id: runId })).run?.runtime?.active_runtime_ms;
+    const input = { repoId: REPO_ID, runId };
+    try {
+      expect(await charged()).toBe(900_000);
+      expect(await consumer.finalizeExhaustedRecovery(input)).toMatchObject({ status: "unknown" });
+      clock += 3_600_000;
+      expect(await charged()).toBe(900_000);
+      expect(await consumer.finalizeExhaustedRecovery(input)).toBeUndefined();
+      expect(await readAttempt(fixture, runId)).toMatchObject({
+        state: "in_flight", runtime_active_ms: 900_000, recovery_deadline_at: attempt.recovery_deadline_at,
+        recovery_attempts: attempt.recovery_attempts, recovery_last_code: attempt.recovery_last_code
+      });
+      expect(await fixture.controlPlane.readLaunches()).toEqual([]);
+    } finally {
+      await consumer.close();
+    }
+  });
+
   test("does not exhaust an episode cleared before the lease was acquired", async () => {
     const runId = "2026-09-16T122000Z-recovery-handoff";
     const fixture = await expiredFixture(runId);

@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { lstat, mkdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { describe, expect, test, vi } from "vitest";
+import { assertWorktreePaths } from "../src/services/git-operation-safety.js";
 import { assertRealPathWithinRoot, checkParents, PathSandbox, validateRepoPath } from "../src/services/path-sandbox.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { createTempDirectory, removeRepoFixture } from "./fixtures/repo-fixture.js";
@@ -79,6 +80,28 @@ describe("PathSandbox", () => {
     await expect(assertRealPathWithinRoot(root, join(root, "secret.txt"))).rejects.toMatchObject(rejected);
     await expect(checkParents(root, "new.txt", "create")).rejects.toMatchObject(rejected);
     await expect(checkParents(join(root, "repo"), "new.txt", "create")).rejects.toMatchObject(rejected);
+  });
+
+  test("a batched check visits each shared ancestor once and a new check sees a replaced directory", async ({ onTestFinished }) => {
+    const root = await createTempDirectory("repo-reader-batch-");
+    onTestFinished(() => removeRepoFixture(root));
+    const shared = "tree/a/b/c/d/e";
+    const leaves = Array.from({ length: 24 }, (_, i) => `${shared}/leaf${i}`);
+    for (const dir of leaves) await mkdir(join(root, dir), { recursive: true });
+    const paths = leaves.flatMap(dir => Array.from({ length: 4 }, (_, i) => `${dir}/file${i}.txt`));
+    vi.mocked(lstat).mockClear();
+    vi.mocked(realpath).mockClear();
+
+    await expect(assertWorktreePaths(root, paths)).resolves.toBe(root);
+    const uniqueAncestors = shared.split("/").length + leaves.length;
+    expect(lstat).toHaveBeenCalledTimes(2 * uniqueAncestors);
+    expect(realpath).toHaveBeenCalledTimes(1 + uniqueAncestors);
+
+    await rename(join(root, "tree"), join(root, "original"));
+    await symlink(join(root, "original"), join(root, "tree"), process.platform === "win32" ? "junction" : "dir");
+    await expect(assertWorktreePaths(root, paths)).rejects.toMatchObject({
+      code: "SYMLINK_ESCAPE_REJECTED", diagnostics: { opaque_parent: "tree" }
+    });
   });
 
   test("rejects absolute model-supplied paths", async () => {

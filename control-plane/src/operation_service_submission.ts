@@ -8,7 +8,7 @@ import { operation_client_request_id, operation_request_payload } from "./operat
 import { dedup_metadata_for_result } from "./operation_service_prompts.js";
 import { is_sqlite_busy, sqlite_busy_details } from "./storage_database.js";
 import {
-  apply_operation_policy, DEFAULT_TOOL_START_TIMEOUT_SECONDS, PI_SELECTION_FIELDS, PI_THINKING_LEVELS, validate_output_schema,
+  apply_operation_policy, DEFAULT_TOOL_START_TIMEOUT_SECONDS, PI_SELECTION_FIELDS, PI_THINKING_LEVELS, validate_fork_config, validate_output_schema,
 } from "./tool_inputs.js";
 import type { ToolService } from "./tools.js";
 
@@ -86,7 +86,7 @@ function validate_target_fields(args: Payload, kind: string, message: string | n
   }
   if (kind === "fork_thread") {
     if (!optional_string(args.source_thread_id)) throw invalid_argument("codex_submit_task fork_thread requires source_thread_id");
-    if (args.fork_config != null && !isObject(args.fork_config)) throw invalid_argument("fork_config must be an object when provided.");
+    validate_fork_config(args.fork_config);
   }
   for (const name of ["output_schema", "input_items"]) {
     if (args[name] == null || (name === "input_items" && args[name] === "")) continue;
@@ -124,7 +124,8 @@ function resolve_target(ctx: ToolService, args: Payload, operation_id: string, k
     chat_id = optional_string(target.chat_id) || thread_id;
     project_id = optional_string(target.project_id) || project_id;
     cwd = optional_string(target.project_path);
-    Object.assign(args, { chat_id, thread_id, expected_turn_id, _resolved_thread_id: thread_id });
+    Object.assign(args, { chat_id, thread_id, expected_turn_id, _resolved_thread_id: thread_id,
+      _steer_target_generation: target.process_generation });
   } else if (kind === "fork_thread") {
     const source_thread_id = required_string(args, "source_thread_id");
     const source = operations.targets.resolve_fork_source_context(source_thread_id, args.cwd, project_id);
@@ -296,9 +297,7 @@ export function submit_task(ctx: ToolService, input: Payload): Payload {
     const metadata = dedup?.action === "continue_existing_chat" ? dedup : null;
     const operation_type = metadata ? "send_message" : kind;
     const request = operation_request_payload(actual, { operation_type, message });
-    if (config.inherit_permissions) {
-      for (const key of ["sandbox", "approval_policy", "fork_config"]) delete request[key];
-    }
+    if (kind === "steer_turn") request._steer_target_generation = actual._steer_target_generation ?? null;
     if (actual._resolved_thread_id) request._resolved_thread_id = actual._resolved_thread_id;
     if (actual._resolved_project_path) request._resolved_project_path = actual._resolved_project_path;
     if (metadata) {

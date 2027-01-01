@@ -122,7 +122,7 @@ test.each([
       title: `${runId} [2026-07-19 00:00:00Z]`,
       client_request_id: `gpt-repo:${repoId}:${runId}`, cwd: f.root,
       agent_id: `gpt-repo:${repoId}`,
-      message: `Read and execute ${f.manifest.prompt_path}. Stay within the assigned permissions and exclusions.`,
+      message: `Read and execute ${f.manifest.prompt_path}. Stay within the assigned permissions and exclusions. Use only the current checkout. Never create or manage worktrees.`,
       ...model
     } },
     { name: "codex_get_operation_status", args: { operation_id: "operation-1" } },
@@ -133,11 +133,11 @@ test.each([
   });
   const status = await agentRunsHandler(toolTarget, { registry: f.registry });
   expect(status.structuredContent).toMatchObject({
-    run: { control_plane_status: "completed", status: {
+    run: { operation_id: "operation-1", control_plane_status: "completed", status: {
       runner: "pi_rpc", status: "completed", result_found: false, changed_paths: changed
     } }
   });
-  expect(JSON.stringify(status.structuredContent)).not.toMatch(/operation-1|worker-project-key/);
+  expect(JSON.stringify(status.structuredContent).replace('"operation_id":"operation-1"', "")).not.toMatch(/operation-1|worker-project-key/);
   const review = await codexReviewHandler(toolTarget, { registry: f.registry });
   expect(review.structuredContent).toMatchObject({
     status: "completed", changed_paths: changed, execution: { outcome: "completed", trusted_terminal: true }

@@ -23,6 +23,7 @@ import { delegationBaselineSha256V3, delegationTaskSha256V3 } from "./delegation
 import { renderDelegationPromptV3 } from "./delegation-v3-renderer.js";
 import { FileWriter } from "./file-writer.js";
 import { GitService } from "./git-service.js";
+import type { OperationsPolicyConfig } from "./operations-policy.js";
 import type { PathSandbox } from "./path-sandbox.js";
 import type { WritePolicy } from "./write-policy.js";
 
@@ -34,7 +35,8 @@ export class DelegationV3TaskService {
     private readonly root: string,
     sandbox: PathSandbox,
     private readonly writePolicy: WritePolicy,
-    private readonly now: () => Date = () => new Date()
+    private readonly now: () => Date = () => new Date(),
+    private readonly operations?: OperationsPolicyConfig
   ) {
     this.writer = new FileWriter(root, sandbox, writePolicy);
     this.git = new GitService(root);
@@ -43,12 +45,13 @@ export class DelegationV3TaskService {
   private async resolveTask(input: DelegationTaskV3ToolInput) {
     // Never derive a public id, path or thread title from a private prompt.
     const runId = input.run_id ?? createCodexRunId(`task-${randomUUID()}`, this.now());
-    const task = DelegationTaskV3Schema.parse({ ...input, run_id: runId });
+    // Default only new handoffs. Stored pre-grant tasks must retain their exact hashes.
+    const task = DelegationTaskV3Schema.parse({ ...input, run_id: runId, git_commit: input.git_commit ?? false });
     const { runner, repo_id } = task;
     if (runner.resume_from_run_id !== undefined) {
       await readResumeSourceBinding(this.root, repo_id, runId, runner.resume_from_run_id, runner.requested_runner);
     }
-    const authorization = await resolveDelegationAuthorization(this.root, task, this.writePolicy);
+    const authorization = await resolveDelegationAuthorization(this.root, task, this.writePolicy, this.operations);
     const paths = codexRunPaths(runId);
     const prepared = DelegationPreparedResultV3Schema.parse({
       ok: true, schema_version: 3, repo_id, run_id: runId, authorization,
@@ -65,6 +68,8 @@ export class DelegationV3TaskService {
   async write(input: DelegationTaskV3WriteToolInput) {
     const { dry_run = false, reason, ...request } = DelegationTaskV3WriteToolInputSchema.parse(input);
     const { task, prepared, paths } = await this.resolveTask(request);
+    // Reject redirected run directories before Git inspects the baseline.
+    await resolveRunsDirectory(this.root);
     const baseline = await this.captureBaseline();
     const handoff = {
       task, authorization: prepared.authorization,
@@ -90,7 +95,6 @@ export class DelegationV3TaskService {
     const file = { action: "write", create_dirs: true, expected_missing: true, reason } as const;
     const promptFile = { ...file, path: paths.promptPath, content: prompt };
     const manifestFile = { ...file, path: paths.manifestPath, content: manifestText };
-    await resolveRunsDirectory(this.root);
     await this.writer.write({ ...promptFile, dry_run: true });
     await this.writer.write({ ...manifestFile, dry_run: true });
     if (dry_run) return DelegationWriteResultV3Schema.parse({ ...prepared, dry_run, written_paths: [] });
@@ -116,7 +120,7 @@ export class DelegationV3TaskService {
     const initialChangedPaths = status.files
       .flatMap((file) => [file.original_path, file.path])
       .filter((path): path is string => typeof path === "string")
-      .filter((path) => !isRunMetadata(path));
+      .filter((path) => !path.endsWith("/") && !isRunMetadata(path));
     const paths = [...new Set(initialChangedPaths)].sort((left, right) => left.localeCompare(right));
     const [worktreeFingerprint, initialPathStates] = await Promise.all([
       this.git.worktreeFingerprint(status.files),
@@ -124,6 +128,7 @@ export class DelegationV3TaskService {
     ]);
     return {
       head_sha: status.head_sha,
+      branch: status.branch,
       worktree_fingerprint: worktreeFingerprint,
       initial_changed_paths: paths,
       initial_path_states: initialPathStates

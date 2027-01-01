@@ -227,8 +227,8 @@ export async function consumePendingReply(
   if (await loadStopIntent(consumer, input.repoId, input.runId) !== undefined) {
     return fallback ?? await observeAndMapSubmitted(consumer, input);
   }
-  const context = await consumer.resolveSubmittedObservation(input);
-  const interactionStore = new DelegationInteractionStore(context.selected.root);
+  const context = await consumer.resolveSubmittedObservation(input, "cache_status");
+  const interactionStore = new DelegationInteractionStore(context.selected.root, consumer.now);
   const deliveryStore = new AnswerDeliveryStore(context.selected.root);
   const session = await interactionStore.readSession(context.selected.repoId, context.selected.runId);
   let delivery = await deliveryStore.read(context.selected.repoId, context.selected.runId);
@@ -505,7 +505,7 @@ async function persistConsumedReply(
     });
   }
 
-  const runStore = new DelegationRunStore(observed.root);
+  const runStore = new DelegationRunStore(observed.root, { now: consumer.now });
   const currentStatus = await runStore.readStatus(observed.runId);
   if (currentStatus === undefined) {
     throw answerDeliveryInvalid("status_missing");

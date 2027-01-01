@@ -1,16 +1,22 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { GitRemoteService } from "../src/services/git-remote-service.js";
 import { GitService } from "../src/services/git-service.js";
-import { OperationsPolicy } from "../src/services/operations-policy.js";
+import type { OperationsPolicyConfig } from "../src/services/operations-policy.js";
+import { RootRegistry } from "../src/services/root-registry.js";
 import { commitFile, createGitRemoteFixture, git } from "./fixtures/git-remote-fixture.js";
 
 const repo = { repo_id: "fixture" };
 const ship = { enabled: true, git_stage_enabled: true, git_commit_enabled: true, cleanup_enabled: true };
 
-async function setup() {
+async function remoteService(root: string, operations: OperationsPolicyConfig) {
+  const registry = await RootRegistry.fromConfig({ repos: [{ ...repo, root, operations, display_name: "Fixture" }] });
+  return new GitRemoteService(registry.bind(repo.repo_id));
+}
+
+async function setup(pushMode?: "disabled" | "force-with-lease") {
   const sandbox = await mkdtemp(join(tmpdir(), "bridge-git-sync-"));
   onTestFinished(async () => {
     vi.unstubAllEnvs();
@@ -19,20 +25,38 @@ async function setup() {
   vi.stubEnv("HOME", sandbox);
   vi.stubEnv("XDG_CONFIG_HOME", sandbox);
   const fixture = await createGitRemoteFixture(sandbox);
-  return { ...fixture, peer: join(sandbox, "peer"), service: new GitRemoteService(fixture.root, new OperationsPolicy(ship)) };
+  return { ...fixture, peer: join(sandbox, "peer"), service: await remoteService(fixture.root, { ...ship, git_push_mode: pushMode }) };
 }
 
 describe("GitRemoteService", { timeout: 15_000 }, () => {
   test("requires ship operations but not validation or any additional grant", async () => {
     const { root, service } = await setup();
     for (const key of Object.keys(ship)) {
-      const disabled = new GitRemoteService(root, new OperationsPolicy({ ...ship, [key]: false }));
+      const disabled = await remoteService(root, { ...ship, [key]: false });
       const error = { code: "OPERATIONS_DISABLED" };
       await expect(disabled.fetch(repo)).rejects.toMatchObject(error);
       await expect(disabled.pull(repo)).rejects.toMatchObject(error);
       await expect(disabled.push({ ...repo, branch: "main" })).rejects.toMatchObject(error);
     }
     await expect(service.fetch(repo)).resolves.toEqual({ ok: true, remote: "origin" });
+  });
+
+  test("ship can disable pushes independently, and normal push never grants a rewrite", async () => {
+    const { root, remote, service, base } = await setup("disabled");
+    const input = { ...repo, branch: "main" };
+    await expect(service.fetch(input)).resolves.toMatchObject({ fetched_sha: base });
+    await commitFile(root, "allowed local commit");
+    const commits = await remoteService(root, {
+      enabled: true, git_stage_enabled: true, git_commit_enabled: true, git_push_mode: "force-with-lease"
+    });
+    await expect(commits.push(input)).rejects.toMatchObject({ code: "OPERATIONS_DISABLED" });
+    for (const force of [false, true]) {
+      await expect(service.push({ ...input, force })).rejects.toMatchObject({ code: "OPERATIONS_DISABLED" });
+    }
+    const ordinary = await remoteService(root, ship);
+    await expect(ordinary.push({ ...input, force: true })).rejects.toMatchObject({ code: "OPERATIONS_DISABLED" });
+    expect(await git(remote, "rev-parse", "main")).toBe(base);
+    await expect(ordinary.push(input)).resolves.toMatchObject({ force_with_lease: false });
   });
 
   test("refreshes one or all cached branches, never tags, local branches or worktree files", async () => {
@@ -112,6 +136,17 @@ describe("GitRemoteService", { timeout: 15_000 }, () => {
     expect(await readFile(join(root, "local.txt"), "utf8")).toBe("private");
   });
 
+  test.each([true, false])("a pull can replace a clean tracked file with a directory (ff_only: %s)", async (ff_only) => {
+    const { root, peer, service, advanceRemote } = await setup();
+    await git(peer, "rm", "tracked.txt");
+    await mkdir(join(peer, "tracked.txt", "nested"), { recursive: true });
+    const path = "tracked.txt/nested/config.yml";
+    const tip = await advanceRemote("replacement", "main", path);
+    await expect(service.pull({ ...repo, ff_only })).resolves.toMatchObject({ fetched_sha: tip });
+    expect(await readFile(join(root, path), "utf8")).toBe("replacement\n");
+    expect(await git(root, "status", "--porcelain")).toBe("");
+  });
+
   test("a directory replacement cannot remove an ignored descendant beside tracked files", async () => {
     const { root, peer, service, advanceRemote } = await setup();
     await mkdir(join(peer, "dir"));
@@ -160,6 +195,32 @@ describe("GitRemoteService", { timeout: 15_000 }, () => {
     expect(await git(root, "status", "--porcelain")).toBe("");
   });
 
+  test.each([true, false])("cannot merge a new file into a linked checkout (ff_only: %s)", async (ff_only) => {
+    const { root, peer, service, base, advanceRemote } = await setup();
+    const dir = "Nested 文件";
+    const nested = join(root, dir);
+    await git(root, "worktree", "add", "--detach", nested, base);
+    await mkdir(join(peer, dir));
+    await advanceRemote("incoming", "main", `${dir}/new.txt`);
+    await expect(service.pull({ ...repo, ff_only })).rejects.toMatchObject({ code: "UNSUPPORTED_FILE_TYPE" });
+    expect(await git(root, "rev-parse", "HEAD")).toBe(base);
+    expect(await git(nested, "status", "--porcelain")).toBe("");
+    await expect(readFile(join(nested, "new.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  test("rejects an incoming path with a directory alias into another checkout", async () => {
+    const { root, peer, service, base, advanceRemote } = await setup();
+    const other = join(root, "..", "Other checkout");
+    await git(root, "worktree", "add", "--detach", other, base);
+    await symlink(other, join(root, "Alias"), "junction");
+    await mkdir(join(peer, "Alias"));
+    await advanceRemote("incoming", "main", "Alias/new.txt");
+    await expect(service.pull(repo)).rejects.toMatchObject({ code: "SYMLINK_ESCAPE_REJECTED" });
+    expect(await git(root, "rev-parse", "HEAD")).toBe(base);
+    expect(await git(other, "status", "--porcelain")).toBe("");
+    await expect(readFile(join(other, "new.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   test.each([true, false])("cannot import private run state even when not ignored (ff_only: %s)", async (ff_only) => {
     const { root, peer, service, base, advanceRemote } = await setup();
     const dir = ".chatgpt/codex-runs/2026-12-27T000000Z-review";
@@ -203,15 +264,58 @@ describe("GitRemoteService", { timeout: 15_000 }, () => {
     await git(root, "config", "remote.origin.push", "+refs/heads/*:refs/heads/*");
     const branch = "team/only";
     expect(await service.push({ ...repo, branch, expected_head_sha: head })).toEqual({
-      ok: true, remote: "origin", branch, head_sha: head, force_with_lease: false
+      ok: true, remote: "origin", branch, head_sha: head, source_ref: "HEAD", source_sha: head, force_with_lease: false
     });
     expect(await git(remote, "for-each-ref", "--format=%(refname) %(objectname)")).toBe(
       `refs/heads/main ${base}\nrefs/heads/team/only ${head}`
     );
   });
 
-  test.each(["refs/heads", "refs/tags"])("named actions never substitute a lookalike under %s", async (namespace) => {
+  test("compares and publishes an exact non-current local branch, independently of checkout HEAD", async () => {
     const { root, remote, service, base } = await setup();
+    const source = "topic/选定";
+    await git(root, "branch", source);
+    const head = await commitFile(root, "not selected");
+    await git(root, "tag", source, head);
+    await git(root, "remote", "rename", "origin", "upstream");
+    const input = { ...repo, remote: "upstream", branch: "published", source_ref: source };
+    await expect(service.push({ ...input, expected_head_sha: base })).rejects.toMatchObject({ code: "GIT_HEAD_MISMATCH" });
+    await expect(service.push({ ...input, expected_source_sha: head })).rejects.toMatchObject({
+      code: "GIT_HEAD_MISMATCH", diagnostics: { source_sha: base, expected_source_sha: head }
+    });
+    expect(await git(remote, "for-each-ref", "refs/heads/published")).toBe("");
+    expect(await service.push({ ...input, expected_head_sha: head, expected_source_sha: base })).toEqual({
+      ok: true, remote: "upstream", branch: "published", head_sha: head,
+      source_ref: `refs/heads/${source}`, source_sha: base, force_with_lease: false
+    });
+    expect(await git(remote, "rev-parse", "published")).toBe(base);
+    expect(await git(root, "rev-parse", "HEAD")).toBe(head);
+    const cached = new GitService(root);
+    expect(await cached.aheadBehind("published", `refs/heads/${source}`, "upstream")).toEqual({
+      source_ref: `refs/heads/${source}`, source_sha: base, origin_ref: "refs/remotes/upstream/published", remote_sha: base,
+      ahead: 0, behind: 0
+    });
+    expect(await cached.aheadBehind("published", "main", "upstream")).toMatchObject({ ahead: 1, behind: 0 });
+  });
+
+  test("explicit source does not require checkout HEAD, nor follow a symbolic or lookalike ref", async () => {
+    const { root, service, base, remote } = await setup();
+    const input = { ...repo, branch: "published" };
+    await git(root, "symbolic-ref", "refs/heads/alias", "refs/heads/main");
+    await git(root, "branch", "refs/heads/missing");
+    await git(root, "symbolic-ref", "HEAD", "refs/heads/unborn");
+    for (const source_ref of ["alias", "missing", "HEAD"]) {
+      await expect(service.push({ ...input, source_ref })).rejects.toMatchObject({ code: "GIT_ERROR" });
+    }
+    expect(await git(remote, "for-each-ref", "refs/heads/published")).toBe("");
+    expect(await service.push({ ...input, source_ref: "refs/heads/main" })).toMatchObject({
+      source_sha: base, source_ref: "refs/heads/main", head_sha: undefined
+    });
+    expect(await git(remote, "rev-parse", "published")).toBe(base);
+  });
+
+  test.each(["refs/heads", "refs/tags"])("named actions never substitute a lookalike under %s", async (namespace) => {
+    const { root, remote, service, base } = await setup("force-with-lease");
     const input = { ...repo, branch: "release" };
     const alias = `${namespace}/refs/heads/release`;
     await git(remote, "update-ref", alias, base);
@@ -239,7 +343,7 @@ describe("GitRemoteService", { timeout: 15_000 }, () => {
   });
 
   test("force cannot overwrite a branch without a cached tip; an ordinary push can create one", async () => {
-    const { root, remote, service, advanceRemote } = await setup();
+    const { root, remote, service, advanceRemote } = await setup("force-with-lease");
     const branch = "unseen";
     const other = await advanceRemote("other", branch);
     const head = await commitFile(root, "local");
@@ -250,7 +354,7 @@ describe("GitRemoteService", { timeout: 15_000 }, () => {
   });
 
   test("neither a stale lease nor a normal push can overwrite a diverged branch; a fresh explicit lease can", async () => {
-    const { root, remote, service, advanceRemote } = await setup();
+    const { root, remote, service, advanceRemote } = await setup("force-with-lease");
     const head = await commitFile(root, "local");
     const other = await advanceRemote();
     const input = { ...repo, branch: "main" };
@@ -281,7 +385,7 @@ describe("GitRemoteService", { timeout: 15_000 }, () => {
     const { root, service } = await setup();
     const nested = join(root, "nested");
     await mkdir(nested);
-    const child = new GitRemoteService(nested, new OperationsPolicy(ship));
+    const child = await remoteService(nested, ship);
     await expect(child.fetch(repo)).rejects.toMatchObject({ code: "GIT_ERROR" });
     await git(root, "init", "--bare", "nearby");
     const input = { ...repo, remote: "nearby", branch: "main" };

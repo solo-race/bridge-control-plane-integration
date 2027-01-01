@@ -1,6 +1,6 @@
 # Tools And Workflows
 
-GPT Repo MCP exposes 54 focused tools to ChatGPT. You normally do
+GPT Repo MCP exposes 59 focused tools to ChatGPT. You normally do
 not need to call them by name. Describe the outcome you want, and ChatGPT uses
 the connector's instructions and tool descriptions to choose an appropriate
 workflow.
@@ -42,7 +42,7 @@ review, and an approved local commit.
 | Validate | Runs a repository-approved check | `repo_validate` |
 | Review | Examines Git state, the real diff, and validation evidence | `repo_git_review` |
 | Finish | Creates one reviewed local commit | `repo_write_stage_commit` |
-| Sync on request | Fetches branches, pulls changes, or publishes HEAD to one named branch | `repo_git_fetch`, `repo_git_pull`, `repo_git_push` |
+| Sync on request | Fetches branches, pulls changes, or publishes HEAD or a local branch to one named branch | `repo_git_fetch`, `repo_git_pull`, `repo_git_push` |
 | Recover | Reverses only the reviewed affected paths | `repo_write_recover` |
 
 Specialist tools for code indexing, transactional patchsets, work continuity,
@@ -58,7 +58,7 @@ repository work.
 | Service diagnostics | Explicit host-wide opt-in | Reads bounded, redacted logs for Bridge, Runner, or Worker |
 | File or local-note write | `write` or `ship` | Changes approved files or creates approved local working metadata |
 | Validation or local Git mutation | `ship` | Runs an approved profile, recovers paths, stages files, or creates a local commit |
-| Git remote action | `ship` | Contacts a configured remote using Git/gh credentials, without a separate Bridge grant |
+| Git remote action | `ship` | Contacts a configured remote using Git/gh credentials; pushes also check `git_push_mode` |
 | Optional code indexing | Explicit approval and configured provider | Starts or checks bounded indexing for the approved repository |
 
 The ChatGPT host may present an approval prompt for calls with side effects.
@@ -75,11 +75,11 @@ automatic push, automatic deployment, blind force push, or branch deletion.
 | Access and policy | Repository discovery and effective-policy explanation | 2 |
 | Understand and plan | Tree, search, reads, context, indexing, briefs, inventory, decisions, and planning | 14 |
 | Edit and continue | Direct writes, work sessions, handoffs, and latest-write evidence | 8 |
-| Validate and review | Approved checks, diagnosis, service logs, semantic review, and Git evidence | 8 |
-| Sync Git | Fetch, pull, or push one designated branch | 3 |
+| Validate and review | Approved checks, diagnosis, service logs, semantic review, and Git evidence | 9 |
+| Sync Git | Fetch, pull, push, and tracked transfers | 5 |
 | Complete or recover | Local Git completion, recovery, cleanup, and operation history | 8 |
 | Transactional patchsets | Prepare, apply, review, and roll back a bounded change set | 4 |
-| External-agent coordination | Prepare tasks, inspect results, answer questions, steer a supported turn or cancel Codex or Pi | 7 |
+| External-agent coordination | Prepare tasks, inspect results and control receipts, answer questions, steer a supported turn or cancel Codex or Pi | 8 |
 
 ## Access And Policy
 
@@ -94,6 +94,7 @@ does not scan repository contents.
 **Read-only.** Explains what ChatGPT may read, write, validate, recover, clean,
 stage, or commit for a repository and optional path. `operations.git_remote_available`
 indicates ship-mode access, not whether the Git host will accept a request.
+`operations.git_push_mode` separately reports the effective push permission.
 
 ## Understand And Plan
 
@@ -209,8 +210,33 @@ bound, with a warning. Use a full-file read when you need the file hash.
 `max_bytes: 0` for metadata. Decode `data_base64` at `offset`, check
 `chunk_sha256`, then request `offset: next_offset` with the first response's
 `sha256` as `expected_sha256`. Stop at `complete: true` and verify the full
-size and SHA-256. Restart if the source changes. This is independent of
-delegation; it supports binary files and does not redact or return secret matches.
+size and SHA-256. Without a run ID this reads the current file. Binary files
+are supported up to 32 MiB, subject to local limits. A secret match blocks
+the transfer, rather than returning redacted bytes.
+
+To query delivery of an existing run artifact or retry just that file:
+
+1. Select a path from `repo_codex_review.execution.artifacts`. Send
+   `{repo_id, run_id, path, max_bytes: 0}` to `repo_download_file`.
+   `delivery.source_error` describes current availability.
+   `delivery.last_prepared_chunk` and `delivery.last_error` are separate,
+   timestamped records for this run, path and digest. A prepared range is
+   **not** proof the client received or saved it.
+2. Repeat the same request without `max_bytes: 0` to read bytes. Keep
+   `run_id` on every call. Resume from the first range the receiver is
+   missing, with the recorded `expected_sha256` for nonzero offsets.
+   Bridge also checks the recorded digest at offset zero.
+3. If the original is missing or replaced, the metadata query still reports
+   its recorded digest, with `size_bytes: null`. Restore the original bytes
+   before retrying. Bridge keeps no copy and does not upload to external
+   media services. Receipt warnings distinguish storage I/O
+   (`DELIVERY_RECEIPT_UNAVAILABLE`), a rejected path
+   (`DELIVERY_RECEIPT_PATH_REJECTED`), a damaged record
+   (`DELIVERY_RECEIPT_INVALID`), and an unexpected internal failure
+   (`DELIVERY_RECEIPT_INTERNAL_ERROR`). A receipt write warning does not
+   invalidate a prepared range or show that it needs to be sent again.
+
+These calls do not invoke a model, change a run outcome, commit or push.
 
 The initial pass streams a full checksum, sensitive-content check and
 64 KiB block digests. Each continuation reauthorizes the path and verifies
@@ -422,14 +448,38 @@ completion review. Invalid or oversized saved validation evidence reports
 **Read-only.** Shows bounded repository status, branch, HEAD, staged paths,
 unstaged paths, and untracked paths without changing Git.
 
+### `repo_git_branches`
+
+**Read-only.** Lists the first 200 local branches with their commit IDs and
+configured upstream refs, plus **already registered** worktrees of the same
+repository. `truncated` indicates more branches. A worktree is not a path grant:
+the local operator must separately register its exact root as a repository.
+Use the returned `repo_id` with `repo_git_status`, `repo_git_diff` and, only
+with the selected checkout's own permission, `repo_write_stage_commit`. The
+primary checkout does not grant access to the files or index of a linked
+checkout. Branch history is shared by Git. Bridge does not create or manage
+worktrees. Do not use a parent registration to inspect a nested checkout.
+
+### `repo_git_create_branch`
+
+**Explicit local write.** Pass `repo_id`, a new short `branch` name and
+`expected_head_sha` from `repo_git_status`. Creates and switches to the
+branch at the same tip in the same registered directory. Use before queuing
+a task, not while a task is working in the checkout. No path, force, replacement,
+other starting point, upstream or push. Requires `operations.enabled` and
+`operations.git_branch_enabled`. Creating a branch does not grant commits.
+New queued tasks bind both the branch and HEAD. Switching branches even at
+the same commit blocks a fresh submission. A different branch observed at
+completion yields a warning instead of attributing its files to the task.
+
 ### `repo_git_ahead_behind`
 
-**Read-only; HTTP MCP only.** Counts commits unique to local `HEAD` (`ahead`)
-and to the cached `refs/remotes/origin/<branch>` (`behind`). Pass `repo_id`
-and optionally `origin_branch` (for example, `main`). The default is the
-current local branch name; detached HEAD requires an explicit branch.
-A missing cached ref returns an error. The tool never fetches or uses GitHub
-credentials, so the result can differ from the live remote.
+**Read-only; HTTP MCP or local CLI.** Counts commits unique to `source_ref`
+(default `HEAD`) and to a cached remote branch. Supply `remote` (default
+`origin`) and `origin_branch` (default: selected local branch name; required
+for detached HEAD). Returns both commit IDs, `ahead` and `behind`. A missing
+cached ref returns an error. No network request is made; counts can differ
+from the live remote.
 
 ### `repo_git_diff`
 
@@ -446,8 +496,8 @@ validation evidence. Use `mode: "commit_plan"` for explicit commit payloads;
 
 These are explicit **ship-mode** actions over HTTP, stdio, or the local CLI.
 Provide `repo_id` and optionally a configured `remote` name (default `origin`).
-Git uses [existing credentials](SETUP.md#git-remote-setup). No separate Bridge
-approval is required. Do not send URLs, tokens, refspecs or command-line flags.
+Git uses [existing credentials](SETUP.md#git-remote-setup). Do not send URLs,
+tokens, refspecs or command-line flags.
 For pull and push, `expected_head_sha` optionally pins the starting local commit.
 Cancellation is best effort. A stateless HTTP client may stop waiting while
 Git continues. After a timeout or cancellation, verify the outcome locally and
@@ -480,14 +530,49 @@ instead of creating a merge commit.
 
 ### `repo_git_push`
 
-**Publishes local HEAD to one required destination `branch`.** For example,
-`{"repo_id":"app","branch":"review/fix"}` asks Git to create or fast-forward
-only `refs/heads/review/fix`. Choose a trusted remote with a single push URL
+**Publishes one local source to one required destination `branch`.** For example,
+`{"repo_id":"app","source_ref":"feature/fix","branch":"review/fix"}` publishes
+the local `feature/fix` tip without checking it out. Only `HEAD` (the default),
+a short branch name, or its exact `refs/heads/...` spelling is accepted.
+`expected_source_sha` pins the source independently of `expected_head_sha`;
+the result records the actual `source_sha`. Choose a trusted remote with a single push URL
 and normal same-name tracking mappings. Bridge sends no other branch or tag
 updates. The remote server controls its own symbolic refs and hooks.
-Only set `force: true` on explicit user request. This uses a branch-specific
+The local `operations.git_push_mode` applies to both direct and tracked pushes:
+`disabled` rejects all pushes, `normal` (ship default) rejects force, and
+`force-with-lease` permits it only with a separate explicit `force: true`.
+Only set that flag on user request. This uses a branch-specific
 `--force-with-lease` against the cached remote tip. A missing or stale tip
 blocks the rewrite; fetch and review new work before reconsidering it.
+
+### `repo_git_start`
+
+**Starts one tracked ship-mode transfer.** Prefer this over a synchronous
+tool for large transfers. Pick a unique `operation_id` **before** sending the
+request. Put `action` and the same Git options as above in `request`, for example:
+
+```json
+{"repo_id":"app","operation_id":"review-fix-01","request":{"action":"push","source_ref":"feature/fix","branch":"review/fix"}}
+```
+
+The whole action defaults to 15 minutes (`timeout_ms`: 1,000–1,800,000).
+The Bridge process must stay alive; cancelling the MCP request does not
+cancel a tracked transfer. Reusing a reserved ID for the same repository
+is rejected, including after failure or restart. Bridge never retries Git.
+
+### `repo_git_operation`
+
+**Read-only.** Query the same `repo_id` and `operation_id`, including after a
+lost response. Returns the original request, start and deadline, and either
+`running`, `succeeded` with the Git result, `failed` with an error, or `unknown`
+if the outcome cannot be confirmed. A crash or terminal receipt write error
+may leave a running receipt until the deadline. This cannot establish whether
+Git already changed local or remote state. Receipt errors distinguish missing
+or damaged records, rejected paths, storage I/O and internal failures. When
+the outcome cannot be confirmed, inspect the checkout and remote before
+considering a new write. Receipts are local to the Bridge account and repository root
+in `~/.local/state/codex-workspace/git`, outside registered checkouts. Keep
+them to preserve duplicate protection; they contain no Git transport output.
 
 ## Complete Or Recover
 
@@ -580,6 +665,23 @@ with `repo_id` and `runner.requested_runner`. Use the same input for the write
 tool. Optional `authorization_scope` and `forbidden_paths` can only narrow
 the repository write policy. The prompt cannot expand it.
 
+To authorize ordinary staged commits, describe the desired commits in the
+prompt and set `git_commit: true` at the top level. This requires a nonempty
+write scope and local operations, staging and commit grants. The Runner checks
+again before submit or steer. The agent may use Git to stage and commit only
+its scoped changes, never edit Git internals, rewrite history or push. This is a
+task instruction, not a sandbox change or automatic commit. Push remains a
+separate explicit Bridge operation.
+
+Create a branch with `repo_git_create_branch` **before** delegation if needed.
+Tasks, continuations and steering must stay in the selected checkout. Neither
+task text nor a commit grant authorizes creating or managing worktrees. A
+Codex command, file, or permission approval goes to the live runtime approval
+flow; Bridge does not classify command text or treat missing command details as
+safe. To enforce the restriction, use the [managed Codex sandbox and user
+approvals](SETUP.md#set-permissions-for-a-queued-codex-task). Neither Full
+Access nor Pi execution inherits that protection.
+
 ```json
 {
   "repo_id": "demo",
@@ -634,8 +736,31 @@ outcome. A stale observation cannot establish live activity. Detail mode
 includes `run.status.execution` for new queued tasks: observed actions, tests,
 exit information, Git and artifact hashes, and the agent’s bounded prose report.
 See [observations and outcomes](DELEGATION_ARTIFACTS.md#observations-and-outcomes).
-`runtime.active_runtime_ms` records active budget time, not liveness; terminal
-totals no longer advance.
+
+For a bound operation, use `run.operation_id` for receipt and service-log
+queries. Read the following fields when available:
+
+- `control_plane.runtimePolicy` separates `requestedSandbox` and
+  `requestedApprovalPolicy` from the Plane's `effectiveSandbox` and
+  `effectiveApprovalPolicy`. A null effective value leaves that field to
+  Codex. Only `appliedSandbox` and `appliedApprovalPolicy` from the thread
+  reply named by `appliedSource` are confirmations; null is unknown.
+  A preflight refusal has no operation or applied policy. Check
+  `runner`, `last_failure` and the failure event instead. A refusal after
+  thread setup can include `reconciliationState.preTurnRejection` without
+  a model turn. See [setup](SETUP.md) for local override limits.
+- `control_plane.timing.createdAt`, `dispatchedAt` and `completedAt` are
+  operation timestamps. `turnStartedAt` and `turnCompletedAt` require a
+  matching turn; its end also needs trusted evidence. An absent timestamp
+  is not zero. Dispatch is not the start of generation.
+- `runtime.active_runtime_ms` is the Runner's claimed/running budget, not
+  pure model time. It can include queue or approval waits, excludes parked
+  user-input time and stops advancing at settlement. A communication outage
+  is not proof that execution stopped.
+- `control_plane.workerState` reports a recorded problem with the assigned
+  Worker, not the App Server's process state. Compare the Runner supervisor,
+  queue, execution observation and terminal evidence before attributing
+  an error. Use `repo_service_logs` where enabled for bounded host records.
 
 Both `runs[].last_failure` and `run.last_failure` report the most recent
 runner-to-Plane failure, or `null` when no failure was recorded (including
@@ -662,18 +787,45 @@ liveness, upstream worker status, heartbeat, last scan, and active run. It does
 not return raw logs, prompt text, source content, provider thread ids,
 environment values, or the daemon's publisher identity.
 
+### `repo_agent_operation`
+
+**Read-only.** Query `{repo_id, run_id, operation_id}` with the main
+`run.operation_id` from `repo_agent_runs`. Use a steer receipt's `operationId`
+instead to select that one steer. The returned `operation_id` and `status`
+always describe the bound **target**, not a command. Bridge checks the saved
+binding, runner, project, checkout and turn. It uses the same configured Plane
+as steering and requires the repository's runner grant, not a write grant.
+An older Plane without the controls projection cannot confirm delivery.
+
+- `controls.steers` gives each steer’s operation ID, status, claim and dispatch
+  times, and runtime acknowledgement in `steerState`. A runtime receipt does
+  **not** show that the model followed the instruction.
+- `controls.commands` gives interrupt and answer command IDs, status, delivery
+  timestamps and reason, and the original result flags. A late ACK can coexist
+  with a timeout. Check `interactionStatus` and `resolvedAt` for answers;
+  for interruption, check the target’s `interruptState` and a trusted
+  `reconciliationState.trustedTerminal` with the actual target status. An ACK
+  alone does not stop a turn.
+- The main query returns up to 20 recent records of each kind;
+  `controls.truncated` indicates older records. No prompts, answers, command
+  payloads, raw logs or worker identities are returned. Reads do not dispatch
+  or repeat any command. An absent receipt is not evidence of failure.
+
 ### `repo_write_agent_reply`
 
 **Writes a bounded local reply artifact.** Answers the exact current structured
 questions for an external run. It cannot change scope, supply commands, select
-models, or resume the external process.
+models, or resume the external process. A written reply is not a delivered
+answer; use `next_tool_payloads.repo_agent_operation` when available to query
+the worker receipt and interaction status.
 
 ### `repo_cancel_codex_task`
 
 Request cancellation by `repo_id` and `run_id`. The same binding and intent
 as the operator CLI are used. The runner owning the lease interrupts the bound
 Plane operation; `requested` does **not** mean stopped. Check `repo_agent_runs`
-for confirmation. Before submission, the lease holder closes a canceled queue
+for confirmation and `repo_agent_operation` for the dispatch and ACK. Before
+submission, the lease holder closes a canceled queue
 entry locally. `run.cancel` shows delivery separately from the observed outcome.
 Callers cannot choose a process or Plane operation ID.
 
@@ -693,7 +845,7 @@ or model settings. Pi requires a running turn whose prompt has started.
 Stale turns and mismatched bindings are rejected without starting another turn.
 
 The receipt contains the steer operation's own `operationId`, its native
-Control Plane `status`, and `delivery`. For Codex, `accepted` means queued or
+Control Plane `status`, `steerState`, and `delivery`. For Codex, `accepted` means queued or
 starting, and `delivered` requires acknowledgement from Codex. For Pi, the
 Bridge checks `steerState.targetThreadId` and `steerState.targetTurnId` in the native
 receipt because the steer operation's top-level `turnId` is null. The Bridge
@@ -702,8 +854,8 @@ with disposition `queued` or `handled` only counts as `accepted`, never
 `delivered`. In either case, `unconfirmed` means delivery is not established.
 
 Identical messages for the same bound turn use the same Control Plane
-idempotency key. If the receipt is unconfirmed, inspect the steer operation in
-Control Plane before trying again. The Bridge does not poll, automatically
+idempotency key. If the receipt is unconfirmed, check `repo_agent_operation`
+before trying again. The Bridge does not poll, automatically
 resend, switch runners, or fall back to a new turn.
 
 ### `repo_codex_review`
@@ -712,6 +864,9 @@ resend, switch runners, or fall back to a new turn.
 report, test observations, changed paths, diff snapshot, artifact hashes and
 warnings. This is not a review of today's checkout. Missing evidence stays
 missing; no acceptance decision or recovery instructions are generated.
+Use [repo_download_file](#repo_download_file) to query or retry an original
+artifact and [repo_git_operation](#repo_git_operation) for a tracked push.
+Neither outcome is implied by a completed model turn or a local commit.
 See [observations and outcomes](DELEGATION_ARTIFACTS.md#observations-and-outcomes).
 
 ## Recommended Prompt Patterns
@@ -783,7 +938,7 @@ for the minimal client configuration.
 
 The built package also declares the `gpt-repo-stdio` bin for that entrypoint.
 The stdio adapter registers the reviewed default tier, optionally adding
-[five delegation tools](SETUP.md#local-pi-review-from-spinecodex) with
+[six delegation tools](SETUP.md#local-pi-review-from-spinecodex) with
 `--enable-delegation`, while the
 HTTP adapter registers the full registry; schemas are identical either way
 because both adapters register the same canonical contracts. Configuration is

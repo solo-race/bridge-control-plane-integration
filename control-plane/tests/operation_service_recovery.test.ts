@@ -90,11 +90,28 @@ it("records a definitive steer refusal instead of reporting an ambiguous deliver
   await service.operations.run_operation(id);
   expect(dispatch).toHaveBeenCalledOnce();
   expect(status()).toMatchObject({
-    status: "failed", steerState: { accepted: false }, pollRecommended: false,
+    status: "failed", steerState: { accepted: false, rejectedAt: expect.any(String), acknowledgedAt: null }, pollRecommended: false,
     lastError: "Target turn is no longer steerable.",
   });
   expect(status().finalReport).toBeUndefined();
 });
+
+it.each(["null steer error", "untyped steer error", "conflicting steer reply"])(
+  "leaves %s unconfirmed after recovery without dispatching twice", async message => {
+    const { service, id, storage, complete, status } = queuedSteer(message);
+    const dispatch = vi.spyOn(await service.app(), "turn_steer");
+    await service.operations.run_operation(id);
+    complete();
+    storage.recover_startup_operations({ now: now_iso() });
+    await service.operations.run_operation(id);
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(status()).toMatchObject({
+      status: "unknown_after_app_server_exit", pollRecommended: false,
+      steerState: { accepted: false, sentAt: expect.any(String), acknowledgedAt: null, rejectedAt: null },
+      reconciliationState: { trustedTerminal: false },
+    });
+  },
+);
 
 it("does not resend a steer after losing its in-flight RPC response", async () => {
   const { service, id, storage, complete, status } = queuedSteer();
@@ -102,12 +119,29 @@ it("does not resend a steer after losing its in-flight RPC response", async () =
   await service.operations.run_operation(id);
   complete();
   expect(status()).toMatchObject({
-    status: "unknown_after_app_server_exit", steerState: { accepted: false }, pollRecommended: false,
+    status: "unknown_after_app_server_exit", steerState: { accepted: false, dispatchingAt: expect.any(String),
+      sentAt: null, acknowledgedAt: null, rejectedAt: null }, pollRecommended: false,
   });
   storage.recover_startup_operations({ now: now_iso() });
   await service.operations.run_operation(id);
   expect(dispatch).toHaveBeenCalledTimes(1);
   expect(status().finalReport).toBeUndefined();
+});
+
+it.each([
+  {}, { turnId: "wrong" }, { turnId: "target", threadId: "other" },
+  { turnId: "target", turn: { id: "wrong" } }, { turnId: "target", thread: { id: "other" } },
+])("never treats missing or conflicting target IDs as a steer receipt: %j", async response => {
+  const { service, id, status, storage, complete } = queuedSteer();
+  const dispatch = vi.spyOn(await service.app(), "turn_steer").mockResolvedValue(response);
+  await service.operations.run_operation(id);
+  complete();
+  storage.recover_startup_operations({ now: now_iso() });
+  await service.operations.run_operation(id);
+  expect(dispatch).toHaveBeenCalledOnce();
+  expect(status()).toMatchObject({
+    turnId: "target", status: "unknown_after_app_server_exit", steerState: { accepted: false, acknowledgedAt: null },
+  });
 });
 
 it("repairs a legacy falsely-running steer while leaving an active worker's lease alone", () => {

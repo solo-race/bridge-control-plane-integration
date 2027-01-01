@@ -33,6 +33,14 @@ export class PathSandbox {
     if (isDelegationControlArtifact(realRepoPath)) {
       throw internalArtifactBlocked();
     }
+    // Git's linked-checkout pointers and private records are not part of
+    // this checkout's read grant, even with default excludes overridden.
+    if ([normalized, realRepoPath].some(path =>
+      /^\.git\/worktrees(?:\/|$)/i.test(path) || (!stat.isDirectory() && /^\.git$/i.test(path))
+    )) {
+      throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", "Use registered worktree IDs, not Git worktree metadata.");
+    }
+    await assertRepoParents(rootReal, absolutePath, targetReal);
     if (stat.isBlockDevice() || stat.isCharacterDevice() || stat.isFIFO() || stat.isSocket()) {
       throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Unsupported file type: ${normalized}`);
     }
@@ -42,16 +50,46 @@ export class PathSandbox {
 
   async classifyBoundary(repoPath: string): Promise<BoundaryClassification> {
     const normalized = validateRepoPath(repoPath);
-    const absolutePath = join(this.root, normalized);
+    const marker = await gitMarker(join(this.root, normalized));
+    return { kind: marker ? (marker.isFile() ? "submodule" : "nested_repo") : "normal", path: normalized };
+  }
+}
 
-    try {
-      const dotGit = await lstat(join(absolutePath, ".git"));
-      return { kind: dotGit.isFile() ? "submodule" : "nested_repo", path: normalized };
-    } catch (error) {
-      if (!hasFsErrorCode(error, "ENOENT", "ENOTDIR")) throw error;
+async function gitMarker(directory: string) {
+  try {
+    return await lstat(join(directory, ".git"));
+  } catch (error) {
+    if (!hasFsErrorCode(error, "ENOENT", "ENOTDIR")) throw error;
+  }
+}
+
+// A nested checkout may be listed as a boundary, but not entered. Check
+// both the resolved ancestry and any intermediate directory aliases: an
+// alias can jump into a subdirectory or back out of a nested checkout.
+async function assertRepoParents(root: string, absolute: string, target: string) {
+  const checked = new Set([root]);
+  const check = async (directory: string) => {
+    if (!isPathWithinRoot(root, directory)) {
+      throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "Path escapes approved repository.");
     }
-
-    return { kind: "normal", path: normalized };
+    let parent = root;
+    for (const part of relative(root, directory).split(sep)) {
+      if (!part) continue;
+      parent = join(parent, part);
+      if (checked.has(parent)) continue;
+      if (await gitMarker(parent)) {
+        throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", "Use a separately registered repository for nested checkouts.");
+      }
+      checked.add(parent);
+    }
+  };
+  if (target !== root) await check(dirname(target));
+  if (absolute !== target) {
+    let parent = root;
+    for (const part of relative(root, absolute).split(sep).slice(0, -1)) {
+      parent = join(parent, part);
+      await check(await realpath(parent));
+    }
   }
 }
 
@@ -117,37 +155,79 @@ async function approvedRootPath(root: string): Promise<string> {
   return canonical;
 }
 
-// Check each parent before creating anything. Never follow an alias into a
-// different write glob, an internal run directory or a nested repository.
-export async function checkParents(approvedRoot: string, path: string, mode: "existing" | "allow_missing" | "create", createdParents?: CreatedParent[]) {
+type ParentCheckMode = "existing" | "allow_missing" | { deleted: ReadonlySet<string> };
+
+// A single read/preflight pass may share ancestor checks, including missing
+// and opaque boundaries. Do not keep this checker across a mutation.
+export function createParentPathCheck(approvedRoot: string, mode: ParentCheckMode) {
+  let canonicalRoot: Promise<string> | undefined;
+  const checked = new Map<string, Promise<boolean>>();
+  function visit(root: string, directory: string): Promise<boolean> {
+    if (directory === ".") return Promise.resolve(true);
+    let check = checked.get(directory);
+    if (!check) {
+      // Defer recursion so a long path need not fit on the JS stack.
+      check = Promise.resolve().then(async () =>
+        await visit(root, posix.dirname(directory)) && inspectParent(root, directory, mode));
+      checked.set(directory, check);
+    }
+    return check;
+  }
+  return async (directory: string) => {
+    const normalized = validateRepoPath(directory);
+    const root = await (canonicalRoot ??= approvedRootPath(approvedRoot));
+    await visit(root, normalized);
+    return root;
+  };
+}
+
+// Creation and single-path write-boundary checks always inspect fresh state.
+export async function checkParents(
+  approvedRoot: string, path: string, mode: ParentCheckMode | "create", createdParents?: CreatedParent[]
+) {
+  const normalized = validateRepoPath(path);
   const root = await approvedRootPath(approvedRoot);
-  const sandbox = new PathSandbox(root);
   let parent = "";
-  for (const part of path.split("/").slice(0, -1)) {
+  for (const part of normalized.split("/").slice(0, -1)) {
     parent = parent ? `${parent}/${part}` : part;
-    const absolute = join(root, parent);
-    const stat = await lstat(absolute).catch((error) => {
-      if (!isNotFoundError(error)) throw error;
-    });
-    if (!stat) {
-      if (mode === "allow_missing") return root;
-      if (mode !== "create") {
-        throw new RepoReaderError("WRITE_PARENT_MISSING", `Parent directory does not exist: ${parent}`);
-      }
-      await mkdir(absolute);
-      if (createdParents) {
-        const { dev, ino } = await lstat(absolute, { bigint: true });
-        createdParents.push({ path: absolute, dev, ino });
-      }
-    }
-    if (stat?.isSymbolicLink() || await realpath(absolute) !== absolute) {
-      throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "Symbolic link parents are not allowed.");
-    }
-    if ((stat && !stat.isDirectory()) || (await sandbox.classifyBoundary(parent)).kind !== "normal") {
-      throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Not a directory in this repository: ${parent}`);
-    }
+    if (!await inspectParent(root, parent, mode, createdParents)) break;
   }
   return root;
+}
+
+async function inspectParent(root: string, parent: string, mode: ParentCheckMode | "create", createdParents?: CreatedParent[]) {
+  const absolute = join(root, parent);
+  const stat = await lstat(absolute).catch((error) => {
+    if (!isNotFoundError(error)) throw error;
+  });
+  if (!stat) {
+    if (mode === "allow_missing" || typeof mode === "object") return false;
+    if (mode !== "create") {
+      throw new RepoReaderError("WRITE_PARENT_MISSING", `Parent directory does not exist: ${parent}`);
+    }
+    await mkdir(absolute);
+    if (createdParents) {
+      const { dev, ino } = await lstat(absolute, { bigint: true });
+      createdParents.push({ path: absolute, dev, ino });
+    }
+  }
+  if (stat?.isSymbolicLink() || await realpath(absolute) !== absolute) {
+    throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "Symbolic link parents are not allowed.", {
+      diagnostics: { opaque_parent: parent }
+    });
+  }
+  if (stat && !stat.isDirectory()) {
+    // A clean Git merge can delete a regular file and put a new tree in
+    // its place. No directory (or alias) exists below that file yet.
+    if (stat.isFile() && typeof mode === "object" && mode.deleted.has(parent)) return false;
+    throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Not a directory in this repository: ${parent}`);
+  }
+  if (await gitMarker(absolute)) {
+    throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Not a directory in this repository: ${parent}`, {
+      diagnostics: { opaque_parent: parent }
+    });
+  }
+  return true;
 }
 
 export async function assertRealPathWithinRoot(root: string, target: string): Promise<void> {
@@ -155,6 +235,7 @@ export async function assertRealPathWithinRoot(root: string, target: string): Pr
   if (!isPathWithinRoot(rootReal, targetReal)) {
     throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "Path escapes approved repository.");
   }
+  await assertRepoParents(rootReal, join(rootReal, relative(root, target)), targetReal);
 }
 
 export function isPathWithinRoot(rootPath: string, targetPath: string): boolean {

@@ -39,6 +39,8 @@ export function config_path(value: string, ...names: string[]): string {
 }
 
 export const DEFAULT_CODEX_HOME = process.env.CODEX_HOME || join(homedir(), ".codex");
+export const SANDBOX_MODES = ["read-only", "workspace-write", "danger-full-access"];
+export const APPROVAL_POLICIES = ["never", "on-request", "on-failure", "untrusted"];
 const DEFAULT_PROJECTS_ROOT = process.env.CODEX_PROJECTS_ROOT || process.cwd();
 const DEFAULT_PROJECTS_REGISTRY = join(DEFAULT_PROJECTS_ROOT, "projects.json");
 const DEFAULT_KB_HISTORY_PROJECTS_ROOT = join(DEFAULT_PROJECTS_ROOT, "_kb_history", "projects");
@@ -64,7 +66,9 @@ export class ServerConfig {
   codex_binary_path = DEFAULT_REAL_CODEX;
   state_db_path = join("state", "codex-mcp-state.sqlite3");
   allowed_roots = [DEFAULT_PROJECTS_ROOT];
-  inherit_permissions = false;
+  inherit_permissions = true;
+  allowed_sandboxes: string[] | null = null;
+  allowed_approval_policies: string[] | null = null;
   default_approval_policy = "on-request";
   default_sandbox_policy: Payload = { type: "readOnly" };
   default_model = "gpt-5.5";
@@ -171,6 +175,11 @@ export class ServerConfig {
       throw new Error("Bridge requires an absolute control-plane state database path.");
     }
     const allowed = env.CODEX_ALLOWED_ROOTS || payload.allowed_roots;
+    const sandbox = env.CODEX_MCP_DEFAULT_SANDBOX || env.CODEX_MCP_DEFAULT_SANDBOX_POLICY || payload.default_sandbox_policy;
+    const approval = env.CODEX_MCP_DEFAULT_APPROVAL_POLICY || payload.default_approval_policy;
+    // Keep explicitly configured installations on their existing defaults.
+    const mode = choice(env.CODEX_MCP_PERMISSION_MODE ?? (sandbox || approval ? "configured" : "inherit"),
+      ["inherit", "configured"], "permission mode");
     const config = new ServerConfig({
       codex_home: home,
       sessions_dir: payload.sessions_dir || config_path(home, "sessions"),
@@ -186,16 +195,14 @@ export class ServerConfig {
       state_db_path: state ? config_path(state) : config_path(base_dir, "state", "codex-mcp-state.sqlite3"),
       allowed_roots: typeof allowed === "string" ? allowed.split(";").filter(item => item.trim())
         : Array.isArray(allowed) ? allowed.map(String) : [root],
-      inherit_permissions: env.CODEX_MCP_PERMISSION_MODE === "inherit",
-      default_sandbox_policy: sandbox_policy(
-        env.CODEX_MCP_DEFAULT_SANDBOX || env.CODEX_MCP_DEFAULT_SANDBOX_POLICY || payload.default_sandbox_policy,
-      ),
+      inherit_permissions: mode === "inherit",
+      default_sandbox_policy: sandbox_policy(sandbox),
+      allowed_sandboxes: permission_list(env.CODEX_MCP_ALLOWED_SANDBOXES, payload.allowed_sandboxes, SANDBOX_MODES, "sandbox"),
+      allowed_approval_policies: permission_list(env.CODEX_MCP_ALLOWED_APPROVAL_POLICIES,
+        payload.allowed_approval_policies, APPROVAL_POLICIES, "approval policy"),
       deepseek_env_path: env.DEEPSEEK_ENV_PATH || payload.deepseek_env_path || DEFAULT_DEEPSEEK_ENV,
     });
-    config.default_approval_policy = choice(
-      env.CODEX_MCP_DEFAULT_APPROVAL_POLICY || payload.default_approval_policy || config.default_approval_policy,
-      ["never", "on-request", "on-failure", "untrusted"], "default approval policy",
-    );
+    config.default_approval_policy = choice(approval || config.default_approval_policy, APPROVAL_POLICIES, "default approval policy");
     config.default_model = String(env.CODEX_MCP_DEFAULT_MODEL || payload.default_model || config.default_model);
     config.default_effort = String(env.CODEX_MCP_DEFAULT_EFFORT || payload.default_effort || config.default_effort);
     config.default_summary = String(payload.default_summary || config.default_summary);
@@ -328,6 +335,15 @@ function choice(value: unknown, allowed: string[], label: string): string {
   const selected = String(value).trim();
   if (!allowed.includes(selected)) throw new Error(`Unsupported ${label}: ${selected}`);
   return selected;
+}
+
+function permission_list(env: string | undefined, configured: unknown, allowed: string[], label: string): string[] | null {
+  const values = env === undefined ? configured : env.split(",");
+  if (values === undefined) return null; // Defer to native Codex policy.
+  if (!Array.isArray(values) || !values.length || !values.every(value => typeof value === "string")) {
+    throw new Error(`Expected a nonempty ${label} allowlist.`);
+  }
+  return [...new Set(values.map(value => choice(value, allowed, label)))].sort();
 }
 
 function sandbox_policy(value: unknown): { type: string } {

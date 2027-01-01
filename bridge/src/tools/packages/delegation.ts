@@ -1,5 +1,6 @@
 import { readOnlyAnnotations, writeAnnotations } from "../annotations.js";
 import {
+  agentOperationHandler,
   agentRunsHandler,
   cancelCodexTaskHandler,
   codexReviewHandler,
@@ -14,6 +15,7 @@ export const delegationTools = [
   defineTool({ name: "repo_prepare_codex_task", title: "Prepare Delegation v3 task", package: "delegation", tier: "specialist", preserveInputSchema: true, annotations: readOnlyAnnotations, handler: prepareCodexTaskHandler }),
   defineTool({ name: "repo_write_codex_task", title: "Write Delegation v3 task", package: "delegation", tier: "specialist", preserveInputSchema: true, annotations: writeAnnotations, handler: writeCodexTaskHandler }),
   defineTool({ name: "repo_agent_runs", title: "Inspect agent runs", package: "delegation", tier: "specialist", annotations: readOnlyAnnotations, handler: agentRunsHandler }),
+  defineTool({ name: "repo_agent_operation", title: "Inspect bound control receipts", package: "delegation", tier: "specialist", preserveInputSchema: true, annotations: readOnlyAnnotations, handler: agentOperationHandler }),
   defineTool({ name: "repo_write_agent_reply", title: "Reply to an agent run", package: "delegation", tier: "specialist", annotations: writeAnnotations, handler: writeAgentReplyHandler }),
   defineTool({ name: "repo_steer_codex_turn", title: "Steer the current Codex or Pi turn", package: "delegation", tier: "specialist", preserveInputSchema: true, annotations: writeAnnotations, handler: steerCodexTurnHandler }),
   defineTool({ name: "repo_cancel_codex_task", title: "Request cancellation of a bound run", package: "delegation", tier: "specialist", preserveInputSchema: true, annotations: writeAnnotations, handler: cancelCodexTaskHandler }),

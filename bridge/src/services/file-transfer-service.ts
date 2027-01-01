@@ -5,6 +5,7 @@ import {
 } from "../contracts/file-transfer.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
+import { bindRunFile, deliveryError, queryDelivery, recordDelivery } from "./file-delivery.js";
 import { readTransferSnapshot, transferChanged, transferPath } from "./file-transfer-io.js";
 import { withUploadStore } from "./file-upload-store.js";
 import { checkUploadTarget, publishUpload } from "./file-upload-target.js";
@@ -17,8 +18,52 @@ export class FileTransferService {
   constructor(private readonly registry: RootRegistry) {}
 
   async download(request: DownloadFileInput): Promise<DownloadFileResult> {
-    const { root } = this.registry.get(request.repo_id);
     const path = transferPath(request.path);
+    const { run_id, offset = 0 } = request;
+    if (run_id === undefined) return this.readChunk(request, path);
+
+    const artifact = await bindRunFile(this.registry, request, run_id, path);
+    const query = request.max_bytes === 0;
+    let result: DownloadFileResult;
+    try {
+      result = await this.readChunk({ ...request, expected_sha256: artifact.digest }, path);
+    } catch (error) {
+      const failure = transferError(error);
+      const code = deliveryError(failure);
+      if (query) {
+        // A missing or replaced original must not hide its last receipt. Only
+        // return the already public digest, never the replacement's metadata.
+        const warnings: string[] = [];
+        const delivery = await queryDelivery(artifact, code, warnings);
+        return {
+          ok: true, run_id, path, sha256: artifact.digest, size_bytes: null, delivery, warnings,
+          offset, next_offset: offset, complete: false, data_base64: "", chunk_sha256: sha256("")
+        };
+      }
+      const warning = await recordDelivery(artifact, { at: new Date().toISOString(), offset, code });
+      if (code === "FILE_CHANGED" || warning) {
+        throw new RepoReaderError(failure.code, code === "FILE_CHANGED"
+          ? "Original run file unavailable. Restore the recorded bytes before retrying this range."
+          : failure.message, {
+          diagnostics: { ...failure.diagnostics, ...(warning ? { recovery_hint: warning } : {}) }
+        });
+      }
+      throw failure;
+    }
+    result.run_id = run_id;
+    if (query) {
+      result.delivery = await queryDelivery(artifact, null, result.warnings);
+    } else if (result.next_offset > offset || result.size_bytes === 0) {
+      const warning = await recordDelivery(artifact, {
+        at: new Date().toISOString(), offset, next_offset: result.next_offset, chunk_sha256: result.chunk_sha256
+      });
+      if (warning) result.warnings.push(warning);
+    }
+    return result;
+  }
+
+  private async readChunk(request: DownloadFileInput, path: string): Promise<DownloadFileResult> {
+    const { root } = this.registry.get(request.repo_id);
     const { max_bytes_per_file, max_total_bytes } = this.registry.limits;
     const amount = Math.min(request.max_bytes ?? MAX_CHUNK_BYTES, max_bytes_per_file, max_total_bytes);
     const offset = request.offset ?? 0;

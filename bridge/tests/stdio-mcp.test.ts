@@ -66,6 +66,7 @@ describe("stdio MCP adapter", () => {
       "repo_git_ahead_behind",
       "repo_prepare_codex_task",
       "repo_agent_runs",
+      "repo_agent_operation",
       "repo_write_codex_task"
     ];
     for (const name of specialistSamples) {
@@ -151,7 +152,8 @@ describe("stdio MCP adapter", () => {
     const branch = "review/選定";
     const push = await call("repo_git_push", { branch, expected_head_sha: merged.head_after });
     expect(toolContracts.repo_git_push.output.parse(push.structuredContent)).toEqual({
-      ok: true, remote: "origin", branch, head_sha: merged.head_after, force_with_lease: false
+      ok: true, remote: "origin", branch, head_sha: merged.head_after,
+      source_ref: "HEAD", source_sha: merged.head_after, force_with_lease: false
     });
     expect(await git(remote, "rev-parse", branch)).toBe(merged.head_after);
     expect(await git(remote, "rev-parse", "main")).toBe(next);
@@ -174,6 +176,37 @@ describe("stdio MCP adapter", () => {
       isError: true, structuredContent: { ok: false, error: { code: "GIT_MERGE_CONFLICT" } }
     });
     expect(await git(root, "status", "--porcelain")).toBe("UU tracked.txt");
+  }, SPAWN_TIMEOUT_MS);
+
+  test("tracks a non-HEAD Git push and reads the same receipt without repeating the write", async () => {
+    const { client, root, remote, base } = await connectGitFixture();
+    await git(root, "branch", "release", base);
+    const head = await commitFile(root, "newer main");
+    await client.listTools();
+    const operation_id = "publish-main-01";
+    const call = (name: string, args: Record<string, unknown>) =>
+      client.callTool({ name, arguments: { repo_id: "ship", ...args } });
+    const branches = await call("repo_git_branches", {});
+    expect(branches.structuredContent).toMatchObject({
+      branches: expect.arrayContaining([{ branch: "release", sha: base }]),
+      worktrees: [{ repo_id: "ship", branch: "main", head_sha: head, stage_commit_enabled: true }]
+    });
+    const request = { action: "push", source_ref: "refs/heads/release", expected_source_sha: base, branch: "review" };
+    const start = await call("repo_git_start", { operation_id, request });
+    expect(start.structuredContent).toMatchObject({ operation_id, status: "running", request });
+    const receipt = await vi.waitFor(async () => {
+      const result = await call("repo_git_operation", { operation_id });
+      expect(result.structuredContent).toMatchObject({
+        operation_id, status: "succeeded", result: { branch: "review", source_sha: base, head_sha: head }
+      });
+      return result.structuredContent;
+    }, { timeout: 10_000 });
+    expect(await call("repo_git_start", { operation_id, request })).toMatchObject({
+      isError: true, structuredContent: { ok: false, error: { retryable: false, code: "GIT_ERROR" } }
+    });
+    expect((await call("repo_git_operation", { operation_id })).structuredContent).toEqual(receipt);
+    expect(await git(remote, "rev-parse", "review")).toBe(base);
+    expect(await git(root, "rev-parse", "HEAD")).toBe(head);
   }, SPAWN_TIMEOUT_MS);
 
   test.skipIf(process.platform === "win32")("cancels a Git push during a local pre-push hook", async () => {
@@ -200,13 +233,13 @@ describe("stdio MCP adapter", () => {
     expect(await git(remote, "for-each-ref", "refs/heads/cancelled")).toBe("");
   }, SPAWN_TIMEOUT_MS);
 
-  test("adds only the five delegation tools with --enable-delegation", async ({ onTestFinished }) => {
+  test("adds only the six delegation tools with --enable-delegation", async ({ onTestFinished }) => {
     const sandbox = await mkdtemp(join(tmpdir(), "gpt-repo-stdio-"));
     onTestFinished(() => rm(sandbox, { recursive: true, force: true }));
     const configPath = await writeConfig(sandbox, "config.json", []);
     const client = await connectStdioServer(configPath, "--enable-delegation");
     const { tools } = await client.listTools();
-    const delegation = ["repo_prepare_codex_task", "repo_write_codex_task", "repo_agent_runs", "repo_codex_review", "repo_cancel_codex_task"];
+    const delegation = ["repo_prepare_codex_task", "repo_write_codex_task", "repo_agent_runs", "repo_agent_operation", "repo_codex_review", "repo_cancel_codex_task"];
     expect(tools.map((tool) => tool.name)).toEqual(
       toolRegistry.filter((tool) => tool.tier === "default" || delegation.includes(tool.name)).map((tool) => tool.name)
     );
@@ -461,6 +494,7 @@ async function connectGitFixture() {
     await rm(sandbox, { recursive: true, force: true, maxRetries: 3 });
   });
   vi.stubEnv("HOME", sandbox);
+  vi.stubEnv("USERPROFILE", sandbox);
   vi.stubEnv("XDG_CONFIG_HOME", sandbox);
   const { root, remote, base, advanceRemote } = await createGitRemoteFixture(sandbox);
   const configPath = await writeConfig(sandbox, "config.json", [

@@ -142,6 +142,7 @@ function summary(state: Payload): Payload {
   for (const key of ["operationId", "operationType", "projectId", "threadId", "turnId", "status",
     "createdAt", "completedAt", "lastError", "sessionResult", "phase", "executionObservation",
     "reconciliationState", "interruptState", "executionEvidence"]) result[key] = state[key] ?? null;
+  if (state.runtimePolicy) result.runtimePolicy = state.runtimePolicy;
   return result;
 }
 
@@ -389,6 +390,7 @@ const remote_config = new Set([
   "CODEX_MCP_ALLOW_CROSS_CONFIG_RECOVERY", "CODEX_WORKSPACE_BRIDGE_CONFIG", "CODEX_CONTROL_PLANE_MCP_CONFIG",
   "GPT_REPO_CONFIG", "REPO_READER_CONFIG", "CODEX_PROJECTS_ROOT", "CODEX_PROJECTS_REGISTRY", "CODEX_ALLOWED_ROOTS",
   "CODEX_KB_HISTORY_PROJECTS_ROOT", "CODEX_MCP_CONFIG", "CODEX_MCP_PERMISSION_MODE",
+  "CODEX_MCP_ALLOWED_SANDBOXES", "CODEX_MCP_ALLOWED_APPROVAL_POLICIES",
 ]);
 
 async function main(argv = process.argv.slice(2)): Promise<number> {

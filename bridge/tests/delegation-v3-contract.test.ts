@@ -22,6 +22,7 @@ test("raw delegation is queued, preserves the request and takes no governance fo
     { assignment: input.prompt }, { task_kind: "prompt" }, { validation: { profile: "all" } },
     { lineage: { kind: "corrective", parent_run_id: runId } }, { technical_acceptance_criteria: ["green"] },
     { authorization_scope: [] }, { authorization_scope: ["a", "a"] },
+    { git_commit: "true" }, { git_push: true }, { git: { commit: true, dangerous: true } },
     { dry_run: "false" }, { reason: "bad\0reason" }
   ]) expect(DelegationTaskV3WriteToolInputSchema.safeParse({ ...input, ...extra }).success).toBe(false);
 });

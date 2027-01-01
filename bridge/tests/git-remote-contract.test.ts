@@ -14,6 +14,18 @@ describe("Git remote contracts", () => {
     expect(GitFetchInputSchema.parse(repo)).toEqual(repo);
   });
 
+  test("push accepts only HEAD or one exact local branch, never custom refspecs or revisions", () => {
+    const target = { ...repo, branch: "publish" };
+    for (const source_ref of ["HEAD", "local/版本", "refs/heads/local/版本"]) {
+      expect(GitPushInputSchema.parse({ ...target, source_ref })).toEqual({ ...target, source_ref });
+    }
+    for (const source_ref of ["", "HEAD~1", "main:other", "--all", "refs/tags/main", "refs/remotes/origin/main",
+      "refs/heads/", "refs/heads/refs/heads/main", "refs/heads/HEAD", "main\n", "x\0y", "../main", "*"]) {
+      expect(GitPushInputSchema.safeParse({ ...target, source_ref }).success, source_ref).toBe(false);
+    }
+    expect(GitPushInputSchema.safeParse({ ...target, expected_source_sha: "abc" }).success).toBe(false);
+  });
+
   test.each([GitFetchInputSchema, GitPullInputSchema, GitPushInputSchema])(
     "only accepts one short branch, a named remote and the defined options",
     schema => {

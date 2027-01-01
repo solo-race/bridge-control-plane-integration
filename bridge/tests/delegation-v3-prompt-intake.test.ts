@@ -1,7 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
@@ -10,7 +10,76 @@ import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { DelegationRunDiscovery } from "../src/runner/runner-discovery.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { toolContracts } from "../src/tools/contracts.js";
+import { prepareCodexTaskHandler, steerCodexTurnHandler, writeCodexTaskHandler } from "../src/tools/handlers/delegation.js";
 import { createFakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
+
+test("scoped commits survive submission, not revocation; the runner observes but never commits", { timeout: 30_000 }, async ({ onTestFinished }) => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "commit-intake-")));
+  onTestFinished(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const root = join(dir, "repo");
+  await mkdir(join(root, "src"), { recursive: true });
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe", encoding: "utf8" }).trim();
+  const commit = (message: string) =>
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "--allow-empty", "-m", message);
+  git("init");
+  commit("initial");
+  const initial = git("rev-parse", "HEAD");
+  const plane = await createFakeControlPlane({ directory: dir, scenario: "execution-ok", recommendedPollAfterSeconds: 0 });
+  const registryFor = (git_commit_enabled: boolean) => RootRegistry.fromConfig({
+    repos: [{
+      repo_id: "fixture", display_name: "Fixture", root,
+      writes: { enabled: true, allowed_globs: [".chatgpt/codex-runs/**", "src/**"] },
+      operations: { enabled: true, git_stage_enabled: true, git_commit_enabled }
+    }],
+    delegation_runner: { enabled: true, repos: ["fixture"], control_plane: { executable: plane.executablePath } }
+  });
+  const allowed = await registryFor(true);
+  const revoked = await registryFor(false);
+  const request = {
+    repo_id: "fixture", prompt: "分阶段提交修改，不要推送。", runner: { requested_runner: "codex_app_server" },
+    authorization_scope: ["src/**"], git_commit: true
+  };
+  const prepared = await prepareCodexTaskHandler(request, { registry: allowed });
+  expect(prepared.structuredContent).toMatchObject({ authorization: { git: { commit: true, push: false, dangerous: false } } });
+  await expect(writeCodexTaskHandler(request, { registry: revoked })).resolves.toMatchObject({
+    isError: true, structuredContent: { error: { code: "RUNNER_POLICY_BLOCKED" } }
+  });
+  const submit = async (registry: RootRegistry) => {
+    const result = await writeCodexTaskHandler(request, { registry: allowed });
+    const written = toolContracts.repo_write_codex_task.output.parse(result.structuredContent);
+    const input = { repoId: request.repo_id, runId: written.run_id };
+    const consumer = new DelegationConsumer({ registry, controlPlane: { executablePath: plane.executablePath } });
+    onTestFinished(() => consumer.close());
+    await consumer.claim(input);
+    const { status } = await consumer.submitClaimed(input);
+    return { consumer, input, status };
+  };
+  expect((await submit(revoked)).status.status).toBe("failed");
+  expect((await plane.readCalls()).some(({ name }) => name === "codex_submit_task")).toBe(false);
+  const { consumer, input, status } = await submit(allowed);
+  expect(status.status).toBe("running");
+  const before = await plane.readCalls();
+  const steer = { repo_id: request.repo_id, run_id: input.runId, message: "Continue." };
+  await expect(steerCodexTurnHandler(steer, { registry: revoked })).resolves.toMatchObject({
+    isError: true, structuredContent: { error: { code: "RUNNER_POLICY_BLOCKED" } }
+  });
+  expect(await plane.readCalls()).toEqual(before);
+  expect(git("rev-parse", "HEAD")).toBe(initial);
+
+  // Git is real; only the model and Plane are fixtures.
+  const file = "src/阶段 one.ts";
+  await writeFile(join(root, file), "export const n = 1;\n");
+  git("add", "--", file);
+  commit("scoped change");
+  const head = git("rev-parse", "HEAD");
+  expect(head).not.toBe(initial);
+  const terminal = await consumer.pollSubmitted(input);
+  expect(terminal.status).toMatchObject({
+    status: "completed", head_before: initial, head_after: head, changed_paths: [file],
+    execution: { artifacts: [{ path: file, sha256: expect.stringMatching(/^[a-f0-9]{64}$/) }] }
+  });
+  expect(git("rev-parse", "HEAD")).toBe(head);
+});
 
 test.for([
   {

@@ -453,7 +453,7 @@ const GLOBAL_RULES = [
 const RUNTIME_LIMITS = {
   readSurface: "Status and read tools are passive and bounded by default.",
   redaction: "Public responses are agent_safe by default: no raw prompts, raw private paths, tokens, account ids, or exact token counts.",
-  planModeSandboxFloor: "Plan Mode never sends read-only to app-server; MCP raises it to workspace-write or a configured stronger policy.",
+  planModeSandboxFloor: "Plan Mode uses a writable default only in configured mode. Explicit permissions require local authorization and App Server confirmation.",
   workerSlots: {
     globalDefault: 4,
     perProjectDefault: 3,

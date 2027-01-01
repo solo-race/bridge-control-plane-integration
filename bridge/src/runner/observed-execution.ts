@@ -6,6 +6,7 @@ import { redactSensitiveText } from "../runtime/result-envelope.js";
 import { sha256 } from "../runtime/sha256.js";
 import { serviceEvent } from "../runtime/telemetry.js";
 import { isRunMetadata } from "../policies/delegation-control-artifacts.js";
+import { isRepoRelativeFilePath } from "../policies/repo-relative-file-path.js";
 import { createDelegationPathFilter } from "../services/codex-task-policy.js";
 import { runGitBounded } from "../services/git-exec.js";
 import { gitPathStateChanged, GitService, type GitPathState } from "../services/git-service.js";
@@ -40,7 +41,7 @@ export function indexedBaselineDrift(manifest: QueuedDelegationRunManifestV3, cu
 function snapshotPaths(manifest: QueuedDelegationRunManifestV3, paths: string[], warnings: string[]) {
   const allowed = createDelegationPathFilter(manifest.authorization);
   const ignore = new IgnoreEngine();
-  const visible = paths.filter((path) => allowed(path) && !ignore.isIgnored(path) && !ignore.isSensitiveCandidate(path)
+  const visible = paths.filter((path) => isRepoRelativeFilePath(path) && allowed(path) && !ignore.isIgnored(path) && !ignore.isSensitiveCandidate(path)
     && redactSensitiveText(path) === path && Buffer.byteLength(path) <= 512);
   if (visible.length !== paths.length) warnings.push("RUNNER_PATHS_FILTERED");
   let bytes = 0;
@@ -56,12 +57,12 @@ function snapshotPaths(manifest: QueuedDelegationRunManifestV3, paths: string[],
 
 async function snapshotChanges(
   { root, run }: SubmittedDelegationRun,
-  git: GitService,
-  selected: string[],
+  states: GitPathState[],
   count: number,
   refreshLease: () => Promise<void>
 ) {
   const base = run.manifest.baseline.head_sha;
+  const selected = states.map(({ path }) => path);
   // Capture the complete staged and worktree comparisons to the same base.
   // Untracked and binary outputs have digests, not arbitrary raw bytes.
   const patch = async (staged: boolean) => {
@@ -88,17 +89,14 @@ async function snapshotChanges(
       || Buffer.byteLength(JSON.stringify(patchText)) > MAX_PATCH_BYTES) return null;
     return patchText;
   };
-  const [states, worktree, index] = await Promise.all([git.pathStates(selected, true), patch(false), patch(true)]);
+  const [worktree, index] = await Promise.all([patch(false), patch(true)]);
   const truncated = selected.length < count || worktree === null || index === null;
   const snapshot = { base, truncated, worktree, index, states };
   // Git inspection may outlast our lease. Never overwrite another owner's
   // frozen snapshot after a takeover.
   await refreshLease();
   await writeSafeRunJson(root, `${run.run_dir}/runner.diff.json`, snapshot);
-  return {
-    git_diff: { sha256: sha256(JSON.stringify(snapshot, null, 2) + "\n"), truncated, changed_count: count },
-    artifacts: states.filter((state) => state.kind === "file").map(({ path, content_sha256 }) => ({ path, sha256: content_sha256 }))
-  };
+  return { sha256: sha256(JSON.stringify(snapshot, null, 2) + "\n"), truncated, changed_count: count };
 }
 
 /** Evidence collection cannot change the execution outcome or synthesize a model result. */
@@ -136,6 +134,11 @@ export async function terminalEvidence(
   try {
     const status = await git.status();
     fields.head_after = status.head_sha;
+    if (baseline.branch !== undefined && baseline.branch !== status.branch) {
+      // Another checkout selection can have the same HEAD but unrelated files.
+      warnings.push("CODEX_BASELINE_BRANCH_MISMATCH");
+      return { fields, warnings };
+    }
     const [fingerprint, committed, current] = await Promise.all([
       git.worktreeFingerprint(status.files),
       git.committedPathsSince(baseline.head_sha, status.head_sha),
@@ -149,12 +152,17 @@ export async function terminalEvidence(
     }
     const initial = new Set(baseline.initial_changed_paths);
     const added = status.files.flatMap(({ original_path, path }) => original_path ? [original_path, path] : [path])
-      .filter((path) => !initial.has(path) && !isRunMetadata(path));
+      .filter((path) => !path.endsWith("/") && !initial.has(path) && !isRunMetadata(path));
     const paths = uniqueSorted([...added, ...indexedBaselineDrift(run.manifest, current), ...committed]);
     fields.changed_paths = snapshotPaths(run.manifest, paths, warnings);
     warning = "RUNNER_DIFF_UNAVAILABLE";
-    Object.assign(execution, await snapshotChanges(subject, git, fields.changed_paths, paths.length, refreshLease));
-    if (execution.git_diff?.truncated) warnings.push("RUNNER_DIFF_TRUNCATED");
+    // A patch command or snapshot write can fail even though the original
+    // bytes were observed. Keep their digests available for verified transfer.
+    const states = await git.pathStates(fields.changed_paths, true);
+    execution.artifacts = states.filter((state) => state.kind === "file")
+      .map(({ path, content_sha256 }) => ({ path, sha256: content_sha256 }));
+    execution.git_diff = await snapshotChanges(subject, states, paths.length, refreshLease);
+    if (execution.git_diff.truncated) warnings.push("RUNNER_DIFF_TRUNCATED");
   } catch (error) {
     warnings.push(warning);
     serviceEvent("runner_evidence_error", {

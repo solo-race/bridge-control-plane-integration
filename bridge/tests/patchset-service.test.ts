@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { access, mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, realpath, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test, vi } from "vitest";
@@ -12,6 +12,11 @@ import { WritePolicy } from "../src/services/write-policy.js";
 import { createRepoFixture } from "./fixtures/repo-fixture.js";
 
 const execFileAsync = promisify(execFile);
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, realpath: vi.fn(fs.realpath) };
+});
 
 describe("PatchsetService", () => {
   test("prepares create and full-file modify manifest without touching target files", async () => {
@@ -565,17 +570,23 @@ describe("PatchsetService", () => {
       files: [{ path: "docs/new/nested/file", operation: "create", content: "A" }]
     });
     const failure = new Error("Checking the new directory failed");
-    const classify = PathSandbox.prototype.classifyBoundary;
-    const boundary = vi.spyOn(PathSandbox.prototype, "classifyBoundary").mockImplementation(function (this: PathSandbox, path) {
-      if (path === "docs/new") throw failure;
-      return classify.call(this, path);
+    const parent = join(root, "docs/new");
+    const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let fail = true;
+    vi.mocked(realpath).mockImplementation(async (path, options) => {
+      if (fail && path === parent) {
+        await access(parent);
+        fail = false; // Recovery must be able to verify the directory's identity.
+        throw failure;
+      }
+      return fs.realpath(path, options);
     });
     try {
       await expect(service.apply({ repo_id: "fixture", patchset_id: prepared.patchset_id })).rejects.toBe(failure);
     } finally {
-      boundary.mockRestore();
+      vi.mocked(realpath).mockReset();
     }
-    await expect(access(join(root, "docs/new"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(access(parent)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   test("rollback dry run reports patchset restore and delete actions without mutating", async () => {

@@ -1,12 +1,13 @@
 import { describe, expect, test } from "vitest";
 import { type Payload } from "../src/common.js";
+import { permission_denied, send_failed } from "../src/errors.js";
 import {
   extract_review_thread_id, extract_review_turn_id, fallback_terminal_should_replace_live,
   mark_recovered_terminal_evidence, merge_turn_messages, normalize_turn_status,
   operation_client_request_id,
   operation_next_action, operation_poll_after, operation_reconciliation_state, operation_request_from_row,
   operation_request_payload, operation_review_start_attempted, operation_row_to_tool, operation_tool_args,
-  plans_to_tool, review_target_from_args, review_target_label,
+  plans_to_tool, pre_turn_rejection, review_target_from_args, review_target_label,
   review_turn_initial_status, stable_mtime_ns, terminal_evidence_from_status,
   turn_status_has_trusted_terminal_evidence,
 } from "../src/operation_payloads.js";
@@ -26,6 +27,27 @@ describe("operation and turn reconciliation", () => {
     const legacy = { status: "failed", completed_at: "t", completionObserved: true };
     expect(turn_status_has_trusted_terminal_evidence(legacy)).toBe(true);
     expect(turn_status_has_trusted_terminal_evidence({ ...legacy, terminalEvidence: { trusted: false } })).toBe(false);
+  });
+
+  test("only a recorded pre-turn refusal can settle a failed dispatch without a turn", () => {
+    const failed = {
+      status: "failed", phase: "failed", completed_at: "2026-12-21T12:00:00Z", last_error: "CODEX_PERMISSION_DENIED",
+    };
+    const receipt = pre_turn_rejection(permission_denied("private", { field: "sandbox", allowed: ["private"] }));
+    const row = { ...failed, ...receipt };
+    expect(operation_reconciliation_state(row, null)).toEqual({
+      trustedTerminal: true, terminalEvidenceSource: "operation.pre_turn_rejection", terminalEventAt: failed.completed_at,
+      terminalEvidenceRecovered: false, statusCorrected: false, preTurnRejection: { code: "CODEX_PERMISSION_DENIED", field: "sandbox" },
+    });
+    for (const invalid of [
+      failed, { ...row, completed_at: null }, { ...row, turn_id: "existing-turn" }, { ...row, phase: "recovery_pending" },
+      { ...row, status: "completed" }, { ...row, execution_json: JSON.stringify({ preTurnRejection: { code: "CODEX_TIMEOUT" } }) },
+      { ...failed, ...pre_turn_rejection(send_failed("permission denied", { method: "thread/start" })) },
+      { ...failed, ...pre_turn_rejection(send_failed("permission denied", { rpcRejected: true, method: "turn/start" })) },
+    ]) {
+      expect(operation_reconciliation_state(invalid, null)).toMatchObject({ trustedTerminal: false, terminalEventAt: null });
+    }
+    expect(operation_reconciliation_state(row, { status: "running" }).trustedTerminal).toBe(false);
   });
 
   test("trusts failure corrections, never reverses them, and protects pending actions", () => {
@@ -103,7 +125,10 @@ describe("durable request projections", () => {
       operation_type: "steer_turn", thread_id: "thread", result_json: "{}",
       request_json: JSON.stringify({ expected_turn_id: "turn", _client_user_message_id: "msg" }),
     });
-    expect(steer.steerState).toEqual({ accepted: true, targetThreadId: "thread", targetTurnId: "turn", clientUserMessageId: "msg" });
+    expect(steer.steerState).toEqual({
+      accepted: true, targetThreadId: "thread", targetTurnId: "turn", clientUserMessageId: "msg",
+      dispatchingAt: null, sentAt: null, acknowledgedAt: null, rejectedAt: null,
+    });
     const row = {
       operation_type: "review_start", thread_id: "review", turn_id: "turn",
       request_json: JSON.stringify({ _review_source_thread_id: "src", _review_start_attempted: true, _review_target: { type: "custom" } }),

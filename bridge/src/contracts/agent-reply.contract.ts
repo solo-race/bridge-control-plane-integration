@@ -2,6 +2,7 @@ import { z } from "zod";
 import { AgentRunnerRunIdSchema, AgentTurnAnswerSchema } from "../delegation/artifact-contracts.js";
 import { RepoInputSchema } from "./repo.contract.js";
 import { AgentRunsResultSchema } from "./agent-runs.contract.js";
+import { AgentOperationInputSchema } from "./agent-operation.contract.js";
 
 export const AgentReplyInputSchema = RepoInputSchema.extend({
   run_id: AgentRunnerRunIdSchema,
@@ -23,7 +24,8 @@ export const AgentReplyResultSchema = z.object({
   written_path: z.string(),
   agent_run: AgentRunsResultSchema,
   next_tool_payloads: z.object({
-    repo_agent_runs: z.object({ repo_id: z.string(), run_id: AgentRunnerRunIdSchema }).strict()
+    repo_agent_runs: z.object({ repo_id: z.string(), run_id: AgentRunnerRunIdSchema }).strict(),
+    repo_agent_operation: AgentOperationInputSchema.optional()
   }).strict(),
   warnings: z.array(z.string())
 }).strict();

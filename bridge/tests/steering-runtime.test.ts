@@ -24,11 +24,14 @@ test("only the matching operation can reuse the runner's private Plane selectors
   vi.stubEnv("CODEX_MCP_STATE_DB", db);
   vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", config);
   vi.stubEnv("CODEX_MCP_DEFAULT_MODEL", "not-a-routing-key");
+  vi.stubEnv("CODEX_MCP_ALLOWED_SANDBOXES", "workspace-write,read-only");
+  vi.stubEnv("CODEX_MCP_ALLOWED_APPROVAL_POLICIES", "on-request");
   expect(await readSteeringRuntime(registry, "repo", "op-1")).toBeUndefined();
   await recordSteeringRuntime(registry, "repo", "op-1");
   vi.stubEnv("CODEX_MCP_STATE_DB", undefined);
   vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", undefined);
   expect(await readSteeringRuntime(registry, "repo", "op-1")).toMatchObject({
+    CODEX_MCP_ALLOWED_SANDBOXES: "workspace-write,read-only", CODEX_MCP_ALLOWED_APPROVAL_POLICIES: "on-request",
     CODEX_MCP_STATE_DB: db, CODEX_WORKSPACE_BRIDGE_CONFIG: config
   });
   await recordSteeringRuntime(registry, "repo", "op-2");

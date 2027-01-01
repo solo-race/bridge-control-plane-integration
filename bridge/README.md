@@ -31,7 +31,7 @@ registration nor a tunnel. The quickstart below is for **remote MCP access**.
 | Fix a failing implementation | Run approved tests, builds, linting, type checks, or smoke checks and use the evidence to correct the code |
 | Review work before it ships | Inspect current file bytes and the real Git diff, identify risks, and verify what remains |
 | Finish a local change safely | Validate, review, stage, recover, or create a local commit when the repository policy allows it |
-| Sync with a Git remote | Fetch, pull into the current branch, or push HEAD to one branch you name |
+| Sync with a Git remote | Compare branches, use registered worktrees, fetch, pull, or push a local branch to a named destination |
 | Continue in a later conversation | Preserve bounded local context, decisions, risks, touched files, and next steps |
 
 ChatGPT chooses a workflow that fits your request. GPT Repo MCP independently

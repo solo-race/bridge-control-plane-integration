@@ -65,6 +65,11 @@ export function buildObservedLifecycleStatus(
 
 export function controlPlaneStateSummary(operation: ControlPlaneOperation): string {
   const status = `control_plane_status=${operation.status}`;
+  const rejection = operation.reconciliationState?.preTurnRejection;
+  if (rejection) {
+    const detail = rejection.code === "CODEX_PERMISSION_DENIED" ? rejection.field : rejection.method;
+    return `${status}: ${rejection.code}${detail ? " " + detail : ""}`;
+  }
   return operation.runner === "pi_rpc" && operation.status === "failed" && operation.lastError
     ? `${status}: ${operation.lastError}` : status;
 }
@@ -117,7 +122,7 @@ export async function withSubmittedObservation<T>(
   mode: "read_only" | "cache_status",
   handle: (observed: SubmittedDelegationRun, adapter: CodexControlPlaneAdapter) => Promise<T>
 ): Promise<T> {
-  const context = await consumer.resolveSubmittedObservation(input);
+  const context = await consumer.resolveSubmittedObservation(input, mode);
   const adapter = consumer.createAdapter(context);
   try {
     await connectHealthyAdapter(adapter);

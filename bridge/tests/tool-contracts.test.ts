@@ -84,10 +84,14 @@ describe("tool registry contracts", () => {
       "repo_service_logs",
       "repo_semantic_review",
       "repo_git_status",
+      "repo_git_branches",
+      "repo_git_create_branch",
       "repo_git_ahead_behind",
       "repo_git_fetch",
       "repo_git_pull",
       "repo_git_push",
+      "repo_git_start",
+      "repo_git_operation",
       "repo_git_diff",
       "repo_git_review",
       "repo_git_restore_paths",
@@ -104,6 +108,7 @@ describe("tool registry contracts", () => {
       "repo_prepare_codex_task",
       "repo_write_codex_task",
       "repo_agent_runs",
+      "repo_agent_operation",
       "repo_write_agent_reply",
       "repo_steer_codex_turn",
       "repo_cancel_codex_task",
@@ -126,7 +131,7 @@ describe("tool registry contracts", () => {
       expect(tool.description.startsWith("Use this when")).toBe(true);
       expect(tool.inputSchema).toBeDefined();
       expect(tool.outputSchema).toBeDefined();
-      if (["repo_git_fetch", "repo_git_pull", "repo_git_push"].includes(tool.name)) {
+      if (["repo_git_fetch", "repo_git_pull", "repo_git_push", "repo_git_start"].includes(tool.name)) {
         expect(tool.annotations).toEqual(remoteGitAnnotations);
         expect(tool.preserveInputSchema).toBe(true);
       } else if (MUTATING_TOOL_NAMES.includes(tool.name)) {
@@ -178,9 +183,11 @@ describe("tool registry contracts", () => {
     expect(MUTATING_TOOL_NAMES).toEqual([
       "repo_upload_file",
       "repo_code_index",
+      "repo_git_create_branch",
       "repo_git_fetch",
       "repo_git_pull",
       "repo_git_push",
+      "repo_git_start",
       "repo_git_restore_paths",
       "repo_write_stage",
       "repo_write_unstage",
@@ -331,7 +338,7 @@ describe("tool registry contracts", () => {
 
   test("internal registry composes exact packages without changing the canonical surface", () => {
     expect(toolRegistry.map((tool) => tool.name)).toEqual(CANONICAL_TOOL_ORDER);
-    expect(new Set(CANONICAL_TOOL_ORDER).size).toBe(54);
+    expect(new Set(CANONICAL_TOOL_ORDER).size).toBe(59);
     expect(new Set(toolRegistry.map((tool) => tool.handler)).size).toBe(toolRegistry.length);
     expect([...CANONICAL_TOOL_ORDER].sort()).toEqual(Object.keys(toolContracts).sort());
 
@@ -351,9 +358,13 @@ describe("tool registry contracts", () => {
       "repo_context_map",
       "repo_symbol_context",
       "repo_git_status",
+      "repo_git_branches",
+      "repo_git_create_branch",
       "repo_git_fetch",
       "repo_git_pull",
       "repo_git_push",
+      "repo_git_start",
+      "repo_git_operation",
       "repo_git_diff",
       "repo_git_review",
       "repo_write_stage_commit",
@@ -368,7 +379,7 @@ describe("tool registry contracts", () => {
       "repo_write_changes",
       "repo_write_handoff"
     ]);
-    expect(toolsForPackage("delegation")).toHaveLength(7);
+    expect(toolsForPackage("delegation")).toHaveLength(8);
     expect(toolsForPackage("patchsets")).toHaveLength(4);
     expect(toolsForPackage("advanced_operations")).toHaveLength(6);
     expect(toolsForPackage("diagnostics_and_discovery")).toHaveLength(6);
@@ -838,6 +849,7 @@ describe("tool registry contracts", () => {
       limits: {}
     }).repos[0]?.operations).toEqual({
       enabled: false,
+      git_branch_enabled: false,
       git_stage_enabled: false,
       git_commit_enabled: false,
       max_paths_per_operation: 50,
@@ -1279,16 +1291,19 @@ describe("tool registry contracts", () => {
             "override_default_excludes",
             "path",
             "repo_id",
+            "run_id",
           ],
           "name": "repo_download_file",
           "outputKeys": [
             "chunk_sha256",
             "complete",
             "data_base64",
+            "delivery",
             "next_offset",
             "offset",
             "ok",
             "path",
+            "run_id",
             "sha256",
             "size_bytes",
             "warnings",
@@ -1624,18 +1639,63 @@ describe("tool registry contracts", () => {
             "openWorldHint": false,
             "readOnlyHint": true,
           },
-          "description": "Use this when comparing HEAD to a cached origin branch without fetching.",
+          "description": "Use this when listing branches and upstreams. Use registered worktree IDs for status, diff or commit.",
+          "inputKeys": [
+            "repo_id",
+          ],
+          "name": "repo_git_branches",
+          "outputKeys": [
+            "branches",
+            "truncated",
+            "worktrees",
+          ],
+          "title": "List branches and authorized worktrees",
+        },
+        {
+          "annotations": {
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": false,
+            "readOnlyHint": false,
+          },
+          "description": "Use this when asked to create and switch to a new branch at HEAD. Never creates a worktree.",
+          "inputKeys": [
+            "branch",
+            "expected_head_sha",
+            "repo_id",
+          ],
+          "name": "repo_git_create_branch",
+          "outputKeys": [
+            "branch",
+            "head_sha",
+            "ok",
+          ],
+          "title": "Create local branch at HEAD",
+        },
+        {
+          "annotations": {
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false,
+            "readOnlyHint": true,
+          },
+          "description": "Use this when comparing HEAD or a local branch to a cached remote branch without fetching.",
           "inputKeys": [
             "origin_branch",
+            "remote",
             "repo_id",
+            "source_ref",
           ],
           "name": "repo_git_ahead_behind",
           "outputKeys": [
             "ahead",
             "behind",
             "origin_ref",
+            "remote_sha",
+            "source_ref",
+            "source_sha",
           ],
-          "title": "Compare local HEAD with cached origin",
+          "title": "Compare local and cached remote branches",
         },
         {
           "annotations": {
@@ -1694,13 +1754,15 @@ describe("tool registry contracts", () => {
             "openWorldHint": true,
             "readOnlyHint": false,
           },
-          "description": "Use this when asked to push HEAD to one designated branch (ship mode). Force only by explicit user request, with lease.",
+          "description": "Use this when asked to push HEAD or a local branch to one destination (ship mode). Force only by explicit request, with lease.",
           "inputKeys": [
             "branch",
             "expected_head_sha",
+            "expected_source_sha",
             "force",
             "remote",
             "repo_id",
+            "source_ref",
           ],
           "name": "repo_git_push",
           "outputKeys": [
@@ -1709,8 +1771,64 @@ describe("tool registry contracts", () => {
             "head_sha",
             "ok",
             "remote",
+            "source_ref",
+            "source_sha",
           ],
-          "title": "Push HEAD to one branch",
+          "title": "Push a local ref to one branch",
+        },
+        {
+          "annotations": {
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true,
+            "readOnlyHint": false,
+          },
+          "description": "Use this when starting a large fetch, pull or push (ship mode). Supply a unique ID before dispatch.",
+          "inputKeys": [
+            "operation_id",
+            "repo_id",
+            "request",
+            "timeout_ms",
+          ],
+          "name": "repo_git_start",
+          "outputKeys": [
+            "completed_at",
+            "deadline_at",
+            "error",
+            "operation_id",
+            "repo_id",
+            "request",
+            "result",
+            "started_at",
+            "status",
+          ],
+          "title": "Start a tracked Git transfer",
+        },
+        {
+          "annotations": {
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false,
+            "readOnlyHint": true,
+          },
+          "description": "Use this when checking a Git operation by ID, including after timeout. Never retry blindly.",
+          "inputKeys": [
+            "operation_id",
+            "repo_id",
+          ],
+          "name": "repo_git_operation",
+          "outputKeys": [
+            "completed_at",
+            "deadline_at",
+            "error",
+            "operation_id",
+            "repo_id",
+            "request",
+            "result",
+            "started_at",
+            "status",
+          ],
+          "title": "Read a Git transfer receipt",
         },
         {
           "annotations": {
@@ -2089,6 +2207,7 @@ describe("tool registry contracts", () => {
           "inputKeys": [
             "authorization_scope",
             "forbidden_paths",
+            "git_commit",
             "prompt",
             "repo_id",
             "run_id",
@@ -2120,6 +2239,7 @@ describe("tool registry contracts", () => {
             "authorization_scope",
             "dry_run",
             "forbidden_paths",
+            "git_commit",
             "prompt",
             "reason",
             "repo_id",
@@ -2179,6 +2299,33 @@ describe("tool registry contracts", () => {
             "warnings",
           ],
           "title": "Inspect agent runs",
+        },
+        {
+          "annotations": {
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false,
+            "readOnlyHint": true,
+          },
+          "description": "Use this when checking steer, interrupt or answer receipts by operation ID. ACK is not execution.",
+          "inputKeys": [
+            "operation_id",
+            "repo_id",
+            "run_id",
+          ],
+          "name": "repo_agent_operation",
+          "outputKeys": [
+            "controls",
+            "interruptState",
+            "ok",
+            "operation_id",
+            "reconciliationState",
+            "repo_id",
+            "run_id",
+            "runtimePolicy",
+            "status",
+          ],
+          "title": "Inspect bound control receipts",
         },
         {
           "annotations": {

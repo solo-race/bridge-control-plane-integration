@@ -141,7 +141,7 @@ The resulting commit stays local. Review and commit never trigger a push.
 ## Sync With A Git Remote
 
 In `ship` mode, explicitly ask to fetch remote branches, pull into the
-checked-out branch, or publish HEAD to one named branch. Git handles access
+checked-out branch, or publish HEAD or another local branch to one named destination. Git handles access
 through existing credentials. Pull defaults to a `--no-ff` merge; push does
 not force by default. See [Git sync](TOOL_SURFACE.md#sync-git) for an example,
 conflict handling, and the explicit force-with-lease option.

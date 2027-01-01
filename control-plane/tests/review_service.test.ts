@@ -63,8 +63,11 @@ it("queues inline reviews durably, exposes worker pressure, and replays a reques
     workflow_id: start.workflowId, operation_type: "review_start", submitter_config_fingerprint: service.config_fingerprint,
   });
   expect(operation_request_from_row(row)).toMatchObject({
-    _operation_id: row.operation_id, workflow_id: row.workflow_id, sandbox: null, approval_policy: null,
+    _operation_id: row.operation_id, workflow_id: row.workflow_id, sandbox: "danger-full-access", approval_policy: "never",
   });
+  expect(start.runtimePolicy).toMatchObject({ requestedSandbox: "danger-full-access", effectiveApprovalPolicy: "never", appliedSandbox: null });
+  expect(await service.call("codex_start_review_workflow", { ...args, sandbox: "read-only" }))
+    .toMatchObject({ error: { code: "INVALID_ARGUMENT" } });
   expect(storage.get_prompt_submission_by_operation(row.operation_id)).toBeNull();
   storage.update_operation_scheduling(row.operation_id, {
     queue_status: "queued", queued_reason: "resource_lock_conflict", updated_at: now_iso(),
@@ -72,6 +75,37 @@ it("queues inline reviews durably, exposes worker pressure, and replays a reques
   expect(service.workflows.codex_get_workflow_status({ workflow_id: start.workflowId }).nextRecommendedAction)
     .toBe("wait_for_resource_lock");
   expect(service.app_server).toBeNull();
+});
+
+it("verifies an inline review's existing source and rejects unattested detached overrides before queueing", async () => {
+  const { service, storage, config, project } = service_fixture({ execution_mode: "worker" });
+  config.bind_projects({ first: project });
+  const now = now_iso();
+  storage.upsert_tracked_turn({
+    thread_id: "known", turn_id: "prior", status: "completed", project_id: "first", project_path: project,
+    started_at: now, updated_at: now, completed_at: now, final_message: "prior",
+  });
+  const args = { ...uncommitted, thread_id: "known", sandbox: "danger-full-access", approval_policy: "never" };
+  expect(() => service.reviews.codex_start_review_workflow(args)).toThrow("delivery=inline");
+  expect(storage.list_operations()).toHaveLength(0);
+  const started = service.reviews.codex_start_review_workflow({ ...args, delivery: "inline" });
+  const app = await service.app();
+  const review = vi.spyOn(app, "review_start");
+  vi.spyOn(app, "thread_resume").mockResolvedValueOnce({
+    thread: { id: "known" }, sandbox: { type: "readOnly" }, approvalPolicy: "never",
+  });
+  await service.operations.run_operation(started.reviewOperationId);
+  expect(review).not.toHaveBeenCalled();
+  expect(service.operations.codex_get_operation_status({ operation_id: started.reviewOperationId })).toMatchObject({
+    status: "failed", turnId: null, reconciliationState: {
+      trustedTerminal: true, preTurnRejection: { code: "CODEX_PERMISSION_DENIED", field: "sandbox" },
+    },
+  });
+  expect(service.workflows.codex_get_workflow_status({ workflow_id: started.workflowId })).toMatchObject({
+    status: "failed", runtimePolicy: {
+      appliedSource: "thread/resume", requestedSandbox: "danger-full-access", appliedSandbox: "read-only", appliedApprovalPolicy: "never",
+    },
+  });
 });
 
 it("never dispatches a review on a busy source, even when it becomes busy after enqueue", async () => {
@@ -144,6 +178,37 @@ it("creates a source once, records uncertainty before review/start, and never re
   expect(review).toHaveBeenCalledExactlyOnceWith({
     thread_id: "thread", target: { type: "uncommittedChanges" }, delivery: "inline", timeout_seconds: 300,
     before_write: expect.any(Function),
+  });
+});
+
+it.each(["immediate", "late"])("holds an inline review on a mismatched %s thread receipt without replay", async timing => {
+  const { service, storage, project_id } = service_fixture({ execution_mode: "worker" });
+  const { reviewOperationId: id, workflowId: workflow_id } = service.reviews.codex_start_review_workflow({
+    project_id, target_type: "custom", instructions: "hold review receipt", delivery: "inline",
+    sandbox: "read-only", timeout_seconds: 1,
+  });
+  const app = await service.app();
+  const review = vi.spyOn(app, "review_start");
+  if (timing === "immediate") review.mockImplementation(async options => {
+    options.before_write!(47, app.process_generation);
+    return {
+      reviewThreadId: "detached", turn: { id: "review-turn" },
+      _processGeneration: app.process_generation, _requestId: 47,
+    };
+  });
+  await service.operations.run_operation(id);
+  if (timing === "late") await app.request("release/receipt", {}, 2);
+  await service.operations.run_operation(id);
+  expect(review).toHaveBeenCalledOnce();
+  expect(storage.get_operation(id)).toMatchObject({
+    chat_id: "thread", turn_id: null, status: "running", phase: "recovery_pending", attempt_count: 1,
+  });
+  expect(storage.get_tracked_turn("review-turn")).toBeNull();
+  expect(storage.get_workflow(workflow_id)).toMatchObject({
+    review_source_thread_id: "thread", review_thread_id: null, review_turn_id: null,
+  });
+  expect(service.workflows.codex_get_workflow_status({ workflow_id })).toMatchObject({
+    phase: "recovery_pending", finalReport: null, runtimePolicy: { appliedSandbox: "read-only" },
   });
 });
 

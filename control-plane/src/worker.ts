@@ -344,6 +344,7 @@ export class CentralWorker {
     const runners = this.runners();
     const candidates = storage.list_startable_operations({
       ...options, limit: 50, pi_enabled: !!runners.pi_rpc, codex_enabled: runners.codex_app_server,
+      steer_generation: app_server?.process_generation ?? null,
     });
     for (const candidate of candidates) {
       const operation_id = candidate.operation_id;
@@ -442,7 +443,8 @@ export class CentralWorker {
     if (threadId && active.filter(row => operation_thread_id(row, json_loads_dict(row.request_json)) === threadId).length
         >= config.max_active_turns_per_thread) return deny("thread_slot_limit");
 
-    apply_operation_policy(request, config);
+    // Admission plans locks only. A changed local policy must reject at dispatch, not stall the scheduler.
+    apply_operation_policy(request, config, true);
     const locks = this.locks_for_operation(operation, request, scheduling);
     const existing = storage.list_resource_locks({ limit: -1 }).filter(row => row.operation_id !== operation.operation_id);
     const writing = locks.some(lock => lock.lock_key.endsWith(":write"));
@@ -454,7 +456,8 @@ export class CentralWorker {
       const owners = new Set(existing.filter(row => row.lock_key.endsWith(":write")).map(row => row.operation_id));
       for (const row of inProject) {
         const prior = operation_request_from_row(row);
-        const mayWrite = owners.has(row.operation_id) || prior.sandbox == null || (row.worker_config_fingerprint != null
+        const mayWrite = owners.has(row.operation_id) || prior.sandbox == null || prior._runtime_policy?.source === "codex"
+          || (row.worker_config_fingerprint != null
           && row.worker_config_fingerprint !== row.submitter_config_fingerprint);
         const planned = this.locks_for_operation(row, prior, row, mayWrite)
           .filter(lock => lock.lock_key.endsWith(":write"));

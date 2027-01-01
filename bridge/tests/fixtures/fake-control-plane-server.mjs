@@ -118,6 +118,12 @@ server.setRequestHandler(CallToolRequestSchema, (request, { requestId }) => {
       }
       return toolSuccess(validHealth());
     case "codex_preflight_project_run":
+      if (scenario === "preflight-allowlist" || (scenario === "submit-db-unlocked-lost-ack" && lostAckEmitted)) {
+        if (args.sandbox !== "workspace-write" || args.approval_policy !== "never") {
+          const field = args.sandbox !== "workspace-write" ? "sandbox" : "approval_policy";
+          return toolError("CODEX_PERMISSION_DENIED", "Untrusted path /private/config.", false, { field });
+        }
+      }
       if (scenario === "preflight-disallowed-root") {
         return toolError("INVALID_ARGUMENT", "cwd is outside configured allowed roots.");
       }
@@ -165,6 +171,13 @@ server.setRequestHandler(CallToolRequestSchema, (request, { requestId }) => {
         checks: [{ name: "allowed_root", status: "ok", message: "Allowed." }],
         nextRecommendedAction: "start_workflow",
         pollRecommended: false,
+        ...(scenario === "legacy-policy" ? {} : { runtimePolicy: {
+          mode: "default", source: "codex", runtimePolicyAdjusted: false,
+          requestedSandbox: args.sandbox ?? null, requestedApprovalPolicy: args.approval_policy ?? null,
+          effectiveSandbox: scenario === "downgrade-policy" ? "read-only" : args.sandbox ?? null,
+          effectiveApprovalPolicy: args.approval_policy ?? null,
+          appliedSandbox: null, appliedApprovalPolicy: null, appliedSource: null
+        } }),
         futurePreflightField: { accepted: true }
       });
     case "codex_get_worker_status": {
@@ -271,13 +284,37 @@ server.setRequestHandler(CallToolRequestSchema, (request, { requestId }) => {
         if (poll === 3) return toolError("CODEX_STATE_BUSY", "State DB is busy.", true);
         return toolSuccess(observedOperation(operation, poll));
       }
+      if (scenario === "observation-setup-denied") {
+        const at = "2026-12-20T12:01:00.000000+00:00";
+        return toolSuccess({
+          ...operationWithStatus(operation, "failed"), turnStatus: null, completedAt: at,
+          lastError: "private App Server error", runtimePolicy: {
+            mode: "default", source: "codex", requestedSandbox: "danger-full-access", effectiveSandbox: "danger-full-access",
+            requestedApprovalPolicy: null, effectiveApprovalPolicy: null, appliedSource: "thread/start",
+            appliedSandbox: "read-only", appliedApprovalPolicy: "on-request", runtimePolicyAdjusted: false
+          },
+          reconciliationState: {
+            trustedTerminal: true, terminalEvidenceSource: "operation.pre_turn_rejection", terminalEventAt: at,
+            preTurnRejection: { code: "CODEX_PERMISSION_DENIED", field: "sandbox", debug: "private RPC details" }
+          }
+        });
+      }
       if (scenario === "observation-late-trusted" || scenario === "observation-late-untrusted") {
         return toolSuccess({
           ...operationWithStatus(operation, "failed"),
+          createdAt: "2026-12-20T10:00:01Z", startedAt: "2026-12-20T10:06:00Z", completedAt: "2026-12-20T12:01:00Z",
+          threadId: "thread-1", turnId: "turn-1",
+          turnStatus: {
+            threadId: "thread-1", turnId: "turn-1", startedAt: "2026-12-20T10:07:00Z",
+            completedAt: "2026-12-20T12:00:00.000000+00:00", lastError: "private upstream detail"
+          },
           reconciliationState: {
             trustedTerminal: scenario === "observation-late-trusted", terminalEventAt: "2026-12-20T12:00:00.000000+00:00"
           }
         });
+      }
+      if (args.include_controls && scenario.startsWith("steer-controls-")) {
+        return toolSuccess(boundControls(operation, args));
       }
       if (scenario.startsWith("steer-pi-") && operation.runner === "pi_rpc" && operation.operationType !== "steer_turn") {
         return toolSuccess(piSteerTarget(operation));
@@ -437,9 +474,13 @@ function submit(args) {
   if (!identityMatch || args.agent_id !== `gpt-repo:${identityMatch[1]}`) {
     return toolError("INVALID_ARGUMENT", "Submit retry identity was invalid.");
   }
-  const expectedMessage = `Read and execute .chatgpt/codex-runs/${identityMatch[2]}/PROMPT.md. Stay within the assigned permissions and exclusions.`;
+  const expectedMessage = `Read and execute .chatgpt/codex-runs/${identityMatch[2]}/PROMPT.md. Stay within the assigned permissions and exclusions. Use only the current checkout. Never create or manage worktrees.`;
   if (args.message !== expectedMessage) {
     return toolError("INVALID_ARGUMENT", "Submit message did not reference only the authoritative prompt artifact.");
+  }
+  if (scenario === "submit-denied") {
+    return toolError("CODEX_PERMISSION_DENIED", "Untrusted path /private/config.", true,
+      { field: "sandbox", allowed: ["read-only"] });
   }
   if (scenario === "submit-db-locked" || scenario === "submit-db-unknown"
     || (scenario.startsWith("submit-db-unlocked") && countCalls("codex_submit_task") === 1)) {
@@ -501,6 +542,44 @@ function observedOperation(operation, poll) {
     },
     reconciliationState: { trustedTerminal: false, terminalEventAt: null },
     ...(poll > 3 ? { interruptState: { requestedAt: at, acknowledgedAt: at } } : {})
+  };
+}
+
+function boundControls(operation, args) {
+  const at = "2026-12-20T12:00:00.000000+00:00";
+  const stopped = scenario === "steer-controls-interrupted";
+  const delivery = { claimedAt: at, dispatchingAt: at, sentAt: at, acknowledgedAt: at };
+  const steer = {
+    operationId: "operation-2", status: "running", createdAt: at, claimedAt: at, startedAt: at,
+    steerState: {
+      ...delivery, accepted: true, targetThreadId: "thread-1",
+      targetTurnId: scenario === "steer-controls-turn-mismatch" ? "replacement-turn" : "turn-1",
+      clientUserMessageId: "mcp-steer:operation-2", message: "private-steer"
+    }
+  };
+  const commands = [
+    {
+      operationId: scenario === "steer-controls-command-mismatch" ? "foreign-operation" : operation.operationId,
+      commandId: "cmd-interrupt", commandType: "codex_interrupt_turn", status: "completed", delivery,
+      result: { requestAccepted: true, interrupted: false, terminalConfirmed: false, lastError: "private-error" }
+    },
+    {
+      operationId: operation.operationId, commandId: "cmd-answer", commandType: "codex_answer_pending_interaction",
+      status: "timed_out", delivery: { ...delivery, reason: "deadline_elapsed" },
+      interactionId: "int-reply", interactionStatus: "answered", resolvedAt: at,
+      result: { response: "private-answer" }, request: { args: "private-command" }
+    }
+  ];
+  const filter = args.steer_operation_id;
+  return {
+    ...operationWithStatus(operation, stopped ? "interrupted" : "running"),
+    threadId: "thread-1", turnId: "turn-1",
+    projectId: scenario === "steer-controls-project-mismatch" ? "foreign-project" : operation.projectId,
+    interruptState: { acknowledgedAt: at, confirmedAt: stopped ? at : null },
+    controls: {
+      commands: filter ? [] : commands, truncated: false,
+      steers: !filter || filter === steer.operationId || scenario === "steer-controls-filter-mismatch" ? [steer] : []
+    }
   };
 }
 
@@ -995,6 +1074,11 @@ function pendingInteractions(args) {
       questions: [{ id: "q-1", question: "Proceed?", isSecret: false, options: ["yes", "no"] }]
     })
   ];
+  if (scenario === "projection-with-permission") {
+    interactions[0] = pendingInteraction("interaction-permission", "item/permissions/requestApproval", "permissions", {
+      threadId, turnId
+    });
+  }
   if (scenario === "projection-two-interactions") {
     interactions.splice(0, interactions.length,
       pendingInteraction("interaction-b", "item/tool/requestUserInput", "user_input", {

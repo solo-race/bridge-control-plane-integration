@@ -14,6 +14,7 @@ import { force_stop_runtime, WINDOWS_CMD } from "./runtime_process.js";
 import { TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
 import { is_sqlite_busy } from "./storage_database.js";
+import { authorize_permissions, sandbox_value_from_policy, validate_fork_config } from "./tool_inputs.js";
 import { event_status, event_thread, matches_activity, snapshot_status, TurnTracker, type RegisterTurn } from "./turn_tracker.js";
 
 type Child = ChildProcessWithoutNullStreams;
@@ -43,6 +44,11 @@ interface ForkOptions extends Timed {
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const as_object = (value: unknown, key = "result"): Payload => isObject(value) ? value : { [key]: value };
 const STOPPED = "Codex app-server was stopped by MCP server.";
+
+function rpc_refusal(reply: Payload) {
+  return !("result" in reply) && Number.isInteger(reply.error?.code) && typeof reply.error?.message === "string";
+}
+
 const RECEIPT_HIGH_WATER = 32;
 const RECEIPT_EVENTS = new Set([
   "item/completed", "turn/completed", "turn/aborted", "turn/cancelled", "turn/canceled",
@@ -104,7 +110,7 @@ export class CodexAppServerClient {
   last_error: string | null = null;
   initialize_result: Payload | null = null;
   private request_id = 0;
-  private readonly pending = new Map<number, PromiseWithResolvers<unknown>>();
+  private readonly pending = new Map<number, PromiseWithResolvers<unknown> & { method: string }>();
   private readonly server_requests = new Set<string>();
   private readonly probes = new Map<number, Payload>();
   private readonly interrupts = new Map<number, { turn_id: string; reply(rejected: boolean): void }>();
@@ -380,7 +386,7 @@ export class CodexAppServerClient {
     const id = ++this.request_id;
     const generation = this.process_generation;
     const future = Promise.withResolvers<unknown>();
-    this.pending.set(id, future);
+    this.pending.set(id, { ...future, method });
     const timer = timeout_seconds == null ? null : setTimeout(() => {
       this.last_error = "request timeout: " + method;
       future.reject(timeout("Codex app-server request timed out: " + method, { method }));
@@ -399,7 +405,6 @@ export class CodexAppServerClient {
   }
 
   notify(method: string, params: Payload) { return this.send({ jsonrpc: "2.0", method, params }); }
-  respond_success(id: unknown, result: Payload) { return this.send({ jsonrpc: "2.0", id, result }); }
 
   private async send(payload: Payload, evidence = payload, before_write?: TurnOptions["before_write"], on_sent?: () => void): Promise<void> {
     const child = this.process;
@@ -634,7 +639,8 @@ export class CodexAppServerClient {
       if (future) {
         // A matched RPC error is a refusal, unlike a timeout or lost pipe:
         // the caller has a definite answer about this request.
-        if ("error" in payload) future.reject(send_failed(String(payload.error?.message || "Codex app-server error"), { rpcRejected: true }));
+        if ("error" in payload) future.reject(send_failed(String(payload.error?.message || "Codex app-server error"),
+          rpc_refusal(payload) ? { rpcRejected: true, method: future.method } : { rpcMalformed: true }));
         else {
           const result = payload.result ?? null;
           this.best_effort("thread snapshot write", () => this.tracker.record_thread_snapshot(result, { received_at }));
@@ -660,6 +666,7 @@ export class CodexAppServerClient {
       if (!row) return;
       const { operation_id, thread_id, chat_id, cwd, project_id } = row;
       const failed = "error" in reply;
+      if (failed && !rpc_refusal(reply)) return;
       if (!failed && row.operation_type === "review_start") {
         this.late_review?.(operation_id, { ...reply.result, _processGeneration: process_generation, _requestId: reply.id });
         return;
@@ -683,7 +690,11 @@ export class CodexAppServerClient {
   }
 
   private async server_request(child: Child, method: string, id: unknown, params: Payload, received_at: string): Promise<void> {
-    if (!is_supported_interaction_method(method)) return this.respond_success(id, {});
+    // Codex owns sandbox enforcement. Command and action text are previews,
+    // not executable input we can authorize by parsing. Route every supported
+    // approval through its existing generation- and turn-bound resolver.
+    if (!is_supported_interaction_method(method))
+      return this.send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Unsupported app-server request." } });
     const timeout_seconds = this.config.approval_response_timeout_seconds;
     const process_generation = this.process_generation;
     const interactionId = await this.storage.persist_receipt(() => {
@@ -754,9 +765,13 @@ export class CodexAppServerClient {
     return as_object(await this.request(method, params, seconds), key);
   }
 
-  private permissions(options: StartOptions) {
-    return this.config.inherit_permissions ? {} : {
-      approvalPolicy: options.approval_policy, sandboxPolicy: options.sandbox_policy,
+  private permissions(options: Partial<StartOptions>, turn = false) {
+    const sandbox = options.sandbox_policy && sandbox_value_from_policy(options.sandbox_policy);
+    if (options.sandbox_policy && !sandbox) throw send_failed("Unsupported sandbox policy.");
+    authorize_permissions(this.config, sandbox ?? null, options.approval_policy ?? null);
+    return {
+      ...(options.approval_policy && { approvalPolicy: options.approval_policy }),
+      ...(sandbox && (turn ? { sandboxPolicy: options.sandbox_policy } : { sandbox })),
     };
   }
 
@@ -768,9 +783,10 @@ export class CodexAppServerClient {
     }, timeout_seconds);
   }
 
-  thread_resume(thread_id: string, cwd: string, timeout_seconds: Timeout = 60, { model, reasoning_effort }: ModelOptions = {}) {
+  thread_resume(thread_id: string, cwd: string, timeout_seconds: Timeout = 60, options: ModelOptions & Partial<StartOptions> = {}) {
+    const { model, reasoning_effort } = options;
     return this.call("thread/resume", {
-      threadId: thread_id, cwd, ...(model != null ? { model } : {}),
+      threadId: thread_id, cwd, ...this.permissions(options), ...(model != null ? { model } : {}),
       ...(reasoning_effort != null ? { config: { model_reasoning_effort: reasoning_effort } } : {}),
     }, timeout_seconds);
   }
@@ -778,12 +794,11 @@ export class CodexAppServerClient {
   thread_fork({ thread_id, cwd, approval_policy, sandbox, model, config, ephemeral = false, timeout_seconds = 60 }: ForkOptions) {
     const params: Payload = { threadId: thread_id, ephemeral };
     if (cwd) params.cwd = cwd;
-    // Fork config can override permissions, not just model settings.
-    if (!this.config.inherit_permissions) {
-      if (approval_policy) params.approvalPolicy = approval_policy;
-      if (sandbox) params.sandbox = sandbox;
-      if (config != null) params.config = config;
-    }
+    authorize_permissions(this.config, sandbox ?? null, approval_policy ?? null);
+    validate_fork_config(config);
+    if (approval_policy) params.approvalPolicy = approval_policy;
+    if (sandbox) params.sandbox = sandbox;
+    if (config != null) params.config = config;
     if (model) params.model = model;
     return this.call("thread/fork", params, timeout_seconds);
   }
@@ -825,7 +840,7 @@ export class CodexAppServerClient {
 
   async turn_start(options: TurnOptions): Promise<Payload> {
     const { thread_id, input_items, cwd, model, effort, summary, collaboration_mode, output_schema, timeout_seconds = 60 } = options;
-    const params: Payload = { threadId: thread_id, input: input_items, cwd, effort, summary, ...this.permissions(options) };
+    const params: Payload = { threadId: thread_id, input: input_items, cwd, effort, summary, ...this.permissions(options, true) };
     if (model) params.model = model;
     if (collaboration_mode != null) params.collaborationMode = collaboration_mode;
     if (output_schema != null) params.outputSchema = output_schema;
@@ -948,13 +963,16 @@ export class CodexAppServerClient {
     }
   }
 
-  turn_steer({ thread_id, expected_turn_id, input_items, client_user_message_id, timeout_seconds = 60 }: Timed & {
+  async turn_steer({ thread_id, expected_turn_id, input_items, client_user_message_id, timeout_seconds = 60, on_sent }: Timed & {
     thread_id: string; expected_turn_id: string; input_items: Payload[]; client_user_message_id?: string | null;
+    on_sent?: () => void;
   }) {
-    return this.call("turn/steer", {
+    // A durable sender has already pinned this exact live process.
+    if (!on_sent) await this.start();
+    return as_object(await this.rpc("turn/steer", {
       threadId: thread_id, expectedTurnId: expected_turn_id, input: input_items,
       ...(client_user_message_id ? { clientUserMessageId: client_user_message_id } : {}),
-    }, timeout_seconds);
+    }, timeout_seconds, undefined, on_sent));
   }
 
   model_list({ limit = 100, include_hidden = false, cursor, timeout_seconds = 2 }: Paging & { include_hidden?: boolean | null } = {}) {

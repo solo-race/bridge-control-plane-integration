@@ -46,7 +46,7 @@ import {
   controlPlaneCallFailed,
   controlPlaneOperationIdentityInvalid
 } from "./delegation-observation.js";
-import { projectWaitingForUserInput } from "./delegation-interactions.js";
+import { projectWaitingForUserInput, recoverProjectedPause } from "./delegation-interactions.js";
 import { mapObservedOperation, applyLifecycleStatus } from "./delegation-lifecycle.js";
 import {
   STOP_INTENT_STATUS,
@@ -62,17 +62,18 @@ const WORKER_PROBE_MS = 1_000;
 const WORKER_POLL_MS = 250;
 const SUBMIT_BUSY_RETRY_DELAY_MS = 150;
 
-type SubmitRejectionCode = "CODEX_PROJECT_NOT_FOUND" | "INVALID_ARGUMENT" | "CODEX_WORKER_UNAVAILABLE"
+type SubmitRejectionCode = "CODEX_PROJECT_NOT_FOUND" | "INVALID_ARGUMENT" | "CODEX_WORKER_UNAVAILABLE" | "CODEX_PERMISSION_DENIED"
   | "CODEX_STATE_BUSY" | "RUNNER_SUBMIT_NOT_DISPATCHED";
 type SubmissionRejectionCode = SubmitRejectionCode
   | "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
   | "RUNNER_WORKER_CHECK_FAILED"
+  | "RUNNER_PERMISSION_UNCONFIRMED"
   | "PI_BASELINE_CHANGED_BEFORE_SUBMISSION"
   | "CODEX_BASELINE_CHANGED_BEFORE_SUBMISSION"
   | "RUNNER_HANDOFF_CHANGED_BEFORE_SUBMISSION";
 
-async function readReadyPreflight(adapter: CodexControlPlaneAdapter) {
-  const preflight = await adapter.preflight();
+async function readReadyPreflight(adapter: CodexControlPlaneAdapter, run: EligibleDelegationRun["run"]) {
+  const preflight = await adapter.preflight(run.runner);
   if (!preflight.ok || !["ok", "ready", "warning"].includes(preflight.status)) {
     const accountBlocked = preflight.checks.some(({ name, status }) => name === "account" && status === "error");
     throw controlPlaneCallFailed("preflight", accountBlocked
@@ -144,6 +145,7 @@ function conclusiveSubmitRejection(
     return { code, detail: submission_state };
   }
   if (code === "CODEX_WORKER_UNAVAILABLE" && category === "worker_admission") return { code, detail: error.diagnostics.worker_reason };
+  if (code === "CODEX_PERMISSION_DENIED" && category === "permission_denied") return { code, detail: error.diagnostics.field };
   if (code === "CODEX_PROJECT_NOT_FOUND" || (runner === "pi_rpc" && code === "INVALID_ARGUMENT")) {
     return { code, detail: runner === "pi_rpc" ? error.diagnostics.upstream_message : undefined };
   }
@@ -162,7 +164,8 @@ async function validateSubmissionInputs(
     if (!evaluateCodexRunIntegrity(manifest, prompt, paths).integrity.manifest_bound) {
       throw policyBlocked("handoff_changed", "The bound task changed before submission.");
     }
-    await assertDelegationAuthorization(selected.root, manifest, consumer.registry.get(selected.repoId).writes ?? {});
+    const repo = consumer.registry.get(selected.repoId);
+    await assertDelegationAuthorization(selected.root, manifest, repo.writes, repo.operations);
   } catch (error) {
     // An earlier submit may still be live. A changed policy or task must
     // prevent its replay without inventing a terminal for that operation.
@@ -177,6 +180,7 @@ async function validateSubmissionInputs(
     ]);
     const changedPaths = indexedBaselineDrift(manifest, currentPathStates);
     if (gitStatus.head_sha !== manifest.baseline.head_sha
+      || (manifest.baseline.branch !== undefined && gitStatus.branch !== manifest.baseline.branch)
       || fingerprint !== manifest.baseline.worktree_fingerprint
       || changedPaths.length > 0) {
       return runnerFor(selected.run) === "pi_rpc" ? "PI_BASELINE_CHANGED_BEFORE_SUBMISSION" : "CODEX_BASELINE_CHANGED_BEFORE_SUBMISSION";
@@ -242,6 +246,9 @@ export async function reconcileOwnedSubmission(
   let state = await stateStore.read(selected.repoId, selected.runId);
   if (state !== undefined) assertSubmissionMode(selected, state);
   const attempt = await attemptStore.readStart(selected.repoId, selected.runId, runner);
+  if (state?.projection) {
+    status = await recoverProjectedPause(consumer, selected, status, state.projection);
+  }
 
   // A recorded stop intent outranks every submission decision. Closing the
   // run locally with the intent as its evidence is only safe when the run
@@ -298,7 +305,7 @@ export async function reconcileOwnedSubmission(
       if (expectedProjectId === null) {
         // Pi bindings always carry a project ID (enforced by the state schema),
         // so a null one here can only be a Codex state awaiting preflight.
-        const preflight = await readReadyPreflight(adapter);
+        const preflight = await readReadyPreflight(adapter, selected.run);
         expectedProjectId = preflight.projectId;
       }
 
@@ -338,7 +345,26 @@ export async function reconcileOwnedSubmission(
           projectId = state.project_id ?? consumer.registry.get(selected.repoId).pi_project_id;
         }
       } else {
-        projectId = (await readReadyPreflight(adapter)).projectId;
+        // A checkpointed submission is a lookup only. Reapplying today's
+        // defaults could hide yesterday's accepted operation after a lost ACK.
+        if (state.project_id !== null) {
+          projectId = state.project_id;
+        } else {
+          const preflight = await readReadyPreflight(adapter, selected.run);
+          // A legacy Plane and its matching legacy worker can both be healthy
+          // while silently dropping explicit permissions. Require a resolution
+          // for each requested field before checkpointing any new dispatch.
+          const policy = preflight.runtimePolicy;
+          const { sandbox, approval_policy } = selected.run.runner;
+          const missing = sandbox && (policy?.requestedSandbox !== sandbox || policy.effectiveSandbox !== sandbox)
+            ? "sandbox" : approval_policy && (policy?.requestedApprovalPolicy !== approval_policy
+              || policy.effectiveApprovalPolicy !== approval_policy) ? "approval_policy" : undefined;
+          if (missing) {
+            await recordLastFailure(consumer, selected, { tool: "codex_preflight_project_run", category: "configuration" });
+            return await closeRejectedSubmission(consumer, selected, status, "RUNNER_PERMISSION_UNCONFIRMED", missing);
+          }
+          projectId = preflight.projectId;
+        }
       }
     } catch (error) {
       // A missing executable or account can fail these checks even when
@@ -354,12 +380,16 @@ export async function reconcileOwnedSubmission(
       if (
         status.status !== "claimed"
         || mayHaveSubmitted
-        || attempt !== undefined
         || !(error instanceof RepoReaderError)
         || error.code !== "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
         || error.diagnostics.tool !== "codex_preflight_project_run"
-        || error.diagnostics.upstream_code !== "INVALID_ARGUMENT"
       ) throw error;
+      const { upstream_code: code, field } = error.diagnostics;
+      if (code === "CODEX_PERMISSION_DENIED") {
+        await recordLastFailure(consumer, selected, error.diagnostics);
+        return await closeRejectedSubmission(consumer, selected, status, code, typeof field === "string" ? field : undefined);
+      }
+      if (attempt !== undefined || code !== "INVALID_ARGUMENT") throw error;
       await recordLastFailure(consumer, selected, error.diagnostics);
       return await closeRejectedSubmission(consumer, selected, status, error.code);
     }
@@ -467,6 +497,13 @@ export async function reconcileOwnedSubmission(
         return await closeRejectedSubmission(consumer, selected, status, code, typeof detail === "string" ? detail : undefined);
       }
     }
+    // Legacy starts saved a provisional project ID before canonicalization.
+    // Only a root-bound preflight can confirm a different ID on lookup;
+    // never change a named start, continuation or an already bound operation.
+    if (mayHaveSubmitted && !pi && state.operation_type === "start_chat"
+      && state.thread_name === undefined && operation.projectId !== projectId) {
+      projectId = (await readReadyPreflight(adapter, selected.run)).projectId;
+    }
     assertSubmittedOperation(operation, projectId, state);
 
     state = await stateStore.bindSubmission({
@@ -529,13 +566,14 @@ async function convergeLocalSubmission(
 
   let nextStatus = status;
   if (status.status === "claimed") {
-    nextStatus = await store.writeStatus(buildObservedLifecycleStatus(status, "running", new Date().toISOString()));
+    nextStatus = await store.writeStatus(buildObservedLifecycleStatus(status, "running", consumer.now().toISOString()));
   }
   if (nextStatus.status === "running") {
     await store.appendEventIfAbsent({
       repo_id: selected.repoId,
       run_id: selected.runId,
-      event_type: "started"
+      event_type: "started",
+      timestamp: nextStatus.updated_at
     });
   }
   return buildSubmittedObservation(selected, nextStatus, operation);
@@ -550,6 +588,8 @@ async function closeRejectedSubmission(
 ): Promise<DelegationSubmissionStop> {
   const subject = { repoId: selected.repoId, runId: selected.runId, root: selected.root, run: selected.run, status };
   const summary = detail ? `${code}: ${detail}` : code;
+  await consumer.refreshOwnedLease(selected);
+  await consumer.accrueRuntimeCharge(selected, status);
   const written = await applyLifecycleStatus(consumer, subject, { submissionRejection: summary });
   if (written.status !== "failed") return { ...subject, status: written, submissionStopReason: "stopped" };
   return {
@@ -566,6 +606,8 @@ async function closeStoppedUnboundRun(
   intent: CancelIntentRecord
 ): Promise<DelegationSubmissionStop> {
   const statusValue = STOP_INTENT_STATUS[intent.reason];
+  await consumer.refreshOwnedLease(selected);
+  await consumer.accrueRuntimeCharge(selected, status);
   const written = await applyLifecycleStatus(
     consumer,
     {

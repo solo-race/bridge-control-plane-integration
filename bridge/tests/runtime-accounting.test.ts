@@ -210,6 +210,34 @@ describe("runtime accounting", () => {
     expect((await readBudget(fixture, T0 + 24 * HOUR_MS)).active_runtime_ms).toBe(600_000);
   });
 
+  test("ignores another provider's checkpoint and cap without hiding a matching terminal attempt", async () => {
+    const fixture = await createFixture("2026-09-16T100012Z-runtime-provider", 2 * HOUR_MS);
+    const attempt = await writeAttempt(fixture, {
+      state: "settled", startedAt: iso(T0), updatedAt: iso(T0 + 516),
+      runtimeActiveAt: iso(T0 + HOUR_MS), runtimeActiveMs: HOUR_MS
+    });
+    const status = await writeStatus(fixture, "completed", iso(T0));
+    const session = await new DelegationInteractionStore(fixture.root).writeSession({
+      repo_id: REPO_ID, run_id: fixture.runId, provider: "pi_rpc",
+      thread_id: "private-thread", turn_index: 1, last_consumed_reply_turn_index: null,
+      max_runtime_ms: 20_000, active_runtime_ms: 10_000, created_at: iso(T0)
+    });
+    const runtime = new AgentRunRuntimeReader(fixture.root);
+    const record = await new DelegationRunStore(fixture.root).readRun(fixture.runId);
+    const warnings: string[] = [];
+    expect(await runtime.read(record, status, warnings)).toMatchObject({
+      effective_max_runtime_ms: 2 * HOUR_MS, active_runtime_ms: HOUR_MS, remaining_runtime_ms: HOUR_MS
+    });
+    expect(warnings).toEqual(["AGENT_RUN_RUNTIME_INVALID"]);
+    warnings.length = 0;
+    await new DelegationInteractionStore(fixture.root).writeSession({ ...session, provider: "codex_app_server" });
+    await new DelegationAttemptStore(fixture.root).write({ ...attempt, provider: "pi_rpc" });
+    expect(await runtime.read(record, status, warnings)).toMatchObject({
+      effective_max_runtime_ms: 20_000, active_runtime_ms: 10_000, remaining_runtime_ms: 10_000
+    });
+    expect(warnings).toEqual(["AGENT_RUN_RUNTIME_INVALID"]);
+  });
+
   test("does not charge a parked interval and restarts the charge at the resume boundary", async () => {
     const fixture = await createFixture("2026-09-16T100006Z-runtime-park");
     await writeAttempt(fixture, {

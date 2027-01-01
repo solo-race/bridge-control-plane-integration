@@ -81,6 +81,15 @@ describe("MCP contract", () => {
               { properties: { ok: { const: false } }, required: ["ok", "error"] }
             ]
           });
+        } else if (tool.name === "repo_git_start") {
+          expect(tool.annotations).toMatchObject({ ...writeAnnotations, openWorldHint: true });
+          expect(tool.outputSchema).toMatchObject({
+            type: "object",
+            anyOf: [
+              { required: expect.arrayContaining(["repo_id", "operation_id", "request", "status", "deadline_at"]) },
+              { properties: { ok: { const: false } }, required: ["ok", "error"] }
+            ]
+          });
         } else if (mutatingTools.has(tool.name)) {
           expect(tool.annotations).toMatchObject(
             tool.name === "repo_code_index"
@@ -395,16 +404,19 @@ describe("MCP contract", () => {
               "override_default_excludes",
               "path",
               "repo_id",
+              "run_id",
             ],
             "name": "repo_download_file",
             "outputKeys": [
               "chunk_sha256",
               "complete",
               "data_base64",
+              "delivery",
               "next_offset",
               "offset",
               "ok",
               "path",
+              "run_id",
               "sha256",
               "size_bytes",
               "warnings",
@@ -740,18 +752,63 @@ describe("MCP contract", () => {
               "openWorldHint": false,
               "readOnlyHint": true,
             },
-            "description": "Use this when comparing HEAD to a cached origin branch without fetching.",
+            "description": "Use this when listing branches and upstreams. Use registered worktree IDs for status, diff or commit.",
+            "inputKeys": [
+              "repo_id",
+            ],
+            "name": "repo_git_branches",
+            "outputKeys": [
+              "branches",
+              "truncated",
+              "worktrees",
+            ],
+            "title": "List branches and authorized worktrees",
+          },
+          {
+            "annotations": {
+              "destructiveHint": true,
+              "idempotentHint": false,
+              "openWorldHint": false,
+              "readOnlyHint": false,
+            },
+            "description": "Use this when asked to create and switch to a new branch at HEAD. Never creates a worktree.",
+            "inputKeys": [
+              "branch",
+              "expected_head_sha",
+              "repo_id",
+            ],
+            "name": "repo_git_create_branch",
+            "outputKeys": [
+              "branch",
+              "head_sha",
+              "ok",
+            ],
+            "title": "Create local branch at HEAD",
+          },
+          {
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true,
+            },
+            "description": "Use this when comparing HEAD or a local branch to a cached remote branch without fetching.",
             "inputKeys": [
               "origin_branch",
+              "remote",
               "repo_id",
+              "source_ref",
             ],
             "name": "repo_git_ahead_behind",
             "outputKeys": [
               "ahead",
               "behind",
               "origin_ref",
+              "remote_sha",
+              "source_ref",
+              "source_sha",
             ],
-            "title": "Compare local HEAD with cached origin",
+            "title": "Compare local and cached remote branches",
           },
           {
             "annotations": {
@@ -810,13 +867,15 @@ describe("MCP contract", () => {
               "openWorldHint": true,
               "readOnlyHint": false,
             },
-            "description": "Use this when asked to push HEAD to one designated branch (ship mode). Force only by explicit user request, with lease.",
+            "description": "Use this when asked to push HEAD or a local branch to one destination (ship mode). Force only by explicit request, with lease.",
             "inputKeys": [
               "branch",
               "expected_head_sha",
+              "expected_source_sha",
               "force",
               "remote",
               "repo_id",
+              "source_ref",
             ],
             "name": "repo_git_push",
             "outputKeys": [
@@ -825,8 +884,64 @@ describe("MCP contract", () => {
               "head_sha",
               "ok",
               "remote",
+              "source_ref",
+              "source_sha",
             ],
-            "title": "Push HEAD to one branch",
+            "title": "Push a local ref to one branch",
+          },
+          {
+            "annotations": {
+              "destructiveHint": true,
+              "idempotentHint": false,
+              "openWorldHint": true,
+              "readOnlyHint": false,
+            },
+            "description": "Use this when starting a large fetch, pull or push (ship mode). Supply a unique ID before dispatch.",
+            "inputKeys": [
+              "operation_id",
+              "repo_id",
+              "request",
+              "timeout_ms",
+            ],
+            "name": "repo_git_start",
+            "outputKeys": [
+              "completed_at",
+              "deadline_at",
+              "error",
+              "operation_id",
+              "repo_id",
+              "request",
+              "result",
+              "started_at",
+              "status",
+            ],
+            "title": "Start a tracked Git transfer",
+          },
+          {
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true,
+            },
+            "description": "Use this when checking a Git operation by ID, including after timeout. Never retry blindly.",
+            "inputKeys": [
+              "operation_id",
+              "repo_id",
+            ],
+            "name": "repo_git_operation",
+            "outputKeys": [
+              "completed_at",
+              "deadline_at",
+              "error",
+              "operation_id",
+              "repo_id",
+              "request",
+              "result",
+              "started_at",
+              "status",
+            ],
+            "title": "Read a Git transfer receipt",
           },
           {
             "annotations": {
@@ -1205,6 +1320,7 @@ describe("MCP contract", () => {
             "inputKeys": [
               "authorization_scope",
               "forbidden_paths",
+              "git_commit",
               "prompt",
               "repo_id",
               "run_id",
@@ -1236,6 +1352,7 @@ describe("MCP contract", () => {
               "authorization_scope",
               "dry_run",
               "forbidden_paths",
+              "git_commit",
               "prompt",
               "reason",
               "repo_id",
@@ -1295,6 +1412,33 @@ describe("MCP contract", () => {
               "warnings",
             ],
             "title": "Inspect agent runs",
+          },
+          {
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true,
+            },
+            "description": "Use this when checking steer, interrupt or answer receipts by operation ID. ACK is not execution.",
+            "inputKeys": [
+              "operation_id",
+              "repo_id",
+              "run_id",
+            ],
+            "name": "repo_agent_operation",
+            "outputKeys": [
+              "controls",
+              "interruptState",
+              "ok",
+              "operation_id",
+              "reconciliationState",
+              "repo_id",
+              "run_id",
+              "runtimePolicy",
+              "status",
+            ],
+            "title": "Inspect bound control receipts",
           },
           {
             "annotations": {
@@ -2481,6 +2625,7 @@ function representativeCalls(head: string): Record<string, Record<string, unknow
   repo_failure_diagnose: { repo_id: "fixture", max_diagnostics: 10, max_candidates: 5 },
   repo_semantic_review: { repo_id: "fixture", max_findings: 10, max_files: 20 },
   repo_git_status: { repo_id: "fixture" },
+  repo_git_branches: { repo_id: "fixture" },
   repo_git_ahead_behind: { repo_id: "fixture", origin_branch: "main" },
   repo_git_diff: { repo_id: "fixture" },
   repo_git_review: { repo_id: "fixture" },

@@ -7,6 +7,7 @@ import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.
 import { DelegationFailureStore } from "../delegation/failure-store.js";
 import { CancelIntentStore, MAX_INTERRUPT_ATTEMPTS, type CancelIntentRecord } from "../delegation/cancel-intent-store.js";
 import { DelegationInteractionStore } from "../delegation/interaction-store.js";
+import { AgentRunOperationIdSchema } from "../contracts/agent-runs.contract.js";
 import type {
   AgentRunDetail,
   AgentRunEffectiveStatus,
@@ -252,7 +253,7 @@ export class AgentRunsService {
     if (status?.status !== "awaiting_input") return undefined;
     try {
       const session = await this.interactions.readSession(repoId, runId);
-      if (!session || session.turn_index < 1) throw invalidArtifact(runId);
+      if (!session || session.provider !== status.runner || session.turn_index < 1) throw invalidArtifact(runId);
       const pending = await this.interactions.readQuestion(repoId, runId, session.turn_index);
       if (!pending) throw invalidArtifact(runId);
       if (await this.interactions.readReply(repoId, runId, session.turn_index)) return undefined;
@@ -354,7 +355,7 @@ export class AgentRunsService {
   private async readPublicControlPlane(
     record: DelegationRunRecord,
     warnings: string[]
-  ): Promise<Pick<AgentRunSummary, "thread_name" | "control_plane_status" | "control_plane" | "revision">> {
+  ): Promise<Pick<AgentRunSummary, "operation_id" | "thread_name" | "control_plane_status" | "control_plane" | "revision">> {
     if (record.manifest.schema_version !== 3 || record.runner.mode !== "queued"
       || (record.runner.requested_runner !== "codex_app_server" && record.runner.requested_runner !== "pi_rpc")) return {};
     try {
@@ -365,7 +366,11 @@ export class AgentRunsService {
         return {};
       }
       const now = this.now();
+      const operationId = !record.manifest.historical && state.project_id && state.operation_id
+        ? AgentRunOperationIdSchema.safeParse(state.operation_id).data : undefined;
+      if (!record.manifest.historical && state.operation_id && !operationId) warnings.push("AGENT_RUN_OPERATION_ID_OMITTED");
       const projection = {
+        ...(operationId ? { operation_id: operationId } : {}),
         ...(state.last_external_status === null ? {} : { control_plane_status: state.last_external_status }),
         control_plane: publicAgentRunObservation(state.last_external_status, state.observation ?? {}, now),
         revision: observationRevision(state, now)

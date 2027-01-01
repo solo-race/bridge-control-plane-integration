@@ -7,7 +7,7 @@ import { invalid_argument, send_failed } from "./errors.js";
 import { operation_request_from_row } from "./operation_payloads.js";
 import { normalize_prompt, prompt_hash } from "./prompt_dedup.js";
 import {
-  DEFAULT_TOOL_START_TIMEOUT_SECONDS, plan_mode_runtime_policy, redacted_preview, sandbox_value_from_policy,
+  DEFAULT_TOOL_START_TIMEOUT_SECONDS, redacted_preview, runtime_policy,
 } from "./tool_inputs.js";
 import type { ToolService } from "./tools.js";
 
@@ -47,10 +47,9 @@ export async function retry_workflow_with_runtime_policy(
   const request = operation_request_from_row(operation);
   const message = optional_string(request.message);
   if (!message) throw invalid_argument("Source workflow plan operation has no retryable message.", { workflow_id });
-  const sandbox = config.inherit_permissions ? null
-    : optional_string(args.sandbox) || sandbox_value_from_policy(config.default_sandbox_policy);
-  const approval_policy = config.inherit_permissions ? null : optional_string(args.approval_policy) || config.default_approval_policy;
-  const policy_key = config.inherit_permissions ? "inherit" : sandbox + ":" + approval_policy;
+  const policy = runtime_policy({ ...args, collaboration_mode: "plan" }, config);
+  const { requestedSandbox: sandbox, requestedApprovalPolicy: approval_policy } = policy;
+  const policy_key = sandbox == null && approval_policy == null ? policy.source : sandbox + ":" + approval_policy;
   const reason_text = bounded_optional_text(args.reason, "reason", 4000);
   const reason = reason_text && redact_text(reason_text);
   const client_request_id = optional_string(args.client_request_id)
@@ -64,7 +63,6 @@ export async function retry_workflow_with_runtime_policy(
     first_message_max_chars: bounded_int(request.first_message_max_chars ?? 8000, 500, 200000),
   };
   for (const key of Object.keys(planned)) if (planned[key] == null || planned[key] === "") delete planned[key];
-  const policy = plan_mode_runtime_policy(planned, { config });
   const sourceWorkflow = {
     workflowId: workflow_id, phase, status, threadId: optional_string(workflow.thread_id),
     planTurnId: optional_string(workflow.plan_turn_id), planOperationId: plan_operation_id,
@@ -109,8 +107,7 @@ export async function retry_workflow_with_runtime_policy(
     });
     storage.record_workflow_event(workflow_id, {
       event_type: "workflow_retry_created",
-      message: config.inherit_permissions ? "Workflow retry created with Codex-managed permissions."
-        : "Workflow retry created with adjusted runtime policy.",
+      message: "Workflow retry created with the selected runtime policy.",
       details: { newWorkflowId, clientRequestId: client_request_id, runtimePolicy, reason }, created_at: now,
     });
     storage.record_workflow_event(newWorkflowId, {

@@ -7,9 +7,11 @@ import {
 import { AGENT_RUNNER_RUNS_DIR } from "../policies/delegation-control-artifacts.js";
 import { hasShipOperations } from "../policies/operations-defaults.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { gitOperationEnv } from "./git-operation-safety.js";
-import type { OperationsPolicy } from "./operations-policy.js";
+import { assertWorktreePaths, gitOperationEnv } from "./git-operation-safety.js";
+import { exactBranchSha, localSourceRef } from "./git-refs.js";
+import { OperationsPolicy } from "./operations-policy.js";
 import { runProcessWithTail } from "./process-exec.js";
+import type { RepositoryBinding } from "./root-registry.js";
 
 const TAIL_BYTES = 16 * 1024;
 const PATH_LIST_BYTES = 4 * 1024 * 1024;
@@ -31,11 +33,17 @@ function pathsOverlap(left: Set<string>, right: Set<string>): boolean {
 }
 
 export class GitRemoteService {
+  private readonly root: string;
+  private readonly policy: OperationsPolicy;
+
   constructor(
-    private readonly root: string,
-    private readonly policy: OperationsPolicy,
-    private readonly signal?: AbortSignal
-  ) {}
+    private readonly binding: RepositoryBinding,
+    private readonly signal?: AbortSignal,
+    private readonly timeoutMs = 120_000
+  ) {
+    this.root = binding.repo.root;
+    this.policy = new OperationsPolicy(binding.repo.operations);
+  }
 
   async fetch({ remote = "origin", branch }: GitFetchInput): Promise<GitFetchResult> {
     await this.checkRemote(remote);
@@ -52,13 +60,17 @@ export class GitRemoteService {
     const head_before = await this.head(args.expected_head_sha);
     await this.assertClean();
     const fetched_sha = await this.fetchBranch(remote, branch);
-    await this.checkMergePaths(head_before, fetched_sha, args.ff_only);
-    // The worktree may have changed while the transport was running.
+    const { paths, deleted } = await this.mergePaths(head_before, fetched_sha, args.ff_only);
+    await this.assertClean();
+    // A prospective path list is not a filesystem approval. Validate its
+    // parents in one fresh pass after the status check.
+    this.binding.assertCurrent();
+    await assertWorktreePaths(this.root, paths, deleted);
+    // The checkout can change during either fetch or the parent walk.
     if (await this.currentBranch() !== local_branch) {
-      throw new RepoReaderError("GIT_HEAD_MISMATCH", "The checked-out branch changed during fetch.");
+      throw new RepoReaderError("GIT_HEAD_MISMATCH", "The checked-out branch changed while preparing the pull.");
     }
     await this.head(head_before);
-    await this.assertClean();
     const strategy = args.ff_only ? "ff-only" : "no-ff";
     try {
       await this.git([
@@ -76,10 +88,20 @@ export class GitRemoteService {
     return { ok: true, remote, branch, local_branch, fetched_sha, head_before, head_after: await this.head(), strategy };
   }
 
-  async push({ remote = "origin", branch, expected_head_sha, force = false }: GitPushInput): Promise<GitPushResult> {
+  async push({ remote = "origin", branch, source_ref, expected_source_sha, expected_head_sha, force = false }: GitPushInput): Promise<GitPushResult> {
+    this.policy.assertPushAllowed(force);
     await this.checkRemote(remote, true);
     await this.checkTrackingRef(remote, branch);
-    const head_sha = await this.head(expected_head_sha);
+    const source = localSourceRef(source_ref);
+    const head_sha = source === "HEAD" || expected_head_sha
+      ? await this.head(expected_head_sha)
+      : (await this.git(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], undefined, { exitCodes: [0, 1] })).trim() || undefined;
+    const source_sha = source === "HEAD" ? head_sha! : await exactBranchSha(source, args => this.git(args));
+    if (expected_source_sha && expected_source_sha !== source_sha) {
+      throw new RepoReaderError("GIT_HEAD_MISMATCH", "The selected Git source does not match the expected commit.", {
+        diagnostics: { source_ref: source, expected_source_sha, source_sha }
+      });
+    }
     const destination = `refs/heads/${branch}`;
     const update = force
       ? `--force-with-lease=${destination}:${await this.trackingSha(remote, branch)}`
@@ -87,13 +109,14 @@ export class GitRemoteService {
     // ^{commit} forces object resolution even if a local branch is named exactly like the SHA.
     const status = await this.git([
       "-c", `remote.${remote}.mirror=false`, "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
-      update, "--", remote, `${head_sha}^{commit}:${destination}`, ...EXCLUDE_REF_ALIASES
+      update, "--", remote, `${source_sha}^{commit}:${destination}`, ...EXCLUDE_REF_ALIASES
     ], "Git push failed. Check access and review the remote branch before retrying.", { transport: true });
     // Skipping an excluded alias also exits zero. Require an actual push status for this branch.
     if (!status.split("\n").some(line => /^[ *+=]\t/.test(line) && line.split("\t")[1].endsWith(`:${destination}`))) {
-      throw new RepoReaderError("GIT_ERROR", "Git did not confirm the exact push destination. Check the remote before retrying.");
+      throw new RepoReaderError("GIT_ERROR", "Git did not confirm the exact push destination. Check the remote before retrying.",
+        { diagnostics: { outcome_unknown: true } });
     }
-    return { ok: true, remote, branch, head_sha, force_with_lease: force };
+    return { ok: true, remote, branch, head_sha, source_ref: source, source_sha, force_with_lease: force };
   }
 
   private async checkRemote(remote: string, push = false): Promise<void> {
@@ -144,7 +167,8 @@ export class GitRemoteService {
       const [, sha, ref] = line.slice(2).split(" ");
       if (ref === `refs/remotes/${remote}/${branch}` && GitShaSchema.safeParse(sha).success) return sha;
     }
-    throw new RepoReaderError("GIT_ERROR", "Git did not confirm a fetch of the exact remote branch.");
+    throw new RepoReaderError("GIT_ERROR", "Git did not confirm a fetch of the exact remote branch.",
+      { diagnostics: { outcome_unknown: true } });
   }
 
   private async checkTrackingRef(remote: string, branch: string): Promise<void> {
@@ -179,7 +203,7 @@ export class GitRemoteService {
     }
   }
 
-  private async checkMergePaths(head: string, fetched: string, ffOnly = false): Promise<void> {
+  private async mergePaths(head: string, fetched: string, ffOnly = false) {
     // ORT can redirect incoming files after a directory rename and overwrite ignored
     // paths even with --no-overwrite-ignore. Preview the merge without touching the index.
     const [tree, ...conflicts] = ffOnly ? [fetched] : await this.pathList([
@@ -188,20 +212,32 @@ export class GitRemoteService {
     if (!GitShaSchema.safeParse(tree).success) {
       throw new RepoReaderError("GIT_ERROR", "Cannot determine the prospective merge tree.");
     }
-    const changed = new Set(await this.pathList([
-      "diff", "--no-ext-diff", "--ignore-submodules=none", "--no-renames", "--name-only", "-z", head, tree, "--"
-    ]));
-    for (const path of conflicts) changed.add(path);
+    const changes = await this.pathList([
+      "diff", "--no-ext-diff", "--ignore-submodules=none", "--no-renames", "--name-status", "-z", head, tree, "--"
+    ]);
+    // With rename detection disabled every status has exactly one path.
+    const paths = [...conflicts];
+    const deleted = new Set<string>();
+    for (let i = 0; i < changes.length; i += 2) {
+      const path = changes[i + 1];
+      if (!path) throw new RepoReaderError("GIT_ERROR", "Cannot determine the prospective merge paths.");
+      paths.push(path);
+      if (changes[i] === "D") deleted.add(path);
+    }
+    const changed = new Set(paths.map(path => path.normalize().toLowerCase()));
     if (pathsOverlap(changed, new Set([AGENT_RUNNER_RUNS_DIR]))) {
       throw new RepoReaderError("INTERNAL_ARTIFACT_BLOCKED", "Pull cannot modify private delegation run state.");
     }
     // Unlike ls-files --ignored --directory, this includes ignored children
     // of untracked directories that also contain ordinary untracked files.
     const status = await this.pathList(["status", "--porcelain=v1", "--ignored=matching", "--untracked-files=normal", "-z"]);
-    const ignored = new Set(status.filter(entry => entry.startsWith("!! ")).map(entry => entry.slice(3)));
+    const ignored = new Set(status.filter(entry => entry.startsWith("!! ")).map(entry => entry.slice(3).normalize().toLowerCase()));
     if (pathsOverlap(changed, ignored)) {
       throw new RepoReaderError("GIT_ERROR", "Incoming changes overlap ignored local files or directories. Inspect them before pulling.");
     }
+    // Untracked directories may contain separately owned checkouts that
+    // don't show up as ignored. The caller must validate the actual paths.
+    return { paths, deleted };
   }
 
   private async pathList(args: string[], exitCodes = [0]): Promise<string[]> {
@@ -210,7 +246,7 @@ export class GitRemoteService {
     if (Buffer.byteLength(output) >= PATH_LIST_BYTES || output.includes("\uFFFD")) {
       throw new RepoReaderError("GIT_ERROR", failure);
     }
-    return output.split("\0").filter(Boolean).map(path => path.replace(/\/$/, "").normalize().toLowerCase());
+    return output.split("\0").filter(Boolean).map(path => path.replace(/\/$/, ""));
   }
 
   private async git(
@@ -233,18 +269,25 @@ export class GitRemoteService {
         if (process.env[key]) env[key] = process.env[key];
       }
     }
+    // Keep the identity check immediately before spawning, including for
+    // synchronous tool calls and for the merge after a long fetch.
+    this.binding.assertCurrent();
+    const diagnostics = { outcome_unknown: Boolean(options.transport) };
     const result = await runProcessWithTail({
-      executable: "git", args, cwd: this.root, env, signal: this.signal, timeout_ms: 120_000,
+      executable: "git", args, cwd: this.root, env, signal: this.signal, timeout_ms: this.timeoutMs,
       tail_bytes: options.tailBytes ?? TAIL_BYTES
     }).catch(() => {
       throw new RepoReaderError("GIT_ERROR", this.signal?.aborted
         ? "Git action cancelled. Check local and remote state before retrying."
-        : failure);
+        : failure, { diagnostics });
     });
     // Git and its helpers can include credential-bearing URLs in either stream.
-    if (result.timed_out) throw new RepoReaderError("GIT_ERROR", "Git timed out. Check repository state before retrying.");
+    if (result.timed_out) {
+      throw new RepoReaderError("GIT_ERROR", "Git timed out. Check repository state before retrying.",
+        { diagnostics: { timed_out: true } });
+    }
     if (result.exit_code === undefined || !(options.exitCodes ?? [0]).includes(result.exit_code)) {
-      throw new RepoReaderError("GIT_ERROR", failure);
+      throw new RepoReaderError("GIT_ERROR", failure, { diagnostics });
     }
     return result.stdout_tail;
   }

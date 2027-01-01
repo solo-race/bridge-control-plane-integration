@@ -31,6 +31,7 @@ import type {
   DelegationConsumerOptions
 } from "./delegation-consumer-types.js";
 import { readBoundOperation, controlPlaneOperationIdentityInvalid } from "./delegation-observation.js";
+import { recoverProjectedPause } from "./delegation-interactions.js";
 
 type SubmittedObservationContext = {
   binding: OperationBinding;
@@ -144,7 +145,8 @@ export class ConsumerSession {
   }
 
   async resolveSubmittedObservation(
-    input: DelegationRunSelectionInput
+    input: DelegationRunSelectionInput,
+    mode: "read_only" | "cache_status"
   ): Promise<SubmittedObservationContext> {
     const key = ownershipKey(input.repoId, input.runId);
     if (!this.ownedRunLeases.has(key)) {
@@ -161,7 +163,7 @@ export class ConsumerSession {
       throw controlPlaneBindingMissing();
     }
 
-    const status = selected.existingStatus;
+    let status = selected.existingStatus;
     if (status === undefined || !["running", "awaiting_input"].includes(status.status)) {
       throw lockActive("existing_active_state", "Delegation run is not in the running state.");
     }
@@ -169,6 +171,12 @@ export class ConsumerSession {
 
     if (persisted !== undefined && persisted.operation_id !== null) {
       this.rememberBinding(selected.repoId, selected.runId, persisted);
+      // A lease holder can poll directly after a restart, without first
+      // reconciling the submission. Finish any interrupted pause before
+      // that observation can charge the attempt again.
+      if (mode === "cache_status" && persisted.projection) {
+        status = await recoverProjectedPause(this, selected, status, persisted.projection);
+      }
     }
     return { binding, selected, status, controlPlane };
   }

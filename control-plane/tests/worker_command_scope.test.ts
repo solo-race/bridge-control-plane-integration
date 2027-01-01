@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { future_iso, now_iso, type Payload } from "../src/common.js";
 import { ServerConfig } from "../src/config.js";
 import { ToolService } from "../src/tools.js";
@@ -89,12 +89,139 @@ it("keeps an operation-only interrupt visible when the turn arrives before the w
   expect(await poll(commandId)).toMatchObject({
     status: "completed", result: { interrupted: true, operationId: operation_id, turnId: receipt.turn_id },
   });
+  const status = () => service.call("codex_get_operation_status", { operation_id, include_controls: true });
+  expect((await status()).controls).toMatchObject({ commands: [{
+    operationId: operation_id, commandId, status: "completed", result: { interrupted: true },
+  }] });
   storage.update_operation(operation_id, { app_server_generation: receipt.app_server_generation + 1 });
   await hidden(commandId);
+  expect((await status()).controls.commands).toEqual([]);
   storage.update_operation(operation_id, { app_server_generation: receipt.app_server_generation });
   config.bind_projects({ own: other });
   await hidden(commandId);
+  expect((await status()).controls).toBeUndefined();
 });
+
+it("limits the operation control projection without settling or mixing attempts", async () => {
+  const { service, storage, worker, poll } = fixture();
+  const { operationId: operation_id } = worker.service.operations.codex_submit_task({
+    operation_type: "start_chat", project_id: "own", message: marker,
+  });
+  const commands = [];
+  for (let i = 0; i < 21; i++) commands.push((await service.call(interrupt, { operation_id })).commandId);
+  const last = commands.at(-1);
+  storage.run("UPDATE codex_worker_commands SET created_at = ? WHERE command_id = ?", [future_iso(-60), last]);
+  const status = () => service.call("codex_get_operation_status", { operation_id, include_controls: true });
+  expect((await service.call("codex_get_operation_status", { operation_id })).controls).toBeUndefined();
+  const { controls } = await status();
+  expect(controls.commands.map((c: Payload) => c.commandId)).toEqual(commands.slice(1).reverse());
+  expect(controls).toMatchObject({ truncated: true, steers: [] });
+  expect(controls.commands[0]).toMatchObject({ status: "queued", delivery: {} });
+  expect(storage.get_worker_command(last)?.status).toBe("queued");
+  expect(await poll(last)).toMatchObject({ status: "timed_out", delivery: { reason: "deadline_elapsed" } });
+  expect((await status()).controls.commands[0]).toMatchObject({
+    status: "timed_out", delivery: { reason: "deadline_elapsed" },
+  });
+  expect(JSON.stringify(controls)).not.toContain(marker);
+  storage.update_operation(operation_id, { attempt_count: 2 });
+  expect((await status()).controls.commands).toEqual([]);
+  expect(storage.get_worker_command(commands[1])?.status).toBe("queued");
+});
+
+it("polls twenty mixed control receipts with a fixed read budget and no command writes", async () => {
+  const { service, worker, storage, turn, other } = fixture();
+  const { operationId: operation_id } = worker.service.operations.codex_submit_task({
+    operation_type: "start_chat", project_id: "own", message: marker,
+  });
+  const generation = 42;
+  turn({ status: "running", process_generation: generation });
+  storage.update_operation(operation_id, { thread_id, turn_id, app_server_generation: generation, attempt_count: 1 });
+  for (let i = 0; i < 10; i++) {
+    const interaction_id = "request-" + i;
+    storage.upsert_pending_interaction({ interaction_id, app_server_request_id: String(i),
+      method: "item/commandExecution/requestApproval", thread_id, turn_id, status: "pending", params_json: "{}",
+      process_generation: generation, created_at: now_iso(), expires_at: future_iso(7200) });
+    storage.create_worker_command({ command_id: interaction_id, command_type: "codex_answer_pending_interaction",
+      status: "queued", request: { arguments: { interaction_id, timeout_seconds: 7200 }, binding: { generation } },
+      created_at: now_iso(), updated_at: now_iso() });
+    await service.call(interrupt, { operation_id, timeout_seconds: 7200 });
+  }
+  const operation = storage.get_operation(operation_id)!;
+  const poll = () => service.worker.operation_controls(operation);
+  const measure = async () => {
+    const prepare = vi.spyOn(storage.connection, "prepare");
+    const started = performance.now();
+    try {
+      const responses = await Promise.all(Array.from({ length: 100 }, () => Promise.resolve().then(poll)));
+      expect(responses.map(result => result.commands.length)).toEqual(Array(100).fill(20));
+      const writes = prepare.mock.calls.filter(([sql]) => /^\s*(?:UPDATE|INSERT|DELETE)\b/i.test(sql)).length;
+      return { reads: prepare.mock.calls.length - writes, writes, elapsedMs: performance.now() - started };
+    } finally {
+      prepare.mockRestore();
+    }
+  };
+  const live = await measure();
+  storage.run("UPDATE codex_worker_commands SET created_at = ?", [future_iso(-7500)]);
+  const expired = await measure();
+  if (process.env.MEASURE_CONTROL_POLLS) console.log({ live, expired });
+  expect(live.reads).toBeLessThanOrEqual(900);
+  expect(expired.reads).toBe(live.reads);
+  expect([live.writes, expired.writes]).toEqual([0, 0]);
+  expect(poll().commands.every((command: Payload) => command.status === "queued")).toBe(true);
+  // A one-way reply can be sent before the interaction row is writable.
+  storage.upsert_status_snapshot({
+    snapshot_key: "interaction_receipt:request-0", snapshot_type: "interaction_receipt",
+    payload: { generation, requestId: 0, threadId: thread_id, turnId: turn_id }, created_at: now_iso(),
+  });
+  expect(poll().commands).toContainEqual(expect.objectContaining({
+    commandId: "request-0", interactionStatus: "receipt_pending",
+  }));
+  // A newer turn can revoke the thread grant without changing the old
+  // interaction's own turn. Interrupt and answer checks remain distinct.
+  turn({ turn_id: "new-attempt", project_path: other, updated_at: future_iso(10) });
+  expect(poll().commands.map((command: Payload) => command.commandType))
+    .toEqual(Array(10).fill("codex_answer_pending_interaction"));
+  turn({ project_path: other });
+  expect(poll().commands).toEqual([]);
+});
+
+it.each(["targeted poll", "worker tick"])("recovers matching terminal interrupt evidence after owner exit via %s",
+  async recovery => {
+    const { service, worker, storage, turn, poll } = fixture();
+    const { operationId: operation_id } = worker.service.operations.codex_submit_task({
+      operation_type: "start_chat", project_id: "own", message: marker,
+    });
+    const generation = 42, at = now_iso(), owner = "stopped-owner";
+    turn({ status: "running", process_generation: generation });
+    storage.update_operation(operation_id, { thread_id, turn_id, app_server_generation: generation, attempt_count: 1 });
+    const { commandId } = await service.call(interrupt, { operation_id, timeout_seconds: 7200 });
+    storage.run("UPDATE codex_worker_commands SET status = 'running', worker_id = ?, delivery_json = ? WHERE command_id = ?",
+      [owner, JSON.stringify({ claimedAt: at, dispatchingAt: at, sentAt: at }), commandId]);
+    storage.upsert_worker({ worker_id: owner, role: "worker", status: "stopped", hostname: "fixture", pid: 1,
+      config_fingerprint: service.config_fingerprint, started_at: at, last_heartbeat_at: at, app_server_generation: generation });
+    turn({ status: "interrupted", process_generation: generation, completed_at: at });
+    storage.run("UPDATE tracked_turns SET interrupt_json = ? WHERE turn_id = ? AND process_generation = ?",
+      [JSON.stringify({ requestedAt: at }), turn_id, generation]);
+    const operation = storage.get_operation(operation_id)!;
+    expect(service.worker.operation_controls(operation).commands).toMatchObject([{ commandId, status: "running" }]);
+    expect(storage.get_worker_command(commandId)?.status).toBe("running");
+    const db = (recovery === "targeted poll" ? storage : worker.service.storage).connection;
+    const prepare = vi.spyOn(db, "prepare");
+    try {
+      if (recovery === "targeted poll") await poll(commandId);
+      else await worker.process_worker_commands();
+      expect(await poll(commandId)).toMatchObject({
+        status: "completed", result: { requestAccepted: false, terminalConfirmed: true, interrupted: true },
+      });
+      expect(prepare.mock.calls.filter(([sql]) => /^\s*UPDATE codex_worker_commands/i.test(sql))).toHaveLength(1);
+    } finally { prepare.mockRestore(); }
+    expect(service.worker.operation_controls(operation).commands).toMatchObject([{
+      commandId, status: "completed", delivery: { sentAt: at },
+      result: { requestAccepted: false, terminalConfirmed: true, interrupted: true },
+    }]);
+    expect(worker.service.app_server).toBeNull();
+  },
+);
 
 it("authorizes a Pi interruption using the operation even before a turn is allocated", async () => {
   const { service, worker, storage, other, project, config, poll, hidden } = fixture();

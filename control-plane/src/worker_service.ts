@@ -7,10 +7,12 @@ import { redact_payload } from "./diagnostics.js";
 import { invalid_argument } from "./errors.js";
 import { operation_consumes_turn_slot } from "./lock_planner.js";
 import { get_logger } from "./logging_utils.js";
+import { operation_row_to_tool } from "./operation_payloads.js";
 import {
   ACTIVE_QUEUE_STATUSES, OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES, queued_reason_action, TURN_ACTIVE_STATUSES,
 } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
+import { INTERACTION_ROWS } from "./storage_diagnostics.js";
 import type { ToolService } from "./tools.js";
 import { local_process_exited, reconcile_command, worker_command } from "./worker_commands.js";
 
@@ -158,6 +160,72 @@ export class WorkerService {
       nextRecommendedAction: pollRecommended ? "poll_worker_command" : ["timed_out", "unknown"].includes(payload.status) ? "inspect_worker_command" : "none",
     };
   }
+
+  // Only for an already-authorized operation. Never infer a target from
+  // "latest on this thread", nor expose stored questions or responses.
+  operation_controls(operation: Payload, steerId: string | null = null): Payload {
+    const { storage, lifecycle } = this.ctx;
+    const { operation_id: id, thread_id: thread, turn_id: turn, app_server_generation: generation } = operation;
+    const limit = 20;
+    const steers = !thread || !turn || generation == null ? [] : storage.all(`
+      SELECT o.*, s.scheduled_at FROM codex_operations o
+      LEFT JOIN codex_operation_scheduling s USING (operation_id)
+      WHERE o.operation_type = 'steer_turn' AND o.operation_id != ?
+        AND o.project_id IS ? AND o.cwd IS ? AND o.thread_id = ? AND o.turn_id = ?
+        AND COALESCE(o.request_json ->> '_steer_target_generation', o.app_server_generation) = ?
+        AND (o.app_server_generation IS NULL OR o.app_server_generation = ?)
+        AND (? IS NULL OR o.operation_id = ?)
+      ORDER BY o.rowid DESC LIMIT ?`,
+    [id, operation.project_id, operation.cwd, thread, turn, generation, generation, steerId, steerId, limit + 1]);
+    const rows = steerId ? [] : storage.all(`
+      SELECT c.*, i.interaction_id, i.thread_id, i.turn_id, i.process_generation,
+        i.status AS interaction_status, i.resolved_at
+      FROM codex_worker_commands c
+      LEFT JOIN ${INTERACTION_ROWS} i ON c.command_type = 'codex_answer_pending_interaction'
+        AND i.interaction_id = c.request_json ->> '$.arguments.interaction_id'
+        AND i.turn_id = ? AND i.thread_id = ? AND i.process_generation = ?
+      WHERE
+        (c.command_type = 'codex_interrupt_turn' AND c.request_json ->> '$.arguments.operation_id' = ?)
+        OR i.interaction_id IS NOT NULL
+      ORDER BY c.rowid DESC LIMIT ?`, [turn, thread, generation, id, limit + 1]);
+    const interactions = new Map(rows.filter(row => row.interaction_id).map(row => [row.interaction_id, {
+      interaction_id: row.interaction_id, thread_id: row.thread_id, turn_id: row.turn_id,
+      process_generation: row.process_generation, status: row.interaction_status, resolved_at: row.resolved_at,
+    }]));
+    const lookup = lifecycle.control_receipt_lookup(interactions);
+    const commands: Payload[] = [];
+    for (const row of rows.slice(0, limit)) {
+      const command = worker_command(row);
+      const { binding } = command.request;
+      if (!binding || (binding.generation != null && binding.generation !== generation)
+        || !lifecycle.can_read_worker_command(row, lookup)) continue;
+      const result = json_loads_dict(row.result_json), delivery = json_loads_dict(row.delivery_json);
+      const interaction = command.answer && interactions.get(command.args.interaction_id);
+      if (command.answer) {
+        if (!interaction || interaction.turn_id !== turn || interaction.thread_id !== thread || interaction.process_generation !== generation
+          || (result.answered && result.interaction?.interactionId !== interaction.interaction_id)) continue;
+      } else if ((result.operationId && result.operationId !== id) || (result.turnId && result.turnId !== turn)
+        || (result.threadId && result.threadId !== thread)) continue;
+      const evidence = command.answer ? ["answered"] : ["requestAccepted", "interrupted", "terminalConfirmed"];
+      commands.push({
+        operationId: id, commandId: row.command_id, commandType: row.command_type, status: command_status(row),
+        createdAt: row.created_at, completedAt: row.completed_at,
+        delivery: Object.fromEntries(["claimedAt", "dispatchingAt", "sentAt", "acknowledgedAt", "rejectedAt", "reason"]
+          .filter(key => typeof delivery[key] === "string").map(key => [key, delivery[key]])),
+        ...(interaction ? { interactionId: interaction.interaction_id, interactionStatus: interaction.status,
+          resolvedAt: interaction.resolved_at } : {}),
+        result: Object.fromEntries(evidence.filter(key => typeof result[key] === "boolean").map(key => [key, result[key]])),
+      });
+    }
+    return {
+      commands, truncated: rows.length > limit || steers.length > limit,
+      steers: steers.slice(0, limit).map(row => {
+        const { operationId, status, createdAt, startedAt, steerState } = operation_row_to_tool(row);
+        return { operationId, status: !steerState.accepted && status === "completed" ? "unknown_after_app_server_exit" : status,
+          createdAt, claimedAt: row.scheduled_at, startedAt, steerState };
+      }),
+    };
+  }
 }
 
 export function worker_row_to_tool(row: Payload): Payload {
@@ -179,10 +247,14 @@ export function worker_row_to_tool(row: Payload): Payload {
   };
 }
 
-function worker_command_row_to_tool(row: Payload, { include_result = true, max_result_chars = 12000 } = {}): Payload {
+function command_status(row: Payload): string {
   const legacyTimeout = row.status === "running" && !row.delivery_json &&
     (json_loads_dict(row.result_json).commandTimedOut === true || String(row.last_error || "").toLowerCase().includes("timed out"));
-  const status = legacyTimeout ? "timed_out" : row.status;
+  return legacyTimeout ? "timed_out" : row.status;
+}
+
+function worker_command_row_to_tool(row: Payload, { include_result = true, max_result_chars = 12000 } = {}): Payload {
+  const status = command_status(row);
   return {
     commandId: row.command_id, commandType: row.command_type, status, commandTimedOut: status === "timed_out",
     request: compact_worker_payload(json_loads_dict(row.request_json)),

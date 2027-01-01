@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import type { AgentRunnerControlPlaneProjection, AgentRunnerSession } from "../delegation/artifact-contracts.js";
+import type { AgentRunnerControlPlaneProjection, AgentRunnerSession, AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationInteractionStore } from "../delegation/interaction-store.js";
 import { DelegationRunStore } from "../delegation/run-store.js";
@@ -21,7 +21,7 @@ import {
 } from "./pending-interaction-observation.js";
 import { normalizePendingInteractionProjection } from "./question-artifact-projection.js";
 import type { ConsumerSession } from "./delegation-session.js";
-import type { SubmittedDelegationRun } from "./delegation-consumer-types.js";
+import type { EligibleDelegationRun, SubmittedDelegationRun } from "./delegation-consumer-types.js";
 import { buildObservedLifecycleStatus, lifecycleEventIndex } from "./delegation-observation.js";
 
 export function answerDeliveryInvalid(reason: string): RepoReaderError {
@@ -179,7 +179,7 @@ async function projectInteraction(
   requestedTurnIndex = 1
 ): Promise<SubmittedDelegationRun> {
   const stateStore = new ControlPlaneStateStore(observed.root);
-  const interactionStore = new DelegationInteractionStore(observed.root);
+  const interactionStore = new DelegationInteractionStore(observed.root, consumer.now);
   const state = await stateStore.read(observed.repoId, observed.runId);
   if (state === undefined || state.operation_id === null) {
     throw pendingInteractionProjectionInvalid("binding_missing");
@@ -200,7 +200,7 @@ async function projectInteraction(
 
   const localTurnIndex = sameBinding ? previous!.turn_index : requestedTurnIndex;
 
-  const createdAt = sameBinding ? previous!.created_at : new Date().toISOString();
+  const createdAt = sameBinding ? previous!.created_at : consumer.now().toISOString();
   const normalized = normalizePendingInteractionProjection({
     repo_id: observed.repoId,
     run_id: observed.runId,
@@ -257,7 +257,7 @@ async function projectInteraction(
   if (observed.status.status !== "awaiting_input") {
     await consumer.refreshOwnedLease(observed);
     const status = await store.writeStatus(
-      buildObservedLifecycleStatus(observed.status, "awaiting_input", new Date().toISOString())
+      buildObservedLifecycleStatus(observed.status, "awaiting_input", consumer.now().toISOString())
     );
     mapped = { ...observed, status };
   }
@@ -343,6 +343,30 @@ export async function projectNextPendingInteraction(
   return projectInteraction(consumer, observed, supported[0]!, previousTurnIndex + 1);
 }
 
+/** Complete a pause interrupted after publishing the session but before
+ * clearing the attempt or advancing the lifecycle. Never reapply it to a
+ * later running revision (even if the clock stayed at the same instant). */
+export async function recoverProjectedPause(
+  consumer: ConsumerSession,
+  selected: EligibleDelegationRun,
+  status: AgentRunnerStatus,
+  projection: AgentRunnerControlPlaneProjection
+): Promise<AgentRunnerStatus> {
+  if (status.status !== "running" && status.status !== "claimed") return status;
+  const session = await new DelegationInteractionStore(selected.root).readSession(selected.repoId, selected.runId);
+  if (!session || session.turn_index !== projection.turn_index || session.runtime_checkpoint_revision !== status.revision) {
+    return status;
+  }
+  assertProjectionSessionCompatibility(session, projection);
+  await consumer.refreshOwnedLease(selected);
+  await reanchorAttemptRuntime(consumer.attemptsFor(selected.root), selected.repoId, selected.runId, {
+    now: new Date(session.updated_at), absorbed: true
+  });
+  return new DelegationRunStore(selected.root).writeStatus(
+    buildObservedLifecycleStatus(status, "awaiting_input", session.updated_at)
+  );
+}
+
 async function ensureProjectionSession(
   consumer: ConsumerSession,
   observed: SubmittedDelegationRun,
@@ -353,7 +377,8 @@ async function ensureProjectionSession(
   if (existing?.turn_index === projection.turn_index) return;
 
   const warnings: string[] = [];
-  const runtime = await consumer.runtimeReaderFor(observed.root).read(
+  const checkpoint = consumer.now();
+  const runtime = await consumer.runtimeReaderFor(observed.root, () => checkpoint).read(
     observed.run,
     observed.status,
     warnings
@@ -365,6 +390,7 @@ async function ensureProjectionSession(
     provider: "codex_app_server" as const,
     thread_id: projection.thread_id,
     turn_index: projection.turn_index,
+    runtime_checkpoint_revision: observed.status.revision,
     // The durable checkpoint never records more than the effective budget:
     // a conservative offline charge keeps the run exhausted, not over-booked.
     active_runtime_ms: runtime.effective_max_runtime_ms === null
@@ -372,6 +398,7 @@ async function ensureProjectionSession(
       : Math.min(runtime.active_runtime_ms, runtime.effective_max_runtime_ms),
     last_consumed_reply_turn_index: existing?.last_consumed_reply_turn_index ?? null,
     created_at: existing?.created_at ?? projection.created_at,
+    updated_at: checkpoint.toISOString(),
     ...(maxRuntime === undefined ? {} : { max_runtime_ms: maxRuntime })
   };
   await consumer.refreshOwnedLease(observed);
@@ -380,7 +407,7 @@ async function ensureProjectionSession(
   // accumulator at the same boundary so the interval is never counted in both
   // places, and anchor it here so the parked interval stays uncharged.
   await reanchorAttemptRuntime(consumer.attemptsFor(observed.root), observed.repoId, observed.runId, {
-    now: consumer.now(),
+    now: checkpoint,
     absorbed: true
   });
 }

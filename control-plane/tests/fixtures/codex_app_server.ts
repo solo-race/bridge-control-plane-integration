@@ -9,6 +9,7 @@ assert.deepEqual(process.argv.slice(2), ["app-server"]);
 let initialized = false;
 let questionId = "";
 let answers = 0;
+let lastAnswer: Payload | null = null;
 const errors: Payload[] = [];
 let turnId = "";
 let lateReceipt: (() => void) | undefined;
@@ -68,7 +69,26 @@ for await (const line of createInterface({ input: process.stdin })) {
       process.stderr.write("diagnostic".repeat(20_000));
       reply({ text: "Σ".repeat(150_000) }); break;
     }
-    case "thread/start": reply({ thread: { id: "thread" }, params }); break;
+    case "thread/start":
+    case "thread/resume":
+    case "thread/fork": {
+      assert(!("sandboxPolicy" in params));
+      if (params.model === "reject-permissions") {
+        emit({ id, error: { code: -32602, message: "Managed sandbox denies Full Access." } });
+        break;
+      }
+      if (params.model === "untyped-error" || params.model === "conflicting-error") {
+        emit({ id, error: { message: "CODEX_PERMISSION_DENIED",
+          ...(params.model === "conflicting-error" && { code: -32602 }) },
+          ...(params.model === "conflicting-error" && { result: { thread: { id: "thread" } } }) });
+        break;
+      }
+      const type = params.sandbox === "danger-full-access" ? "dangerFullAccess"
+        : params.sandbox === "read-only" ? "readOnly" : "workspaceWrite";
+      const thread = { id: method === "thread/fork" ? "branch" : params.threadId ?? "thread" };
+      reply({ method, params, thread, sandbox: { type }, approvalPolicy: params.approvalPolicy ?? "on-request" });
+      break;
+    }
     case "review/start": {
       if (params.target.instructions === "hold review receipt") {
         const receipt = { reviewThreadId: "detached", turn: { id: "review-turn", status: "completed",
@@ -98,7 +118,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "clear question":
       emit({ method: "serverRequest/resolved", params: { threadId: "thread", requestId: questionId, ...params } });
       reply(); break;
-    case "answer count": reply({ answers, errors }); break;
+    case "answer count": reply({ answers, errors, lastAnswer }); break;
     case "repeat question":
       emit({ id: params.id ?? questionId, method: "item/commandExecution/requestApproval",
         params: { threadId: params.threadId ?? "thread", turnId: params.turnId ?? turnId } });
@@ -163,12 +183,13 @@ for await (const line of createInterface({ input: process.stdin })) {
         // Adjacent frames can arrive together, before register_turn.
         finish("already done");
         reply({ turn, params });
-      } else if (prompt === "ask" || prompt === "approve" || prompt === "silent approval" || prompt === "approval before start") {
+      } else if (prompt.startsWith("approval:") || prompt === "ask" || prompt === "approve" || prompt === "silent approval" || prompt === "approval before start") {
         questionId = "q-" + id;
-        const question = {
-          id: questionId, method: prompt === "ask" ? "item/tool/requestUserInput" : "item/commandExecution/requestApproval",
-          params: { threadId: "thread", turnId, questions: [{ id: "q", isSecret: true, question: "Code?" }] },
+        const { method, params: details } = prompt.startsWith("approval:") ? JSON.parse(prompt.slice("approval:".length)) : {
+          method: prompt === "ask" ? "item/tool/requestUserInput" : "item/commandExecution/requestApproval",
+          params: { questions: [{ id: "q", isSecret: true, question: "Code?" }] },
         };
+        const question = { id: questionId, method, params: { threadId: "thread", turnId, ...details } };
         if (prompt === "approval before start") {
           emit(question);
           event("turn/started");
@@ -180,6 +201,12 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "turn/steer":
       if (params.input[0].text === "refuse steering") {
         emit({ id, error: { code: -32602, message: "Target turn is no longer steerable." } });
+      } else if (params.input[0].text === "null steer error") {
+        emit({ id, error: null });
+      } else if (params.input[0].text === "conflicting steer reply") {
+        emit({ id, result: { turnId: params.expectedTurnId }, error: { code: -32602, message: "refused" } });
+      } else if (params.input[0].text === "untyped steer error") {
+        emit({ id, error: { message: "refused" } });
       } else {
         reply({ turnId, params });
         finish(params.input[0].text);
@@ -218,25 +245,24 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply({ thread });
       break;
     }
-    case "custom": emit({ id: "unknown", method: "other", params: {} }); break;
+    case "custom": emit({ id: "unknown", method: "other", params: {} }); reply(); break;
     case "slow": setTimeout(() => reply({ params }), 60); break;
     case "thread/goal/clear": reply(true); break;
     case "model/list": reply([{ id: "fixture" }]); break;
-    case undefined:
+    case undefined: {
       if (error) {
         assert.equal(result, undefined);
         errors.push({ id, ...error });
         break;
       }
-      if (id === "unknown") { assert.deepEqual(result, {}); emit({ id: 2, result: {} }); }
-      else {
-        assert.equal(id, questionId);
-        answers++;
-        if (prompt === "silent approval") break;
-        const answer = result.answers?.q.answers[0];
-        finish(answer === "hidden-value" ? "verified" : result.decision || "no match");
-      }
+      assert.equal(id, questionId);
+      answers++;
+      lastAnswer = result;
+      if (prompt === "silent approval") break;
+      const answer = result.answers?.q.answers[0];
+      finish(answer === "hidden-value" ? "verified" : result.decision || "no match");
       break;
+    }
     default: reply({ method, params });
   }
 }

@@ -3,9 +3,9 @@ import { extname, isAbsolute, join } from "node:path";
 import {
   canonical_json, isObject, optional_string, sha256, truncate_text, type Payload,
 } from "./common.js";
-import { canonical_existing_path, is_allowed_path, path_key, type ServerConfig } from "./config.js";
+import { APPROVAL_POLICIES, SANDBOX_MODES, canonical_existing_path, is_allowed_path, path_key, type ServerConfig } from "./config.js";
 import { redact_text } from "./diagnostics.js";
-import { invalid_argument } from "./errors.js";
+import { invalid_argument, permission_denied, type CodexMcpError } from "./errors.js";
 import { prompt_hash } from "./prompt_dedup.js";
 
 export const UI_RELOAD_NOTE = "Desktop UI may not visually update until restart/reload for UI-started chats.";
@@ -249,29 +249,6 @@ export function redacted_preview(value: string, limit = 120): string {
   return chars.length > limit ? chars.slice(0, limit).join("") + "..." : text;
 }
 
-const approvals = new Set(["never", "on-request", "on-failure", "untrusted"]);
-
-export function approval_policy_for_send(value: unknown, thread_row: Payload | null | undefined, default_policy: string): string {
-  const selected = String(value || default_policy || "on-request");
-  if (value === "respect_existing") {
-    if (approvals.has(thread_row?.approval_mode)) return thread_row!.approval_mode;
-    return approvals.has(default_policy) ? default_policy : "on-request";
-  }
-  if (selected === "never_auto_approve") return "never";
-  return approvals.has(selected) ? selected : "on-request";
-}
-
-export function approval_policy_for_start(value: unknown, default_policy: string): string {
-  const selected = String(value || default_policy || "on-request");
-  return approvals.has(selected) ? selected : "on-request";
-}
-
-export function sandbox_policy_for_send(value: unknown, thread_row: Payload | null | undefined, default_policy: Payload): Payload {
-  const existing = thread_row?.sandbox_policy;
-  if (value === "respect_existing" && isObject(existing) && typeof existing.type === "string" && existing.type) return existing;
-  return sandbox_policy(value) || default_policy;
-}
-
 export function sandbox_policy(value: unknown): Payload | null {
   if (value == null || value === "") return null;
   switch (value) {
@@ -282,84 +259,113 @@ export function sandbox_policy(value: unknown): Payload | null {
   }
 }
 
-export function sandbox_value_from_policy(policy: Payload): string {
+export function sandbox_value_from_policy(policy: Payload): string | null {
   switch (policy?.type) {
+    case "readOnly": return "read-only";
     case "workspaceWrite": return "workspace-write";
     case "dangerFullAccess": return "danger-full-access";
-    default: return "read-only";
+    default: return null;
   }
 }
 
-const PLAN_MODE_SANDBOX_RANK = new Map([
-  ["read-only", 0], ["respect_existing", 0], ["workspace-write", 1], ["danger-full-access", 2],
-]);
-
-function plan_mode_sandbox_floor(default_sandbox_policy: Payload): string {
-  const configured = sandbox_value_from_policy(default_sandbox_policy);
-  return configured === "danger-full-access" ? configured : "workspace-write";
+export function authorize_permissions(config: ServerConfig, sandbox: string | null, approval: string | null): void {
+  for (const [field, value, allowed, valid] of [
+    ["sandbox", sandbox, config.allowed_sandboxes, SANDBOX_MODES],
+    ["approval_policy", approval, config.allowed_approval_policies, APPROVAL_POLICIES],
+  ] as const) {
+    if (value == null) continue; // Native setting: check the thread receipt before sending any input.
+    if (!valid.includes(value)) throw invalid_argument("Unsupported " + field + " value.");
+    if (allowed && !allowed.includes(value)) {
+      throw permission_denied("Local policy denies " + field + "=" + value + ".", { field, value, allowed });
+    }
+  }
 }
 
-function raise_plan_mode_sandbox_to_floor(requested_sandbox: string, floor: string): [string, boolean, string | null] {
-  if ((PLAN_MODE_SANDBOX_RANK.get(requested_sandbox) ?? 0) >= (PLAN_MODE_SANDBOX_RANK.get(floor) ?? 1)) {
-    return [requested_sandbox, false, null];
+// An open-ended config can override permissions indirectly (e.g. by profile).
+export function validate_fork_config(config: unknown): void {
+  if (config == null) return;
+  if (!isObject(config) || Object.keys(config).some(key =>
+    !["model_reasoning_effort", "model_reasoning_summary"].includes(key) || typeof config[key] !== "string")) {
+    throw invalid_argument("fork_config accepts only model_reasoning_effort and model_reasoning_summary.");
   }
-  return [floor, true, floor === "workspace-write"
-    ? "plan_mode_requires_workspace_write" : "plan_mode_uses_configured_sandbox_floor"];
 }
 
-export function plan_mode_runtime_policy(args: Payload, { config }: { config: ServerConfig }): Payload {
-  if (config.inherit_permissions) {
-    return {
-      mode: "plan", source: "codex", requestedSandbox: null, requestedApprovalPolicy: null,
-      effectiveSandbox: null, effectiveApprovalPolicy: null, runtimePolicyAdjusted: false,
-      adjustmentReason: null, sandboxFloor: null, sandboxPolicyAdjusted: false, approvalPolicyAdjusted: false,
-    };
-  }
-  const sandboxFloor = plan_mode_sandbox_floor(config.default_sandbox_policy);
-  const requestedSandbox = optional_string(args.sandbox) || sandbox_value_from_policy(config.default_sandbox_policy);
-  const requestedApprovalPolicy = optional_string(args.approval_policy) || config.default_approval_policy;
-  const [effectiveSandbox, sandboxPolicyAdjusted, reason] = raise_plan_mode_sandbox_to_floor(requestedSandbox, sandboxFloor);
-  const approval = approval_policy_for_start(requestedApprovalPolicy, config.default_approval_policy);
-  const approvalPolicyAdjusted = config.default_approval_policy === "never" && approval !== "never";
-  const adjustmentReason = approvalPolicyAdjusted
-    ? (sandboxPolicyAdjusted ? "plan_mode_uses_configured_runtime_policy" : "plan_mode_uses_configured_approval_policy")
-    : reason;
+// Resolve each field separately. A null effective value means no wire override,
+// not a prediction about the user's Codex profile or the resumed session.
+export function runtime_policy(args: Payload, config: ServerConfig, for_locks = false): Payload {
+  const saved = args._runtime_policy;
+  const requestedSandbox = saved ? saved.requestedSandbox ?? null : args.sandbox ?? null;
+  const requestedApprovalPolicy = saved ? saved.requestedApprovalPolicy ?? null : args.approval_policy ?? null;
+  const plan = args.collaboration_mode === "plan";
+  const configured = !config.inherit_permissions;
+  const fallback = configured ? sandbox_value_from_policy(config.default_sandbox_policy) : null;
+  // The Windows Plan Mode floor is a configured default only, never a grant
+  // to raise a caller's explicit read-only request.
+  const plan_default = plan && configured ? (fallback === "danger-full-access" ? fallback : "workspace-write") : null;
+  const effectiveSandbox = requestedSandbox === "respect_existing" ? null : requestedSandbox ?? plan_default ?? fallback;
+  const effectiveApprovalPolicy = requestedApprovalPolicy === "respect_existing" ? null
+    : requestedApprovalPolicy === "never_auto_approve" ? "never"
+    : requestedApprovalPolicy ?? (configured ? config.default_approval_policy : null);
+  if (!for_locks) authorize_permissions(config, effectiveSandbox, effectiveApprovalPolicy);
+  const adjusted = requestedSandbox === null && effectiveSandbox !== fallback;
   return {
-    mode: "plan", requestedSandbox, effectiveSandbox, requestedApprovalPolicy,
-    effectiveApprovalPolicy: approvalPolicyAdjusted ? "never" : approval,
-    runtimePolicyAdjusted: sandboxPolicyAdjusted || approvalPolicyAdjusted, adjustmentReason,
-    sandboxFloor, sandboxPolicyAdjusted, approvalPolicyAdjusted,
+    mode: plan ? "plan" : "default", source: configured ? "configured" : "codex",
+    requestedSandbox, requestedApprovalPolicy, effectiveSandbox, effectiveApprovalPolicy,
+    appliedSandbox: null, appliedApprovalPolicy: null, appliedSource: null,
+    runtimePolicyAdjusted: adjusted,
   };
 }
 
-// Both submission and lock admission resolve missing permissions against
-// their own configuration; an inherited submission may have neither field.
-export function apply_operation_policy(args: Payload, config: ServerConfig): void {
-  if (args.runner === "pi_rpc") return;
-  if (!config.inherit_permissions) {
-    if (args.approval_policy == null || args.approval_policy === "") args.approval_policy = config.default_approval_policy;
-    if (args.sandbox == null || args.sandbox === "") args.sandbox = sandbox_value_from_policy(config.default_sandbox_policy);
+// Thread RPCs report the resolved policy; turn/start reports only the turn.
+// Never infer a grant from the params, or persist arbitrary session settings.
+export function record_applied_policy(
+  policy: Payload, config: ServerConfig, reply: Payload, method: "thread/start" | "thread/resume" | "thread/fork",
+): CodexMcpError | null {
+  policy.appliedSource = method;
+  policy.appliedSandbox = sandbox_value_from_policy(reply.sandbox);
+  policy.appliedApprovalPolicy = APPROVAL_POLICIES.includes(reply.approvalPolicy) ? reply.approvalPolicy : null;
+  for (const [field, expected, applied, allowed] of [
+    ["sandbox", policy.effectiveSandbox, policy.appliedSandbox, config.allowed_sandboxes],
+    ["approval_policy", policy.effectiveApprovalPolicy, policy.appliedApprovalPolicy, config.allowed_approval_policies],
+  ] as const) {
+    if ((expected != null && expected !== applied) || (allowed && !allowed.includes(applied))) {
+      return permission_denied("App Server " + method + " reported " + field + "=" + (applied ?? "unknown")
+        + "; expected " + (expected ?? "a locally allowed value") + ". No model input was sent.", { field, runtimePolicy: policy });
+    }
   }
-  apply_plan_mode_runtime_policy(args, { config });
+  return null;
 }
 
-export function apply_plan_mode_runtime_policy(args: Payload, { config }: { config: ServerConfig }): Payload | null {
-  if (optional_string(args.collaboration_mode) !== "plan") return null;
-  const state = plan_mode_runtime_policy(args, { config });
-  if (!config.inherit_permissions) {
-    args.sandbox = state.effectiveSandbox;
-    args.approval_policy = state.effectiveApprovalPolicy;
+export function apply_operation_policy(args: Payload, config: ServerConfig, for_locks = false): void {
+  if (args.runner === "pi_rpc") return;
+  if (args.operation_type === "steer_turn") {
+    if (args.sandbox != null || args.approval_policy != null) throw invalid_argument("steer_turn cannot change permissions.");
+    return;
   }
-  args._runtime_policy = state;
-  return state;
+  const policy = runtime_policy(args, config, for_locks);
+  if (policy.effectiveSandbox != null) args.sandbox = policy.effectiveSandbox;
+  if (policy.effectiveApprovalPolicy != null) args.approval_policy = policy.effectiveApprovalPolicy;
+  args._runtime_policy = policy;
+}
+
+export function require_same_permissions(request: Payload, args: Payload): void {
+  const policy = request._runtime_policy;
+  const changed = (key: string, requested: string) => policy
+    ? (policy[requested] ?? null) !== (args[key] ?? null)
+    : args[key] != null && request[key] !== args[key]; // Legacy rows cannot distinguish omitted defaults.
+  if (changed("sandbox", "requestedSandbox") || changed("approval_policy", "requestedApprovalPolicy")) {
+    throw invalid_argument("This client request ID already belongs to a different permission request.");
+  }
 }
 
 export function runtime_policy_public_fields(state: unknown): Payload {
   if (!isObject(state)) return {};
+  // Historical Plan receipts predate applied* and retain their original shape.
   return {
     runtimePolicy: { ...state }, runtimePolicyAdjusted: !!state.runtimePolicyAdjusted,
     requestedSandbox: state.requestedSandbox ?? null, effectiveSandbox: state.effectiveSandbox ?? null,
     requestedApprovalPolicy: state.requestedApprovalPolicy ?? null, effectiveApprovalPolicy: state.effectiveApprovalPolicy ?? null,
+    appliedSandbox: state.appliedSandbox ?? null, appliedApprovalPolicy: state.appliedApprovalPolicy ?? null,
   };
 }
 

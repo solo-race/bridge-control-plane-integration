@@ -61,8 +61,11 @@ it("submits on a client and dispatches exactly once under competing workers and 
   await join();
   const row = storage.get_operation(operation_id)!;
   expect(row).toMatchObject({ status: "running", thread_id: "thread", attempt_count: 1, lease_owner: null });
-  expect(JSON.parse(row.result_json)).toMatchObject({ effectiveSandboxPolicy: null, effectiveApprovalPolicy: null });
-  expect((await client.call("codex_get_operation_status", { operation_id })).turnId).toBe(row.turn_id);
+  expect(JSON.parse(row.result_json)).toMatchObject({ effectiveSandboxPolicy: { type: "readOnly" }, effectiveApprovalPolicy: "never" });
+  expect(await client.call("codex_get_operation_status", { operation_id })).toMatchObject({
+    turnId: row.turn_id, runtimePolicy: { requestedSandbox: "read-only", requestedApprovalPolicy: "never",
+      appliedSandbox: "read-only", appliedApprovalPolicy: "never", appliedSource: "thread/start" },
+  });
   expect(client.app_server).toBeNull();
   expect(peer.service.app_server).toBeNull();
 });
@@ -115,7 +118,7 @@ it("reports executable runners, and only schedules operations those runners can 
 });
 
 it("separates query-side configuration mismatch from incompatible worker admission", async () => {
-  const { worker, client, makeWorker, storage, project_id } = setup();
+  const { worker, client, makeWorker, storage, project_id } = setup({ inherit_permissions: false });
   const other = makeWorker({ default_approval_policy: "never" });
   const beat = { status: "running", role: "worker", last_error: null };
   other.heartbeat(beat);
@@ -322,7 +325,7 @@ it.skipIf(process.platform === "win32")("observes app-server SIGKILL despite hea
 });
 
 it("counts scheduled slots before RPC acceptance and permits steering the one active turn at capacity", async () => {
-  const { worker, storage, submit, join, client } = setup({ max_active_turns_global: 1 });
+  const { worker, storage, submit, join, client, makeWorker } = setup({ max_active_turns_global: 1 });
   const first = submit("original");
   worker.schedule_startable_operations();
   worker.heartbeat({ status: "running", role: "worker", last_error: null });
@@ -339,12 +342,30 @@ it("counts scheduled slots before RPC acceptance and permits steering the one ac
   const steered = client.operations.codex_submit_task({
     operation_type: "steer_turn", thread_id: target.thread_id, expected_turn_id: target.turn_id, message: "follow up",
   });
+  const controls = async (operation_id: string, steer_operation_id?: string) =>
+    (await client.call("codex_get_operation_status", { operation_id, include_controls: true, steer_operation_id })).controls;
+  expect(await controls(first)).toMatchObject({ commands: [], steers: [{
+    operationId: steered.operationId, status: "queued", claimedAt: null, steerState: { accepted: false, dispatchingAt: null },
+  }] });
+  expect(await controls(other, steered.operationId)).toEqual({ commands: [], steers: [], truncated: false });
+  const peer = makeWorker();
+  peer.schedule_startable_operations();
+  expect(peer.service.operation_tasks.has(steered.operationId)).toBe(false);
+  expect(storage.get_operation(steered.operationId)).toMatchObject({ status: "queued", lease_owner: null });
   worker.schedule_startable_operations();
   const claim = JSON.parse(storage.get_operation_scheduling(steered.operationId)?.slot_claim_json);
   expect(claim).toMatchObject({ claimed: false, controlOperation: true, operationType: "steer_turn", lockKeys: [] });
   expect(worker.active_operations()).toHaveLength(1);
   await join();
   expect(storage.get_operation(steered.operationId)).toMatchObject({ turn_id: target.turn_id, attempt_count: 1 });
+  const receipt = await controls(first, steered.operationId);
+  expect(receipt).toMatchObject({ commands: [], steers: [{
+    operationId: steered.operationId, status: "running", claimedAt: expect.any(String), startedAt: expect.any(String),
+    steerState: { accepted: true, dispatchingAt: expect.any(String), sentAt: expect.any(String), acknowledgedAt: expect.any(String) },
+  }] });
+  expect(JSON.stringify(receipt)).not.toContain("follow up");
+  storage.update_operation(steered.operationId, { app_server_generation: target.app_server_generation + 1 });
+  expect((await controls(first)).steers).toEqual([]);
   expect(storage.get_operation(other)?.attempt_count).toBe(0);
 });
 
@@ -365,7 +386,7 @@ it("enforces project, agent, thread and Pi slot limits but ignores stale running
 });
 
 it("serializes broad writes and overlapping resource keys and lets disjoint writes run", () => {
-  const { worker, add, storage } = setup();
+  const { worker, add, storage } = setup({ inherit_permissions: false });
   const write = { sandbox: "workspace-write" };
   const lock = (row: Payload) => {
     const decision = worker.can_start_operation(row);
@@ -460,7 +481,7 @@ it("retains the project lock when stored resource hints are malformed or unresol
 });
 
 it("counts scheduled writers once per project even if locks are lost and excludes the retrying operation", () => {
-  const { worker, add, storage, makeWorker } = setup();
+  const { worker, add, storage, makeWorker } = setup({ inherit_permissions: false });
   const write = { sandbox: "workspace-write" };
   const first = add("first", {}, write, ["one", "two"]);
   const second = add("second", {}, write, ["three"]);
@@ -520,7 +541,7 @@ it.each([
 });
 
 it("does not assume a read-only override was applied during cross-config recovery", () => {
-  const { worker, submit, storage, add, makeWorker } = setup();
+  const { worker, submit, storage, add, makeWorker } = setup({ inherit_permissions: false });
   const first = submit("recovered by an inheriting worker", { sandbox: "read-only", resource_keys: ["one"] });
   const peer = makeWorker({ inherit_permissions: true });
   const now = now_iso();
@@ -571,7 +592,7 @@ it("compares write-lock owners by exact project identity, including a missing pr
 });
 
 it("blocks Pi writes across all resource hints without matching unrelated colon-prefixed project IDs", () => {
-  const { worker, add, storage } = setup();
+  const { worker, add, storage } = setup({ inherit_permissions: false });
   const codex = add("first", { project_id: "repo:a" }, { sandbox: "workspace-write" }, ["file"]);
   const pi = add("pi", { project_id: "repo" }, { runner: "pi_rpc" }, ["other"]);
   const same = add("same", { project_id: "repo:a" }, { runner: "pi_rpc" }, ["other"]);
@@ -710,11 +731,24 @@ it("routes interrupts and answers by the owned app-server generation, including 
     interaction_id: interaction.interaction_id, decision: "decline",
   });
   expect(answer).toMatchObject({ status: "queued", commandId: expect.any(String) });
+  const controls = async (id: string) => (await client.call("codex_get_operation_status", { operation_id: id, include_controls: true })).controls;
+  expect(await controls(operation_id)).toMatchObject({ commands: [{
+    commandId: answer.commandId, status: "queued", interactionId: interaction.interaction_id,
+    interactionStatus: "pending", result: {}, delivery: {},
+  }] });
   await peer.process_worker_commands();
   expect(storage.get_worker_command(answer.commandId)?.status).toBe("queued");
   await worker.process_worker_commands();
   expect(storage.get_worker_command(answer.commandId)).toMatchObject({ status: "completed", worker_id: worker.worker_id });
   await vi.waitFor(() => expect(client.operations.codex_get_operation_status({ operation_id }).status).toBe("completed"));
+  const answered = await controls(operation_id);
+  expect(answered).toMatchObject({ commands: [{
+    operationId: operation_id, commandId: answer.commandId, status: "completed", interactionId: interaction.interaction_id,
+    interactionStatus: "answered", result: { answered: true }, resolvedAt: expect.any(String),
+    delivery: { claimedAt: expect.any(String), dispatchingAt: expect.any(String), sentAt: expect.any(String) },
+  }] });
+  expect(JSON.stringify(answered)).not.toMatch(/decline|prompt|raw_response|params|messages|riskSummary/i);
+  expect(answered.commands[0].delivery).not.toHaveProperty("acknowledgedAt");
   const second = submit("render");
   worker.schedule_startable_operations();
   await join();
@@ -730,6 +764,13 @@ it("routes interrupts and answers by the owned app-server generation, including 
   expect(client.operations.codex_get_operation_status({ operation_id: second })).toMatchObject({
     status: "interrupted", reconciliationState: { trustedTerminal: true }, slotState: { claimed: false },
   });
+  const interrupted = await controls(second);
+  expect(interrupted.commands).toHaveLength(10);
+  expect(interrupted.commands.at(-1)).toMatchObject({
+    commandId: commands[0].commandId, status: "completed", result: { interrupted: true, terminalConfirmed: true },
+    delivery: { claimedAt: expect.any(String), sentAt: expect.any(String), acknowledgedAt: expect.any(String) },
+  });
+  expect(await controls(operation_id)).toEqual(answered);
   expect(storage.get("SELECT count(*) AS n FROM app_server_events WHERE method = 'turn/interrupt'")?.n).toBe(1);
 });
 
@@ -900,6 +941,12 @@ it("uses only the remaining deadline and retains late matching ACK evidence with
   expect(state(duplicate).delivery.dispatchingAt).toBeUndefined();
   await app.request("release/receipt", {}, 2);
   expect(state(original)).toMatchObject({ status: "timed_out", delivery: { acknowledgedAt: expect.any(String) } });
+  expect(await client.call("codex_get_operation_status", { operation_id, include_controls: true })).toMatchObject({
+    status: "running", reconciliationState: { trustedTerminal: false }, controls: { commands: [
+      { commandId: duplicate, status: "unknown", delivery: { reason: "already_requested" } },
+      { commandId: original, status: "timed_out", delivery: { acknowledgedAt: expect.any(String), reason: "deadline_elapsed" } },
+    ] },
+  });
   expect(state(original).delivery.rejectedAt).toBeUndefined();
   expect(state(duplicate).delivery.acknowledgedAt).toBeUndefined();
   expect(storage.list_app_server_events().filter(row => row.method === "turn/interrupt")).toHaveLength(1);
@@ -945,6 +992,11 @@ it("persists a matching command ACK after a real writer unlocks without replayin
   }
   expect(state()).toMatchObject({ status: "completed", result: { terminalConfirmed: false, requestAccepted: true },
     delivery: { sentAt: expect.any(String), acknowledgedAt: expect.any(String) } });
+  expect(await client.call("codex_get_operation_status", { operation_id, include_controls: true })).toMatchObject({
+    status: "running", reconciliationState: { trustedTerminal: false }, controls: { commands: [
+      { commandId, status: "completed", result: { requestAccepted: true, interrupted: false, terminalConfirmed: false } },
+    ] },
+  });
   expect(state().delivery.rejectedAt).toBeUndefined();
   expect(storage.list_app_server_events().filter(row => row.method === "turn/interrupt")).toHaveLength(1);
 });

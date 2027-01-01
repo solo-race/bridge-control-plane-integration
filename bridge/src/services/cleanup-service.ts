@@ -102,10 +102,11 @@ export class CleanupService {
 
   private async assertDirectorySafe(repoPath: string, absolutePath: string): Promise<void> {
     const entries = await readdir(absolutePath, { withFileTypes: true });
+    // Reject the checkout itself before visiting any of its children.
+    if (entries.some(entry => entry.name.toLowerCase() === ".git")) {
+      throw new RepoReaderError("CLEANUP_UNSAFE_PATH", `Cleanup would remove a nested repository: ${repoPath}`);
+    }
     for (const entry of entries) {
-      if (entry.name.toLowerCase() === ".git") {
-        throw new RepoReaderError("CLEANUP_UNSAFE_PATH", `Cleanup would remove a nested repository: ${repoPath}`);
-      }
       const childRepoPath = `${repoPath}/${entry.name}`;
       this.assertNotSensitive(childRepoPath);
       const childAbsolutePath = join(absolutePath, entry.name);

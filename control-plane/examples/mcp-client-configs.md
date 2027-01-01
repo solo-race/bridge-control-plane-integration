@@ -133,8 +133,8 @@ node "C:\tools\codex-workspace\control-plane\dist\worker.js"
 
 ## Native permission inheritance
 
-To let Codex resolve permissions for each repository, add the following entry
-to the server's `env` map:
+By default Codex resolves omitted permissions for each repository. To force
+inheritance even when MCP defaults are set, add this to the server's `env` map:
 
 ```json
 {
@@ -145,7 +145,8 @@ to the server's `env` map:
 In central worker mode, also set
 `$env:CODEX_MCP_PERMISSION_MODE = "inherit"` before starting the worker.
 Keep the existing `CODEX_ALLOWED_ROOTS` allowlist. Configure permission profiles
-in Codex, not in the MCP client.
+in Codex, not in the MCP client. Explicit request fields still apply subject
+to local policy. See the [write policy](../docs/API_CONTRACT.md#write-policy).
 
 ## Admin helper
 

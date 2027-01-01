@@ -103,6 +103,8 @@ test("init uses the selected Node server and hooks share state with doctor", () 
 test("installed fallback is independent of cwd and propagates only selected runtime variables", () => {
   bridge();
   vi.stubEnv("CODEX_MCP_DEFAULT_SANDBOX", "workspace-write");
+  vi.stubEnv("CODEX_MCP_ALLOWED_SANDBOXES", "workspace-write");
+  vi.stubEnv("CODEX_MCP_ALLOWED_APPROVAL_POLICIES", "on-request");
   vi.stubEnv("OTHER_SETTING", "unrelated");
   const node = invoke(["print-config"]).mcpClientConfig.mcpServers["codex-control-plane-mcp"];
   expect(node.command).toBe(process.execPath);
@@ -112,6 +114,8 @@ test("installed fallback is independent of cwd and propagates only selected runt
   const entry = invoke(["print-config"]).mcpClientConfig.mcpServers["codex-control-plane-mcp"];
   expect(entry.command).toBe(join(bin, "codex-control-plane-mcp" + (process.platform === "win32" ? ".exe" : "")));
   expect(entry.env.CODEX_MCP_DEFAULT_SANDBOX).toBe("workspace-write");
+  expect(entry.env.CODEX_MCP_ALLOWED_SANDBOXES).toBe("workspace-write");
+  expect(entry.env.CODEX_MCP_ALLOWED_APPROVAL_POLICIES).toBe("on-request");
   expect(entry.env).not.toHaveProperty("OTHER_SETTING");
 });
 

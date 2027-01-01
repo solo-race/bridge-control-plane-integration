@@ -16,6 +16,7 @@ function errorFactory(code: string, retryable = false) {
 }
 
 export const invalid_argument = errorFactory("INVALID_ARGUMENT");
+export const permission_denied = errorFactory("CODEX_PERMISSION_DENIED");
 export const app_server_unavailable = errorFactory("CODEX_APP_SERVER_UNAVAILABLE", true);
 export const app_server_busy = errorFactory("CODEX_BUSY", true);
 export const send_failed = errorFactory("CODEX_SEND_FAILED");

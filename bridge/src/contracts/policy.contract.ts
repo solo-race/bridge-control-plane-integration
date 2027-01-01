@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { RepoInputSchema } from "./repo.contract.js";
+import { GIT_PUSH_MODES } from "../policies/operations-defaults.js";
 
 const PolicyDecisionSchema = z.object({
   allowed: z.boolean().describe("Whether the requested policy check allows this path or operation."),
@@ -26,9 +27,11 @@ export const PolicyExplainResultSchema = z.object({
   validation: PolicyDecisionSchema.describe("Validation policy decision for this repository."),
   operations: z.object({
     enabled: z.boolean().describe("Whether local repository operations are enabled."),
+    git_branch_enabled: z.boolean().describe("Can create a new local branch at HEAD in this checkout. Never permits creating worktrees."),
     git_stage_enabled: z.boolean().describe("Whether local git stage and unstage operations are enabled."),
     git_commit_enabled: z.boolean().describe("Whether local git commit operations are enabled."),
-    git_remote_available: z.boolean().describe("Ship mode permits explicit fetch, pull and push. Git/gh handles remote authorization."),
+    git_remote_available: z.boolean().describe("Ship mode permits explicit fetch and pull. Git/gh handles remote authorization."),
+    git_push_mode: z.enum(GIT_PUSH_MODES).describe("Effective local push grant. Force also requires an explicit request and a matching lease."),
     validation_enabled: z.boolean().describe("Whether allowlisted local validation profiles are enabled."),
     cleanup_enabled: z.boolean().describe("Whether local cleanup operations are enabled."),
     max_paths_per_operation: z.number().int().positive().describe("Maximum explicit paths accepted by one local operation.")
