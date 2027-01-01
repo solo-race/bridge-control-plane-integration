@@ -1,4 +1,5 @@
-import { spawn } from "node:child_process";
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7,7 +8,6 @@ import process from "node:process";
 import { URL } from "node:url";
 
 const PROTOCOL_VERSION = "2025-06-18";
-const STDIO_PROFILE_TOOL_COUNT = 31;
 const RESPONSE_TIMEOUT_MS = 10_000;
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
@@ -79,9 +79,11 @@ try {
   client.send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
   const toolsList = await client.awaitMessage((message) => message.id === 2, "tools/list response");
   const toolNames = (toolsList.result?.tools ?? []).map((tool) => tool.name);
-  if (toolsList.error || toolNames.length !== STDIO_PROFILE_TOOL_COUNT) {
-    fail(`Built stdio MCP tools/list returned ${toolNames.length} tools: ${toolNames.join(", ")}`);
-  }
+  if (toolsList.error) fail(`Built stdio MCP tools/list failed: ${JSON.stringify(toolsList.error)}`);
+  const catalog = JSON.parse(execFileSync(process.execPath, ["dist/cli/local-tool.js", "catalog"], {
+    encoding: "utf8", timeout: RESPONSE_TIMEOUT_MS
+  }));
+  assert.deepEqual(toolNames, catalog.tools.filter(tool => tool.tier === "default").map(tool => tool.name));
   if (!toolNames.includes("repo_list_roots")) {
     fail("Built stdio MCP tools/list is missing repo_list_roots.");
   }
