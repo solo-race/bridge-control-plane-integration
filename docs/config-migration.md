@@ -28,7 +28,10 @@ at a new empty database.
    changing paths mid-operation can break steering even when SQLite is unchanged.
 
 3. Confirm shutdown explicitly. Conversion checks pending Bridge runs, live
-   supervisors, saved routing conflicts and busy Plane state. It cannot rule
+   supervisors, saved routing conflicts, active Plane operations, pending
+   interactions and queued/running Worker commands. Only dispatchable runs
+   need draining; historical manifests are read-only. The final check is a
+   snapshot, not a service lock. It cannot rule
    out a concurrent restart or missing service overrides in your shell. Allow
    stale heartbeats to expire if necessary.
 
@@ -38,8 +41,15 @@ at a new empty database.
    gpt-repo runner list --config /private/config.local.toml
    ```
 
+   If the database is missing, conversion fails. Recheck the service account,
+   home and state overrides. Only for an installation that **never initialized**
+   Plane storage, add `--allow-missing-db` to the write command. This does not
+   bypass any checks on an existing database.
+
    The CLI publishes a sibling TOML file without replacing JSON, restarting
-   services, copying databases or deleting history. An equivalent target is a
+   services, copying databases or deleting history. Publication requires a
+   filesystem supporting hard links so readers cannot see partial contents
+   and another file cannot be overwritten. An equivalent target is a
    no-op. On conflict compare both files and move the conflicting target aside
    manually only after review. Keep the generated `delegation_runner.state_id`:
    it pins the original default SQLite directory digest, not a new grant.

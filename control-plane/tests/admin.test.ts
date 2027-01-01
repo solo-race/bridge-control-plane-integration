@@ -1,4 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { initialize_schema } from "../src/storage_schema.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -43,19 +45,19 @@ afterEach(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
-function invoke(args: string[], expected = 0): Payload {
+async function invoke(args: string[], expected = 0): Promise<Payload> {
   const log = vi.spyOn(console, "log").mockImplementation(() => {});
-  const code = main(args);
+  const code = await main(args);
   const output = String(log.mock.calls.at(-1)?.[0]);
   log.mockRestore();
   expect(code, output).toBe(expected);
   return JSON.parse(output);
 }
 
-test("Bridge configuration never freezes grants or inherits ambient project overrides", () => {
+test("Bridge configuration never freezes grants or inherits ambient project overrides", async () => {
   const worker = ServerConfig.load();
-  const printed = invoke(["print-config"]).mcpClientConfig;
-  const initialized = invoke(["init", "--skip-hooks", "--skip-smoke"]);
+  const printed = (await invoke(["print-config"])).mcpClientConfig;
+  const initialized = await invoke(["init", "--skip-hooks", "--skip-smoke"]);
   expect(initialized).toMatchObject({ mcpClientConfig: printed, stateDb: worker.state_db_path });
   const entry = printed.mcpServers["codex-control-plane-mcp"];
   expect(entry.command).toBe(command);
@@ -71,10 +73,10 @@ test("Bridge configuration never freezes grants or inherits ambient project over
   expect(config_fingerprint(client)).toBe(config_fingerprint(worker));
   rmSync(path);
   expect(() => ServerConfig.load()).toThrow(/ENOENT/);
-  expect(invoke(["print-config"], 1)).toMatchObject({ ok: false });
+  expect(await invoke(["print-config"], 1)).toMatchObject({ ok: false });
 });
 
-test("init uses the selected Node server and hooks share state with doctor", () => {
+test("init uses the selected Node server and hooks share state with doctor", async () => {
   const state = join(home, "explicit.sqlite");
   const executable = command + ".mjs";
   vi.stubEnv("CODEX_MCP_STATE_DB", state);
@@ -87,31 +89,31 @@ test("init uses the selected Node server and hooks share state with doctor", () 
         env.CODEX_MCP_STATE_DB !== ${JSON.stringify(state)}) process.exit(1);
     console.log(JSON.stringify({ result: { serverInfo: { name: "codex-control-plane-mcp" } } }));
   `);
-  const initialized = invoke(["init"]);
+  const initialized = await invoke(["init"]);
   expect(initialized).toMatchObject({
     hooks: { stateDb: state, installed: true }, protocolSmoke: { ok: true, returnCode: 0 },
     mcpClientConfig: { mcpServers: { "codex-control-plane-mcp": { command: process.execPath, args: [executable] } } },
   });
-  expect(invoke(["doctor", "--skip-smoke"])).toMatchObject({
+  expect(await invoke(["doctor", "--skip-smoke"])).toMatchObject({
     status: { stateDb: state }, hooks: { doctor: { dbWritable: true, allEventsInstalled: true } },
     protocolSmoke: { skipped: true },
   });
   writeFileSync(executable, 'console.log(JSON.stringify({result:{serverInfo:{name:"wrong"}}}));');
-  expect(invoke(["doctor"], 1)).toMatchObject({ ok: false, protocolSmoke: { ok: false, returnCode: 0 } });
+  expect(await invoke(["doctor"], 1)).toMatchObject({ ok: false, protocolSmoke: { ok: false, returnCode: 0 } });
 });
 
-test("installed fallback is independent of cwd and propagates only selected runtime variables", () => {
+test("installed fallback is independent of cwd and propagates only selected runtime variables", async () => {
   bridge();
   vi.stubEnv("CODEX_MCP_DEFAULT_SANDBOX", "workspace-write");
   vi.stubEnv("CODEX_MCP_ALLOWED_SANDBOXES", "workspace-write");
   vi.stubEnv("CODEX_MCP_ALLOWED_APPROVAL_POLICIES", "on-request");
   vi.stubEnv("OTHER_SETTING", "unrelated");
-  const node = invoke(["print-config"]).mcpClientConfig.mcpServers["codex-control-plane-mcp"];
+  const node = (await invoke(["print-config"])).mcpClientConfig.mcpServers["codex-control-plane-mcp"];
   expect(node.command).toBe(process.execPath);
   expect(node.args).toEqual([join(import.meta.dirname, "..", "src", "server.js")]);
   const bin = join(home, "custom bin");
   vi.stubEnv("CODEX_WORKSPACE_PLANE_BIN", bin);
-  const entry = invoke(["print-config"]).mcpClientConfig.mcpServers["codex-control-plane-mcp"];
+  const entry = (await invoke(["print-config"])).mcpClientConfig.mcpServers["codex-control-plane-mcp"];
   expect(entry.command).toBe(join(bin, "codex-control-plane-mcp" + (process.platform === "win32" ? ".exe" : "")));
   expect(entry.env.CODEX_MCP_DEFAULT_SANDBOX).toBe("workspace-write");
   expect(entry.env.CODEX_MCP_ALLOWED_SANDBOXES).toBe("workspace-write");
@@ -119,23 +121,23 @@ test("installed fallback is independent of cwd and propagates only selected runt
   expect(entry.env).not.toHaveProperty("OTHER_SETTING");
 });
 
-test("rejects Bridge overrides, relative executables and malformed flags before installing hooks", () => {
+test("rejects Bridge overrides, relative executables and malformed flags before installing hooks", async () => {
   const error = vi.spyOn(console, "error").mockImplementation(() => {});
   for (const flag of ["--projects-root", "--allowed-root", "--state-db", "--codex-home", "--typo"]) {
-    expect(main(["init", flag, "."])).toBe(2);
+    expect(await main(["init", flag, "."])).toBe(2);
   }
-  expect(main(["doctor", "--skip-hooks"])).toBe(2);
-  expect(main(["print-config", "--skip-smoke"])).toBe(2);
+  expect(await main(["doctor", "--skip-hooks"])).toBe(2);
+  expect(await main(["print-config", "--skip-smoke"])).toBe(2);
   expect(error).toHaveBeenCalledTimes(7);
   bridge("./other");
-  expect(invoke(["init"], 1).error.message).toMatch(/absolute/);
+  expect((await invoke(["init"], 1)).error.message).toMatch(/absolute/);
   expect(existsSync(join(home, ".codex"))).toBe(false);
 });
 
-test("standalone administration resolves relative state paths and multiple allowed roots", () => {
+test("standalone administration resolves relative state paths and multiple allowed roots", async () => {
   vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", undefined);
-  const entry = invoke(["print-config", "--state-db", "db", "--projects-root", ".",
-    "--allowed-root", root, "--allowed-root", home]).mcpClientConfig.mcpServers["codex-control-plane-mcp"];
+  const entry = (await invoke(["print-config", "--state-db", "db", "--projects-root", ".",
+    "--allowed-root", root, "--allowed-root", home])).mcpClientConfig.mcpServers["codex-control-plane-mcp"];
   expect(entry).toEqual({
     command: "codex-control-plane-mcp",
     env: {
@@ -143,6 +145,34 @@ test("standalone administration resolves relative state paths and multiple allow
       CODEX_ALLOWED_ROOTS: root + ";" + home,
     },
   });
-  const init = invoke(["init", "--skip-smoke", "--state-db", join(home, "state.db"), "--codex-home", join(home, "custom")]);
+  const init = await invoke(["init", "--skip-smoke", "--state-db", join(home, "state.db"), "--codex-home", join(home, "custom")]);
   expect(init.hooks).toMatchObject({ hooksJson: join(home, "custom", "hooks.json"), stateDb: join(home, "state.db") });
+});
+
+test("check-idle requires an existing DB unless explicitly uninitialized, and checks answers and controls", async () => {
+  const state = join(home, "state.sqlite");
+  const args = ["check-idle", "--state-id", "a".repeat(64)];
+  const plane = join(home, "plane.json");
+  writeFileSync(plane, JSON.stringify({ state_db_path: state }));
+  vi.stubEnv("CODEX_CONTROL_PLANE_MCP_CONFIG", plane);
+  expect((await invoke(args, 1)).error.message).toContain(state);
+  expect(await invoke([...args, "--allow-missing-db"])).toEqual({ ok: true, database: "absent" });
+  expect(existsSync(state)).toBe(false);
+  const db = new DatabaseSync(state);
+  try {
+    initialize_schema(db);
+    db.exec(`INSERT INTO pending_interactions(interaction_id,app_server_request_id,method,status,params_json,created_at,expires_at)
+      VALUES ('q','r','answer','pending','{}','now','later')`);
+    expect((await invoke(args, 1)).error.message).toContain("pending interactions");
+    db.exec(`UPDATE pending_interactions SET status='answered';
+      INSERT INTO codex_worker_commands(command_id,command_type,status,request_json,created_at,updated_at)
+      VALUES ('c','control','queued','{}','now','now')`);
+    expect((await invoke(args, 1)).error.message).toContain("Worker commands");
+    db.exec("UPDATE codex_worker_commands SET status='running'");
+    expect((await invoke([...args, "--allow-missing-db"], 1)).error.message).toContain("Worker commands");
+    db.exec("UPDATE codex_worker_commands SET status='completed'");
+    expect(await invoke(args)).toEqual({ ok: true, idle: true });
+    vi.stubEnv("CODEX_MCP_STATE_DB", join(home, "other.sqlite"));
+    expect((await invoke(args, 1)).error.message).toContain(ServerConfig.load().state_db_path);
+  } finally { db.close(); }
 });

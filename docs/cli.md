@@ -261,6 +261,7 @@ the Bridge config. Standalone administrators can still use
 ## Migration
 
 [JSON → TOML: preview, drain, convert, verify and roll back](config-migration.md).
+Conversion requires the existing Plane database by default. Only for a never-initialized installation, add `--allow-missing-db` to `--write --confirm-idle`.
 Do not switch live operations; steer routing depends on the config realpath.
 
 | Previous entrypoint | Unified action |

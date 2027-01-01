@@ -2,6 +2,7 @@
 // parser or policy module from a configured checkout at runtime.
 import { readFileSync } from "node:fs";
 import { parseConfigDocument } from "../../bridge/src/config/document.mjs";
+import { bridgeStateId } from "../../bridge/src/config/state-id.ts";
 import { RepoReaderConfigSchema } from "../../bridge/src/config/schema.ts";
 import { runnerProjectIdIssue, runnerRepoIssue } from "../../bridge/src/config/validation.ts";
 
@@ -19,5 +20,8 @@ export function read_bridge_document(path) {
     const issue = runnerRepoIssue(document, id);
     if (issue) throw new Error(issue.message);
   }
-  return document;
+  return {
+    ...document,
+    delegation_runner: { ...runner, state_id: runner.state_id ?? bridgeStateId(path) },
+  };
 }

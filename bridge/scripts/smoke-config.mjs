@@ -7,7 +7,6 @@ import { join } from "node:path";
 import process from "node:process";
 import { DatabaseSync } from "node:sqlite";
 import { parse } from "smol-toml";
-import { initialize_schema } from "../../control-plane/dist/storage_schema.js";
 
 const home = mkdtempSync(join(tmpdir(), "config '测试' # "));
 const cli = join(import.meta.dirname, "../dist/cli/connect-gpt.js");
@@ -72,9 +71,14 @@ try {
   assert.equal(command(json, ...migrate, "--write").status, 1);
   assert.equal(existsSync(migrated), false);
   const state = dbPath(json);
+  assert.match(command(json, ...apply).stdout, /Plane database not found/);
+  assert.equal(existsSync(migrated), false);
+  assert.equal(existsSync(state), false);
+  // Initialize the isolated fixture through the public Plane admin entrypoint.
+  const doctor = JSON.parse(run(json, "plane", "admin", "doctor", "--skip-smoke"));
+  assert.equal(doctor.hooks.doctor.dbWritable, true);
   const db = new DatabaseSync(state);
   try {
-    initialize_schema(db);
     db.exec("INSERT INTO codex_operations(operation_id,operation_type,status,phase,request_json,created_at,updated_at) VALUES('fixture','task','running','running','{}','now','now')");
     assert.equal(command(json, ...apply).status, 1);
     assert.equal(existsSync(migrated), false);

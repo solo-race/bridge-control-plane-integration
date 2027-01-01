@@ -59,7 +59,7 @@ const usage = [
   "  gpt-repo mcp mode <repo_id> read|write|ship [--reset-overrides]",
   "  gpt-repo mcp remove <repo_id>",
   "  gpt-repo mcp list|check|doctor",
-  "  gpt-repo config migrate --config <file.json> [--grant-ship] [--write --confirm-idle]",
+  "  gpt-repo config migrate --config <file.json> [--grant-ship] [--write --confirm-idle [--allow-missing-db]]",
   "  gpt-repo mcp http",
   "  gpt-repo mcp stdio [--enable-delegation]",
   "  gpt-repo tools catalog",

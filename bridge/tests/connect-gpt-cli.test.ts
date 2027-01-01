@@ -1,4 +1,4 @@
-import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
+import { writeHistoricalV3Run, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 import { RepoReaderConfigSchema } from "../src/config/schema.js";
 import { parse } from "smol-toml";
 import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
@@ -19,12 +19,13 @@ describe("connect-gpt config CLI", () => {
     onTestFinished(() => rm(sandbox, { recursive: true, force: true }));
     const root = join(sandbox, "repo");
     await mkdir(root);
+    await writeHistoricalV3Run(root, "2026-08-28T115959Z-archived", "opencode_sdk");
     await writeQueuedV3Run(root, "2026-08-28T120000Z-discovery-queued");
     const path = join(sandbox, "legacy.json");
     await writeFile(path, JSON.stringify({ repos: [{ repo_id: "fixture", root, mode: "ship" }] }));
     const result = await runCli(["config", "migrate", "--config", path, "--write", "--confirm-idle"], sandbox,
       undefined, { CODEX_WORKSPACE_PLANE_BIN: sandbox });
-    expect(result.stderr).toContain("Drain queued Bridge runs");
+    expect(result.stderr).toContain("Drain queued Bridge runs before migration: 2026-08-28T120000Z-discovery-queued");
     await expect(stat(join(sandbox, "legacy.toml"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
