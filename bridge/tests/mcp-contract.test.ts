@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, onTestFinished, test, vi } from "vitest";
-import { BUILD } from "../src/runtime/build.js";
+import { BUILD_VERSION } from "../src/runtime/build.js";
 import { SERVER_INSTRUCTIONS } from "../src/instructions.js";
 import { createMcpServer } from "../src/register.js";
 import { createRuntimeContext } from "../src/runtime/bootstrap.js";
@@ -28,7 +28,7 @@ describe("MCP contract", () => {
   test("initialize exposes compact safety-complete server instructions", async () => {
     const { client, close } = await connectFixtureServer();
     try {
-      expect(client.getServerVersion()).toMatchObject({ name: "gpt-repo-mcp", version: BUILD.version });
+      expect(client.getServerVersion()).toMatchObject({ name: "gpt-repo-mcp", version: BUILD_VERSION });
       expect(client.getServerCapabilities()).toMatchObject({ tools: {} });
       expect(client.getInstructions()).toBe(SERVER_INSTRUCTIONS);
       expect(Buffer.byteLength(SERVER_INSTRUCTIONS, "utf8")).toBeLessThan(6_000);

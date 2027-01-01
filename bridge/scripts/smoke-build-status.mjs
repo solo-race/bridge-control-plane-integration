@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
@@ -82,7 +82,11 @@ try {
   const generator = join(home, "scripts/build-info.mjs");
   await cp(join(source, "scripts/build-info.mjs"), generator);
   for (const module of ["bridge", "control-plane"]) {
+    // A reader holding the old inode must not see a truncated or rewritten file.
+    const previous = join(home, module + "-previous.json");
+    await link(join(home, module, "dist/build.json"), previous);
     execFileSync(process.execPath, [generator, module], { cwd: home, env });
+    assert.deepEqual(JSON.parse(await readFile(previous, "utf8")), status[module === "bridge" ? "bridge" : "worker"].installed);
   }
   const stale = invoke(cli, "plane", "status");
   const client = new Client({ name: "fixture", version: "1" });
@@ -91,6 +95,19 @@ try {
     const response = await client.callTool({ name: "repo_agent_runs", arguments: { repo_id: "test", include_builds: true } });
     assert.equal(response.isError === true, false);
     assert.deepEqual(response.structuredContent.builds, stale);
+    // A clean rebuild can temporarily remove build.json. Never substitute
+    // the cached runtime identity for missing or invalid installed metadata.
+    const metadata = join(home, "bridge/dist/build.json");
+    await rm(metadata);
+    for (const invalid of [null, "{", "{}"]) {
+      if (invalid !== null) await writeFile(metadata, invalid);
+      const local = invoke(cli, "plane", "status");
+      const remote = await client.callTool({ name: "repo_agent_runs", arguments: { repo_id: "test", include_builds: true } });
+      assert.deepEqual(remote.structuredContent.builds, local);
+      for (const role of ["bridge", "runner"]) {
+        assert.deepEqual(local[role], { running: status[role].running, installed: null, state: "unknown" });
+      }
+    }
   } finally {
     await client.close();
   }

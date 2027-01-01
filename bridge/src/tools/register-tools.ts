@@ -1,11 +1,11 @@
 import { z } from "zod";
-import { BUILD } from "../runtime/build.js";
+import { BUILD_VERSION } from "../runtime/build.js";
 import type { RuntimeContext } from "../runtime/context.js";
 import type { ErrorEnvelope } from "../runtime/result-envelope.js";
 import { toolRegistry } from "./registry.js";
 import type { ToolDefinition } from "./tool-definition.js";
 
-export const MCP_SERVER_INFO = { name: "gpt-repo-mcp", version: BUILD.version };
+export const MCP_SERVER_INFO = { name: "gpt-repo-mcp", version: BUILD_VERSION };
 
 const StructuredErrorSchema = z.object({
   ok: z.literal(false),

@@ -1,17 +1,27 @@
 import { printVersion, readInstalledBuild } from "./version.mjs";
 import { z } from "zod";
-import { BuildSchema } from "./build-schema.js";
+import { BuildSchema } from "./build-schema.mjs";
+import { isFileReadError } from "./fs-helpers.js";
 
 type Build = z.infer<typeof BuildSchema>;
 
-// Load once at entry, never on a heartbeat. Source runs are not dist builds.
-function installedBuild(): Build {
-  return import.meta.url.endsWith(".ts")
-    ? { version: "0.0.0-source", release: null, sha: null, dirty: null, built_at: null }
-    : BuildSchema.parse(readInstalledBuild());
+// Status reads the installation again: a clean rebuild may remove dist
+// temporarily. Missing or invalid metadata is not evidence of a match.
+function installedBuild(): Build | null {
+  if (import.meta.url.endsWith(".ts")) {
+    return { version: "0.0.0-source", release: null, sha: null, dirty: null, built_at: null };
+  }
+  try {
+    return readInstalledBuild();
+  } catch (error) {
+    if (isFileReadError(error) || error instanceof SyntaxError || error instanceof z.ZodError) return null;
+    throw error;
+  }
 }
 
+// Only the process identity is captured at startup. MCP requires a version string.
 export const BUILD = installedBuild();
+export const BUILD_VERSION = BUILD?.version ?? "0.0.0-unknown";
 
 export function printBuild(argv: string[], stdout?: (line: string) => void) {
   return printVersion(argv, BUILD, stdout);

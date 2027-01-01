@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const target = process.argv[2];
@@ -25,4 +26,10 @@ const release = sha && dirty === false && tags.length === 1 ? tags[0].slice(1) :
 const built_at = new Date().toISOString();
 const version = release ?? `0.0.0-dev+${sha?.slice(0, 12) ?? "unknown"}${dirty ? ".dirty" : ""}`;
 mkdirSync(output, { recursive: true });
-writeFileSync(new URL("build.json", output), JSON.stringify({ version, release, sha, dirty, built_at }) + "\n");
+const temporary = new URL(`.build-${randomUUID()}.tmp`, output);
+try {
+  writeFileSync(temporary, JSON.stringify({ version, release, sha, dirty, built_at }) + "\n", { flag: "wx" });
+  renameSync(temporary, new URL("build.json", output));
+} finally {
+  rmSync(temporary, { force: true });
+}

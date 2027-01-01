@@ -2,7 +2,7 @@ import { realpath } from "node:fs/promises";
 import { z } from "zod";
 import { DelegationSupervisorStore, isOwnedProcessLive } from "../delegation/supervisor-store.js";
 import { BUILD, buildReport } from "../runtime/build.js";
-import { BuildSchema } from "../runtime/build-schema.js";
+import { BuildSchema } from "../runtime/build-schema.mjs";
 import { ignoreArtifactReadError, RepoReaderError } from "../runtime/errors.js";
 import { isRecord } from "../runtime/is-record.js";
 import { resolveServerHost } from "../runtime/network-boundary.js";
@@ -85,7 +85,7 @@ async function httpBuild(configPath: string, env: NodeJS.ProcessEnv) {
       redirect: "error", signal, headers: { "X-Bridge-Config": digest }
     });
     if (!response.ok) return { error: `HTTP_${response.status}` };
-    const result = z.object({ name: z.literal("gpt-repo-mcp"), config_match: z.boolean(), build: BuildSchema })
+    const result = z.object({ name: z.literal("gpt-repo-mcp"), config_match: z.boolean(), build: BuildSchema.nullable() })
       .safeParse(await response.json());
     if (!result.success) return { error: "INVALID_HEALTH_RESPONSE" };
     return result.data.config_match ? { build: result.data.build } : { error: "CONFIG_MISMATCH" };

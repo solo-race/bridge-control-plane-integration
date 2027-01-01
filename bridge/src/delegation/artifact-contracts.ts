@@ -1,4 +1,4 @@
-import { BuildSchema } from "../runtime/build-schema.js";
+import { BuildSchema } from "../runtime/build-schema.mjs";
 import { z } from "zod";
 import {
   ControlPlaneExecutionEvidenceSchema,

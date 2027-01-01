@@ -701,7 +701,7 @@ export class DelegationRunnerDaemon {
       // `blocked_run_ids` is deliberately omitted: the record keeps the block it
       // already carries, and this daemon adds ids only through the store's
       // atomic add, so no pass can re-block a run an operator cleared.
-      build: BUILD,
+      build: BUILD ?? undefined,
       publisher_id: this.publisherId,
       publisher_pid: process.pid
     };

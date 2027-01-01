@@ -245,7 +245,9 @@ reported identities are real, but the list may be incomplete.
 
 Compare each component's `running` and `installed`: `current`, `restart_required`,
 `mixed` or `unknown`. Missing evidence (e.g. old heartbeats or stdio-only
-Bridge from the HTTP probe) is not a successful match. Top-level `mixed`
+Bridge from the HTTP probe) is not a successful match. If a rebuild removes
+or invalidates Bridge metadata, `installed` is null for Bridge and Runner;
+their live identities still come from the processes. Top-level `mixed`
 compares revisions (SHA, dirty flag and version) across roles, not build times,
 and can be null when builds cannot be compared. Version queries alone describe
 the installed binaries and require no config, Git, worker or database.
