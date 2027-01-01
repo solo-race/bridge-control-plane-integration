@@ -317,7 +317,7 @@ async function verifyPiReceipt(invoke, consumer, path) {
     db.exec("DROP TRIGGER IF EXISTS reject_pi");
     db.close();
   }
-  const result = await consumer.pollSubmitted(selection, { signal: AbortSignal.timeout(30_000) });
+  const result = await consumer.pollSubmitted(selection, { signal: globalThis.AbortSignal.timeout(30_000) });
   assert.equal(result.operation.reconciliationState.trustedTerminal, true);
   assert.match(result.operation.finalReport.text, /^Pi: /);
   assert.equal(result.status.status, "completed");
