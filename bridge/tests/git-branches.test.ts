@@ -1,10 +1,13 @@
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, onTestFinished, test } from "vitest";
+import { GitService } from "../src/services/git-service.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { toolContracts } from "../src/tools/contracts.js";
-import { gitBranchesHandler, gitDiffHandler, gitStatusHandler, writeStageCommitHandler } from "../src/tools/handlers/developer.js";
-import { createGitRemoteFixture, git } from "./fixtures/git-remote-fixture.js";
+import {
+  fetchFileHandler, gitBranchesHandler, gitDiffHandler, gitStatusHandler, treeHandler, writeFileHandler, writeStageCommitHandler
+} from "../src/tools/handlers/developer.js";
+import { commitFile, createGitRemoteFixture, git } from "./fixtures/git-remote-fixture.js";
 import { createTempDirectory } from "./fixtures/repo-fixture.js";
 
 const operations = { enabled: true, git_stage_enabled: true, git_commit_enabled: true };
@@ -85,6 +88,80 @@ describe("registered Git worktrees", { timeout: 15_000 }, () => {
       ])
     });
     expect((await gitBranchesHandler({ repo_id: "docs" }, { registry: onlyLinked })).structuredContent?.worktrees).toHaveLength(2);
+  });
+
+  test("nested worktrees require their own grant even through aliases and direct tree starts", async () => {
+    const { root, rootGrant, base } = await fixture();
+    const path = "checkouts/嵌套 docs";
+    const linked = join(root, path);
+    await git(root, "worktree", "add", "--detach", linked);
+    await mkdir(join(linked, "drafts"));
+    await writeFile(join(linked, "drafts/notes.txt"), "private draft");
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    await symlink(join(linked, "drafts"), join(root, "alias"), linkType);
+    // The resolved path is outside the nested worktree but the lexical path crosses it.
+    await mkdir(join(root, "ordinary"));
+    await writeFile(join(root, "ordinary/note.txt"), "ordinary");
+    await symlink(join(root, "ordinary"), join(linked, "back"), linkType);
+    const parent = { ...rootGrant, operations, writes: { enabled: true, allowed_globs: ["**/*"] } };
+    const context = { registry: await RootRegistry.fromConfig({ repos: [parent] }) };
+    const fetch = (path: string) => fetchFileHandler({ repo_id: "main", path, override_default_excludes: true }, context);
+    for (const target of [`${path}/drafts/notes.txt`, `${path}/.git`, "alias/notes.txt", `${path}/back/note.txt`]) {
+      expect((await fetch(target)).structuredContent).toMatchObject({ error: { code: "UNSUPPORTED_FILE_TYPE" } });
+    }
+    for (const start of [`${path}/drafts`, "alias/notes.txt"]) {
+      expect((await treeHandler({ repo_id: "main", path: start }, context)).structuredContent).toMatchObject({
+        entries: [], excluded_summary: { UNSUPPORTED_FILE_TYPE: 1 }
+      });
+    }
+    for (const target of [`${path}/drafts/notes.txt`, "alias/notes.txt"]) {
+      const input = { repo_id: "main", paths: [target] };
+      expect((await writeFileHandler({ repo_id: "main", path: target, content: "not allowed" }, context)).isError).toBe(true);
+      expect((await gitDiffHandler(input, context)).isError).toBe(true);
+      await expect(new GitService(root).pathStates([target])).rejects.toMatchObject({
+        code: target.startsWith("alias/") ? "SYMLINK_ESCAPE_REJECTED" : "UNSUPPORTED_FILE_TYPE"
+      });
+      expect((await writeStageCommitHandler({ ...input, expected_head_sha: base, message: "Outer" }, context)).structuredContent)
+        .toMatchObject({ error: { code: "UNSUPPORTED_FILE_TYPE" } });
+    }
+    expect(await readFile(join(linked, "drafts/notes.txt"), "utf8")).toBe("private draft");
+    expect((await fetch("ordinary/note.txt")).structuredContent).toMatchObject({ text: "ordinary" });
+    expect((await gitStatusHandler({ repo_id: "main" }, context)).isError).toBeUndefined();
+    context.registry = await RootRegistry.fromConfig({ repos: [parent, { repo_id: "docs", display_name: "Docs", root: linked, operations }] });
+    expect((await fetch(`${path}/drafts/notes.txt`)).isError).toBe(true);
+    expect((await fetchFileHandler({ repo_id: "docs", path: "drafts/notes.txt" }, context)).structuredContent)
+      .toMatchObject({ text: "private draft" });
+    const commit = { repo_id: "docs", expected_head_sha: base, paths: ["drafts/notes.txt"], message: "Nested" };
+    expect((await writeStageCommitHandler(commit, context)).structuredContent)
+      .toMatchObject({ committed_paths: ["drafts/notes.txt"], commit_sha: await git(linked, "rev-parse", "HEAD") });
+    expect(await git(root, "rev-parse", "HEAD")).toBe(base);
+  });
+
+  test("Git cannot diff, hash, or stage an overlapping tracked path inside a nested worktree", async () => {
+    const { dir, root, base, rootGrant } = await fixture();
+    const nested = join(root, "nested");
+    const path = "nested/tracked.txt";
+    await mkdir(nested);
+    const head = await commitFile(root, "original", path);
+    await rename(nested, join(dir, "before"));
+    await git(root, "worktree", "add", "--detach", nested, base);
+    await writeFile(join(root, path), "private draft\n");
+    const registry = await RootRegistry.fromConfig({ repos: [{ ...rootGrant, operations }] });
+    const blocked = { error: { code: "UNSUPPORTED_FILE_TYPE" } };
+    // The outer index still tracks this file, even though Git now reads the
+    // nested checkout's bytes. Checking only user-supplied paths misses it.
+    expect(await git(root, "diff", "--", ".")).toContain("+private draft");
+    for (const paths of [undefined, ["."], ["nested"], [path]]) {
+      const response = await gitDiffHandler({ repo_id: "main", paths }, { registry });
+      expect(response.structuredContent).toMatchObject(blocked);
+      expect(JSON.stringify(response)).not.toContain("private draft");
+    }
+    await expect(new GitService(root).pathStates([path])).rejects.toMatchObject(blocked.error);
+    for (const target of [path, "nested/missing.txt"]) {
+      const input = { repo_id: "main", expected_head_sha: head, paths: [target], message: "Outer", dry_run: true };
+      expect((await writeStageCommitHandler(input, { registry })).structuredContent).toMatchObject(blocked);
+    }
+    expect(await git(root, "diff", "--cached", "--name-only")).toBe("");
   });
 
   test("refuses subdirectory grants and replaced roots, and excludes a different Git common directory", async () => {

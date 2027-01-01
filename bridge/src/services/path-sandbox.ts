@@ -33,6 +33,7 @@ export class PathSandbox {
     if (isDelegationControlArtifact(realRepoPath)) {
       throw internalArtifactBlocked();
     }
+    await assertRepoParents(rootReal, absolutePath, targetReal);
     if (stat.isBlockDevice() || stat.isCharacterDevice() || stat.isFIFO() || stat.isSocket()) {
       throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Unsupported file type: ${normalized}`);
     }
@@ -42,16 +43,43 @@ export class PathSandbox {
 
   async classifyBoundary(repoPath: string): Promise<BoundaryClassification> {
     const normalized = validateRepoPath(repoPath);
-    const absolutePath = join(this.root, normalized);
+    const marker = await gitMarker(join(this.root, normalized));
+    return { kind: marker ? (marker.isFile() ? "submodule" : "nested_repo") : "normal", path: normalized };
+  }
+}
 
-    try {
-      const dotGit = await lstat(join(absolutePath, ".git"));
-      return { kind: dotGit.isFile() ? "submodule" : "nested_repo", path: normalized };
-    } catch (error) {
-      if (!hasFsErrorCode(error, "ENOENT", "ENOTDIR")) throw error;
+async function gitMarker(directory: string) {
+  try {
+    return await lstat(join(directory, ".git"));
+  } catch (error) {
+    if (!hasFsErrorCode(error, "ENOENT", "ENOTDIR")) throw error;
+  }
+}
+
+// A nested checkout may be listed as a boundary, but not entered. Check
+// both the resolved ancestry and any intermediate directory aliases: an
+// alias can jump into a subdirectory or back out of a nested checkout.
+async function assertRepoParents(root: string, absolute: string, target: string) {
+  const check = async (directory: string) => {
+    if (!isPathWithinRoot(root, directory)) {
+      throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "Path escapes approved repository.");
     }
-
-    return { kind: "normal", path: normalized };
+    let parent = root;
+    for (const part of relative(root, directory).split(sep)) {
+      if (!part) continue;
+      parent = join(parent, part);
+      if (await gitMarker(parent)) {
+        throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", "Use a separately registered repository for nested checkouts.");
+      }
+    }
+  };
+  if (target !== root) await check(dirname(target));
+  if (absolute !== target) {
+    let parent = root;
+    for (const part of relative(root, absolute).split(sep).slice(0, -1)) {
+      parent = join(parent, part);
+      await check(await realpath(parent));
+    }
   }
 }
 
@@ -155,6 +183,7 @@ export async function assertRealPathWithinRoot(root: string, target: string): Pr
   if (!isPathWithinRoot(rootReal, targetReal)) {
     throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "Path escapes approved repository.");
   }
+  await assertRepoParents(rootReal, join(rootReal, relative(root, target)), targetReal);
 }
 
 export function isPathWithinRoot(rootPath: string, targetPath: string): boolean {

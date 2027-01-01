@@ -4,7 +4,7 @@ import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { runGitBounded } from "./git-exec.js";
 import { normalizeRepoPath } from "./ignore-engine.js";
-import { assertRealPathWithinRoot, checkParents } from "./path-sandbox.js";
+import { checkParents } from "./path-sandbox.js";
 
 // Default macOS and Windows volumes can resolve different spellings to one
 // target. Err on the side of refusing ambiguous deletions on either host.
@@ -19,18 +19,9 @@ export function gitOperationEnv(): NodeJS.ProcessEnv {
 }
 
 export async function assertExistingParentWithinRoot(root: string, repoPath: string): Promise<void> {
-  let parent = dirname(repoPath);
-  while (parent !== ".") {
-    const absoluteParent = join(root, parent);
-    try {
-      await assertRealPathWithinRoot(root, absoluteParent);
-      return;
-    } catch (error) {
-      if (!isNotFoundError(error)) throw error;
-      parent = dirname(parent);
-    }
-  }
-  await assertRealPathWithinRoot(root, root);
+  // Missing files can be restored. Even the nearest existing parent must
+  // belong to this checkout, not a nested worktree or an alias to one.
+  await checkParents(root, repoPath, "allow_missing");
 }
 
 export function samePathSet(actual: string[], expected: string[]): boolean {

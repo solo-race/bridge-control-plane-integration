@@ -67,13 +67,13 @@ export class RepoTreeService {
       if (!resolved) {
         return;
       }
-      const boundary = await this.sandbox.classifyBoundary(repoPath);
-      if (boundary.kind !== "normal" && repoPath !== ".") {
-        addEntry({ path: boundary.path, type: boundary.kind });
-        return;
-      }
       if (resolved.stat.isDirectory()) {
         if (repoPath !== ".") {
+          const boundary = await this.sandbox.classifyBoundary(repoPath);
+          if (boundary.kind !== "normal") {
+            addEntry({ path: boundary.path, type: boundary.kind });
+            return;
+          }
           addEntry({ path: repoPath, type: "directory" });
           if (pageFull) {
             return;

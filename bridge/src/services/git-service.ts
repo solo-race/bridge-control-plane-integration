@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, readlink, realpath } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import { sha256 } from "../runtime/sha256.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { delegationControlArtifactGitExcludes, isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { hasFsErrorCode } from "../runtime/fs-helpers.js";
-import { validateRepoPath } from "./path-sandbox.js";
+import { checkParents, validateRepoPath } from "./path-sandbox.js";
 import { runGitBounded } from "./git-exec.js";
 import { exactBranchSha, localSourceRef } from "./git-refs.js";
 
@@ -52,6 +52,7 @@ export class GitService {
     ]);
     const files = parseStatus(porcelain)
       .filter((file) => !isDelegationControlArtifact(file.path) && !isDelegationControlArtifact(file.original_path ?? ""));
+    await this.assertWorktreePaths(files.flatMap(({ path, original_path }) => original_path ? [path, original_path] : [path]));
     const counts: Record<string, number> = {};
     for (const file of files) {
       const key = `${file.index}${file.worktree}`.trim() || "clean";
@@ -105,6 +106,8 @@ export class GitService {
     max_files?: number;
   }, statusFiles?: readonly StatusFile[]) {
     const requestedPaths = options.paths?.map(validateRepoPath);
+    const readsWorktree = !options.staged && !(options.base && options.compare);
+    if (readsWorktree && requestedPaths) await this.assertWorktreePaths(requestedPaths);
     const candidatePaths = requestedPaths ?? await this.diffPathNames(options);
     const totalFileCount = candidatePaths.length;
     const selectedPaths = options.max_files ? candidatePaths.slice(0, options.max_files) : candidatePaths;
@@ -121,8 +124,14 @@ export class GitService {
     if (requestedPaths || fileLimitTruncated) {
       const expandedPaths = expandRenamePaths(selectedPaths, statusFiles ?? (await this.status()).files);
       args.push("--", ...expandedPaths);
+      if (readsWorktree) {
+        // A pathspec can select descendants: check Git's actual paths, not
+        // just the requested directory, before reading worktree hunks.
+        await this.assertWorktreePaths(await this.diffPathNames(options, expandedPaths));
+      }
     } else {
       args.push("--", ".", ...delegationControlArtifactGitExcludes());
+      if (readsWorktree) await this.assertWorktreePaths(candidatePaths);
     }
     const maxBytes = Math.min(options.max_bytes ?? DEFAULT_LIMITS.max_diff_bytes, DEFAULT_LIMITS.max_diff_bytes);
     const result = await runGitBounded({
@@ -155,6 +164,7 @@ export class GitService {
   async pathStates(paths: readonly string[], includeIndex = false): Promise<GitPathState[]> {
     const normalized = [...new Set(paths.map(validateRepoPath))].sort((a, b) => a.localeCompare(b));
     if (normalized.length === 0) return [];
+    await this.assertWorktreePaths(normalized);
     const root = await realpath(this.root);
     const indexEntries = includeIndex ? await this.indexEntries(normalized) : undefined;
     const states: GitPathState[] = [];
@@ -229,9 +239,18 @@ export class GitService {
     };
   }
 
-  private async diffPathNames(options: { base?: string; compare?: string; staged?: boolean }): Promise<string[]> {
+  private async assertWorktreePaths(paths: readonly string[]) {
+    // Git walks tracked files even after a directory becomes a separate
+    // checkout. Check each parent once per operation, never cache a grant.
+    const parents = new Set(paths.map(path => posix.dirname(path)));
+    for (const parent of parents) {
+      if (parent !== ".") await checkParents(this.root, validateRepoPath(parent) + "/_", "allow_missing");
+    }
+  }
+
+  private async diffPathNames(options: { base?: string; compare?: string; staged?: boolean }, paths?: string[]): Promise<string[]> {
     const args = this.diffArgs(options, true);
-    args.push("--", ".", ...delegationControlArtifactGitExcludes());
+    args.push("--", ...paths ?? [".", ...delegationControlArtifactGitExcludes()]);
     const text = await this.gitText(args, STATUS_LIMIT);
     return [...new Set(text.split("\0").filter(Boolean).filter((path) => !isDelegationControlArtifact(path)))].sort((a, b) => a.localeCompare(b));
   }
@@ -240,7 +259,7 @@ export class GitService {
     if (options.base?.startsWith("-") || options.compare?.startsWith("-")) {
       throw new RepoReaderError("VALIDATION_ERROR", "Expected Git revisions, not command options.");
     }
-    const args = ["diff", "--no-ext-diff", "--no-textconv", "--find-renames"];
+    const args = ["diff", "--no-ext-diff", "--no-textconv", "--submodule=short", "--find-renames"];
     if (namesOnly) args.push("--name-only", "-z");
     else args.push(`--unified=${options.context_lines ?? 3}`);
     if (options.staged) args.push("--cached");
