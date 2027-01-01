@@ -99,7 +99,6 @@ async function wait_for_receipt(receipt: Promise<void>, deadline: number, signal
 export class CodexAppServerClient {
   process: Child | null = null;
   readonly tracker: TurnTracker;
-  readonly interactions: PendingInteractionManager;
   process_generation = 0;
   started_at: string | null = null;
   last_error: string | null = null;
@@ -125,9 +124,9 @@ export class CodexAppServerClient {
 
   constructor(readonly config: ServerConfig, readonly storage: McpStorage,
     private readonly catalog = new ProjectChatCatalog(config, storage),
-    private readonly late_review?: (operation_id: string, response: Payload) => void) {
+    private readonly late_review?: (operation_id: string, response: Payload) => void,
+    readonly interactions = new PendingInteractionManager(storage)) {
     this.tracker = new TurnTracker(storage, config, () => this.process ? this.process_generation : null);
-    this.interactions = new PendingInteractionManager(storage);
   }
 
   get running(): boolean {

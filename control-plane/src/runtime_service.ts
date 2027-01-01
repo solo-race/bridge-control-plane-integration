@@ -43,7 +43,7 @@ export class RuntimeService {
         ok: true, restarted: false, started: false, before_pid: null, after_pid: null,
         active_work: { pending_requests: 0, active_turns: [] }, activeWork: { pendingRequests: 0, activeTurns: [] },
       };
-      this.ctx.app_server = new CodexAppServerClient(this.ctx.config, this.ctx.storage, this.ctx.catalog);
+      this.ctx.app_server = new CodexAppServerClient(this.ctx.config, this.ctx.storage, this.ctx.catalog, undefined, this.ctx.interactions);
     }
     const result = await this.ctx.app_server.restart({ start_after_restart, timeout_seconds, force });
     const signal = args[command_signal];

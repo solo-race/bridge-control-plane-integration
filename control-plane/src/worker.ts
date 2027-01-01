@@ -331,8 +331,11 @@ export class CentralWorker {
     this.check_checkout();
     const now = now_iso();
     if (pi_runner) operations.recover_pi_operations(now);
-    // Exit stops the owner monitor. Its last receipt can still have been blocked.
-    if (app_server && !app_server.running) app_server.flush_exit();
+    // The live monitor is absent after exit and before the first launch.
+    if (!app_server?.running) {
+      app_server?.flush_exit();
+      this.service.interactions?.flush_responses();
+    }
     const pressure = (app_server?.status_snapshot().pendingRequests || 0) >= config.max_app_server_pending_requests;
     const options = {
       now, worker_config_fingerprint: this.service.config_fingerprint,

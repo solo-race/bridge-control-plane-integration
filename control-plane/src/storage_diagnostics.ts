@@ -1,6 +1,18 @@
 import { isObject, now_iso, type Payload } from "./common.js";
 import type { Limit, StorageConstructor, TurnFilter } from "./storage_database.js";
 
+// Either the interaction row or its audit event may reject a write. The
+// separate handoff snapshot rules out another answer until the pair commits.
+const handoff = `e.snapshot_key = 'interaction_receipt:' || i.interaction_id
+  AND i.process_generation = e.payload_json ->> 'generation'
+  AND i.app_server_request_id = CAST(e.payload_json ->> 'requestId' AS TEXT)
+  AND i.thread_id IS e.payload_json ->> 'threadId' AND i.turn_id IS e.payload_json ->> 'turnId'`;
+const delivered = `EXISTS (SELECT 1 FROM codex_status_snapshots e WHERE ${handoff})`;
+export const INTERACTION_ROWS = `(SELECT interaction_id, app_server_request_id, method, thread_id, turn_id, item_id,
+  CASE WHEN status = 'pending' AND ${delivered} THEN 'receipt_pending' ELSE status END AS status,
+  params_json, response_json, created_at, expires_at, resolved_at, process_generation, auto_resolved,
+  recommended_action, risk_summary_json, answer_schema_json, response_redacted, last_error FROM pending_interactions i)`;
+
 interface InteractionUpdate {
   status: string;
   resolved_at?: string | null;
@@ -133,12 +145,21 @@ export function withDiagnostics<T extends StorageConstructor>(Base: T) {
     }
 
     get_pending_interaction(interaction_id: string): Payload | null {
-      return this.get("SELECT * FROM pending_interactions WHERE interaction_id = ?", [interaction_id]);
+      return this.get(`SELECT * FROM ${INTERACTION_ROWS} WHERE interaction_id = ?`, [interaction_id]);
+    }
+
+    deferred_interaction_receipts(): Payload[] {
+      return this.all(`SELECT i.interaction_id, e.payload_json FROM pending_interactions i
+        JOIN codex_status_snapshots e ON ${handoff} WHERE i.status = 'pending'`);
+    }
+
+    clear_interaction_receipt(interaction_id: string): void {
+      this.run("DELETE FROM codex_status_snapshots WHERE snapshot_key = ?", ["interaction_receipt:" + interaction_id]);
     }
 
     list_pending_interactions({ thread_id, turn_id, status, process_generation, limit = 50 }:
       Limit & TurnFilter & { status?: string | null; process_generation?: number } = {}): Payload[] {
-      return this.all(`SELECT * FROM pending_interactions WHERE 1=1
+      return this.all(`SELECT * FROM ${INTERACTION_ROWS} WHERE 1=1
         ${thread_id ? "AND thread_id = :thread_id" : ""}
         ${turn_id ? "AND turn_id = :turn_id" : ""}
         ${status ? "AND status = :status" : ""}
@@ -149,8 +170,8 @@ export function withDiagnostics<T extends StorageConstructor>(Base: T) {
     // Turn status has already authorized this receipt. Do not attach
     // requests from a different thread or a previous process generation.
     pending_for_turn({ turn_id, thread_id, process_generation }: Payload): Payload[] {
-      return this.all(`SELECT * FROM pending_interactions
-        WHERE turn_id = :turn_id AND status = 'pending'
+      return this.all(`SELECT * FROM pending_interactions i
+        WHERE turn_id = :turn_id AND status = 'pending' AND NOT ${delivered}
           AND (thread_id IS NULL OR thread_id = :thread_id)
           AND (:process_generation IS NULL OR process_generation = :process_generation)
         ORDER BY created_at DESC LIMIT 20`, { turn_id, thread_id, process_generation });
@@ -159,7 +180,7 @@ export function withDiagnostics<T extends StorageConstructor>(Base: T) {
     count_pending_interactions({ status = "pending", process_generation = null }: {
       status?: string; process_generation?: number | null;
     } = {}): number {
-      return this.get(`SELECT COUNT(*) AS count FROM pending_interactions WHERE status = :status
+      return this.get(`SELECT COUNT(*) AS count FROM ${INTERACTION_ROWS} WHERE status = :status
         AND (:process_generation IS NULL OR process_generation = :process_generation)`, { status, process_generation })!.count;
     }
 
@@ -167,11 +188,11 @@ export function withDiagnostics<T extends StorageConstructor>(Base: T) {
       { expires_before: string; resolved_at: string; reason: string }): number {
       return this.transaction(() => {
         const expired = this.all(`
-          UPDATE pending_interactions SET
+          UPDATE pending_interactions AS i SET
             status = 'expired',
             resolved_at = COALESCE(resolved_at, ?),
             last_error = COALESCE(last_error, ?)
-          WHERE status = 'pending' AND expires_at <= ?
+          WHERE status = 'pending' AND expires_at <= ? AND NOT ${delivered}
           RETURNING interaction_id`, [resolved_at, reason, expires_before]);
         for (const { interaction_id } of expired) {
           this.record_pending_interaction_event(interaction_id, {
@@ -186,11 +207,11 @@ export function withDiagnostics<T extends StorageConstructor>(Base: T) {
       { process_generation: number | null; reason: string; resolved_at: string }): number {
       return this.transaction(() => {
         const orphaned = this.all(`
-          UPDATE pending_interactions SET
+          UPDATE pending_interactions AS i SET
             status = 'orphaned_after_app_server_exit',
             resolved_at = COALESCE(resolved_at, :resolved_at),
             last_error = COALESCE(last_error, :reason)
-          WHERE status = 'pending'
+          WHERE status = 'pending' AND NOT ${delivered}
             AND (:process_generation IS NULL OR process_generation = :process_generation)
           RETURNING interaction_id`, { process_generation, reason, resolved_at });
         for (const { interaction_id } of orphaned) {

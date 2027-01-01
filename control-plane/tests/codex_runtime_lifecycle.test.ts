@@ -26,6 +26,26 @@ async function dispatch(message: string) {
   return { operation_id, storage, worker, status, task, app: owner.app_server!, client };
 }
 
+it("reconciles a delivered answer after worker restart without launching another App Server", async () => {
+  const { worker, status, app, storage } = await dispatch("ask");
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const [{ interaction_id: id }] = storage.list_pending_interactions();
+  storage.run(`CREATE TRIGGER reject_answer BEFORE UPDATE ON pending_interactions
+    BEGIN SELECT RAISE(ABORT, 'reject answer'); END`);
+  await expect(app.interactions.answer(id, { answers: { q: "hidden-value" } },
+    { current_process_generation: app.process_generation })).rejects.toMatchObject({ errcode: 1811 });
+  await vi.waitFor(() => expect(status().finalReport?.text).toBe("verified"));
+  await worker.service.close();
+  const restarted = new CentralWorker(new ToolService(worker.service.config));
+  onTestFinished(() => restarted.service.close());
+  restarted.schedule_startable_operations();
+  expect(storage.get_pending_interaction(id)?.status).toBe("receipt_pending");
+  storage.run("DROP TRIGGER reject_answer");
+  restarted.schedule_startable_operations();
+  expect(storage.get_pending_interaction(id)).toMatchObject({ status: "answered", response_redacted: 1 });
+  expect(restarted.service.app_server).toBeNull();
+});
+
 it("recovers only the exited generation after a writer outlasts worker shutdown", async () => {
   const { worker, status, app, storage, operation_id } = await dispatch("ask");
   await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));

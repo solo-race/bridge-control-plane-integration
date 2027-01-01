@@ -10,6 +10,7 @@ import {
 import { operation_request_from_row } from "./operation_payloads.js";
 import { interaction_row_to_tool, response_for_worker } from "./pending_interactions.js";
 import { OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
+import { INTERACTION_ROWS } from "./storage_diagnostics.js";
 import { has_turn_receipt } from "./storage_operations.js";
 import type { ToolService } from "./tools.js";
 import { command_signal, type CommandArgs } from "./worker_service.js";
@@ -135,7 +136,7 @@ export class ThreadLifecycleService {
     if (thread_id && !turn_id) project_id ??= storage.get_latest_tracked_turn_for_thread(thread_id)?.project_id;
     // Apply the limit after filtering, without materializing the full history.
     const candidates = storage.connection.prepare(`
-      SELECT * FROM pending_interactions
+      SELECT * FROM ${INTERACTION_ROWS}
       WHERE (:thread_id IS NULL OR thread_id = :thread_id)
         AND (:turn_id IS NULL OR turn_id = :turn_id)
         AND (:status IS NULL OR status = :status)

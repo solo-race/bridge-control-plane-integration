@@ -16,6 +16,7 @@ import { redact_payload } from "./diagnostics.js";
 import { CodexMcpError, invalid_argument, send_failed, state_busy } from "./errors.js";
 import { get_logger } from "./logging_utils.js";
 import { OperationService } from "./operation_service.js";
+import { PendingInteractionManager } from "./pending_interactions.js";
 import { PiRpcRunner } from "./pi_rpc.js";
 import { ReviewService } from "./review_service.js";
 import { RuntimeService } from "./runtime_service.js";
@@ -52,6 +53,7 @@ export class ToolService {
   readonly thread_resolver: ThreadResolver;
   readonly agent_safe_redactor = new AgentSafeRedactor();
   app_server: CodexAppServerClient | null = null;
+  readonly interactions?: PendingInteractionManager;
   readonly pi_runner: PiRpcRunner | null;
   readonly operation_tasks = new Map<string, { controller: AbortController; promise: Promise<void> }>();
   runtime_capabilities_cache: Payload | null = null;
@@ -75,6 +77,7 @@ export class ToolService {
     this.storage.connect();
     try {
       if (this.can_execute_operations()) {
+        this.interactions = new PendingInteractionManager(this.storage);
         recover_app_server_exits(this.storage);
         this.operations.restore_pi_outcomes();
         this.startup_recovery = this.storage.recover_startup_operations({ now: now_iso() });
@@ -99,7 +102,7 @@ export class ToolService {
 
   async app(): Promise<CodexAppServerClient> {
     this.app_server ??= new CodexAppServerClient(this.config, this.storage, this.catalog,
-      (id, response) => this.reviews.record_review_receipt(id, response));
+      (id, response) => this.reviews.record_review_receipt(id, response), this.interactions);
     await this.app_server.start();
     return this.app_server;
   }

@@ -45,6 +45,7 @@ interface SentResponse {
   threadId: string | null;
   turnId: string | null;
   changes: Parameters<McpStorage["update_pending_interaction"]>[1];
+  reported?: boolean;
 }
 
 // A row is evidence, not authority to answer a request. Routing also requires
@@ -52,7 +53,11 @@ interface SentResponse {
 export class PendingInteractionManager {
   private readonly live = new Map<string, LiveInteraction>();
   private readonly sent = new Map<string, SentResponse>();
-  constructor(readonly storage: McpStorage) {}
+  constructor(readonly storage: McpStorage) {
+    for (const row of storage.deferred_interaction_receipts()) {
+      this.sent.set(row.interaction_id, { ...JSON.parse(row.payload_json), reported: true });
+    }
+  }
 
   create(options: InteractionOptions): Payload {
     const { app_server_request_id, method, params, process_generation, timeout_seconds } = options;
@@ -215,9 +220,22 @@ export class PendingInteractionManager {
     });
   }
 
-  // Only a lock is retried. Never log an answer or an upstream error message.
+  // The handoff is definitive even if the row or its terminal event was
+  // rejected. Journal the redacted change separately, never the RPC frame.
   private receipt_failed(interaction_id: string, error: unknown): void {
-    this.sent.delete(interaction_id);
+    const sent = this.sent.get(interaction_id);
+    if (!sent) return;
+    this.storage.isolated_transaction(() => {
+      const row = this.storage.get_pending_interaction(interaction_id);
+      if (row?.status === "pending" && matches_handoff(row, sent)) {
+        this.storage.upsert_status_snapshot({
+          snapshot_key: "interaction_receipt:" + interaction_id, snapshot_type: "interaction_receipt",
+          payload: sent, created_at: sent.changes.resolved_at!,
+        });
+      }
+    });
+    if (sent.reported) return;
+    sent.reported = true;
     worker_event("interaction_receipt_failed", {
       interaction_id, sqlite_code: isObject(error) && Number.isInteger(error.errcode) ? error.errcode : null,
     });
@@ -231,9 +249,9 @@ export class PendingInteractionManager {
       if (this.live.has(id) || (matches && !matches(sent))) continue;
       const result = this.storage.isolated_transaction(() => {
         const row = this.storage.get_pending_interaction(id);
-        if (row?.status !== "pending" || row.process_generation !== sent.generation
-          || row.app_server_request_id !== String(sent.requestId) || row.thread_id !== sent.threadId || row.turn_id !== sent.turnId) return false;
+        if (!row || (row.status !== "pending" && row.status !== "receipt_pending") || !matches_handoff(row, sent)) return false;
         this.storage.update_pending_interaction(id, sent.changes);
+        if (row.status === "receipt_pending") this.storage.clear_interaction_receipt(id);
         return !sent.turnId || this.storage.get_tracked_turn(sent.turnId)?.process_generation === sent.generation;
       });
       if (!result.ok) {
@@ -306,6 +324,11 @@ export class PendingInteractionManager {
     this.flush_responses(sent => process_generation == null || sent.generation === process_generation);
     this.storage.mark_pending_interactions_orphaned({ process_generation, reason, resolved_at: now_iso() });
   }
+}
+
+function matches_handoff(row: Payload, sent: SentResponse): boolean {
+  return row.process_generation === sent.generation && row.app_server_request_id === String(sent.requestId)
+    && row.thread_id === sent.threadId && row.turn_id === sent.turnId;
 }
 
 function interaction_kind(method: string): string {
@@ -477,7 +500,7 @@ export function interaction_row_to_tool(row: Payload): Payload {
 
 function recommended_action_for_status(status: string): string {
   if (status === "pending") return "answer_pending_interaction";
-  return ["expired", "failed", "orphaned_after_app_server_exit"].includes(status) ? "inspect_diagnostics" : "none";
+  return ["receipt_pending", "expired", "failed", "orphaned_after_app_server_exit"].includes(status) ? "inspect_diagnostics" : "none";
 }
 
 function risk_summary_for_method(method: string, params: Payload): Payload {

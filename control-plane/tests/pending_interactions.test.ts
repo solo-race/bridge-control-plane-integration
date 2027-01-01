@@ -239,7 +239,7 @@ it("never projects a reservation with an unconfirmed write as a delivered answer
   expect(send_response).toHaveBeenCalledOnce();
 });
 
-it.each(["initial", "deferred", "nested"])("isolates a permanent %s receipt failure from another delivered response", async phase => {
+it.each(["initial", "deferred", "nested"])("isolates and recovers %s receipt failure without replaying delivered responses", async phase => {
   vi.useFakeTimers();
   const diagnostic = vi.spyOn(logging, "worker_event").mockImplementation(() => {});
   const frames: number[] = [];
@@ -250,7 +250,7 @@ it.each(["initial", "deferred", "nested"])("isolates a permanent %s receipt fail
   if (phase === "nested") {
     // Fail the second statement, after the row has already been updated.
     storage.run(`CREATE TRIGGER reject_one BEFORE INSERT ON pending_interaction_events
-      WHEN NEW.event_type = 'auto_declined' AND NEW.interaction_id IN
+      WHEN NEW.interaction_id IN
         (SELECT interaction_id FROM pending_interactions WHERE app_server_request_id = '1')
       BEGIN SELECT RAISE(ABORT, 'reject answer'); END`);
   } else {
@@ -273,13 +273,52 @@ it.each(["initial", "deferred", "nested"])("isolates a permanent %s receipt fail
     if (phase === "nested") expect(storage.get_pending_interaction(bad)?.last_error).toBe("outer event");
     expect(manager.flush_responses()).toEqual([{ threadId: "thread-2", turnId: null }]);
     expect(manager.flush_responses()).toEqual([]);
-    expect(storage.get_pending_interaction(bad)).toMatchObject({ status: "pending", response_json: null, resolved_at: null });
+    expect(storage.get_pending_interaction(bad)).toMatchObject({ status: "receipt_pending", response_json: null, resolved_at: null });
+    expect(manager.list_interactions().find(row => row.interactionId === bad)).toMatchObject({
+      status: "receipt_pending", terminal: false, recommendedAction: "inspect_diagnostics",
+    });
+    expect(manager.list_interactions({ status: "pending" })).toEqual([]);
+    expect(storage.count_pending_interactions()).toBe(0);
     expect(interaction_events(storage, bad).map(row => row.event_type)).toEqual(["created"]);
     expect(storage.get_pending_interaction(good)?.status).toBe("auto_declined");
     expect(interaction_events(storage, good).map(row => row.event_type)).toEqual(["auto_declined", "created"]);
     expect(diagnostic).toHaveBeenCalledExactlyOnceWith("interaction_receipt_failed",
       expect.objectContaining({ interaction_id: bad, sqlite_code: 1811 }));
     expect(() => manager.answer(bad, { decision: "accept" }, generation)).toThrow();
+    manager.orphan_live({ process_generation: 3, reason: "exit" });
+    storage.run("DROP TRIGGER reject_one");
+    const owner = phase === "initial" ? new PendingInteractionManager(storage) : manager;
+    expect(owner.flush_responses()).toEqual([{ threadId: "thread-1", turnId: null }]);
+    expect(manager.flush_responses()).toEqual([]);
+    expect(storage.get_pending_interaction(bad)).toMatchObject({ status: "auto_declined", auto_resolved: 1 });
+    expect(interaction_events(storage, bad).map(row => row.event_type)).toEqual(["auto_declined", "created"]);
+    expect(diagnostic).toHaveBeenCalledTimes(1);
     expect(frames).toEqual([1, 2]);
   } finally { diagnostic.mockRestore(); }
+});
+
+it("keeps a delivered manual answer redacted and unanswerable while its receipt is rejected", async () => {
+  const frames: unknown[] = [];
+  storage.upsert_tracked_turn({ turn_id: "turn", thread_id: "thread", status: "running", process_generation: 3 });
+  const { interactionId: id } = manager.create({
+    ...request, method: TOOL_USER_INPUT_METHOD,
+    params: { threadId: "thread", turnId: "turn", questions: [{ id: "q", isSecret: true }] },
+    send_response: async (response, _redacted, reserve) => { reserve(); frames.push(response); },
+  });
+  const waiter = manager.wait_for_response(id, request);
+  storage.run(`CREATE TRIGGER reject_answer BEFORE UPDATE ON pending_interactions
+    BEGIN SELECT RAISE(ABORT, 'reject answer'); END`);
+  const answer = { answers: { q: "secret-answer" } };
+  await expect(manager.answer(id, answer, generation)).rejects.toMatchObject({ errcode: 1811 });
+  expect(await waiter).toEqual(frames[0]);
+  expect(storage.pending_for_turn(storage.get_tracked_turn("turn")!)).toEqual([]);
+  expect(storage.get_pending_interaction(id)?.status).toBe("receipt_pending");
+  expect(() => manager.answer(id, answer, generation)).toThrow(/no longer answerable/);
+  expect(JSON.stringify(storage.deferred_interaction_receipts())).not.toContain("secret-answer");
+  storage.run("DROP TRIGGER reject_answer");
+  expect(manager.flush_responses()).toEqual([{ threadId: "thread", turnId: "turn" }]);
+  expect(storage.get_pending_interaction(id)).toMatchObject({ status: "answered", response_redacted: 1 });
+  expect(storage.get_latest_status_snapshot("interaction_receipt")).toBeNull();
+  expect(JSON.stringify([interaction_events(storage, id), storage.get_pending_interaction(id)])).not.toContain("secret-answer");
+  expect(frames).toHaveLength(1);
 });
