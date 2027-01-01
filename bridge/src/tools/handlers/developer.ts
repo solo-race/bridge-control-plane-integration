@@ -178,22 +178,19 @@ export const gitCreateBranchHandler: ToolHandler = async (input, context) => saf
 });
 
 export const gitFetchHandler: ToolHandler = async (input, context, signal) => safeTool<GitFetchInput>("repo_git_fetch", input, async (args) => {
-  const repo = context.registry.get(args.repo_id);
-  const result = await new GitRemoteService(repo.root, new OperationsPolicy(repo.operations), signal).fetch(args);
+  const result = await new GitRemoteService(context.registry.bind(args.repo_id), signal).fetch(args);
   audit({ tool: "repo_git_fetch", repo_id: args.repo_id });
   return createSuccessEnvelope(result, result.branch ? `Fetched ${result.remote}/${result.branch} at ${result.fetched_sha}.` : `Fetched branches from ${result.remote}.`);
 });
 
 export const gitPullHandler: ToolHandler = async (input, context, signal) => safeTool<GitPullInput>("repo_git_pull", input, async (args) => {
-  const repo = context.registry.get(args.repo_id);
-  const result = await new GitRemoteService(repo.root, new OperationsPolicy(repo.operations), signal).pull(args);
+  const result = await new GitRemoteService(context.registry.bind(args.repo_id), signal).pull(args);
   audit({ tool: "repo_git_pull", repo_id: args.repo_id });
   return createSuccessEnvelope(result, `Pulled ${result.remote}/${result.branch} into ${result.local_branch} (${result.strategy}). HEAD: ${result.head_after}.`);
 });
 
 export const gitPushHandler: ToolHandler = async (input, context, signal) => safeTool<GitPushInput>("repo_git_push", input, async (args) => {
-  const repo = context.registry.get(args.repo_id);
-  const result = await new GitRemoteService(repo.root, new OperationsPolicy(repo.operations), signal).push(args);
+  const result = await new GitRemoteService(context.registry.bind(args.repo_id), signal).push(args);
   audit({ tool: "repo_git_push", repo_id: args.repo_id, counts: { force_with_lease: Number(result.force_with_lease) } });
   return createSuccessEnvelope(result, `Pushed ${result.source_sha} to ${result.remote}/${result.branch}${result.force_with_lease ? " with lease" : ""}.`);
 });

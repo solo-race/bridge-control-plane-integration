@@ -1,21 +1,22 @@
-import { homedir } from "node:os";
 import { join } from "node:path";
-import { configExposureIssue } from "../config/store.js";
+import { z } from "zod";
 import { FileDeliverySchema, type DownloadFileInput, type DownloadFileResult } from "../contracts/file-transfer.contract.js";
 import { DelegationRunStore } from "../delegation/run-store.js";
 import { isArtifactReadError, RepoReaderError } from "../runtime/errors.js";
 import { atomicWriteFile, isNotFoundError } from "../runtime/fs-helpers.js";
 import { sha256 } from "../runtime/sha256.js";
+import { serviceEvent } from "../runtime/telemetry.js";
 import { readBoundStatus } from "./agent-run-public-state.js";
 import { readFilePrefix } from "./bounded-read.js";
 import { createDelegationPathFilter } from "./codex-task-policy.js";
 import { IgnoreEngine } from "./ignore-engine.js";
+import { parseReceiptJson, ReceiptError, receiptDirectory, receiptExists, receiptIssue } from "./receipt-storage.js";
 import type { RootRegistry } from "./root-registry.js";
 
 type Delivery = NonNullable<DownloadFileResult["delivery"]>;
 type Receipt = "last_prepared_chunk" | "last_error";
 type Artifact = { registry: RootRegistry; key: string; digest: string };
-const UNAVAILABLE = "DELIVERY_RECEIPT_UNAVAILABLE";
+const StoredReceiptSchema = z.object({ key: z.string(), receipt: z.unknown() });
 
 // Bind to the same public evidence as repo_codex_review, not a model report,
 // caller-supplied hash, or a successful execution/commit/push assumption.
@@ -46,18 +47,26 @@ export async function bindRunFile(
 
 // Two small, independent slots per artifact. Never write into the checkout,
 // mutate a runner status, save bytes or claim the receiver persisted them.
-async function receiptPath({ registry, key }: Artifact, kind: Receipt) {
-  const path = join(homedir(), ".local", "state", "codex-workspace", "delivery", `${key}.${kind}.json`);
-  if (await configExposureIssue(path, registry.list().map(repo => repo.root))) throw new Error(UNAVAILABLE);
-  return path;
+function receiptPath(directory: string, key: string, kind: Receipt) {
+  return join(directory, `${key}.${kind}.json`);
+}
+
+function receiptWarning(error: unknown) {
+  const issue = receiptIssue(error);
+  if (issue === "INTERNAL_ERROR") serviceEvent("delivery_receipt_internal_error", {}, error);
+  return `DELIVERY_RECEIPT_${issue}`;
 }
 
 export async function recordDelivery(artifact: Artifact, receipt: NonNullable<Delivery[Receipt]>) {
   try {
-    const path = await receiptPath(artifact, "code" in receipt ? "last_error" : "last_prepared_chunk");
-    await atomicWriteFile(path, JSON.stringify({ key: artifact.key, receipt }), 0o600);
-  } catch {
-    return UNAVAILABLE;
+    const directory = (await receiptDirectory(artifact.registry, "delivery", true))!;
+    const path = receiptPath(directory, artifact.key, "code" in receipt ? "last_error" : "last_prepared_chunk");
+    await receiptExists(path);
+    await atomicWriteFile(path, JSON.stringify({ key: artifact.key, receipt }), 0o600, { createParents: false });
+  } catch (error) {
+    // The caller already prepared the bytes (or observed a source failure).
+    // Losing optional evidence must not replace that result.
+    return receiptWarning(error);
   }
 }
 
@@ -67,15 +76,25 @@ export function deliveryError(error: RepoReaderError) {
 }
 
 export async function queryDelivery(artifact: Artifact, source_error: Delivery["source_error"], warnings: string[]): Promise<Delivery> {
+  function warn(error: unknown) {
+    const warning = receiptWarning(error);
+    if (!warnings.includes(warning)) warnings.push(warning);
+  }
+  const directory = await receiptDirectory(artifact.registry, "delivery").catch(error => { warn(error); });
   async function read(kind: Receipt) {
+    if (!directory) return null;
+    const path = receiptPath(directory, artifact.key, kind);
     try {
-      const { buffer, truncated } = await readFilePrefix(await receiptPath(artifact, kind), 1024);
-      if (truncated) throw new Error(UNAVAILABLE);
-      const saved = JSON.parse(buffer.toString("utf8"));
-      if (saved.key !== artifact.key) throw new Error(UNAVAILABLE);
-      return FileDeliverySchema.shape[kind].parse(saved.receipt);
+      if (!await receiptExists(path)) return null;
+      const { buffer, truncated } = await readFilePrefix(path, 1024);
+      if (truncated) throw new ReceiptError("INVALID");
+      const saved = StoredReceiptSchema.safeParse(parseReceiptJson(buffer.toString("utf8")));
+      if (!saved.success || saved.data.key !== artifact.key) throw new ReceiptError("INVALID");
+      const parsed = FileDeliverySchema.shape[kind].safeParse(saved.data.receipt);
+      if (!parsed.success || !parsed.data) throw new ReceiptError("INVALID");
+      return parsed.data;
     } catch (error) {
-      if (!isNotFoundError(error) && !warnings.includes(UNAVAILABLE)) warnings.push(UNAVAILABLE);
+      if (!isNotFoundError(error)) warn(error);
       return null;
     }
   }

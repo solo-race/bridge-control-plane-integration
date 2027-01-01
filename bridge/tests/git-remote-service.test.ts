@@ -4,11 +4,17 @@ import { join } from "node:path";
 import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { GitRemoteService } from "../src/services/git-remote-service.js";
 import { GitService } from "../src/services/git-service.js";
-import { OperationsPolicy } from "../src/services/operations-policy.js";
+import type { OperationsPolicyConfig } from "../src/services/operations-policy.js";
+import { RootRegistry } from "../src/services/root-registry.js";
 import { commitFile, createGitRemoteFixture, git } from "./fixtures/git-remote-fixture.js";
 
 const repo = { repo_id: "fixture" };
 const ship = { enabled: true, git_stage_enabled: true, git_commit_enabled: true, cleanup_enabled: true };
+
+async function remoteService(root: string, operations: OperationsPolicyConfig) {
+  const registry = await RootRegistry.fromConfig({ repos: [{ ...repo, root, operations, display_name: "Fixture" }] });
+  return new GitRemoteService(registry.bind(repo.repo_id));
+}
 
 async function setup(pushMode?: "disabled" | "force-with-lease") {
   const sandbox = await mkdtemp(join(tmpdir(), "bridge-git-sync-"));
@@ -19,15 +25,14 @@ async function setup(pushMode?: "disabled" | "force-with-lease") {
   vi.stubEnv("HOME", sandbox);
   vi.stubEnv("XDG_CONFIG_HOME", sandbox);
   const fixture = await createGitRemoteFixture(sandbox);
-  const policy = new OperationsPolicy({ ...ship, git_push_mode: pushMode });
-  return { ...fixture, peer: join(sandbox, "peer"), service: new GitRemoteService(fixture.root, policy) };
+  return { ...fixture, peer: join(sandbox, "peer"), service: await remoteService(fixture.root, { ...ship, git_push_mode: pushMode }) };
 }
 
 describe("GitRemoteService", { timeout: 15_000 }, () => {
   test("requires ship operations but not validation or any additional grant", async () => {
     const { root, service } = await setup();
     for (const key of Object.keys(ship)) {
-      const disabled = new GitRemoteService(root, new OperationsPolicy({ ...ship, [key]: false }));
+      const disabled = await remoteService(root, { ...ship, [key]: false });
       const error = { code: "OPERATIONS_DISABLED" };
       await expect(disabled.fetch(repo)).rejects.toMatchObject(error);
       await expect(disabled.pull(repo)).rejects.toMatchObject(error);
@@ -41,14 +46,14 @@ describe("GitRemoteService", { timeout: 15_000 }, () => {
     const input = { ...repo, branch: "main" };
     await expect(service.fetch(input)).resolves.toMatchObject({ fetched_sha: base });
     await commitFile(root, "allowed local commit");
-    const commits = new GitRemoteService(root, new OperationsPolicy({
+    const commits = await remoteService(root, {
       enabled: true, git_stage_enabled: true, git_commit_enabled: true, git_push_mode: "force-with-lease"
-    }));
+    });
     await expect(commits.push(input)).rejects.toMatchObject({ code: "OPERATIONS_DISABLED" });
     for (const force of [false, true]) {
       await expect(service.push({ ...input, force })).rejects.toMatchObject({ code: "OPERATIONS_DISABLED" });
     }
-    const ordinary = new GitRemoteService(root, new OperationsPolicy(ship));
+    const ordinary = await remoteService(root, ship);
     await expect(ordinary.push({ ...input, force: true })).rejects.toMatchObject({ code: "OPERATIONS_DISABLED" });
     expect(await git(remote, "rev-parse", "main")).toBe(base);
     await expect(ordinary.push(input)).resolves.toMatchObject({ force_with_lease: false });
@@ -380,7 +385,7 @@ describe("GitRemoteService", { timeout: 15_000 }, () => {
     const { root, service } = await setup();
     const nested = join(root, "nested");
     await mkdir(nested);
-    const child = new GitRemoteService(nested, new OperationsPolicy(ship));
+    const child = await remoteService(nested, ship);
     await expect(child.fetch(repo)).rejects.toMatchObject({ code: "GIT_ERROR" });
     await git(root, "init", "--bare", "nearby");
     const input = { ...repo, remote: "nearby", branch: "main" };

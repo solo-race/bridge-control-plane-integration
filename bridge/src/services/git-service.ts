@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, readlink, realpath } from "node:fs/promises";
-import { dirname, join, posix } from "node:path";
+import { dirname, join } from "node:path";
 import { sha256 } from "../runtime/sha256.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { delegationControlArtifactGitExcludes, isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { hasFsErrorCode } from "../runtime/fs-helpers.js";
-import { assertWorktreePaths } from "./git-operation-safety.js";
+import { assertWorktreePaths, createWorktreePathCheck } from "./git-operation-safety.js";
 import { validateRepoPath } from "./path-sandbox.js";
 import { runGitBounded } from "./git-exec.js";
 import { exactBranchSha, localSourceRef } from "./git-refs.js";
@@ -164,8 +164,7 @@ export class GitService {
   async pathStates(paths: readonly string[], includeIndex = false): Promise<GitPathState[]> {
     const normalized = [...new Set(paths.map(validateRepoPath))].sort((a, b) => a.localeCompare(b));
     if (normalized.length === 0) return [];
-    await assertWorktreePaths(this.root, normalized);
-    const root = await realpath(this.root);
+    const root = await assertWorktreePaths(this.root, normalized);
     const indexEntries = includeIndex ? await this.indexEntries(normalized) : undefined;
     const states: GitPathState[] = [];
     for (const path of normalized) {
@@ -244,35 +243,31 @@ export class GitService {
   }
 
   private async statusPaths(files: StatusFile[]) {
-    const checked = new Map<string, string | undefined>();
+    const check = createWorktreePathCheck(this.root);
     const seen = new Set<string>();
     const visible: StatusFile[] = [];
     for (const file of files) {
       if (file.index !== "?") {
+        // Never hide an overlapping tracked change or an index entry.
+        await check(file.path);
+        if (file.original_path) await check(file.original_path);
         visible.push(file);
         continue;
       }
       // Git normally lists an untracked checkout as "dir/". A partial or
       // stale .git marker or Windows junction can make Git enumerate its
       // contents instead. Collapse only untracked descendants to the boundary.
-      const parent = posix.dirname(file.path);
-      if (parent !== "." && !checked.has(parent)) {
-        try {
-          await assertWorktreePaths(this.root, [file.path]);
-          checked.set(parent, undefined);
-        } catch (error) {
-          const boundary = error instanceof RepoReaderError && error.diagnostics.opaque_parent;
-          if (typeof boundary !== "string") throw error;
-          checked.set(parent, boundary + "/");
-        }
+      let path = file.path;
+      try {
+        await check(path);
+      } catch (error) {
+        const boundary = error instanceof RepoReaderError && error.diagnostics.opaque_parent;
+        if (typeof boundary !== "string") throw error;
+        path = boundary + "/";
       }
-      const path = checked.get(parent) ?? file.path;
       if (!seen.has(path)) visible.push({ ...file, path });
       seen.add(path);
     }
-    // Never hide an overlapping tracked change or an index entry.
-    await assertWorktreePaths(this.root, files.filter(file => file.index !== "?")
-      .flatMap(({ path, original_path }) => original_path ? [path, original_path] : [path]));
     return visible;
   }
 

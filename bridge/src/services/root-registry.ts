@@ -29,6 +29,7 @@ const ConfigSchema = z.object({
 
 export type RepoConfig = z.infer<typeof RepoConfigSchema>;
 type RegisteredRepo = { repo: RepoConfig; rootId: string };
+export type RepositoryBinding = { repo: RepoConfig; assertCurrent: () => void };
 type RepoReaderConfig = z.infer<typeof ConfigSchema>;
 type RepoReaderConfigInput = z.input<typeof ConfigSchema>;
 
@@ -107,16 +108,31 @@ export class RootRegistry {
     }));
   }
 
-  get(repoId: string): RepoConfig {
+  private entry(repoId: string): RegisteredRepo {
     const entry = this.repos.find(({ repo }) => repo.repo_id === repoId);
     if (!entry) {
       throw new RepoReaderError("UNKNOWN_REPO", `Unknown repo_id: ${repoId}`);
     }
-    // A different directory can take over the same canonical path after registration.
-    const current = lstatSync(entry.repo.root, { bigint: true, throwIfNoEntry: false });
-    if (directoryId(current) !== entry.rootId) {
-      throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "The approved repository root has moved.");
-    }
+    return entry;
+  }
+
+  // Bind the registration once, but do not cache its identity check.
+  bind(repoId: string): RepositoryBinding {
+    const entry = this.entry(repoId);
+    return { repo: entry.repo, assertCurrent: () => assertCurrent(entry) };
+  }
+
+  get(repoId: string): RepoConfig {
+    const entry = this.entry(repoId);
+    assertCurrent(entry);
     return entry.repo;
+  }
+}
+
+function assertCurrent({ repo, rootId }: RegisteredRepo): void {
+  // A different directory can take over the same canonical path after registration.
+  const current = lstatSync(repo.root, { bigint: true, throwIfNoEntry: false });
+  if (directoryId(current) !== rootId) {
+    throw new RepoReaderError("SYMLINK_ESCAPE_REJECTED", "The approved repository root has moved.");
   }
 }

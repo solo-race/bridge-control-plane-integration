@@ -229,8 +229,12 @@ To query delivery of an existing run artifact or retry just that file:
 3. If the original is missing or replaced, the metadata query still reports
    its recorded digest, with `size_bytes: null`. Restore the original bytes
    before retrying. Bridge keeps no copy and does not upload to external
-   media services. `DELIVERY_RECEIPT_UNAVAILABLE` means the private transfer
-   record could not be read or saved.
+   media services. Receipt warnings distinguish storage I/O
+   (`DELIVERY_RECEIPT_UNAVAILABLE`), a rejected path
+   (`DELIVERY_RECEIPT_PATH_REJECTED`), a damaged record
+   (`DELIVERY_RECEIPT_INVALID`), and an unexpected internal failure
+   (`DELIVERY_RECEIPT_INTERNAL_ERROR`). A receipt write warning does not
+   invalidate a prepared range or show that it needs to be sent again.
 
 These calls do not invoke a model, change a run outcome, commit or push.
 
@@ -561,10 +565,12 @@ is rejected, including after failure or restart. Bridge never retries Git.
 **Read-only.** Query the same `repo_id` and `operation_id`, including after a
 lost response. Returns the original request, start and deadline, and either
 `running`, `succeeded` with the Git result, `failed` with an error, or `unknown`
-if the outcome cannot be confirmed. A crash may leave a running receipt
-until the deadline. Failure does not roll back partial changes. For an
-unknown or missing receipt inspect the checkout and remote before considering
-a new write. Receipts are local to the Bridge account and repository root
+if the outcome cannot be confirmed. A crash or terminal receipt write error
+may leave a running receipt until the deadline. This cannot establish whether
+Git already changed local or remote state. Receipt errors distinguish missing
+or damaged records, rejected paths, storage I/O and internal failures. When
+the outcome cannot be confirmed, inspect the checkout and remote before
+considering a new write. Receipts are local to the Bridge account and repository root
 in `~/.local/state/codex-workspace/git`, outside registered checkouts. Keep
 them to preserve duplicate protection; they contain no Git transport output.
 

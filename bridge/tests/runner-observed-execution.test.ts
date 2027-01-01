@@ -388,11 +388,11 @@ test("damaged or exposed delivery storage cannot supply evidence or change the c
   for (const damaged of [JSON.stringify({ ...receipt, key: sha256("another run") }), "x".repeat(1025)]) {
     await writeFile(savedPath, damaged);
     expect(await service.download({ ...file, max_bytes: 0 })).toMatchObject({
-      warnings: ["DELIVERY_RECEIPT_UNAVAILABLE"], delivery: { last_prepared_chunk: null }
+      warnings: ["DELIVERY_RECEIPT_INVALID"], delivery: { last_prepared_chunk: null }
     });
   }
   useDeliveryHome(root);
-  expect(await service.download(file)).toMatchObject({ ...chunk, warnings: ["DELIVERY_RECEIPT_UNAVAILABLE"] });
+  expect(await service.download(file)).toMatchObject({ ...chunk, warnings: ["DELIVERY_RECEIPT_PATH_REJECTED"] });
   await expect(readdir(join(root, ".local"))).rejects.toMatchObject({ code: "ENOENT" });
 }, 30_000);
 

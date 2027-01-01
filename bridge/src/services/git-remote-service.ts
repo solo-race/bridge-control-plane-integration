@@ -9,8 +9,9 @@ import { hasShipOperations } from "../policies/operations-defaults.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { assertWorktreePaths, gitOperationEnv } from "./git-operation-safety.js";
 import { exactBranchSha, localSourceRef } from "./git-refs.js";
-import type { OperationsPolicy } from "./operations-policy.js";
+import { OperationsPolicy } from "./operations-policy.js";
 import { runProcessWithTail } from "./process-exec.js";
+import type { RepositoryBinding } from "./root-registry.js";
 
 const TAIL_BYTES = 16 * 1024;
 const PATH_LIST_BYTES = 4 * 1024 * 1024;
@@ -32,12 +33,17 @@ function pathsOverlap(left: Set<string>, right: Set<string>): boolean {
 }
 
 export class GitRemoteService {
+  private readonly root: string;
+  private readonly policy: OperationsPolicy;
+
   constructor(
-    private readonly root: string | (() => string),
-    private readonly policy: OperationsPolicy,
+    private readonly binding: RepositoryBinding,
     private readonly signal?: AbortSignal,
     private readonly timeoutMs = 120_000
-  ) {}
+  ) {
+    this.root = binding.repo.root;
+    this.policy = new OperationsPolicy(binding.repo.operations);
+  }
 
   async fetch({ remote = "origin", branch }: GitFetchInput): Promise<GitFetchResult> {
     await this.checkRemote(remote);
@@ -54,13 +60,17 @@ export class GitRemoteService {
     const head_before = await this.head(args.expected_head_sha);
     await this.assertClean();
     const fetched_sha = await this.fetchBranch(remote, branch);
-    await this.checkMergePaths(head_before, fetched_sha, args.ff_only);
-    // The worktree may have changed while the transport was running.
+    const { paths, deleted } = await this.mergePaths(head_before, fetched_sha, args.ff_only);
+    await this.assertClean();
+    // A prospective path list is not a filesystem approval. Validate its
+    // parents in one fresh pass after the status check.
+    this.binding.assertCurrent();
+    await assertWorktreePaths(this.root, paths, deleted);
+    // The checkout can change during either fetch or the parent walk.
     if (await this.currentBranch() !== local_branch) {
-      throw new RepoReaderError("GIT_HEAD_MISMATCH", "The checked-out branch changed during fetch.");
+      throw new RepoReaderError("GIT_HEAD_MISMATCH", "The checked-out branch changed while preparing the pull.");
     }
     await this.head(head_before);
-    await this.assertClean();
     const strategy = args.ff_only ? "ff-only" : "no-ff";
     try {
       await this.git([
@@ -193,7 +203,7 @@ export class GitRemoteService {
     }
   }
 
-  private async checkMergePaths(head: string, fetched: string, ffOnly = false): Promise<void> {
+  private async mergePaths(head: string, fetched: string, ffOnly = false) {
     // ORT can redirect incoming files after a directory rename and overwrite ignored
     // paths even with --no-overwrite-ignore. Preview the merge without touching the index.
     const [tree, ...conflicts] = ffOnly ? [fetched] : await this.pathList([
@@ -225,9 +235,9 @@ export class GitRemoteService {
     if (pathsOverlap(changed, ignored)) {
       throw new RepoReaderError("GIT_ERROR", "Incoming changes overlap ignored local files or directories. Inspect them before pulling.");
     }
-    // Untracked directories may be separately owned checkouts even when
-    // the incoming files do not yet exist, and will not show up as ignored.
-    await assertWorktreePaths(typeof this.root === "function" ? this.root() : this.root, paths, deleted);
+    // Untracked directories may contain separately owned checkouts that
+    // don't show up as ignored. The caller must validate the actual paths.
+    return { paths, deleted };
   }
 
   private async pathList(args: string[], exitCodes = [0]): Promise<string[]> {
@@ -259,10 +269,12 @@ export class GitRemoteService {
         if (process.env[key]) env[key] = process.env[key];
       }
     }
-    const cwd = typeof this.root === "function" ? this.root() : this.root;
+    // Keep the identity check immediately before spawning, including for
+    // synchronous tool calls and for the merge after a long fetch.
+    this.binding.assertCurrent();
     const diagnostics = { outcome_unknown: Boolean(options.transport) };
     const result = await runProcessWithTail({
-      executable: "git", args, cwd, env, signal: this.signal, timeout_ms: this.timeoutMs,
+      executable: "git", args, cwd: this.root, env, signal: this.signal, timeout_ms: this.timeoutMs,
       tail_bytes: options.tailBytes ?? TAIL_BYTES
     }).catch(() => {
       throw new RepoReaderError("GIT_ERROR", this.signal?.aborted

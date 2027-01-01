@@ -1,11 +1,13 @@
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { mkdir, mkdtemp, open, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { GitStartInputSchema, type GitOperationInput } from "../src/contracts/git-remote.contract.js";
 import { readGitOperation, startGitOperation } from "../src/services/git-operation.js";
+import { GitRemoteService } from "../src/services/git-remote-service.js";
+import * as processExec from "../src/services/process-exec.js";
 import { RootRegistry } from "../src/services/root-registry.js";
-import { gitOperationHandler, gitStartHandler } from "../src/tools/handlers/developer.js";
+import { gitOperationHandler, gitPushHandler, gitStartHandler } from "../src/tools/handlers/developer.js";
 import { commitFile, createGitRemoteFixture, git } from "./fixtures/git-remote-fixture.js";
 
 const ship = { enabled: true, git_stage_enabled: true, git_commit_enabled: true, cleanup_enabled: true };
@@ -39,6 +41,44 @@ async function finished(registry: RootRegistry, input: GitOperationInput) {
 }
 
 describe("tracked Git transfers", { timeout: 20_000 }, () => {
+  test.each(["inline", "tracked"])("rejects a replaced root immediately before %s transport", async mode => {
+    const { registry, root, remote, sandbox } = await setup();
+    const moved = root + "-original";
+    const replacement = root + "-replacement";
+    await git(sandbox, "clone", "--no-hardlinks", remote, replacement);
+    const original = processExec.runProcessWithTail;
+    const run = vi.spyOn(processExec, "runProcessWithTail").mockImplementation(async input => {
+      const result = await original(input);
+      if (input.args[0] === "rev-parse" && input.args.includes("HEAD^{commit}")) {
+        await rename(root, moved);
+        await rename(replacement, root);
+      }
+      return result;
+    });
+    try {
+      const request = { action: "push", branch: "replaced-root" } as const;
+      const context = { registry };
+      if (mode === "inline") {
+        await expect(gitPushHandler({ repo_id: id.repo_id, branch: request.branch }, context)).resolves.toMatchObject({
+          isError: true, structuredContent: { error: { code: "SYMLINK_ESCAPE_REJECTED" } }
+        });
+      } else {
+        await startGitOperation(registry, { ...id, request });
+        const dir = join(sandbox, ".local", "state", "codex-workspace", "git");
+        await vi.waitFor(async () => expect((await readdir(dir)).some(file => file.endsWith(".result.json"))).toBe(true));
+        await rename(root, replacement);
+        await rename(moved, root);
+        expect(await finished(registry, id)).toMatchObject({
+          status: "failed", error: { code: "SYMLINK_ESCAPE_REJECTED", retryable: false }
+        });
+      }
+      expect(await git(remote, "for-each-ref", "refs/heads/replaced-root")).toBe("");
+      expect(run.mock.calls.some(([input]) => input.args.includes("push"))).toBe(false);
+    } finally {
+      run.mockRestore();
+    }
+  });
+
   test("denies unauthorized push modes before reserving a tracked action", async () => {
     const { registry, repos, remote, base, root } = await setup();
     const noPush = await RootRegistry.fromConfig({ repos: [
@@ -159,6 +199,46 @@ describe("tracked Git transfers", { timeout: 20_000 }, () => {
       status: "unknown", error: { code: "GIT_RECEIPT_MISSING", retryable: false }
     });
     await expect(startGitOperation(registry, input)).rejects.toThrow(/already reserved/);
+  });
+
+  test("successful Git transport is not replayed when the terminal receipt directory is replaced", async () => {
+    const { registry, root, remote, sandbox } = await setup();
+    const dir = join(sandbox, ".local", "state", "codex-workspace", "git");
+    const moved = dir + "-moved";
+    const exposed = join(root, "exposed");
+    await mkdir(exposed);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const original = GitRemoteService.prototype.push;
+    const push = vi.spyOn(GitRemoteService.prototype, "push").mockImplementationOnce(async function (
+      this: GitRemoteService, args
+    ) {
+      const result = await original.call(this, args);
+      await rename(dir, moved);
+      await symlink(exposed, dir, process.platform === "win32" ? "junction" : "dir");
+      return result;
+    });
+    try {
+      const input = { ...id, request: { action: "push", branch: "release" } } as const;
+      const start = await startGitOperation(registry, input);
+      await vi.waitFor(() => expect(log).toHaveBeenCalledWith(expect.stringContaining("git_receipt_write_failed")));
+      expect(await git(remote, "rev-parse", "release")).toBe(await git(root, "rev-parse", "HEAD"));
+      expect(await readdir(exposed)).toEqual([]);
+      await expect(readGitOperation(registry, input)).rejects.toMatchObject({
+        diagnostics: { reason: "GIT_RECEIPT_PATH_REJECTED" }
+      });
+      await rm(dir);
+      await rename(moved, dir);
+      const [claim] = await readdir(dir);
+      await writeFile(join(dir, claim), JSON.stringify({ ...start, deadline_at: new Date(0).toISOString() }));
+      expect(await readGitOperation(registry, input)).toMatchObject({
+        status: "unknown", error: { code: "GIT_RECEIPT_MISSING", retryable: false }
+      });
+      await expect(startGitOperation(registry, input)).rejects.toThrow(/already reserved/);
+      expect(push).toHaveBeenCalledTimes(1);
+    } finally {
+      push.mockRestore();
+      log.mockRestore();
+    }
   });
 
   test("requires ship mode, a private receipt path, and a bounded exact Git request", async () => {
