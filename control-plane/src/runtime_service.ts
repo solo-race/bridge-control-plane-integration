@@ -16,7 +16,7 @@ import {
   compact_permission_profiles, compact_provider_capabilities, compact_rate_limits, compact_sandbox_readiness,
   compact_skills, RUNTIME_CAPABILITIES_CACHE_TTL_SECONDS, runtime_health_subset, schema_methods_block,
 } from "./runtime_capabilities.js";
-import { sandbox_value_from_policy } from "./tool_inputs.js";
+import { runtime_policy } from "./tool_inputs.js";
 import type { ToolService } from "./tools.js";
 import { command_signal, scheduling_workers, type CommandArgs } from "./worker_service.js";
 
@@ -321,10 +321,8 @@ export class RuntimeService {
     projectId ||= project_id_for_path(cwd);
     this.check_allowed_root(cwd);
     const timeout_seconds = bounded_int(args.timeout_seconds ?? 30, 1, 300);
-    const sandbox = config.inherit_permissions ? null
-      : optional_string(args.sandbox) || sandbox_value_from_policy(config.default_sandbox_policy);
-    const approvalPolicy = config.inherit_permissions ? null
-      : optional_string(args.approval_policy) || config.default_approval_policy;
+    const runtimePolicy = runtime_policy(args, config);
+    const { effectiveSandbox: sandbox, effectiveApprovalPolicy: approvalPolicy } = runtimePolicy;
     const model = optional_string(args.model) || config.default_model;
     const checks: Payload[] = [];
     function add(name: string, status: string, message: string, details: Payload = {}) {
@@ -371,7 +369,8 @@ export class RuntimeService {
       probeOperation = this.ctx.operations.codex_submit_task({
         operation_type: "start_chat", project_id: projectId, cwd,
         message: "MCP PREFLIGHT / DO NOT MODIFY FILES\nConfirm briefly that this Codex turn can read the current workspace. Do not modify files.",
-        title: "MCP preflight probe", model, sandbox, approval_policy: approvalPolicy,
+        title: "MCP preflight probe", model,
+        sandbox: runtimePolicy.requestedSandbox, approval_policy: runtimePolicy.requestedApprovalPolicy,
         client_request_id: "preflight:" + path_key(cwd) + ":" + Math.floor(Date.now() / 1000),
         timeout_seconds, first_message_max_chars: 2000,
       });
@@ -384,7 +383,7 @@ export class RuntimeService {
       : checks.some(item => item.status === "warning") ? "warning" : "ok";
     return this.ctx.attach_agent_guidance({
       ok: status !== "error", status, cwd, projectId, requestedProjectId,
-      workflowKind: optional_string(args.workflow_kind) || "plan", model, sandbox, approvalPolicy, checks,
+      workflowKind: optional_string(args.workflow_kind) || "plan", model, sandbox, approvalPolicy, runtimePolicy, checks,
       runtimeCapabilities: runtime_health_subset(capabilities, { cache_age_seconds: capabilities.cacheState?.ageSeconds ?? null }),
       probeOperation, nextRecommendedAction: status === "ok" ? "start_workflow" : "inspect_diagnostics",
       recommendedPollAfterSeconds: 0, pollRecommended: false,

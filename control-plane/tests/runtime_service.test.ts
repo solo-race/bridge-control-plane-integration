@@ -143,17 +143,24 @@ it("checks exact Bridge grants and never submits a probe by default", async () =
 });
 
 it("validates live probes, refuses ungranted cwd and preserves inherited permissions", async () => {
-  const { service, root, project } = service_fixture({ execution_mode: "client", inherit_permissions: true });
+  const { service, config, root, project } = service_fixture({ execution_mode: "client", inherit_permissions: true });
   const submitted = vi.spyOn(service.operations, "codex_submit_task").mockReturnValue({ ok: true, operationId: "probe" });
   await expect(service.runtime.codex_preflight_project_run({ cwd: root, live_probe: true }))
     .rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
   expect(submitted).not.toHaveBeenCalled();
   const result = await service.runtime.codex_preflight_project_run({ cwd: project, live_probe: true, sandbox: "danger-full-access" });
-  expect(result).toMatchObject({ sandbox: null, approvalPolicy: null, probeOperation: { operationId: "probe" } });
+  expect(result).toMatchObject({
+    sandbox: "danger-full-access", approvalPolicy: null, probeOperation: { operationId: "probe" },
+    runtimePolicy: { requestedSandbox: "danger-full-access", effectiveSandbox: "danger-full-access", appliedSandbox: null },
+  });
   expect(submitted).toHaveBeenCalledWith(expect.objectContaining({
-    cwd: project, operation_type: "start_chat", sandbox: null, approval_policy: null,
+    cwd: project, operation_type: "start_chat", sandbox: "danger-full-access", approval_policy: null,
     message: expect.stringContaining("DO NOT MODIFY FILES"),
   }));
+  config.allowed_sandboxes = ["read-only"];
+  await expect(service.runtime.codex_preflight_project_run({ cwd: project, live_probe: true, sandbox: "danger-full-access" }))
+    .rejects.toMatchObject({ code: "CODEX_PERMISSION_DENIED" });
+  expect(submitted).toHaveBeenCalledOnce();
 });
 
 it("restarts only when requested and persists repair feedback", async () => {

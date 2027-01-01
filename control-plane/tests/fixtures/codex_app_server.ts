@@ -68,7 +68,20 @@ for await (const line of createInterface({ input: process.stdin })) {
       process.stderr.write("diagnostic".repeat(20_000));
       reply({ text: "Σ".repeat(150_000) }); break;
     }
-    case "thread/start": reply({ thread: { id: "thread" }, params }); break;
+    case "thread/start":
+    case "thread/resume":
+    case "thread/fork": {
+      assert(!("sandboxPolicy" in params));
+      if (params.model === "reject-permissions") {
+        emit({ id, error: { code: -32602, message: "Managed sandbox denies Full Access." } });
+        break;
+      }
+      const type = params.sandbox === "danger-full-access" ? "dangerFullAccess"
+        : params.sandbox === "read-only" ? "readOnly" : "workspaceWrite";
+      const thread = { id: method === "thread/fork" ? "branch" : params.threadId ?? "thread" };
+      reply({ method, params, thread, sandbox: { type }, approvalPolicy: params.approvalPolicy ?? "on-request" });
+      break;
+    }
     case "review/start": {
       if (params.target.instructions === "hold review receipt") {
         const receipt = { reviewThreadId: "detached", turn: { id: "review-turn", status: "completed",

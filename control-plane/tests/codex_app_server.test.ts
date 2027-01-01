@@ -345,32 +345,42 @@ it("single-flights concurrent initialization and handles out-of-order, large and
   expect(events.findIndex(e => e.method === "initialized")).toBeLessThan(events.findIndex(e => e.method === "slow"));
 });
 
-it("allows model settings without bypassing permission inheritance on start, resume, turn or fork", async () => {
-  config.inherit_permissions = true;
-  const start = await client.thread_start({ ...overrides, cwd: root, reasoning_effort: "high" });
+it("omits inherited fields and sends explicit permissions in the correct thread and turn wire formats", async () => {
+  const start = await client.thread_start({
+    cwd: root, model: "custom", reasoning_effort: "high", approval_policy: null, sandbox_policy: null,
+  });
   expect(start.params).toEqual({
     cwd: root, serviceName: "codex-control-plane-mcp", model: "custom", config: { model_reasoning_effort: "high" },
   });
   const resume = await client.thread_resume("thread", root, 3, { model: "custom", reasoning_effort: "high" });
   expect(resume.params).toEqual({ threadId: "thread", cwd: root, model: "custom", config: { model_reasoning_effort: "high" } });
+  const explicit = await client.thread_start({ ...overrides, cwd: root });
+  expect(explicit.params).toMatchObject({ approvalPolicy: "never", sandbox: "workspace-write" });
+  expect(explicit.params).not.toHaveProperty("sandboxPolicy");
+  expect((await client.thread_resume("thread", root, 3, { sandbox_policy: { type: "dangerFullAccess" } })).params)
+    .toEqual({ threadId: "thread", cwd: root, sandbox: "danger-full-access" });
+  expect(() => client.thread_fork({ thread_id: "thread", config: { default_permissions: "other" } })).toThrow("fork_config");
   const fork = await client.thread_fork({
-    thread_id: "thread", cwd: root, approval_policy: "never", sandbox: "workspace-write", config: { default_permissions: "other" },
+    thread_id: "thread", cwd: root, approval_policy: "never", sandbox: "workspace-write", config: { model_reasoning_effort: "high" },
   });
-  expect(fork.params).toEqual({ threadId: "thread", cwd: root, ephemeral: false });
+  expect(fork.params).toEqual({
+    threadId: "thread", cwd: root, ephemeral: false, approvalPolicy: "never", sandbox: "workspace-write",
+    config: { model_reasoning_effort: "high" },
+  });
   const started = await start_turn("hold");
   expect(started.params).toEqual({
     threadId: "thread", cwd: root, model: "custom", effort: "high", summary: "auto", input: [{ type: "text", text: "hold" }],
+    approvalPolicy: "never", sandboxPolicy: overrides.sandbox_policy,
   });
   expect(storage.get_tracked_turn(started.turn.id)).toMatchObject({
     status: "running", process_generation: 1, request_id: String(started._requestId), chat_id: "chat", project_path: root,
   });
   await client.turn_interrupt({ thread_id: "thread", turn_id: started.turn.id });
   expect(storage.get_tracked_turn(started.turn.id)?.status).toBe("interrupted");
-  config.inherit_permissions = false;
-  const explicit = await client.thread_start({ ...overrides, cwd: root });
-  expect(explicit.params).toMatchObject({ approvalPolicy: "never", sandboxPolicy: overrides.sandbox_policy });
-  expect((await client.thread_fork({ thread_id: "thread", sandbox: "read-only", config: { a: 1 } })).params)
-    .toMatchObject({ sandbox: "read-only", config: { a: 1 } });
+  config.allowed_sandboxes = ["read-only"];
+  expect(() => client.thread_start({ ...overrides, cwd: root })).toThrow("Local policy denies sandbox");
+  expect(() => client.thread_fork({ thread_id: "thread", sandbox: "workspace-write" })).toThrow("Local policy denies sandbox");
+  await expect(start_turn("must not run")).rejects.toThrow("Local policy denies sandbox");
 });
 
 it("tracks start/steer, late registration, snapshots and first-message delivery", async () => {

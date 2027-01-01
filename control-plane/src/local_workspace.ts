@@ -86,6 +86,7 @@ export function local_config({ execution_mode = "client" } = {}): ServerConfig {
   // Deliberately skip ServerConfig.load: the remote config, permissions,
   // project roots and central worker database do not apply here.
   const config = new ServerConfig({
+    inherit_permissions: false,
     projects_root: root,
     projects_registry_path: join(state, "projects.json"),
     kb_history_projects_root: join(state, "history"),

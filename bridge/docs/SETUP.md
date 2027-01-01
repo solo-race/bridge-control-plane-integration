@@ -450,9 +450,13 @@ In the `repo_write_codex_task` payload, request permissions for this run:
 Both options are optional. `sandbox` accepts `read-only`, `workspace-write`,
 or `danger-full-access` (no Codex sandbox). `approval_policy` accepts `on-request`,
 `on-failure`, `untrusted`, or `never`. Omit either to use the runtime's defaults.
-With `CODEX_MCP_PERMISSION_MODE=inherit`, Codex resolves permissions from its own
-configuration and session instead of applying these overrides. Runtime permissions
-do not change the task's authorized paths.
+The default is inheritance unless local defaults are configured. Even with
+`CODEX_MCP_PERMISSION_MODE=inherit`, explicit fields override inherited defaults.
+Set the same optional comma-separated `CODEX_MCP_ALLOWED_SANDBOXES` and
+`CODEX_MCP_ALLOWED_APPROVAL_POLICIES` on the client and worker to limit them.
+An excluded setting or an unconfirmed explicit override fails before model input.
+The App Server still enforces its local policy. Runtime permissions do not grant
+Bridge any new paths, Git capabilities or operating-system privileges.
 
 ### Queue a new Pi task
 

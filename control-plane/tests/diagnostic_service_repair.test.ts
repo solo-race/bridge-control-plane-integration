@@ -343,7 +343,7 @@ it("retries a failed plan with a new runtime policy, linked lineage and a replay
   const action = "retry_workflow_with_runtime_policy", workflow_id = first.workflowId;
   const preview = await repair(action, { workflow_id, sandbox: "read-only" });
   expect(preview).toMatchObject({
-    dryRun: true, result: { wouldCreateWorkflow: true, runtimePolicy: { effectiveSandbox: "workspace-write" } },
+    dryRun: true, result: { wouldCreateWorkflow: true, runtimePolicy: { effectiveSandbox: "read-only" } },
   });
   const args = {
     workflow_id, sandbox: "danger-full-access", approval_policy: "never", client_request_id: "retry", dry_run: false,
@@ -424,12 +424,14 @@ it("refuses to relabel an existing workflow on conflicting retry IDs, including 
   expect(storage.list_workflows()).toHaveLength(2);
   const result = await service.diagnostics.codex_repair_issue(args);
   const request = operation_request_from_row(storage.get_operation(result.result.newPlanOperationId)!);
-  expect(request).not.toHaveProperty("sandbox");
-  expect(request).not.toHaveProperty("approval_policy");
-  expect(result.result.runtimePolicy).toMatchObject({ source: "codex", effectiveSandbox: null, effectiveApprovalPolicy: null });
-  const repeated = await service.diagnostics.codex_repair_issue({ ...args, sandbox: "read-only" });
+  expect(request).toMatchObject({ sandbox: "danger-full-access", approval_policy: "never" });
+  expect(result.result.runtimePolicy).toMatchObject({ source: "codex", effectiveSandbox: "danger-full-access", effectiveApprovalPolicy: "never" });
+  const repeated = await service.diagnostics.codex_repair_issue(args);
   expect(repeated.result).toMatchObject({ idempotent: true, newWorkflowId: result.result.newWorkflowId });
   expect(storage.list_workflows()).toHaveLength(3);
+  const changed = await service.diagnostics.codex_repair_issue({ ...args, sandbox: "read-only" });
+  expect(changed.result.newWorkflowId).not.toBe(result.result.newWorkflowId);
+  expect(changed.result.runtimePolicy).toMatchObject({ requestedSandbox: "read-only", effectiveSandbox: "read-only" });
   expect(JSON.parse(storage.get_workflow(second.workflowId)!.metadata_json)).not.toHaveProperty("replacesWorkflowId");
 });
 

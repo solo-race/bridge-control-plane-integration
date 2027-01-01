@@ -8,7 +8,7 @@ import { operation_client_request_id, operation_request_payload } from "./operat
 import { dedup_metadata_for_result } from "./operation_service_prompts.js";
 import { is_sqlite_busy, sqlite_busy_details } from "./storage_database.js";
 import {
-  apply_operation_policy, DEFAULT_TOOL_START_TIMEOUT_SECONDS, PI_SELECTION_FIELDS, PI_THINKING_LEVELS, validate_output_schema,
+  apply_operation_policy, DEFAULT_TOOL_START_TIMEOUT_SECONDS, PI_SELECTION_FIELDS, PI_THINKING_LEVELS, validate_fork_config, validate_output_schema,
 } from "./tool_inputs.js";
 import type { ToolService } from "./tools.js";
 
@@ -86,7 +86,7 @@ function validate_target_fields(args: Payload, kind: string, message: string | n
   }
   if (kind === "fork_thread") {
     if (!optional_string(args.source_thread_id)) throw invalid_argument("codex_submit_task fork_thread requires source_thread_id");
-    if (args.fork_config != null && !isObject(args.fork_config)) throw invalid_argument("fork_config must be an object when provided.");
+    validate_fork_config(args.fork_config);
   }
   for (const name of ["output_schema", "input_items"]) {
     if (args[name] == null || (name === "input_items" && args[name] === "")) continue;
@@ -296,9 +296,6 @@ export function submit_task(ctx: ToolService, input: Payload): Payload {
     const metadata = dedup?.action === "continue_existing_chat" ? dedup : null;
     const operation_type = metadata ? "send_message" : kind;
     const request = operation_request_payload(actual, { operation_type, message });
-    if (config.inherit_permissions) {
-      for (const key of ["sandbox", "approval_policy", "fork_config"]) delete request[key];
-    }
     if (actual._resolved_thread_id) request._resolved_thread_id = actual._resolved_thread_id;
     if (actual._resolved_project_path) request._resolved_project_path = actual._resolved_project_path;
     if (metadata) {

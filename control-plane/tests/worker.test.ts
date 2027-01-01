@@ -61,8 +61,11 @@ it("submits on a client and dispatches exactly once under competing workers and 
   await join();
   const row = storage.get_operation(operation_id)!;
   expect(row).toMatchObject({ status: "running", thread_id: "thread", attempt_count: 1, lease_owner: null });
-  expect(JSON.parse(row.result_json)).toMatchObject({ effectiveSandboxPolicy: null, effectiveApprovalPolicy: null });
-  expect((await client.call("codex_get_operation_status", { operation_id })).turnId).toBe(row.turn_id);
+  expect(JSON.parse(row.result_json)).toMatchObject({ effectiveSandboxPolicy: { type: "readOnly" }, effectiveApprovalPolicy: "never" });
+  expect(await client.call("codex_get_operation_status", { operation_id })).toMatchObject({
+    turnId: row.turn_id, runtimePolicy: { requestedSandbox: "read-only", requestedApprovalPolicy: "never",
+      appliedSandbox: "read-only", appliedApprovalPolicy: "never", appliedSource: "thread/start" },
+  });
   expect(client.app_server).toBeNull();
   expect(peer.service.app_server).toBeNull();
 });
@@ -115,7 +118,7 @@ it("reports executable runners, and only schedules operations those runners can 
 });
 
 it("separates query-side configuration mismatch from incompatible worker admission", async () => {
-  const { worker, client, makeWorker, storage, project_id } = setup();
+  const { worker, client, makeWorker, storage, project_id } = setup({ inherit_permissions: false });
   const other = makeWorker({ default_approval_policy: "never" });
   const beat = { status: "running", role: "worker", last_error: null };
   other.heartbeat(beat);
@@ -365,7 +368,7 @@ it("enforces project, agent, thread and Pi slot limits but ignores stale running
 });
 
 it("serializes broad writes and overlapping resource keys and lets disjoint writes run", () => {
-  const { worker, add, storage } = setup();
+  const { worker, add, storage } = setup({ inherit_permissions: false });
   const write = { sandbox: "workspace-write" };
   const lock = (row: Payload) => {
     const decision = worker.can_start_operation(row);
@@ -460,7 +463,7 @@ it("retains the project lock when stored resource hints are malformed or unresol
 });
 
 it("counts scheduled writers once per project even if locks are lost and excludes the retrying operation", () => {
-  const { worker, add, storage, makeWorker } = setup();
+  const { worker, add, storage, makeWorker } = setup({ inherit_permissions: false });
   const write = { sandbox: "workspace-write" };
   const first = add("first", {}, write, ["one", "two"]);
   const second = add("second", {}, write, ["three"]);
@@ -520,7 +523,7 @@ it.each([
 });
 
 it("does not assume a read-only override was applied during cross-config recovery", () => {
-  const { worker, submit, storage, add, makeWorker } = setup();
+  const { worker, submit, storage, add, makeWorker } = setup({ inherit_permissions: false });
   const first = submit("recovered by an inheriting worker", { sandbox: "read-only", resource_keys: ["one"] });
   const peer = makeWorker({ inherit_permissions: true });
   const now = now_iso();
@@ -571,7 +574,7 @@ it("compares write-lock owners by exact project identity, including a missing pr
 });
 
 it("blocks Pi writes across all resource hints without matching unrelated colon-prefixed project IDs", () => {
-  const { worker, add, storage } = setup();
+  const { worker, add, storage } = setup({ inherit_permissions: false });
   const codex = add("first", { project_id: "repo:a" }, { sandbox: "workspace-write" }, ["file"]);
   const pi = add("pi", { project_id: "repo" }, { runner: "pi_rpc" }, ["other"]);
   const same = add("same", { project_id: "repo:a" }, { runner: "pi_rpc" }, ["other"]);

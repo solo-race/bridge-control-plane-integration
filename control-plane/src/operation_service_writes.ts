@@ -1,13 +1,12 @@
 import { bounded_int, canonical_json, isObject, now_iso, optional_string, required_string, type Payload } from "./common.js";
 import { canonical_existing_path, is_allowed_path, path_key, project_id_for_path } from "./config.js";
 import { redact_payload, redact_text } from "./diagnostics.js";
-import { busy, invalid_argument, project_not_found, send_failed, thread_not_found } from "./errors.js";
-import { extract_thread_id, extract_turn_id } from "./operation_payloads.js";
+import { busy, CodexMcpError, invalid_argument, permission_denied, project_not_found, send_failed, thread_not_found } from "./errors.js";
+import { extract_thread_id, extract_turn_id, operation_request_from_row } from "./operation_payloads.js";
 import { dedup_metadata_for_result } from "./operation_service_prompts.js";
 import {
-  apply_plan_mode_runtime_policy, approval_policy_for_send, approval_policy_for_start, collaboration_mode,
-  DEFAULT_TOOL_START_TIMEOUT_SECONDS, runtime_policy_public_fields, sandbox_policy, sandbox_policy_for_send,
-  sandbox_value_from_policy, turn_start_input_items, UI_RELOAD_NOTE, validate_output_schema,
+  collaboration_mode, DEFAULT_TOOL_START_TIMEOUT_SECONDS, record_applied_policy, runtime_policy,
+  runtime_policy_public_fields, sandbox_policy, turn_start_input_items, UI_RELOAD_NOTE, validate_fork_config, validate_output_schema,
 } from "./tool_inputs.js";
 import type { ToolService } from "./tools.js";
 
@@ -41,6 +40,14 @@ export class OperationWrites {
 
   private signal(args: Payload): AbortSignal | undefined {
     return this.ctx.operation_tasks.get(args._operation_id)?.controller.signal;
+  }
+
+  private policy_receipt(operation_id: string, policy: Payload, denial: CodexMcpError | null) {
+    const request = operation_request_from_row(this.ctx.storage.get_operation(operation_id)!);
+    return {
+      request_json: canonical_json({ ...request, _runtime_policy: policy }, true),
+      ...(denial && { status: "failed", phase: "failed", last_error: denial.message, completed_at: now_iso(), next_attempt_at: null }),
+    };
   }
 
   async codex_send_message(args: Payload): Promise<Payload> {
@@ -151,18 +158,8 @@ export class OperationWrites {
       if (storage.get(`SELECT 1 FROM codex_operations WHERE thread_id = ? AND status = 'running'
           AND phase = 'recovery_pending' AND turn_id IS NULL`, [thread_id])) throw busy(thread_id, "recovery_pending");
     }
-    apply_plan_mode_runtime_policy(args, { config });
-    let approval_policy: string | null = null, sandbox: Payload | null = null;
-    if (!config.inherit_permissions) {
-      if (thread_id) {
-        const row = catalog.get_thread_row(thread_id);
-        approval_policy = approval_policy_for_send(args.approval_policy, row, config.default_approval_policy);
-        sandbox = sandbox_policy_for_send(args.sandbox, row, config.default_sandbox_policy);
-      } else {
-        approval_policy = approval_policy_for_start(args.approval_policy, config.default_approval_policy);
-        sandbox = sandbox_policy(args.sandbox) || config.default_sandbox_policy;
-      }
-    }
+    const policy = runtime_policy(args, config);
+    const approval_policy = policy.effectiveApprovalPolicy, sandbox = sandbox_policy(policy.effectiveSandbox);
     const model = optional_string(args.model), reasoning_effort = optional_string(args.reasoning_effort);
     const mode = collaboration_mode(args.collaboration_mode, { model, reasoning_effort, config });
     const start = { cwd, approval_policy, sandbox_policy: sandbox, model, timeout_seconds };
@@ -175,28 +172,33 @@ export class OperationWrites {
       if (operation_id && storage.get_operation(operation_id)?.lease_owner !== this.ctx.worker_owner) {
         throw send_failed("Lost the operation lease before thread setup.");
       }
+      let thread: Payload;
       if (thread_id) {
         if (prompt_id && !operation_id) storage.update_prompt_submission(prompt_id, {
           status: "starting_turn", chat_id, thread_id, project_id, updated_at: now_iso(),
         });
-        await client.thread_resume(thread_id, cwd, timeout_seconds, { model, reasoning_effort });
+        thread = await client.thread_resume(thread_id, cwd, timeout_seconds, { model, reasoning_effort, approval_policy, sandbox_policy: sandbox });
+        if (extract_thread_id(thread) !== thread_id) throw permission_denied("thread/resume did not confirm the requested thread.");
       } else {
         if (prompt_id && !operation_id) storage.update_prompt_submission(prompt_id, { status: "starting_thread", project_id, updated_at: now_iso() });
-        const thread = await client.thread_start({ ...start, reasoning_effort });
+        thread = await client.thread_start({ ...start, reasoning_effort });
         thread_id = extract_thread_id(thread);
         if (!thread_id) throw send_failed("thread/start did not return thread id");
         chat_id = thread_id;
       }
       // Persist the created thread before naming it or sending any input. A
       // retry after this point must resume this thread, not create another.
-      const generation = client.process_generation;
+      const generation = thread._processGeneration ?? client.process_generation;
+      const denial = record_applied_policy(policy, config, thread, resume ? "thread/resume" : "thread/start");
       await storage.persist_receipt(() => {
-        const starting = { status: "starting_turn", chat_id, thread_id, project_id, updated_at: now_iso() };
+        const starting = { status: denial ? "failed" : "starting_turn", chat_id, thread_id, project_id, updated_at: now_iso() };
         if (operation_id) storage.update_dispatch(operation_id, this.ctx.worker_owner, {
           ...starting, phase: "starting_turn", cwd, app_server_generation: generation,
+          ...this.policy_receipt(operation_id, policy, denial),
         });
         if (prompt_id) storage.update_prompt_submission(prompt_id, starting);
       });
+      if (denial) throw denial;
       signal?.throwIfAborted();
       if (!client.running || generation !== client.process_generation) throw send_failed("The thread owner is no longer running.");
       if (!resume && args.title) await client.thread_name_set(thread_id, String(args.title));
@@ -207,7 +209,10 @@ export class OperationWrites {
         if (resume) catalog.require_bound_thread(thread_id, project_id, cwd);
       }
       result = await client.turn_start({
-        ...start, thread_id, input_items: turn_start_input_items(message, args), effort: reasoning_effort || config.default_effort,
+        // Reuse the server's verified policy, not a type-only replacement
+        // that could drop its workspace or network restrictions.
+        ...start, sandbox_policy: sandbox ? thread.sandbox : null, thread_id,
+        input_items: turn_start_input_items(message, args), effort: reasoning_effort || config.default_effort,
         summary: config.default_summary, collaboration_mode: mode, output_schema: isObject(args._output_schema) ? args._output_schema : null,
         chat_id, project_id, project_path: cwd,
         before_write: operation_id ? (requestId, generation) => {
@@ -257,7 +262,7 @@ export class OperationWrites {
       updated_at: status?.updated_at ?? null, updatedAt: status?.updated_at ?? null,
       ...(resume ? { note: UI_RELOAD_NOTE } : {}),
       ...(isObject(args._input_item_state) ? { inputItemState: { ...args._input_item_state } } : {}),
-      ...runtime_policy_public_fields(args._runtime_policy),
+      ...runtime_policy_public_fields(policy),
       ...dedup_metadata_for_result(isObject(args._dedup_metadata) ? args._dedup_metadata : null),
     };
   }
@@ -277,6 +282,8 @@ export class OperationWrites {
     if (workflow_id) {
       if (!workflow) throw invalid_argument("Codex workflow was not found.", { workflow_id });
       if (optional_string(workflow.execution_turn_id)) {
+        workflows.require_replay_permissions(workflow, workflow.execution_operation_id, args._runtime_policy
+          ? { sandbox: args._runtime_policy.requestedSandbox, approval_policy: args._runtime_policy.requestedApprovalPolicy } : args);
         return { ...workflows.workflow_status_payload(workflow, options), idempotent: true, idempotencyScope: "execute" };
       }
       const plan = storage.get_latest_plan_for_turn(String(workflow.plan_turn_id));
@@ -373,14 +380,13 @@ export class OperationWrites {
     if (!cwd || !is_allowed_path(cwd, config.allowed_roots)) throw invalid_argument("Requested cwd is outside the allowlist.", { cwd: cwd || args.cwd });
     let project_id = optional_string(args.project_id);
     const model = optional_string(args.model), ephemeral = !!args.ephemeral, timeout_seconds = timeout(args);
-    const approval_policy = config.inherit_permissions ? null : approval_policy_for_start(args.approval_policy, config.default_approval_policy);
-    const sandbox = config.inherit_permissions ? null : sandbox_value_from_policy(
-      args.sandbox === "respect_existing" ? config.default_sandbox_policy : sandbox_policy(args.sandbox) || config.default_sandbox_policy,
-    );
-    if (args.fork_config != null && !isObject(args.fork_config)) throw invalid_argument("fork_config must be an object when provided.");
+    const policy = runtime_policy(args, config);
+    const { effectiveApprovalPolicy: approval_policy, effectiveSandbox: sandbox } = policy;
+    validate_fork_config(args.fork_config);
     const client = await this.ctx.app();
     this.signal(args)?.throwIfAborted();
     let thread_id = optional_string(args._resolved_thread_id), attempted_at = optional_string(args._fork_start_attempted_at);
+    const recovered = !!thread_id;
     let fork_result: Payload;
     if (thread_id) {
       fork_result = { thread: { id: thread_id }, cwd, recovered: true };
@@ -391,7 +397,7 @@ export class OperationWrites {
       // marker must be durable before the RPC, even if it never responds.
       const request = {
         ...args, _fork_start_attempted: true, _fork_start_attempted_at: attempted_at, _fork_source_thread_id: source_thread_id,
-        _fork_runtime_policy: { approvalPolicy: approval_policy, sandbox, model, ephemeral },
+        _runtime_policy: policy,
       };
       if (operation_id) storage.update_dispatch(operation_id, this.ctx.worker_owner, {
         status: "starting_thread", phase: "starting_thread", request_json: canonical_json(request, true),
@@ -403,7 +409,9 @@ export class OperationWrites {
           thread_id: source_thread_id, cwd, approval_policy, sandbox, model, config: args.fork_config, ephemeral, timeout_seconds,
         });
       } catch (error) {
-        if (!operation_id) throw error;
+        if (!operation_id || (error instanceof CodexMcpError && (error.details.rpcRejected || error.code === "CODEX_PERMISSION_DENIED"))) {
+          throw error;
+        }
         const detail = redact_text(error instanceof Error ? error.message : String(error), { max_chars: 500 });
         return this.mark_fork_start_unknown_after_attempt(
           { operation_id, cwd, app_server_generation: client.process_generation }, request,
@@ -420,19 +428,23 @@ export class OperationWrites {
       throw invalid_argument("Forked thread cwd is outside the allowlist.", { cwd: result_cwd || fork_result.cwd || cwd });
     }
     project_id ||= project_id_for_path(result_cwd);
+    const denial = recovered ? null : record_applied_policy(policy, config, fork_result, "thread/fork");
     const forkState = fork_state({ ...args, cwd: result_cwd }, thread_id, attempted_at);
     const forkResult = redact_payload(fork_result);
     const base = {
       ok: true, accepted: true, operationType: "fork_thread", chat_id: thread_id, chatId: thread_id, thread_id, threadId: thread_id,
       project_id, projectId: project_id, sourceThreadId: source_thread_id, forkState, effectiveApprovalPolicy: approval_policy,
       effectiveSandbox: sandbox, effectiveCwd: result_cwd, effectiveModel: model, appServerGeneration: generation, forkResult,
+      ...runtime_policy_public_fields(policy),
     };
     const status = forkState.hasInitialMessage ? "starting_turn" : "completed";
     if (operation_id) await storage.persist_receipt(() => storage.update_dispatch(operation_id, this.ctx.worker_owner, {
       status, phase: status, chat_id: thread_id, thread_id, project_id, cwd: result_cwd, result_json: JSON.stringify(base),
       last_error: null, completed_at: forkState.hasInitialMessage ? null : now_iso(), updated_at: now_iso(),
       next_attempt_at: null, app_server_generation: generation,
+      ...this.policy_receipt(operation_id, policy, denial),
     }));
+    if (denial) throw denial;
     if (!forkState.hasInitialMessage) return {
       ...base, status, phase: status, pollRecommended: false, nextRecommendedAction: "read_forked_thread", recommendedPollAfterSeconds: 0,
     };

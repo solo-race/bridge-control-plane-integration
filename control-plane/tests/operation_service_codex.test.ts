@@ -114,30 +114,176 @@ it("forwards model, image and schema options and persists structured output for 
   const next = await run({ operation_type: "send_message", chat_id: "thread", message: "follow up", model, reasoning_effort });
   expect(next, next.lastError).toMatchObject({ threadId: "thread", status: "running" });
   expect(next.turnId).not.toBe(first.turnId);
-  expect(resume).toHaveBeenCalledWith("thread", project, 300, { model, reasoning_effort });
+  expect(resume).toHaveBeenCalledWith("thread", project, 300, { model, reasoning_effort, sandbox_policy: null, approval_policy: null });
   expect(start).toHaveBeenCalledTimes(1);
 });
 
-it("applies policy floors only for Plan Mode and respects inherited permissions", async () => {
+it("uses configured Plan Mode defaults without elevating an explicit read-only request", async () => {
   const { service, config, run, settle } = worker();
   const turns = vi.spyOn(await service.app(), "turn_start");
+  config.inherit_permissions = false;
   config.default_approval_policy = "never";
   config.default_sandbox_policy = { type: "dangerFullAccess" };
   const requested = { sandbox: "read-only", approval_policy: "on-request" };
   const plan = await run({ ...requested, collaboration_mode: "plan" });
   expect(plan).toMatchObject({
-    effectiveSandbox: "danger-full-access", requestedSandbox: "read-only", effectiveApprovalPolicy: "never",
-    requestedApprovalPolicy: "on-request", runtimePolicyAdjusted: true,
+    effectiveSandbox: "read-only", requestedSandbox: "read-only", effectiveApprovalPolicy: "on-request",
+    requestedApprovalPolicy: "on-request", runtimePolicyAdjusted: false,
   });
   expect(turns.mock.calls[0][0]).toMatchObject({
-    sandbox_policy: { type: "dangerFullAccess" }, approval_policy: "never", collaboration_mode: { mode: "plan" },
+    sandbox_policy: { type: "readOnly" }, approval_policy: "on-request", collaboration_mode: { mode: "plan" },
   });
   settle(plan.turnId, "draft");
   await run({ ...requested, message: "ordinary" });
   expect(turns.mock.calls[1][0]).toMatchObject({ sandbox_policy: { type: "readOnly" }, approval_policy: "on-request" });
-  config.inherit_permissions = true;
-  await run({ ...requested, message: "inherited" });
-  expect(turns.mock.calls[2][0]).toMatchObject({ sandbox_policy: null, approval_policy: null });
+  await run({ collaboration_mode: "plan", message: "configured" });
+  expect(turns.mock.calls[2][0]).toMatchObject({ sandbox_policy: { type: "dangerFullAccess" }, approval_policy: "never" });
+});
+
+it("persists each inherited or overridden field through the real start and resume RPCs, terminal poll and replay", async () => {
+  const { service, config, run, settle, submit } = worker();
+  config.allowed_sandboxes = ["workspace-write", "danger-full-access"];
+  config.allowed_approval_policies = ["never", "on-request"];
+  const client = await service.app();
+  const turns = vi.spyOn(client, "turn_start");
+  const native = await run();
+  expect(native.runtimePolicy).toMatchObject({
+    source: "codex", requestedSandbox: null, requestedApprovalPolicy: null, effectiveSandbox: null, effectiveApprovalPolicy: null,
+    appliedSource: "thread/start", appliedSandbox: "workspace-write", appliedApprovalPolicy: "on-request",
+  });
+  expect(turns.mock.calls[0][0]).toMatchObject({ sandbox_policy: null, approval_policy: null });
+  settle(native.turnId, "native");
+  const args = { operation_type: "send_message", chat_id: "thread", message: "explicit", sandbox: "danger-full-access",
+    client_request_id: "override" };
+  const full = await run(args);
+  expect(full.runtimePolicy).toMatchObject({
+    source: "codex", requestedSandbox: "danger-full-access", effectiveSandbox: "danger-full-access", requestedApprovalPolicy: null,
+    effectiveApprovalPolicy: null, appliedSource: "thread/resume", appliedSandbox: "danger-full-access", appliedApprovalPolicy: "on-request",
+  });
+  expect(turns.mock.calls[1][0]).toMatchObject({ sandbox_policy: { type: "dangerFullAccess" }, approval_policy: null });
+  settle(full.turnId, "done");
+  expect(await service.call("codex_get_operation_status", { operation_id: full.operationId })).toMatchObject({
+    status: "completed", runtimePolicy: full.runtimePolicy,
+  });
+  expect(submit(args)).toMatchObject({ idempotent: true, runtimePolicy: full.runtimePolicy });
+  const approval = await run({ message: "partial", approval_policy: "never" });
+  expect(approval.runtimePolicy).toMatchObject({
+    requestedSandbox: null, effectiveSandbox: null, appliedSandbox: "workspace-write", appliedApprovalPolicy: "never",
+  });
+  expect(turns.mock.calls[2][0]).toMatchObject({ sandbox_policy: null, approval_policy: "never" });
+  expect(turns).toHaveBeenCalledTimes(3);
+});
+
+it("passes the confirmed workspace policy to the turn without publishing its local details", async () => {
+  const { service, storage, run } = worker();
+  const client = await service.app();
+  const sandbox = { type: "workspaceWrite", writableRoots: ["private-root"], networkAccess: false, excludeTmpdirEnvVar: true };
+  vi.spyOn(client, "thread_start").mockResolvedValueOnce({ thread: { id: "thread" }, sandbox, approvalPolicy: "untrusted" });
+  const turns = vi.spyOn(client, "turn_start");
+  const opened = await run({ sandbox: "workspace-write" });
+  expect(opened).toMatchObject({
+    status: "running", runtimePolicy: { appliedSandbox: "workspace-write", appliedApprovalPolicy: "untrusted" },
+  });
+  expect(turns.mock.calls[0][0].sandbox_policy).toEqual(sandbox);
+  expect(storage.get_operation(opened.operationId)?.request_json).not.toContain("private-root");
+  expect(JSON.stringify(await service.call("codex_get_operation_status", { operation_id: opened.operationId })))
+    .not.toContain("private-root");
+});
+
+it.each([true, false])("keeps missing inherited evidence unknown; requires confirmation for local limits (%s)", async restricted => {
+  const { service, config, run } = worker();
+  if (restricted) config.allowed_approval_policies = ["on-request"];
+  const client = await service.app();
+  vi.spyOn(client, "thread_start").mockResolvedValueOnce({ thread: { id: "thread" }, params: { approvalPolicy: "on-request" } });
+  const turns = vi.spyOn(client, "turn_start");
+  expect(await run()).toMatchObject({
+    status: restricted ? "failed" : "running",
+    runtimePolicy: { requestedApprovalPolicy: null, effectiveApprovalPolicy: null, appliedApprovalPolicy: null, appliedSandbox: null },
+    ...(restricted && { lastError: expect.stringContaining("approval_policy=unknown") }),
+  });
+  expect(turns).toHaveBeenCalledTimes(restricted ? 0 : 1);
+});
+
+it.each([
+  [{ sandbox: { type: "readOnly", writableRoots: ["private"] }, approvalPolicy: "never" }, "read-only", "never"],
+  [{ sandbox: { type: "dangerFullAccess" }, approvalPolicy: "on-request" }, "danger-full-access", "on-request"],
+  [{ params: { sandbox: "danger-full-access", approvalPolicy: "never" } }, null, null],
+  [{ sandbox: { type: "future" }, approvalPolicy: { granular: "private" } }, null, null],
+] as const)("rejects unconfirmed or mismatched App Server permissions without input or retry: %j", async (reply, appliedSandbox, appliedApprovalPolicy) => {
+  const { service, run, storage, operations } = worker();
+  const client = await service.app();
+  const start = vi.spyOn(client, "thread_start").mockResolvedValueOnce({ thread: { id: "thread" }, ...reply });
+  const turns = vi.spyOn(client, "turn_start");
+  const failed = await run({ sandbox: "danger-full-access", approval_policy: "never" });
+  expect(failed).toMatchObject({
+    status: "failed", turnId: null, attemptCount: 1, lastError: expect.stringContaining("App Server thread/start"),
+    runtimePolicy: { requestedSandbox: "danger-full-access", effectiveSandbox: "danger-full-access", appliedSandbox,
+      appliedApprovalPolicy, appliedSource: "thread/start" },
+  });
+  expect(JSON.stringify(failed.runtimePolicy)).not.toContain("private");
+  expect(storage.get_prompt_submission_by_operation(failed.operationId)?.status).toBe("failed");
+  await operations.run_operation(failed.operationId);
+  expect(start).toHaveBeenCalledTimes(1);
+  expect(turns).not.toHaveBeenCalled();
+});
+
+it("rechecks local authorization on dispatch and on inherited receipts", async () => {
+  const { service, config, submit, operations, status, run } = worker();
+  const client = await service.app();
+  const start = vi.spyOn(client, "thread_start"), turns = vi.spyOn(client, "turn_start");
+  const queued = submit({ sandbox: "danger-full-access" });
+  config.allowed_sandboxes = ["read-only"];
+  await operations.run_operation(queued.operationId);
+  expect(status(queued.operationId)).toMatchObject({ status: "failed", lastError: expect.stringContaining("Local policy denies sandbox") });
+  expect(start).not.toHaveBeenCalled();
+  expect(await run({ message: "inherit" })).toMatchObject({
+    status: "failed", runtimePolicy: { appliedSandbox: "workspace-write", requestedSandbox: null },
+  });
+  expect(turns).not.toHaveBeenCalled();
+});
+
+it.each(["start_chat", "fork_thread"])("does not retry an explicit %s permissions rejection from App Server", async operation_type => {
+  const { service, project, run, operations } = worker();
+  const client = await service.app();
+  const turns = vi.spyOn(client, "turn_start");
+  const request = vi.spyOn(client, operation_type === "start_chat" ? "thread_start" : "thread_fork");
+  const failed = await run({ operation_type, model: "reject-permissions", sandbox: "danger-full-access",
+    ...(operation_type === "fork_thread" && { source_thread_id: "source", cwd: project }) });
+  expect(failed).toMatchObject({
+    status: "failed", turnId: null, lastError: "Managed sandbox denies Full Access.",
+    runtimePolicy: { effectiveSandbox: "danger-full-access", appliedSandbox: null, appliedSource: null },
+  });
+  await operations.run_operation(failed.operationId);
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(turns).not.toHaveBeenCalled();
+});
+
+it("requires the resumed thread's own confirmation, not the previous turn's policy", async () => {
+  const { service, run, settle } = worker();
+  const first = await run({ sandbox: "danger-full-access" });
+  settle(first.turnId, "done");
+  const client = await service.app();
+  vi.spyOn(client, "thread_resume").mockResolvedValueOnce({ thread: { id: "thread" }, sandbox: { type: "readOnly" } });
+  const turns = vi.spyOn(client, "turn_start");
+  expect(await run({ message: "resume", operation_type: "send_message", chat_id: "thread", sandbox: "danger-full-access" }))
+    .toMatchObject({ status: "failed", runtimePolicy: { appliedSandbox: "read-only", appliedSource: "thread/resume" } });
+  expect(turns).not.toHaveBeenCalled();
+});
+
+it("checks the fork receipt before reporting completion or resuming for an initial turn", async () => {
+  const { service, run, project } = worker();
+  const client = await service.app();
+  const fork = vi.spyOn(client, "thread_fork"), resume = vi.spyOn(client, "thread_resume"), turns = vi.spyOn(client, "turn_start");
+  const args = { operation_type: "fork_thread", source_thread_id: "source", cwd: project, sandbox: "danger-full-access" };
+  expect(await run({ ...args, message: null })).toMatchObject({
+    status: "completed", runtimePolicy: { appliedSandbox: "danger-full-access", appliedSource: "thread/fork" },
+  });
+  fork.mockResolvedValueOnce({ thread: { id: "branch2" }, sandbox: { type: "readOnly" } });
+  expect(await run(args)).toMatchObject({
+    status: "failed", runtimePolicy: { appliedSandbox: "read-only", appliedSource: "thread/fork" },
+  });
+  expect(resume).not.toHaveBeenCalled();
+  expect(turns).not.toHaveBeenCalled();
 });
 
 it("acknowledges direct start, rejects busy send, and executes a plan on a known thread", async () => {

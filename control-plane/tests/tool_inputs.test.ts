@@ -5,10 +5,10 @@ import { describe, expect, test } from "vitest";
 import { type Payload } from "../src/common.js";
 import { canonical_existing_path, ServerConfig } from "../src/config.js";
 import {
-  apply_plan_mode_runtime_policy, approval_policy_for_send, approval_policy_for_start, collaboration_mode,
+  apply_operation_policy, collaboration_mode,
   extract_structured_report, image_input_detail, normalize_local_image_input, normalize_remote_image_input,
-  plan_mode_runtime_policy, redacted_preview, report_for_status, runtime_policy_public_fields, safe_digest,
-  sandbox_policy_for_send, stored_final_report_json, turn_start_input_items, validate_output_schema,
+  runtime_policy, redacted_preview, report_for_status, runtime_policy_public_fields, safe_digest,
+  stored_final_report_json, turn_start_input_items, validate_output_schema,
 } from "../src/tool_inputs.js";
 
 describe("image inputs", () => {
@@ -123,40 +123,40 @@ describe("strict output and structured final reports", () => {
 });
 
 describe("runtime policy", () => {
-  test("applies permissions only in plan mode and exposes the requested and effective policy", () => {
+  test("uses native defaults and never raises explicitly requested Plan Mode permissions", () => {
     const config = new ServerConfig();
-    const args: Payload = { sandbox: "read-only" };
-    expect(apply_plan_mode_runtime_policy(args, { config })).toBeNull();
-    expect(args).toEqual({ sandbox: "read-only" });
-    args.collaboration_mode = "plan";
-    const state = apply_plan_mode_runtime_policy(args, { config });
-    expect(args).toMatchObject({ sandbox: "workspace-write", approval_policy: "on-request", _runtime_policy: state });
-    expect(runtime_policy_public_fields(state)).toMatchObject({
-      requestedSandbox: "read-only", effectiveSandbox: "workspace-write", runtimePolicyAdjusted: true,
-      runtimePolicy: { adjustmentReason: "plan_mode_requires_workspace_write" },
-    });
-    config.default_sandbox_policy = { type: "dangerFullAccess" };
-    config.default_approval_policy = "never";
-    expect(plan_mode_runtime_policy(args, { config })).toMatchObject({
-      effectiveSandbox: "danger-full-access", effectiveApprovalPolicy: "never",
-      adjustmentReason: "plan_mode_uses_configured_runtime_policy",
-    });
-    config.inherit_permissions = true;
     const inherited: Payload = { collaboration_mode: "plan" };
-    expect(apply_plan_mode_runtime_policy(inherited, { config })).toMatchObject({
+    apply_operation_policy(inherited, config);
+    expect(inherited._runtime_policy).toMatchObject({
       source: "codex", runtimePolicyAdjusted: false, effectiveSandbox: null, effectiveApprovalPolicy: null,
     });
     expect(inherited).not.toHaveProperty("sandbox");
     expect(inherited).not.toHaveProperty("approval_policy");
+    config.inherit_permissions = false;
+    const args: Payload = { collaboration_mode: "plan" };
+    apply_operation_policy(args, config);
+    expect(args).toMatchObject({ sandbox: "workspace-write", approval_policy: "on-request" });
+    expect(runtime_policy_public_fields(args._runtime_policy)).toMatchObject({
+      requestedSandbox: null, effectiveSandbox: "workspace-write", runtimePolicyAdjusted: true,
+      runtimePolicy: { adjustmentReason: "plan_mode_requires_workspace_write" },
+    });
+    config.default_sandbox_policy = { type: "dangerFullAccess" };
+    config.default_approval_policy = "never";
+    expect(runtime_policy({ collaboration_mode: "plan", sandbox: "read-only", approval_policy: "on-request" }, config)).toMatchObject({
+      requestedSandbox: "read-only", effectiveSandbox: "read-only", effectiveApprovalPolicy: "on-request",
+      runtimePolicyAdjusted: false, adjustmentReason: null,
+    });
   });
 
-  test("distinguishes send and start policies, honors existing sandbox details", () => {
-    const row = { approval_mode: "untrusted", sandbox_policy: { type: "workspaceWrite", writableRoots: ["x"] } };
-    expect(approval_policy_for_send("respect_existing", row, "never")).toBe("untrusted");
-    expect(approval_policy_for_send("never_auto_approve", null, "on-request")).toBe("never");
-    expect(approval_policy_for_start("never_auto_approve", "never")).toBe("on-request");
-    expect(sandbox_policy_for_send("respect_existing", row, {})).toBe(row.sandbox_policy);
-    expect(() => sandbox_policy_for_send("bad", null, {})).toThrow("Unsupported sandbox");
+  test("defers respect_existing to the resumed thread, validates aliases and rejects unknown policies", () => {
+    const config = new ServerConfig({ inherit_permissions: false });
+    expect(runtime_policy({ sandbox: "respect_existing", approval_policy: "respect_existing" }, config))
+      .toMatchObject({ effectiveSandbox: null, effectiveApprovalPolicy: null });
+    expect(runtime_policy({ approval_policy: "never_auto_approve" }, config)).toMatchObject({
+      requestedApprovalPolicy: "never_auto_approve", effectiveApprovalPolicy: "never",
+    });
+    expect(() => runtime_policy({ sandbox: "bad" }, config)).toThrow("Unsupported sandbox");
+    expect(() => runtime_policy({ approval_policy: "bad" }, config)).toThrow("Unsupported approval_policy");
     const mode = { model: null, reasoning_effort: "low", config: new ServerConfig({ default_model: "example" }) };
     expect(collaboration_mode("plan", mode)).toEqual({ mode: "plan", settings: { model: "example", reasoning_effort: "low", developer_instructions: null } });
     expect(() => collaboration_mode("unsupported", mode)).toThrow("Unsupported collaboration_mode");

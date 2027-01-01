@@ -11,7 +11,7 @@ import { classify_plan_artifact, classify_plan_text, plan_candidate_payload, pla
 import { normalize_public_status_payload } from "./status_assembler.js";
 import { queued_reason_action } from "./statuses.js";
 import {
-  DEFAULT_TOOL_START_TIMEOUT_SECONDS, GOAL_COMPLETION_ACTIONS, report_for_status, runtime_policy_public_fields,
+  DEFAULT_TOOL_START_TIMEOUT_SECONDS, GOAL_COMPLETION_ACTIONS, report_for_status, require_same_permissions, runtime_policy_public_fields,
   stored_final_report_json,
 } from "./tool_inputs.js";
 import type { ToolService } from "./tools.js";
@@ -89,15 +89,25 @@ export class WorkflowService {
     return project;
   }
 
+  require_replay_permissions(workflow: Payload, operation_id: string | null, args: Payload): void {
+    this.require_binding(workflow);
+    const operation = operation_id && this.ctx.storage.get_operation(operation_id);
+    if (operation) require_same_permissions(operation_request_from_row(operation), args);
+    else if (args.sandbox != null || args.approval_policy != null) {
+      throw invalid_argument("The existing workflow has no permission request to match.");
+    }
+  }
+
   async codex_start_plan_workflow(args: Payload): Promise<Payload> {
     const { storage, catalog, operations } = this.ctx;
     const client_request_id = optional_string(args.client_request_id);
     const statusOptions = {
       last_messages: 10, message_max_chars: bounded_int(args.first_message_max_chars ?? 8000, 500, 200000), include_events: true,
     };
-    const replay = (workflow: Payload) => ({
-      ...this.workflow_status_payload(workflow, statusOptions), idempotent: true, idempotencyScope: "start",
-    });
+    const replay = (workflow: Payload) => {
+      this.require_replay_permissions(workflow, workflow.plan_operation_id, args);
+      return { ...this.workflow_status_payload(workflow, statusOptions), idempotent: true, idempotencyScope: "start" };
+    };
     const existing = client_request_id && storage.get_workflow_by_client_request_id(client_request_id);
     if (existing) return replay(existing);
 
@@ -435,6 +445,7 @@ export class WorkflowService {
       const workflow = this.sync_workflow_state(initial);
       const existingOperationId = optional_string(workflow.execution_operation_id);
       if (existingOperationId || optional_string(workflow.execution_turn_id)) {
+        this.require_replay_permissions(workflow, existingOperationId, args);
         const operation = existingOperationId && storage.get_operation(existingOperationId);
         if (operation) operations.schedule_operation_if_needed(operation);
         return null;
@@ -590,7 +601,7 @@ export class WorkflowService {
       workflow.updated_at, plan_turn?.updatedAt || plan_turn?.updated_at, execution_turn?.updatedAt || execution_turn?.updated_at,
       latest_plan?.updatedAt, plan_operation?.updatedAt, execution_operation?.updatedAt,
     ]);
-    const policy = isObject(metadata.runtimePolicy) ? metadata.runtimePolicy : plan_operation?.runtimePolicy;
+    const policy = execution_operation?.runtimePolicy ?? plan_operation?.runtimePolicy ?? metadata.runtimePolicy;
     const [completedAt, timestampCorrected] = safe_codex_timestamp(completed_at);
     const queue = workflow_operation_queue_state(execution_operation ?? plan_operation);
     const action = next_workflow_action(phase, { has_report: !!report });

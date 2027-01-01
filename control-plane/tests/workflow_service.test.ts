@@ -51,18 +51,20 @@ it("queues idempotent plan starts with the selected runtime policy and does not 
   const first = await service.workflows.codex_start_plan_workflow(args);
   expect(first).toMatchObject({
     ok: true, idempotent: false, phase: "planning", threadId: null, planTurnId: null, workflowKind: "plan_then_execute",
-    effectiveSandbox: "workspace-write", requestedSandbox: "read-only", runtimePolicyAdjusted: true,
+    effectiveSandbox: "read-only", requestedSandbox: "read-only", runtimePolicyAdjusted: false,
     threadGoal: { configured: true, desiredObjective: "deliver", syncState: "pending_thread" },
     workflowOperationQueueState: { available: true, queueStatus: "queued", queuedReason: "no_live_worker" },
     nextRecommendedAction: "inspect_worker_health",
   });
   expect(first.planOperationId).toEqual(first.currentOperationId);
   const request = operation_request_from_row(storage.get_operation(first.planOperationId)!);
-  expect(request).toMatchObject({ collaboration_mode: "plan", sandbox: "workspace-write" });
+  expect(request).toMatchObject({ collaboration_mode: "plan", sandbox: "read-only" });
   expect(request).not.toHaveProperty("goal");
   expect(await service.workflows.codex_start_plan_workflow(args)).toMatchObject({
     workflowId: first.workflowId, idempotent: true, idempotencyScope: "start", planOperationId: first.planOperationId,
   });
+  await expect(service.workflows.codex_start_plan_workflow({ ...args, sandbox: "danger-full-access" }))
+    .rejects.toThrow("different permission request");
   expect(storage.list_workflows()).toHaveLength(1);
   expect(storage.list_operation_scheduling()).toHaveLength(1);
   expect(service.app_server).toBeNull();
@@ -134,15 +136,17 @@ it("does not keep recommending capacity waits after losing the compatible worker
   expect(storage.get_operation(planOperationId)).toMatchObject({ lease_owner: null, attempt_count: 0 });
 });
 
-it("does not leak explicit permissions into an inherited-permission plan", async () => {
+it("retains permitted explicit overrides in an inherited-permission plan", async () => {
   const { service, storage, project_id } = service_fixture({ execution_mode: "client", inherit_permissions: true });
   const result = await service.workflows.codex_start_plan_workflow({
     project_id, message: "plan", approval_policy: "never", sandbox: "danger-full-access",
   });
   const request = operation_request_from_row(storage.get_operation(result.planOperationId)!);
-  expect(request).not.toHaveProperty("approval_policy");
-  expect(request).not.toHaveProperty("sandbox");
-  expect(result.effectiveSandbox).toBeNull();
+  expect(request).toMatchObject({ approval_policy: "never", sandbox: "danger-full-access" });
+  expect(result.runtimePolicy).toMatchObject({
+    requestedSandbox: "danger-full-access", effectiveSandbox: "danger-full-access", appliedSandbox: null,
+    requestedApprovalPolicy: "never", effectiveApprovalPolicy: "never", appliedApprovalPolicy: null,
+  });
   expect(result.runtimePolicyAdjusted).toBe(false);
 });
 
@@ -314,6 +318,7 @@ it("requires a completed valid plan before approval, then queues only one execut
   expect(approve({ client_request_id: "two" })).toMatchObject({
     idempotent: true, idempotencyScope: "approve", executionOperationId: id, executionClientRequestId: "one",
   });
+  expect(() => approve({ client_request_id: "two", approval_policy: "never" })).toThrow("different permission request");
   expect(storage.list_operation_scheduling()).toHaveLength(1);
   expect(storage.list_workflow_events(workflow_id).filter(e => e.event_type === "plan_approved")).toHaveLength(1);
   const queued = storage.get_operation(id)!;
@@ -397,7 +402,10 @@ it("takes an inline plan through two real fixture turns without duplicating exec
   const workflow_id = started.workflowId;
   const status = () => service.call("codex_get_workflow_status", { workflow_id });
   const planning = await status();
-  expect(planning).toMatchObject({ phase: "planning", threadId: "thread", planTurnId: expect.any(String) });
+  expect(planning).toMatchObject({
+    phase: "planning", threadId: "thread", planTurnId: expect.any(String),
+    runtimePolicy: { requestedSandbox: "read-only", appliedSandbox: "read-only", appliedSource: "thread/start" },
+  });
   const finish = (id: string, item: Payload) => app.tracker.record_event({
     method: "turn/completed", params: { threadId: "thread", turnId: id, turn: { id, status: "completed", items: [item] } },
   });
@@ -411,7 +419,11 @@ it("takes an inline plan through two real fixture turns without duplicating exec
   expect(approved).toMatchObject({ phase: "executing", idempotent: false });
   await service.operation_tasks.get(approved.executionOperationId)?.promise;
   const executing = await status();
-  expect(executing).toMatchObject({ phase: "executing", executionTurnId: expect.any(String) });
+  expect(executing).toMatchObject({
+    phase: "executing", executionTurnId: expect.any(String),
+    runtimePolicy: { requestedSandbox: null, appliedSandbox: "workspace-write", appliedSource: "thread/resume" },
+    planOperation: { runtimePolicy: { appliedSandbox: "read-only" } },
+  });
   expect(executing.executionTurnId).not.toBe(planning.planTurnId);
   const repeated = await service.call("codex_execute_plan", { workflow_id });
   expect(repeated).toMatchObject({ idempotent: true, executionOperationId: approved.executionOperationId });

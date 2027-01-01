@@ -360,7 +360,8 @@ export class OperationService extends OperationStatus {
           : "Worker failed after turn/start; poll tracked turn status: " + detail,
         next_attempt_at: null,
       });
-    } else if (operation_type === "steer_turn" && error instanceof CodexMcpError && !error.retryable) {
+    } else if (error instanceof CodexMcpError && (error.code === "CODEX_PERMISSION_DENIED" || error.details.rpcRejected
+      || (operation_type === "steer_turn" && !error.retryable))) {
       this.transition(operation_id, "failed", { last_error: safe, completed_at: now_iso(), next_attempt_at: null });
     } else if (steer_delivery_uncertain(current)) {
       this.transition(operation_id, "unknown_after_app_server_exit", {

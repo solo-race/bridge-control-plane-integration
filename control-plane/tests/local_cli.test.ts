@@ -168,6 +168,7 @@ describe("worktree-bound local delegation", { timeout: 30_000 }, () => {
       sessionResult: { source: "assistant", produced: true }, runner: "codex_app_server",
       executionObservation: { state: "terminal" }, reconciliationState: { trustedTerminal: true },
       interruptState: null, executionEvidence: null,
+      runtimePolicy: { source: "configured", requestedSandbox: null, effectiveSandbox: "read-only", appliedSandbox: "read-only" },
     });
     const { operationId } = receipt;
     expect(call(["status", operationId])).toEqual(receipt);
@@ -208,6 +209,10 @@ describe("worktree-bound local delegation", { timeout: 30_000 }, () => {
     const run = call(["run", "explicit", "--sandbox", "danger-full-access", "--timeout", "10800",
       "--model", "test-model", "--reasoning-effort", "high"]);
     expect(run.result).toBe("dangerFullAccess: explicit");
+    expect(run.runtimePolicy).toMatchObject({
+      requestedSandbox: "danger-full-access", effectiveSandbox: "danger-full-access", appliedSandbox: "danger-full-access",
+      appliedSource: "thread/start", appliedApprovalPolicy: "on-request",
+    });
     expect(request(run.operationId)).toMatchObject({ model: "test-model", reasoning_effort: "high" });
     expect(call(["wait", run.operationId, "--timeout", "10800"])).toEqual(run);
   });

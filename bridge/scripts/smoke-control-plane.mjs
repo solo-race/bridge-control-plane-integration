@@ -169,7 +169,7 @@ async function verifyWorker(queued, environment) {
     }
     assert.equal(workers.size, 1, "both tasks must be delivered by the same central worker");
     for (const { routing, reason } of [
-      { routing: { CODEX_MCP_PERMISSION_MODE: "inherit" }, reason: "config_fingerprint_mismatch" },
+      { routing: { CODEX_MCP_PERMISSION_MODE: "configured" }, reason: "config_fingerprint_mismatch" },
       { routing: { CODEX_MCP_STATE_DB: join(home, "empty.sqlite3") }, reason: "no_live_worker" }
     ]) {
       const other = new CodexControlPlaneAdapter({

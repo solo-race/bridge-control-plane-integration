@@ -78,9 +78,7 @@ MCP client / orchestrator
 
 - используйте `read-only` для недоверенных репозиториев;
 - используйте `on-request` approval при проверке новых workflows;
-- если разрешениями управляет MCP, он повышает sandbox Plan Mode с
-  `read-only` до `workspace-write` и показывает это в статусе. В режиме
-  наследования разрешений этого не происходит;
+- ограничьте явные и унаследованные разрешения локальными списками;
 - держите `state/`, `logs/`, `.env` и `.codex/` приватными.
 
 ## Что умеет сервер
@@ -93,9 +91,7 @@ MCP client / orchestrator
 - Durable `turn/steer`, чтобы добавить контекст в активный turn без второго turn.
 - Durable `thread/fork`, чтобы ответвить существующий thread, с первым сообщением или без него.
 - Plan Mode workflows: план, polling, approve, execution, финальный отчет.
-- Runtime floor для Plan Mode при управлении разрешениями из MCP:
-  `workspace-write`. Если MCP повысил `read-only`, статус содержит
-  `runtimePolicyAdjusted`.
+- В статусе видны запрошенные, рассчитанные и подтверждённые App Server разрешения.
 - Code review workflows через app-server `review/start`, polling и сохранение итогового отчета.
 - Structured final reports через `output_schema`.
 - Thread lifecycle tools для archive, unarchive и pollable compaction.
@@ -447,12 +443,10 @@ codex_get_workflow_status(workflowId)
   -> finalReport
 ```
 
-Когда разрешениями управляет MCP, у Plan Mode есть нижняя граница runtime
-policy. Общий default: `read-only` и `on-request`. Но на Windows Plan Mode нужен
-writable workspace. Если вызов или server default дают `read-only`, MCP передает в
-`codex-app-server` режим `workspace-write` и возвращает `requestedSandbox`,
-`effectiveSandbox` и `runtimePolicyAdjusted` в workflow и operation status.
-В режиме наследования разрешения определяет Codex, а MCP их не повышает.
+В режиме `configured` Plan Mode использует не менее `workspace-write`, только
+если клиент не указал sandbox. Явный `read-only` сохраняется, даже если на
+Windows это помешает построить план. В режиме наследования незаданные поля
+определяет Codex. В статусе workflow и операции доступен `runtimePolicy`.
 
 Передать цель workflow в Codex Desktop, если клиент явно ее задал:
 
@@ -486,9 +480,10 @@ codex_get_workflow_status(workflowId)
   -> reviewThreadId + reviewTurnId + finalReport
 ```
 
-Review workflow сам по себе не меняет файлы. Он выполняется внутри выбранного
-Codex sandbox и approval policy. Передавайте `client_request_id`, если клиент
-может повторить start request после transport timeout.
+При явных настройках или локальных ограничениях используйте `delivery="inline"`.
+Для отдельного потока `detached` подтверждение разрешений недоступно, поэтому
+он допускается только при наследовании без дополнительных ограничений MCP.
+При повторении запроса сохраняйте `client_request_id` и параметры разрешений.
 
 Approvals и вопросы:
 
@@ -523,7 +518,7 @@ loop. Агент должен сначала выполнить `agentGuidance.i
 человека. После timeout нельзя придумывать новый `client_request_id`, если
 guidance явно не говорит стартовать replacement workflow.
 
-Для сломанного Plan Mode workflow с разрешениями, заданными через MCP, используйте
+Для сломанного Plan Mode workflow используйте
 `retry_workflow_with_runtime_policy`. Action создает новый workflow с выбранными
 sandbox и approval policy, связывает его со старым через `workflowRetryState` и
 не пытается оживить старый terminal turn.
@@ -774,9 +769,9 @@ idempotency, признак passive read и `mayStartTurn`. Если клиен�
 - `CODEX_MCP_HOOK_HISTORY_MAX_TEXT_CHARS`: лимит записи одного hook-сообщения.
 - `CODEX_KB_HISTORY_PROJECTS_ROOT`: опциональный legacy-корень нормализованной KB history.
 - `CODEX_BINARY_PATH`: явный путь к Codex binary.
-- `CODEX_MCP_PERMISSION_MODE=inherit`: включить наследование разрешений Codex.
-- `CODEX_MCP_DEFAULT_SANDBOX`: default sandbox для write-операций. По умолчанию `read-only`.
-- `CODEX_MCP_DEFAULT_APPROVAL_POLICY`: default approval policy для write-операций. По умолчанию `on-request`.
+- `CODEX_MCP_PERMISSION_MODE`: `inherit` или `configured`.
+- `CODEX_MCP_DEFAULT_SANDBOX` и `CODEX_MCP_DEFAULT_APPROVAL_POLICY`: настройки режима `configured`.
+- `CODEX_MCP_ALLOWED_SANDBOXES` и `CODEX_MCP_ALLOWED_APPROVAL_POLICIES`: списки допустимых значений через запятую.
 - `CODEX_MCP_DEFAULT_MODEL`: default Codex model для app-server.
 - `CODEX_MCP_DEFAULT_EFFORT`: default effort level.
 - `CODEX_MCP_MAX_IMAGE_INPUT_ITEMS`: максимум image attachments на `codex_submit_task`. По умолчанию `10`.
@@ -792,16 +787,6 @@ idempotency, признак passive read и `mayStartTurn`. Если клиен�
 - `DEEPSEEK_ENV_PATH`: опциональный `.env` для DeepSeek summary settings.
 - `DEEPSEEK_SUMMARY_ENABLED`: включает или отключает remote summary calls.
 
-По умолчанию разрешениями управляет MCP. Значения write policy не являются
-жесткими ограничениями.
-MCP-клиент может переопределить `sandbox` или `approval_policy` в конкретном
-вызове, когда доверенному workflow нужен другой режим.
-
-Plan Mode отличается от обычного pass-through: `read-only` слишком ограничен
-для Plan Mode на Windows, поэтому MCP повышает его до `workspace-write`.
-Более permissive значения в конкретном вызове, например `workspace-write`,
-передаются как есть.
-
 Скопируйте пример в закрытый каталог и укажите абсолютные пути вместо
 заполнителей (в JSON переменная `%USERPROFILE%` не подставляется автоматически):
 
@@ -816,22 +801,25 @@ node dist/server.js
 
 ### Наследование разрешений Codex
 
-Задайте `CODEX_MCP_PERMISSION_MODE=inherit` в окружении MCP-сервера. В режиме
-центрального worker задайте переменную и для MCP-сервера, и для worker.
-Перед сменой режима завершите задачи в очереди: по умолчанию worker не берет
-задачи, отправленные в другом режиме.
+По умолчанию Codex определяет пропущенные значения из локальной конфигурации,
+рабочего каталога и сессии. Явные `sandbox` и `approval_policy` меняют только
+указанные поля. `danger-full-access` означает Full Access в Codex, а не права
+администратора или расширение доступа Bridge к файлам.
 
-При создании или возобновлении thread и запуске turn Control Plane не передает
-`sandbox`, `sandboxPolicy`, `permissions` или `approvalPolicy`. Codex App
-Server определяет разрешения по рабочему каталогу задачи, конфигурации Codex и
-истории сессии. Для разных репозиториев можно использовать разные профили:
-задавать глобальный профиль или сопоставлять репозитории с профилями в MCP не
-требуется. Действующий список разрешенных проектов MCP сохраняется.
+Задание хотя бы одного значения MCP по умолчанию, как в примере выше,
+выбирает режим `configured` (резервные значения: `read-only` и `on-request`).
+`CODEX_MCP_PERMISSION_MODE=inherit` отключает эти настройки. У отдельного
+локального CLI сохраняется собственный режим только для чтения по умолчанию.
 
-В этом режиме не действуют значения sandbox и approval по умолчанию в MCP,
-параметры вызова `sandbox` и `approval_policy` и нижняя граница sandbox для
-Plan Mode. Произвольный `fork_config` также не передается: он может
-переопределить конфигурацию Codex, включая разрешения. Настраивайте разрешения в Codex.
+Чтобы ограничить права сверх политики Codex, задайте одинаковые списки
+на сервере MCP и worker. Например, `"allowed_sandboxes":["read-only","workspace-write"]`
+в JSON запрещает Full Access. Аналогично задайте `allowed_approval_policies`.
+Запрещённый запрос получает `CODEX_PERMISSION_DENIED` до постановки в очередь.
+Если ответ App Server не подтверждает требуемые права, операция завершается
+ошибкой до передачи сообщения модели. В `codex_get_operation_status` блок
+`runtimePolicy` содержит `requested*` (запрос), `effective*` (переопределения
+MCP, null означает наследование) и `applied*` (данные ответа, null означает
+отсутствие подтверждения). См. [контракт](docs/API_CONTRACT.md#write-policy).
 
 ## Модель надежности
 

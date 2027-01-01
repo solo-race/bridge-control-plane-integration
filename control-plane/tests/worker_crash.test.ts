@@ -22,7 +22,10 @@ beforeAll(() => {
 afterAll(() => rmSync(build, { recursive: true, force: true }));
 
 function setup() {
-  const { config, root, storage } = service_fixture({ execution_mode: "client", max_active_turns_global: 1 });
+  const { config, root, storage } = service_fixture({
+    execution_mode: "client", max_active_turns_global: 1,
+    allowed_sandboxes: ["read-only", "workspace-write"], allowed_approval_policies: ["on-request"],
+  });
   const project = join(root, "Project");
   mkdirSync(project);
   config.allowed_roots = [project];
@@ -40,6 +43,8 @@ function setup() {
     const worker = spawn(process.execPath, [join(build, "worker.js"), "--interval-seconds", "0.25"], {
       cwd: root, env: {
         PATH: process.env.PATH, HOME: root, CODEX_CONTROL_PLANE_MCP_CONFIG: file,
+        // The serialized config also contains configured-mode defaults.
+        CODEX_MCP_PERMISSION_MODE: "inherit",
         CODEX_CONTROL_PLANE_MCP_LOG: log, JOURNAL_STREAM: journal ? "8:123" : undefined,
       },
       stdio: ["ignore", "ignore", "pipe"],
@@ -189,7 +194,7 @@ it.skipIf(process.platform === "win32").each([
 
 it.skipIf(process.platform === "win32")("delivers a persisted completion after SIGKILL before the first Runner poll", async () => {
   const { storage, start, connect } = setup();
-  const args = { operation_type: "start_chat", project_id: "own", message: "immediate", client_request_id: "one" };
+  const args = { operation_type: "start_chat", project_id: "own", message: "immediate", client_request_id: "one", sandbox: "read-only" };
   const { operationId: operation_id } = connect().operations.codex_submit_task(args);
   const first = await start();
   await vi.waitFor(() => {
@@ -204,6 +209,8 @@ it.skipIf(process.platform === "win32")("delivers a persisted completion after S
   expect(storage.list_resource_locks({ operation_id })).toEqual([]);
   const firstRead = await connect().call("codex_get_operation_status", { operation_id });
   expect(firstRead).toMatchObject({ operationId: operation_id, status: "completed", attemptCount: 1,
+    runtimePolicy: { requestedSandbox: "read-only", appliedSandbox: "read-only",
+      requestedApprovalPolicy: null, appliedApprovalPolicy: "on-request", appliedSource: "thread/start" },
     finalReport: { text: "already done" }, reconciliationState: { trustedTerminal: true }, pollRecommended: false });
   const replay = connect().operations.codex_submit_task(args);
   expect(replay).toMatchObject({ idempotent: true, operationId: operation_id, status: "completed",

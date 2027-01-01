@@ -45,6 +45,34 @@ it("records one request, prompt and scheduling row and keeps client polls passiv
   expect(service.operation_tasks.size).toBe(0);
 });
 
+it.each([true, false])("binds idempotency to both permission fields; rejects denied requests before queueing (inherit=%s)", async inherit_permissions => {
+  const { service, project_id, storage } = service_fixture({
+    execution_mode: "client", inherit_permissions, allowed_sandboxes: ["read-only", "workspace-write"],
+    allowed_approval_policies: ["on-request"],
+  });
+  const args = { project_id, operation_type: "start_chat", message: "scope", client_request_id: "policy" };
+  for (const [field, value] of [["sandbox", "danger-full-access"], ["approval_policy", "never"], ["approval_policy", "never_auto_approve"]]) {
+    expect(await service.call("codex_submit_task", { ...args, [field]: value })).toMatchObject({
+      error: { code: "CODEX_PERMISSION_DENIED", retryable: false, details: { field } },
+    });
+  }
+  expect(storage.list_operations()).toHaveLength(0);
+  expect(storage.list_prompt_submissions()).toHaveLength(0);
+  const approved = { ...args, sandbox: "workspace-write" };
+  const queued = await service.call("codex_submit_task", approved);
+  expect(queued.runtimePolicy).toMatchObject({
+    requestedSandbox: "workspace-write", requestedApprovalPolicy: null, effectiveSandbox: "workspace-write",
+    effectiveApprovalPolicy: inherit_permissions ? null : "on-request", appliedSandbox: null, appliedApprovalPolicy: null,
+  });
+  for (const change of [{ sandbox: "read-only" }, { sandbox: null }, { approval_policy: "on-request" }]) {
+    expect(await service.call("codex_submit_task", { ...approved, ...change, worker_admission: "existing_only" }))
+      .toMatchObject({ error: { code: "INVALID_ARGUMENT", message: expect.stringContaining("permission") } });
+  }
+  expect(await service.call("codex_submit_task", approved)).toMatchObject({ operationId: queued.operationId, idempotent: true });
+  expect(storage.list_operations()).toHaveLength(1);
+  expect(service.app_server).toBeNull();
+});
+
 it("separates explicit idempotency from exact and fuzzy duplicate protection and disjoint resource keys", async () => {
   const { submit, args, storage, service } = client();
   const message = "Add a new feature and run the focused unit tests when it is ready.";
@@ -210,6 +238,8 @@ it("rejects unsupported task, selection, schema, image, steering and fork combin
     { output_schema: { type: "object", properties: { a: { type: "string" } }, additionalProperties: false } },
     { input_items: {} }, { input_items: ["image"] }, { input_items: [{ type: "text" }] },
     { input_items: [{ type: "localImage", path: outside }] }, { input_items: [{ type: "image", url: "file:///secret" }] },
+    { ...steer, sandbox: "workspace-write" }, { ...steer, approval_policy: "never" },
+    { sandbox: {} }, { approval_policy: "bad" }, { ...fork, fork_config: { profile: "override" } },
     { ...steer, model: "other" }, { ...steer, input_items: [] }, { ...steer, output_schema: {} },
     { ...fork, reasoning_effort: "high" }, { ...fork, input_items: [] }, { ...fork, output_schema: {} }, { ...fork, fork_config: 1 },
   ]) {

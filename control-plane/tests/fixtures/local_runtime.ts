@@ -20,6 +20,7 @@ function emit(payload: Payload) {
 
 async function codex(workspace: string) {
   let ids = { threadId: "", turnId: "" };
+  let sandbox = { type: "readOnly" };
   const { WORKER_SMOKE_QUESTION_RUN: ask, WORKER_SMOKE_STEER_RUN: steer, WORKER_SMOKE_CANCEL_RUN: cancel } = process.env;
   function item(item: Payload) { emit({ method: "item/completed", params: { ...ids, item } }); }
   function finish(text?: string) {
@@ -34,7 +35,10 @@ async function codex(workspace: string) {
     else if (method === "thread/start") {
       assert.equal(params.cwd, workspace);
       ids = { threadId: randomUUID(), turnId: randomUUID() };
-      reply({ thread: { id: ids.threadId } });
+      assert(!("sandboxPolicy" in params));
+      sandbox = { type: params.sandbox === "danger-full-access" ? "dangerFullAccess"
+        : params.sandbox === "workspace-write" ? "workspaceWrite" : "readOnly" };
+      reply({ thread: { id: ids.threadId }, sandbox, approvalPolicy: params.approvalPolicy ?? "on-request" });
     } else if (method === "thread/name/set") {
       assert.equal(params.threadId, ids.threadId);
       reply();
@@ -56,7 +60,7 @@ async function codex(workspace: string) {
           ? { type: "fileChange", changes: [{ path: "output.txt" }], status: "completed" }
           : { type: "plan", id: "one", text: "Only a plan" });
         finish();
-      } else finish(params.sandboxPolicy.type + ": " + prompt);
+      } else finish((params.sandboxPolicy ?? sandbox).type + ": " + prompt);
     } else if (method === "turn/steer") {
       assert.equal(params.expectedTurnId, ids.turnId);
       reply(ids);

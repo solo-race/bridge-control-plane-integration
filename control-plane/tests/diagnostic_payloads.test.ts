@@ -16,7 +16,7 @@ afterEach(() => { vi.unstubAllEnvs(); vi.useRealTimers(); });
 
 test("existing queue fingerprints preserve spaced UTF-8, optional grants and permission mode", () => {
   const config = new ServerConfig({
-    codex_home: "/home/猫", sessions_dir: "/home/猫/sessions", codex_state_db: "/home/猫/state",
+    inherit_permissions: false, codex_home: "/home/猫", sessions_dir: "/home/猫/sessions", codex_state_db: "/home/猫/state",
     state_db_path: "/var/db", allowed_roots: ["/a", "/β"],
   });
   const fingerprint = config_fingerprint(config);
@@ -31,15 +31,15 @@ test("existing queue fingerprints preserve spaced UTF-8, optional grants and per
   config.bridge_project_ids = { other: "β", repo: "alice" };
   config.bound_projects = { β: "/β", alice: "/a" };
   expect(config_fingerprint(config)).toBe(process.platform === "win32"
-    ? "c8c25ebab681f5f2ca0b7a8fc2f8ab2a05c24f2ee9d3ffc9928dab72445534ce"
-    : "86d124cc25568bfbb7bba44873381f544e2fddca5033e196e8be1f1d33dd92a4");
+    ? "a71a28594c70c62e107607c2f0c4eea7028da8b178c1ac4cba10b5585367356e"
+    : "6d5aa957169399e90d6878fd446d56f0f7239bfc37d941e65a9f92e4026a22ee");
   config.bridge_project_ids = {};
   expect(config_fingerprint(config)).not.toBe(fingerprint);
   expect(config_fingerprint_summary(config)).toMatchObject({ bridgeProjectIds: {} });
 });
 
 test("only effective sandbox and approval overrides change queue identity", () => {
-  const config = new ServerConfig();
+  const config = new ServerConfig({ inherit_permissions: false });
   const stock = config_fingerprint(config);
   config.default_approval_policy = "never";
   const approval = config_fingerprint(config);

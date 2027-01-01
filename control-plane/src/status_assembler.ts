@@ -122,7 +122,10 @@ function target_summary(target: Payload): Payload {
 
 function runtime_policy_summary(request: Payload): Payload {
   const policy = request._runtime_policy;
-  if (isObject(policy)) return pick(policy, ["requestedSandbox", "effectiveSandbox", "approvalPolicy", "runtimePolicyAdjusted", "source"]);
+  if (isObject(policy)) return pick(policy, [
+    "requestedSandbox", "effectiveSandbox", "appliedSandbox", "requestedApprovalPolicy", "effectiveApprovalPolicy",
+    "appliedApprovalPolicy", "appliedSource", "approvalPolicy", "runtimePolicyAdjusted", "source",
+  ]);
   const fallback = { sandbox: request.sandbox, approvalPolicy: request.approval_policy, model: request.model };
   return Object.fromEntries(Object.entries(fallback).filter(([, value]) => value != null && value !== ""));
 }

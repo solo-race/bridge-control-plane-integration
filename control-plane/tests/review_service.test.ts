@@ -63,8 +63,11 @@ it("queues inline reviews durably, exposes worker pressure, and replays a reques
     workflow_id: start.workflowId, operation_type: "review_start", submitter_config_fingerprint: service.config_fingerprint,
   });
   expect(operation_request_from_row(row)).toMatchObject({
-    _operation_id: row.operation_id, workflow_id: row.workflow_id, sandbox: null, approval_policy: null,
+    _operation_id: row.operation_id, workflow_id: row.workflow_id, sandbox: "danger-full-access", approval_policy: "never",
   });
+  expect(start.runtimePolicy).toMatchObject({ requestedSandbox: "danger-full-access", effectiveApprovalPolicy: "never", appliedSandbox: null });
+  expect(await service.call("codex_start_review_workflow", { ...args, sandbox: "read-only" }))
+    .toMatchObject({ error: { code: "INVALID_ARGUMENT" } });
   expect(storage.get_prompt_submission_by_operation(row.operation_id)).toBeNull();
   storage.update_operation_scheduling(row.operation_id, {
     queue_status: "queued", queued_reason: "resource_lock_conflict", updated_at: now_iso(),
@@ -72,6 +75,32 @@ it("queues inline reviews durably, exposes worker pressure, and replays a reques
   expect(service.workflows.codex_get_workflow_status({ workflow_id: start.workflowId }).nextRecommendedAction)
     .toBe("wait_for_resource_lock");
   expect(service.app_server).toBeNull();
+});
+
+it("verifies an inline review's existing source and rejects unattested detached overrides before queueing", async () => {
+  const { service, storage, config, project } = service_fixture({ execution_mode: "worker" });
+  config.bind_projects({ first: project });
+  const now = now_iso();
+  storage.upsert_tracked_turn({
+    thread_id: "known", turn_id: "prior", status: "completed", project_id: "first", project_path: project,
+    started_at: now, updated_at: now, completed_at: now, final_message: "prior",
+  });
+  const args = { ...uncommitted, thread_id: "known", sandbox: "danger-full-access", approval_policy: "never" };
+  expect(() => service.reviews.codex_start_review_workflow(args)).toThrow("delivery=inline");
+  expect(storage.list_operations()).toHaveLength(0);
+  const started = service.reviews.codex_start_review_workflow({ ...args, delivery: "inline" });
+  const app = await service.app();
+  const review = vi.spyOn(app, "review_start");
+  vi.spyOn(app, "thread_resume").mockResolvedValueOnce({
+    thread: { id: "known" }, sandbox: { type: "readOnly" }, approvalPolicy: "never",
+  });
+  await service.operations.run_operation(started.reviewOperationId);
+  expect(review).not.toHaveBeenCalled();
+  expect(service.workflows.codex_get_workflow_status({ workflow_id: started.workflowId })).toMatchObject({
+    status: "failed", runtimePolicy: {
+      appliedSource: "thread/resume", requestedSandbox: "danger-full-access", appliedSandbox: "read-only", appliedApprovalPolicy: "never",
+    },
+  });
 });
 
 it("never dispatches a review on a busy source, even when it becomes busy after enqueue", async () => {

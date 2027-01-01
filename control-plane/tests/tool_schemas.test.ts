@@ -7,14 +7,14 @@ import {
 } from "../src/tool_schemas.js";
 
 // Pin the public contract, including the non-passive repair annotation.
-const surfaceHash = "1a5bec4e35b1520356893134944bce1254dea20ecb223ded9355c5d309c7f926";
-const compactHash = "670ce0a6d16ff0107b322e4fe27ab70ed22c47f18750084e70d48d46d621b17a";
+const surfaceHash = "64a6fefff3fa6eb69f0d98bd0d94953c3cb64fcfefbd528d9d104439e16769ae";
+const compactHash = "cb48e72a79137c2570b59331932d9fa94d33d490fb6a7c67d866cc8b64d21aaa";
 
 describe("MCP tool surface", () => {
   it("preserves every tool description, input/output schema, annotation, guide field and the listing order", () => {
     expect(tool_surface_hash()).toBe(surfaceHash);
     expect(sha256(canonical_json(tools_list_payload()))).toBe(
-      "d99a1f66eec7e23aee45cabec917ac1064f0a221ba61a68f1d010277ad31ef6b",
+      "bd5ecb68afb11a2ad705aa8d20e3977c946257b36cfb80e71a23de2859871c8d",
     );
     expect([...STABLE_TOOLS].some(name => COMPATIBILITY_TOOLS.has(name))).toBe(false);
     expect(new Set(TOOLS.map(tool => tool.name))).toEqual(new Set([...STABLE_TOOLS, ...COMPATIBILITY_TOOLS]));
@@ -29,15 +29,21 @@ describe("MCP tool surface", () => {
     }
   });
 
-  it("exposes read-only defaults and retry-safe writes", () => {
+  it("exposes inherited defaults and retry-safe writes", () => {
     const byName = Object.fromEntries(TOOLS.map(tool => [tool.name, tool]));
     const submit = byName.codex_submit_task;
     expect(submit.inputSchema.required).toEqual(["operation_type"]);
     expect(submit.inputSchema.properties).toMatchObject({
       runner: { enum: ["codex_app_server", "pi_rpc"], default: "codex_app_server" },
       worker_admission: { enum: ["require_compatible", "existing_only"] },
-      sandbox: { default: "read-only" }, approval_policy: { default: "on-request" },
+      sandbox: { default: null }, approval_policy: { default: null },
     });
+    for (const tool of TOOLS) {
+      for (const field of ["sandbox", "approval_policy"]) {
+        const schema = tool.inputSchema.properties[field];
+        if (schema) expect(schema.default, tool.name).toBeNull();
+      }
+    }
     expect(byName.codex_get_worker_status.inputSchema.properties.runner).toEqual({
       type: "string", enum: ["codex_app_server", "pi_rpc"], default: "codex_app_server",
     });
@@ -65,10 +71,10 @@ describe("MCP tool surface", () => {
 
   it("includes examples and client identity in the guide hash, not the surface hash", () => {
     const full = codex_get_agent_contract({ detail: "full" });
-    expect(full.guideHash).toBe("53153445ac10eebc281b01b4fad0a9e40285766ce71e7dc00a19f2a29b4d7b06");
+    expect(full.guideHash).toBe("0a4bf583cf4623e51c604213e19cdfda2f3b9e4af930a3405f24534e1b9e7bc0");
     expect(full.agentContract.examples?.safeRecovery.repairDryRun.arguments.dry_run).toBe(true);
     const compact = codex_get_agent_contract({ include_examples: true });
-    expect(compact.guideHash).toBe("1fac76ca1d6deafc6e13adfdd002d2fe838b5f8c0dc2ff194a3fbbb970901972");
+    expect(compact.guideHash).toBe("c5ce9373a46ea8d58ac694e0e937b9837756145b0cc837823049aec109c2d02c");
     expect(compact.agentContract.examples).toEqual(full.agentContract.examples);
     const custom = codex_get_agent_contract({ client_type: " bridge " }).agentContract;
     expect(custom.clientType).toBe("bridge");

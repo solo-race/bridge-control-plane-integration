@@ -14,6 +14,7 @@ import { force_stop_runtime, WINDOWS_CMD } from "./runtime_process.js";
 import { TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
 import { is_sqlite_busy } from "./storage_database.js";
+import { authorize_permissions, sandbox_value_from_policy, validate_fork_config } from "./tool_inputs.js";
 import { event_status, event_thread, matches_activity, snapshot_status, TurnTracker, type RegisterTurn } from "./turn_tracker.js";
 
 type Child = ChildProcessWithoutNullStreams;
@@ -754,9 +755,13 @@ export class CodexAppServerClient {
     return as_object(await this.request(method, params, seconds), key);
   }
 
-  private permissions(options: StartOptions) {
-    return this.config.inherit_permissions ? {} : {
-      approvalPolicy: options.approval_policy, sandboxPolicy: options.sandbox_policy,
+  private permissions(options: Partial<StartOptions>, turn = false) {
+    const sandbox = options.sandbox_policy && sandbox_value_from_policy(options.sandbox_policy);
+    if (options.sandbox_policy && !sandbox) throw send_failed("Unsupported sandbox policy.");
+    authorize_permissions(this.config, sandbox ?? null, options.approval_policy ?? null);
+    return {
+      ...(options.approval_policy && { approvalPolicy: options.approval_policy }),
+      ...(sandbox && (turn ? { sandboxPolicy: options.sandbox_policy } : { sandbox })),
     };
   }
 
@@ -768,9 +773,10 @@ export class CodexAppServerClient {
     }, timeout_seconds);
   }
 
-  thread_resume(thread_id: string, cwd: string, timeout_seconds: Timeout = 60, { model, reasoning_effort }: ModelOptions = {}) {
+  thread_resume(thread_id: string, cwd: string, timeout_seconds: Timeout = 60, options: ModelOptions & Partial<StartOptions> = {}) {
+    const { model, reasoning_effort } = options;
     return this.call("thread/resume", {
-      threadId: thread_id, cwd, ...(model != null ? { model } : {}),
+      threadId: thread_id, cwd, ...this.permissions(options), ...(model != null ? { model } : {}),
       ...(reasoning_effort != null ? { config: { model_reasoning_effort: reasoning_effort } } : {}),
     }, timeout_seconds);
   }
@@ -778,12 +784,11 @@ export class CodexAppServerClient {
   thread_fork({ thread_id, cwd, approval_policy, sandbox, model, config, ephemeral = false, timeout_seconds = 60 }: ForkOptions) {
     const params: Payload = { threadId: thread_id, ephemeral };
     if (cwd) params.cwd = cwd;
-    // Fork config can override permissions, not just model settings.
-    if (!this.config.inherit_permissions) {
-      if (approval_policy) params.approvalPolicy = approval_policy;
-      if (sandbox) params.sandbox = sandbox;
-      if (config != null) params.config = config;
-    }
+    authorize_permissions(this.config, sandbox ?? null, approval_policy ?? null);
+    validate_fork_config(config);
+    if (approval_policy) params.approvalPolicy = approval_policy;
+    if (sandbox) params.sandbox = sandbox;
+    if (config != null) params.config = config;
     if (model) params.model = model;
     return this.call("thread/fork", params, timeout_seconds);
   }
@@ -825,7 +830,7 @@ export class CodexAppServerClient {
 
   async turn_start(options: TurnOptions): Promise<Payload> {
     const { thread_id, input_items, cwd, model, effort, summary, collaboration_mode, output_schema, timeout_seconds = 60 } = options;
-    const params: Payload = { threadId: thread_id, input: input_items, cwd, effort, summary, ...this.permissions(options) };
+    const params: Payload = { threadId: thread_id, input: input_items, cwd, effort, summary, ...this.permissions(options, true) };
     if (model) params.model = model;
     if (collaboration_mode != null) params.collaborationMode = collaboration_mode;
     if (output_schema != null) params.outputSchema = output_schema;
