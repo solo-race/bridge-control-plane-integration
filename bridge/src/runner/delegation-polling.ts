@@ -53,7 +53,7 @@ export async function pollSubmitted(
   input: DelegationRunSelectionInput,
   options: DelegationPollOptions = {}
 ): Promise<PolledDelegationRun> {
-  const context = await consumer.resolveSubmittedObservation(input);
+  const context = await consumer.resolveSubmittedObservation(input, "cache_status");
   const adapter = consumer.createAdapter(context);
   const signal = options.signal ?? new AbortController().signal;
   let observations = 0;

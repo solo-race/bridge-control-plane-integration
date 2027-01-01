@@ -608,7 +608,9 @@ describe("DelegationConsumer question projection", () => {
     }
   });
 
-  test.each([false, true])("a crash after session publication cannot double charge or interrupt a parked run (reset=%s)", async reset => {
+  test.each([
+    ["reconcile", false], ["reconcile", true], ["poll", false], ["poll", true]
+  ] as const)("a crash after session publication cannot double charge or interrupt a parked run (%s, reset=%s)", async (entry, reset) => {
     const fixture = await createFixture("projection-valid");
     const runId = "2026-09-05T100012Z-projection-clock";
     const input = { repoId: "fixture", runId };
@@ -632,7 +634,13 @@ describe("DelegationConsumer question projection", () => {
     const budget = async () => (await runs.read({ repo_id: "fixture", run_id: runId })).run?.runtime;
     expect(await budget()).toMatchObject({ active_runtime_ms: 40_000, remaining_runtime_ms: 20_000 });
     const restarted = await restartConsumer(fixture, now);
-    expect((await restarted.reconcileSubmission(input)).status.status).toBe("awaiting_input");
+    if (entry === "poll") {
+      await restarted.acquireLease(input);
+      expect((await restarted.observeSubmitted(input)).status.status).toBe("running");
+      expect((await restarted.pollSubmitted(input)).status.status).toBe("awaiting_input");
+    } else {
+      expect((await restarted.reconcileSubmission(input)).status.status).toBe("awaiting_input");
+    }
     expect(await new CancelIntentStore(fixture.root).read("fixture", runId)).toBeUndefined();
     expect((await attempts.read("fixture", runId))?.runtime_active_ms).toBe(0);
     expect(await budget()).toMatchObject({ active_runtime_ms: 40_000, remaining_runtime_ms: 20_000 });

@@ -227,7 +227,7 @@ export async function consumePendingReply(
   if (await loadStopIntent(consumer, input.repoId, input.runId) !== undefined) {
     return fallback ?? await observeAndMapSubmitted(consumer, input);
   }
-  const context = await consumer.resolveSubmittedObservation(input);
+  const context = await consumer.resolveSubmittedObservation(input, "cache_status");
   const interactionStore = new DelegationInteractionStore(context.selected.root, consumer.now);
   const deliveryStore = new AnswerDeliveryStore(context.selected.root);
   const session = await interactionStore.readSession(context.selected.repoId, context.selected.runId);
