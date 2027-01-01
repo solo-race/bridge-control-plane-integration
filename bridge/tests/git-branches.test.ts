@@ -62,9 +62,32 @@ describe("registered Git worktrees", { timeout: 15_000 }, () => {
     expect(await readFile(join(root, "tracked.txt"), "utf8")).toBe("uncommitted\n");
     expect(await git(root, "rev-parse", "main")).toBe(base);
     expect(await git(root, "for-each-ref", "--format=%(upstream)", "refs/heads/" + request.branch)).toBe("");
-    expect((await gitCreateBranchHandler({ ...request, branch: "main" }, context)).isError).toBe(true);
+    expect((await gitCreateBranchHandler({ ...request, branch: "main" }, context)).structuredContent).toMatchObject({
+      error: {
+        code: "GIT_ERROR",
+        message: expect.stringContaining("Git reports that the branch already exists."),
+        retryable: false
+      }
+    });
     expect(await branch()).toBe(request.branch);
     expect(await worktrees()).toEqual(before);
+  });
+
+  test.each(["checked-out branch", "commit tip"])("does not confirm creation if Git changes the %s after switching", async (drift) => {
+    const { root, rootGrant, base } = await fixture();
+    const tip = await commitFile(root, "reviewed tip");
+    const branch = "new-branch";
+    const registry = await RootRegistry.fromConfig({
+      repos: [{ ...rootGrant, operations: { enabled: true, git_branch_enabled: true } }]
+    });
+    // A successful switch is not enough: the post-checkout hook runs before Git exits.
+    const command = drift === "checked-out branch" ? "git symbolic-ref HEAD refs/heads/main" : `git update-ref HEAD ${base}`;
+    await writeFile(join(root, ".git", "hooks", "post-checkout"), `#!/bin/sh\n${command}\n`, { mode: 0o755 });
+
+    const response = await gitCreateBranchHandler({ repo_id: "main", branch, expected_head_sha: tip }, { registry });
+    expect(response.structuredContent).toMatchObject({ error: { code: "GIT_HEAD_MISMATCH" } });
+    expect(await git(root, "rev-parse", `refs/heads/${branch}`)).toBe(drift === "checked-out branch" ? tip : base);
+    expect(await git(root, "symbolic-ref", "--short", "HEAD")).toBe(drift === "checked-out branch" ? "main" : branch);
   });
 
   test("exposes checkout identities, not paths, and uses the selected checkout's own diff and commit policy", async () => {
@@ -114,6 +137,12 @@ describe("registered Git worktrees", { timeout: 15_000 }, () => {
     const registry = await RootRegistry.fromConfig({ repos: [{ ...rootGrant, operations }] });
     expect((await gitBranchesHandler({ repo_id: "main" }, { registry })).structuredContent).toMatchObject({
       worktrees: [{ repo_id: "main" }]
+    });
+    const legacy = await RootRegistry.fromConfig({
+      repos: [rootGrant, { ...linkedGrant, repo_id: rootGrant.repo_id, operations }]
+    }, undefined, false);
+    expect((await gitBranchesHandler({ repo_id: "main" }, { registry: legacy })).structuredContent).toMatchObject({
+      worktrees: [{ repo_id: "main", stage_commit_enabled: false }]
     });
     const onlyLinked = await RootRegistry.fromConfig({ repos: [
       linkedGrant, { repo_id: "detached", display_name: "Detached", root: outside }
@@ -249,6 +278,12 @@ describe("registered Git worktrees", { timeout: 15_000 }, () => {
     await mkdir(nested);
     const sub = await RootRegistry.fromConfig({ repos: [{ ...linkedGrant, root: nested }] });
     expect((await gitBranchesHandler({ repo_id: "docs" }, { registry: sub })).structuredContent).toMatchObject({ error: { code: "GIT_ERROR" } });
+    await writeFile(join(nested, ".git"), "invalid Git admin file\n");
+    const malformed = await gitBranchesHandler({ repo_id: "docs" }, { registry: sub });
+    expect(malformed.structuredContent).toMatchObject({
+      error: { code: "GIT_ERROR", message: "Cannot inspect the Git worktree root. Git exited with status 128." }
+    });
+    expect(JSON.stringify(malformed)).not.toContain(dir);
     await rename(linked, join(dir, "moved"));
     await git(dir, "init", "-b", "main", linked);
     expect((await gitStatusHandler({ repo_id: "docs" }, { registry })).structuredContent).toMatchObject({
