@@ -15,7 +15,8 @@ import type {
   PolledDelegationRun
 } from "./delegation-consumer-types.js";
 import { runnerFor } from "./delegation-binding.js";
-import { ConsumerSession, policyBlocked } from "./delegation-session.js";
+import { assertSubmissionMode, ConsumerSession, policyBlocked } from "./delegation-session.js";
+import { recoverProjectedPause } from "./delegation-interactions.js";
 import { hasPendingAnswerRecovery, consumePendingReply } from "./delegation-answers.js";
 import { reconcileOwnedSubmission } from "./delegation-submission.js";
 import { pollSubmitted } from "./delegation-polling.js";
@@ -156,11 +157,9 @@ export class DelegationConsumer {
    * The single terminal writer of a bounded recovery episode that expired
    * without authoritative evidence (Stage 7D). The run's current status is
    * spread forward at `revision + 1` with its terminal timestamp, and exactly
-   * one `unknown` event carries the bounded code; nothing else is touched. The
-   * control-plane binding and the attempt record - including the expired
-   * episode that justifies this decision - stay exactly as they were, so the
-   * upstream operation stays observable and its id is never rewritten,
-   * deleted, or replaced.
+   * one `unknown` event carries the bounded code. Freeze the charge without
+   * changing the attempt's disposition, its expired recovery episode or the
+   * upstream operation binding.
    *
    * Only a stored, expired episode, a durable control-plane identity, and a
    * non-terminal run reach this write, and it happens under a lease this
@@ -176,9 +175,9 @@ export class DelegationConsumer {
     // The discovery pass can race a recovery by the previous owner. Recheck
     // mutable evidence inside the same lease as the terminal write.
     const owned = await this.selectOwnedForSingleRun(input);
-    const status = owned.existingStatus;
+    let status = owned.existingStatus;
     if (status === undefined || TERMINAL_RUNNER_STATUSES.has(status.status)) return undefined;
-    const attempt = await this.session.attemptsFor(owned.root).read(owned.repoId, owned.runId);
+    const attempt = await this.session.attemptsFor(owned.root).readStart(owned.repoId, owned.runId, runnerFor(owned.run));
     if (attempt === undefined || attempt.recovery_attempts === 0) return undefined;
     if (!isRecoveryExpired(attempt, this.session.now())) return undefined;
     const state = await new ControlPlaneStateStore(owned.root).read(owned.repoId, owned.runId);
@@ -186,6 +185,10 @@ export class DelegationConsumer {
     // `operation_id` is exactly the first-contact outage, whose binding was
     // never written: it is retained as it stands, like every other field.
     if (state === undefined) return undefined;
+    assertSubmissionMode(owned, state);
+    if (state.projection) status = await recoverProjectedPause(this.session, owned, status, state.projection);
+    await this.session.refreshOwnedLease(owned);
+    await this.session.accrueRuntimeCharge(owned, status);
 
     return await applyLifecycleStatus(
       this.session,
