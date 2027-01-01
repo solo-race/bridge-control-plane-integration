@@ -1,7 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
+const target = process.argv[2];
+if (!["bridge", "control-plane"].includes(target)) {
+  throw new Error("Usage: node scripts/build-info.mjs <bridge|control-plane>");
+}
+const output = new URL(`../${target}/dist/`, import.meta.url);
 const root = fileURLToPath(new URL("../", import.meta.url));
 function git(...args) {
   // Never inherit the identity of an enclosing checkout in a source archive.
@@ -19,4 +24,5 @@ const tags = git("tag", "--points-at", "HEAD")?.split("\n")
 const release = sha && dirty === false && tags.length === 1 ? tags[0].slice(1) : null;
 const built_at = new Date().toISOString();
 const version = release ?? `0.0.0-dev+${sha?.slice(0, 12) ?? "unknown"}${dirty ? ".dirty" : ""}`;
-writeFileSync("dist/build.json", JSON.stringify({ version, release, sha, dirty, built_at }) + "\n");
+mkdirSync(output, { recursive: true });
+writeFileSync(new URL("build.json", output), JSON.stringify({ version, release, sha, dirty, built_at }) + "\n");

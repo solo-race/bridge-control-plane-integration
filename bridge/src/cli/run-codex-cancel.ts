@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { BUILD } from "../runtime/build.js";
+import { printBuild } from "../runtime/build.js";
 
 import { resolve } from "node:path";
 import { AGENT_RUNNER_SUPERVISOR_STATE_PATH, DelegationSupervisorStore } from "../delegation/supervisor-store.js";
@@ -29,10 +29,7 @@ export async function runCodexCancelCli(
   io: RunCodexCliIo = {}
 ): Promise<number> {
   const stdout = io.stdout ?? ((line: string) => process.stdout.write(`${line}\n`));
-  if (argv.length === 1 && argv[0] === "--version") {
-    stdout(JSON.stringify(BUILD));
-    return 0;
-  }
+  if (printBuild(argv, stdout)) return 0;
   const stderr = io.stderr ?? ((line: string) => process.stderr.write(`${line}\n`));
   try {
     const options = parseArguments(argv, io.cwd ?? process.cwd());

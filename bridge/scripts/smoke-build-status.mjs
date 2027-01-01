@@ -82,7 +82,7 @@ try {
   const generator = join(home, "scripts/build-info.mjs");
   await cp(join(source, "scripts/build-info.mjs"), generator);
   for (const module of ["bridge", "control-plane"]) {
-    execFileSync(process.execPath, [generator], { cwd: join(home, module), env });
+    execFileSync(process.execPath, [generator, module], { cwd: home, env });
   }
   const stale = invoke(cli, "plane", "status");
   const client = new Client({ name: "fixture", version: "1" });

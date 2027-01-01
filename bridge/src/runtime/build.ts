@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { printVersion, readInstalledBuild } from "./version.mjs";
 import { z } from "zod";
 
 // These fields can cross a repository-controlled supervisor file. Keep them
@@ -17,12 +17,14 @@ export type Build = z.infer<typeof BuildSchema>;
 function installedBuild(): Build {
   return import.meta.url.endsWith(".ts")
     ? { version: "0.0.0-source", release: null, sha: null, dirty: null, built_at: null }
-    : BuildSchema.parse(JSON.parse(readFileSync(new URL(
-      /\/(cli|runner)\/[^/]+$/.test(import.meta.url) ? "../build.json" : "./build.json", import.meta.url
-    ), "utf8")));
+    : BuildSchema.parse(readInstalledBuild());
 }
 
 export const BUILD = installedBuild();
+
+export function printBuild(argv: string[], stdout?: (line: string) => void) {
+  return printVersion(argv, BUILD, stdout);
+}
 
 const ComponentSchema = z.object({
   running: z.array(BuildSchema),

@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { sha256 } from "./runtime/sha256.js";
-import { BUILD } from "./runtime/build.js";
+import { BUILD, printBuild } from "./runtime/build.js";
 import express, { type Request, type Response } from "express";
 import type { RuntimeContext } from "./runtime/context.js";
 import { createRuntimeContext, resolveServerConfigPath } from "./runtime/bootstrap.js";
@@ -15,10 +15,7 @@ import {
   type RequestTelemetryContext
 } from "./runtime/telemetry.js";
 
-if (process.argv.length === 3 && process.argv[2] === "--version") {
-  console.log(JSON.stringify(BUILD));
-  process.exit(0);
-}
+if (printBuild(process.argv.slice(2))) process.exit(0);
 
 const port = Number(process.env.PORT ?? 8787);
 const host = resolveServerHost(process.env);

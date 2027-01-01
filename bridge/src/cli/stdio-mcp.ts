@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { BUILD } from "../runtime/build.js";
+import { printBuild } from "../runtime/build.js";
 
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { parseArgs } from "node:util";
@@ -56,10 +56,7 @@ function waitForStdinEnd(): Promise<void> {
 }
 
 async function main(): Promise<number> {
-  if (process.argv.length === 3 && process.argv[2] === "--version") {
-    console.log(JSON.stringify(BUILD));
-    return 0;
-  }
+  if (printBuild(process.argv.slice(2))) return 0;
   try {
     const { values } = parseArgs({
       options: { "enable-delegation": { type: "boolean", default: false } }

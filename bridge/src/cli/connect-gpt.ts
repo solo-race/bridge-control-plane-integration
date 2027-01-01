@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { migrateConfig } from "./migrate.js";
 import { planeStatus } from "../runner/build-status.js";
-import { BUILD } from "../runtime/build.js";
+import { printBuild } from "../runtime/build.js";
 
 import { readFile, realpath, stat } from "node:fs/promises";
 import { createInterface } from "node:readline/promises";
@@ -86,10 +86,7 @@ const usage = [
 
 export async function runConnectGptCli(argv: string[], io: CliIo = defaultIo()): Promise<number> {
   try {
-    if (argv.length === 1 && argv[0] === "--version") {
-      io.stdout(JSON.stringify(BUILD));
-      return 0;
-    }
+    if (printBuild(argv, io.stdout)) return 0;
     if ((argv.length === 1 && ["help", "--help", "-h"].includes(argv[0]))
       || (argv.length === 2 && ["mcp", "runner", "delegate", "tools", "plane"].includes(argv[0])
         && ["--help", "-h"].includes(argv[1]))) {

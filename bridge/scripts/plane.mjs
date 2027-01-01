@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { printVersion } from "../src/runtime/version.mjs";
 import { parseConfigDocument } from "../src/config/document.mjs";
 import { resolveConfigPath } from "../src/config/path.mjs";
 import { spawnSync } from "node:child_process";
@@ -184,9 +185,7 @@ function checkRuntime() {
 }
 
 export function planeMain(args) {
-  if (args.length === 1 && args[0] === "--version") {
-    return run(process.execPath, [join(root, "dist/cli/connect-gpt.js"), "--version"]);
-  }
+  if (printVersion(args)) return 0;
   if (process.platform !== "linux") throw new Error("plane uses Linux systemd user services.");
   if (args[0] === "check-runtime" && args.length === 1) return checkRuntime();
   if (args[0] === "install" && args.length === 2) return install(args[1]);

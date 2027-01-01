@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { isRecord } from "../runtime/is-record.js";
-import { BUILD } from "../runtime/build.js";
+import { BUILD, printBuild } from "../runtime/build.js";
 import { createRuntimeContext, resolveLocalConfigPath } from "../runtime/bootstrap.js";
 import { redactSensitiveText, createErrorEnvelope } from "../runtime/result-envelope.js";
 import { RepoReaderError, toRepoReaderError } from "../runtime/errors.js";
@@ -44,10 +44,7 @@ export async function main(
   const command = argv[0];
 
   try {
-    if (command === "--version" && argv.length === 1) {
-      stdout.write(`${JSON.stringify(BUILD)}\n`);
-      return EXIT_SUCCESS;
-    }
+    if (printBuild(argv, line => stdout.write(`${line}\n`))) return EXIT_SUCCESS;
 
     if (command === "catalog" && argv.length === 1) {
       writeJson(stdout, buildCatalog());
