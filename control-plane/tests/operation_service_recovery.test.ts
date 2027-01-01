@@ -111,10 +111,15 @@ it("does not resend a steer after losing its in-flight RPC response", async () =
   expect(status().finalReport).toBeUndefined();
 });
 
-it("never treats an acknowledgement for another turn as the requested steer", async () => {
-  const { service, id, status } = queuedSteer();
-  const dispatch = vi.spyOn(await service.app(), "turn_steer").mockResolvedValue({ turnId: "wrong" });
+it.each([
+  {}, { turnId: "wrong" }, { turnId: "target", threadId: "other" },
+  { turnId: "target", turn: { id: "wrong" } }, { turnId: "target", thread: { id: "other" } },
+])("never treats missing or conflicting target IDs as a steer receipt: %j", async response => {
+  const { service, id, status, storage, complete } = queuedSteer();
+  const dispatch = vi.spyOn(await service.app(), "turn_steer").mockResolvedValue(response);
   await service.operations.run_operation(id);
+  complete();
+  storage.recover_startup_operations({ now: now_iso() });
   await service.operations.run_operation(id);
   expect(dispatch).toHaveBeenCalledOnce();
   expect(status()).toMatchObject({

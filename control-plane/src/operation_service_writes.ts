@@ -362,8 +362,14 @@ export class OperationWrites {
           .catch(error => worker_event("steer_receipt_failed", { operation_id }, error));
       } : undefined,
     });
-    const turn_id = extract_turn_id(result) || expected_turn_id;
-    if (turn_id !== expected_turn_id) throw new Error("turn/steer returned a different turn.");
+    // A target in the request is not a receipt. Leave a malformed reply
+    // unconfirmed even if the original turn subsequently completes.
+    const turn_id = extract_turn_id(result);
+    if (turn_id !== expected_turn_id
+      || [result.turnId, result.turn?.id].some(id => id !== undefined && id !== expected_turn_id)
+      || [result.threadId, result.thread?.id].some(id => id !== undefined && id !== thread_id)) {
+      throw new Error("turn/steer did not confirm the requested target.");
+    }
     const steerState = { accepted: true, targetThreadId: thread_id, targetTurnId: turn_id,
       clientUserMessageId: client_user_message_id, acknowledgedAt: now_iso() };
     const appServerGeneration = result._processGeneration || client.process_generation;
