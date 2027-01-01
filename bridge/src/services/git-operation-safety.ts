@@ -4,7 +4,7 @@ import { RepoReaderError } from "../runtime/errors.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { runGitBounded } from "./git-exec.js";
 import { normalizeRepoPath } from "./ignore-engine.js";
-import { checkParents } from "./path-sandbox.js";
+import { checkParents, validateRepoPath } from "./path-sandbox.js";
 
 // Default macOS and Windows volumes can resolve different spellings to one
 // target. Err on the side of refusing ambiguous deletions on either host.
@@ -22,6 +22,15 @@ export async function assertExistingParentWithinRoot(root: string, repoPath: str
   // Missing files can be restored. Even the nearest existing parent must
   // belong to this checkout, not a nested worktree or an alias to one.
   await checkParents(root, repoPath, "allow_missing");
+}
+
+// Git can read or create files even after a directory becomes a separate
+// checkout. Check each prospective parent once, preserving filesystem case.
+export async function assertWorktreePaths(root: string, paths: readonly string[]) {
+  const parents = new Set(paths.map(path => posix.dirname(path)));
+  for (const parent of parents) {
+    if (parent !== ".") await checkParents(root, validateRepoPath(parent) + "/_", "allow_missing");
+  }
 }
 
 export function samePathSet(actual: string[], expected: string[]): boolean {

@@ -7,7 +7,8 @@ import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { delegationControlArtifactGitExcludes, isDelegationControlArtifact } from "../policies/delegation-control-artifacts.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { hasFsErrorCode } from "../runtime/fs-helpers.js";
-import { checkParents, validateRepoPath } from "./path-sandbox.js";
+import { assertWorktreePaths } from "./git-operation-safety.js";
+import { validateRepoPath } from "./path-sandbox.js";
 import { runGitBounded } from "./git-exec.js";
 import { exactBranchSha, localSourceRef } from "./git-refs.js";
 
@@ -106,7 +107,7 @@ export class GitService {
   }, statusFiles?: readonly StatusFile[]) {
     const requestedPaths = options.paths?.map(validateRepoPath);
     const readsWorktree = !options.staged && !(options.base && options.compare);
-    if (readsWorktree && requestedPaths) await this.assertWorktreePaths(requestedPaths);
+    if (readsWorktree && requestedPaths) await assertWorktreePaths(this.root, requestedPaths);
     const candidatePaths = requestedPaths ?? await this.diffPathNames(options);
     const totalFileCount = candidatePaths.length;
     const selectedPaths = options.max_files ? candidatePaths.slice(0, options.max_files) : candidatePaths;
@@ -126,11 +127,11 @@ export class GitService {
       if (readsWorktree) {
         // A pathspec can select descendants: check Git's actual paths, not
         // just the requested directory, before reading worktree hunks.
-        await this.assertWorktreePaths(await this.diffPathNames(options, expandedPaths));
+        await assertWorktreePaths(this.root, await this.diffPathNames(options, expandedPaths));
       }
     } else {
       args.push("--", ".", ...delegationControlArtifactGitExcludes());
-      if (readsWorktree) await this.assertWorktreePaths(candidatePaths);
+      if (readsWorktree) await assertWorktreePaths(this.root, candidatePaths);
     }
     const maxBytes = Math.min(options.max_bytes ?? DEFAULT_LIMITS.max_diff_bytes, DEFAULT_LIMITS.max_diff_bytes);
     const result = await runGitBounded({
@@ -163,7 +164,7 @@ export class GitService {
   async pathStates(paths: readonly string[], includeIndex = false): Promise<GitPathState[]> {
     const normalized = [...new Set(paths.map(validateRepoPath))].sort((a, b) => a.localeCompare(b));
     if (normalized.length === 0) return [];
-    await this.assertWorktreePaths(normalized);
+    await assertWorktreePaths(this.root, normalized);
     const root = await realpath(this.root);
     const indexEntries = includeIndex ? await this.indexEntries(normalized) : undefined;
     const states: GitPathState[] = [];
@@ -242,15 +243,6 @@ export class GitService {
     };
   }
 
-  private async assertWorktreePaths(paths: readonly string[]) {
-    // Git walks tracked files even after a directory becomes a separate
-    // checkout. Check each parent once per operation, never cache a grant.
-    const parents = new Set(paths.map(path => posix.dirname(path)));
-    for (const parent of parents) {
-      if (parent !== ".") await checkParents(this.root, validateRepoPath(parent) + "/_", "allow_missing");
-    }
-  }
-
   private async statusPaths(files: StatusFile[]) {
     const checked = new Map<string, string | undefined>();
     const seen = new Set<string>();
@@ -266,7 +258,7 @@ export class GitService {
       const parent = posix.dirname(file.path);
       if (parent !== "." && !checked.has(parent)) {
         try {
-          await this.assertWorktreePaths([file.path]);
+          await assertWorktreePaths(this.root, [file.path]);
           checked.set(parent, undefined);
         } catch (error) {
           const boundary = error instanceof RepoReaderError && error.diagnostics.opaque_parent;
@@ -279,7 +271,7 @@ export class GitService {
       seen.add(path);
     }
     // Never hide an overlapping tracked change or an index entry.
-    await this.assertWorktreePaths(files.filter(file => file.index !== "?")
+    await assertWorktreePaths(this.root, files.filter(file => file.index !== "?")
       .flatMap(({ path, original_path }) => original_path ? [path, original_path] : [path]));
     return visible;
   }

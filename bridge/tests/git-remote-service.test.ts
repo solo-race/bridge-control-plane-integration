@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, onTestFinished, test, vi } from "vitest";
@@ -158,6 +158,32 @@ describe("GitRemoteService", { timeout: 15_000 }, () => {
     await expect(service.pull(repo)).rejects.toMatchObject({ code: "GIT_ERROR", message: expect.stringMatching(/ignored/) });
     expect(await readFile(join(root, "after", "private"), "utf8")).toBe("local");
     expect(await git(root, "status", "--porcelain")).toBe("");
+  });
+
+  test.each([true, false])("cannot merge a new file into a linked checkout (ff_only: %s)", async (ff_only) => {
+    const { root, peer, service, base, advanceRemote } = await setup();
+    const dir = "Nested 文件";
+    const nested = join(root, dir);
+    await git(root, "worktree", "add", "--detach", nested, base);
+    await mkdir(join(peer, dir));
+    await advanceRemote("incoming", "main", `${dir}/new.txt`);
+    await expect(service.pull({ ...repo, ff_only })).rejects.toMatchObject({ code: "UNSUPPORTED_FILE_TYPE" });
+    expect(await git(root, "rev-parse", "HEAD")).toBe(base);
+    expect(await git(nested, "status", "--porcelain")).toBe("");
+    await expect(readFile(join(nested, "new.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  test("rejects an incoming path with a directory alias into another checkout", async () => {
+    const { root, peer, service, base, advanceRemote } = await setup();
+    const other = join(root, "..", "Other checkout");
+    await git(root, "worktree", "add", "--detach", other, base);
+    await symlink(other, join(root, "Alias"), "junction");
+    await mkdir(join(peer, "Alias"));
+    await advanceRemote("incoming", "main", "Alias/new.txt");
+    await expect(service.pull(repo)).rejects.toMatchObject({ code: "SYMLINK_ESCAPE_REJECTED" });
+    expect(await git(root, "rev-parse", "HEAD")).toBe(base);
+    expect(await git(other, "status", "--porcelain")).toBe("");
+    await expect(readFile(join(other, "new.txt"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   test.each([true, false])("cannot import private run state even when not ignored (ff_only: %s)", async (ff_only) => {

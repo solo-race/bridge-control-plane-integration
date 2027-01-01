@@ -7,7 +7,7 @@ import {
 import { AGENT_RUNNER_RUNS_DIR } from "../policies/delegation-control-artifacts.js";
 import { hasShipOperations } from "../policies/operations-defaults.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { gitOperationEnv } from "./git-operation-safety.js";
+import { assertWorktreePaths, gitOperationEnv } from "./git-operation-safety.js";
 import { exactBranchSha, localSourceRef } from "./git-refs.js";
 import type { OperationsPolicy } from "./operations-policy.js";
 import { runProcessWithTail } from "./process-exec.js";
@@ -201,20 +201,24 @@ export class GitRemoteService {
     if (!GitShaSchema.safeParse(tree).success) {
       throw new RepoReaderError("GIT_ERROR", "Cannot determine the prospective merge tree.");
     }
-    const changed = new Set(await this.pathList([
+    const incoming = await this.pathList([
       "diff", "--no-ext-diff", "--ignore-submodules=none", "--no-renames", "--name-only", "-z", head, tree, "--"
-    ]));
-    for (const path of conflicts) changed.add(path);
+    ]);
+    const paths = incoming.concat(conflicts);
+    const changed = new Set(paths.map(path => path.normalize().toLowerCase()));
     if (pathsOverlap(changed, new Set([AGENT_RUNNER_RUNS_DIR]))) {
       throw new RepoReaderError("INTERNAL_ARTIFACT_BLOCKED", "Pull cannot modify private delegation run state.");
     }
     // Unlike ls-files --ignored --directory, this includes ignored children
     // of untracked directories that also contain ordinary untracked files.
     const status = await this.pathList(["status", "--porcelain=v1", "--ignored=matching", "--untracked-files=normal", "-z"]);
-    const ignored = new Set(status.filter(entry => entry.startsWith("!! ")).map(entry => entry.slice(3)));
+    const ignored = new Set(status.filter(entry => entry.startsWith("!! ")).map(entry => entry.slice(3).normalize().toLowerCase()));
     if (pathsOverlap(changed, ignored)) {
       throw new RepoReaderError("GIT_ERROR", "Incoming changes overlap ignored local files or directories. Inspect them before pulling.");
     }
+    // Untracked directories may be separately owned checkouts even when
+    // the incoming files do not yet exist, and will not show up as ignored.
+    await assertWorktreePaths(typeof this.root === "function" ? this.root() : this.root, paths);
   }
 
   private async pathList(args: string[], exitCodes = [0]): Promise<string[]> {
@@ -223,7 +227,7 @@ export class GitRemoteService {
     if (Buffer.byteLength(output) >= PATH_LIST_BYTES || output.includes("\uFFFD")) {
       throw new RepoReaderError("GIT_ERROR", failure);
     }
-    return output.split("\0").filter(Boolean).map(path => path.replace(/\/$/, "").normalize().toLowerCase());
+    return output.split("\0").filter(Boolean).map(path => path.replace(/\/$/, ""));
   }
 
   private async git(
