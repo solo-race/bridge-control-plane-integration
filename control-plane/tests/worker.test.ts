@@ -1,3 +1,4 @@
+import { BUILD } from "../src/build.js";
 import { once } from "node:events";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -100,7 +101,7 @@ it("reports executable runners, and only schedules operations those runners can 
   const { makeWorker, add, storage, root } = setup();
   const worker = makeWorker({ codex_binary_path: root, pi_binary_path: join(root, "missing") });
   worker.heartbeat({ status: "running", role: "worker", last_error: null });
-  expect(JSON.parse(storage.get_worker(worker.worker_id)?.runners_json)).toEqual({ codex_app_server: false, pi_rpc: false });
+  expect(JSON.parse(storage.get_worker(worker.worker_id)?.runners_json)).toEqual({ build: BUILD, codex_app_server: false, pi_rpc: false });
   add("codex");
   add("pi", {}, { runner: "pi_rpc" });
   worker.schedule_startable_operations();
@@ -111,7 +112,7 @@ it("reports executable runners, and only schedules operations those runners can 
   // A Pi-only worker can make progress despite an unavailable Codex launcher.
   const pi = makeWorker({ codex_binary_path: root, pi_binary_path: process.execPath });
   pi.heartbeat({ status: "running", role: "worker", last_error: null });
-  expect(JSON.parse(storage.get_worker(pi.worker_id)?.runners_json)).toEqual({ codex_app_server: false, pi_rpc: true });
+  expect(JSON.parse(storage.get_worker(pi.worker_id)?.runners_json)).toEqual({ build: BUILD, codex_app_server: false, pi_rpc: true });
   const dispatch = vi.spyOn(pi.service.operations, "schedule_operation_if_needed").mockImplementation(() => {});
   pi.schedule_startable_operations();
   expect(dispatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ operation_id: "pi" }));

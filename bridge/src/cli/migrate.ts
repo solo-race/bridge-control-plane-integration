@@ -4,7 +4,7 @@ import { realpathSync } from "node:fs";
 import { link, lstat, unlink, writeFile } from "node:fs/promises";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { stringify } from "smol-toml";
-import { parseConfigDocument } from "../config/document.js";
+import { parseConfigDocument } from "../config/document.mjs";
 import { withConfigLock } from "../config/lock.js";
 import { RepoReaderConfigSchema, type RepoReaderConfigDocument } from "../config/schema.js";
 import { readConfigDocument } from "../config/store.js";

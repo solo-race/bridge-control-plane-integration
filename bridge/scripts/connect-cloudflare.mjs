@@ -1,9 +1,9 @@
+import { resolveConfigPath } from "../src/config/path.mjs";
 import { randomBytes } from "node:crypto";
 import process from "node:process";
 import { createConnectorRuntime, ensureReadableConfig, envValue } from "./connector-runtime.mjs";
 import { resolvePnpmDevCommand } from "./platform-command.mjs";
 
-const DEFAULT_CONFIG_PATH = "./config.local.json";
 const DEFAULT_PORT = "8787";
 const publicPathToken = randomBytes(16).toString("hex");
 const runtime = createConnectorRuntime();
@@ -26,7 +26,7 @@ function maybePrintChatGptUrl(line) {
 }
 
 function startProcesses() {
-  const configPath = envValue("GPT_REPO_CONFIG", "REPO_READER_CONFIG", DEFAULT_CONFIG_PATH);
+  const configPath = configFile;
   const port = envValue("PORT", undefined, DEFAULT_PORT);
   const logFormat = envValue("GPT_REPO_LOG_FORMAT", "REPO_READER_LOG_FORMAT", "pretty");
   const originUrl = `http://127.0.0.1:${port}`;
@@ -63,5 +63,6 @@ function handleShutdown(signal) {
 process.on("SIGINT", () => handleShutdown("SIGINT"));
 process.on("SIGTERM", () => handleShutdown("SIGTERM"));
 
-await ensureReadableConfig(envValue("GPT_REPO_CONFIG", "REPO_READER_CONFIG", DEFAULT_CONFIG_PATH));
+const configFile = resolveConfigPath({ env: process.env, cwd: process.cwd() });
+await ensureReadableConfig(configFile);
 startProcesses();

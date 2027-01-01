@@ -1,5 +1,7 @@
 .chatgpt/
 config.local.json
+*.local.toml
+*.local.toml.*
 *.local.json
 *.local.json.*
 .env

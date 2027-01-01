@@ -12,6 +12,7 @@ $start = Join-Path $fixture 'start-mcp.ps1'
 $stop = Join-Path $fixture 'stop-mcp.ps1'
 $status = Join-Path $fixture 'status-mcp.ps1'
 $node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
+$oldLegacy = $env:REPO_READER_CONFIG
 $oldConfig = $env:GPT_REPO_CONFIG
 $oldPort = $env:PORT
 $unrelated = $null
@@ -27,13 +28,20 @@ try {
     RuntimeArguments = 'worker.cjs'
     RuntimeDirectory = $PSScriptRoot
     ProjectRoot = $PSScriptRoot
-    ConfigPath = Join-Path $PSScriptRoot 'registry.json'
+    ConfigPath = $null
     Port = 65535
     TaskName = 'GPT Repo MCP isolated test fixture'
     Endpoint = 'test fixture'
 }
 '@ | Set-Content -LiteralPath (Join-Path $fixture 'mcp.config.ps1')
-    Set-Content -LiteralPath (Join-Path $fixture 'registry.json') -Value '{}'
+    $env:GPT_REPO_CONFIG = $null
+    $env:REPO_READER_CONFIG = $null
+    Set-Content -LiteralPath (Join-Path $fixture 'config.local.toml') -Value 'repos = []' -Encoding utf8BOM
+    Set-Content -LiteralPath (Join-Path $fixture 'config.local.json') -Value '{}'
+    $conflict = $false
+    try { & $start } catch { $conflict = $_.Exception.Message.Contains('Both config.local') }
+    Assert-True $conflict 'Ambiguous startup should be rejected.'
+    Remove-Item -LiteralPath (Join-Path $fixture 'config.local.json')
     Set-Content -LiteralPath (Join-Path $fixture 'worker.cjs') -Value 'setTimeout(() => {}, 60000);'
 
     # A legacy record pointing at this shell must be ignored by start and
@@ -79,6 +87,7 @@ finally {
         $unrelated.Kill()
         $unrelated.WaitForExit()
     }
+    $env:REPO_READER_CONFIG = $oldLegacy
     $env:GPT_REPO_CONFIG = $oldConfig
     $env:PORT = $oldPort
     # All fixture files are flat; avoid recursive deletion.

@@ -1,3 +1,4 @@
+import { resolveConfigPath } from "../src/config/path.mjs";
 import { randomBytes } from "node:crypto";
 import process from "node:process";
 import { createConnectorRuntime, ensureReadableConfig } from "./connector-runtime.mjs";
@@ -6,7 +7,6 @@ import {
   resolvePnpmDevCommand
 } from "./platform-command.mjs";
 
-const CONFIG_PATH = "./config.local.json";
 const PORT = "8787";
 const NGROK_API_URL = "http://127.0.0.1:4040/api/tunnels";
 const publicPathToken = randomBytes(16).toString("hex");
@@ -63,8 +63,8 @@ async function startProcesses() {
   runtime.start(mcpCommand.command, mcpCommand.args, "mcp", {
     env: {
       ...process.env,
-      GPT_REPO_CONFIG: CONFIG_PATH,
-      REPO_READER_CONFIG: CONFIG_PATH,
+      GPT_REPO_CONFIG: configFile,
+      REPO_READER_CONFIG: configFile,
       PORT,
       GPT_REPO_PUBLIC_PATH_TOKEN: publicPathToken,
       REPO_READER_PUBLIC_PATH_TOKEN: publicPathToken
@@ -99,5 +99,6 @@ function handleShutdown(signal) {
 process.on("SIGINT", () => handleShutdown("SIGINT"));
 process.on("SIGTERM", () => handleShutdown("SIGTERM"));
 
-await ensureReadableConfig(CONFIG_PATH);
+const configFile = resolveConfigPath({ env: process.env, cwd: process.cwd() });
+await ensureReadableConfig(configFile);
 await startProcesses();

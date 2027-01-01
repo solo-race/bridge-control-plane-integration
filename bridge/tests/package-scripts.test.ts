@@ -25,7 +25,7 @@ describe("package startup scripts", () => {
     expect(pkg.keywords).toEqual(
       expect.arrayContaining(["mcp", "chatgpt", "developer-tools", "repository", "local-first"])
     );
-    expect(pkg.scripts?.mcp).toBe("GPT_REPO_CONFIG=./config.local.json PORT=8787 pnpm run dev");
+    expect(pkg.scripts?.mcp).toBe("tsx src/cli/connect-gpt.ts mcp http");
     expect(pkg.scripts?.tunnel).toContain("--log=stdout");
     expect(pkg.scripts?.connect).toBe("node scripts/connect-dev.mjs");
     expect(pkg.scripts?.["connect:cloudflare"]).toBe("node scripts/connect-cloudflare.mjs");
@@ -106,7 +106,7 @@ describe("package startup scripts", () => {
     expect(envExample).toContain("TUNNEL_CLIENT_BIN=");
     expect(envExample).toContain("example value is only a convention");
     expect(envExample).toContain("TUNNEL_CLIENT_PROFILE=gpt-repo-local");
-    expect(envExample).toContain("GPT_REPO_CONFIG=./config.local.json");
+    expect(envExample).toContain("GPT_REPO_CONFIG=./config.local.toml");
     expect(envExample).toContain("GPT_REPO_LOG_FORMAT=pretty");
     expect(envExample).toContain("PORT=8787");
 

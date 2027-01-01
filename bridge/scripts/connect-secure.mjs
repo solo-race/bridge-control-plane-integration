@@ -1,9 +1,9 @@
+import { resolveConfigPath } from "../src/config/path.mjs";
 import { readFile } from "node:fs/promises";
 import process from "node:process";
 import { createConnectorRuntime, ensureReadableConfig, envValue } from "./connector-runtime.mjs";
 import { resolvePnpmDevCommand } from "./platform-command.mjs";
 
-const DEFAULT_CONFIG_PATH = "./config.local.json";
 const DEFAULT_PORT = "8787";
 const DEFAULT_PROFILE = "gpt-repo-local";
 const runtime = createConnectorRuntime();
@@ -53,7 +53,7 @@ function ensureRequiredEnv(name) {
 function startProcesses() {
   const tunnelClientBin = envValue("TUNNEL_CLIENT_BIN", undefined, "tunnel-client");
   const tunnelClientProfile = envValue("TUNNEL_CLIENT_PROFILE", undefined, DEFAULT_PROFILE);
-  const configPath = envValue("GPT_REPO_CONFIG", "REPO_READER_CONFIG", DEFAULT_CONFIG_PATH);
+  const configPath = configFile;
   const port = envValue("PORT", undefined, DEFAULT_PORT);
   const logFormat = envValue("GPT_REPO_LOG_FORMAT", "REPO_READER_LOG_FORMAT", "pretty");
 
@@ -98,6 +98,7 @@ process.on("SIGINT", () => handleShutdown("SIGINT"));
 process.on("SIGTERM", () => handleShutdown("SIGTERM"));
 
 await loadDotEnv(".env");
-await ensureReadableConfig(envValue("GPT_REPO_CONFIG", "REPO_READER_CONFIG", DEFAULT_CONFIG_PATH));
+const configFile = resolveConfigPath({ env: process.env, cwd: process.cwd() });
+await ensureReadableConfig(configFile);
 ensureRequiredEnv("CONTROL_PLANE_API_KEY");
 startProcesses();

@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+import { parseConfigDocument } from "../src/config/document.mjs";
+import { resolveConfigPath } from "../src/config/path.mjs";
 import { spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, lstatSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -110,9 +112,8 @@ function locateWorker() {
 function install(envPath) {
   if (!envPath) throw new Error("Supply the existing shared runtime environment file (see docs/SETUP.md).");
   const envFile = resolve(envPath);
-  const config = process.env.GPT_REPO_CONFIG || process.env.REPO_READER_CONFIG || join(root, "config.local.json");
-  const configPath = resolve(config);
-  const parsed = JSON.parse(readFileSync(configPath, "utf8"));
+  const configPath = resolveConfigPath({ env: process.env, cwd: process.cwd(), defaultPath: join(root, "config.local.toml") });
+  const parsed = parseConfigDocument(configPath, readFileSync(configPath, "utf8"));
   const runner = parsed.delegation_runner;
   if (runner?.enabled !== true || !["codex_app_server", "pi_rpc"].includes(runner.provider ?? "codex_app_server") || !runner.repos?.length) {
     throw new Error("Enable delegation_runner with approved repositories before installing services.");

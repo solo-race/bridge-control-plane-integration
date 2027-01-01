@@ -1,8 +1,12 @@
 import { parse, TomlError } from "smol-toml";
 
-export function parseConfigDocument(path: string, raw: string): unknown {
+/** @param {string} path @param {string} raw @returns {unknown} */
+export function parseConfigDocument(path, raw) {
   const text = raw.replace(/^\uFEFF/, "");
-  if (!path.toLowerCase().endsWith(".toml")) return JSON.parse(text);
+  if (!path.toLowerCase().endsWith(".toml")) {
+    try { return JSON.parse(text); }
+    catch { throw new SyntaxError("Invalid JSON configuration."); }
+  }
   // A parser diagnostic can quote entire lines of the operator's configuration.
   let parsed;
   try {
@@ -16,7 +20,8 @@ export function parseConfigDocument(path: string, raw: string): unknown {
 }
 
 // A TOML date is an object and otherwise passes Zod's all-optional policy schemas.
-function rejectDates(value: unknown): void {
+/** @param {unknown} value */
+function rejectDates(value) {
   if (value instanceof Date) throw new SyntaxError("TOML dates are not valid configuration values.");
   if (value && typeof value === "object") Object.values(value).forEach(rejectDates);
 }

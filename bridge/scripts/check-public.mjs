@@ -12,7 +12,7 @@ const forbiddenTrackedArtifacts = {
   ],
   patterns: [
     {
-      regex: /(?:^|\/)[^/]+\.local\.json(?:\.[^/]+)?$/,
+      regex: /(?:^|\/)[^/]+\.local\.(?:json|toml)(?:\.[^/]+)?$/,
       label: "local config or local config backup"
     }
   ]
@@ -25,6 +25,7 @@ const scanRoots = [
   "LICENSE",
   "package.json",
   "config.example.json",
+  "config.example.toml",
   ".gitleaks.toml",
   ".gitleaksignore",
   ".gitignore",

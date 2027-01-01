@@ -2274,6 +2274,7 @@ describe("tool registry contracts", () => {
           "inputKeys": [
             "cursor",
             "events_after",
+            "include_builds",
             "max_events",
             "page_size",
             "repo_id",
@@ -2284,6 +2285,7 @@ describe("tool registry contracts", () => {
           ],
           "name": "repo_agent_runs",
           "outputKeys": [
+            "builds",
             "matched_count",
             "mode",
             "next_cursor",

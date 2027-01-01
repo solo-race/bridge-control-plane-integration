@@ -20,7 +20,7 @@ export async function ensureReadableConfig(path) {
     await access(path, constants.R_OK);
   } catch (error) {
     if (error.code === "ENOENT") {
-      globalThis.console.error(`Config not found: ${path}. Copy config.example.json and set GPT_REPO_CONFIG to the copy.`);
+      globalThis.console.error(`Config not found: ${path}. Copy config.example.toml and set GPT_REPO_CONFIG to the copy.`);
     } else {
       globalThis.console.error(`Cannot read config ${path}: ${error.message}`);
     }

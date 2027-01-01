@@ -21,7 +21,19 @@ if (-not (Test-Path $config.ProjectRoot)) {
     throw "Project root not found: $($config.ProjectRoot)"
 }
 
-$configPath = [IO.Path]::GetFullPath($config.ConfigPath)
+$configPath = $config.ConfigPath
+if (-not $configPath) { $configPath = $env:GPT_REPO_CONFIG }
+if (-not $configPath) { $configPath = $env:REPO_READER_CONFIG }
+if (-not $configPath) {
+    $configPath = Join-Path $config.ProjectRoot 'config.local.toml'
+    $legacy = Join-Path $config.ProjectRoot 'config.local.json'
+    if (Test-Path -LiteralPath $legacy) {
+        if (Test-Path -LiteralPath $configPath) { throw 'Both config.local files exist. Set GPT_REPO_CONFIG explicitly.' }
+        $configPath = $legacy
+    }
+}
+if (-not [IO.Path]::IsPathRooted($configPath)) { $configPath = Join-Path $config.ProjectRoot $configPath }
+$configPath = [IO.Path]::GetFullPath($configPath)
 
 if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
     throw "MCP config not found: $configPath"

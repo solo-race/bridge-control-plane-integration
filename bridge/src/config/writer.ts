@@ -2,7 +2,7 @@ import { lstat, readFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { parse, stringify, TomlError } from "smol-toml";
 import { atomicWriteFile, isNotFoundError } from "../runtime/fs-helpers.js";
-import { parseConfigDocument } from "./document.js";
+import { parseConfigDocument } from "./document.mjs";
 import { RepoReaderConfigSchema, type RepoReaderConfigDocument } from "./schema.js";
 
 type Document = RepoReaderConfigDocument;

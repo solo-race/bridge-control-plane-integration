@@ -1,7 +1,7 @@
 // Build this adapter into the standalone package. Never resolve a schema,
 // parser or policy module from a configured checkout at runtime.
 import { readFileSync } from "node:fs";
-import { parseConfigDocument } from "../../bridge/src/config/document.ts";
+import { parseConfigDocument } from "../../bridge/src/config/document.mjs";
 import { RepoReaderConfigSchema } from "../../bridge/src/config/schema.ts";
 import { runnerProjectIdIssue, runnerRepoIssue } from "../../bridge/src/config/validation.ts";
 

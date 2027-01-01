@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, symlinkSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import process from "node:process";
@@ -76,6 +76,8 @@ it.skipIf(process.platform !== "linux")("installs against executable files and c
     const script = join(root, "scripts/plane.mjs");
     mkdirSync(dirname(script));
     copyFileSync(new URL("../scripts/plane.mjs", import.meta.url), script);
+    symlinkSync(join(process.cwd(), "..", "node_modules"), join(root, "node_modules"));
+    symlinkSync(join(process.cwd(), "src"), join(root, "src"));
     chmodSync(script, 0o755);
     mkdirSync(join(root, "dist/runner"), { recursive: true });
     writeFileSync(join(root, "dist/runner/main.js"), "");
@@ -124,9 +126,11 @@ it.skipIf(process.platform !== "linux")("installs against executable files and c
     const workerEntry = join(root, "worker.js");
     writeFileSync(serverEntry, "", { mode: 0o644 });
     writeFileSync(workerEntry, "", { mode: 0o644 });
-    setClient(serverEntry);
+    const toml = join(root, "config.local.toml");
+    writeFileSync(toml, '\uFEFF[delegation_runner]\r\nenabled = true\r\nrepos = ["fixture"]\r\n[delegation_runner.control_plane]\r\nexecutable = ' + JSON.stringify(serverEntry));
+    expect(plane(["install", runtime], { GPT_REPO_CONFIG: undefined }).stderr).toContain("Both config.local");
     rmSync(unitDir, { recursive: true });
-    expect(plane(["install", runtime], { GPT_REPO_PLANE_WORKER: workerEntry }).status).toBe(0);
+    expect(plane(["install", runtime], { GPT_REPO_PLANE_WORKER: workerEntry, GPT_REPO_CONFIG: toml }).status).toBe(0);
     expect(readFileSync(join(unitDir, "gpt-repo-plane-worker.service"), "utf8"))
       .toContain('"' + process.execPath + '" "' + workerEntry + '"');
   } finally {

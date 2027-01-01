@@ -38,7 +38,7 @@
   },
   "scripts": {
     "dev": "tsx src/server.ts",
-    "mcp": "GPT_REPO_CONFIG=./config.local.json PORT=8787 pnpm run dev",
+    "mcp": "tsx src/cli/connect-gpt.ts mcp http",
     "tunnel": "ngrok http 8787 --log=stdout",
     "connect": "node scripts/connect-dev.mjs",
     "connect:cloudflare": "node scripts/connect-cloudflare.mjs",
