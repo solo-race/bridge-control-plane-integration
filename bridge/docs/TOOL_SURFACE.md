@@ -639,6 +639,14 @@ its scoped changes, never edit Git internals, rewrite history or push. This is a
 task instruction, not a sandbox change or automatic commit. Push remains a
 separate explicit Bridge operation.
 
+Create a branch with `repo_git_create_branch` **before** delegation if needed.
+Tasks, continuations and steering must stay in the selected checkout. Neither
+task text nor a commit grant authorizes creating or managing worktrees. A
+Bridge-configured Plane declines explicit Git worktree changes presented for
+Codex command approval. This does not intercept commands run without approval
+(for example under Full Access), commands hidden inside scripts or Pi shell
+execution. A separate runtime restriction is needed for an OS-level ban.
+
 ```json
 {
   "repo_id": "demo",

@@ -9,7 +9,9 @@ import { is_allowed_path, matches_project_root, type ServerConfig } from "./conf
 import { app_server_busy, app_server_unavailable, CodexMcpError, pending_interaction_unavailable, send_failed, timeout } from "./errors.js";
 import { execution_json, PROBE_AFTER_MS, PROBE_TIMEOUT_MS } from "./execution_observation.js";
 import { worker_event } from "./logging_utils.js";
-import { is_supported_interaction_method, PendingInteractionManager } from "./pending_interactions.js";
+import {
+  COMMAND_APPROVAL_METHOD, default_response_for_method, is_supported_interaction_method, PendingInteractionManager,
+} from "./pending_interactions.js";
 import { force_stop_runtime, WINDOWS_CMD } from "./runtime_process.js";
 import { TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
@@ -44,6 +46,19 @@ interface ForkOptions extends Timed {
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const as_object = (value: unknown, key = "result"): Payload => isObject(value) ? value : { [key]: value };
 const STOPPED = "Codex app-server was stopped by MCP server.";
+
+// Only inspect commands presented for approval, never the user's free-form
+// task or the model's explanation. This is not a shell or OS sandbox.
+function requests_worktree_change(params: Payload) {
+  const actions = Array.isArray(params.commandActions) ? params.commandActions : [];
+  return [params.command, ...actions.map(action => action?.command)].some(command => {
+    if (typeof command !== "string") return false;
+    const words = command.replace(/["']/g, "");
+    return /\bgit(?:\.exe)?\s+(?:-|worktree\b)/i.test(words)
+      && /\sworktree\s+(?:add|move|remove|lock|unlock|prune|repair)\b/i.test(words);
+  });
+}
+
 const RECEIPT_HIGH_WATER = 32;
 const RECEIPT_EVENTS = new Set([
   "item/completed", "turn/completed", "turn/aborted", "turn/cancelled", "turn/canceled",
@@ -691,6 +706,10 @@ export class CodexAppServerClient {
 
   private async server_request(child: Child, method: string, id: unknown, params: Payload, received_at: string): Promise<void> {
     if (!is_supported_interaction_method(method)) return this.respond_success(id, {});
+    if (this.config.bridge_project_ids !== null && method === COMMAND_APPROVAL_METHOD && requests_worktree_change(params)) {
+      worker_event("approval_declined", { reason: "bridge_worktree_change", generation: this.process_generation });
+      return this.respond_success(id, default_response_for_method(method, params));
+    }
     const timeout_seconds = this.config.approval_response_timeout_seconds;
     const process_generation = this.process_generation;
     const interactionId = await this.storage.persist_receipt(() => {

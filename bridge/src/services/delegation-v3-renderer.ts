@@ -10,6 +10,7 @@ export function renderDelegationPromptV3({ task, authorization, task_sha256, bas
   // Older queued prompts are integrity-checked byte for byte.
   const permissions = git ? [
     `Forbidden file paths (direct edits): ${exclusions}`,
+    "Work only on the branch in this checkout. Never create or manage worktrees or move work to another checkout, even if the request asks for it.",
     git.commit
       ? `Git writes: only ordinary commits of this task's allowed changes, at most ${git.max_paths_per_operation} paths per operation. Stage explicit files with git add -- <paths>. Verify the staged diff contains only your changes before git commit. Never include pre-existing or unrelated changes. Git itself may update .git metadata for these operations.`
       : "No Git writes: do not stage or commit changes.",

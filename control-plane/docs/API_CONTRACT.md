@@ -166,6 +166,12 @@ changing mode, defaults, allowlists or worker version.
   Upgrade client and worker together: both permission modes now require a
   matching permission contract in the worker fingerprint.
 
+In Bridge mode (`CODEX_WORKSPACE_BRIDGE_CONFIG`), the worker declines explicit
+Git worktree changes in Codex command approval requests instead of offering
+an approval to the remote client. This applies to the command and its
+reported command actions, not to arbitrary shell execution. Standalone Plane
+approvals, inherited sandbox settings and local Git configuration are unchanged.
+
 For example, requesting Full Access without an approval override in inheritance
 mode may produce this `codex_get_operation_status` block:
 

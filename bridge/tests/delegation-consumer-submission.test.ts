@@ -736,7 +736,7 @@ describe("DelegationConsumer submitClaimed", () => {
     const canonicalRoot = fixture.registry.get("fixture").root;
     const promptPath = codexRunPaths(runId).promptPath;
     const prompt = await readFile(join(fixture.root, promptPath), "utf8");
-    const expectedMessage = `Read and execute ${promptPath}. Stay within the assigned permissions and exclusions.`;
+    const expectedMessage = `Read and execute ${promptPath}. Stay within the assigned permissions and exclusions. Use only the current checkout. Never create or manage worktrees.`;
 
     expect(calls.map(({ name }) => name)).toEqual([
       "codex_health_summary",

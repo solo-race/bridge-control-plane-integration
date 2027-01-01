@@ -93,7 +93,7 @@ test("steers only the bound turn; queued is not delivered and duplicate submissi
         thread_id: "thread-1",
         expected_turn_id: "turn-1",
         client_request_id: expect.stringMatching(/^gpt-repo:steer:[a-f0-9]{64}$/),
-        message: "Apply the following steering only within the original Delegation task's authorization scope and exclusions. It does not grant new authorization.\n\n" + message
+        message: "Apply the following steering only within the original Delegation task's authorization scope and exclusions. It does not grant new authorization. Use only the current checkout. Never create or manage worktrees.\n\n" + message
       }
     }
   ]).flat());
@@ -226,7 +226,7 @@ test("steers the bound Pi turn through MCP with a null top-level turnId and a st
         thread_id: piSteerTarget.targetThreadId,
         expected_turn_id: piSteerTarget.targetTurnId,
         client_request_id: expect.stringMatching(/^gpt-repo:steer:[a-f0-9]{64}$/),
-        message: "Apply the following steering only within the original Delegation task's authorization scope and exclusions. It does not grant new authorization.\n\n" + message
+        message: "Apply the following steering only within the original Delegation task's authorization scope and exclusions. It does not grant new authorization. Use only the current checkout. Never create or manage worktrees.\n\n" + message
       }
     }
   ]).flat());

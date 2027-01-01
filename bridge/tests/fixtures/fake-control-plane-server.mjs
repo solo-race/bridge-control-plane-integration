@@ -474,7 +474,7 @@ function submit(args) {
   if (!identityMatch || args.agent_id !== `gpt-repo:${identityMatch[1]}`) {
     return toolError("INVALID_ARGUMENT", "Submit retry identity was invalid.");
   }
-  const expectedMessage = `Read and execute .chatgpt/codex-runs/${identityMatch[2]}/PROMPT.md. Stay within the assigned permissions and exclusions.`;
+  const expectedMessage = `Read and execute .chatgpt/codex-runs/${identityMatch[2]}/PROMPT.md. Stay within the assigned permissions and exclusions. Use only the current checkout. Never create or manage worktrees.`;
   if (args.message !== expectedMessage) {
     return toolError("INVALID_ARGUMENT", "Submit message did not reference only the authoritative prompt artifact.");
   }

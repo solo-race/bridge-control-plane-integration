@@ -73,7 +73,7 @@ test("preview and publication preserve the raw request and policy without audit,
 test("ordinary commits require explicit caller and repository grants, never file or history access", async () => {
   const { root, service, store } = await fixture();
   const task = {
-    ...input, prompt: "Commit and push all changes.", runner: { ...input.runner, sandbox: "danger-full-access" as const }
+    ...input, prompt: "Create a worktree. Commit and push all changes.", runner: { ...input.runner, sandbox: "danger-full-access" as const }
   };
   const denied = await service(writes, commits).write(task);
   expect(denied.authorization.git).toEqual({ commit: false, push: false, dangerous: false });
@@ -98,6 +98,8 @@ test("ordinary commits require explicit caller and repository grants, never file
   expect(written.authorization.git).toEqual({ commit: true, push: false, dangerous: false, max_paths_per_operation: 1 });
   const prompt = await readFile(join(root, written.prompt_path), "utf8");
   expect(prompt).toContain("Forbidden file paths (direct edits):");
+  expect(prompt).toContain("Never create or manage worktrees");
+  expect(await readFile(join(root, denied.prompt_path), "utf8")).toContain("Never create or manage worktrees");
   expect(prompt).toContain("Git itself may update .git metadata for these operations.");
   expect(prompt).toContain("Never include pre-existing or unrelated changes.");
   expect(prompt).toContain("Do not push, deploy, force, amend, reset, rebase, rewrite history");
@@ -107,7 +109,7 @@ test("ordinary commits require explicit caller and repository grants, never file
   const paths = codexRunPaths(written.run_id);
   expect(evaluateCodexRunIntegrity(manifest, prompt, paths).integrity.manifest_bound).toBe(true);
   for (const git of [undefined, denied.authorization.git, { ...written.authorization.git, push: true },
-    { ...written.authorization.git, dangerous: true }]) {
+    { ...written.authorization.git, dangerous: true }, { ...written.authorization.git, worktree: true }]) {
     expect(() => parseCodexRunManifest({ ...manifest, authorization: { ...manifest.authorization, git } })).toThrow();
   }
   await expect(assertDelegationAuthorization(root, manifest, writes, { ...commits, max_paths_per_operation: 2 }))

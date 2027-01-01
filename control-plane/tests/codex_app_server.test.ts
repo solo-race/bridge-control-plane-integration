@@ -835,6 +835,33 @@ it("does not bind an old receipt from another request on the same connection", a
   expect(storage.get_tracked_turn(first.turn.id)).toEqual(original);
 });
 
+it.each([
+  [{ command: "git worktree add -b feature ../new" }, "decline"],
+  [{ command: '/bin/sh -lc \'git -C "repo path" worktree add ../other\'' }, "decline"],
+  [{ command: '& "C:\\Program Files\\Git\\bin\\git.exe" worktree remove other', availableDecisions: ["accept", "cancel"] }, "cancel"],
+  [{ commandActions: [{ type: "unknown", command: "git worktree move old new" }] }, "decline"],
+] as const)("declines Bridge worktree changes before presenting an approval: %j", async (params, decision) => {
+  config.bridge_project_ids = { demo: "project" };
+  config.approval_response_timeout_seconds = 30;
+  const { turn } = await start_turn("approve command:" + JSON.stringify(params));
+  await vi.waitFor(() => expect(storage.get_tracked_turn(turn.id)?.final_message).toBe(decision), { timeout: 3000 });
+  expect(client.interactions.list_interactions()).toEqual([]);
+  expect(await client.request("answer count", {}, 2)).toMatchObject({ answers: 1, errors: [] });
+});
+
+it.each([
+  [true, "git switch -c feature/worktree"],
+  [true, "git commit -m 'Test git worktree support'"],
+  [true, "git add -- src/worktree.ts"],
+  [false, "git worktree add ../other"],
+] as const)("leaves unrelated approvals pending (Bridge=%s, %s)", async (bridge, command) => {
+  if (bridge) config.bridge_project_ids = { demo: "project" };
+  config.approval_response_timeout_seconds = 30;
+  await start_turn("approve command:" + JSON.stringify({ command }));
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  expect(await client.request("answer count", {}, 2)).toMatchObject({ answers: 0 });
+});
+
 it("auto-declines an unanswered approval without blocking unrelated requests", async () => {
   config.approval_response_timeout_seconds = 1;
   const { turn } = await start_turn("approve");

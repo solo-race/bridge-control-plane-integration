@@ -122,7 +122,7 @@ test.each([
       title: `${runId} [2026-07-19 00:00:00Z]`,
       client_request_id: `gpt-repo:${repoId}:${runId}`, cwd: f.root,
       agent_id: `gpt-repo:${repoId}`,
-      message: `Read and execute ${f.manifest.prompt_path}. Stay within the assigned permissions and exclusions.`,
+      message: `Read and execute ${f.manifest.prompt_path}. Stay within the assigned permissions and exclusions. Use only the current checkout. Never create or manage worktrees.`,
       ...model
     } },
     { name: "codex_get_operation_status", args: { operation_id: "operation-1" } },
