@@ -59,7 +59,7 @@ The user chooses:
 - the development outcome to pursue;
 - whether mutating calls are approved;
 - whether a completed change should be committed; and
-- when to fetch or pull, and whether to push HEAD to a specific branch.
+- when to fetch or pull, and which local ref to push to a named remote branch.
 
 ChatGPT chooses a suitable workflow for the request. The MCP server enforces
 the repository policy applicable to each call.

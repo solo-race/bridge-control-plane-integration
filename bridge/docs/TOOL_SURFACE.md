@@ -210,8 +210,29 @@ bound, with a warning. Use a full-file read when you need the file hash.
 `max_bytes: 0` for metadata. Decode `data_base64` at `offset`, check
 `chunk_sha256`, then request `offset: next_offset` with the first response's
 `sha256` as `expected_sha256`. Stop at `complete: true` and verify the full
-size and SHA-256. Restart if the source changes. This is independent of
-delegation; it supports binary files and does not redact or return secret matches.
+size and SHA-256. Without a run ID this reads the current file. Binary files
+are supported up to 32 MiB, subject to local limits. A secret match blocks
+the transfer, rather than returning redacted bytes.
+
+To query delivery of an existing run artifact or retry just that file:
+
+1. Select a path from `repo_codex_review.execution.artifacts`. Send
+   `{repo_id, run_id, path, max_bytes: 0}` to `repo_download_file`.
+   `delivery.source_error` describes current availability.
+   `delivery.last_prepared_chunk` and `delivery.last_error` are separate,
+   timestamped records for this run, path and digest. A prepared range is
+   **not** proof the client received or saved it.
+2. Repeat the same request without `max_bytes: 0` to read bytes. Keep
+   `run_id` on every call. Resume from the first range the receiver is
+   missing, with the recorded `expected_sha256` for nonzero offsets.
+   Bridge also checks the recorded digest at offset zero.
+3. If the original is missing or replaced, the metadata query still reports
+   its recorded digest, with `size_bytes: null`. Restore the original bytes
+   before retrying. Bridge keeps no copy and does not upload to external
+   media services. `DELIVERY_RECEIPT_UNAVAILABLE` means the private transfer
+   record could not be read or saved.
+
+These calls do not invoke a model, change a run outcome, commit or push.
 
 The initial pass streams a full checksum, sensitive-content check and
 64 KiB block digests. Each continuation reauthorizes the path and verifies
@@ -708,8 +729,31 @@ outcome. A stale observation cannot establish live activity. Detail mode
 includes `run.status.execution` for new queued tasks: observed actions, tests,
 exit information, Git and artifact hashes, and the agent’s bounded prose report.
 See [observations and outcomes](DELEGATION_ARTIFACTS.md#observations-and-outcomes).
-`runtime.active_runtime_ms` records active budget time, not liveness; terminal
-totals no longer advance.
+
+For a bound operation, use `run.operation_id` for receipt and service-log
+queries. Read the following fields when available:
+
+- `control_plane.runtimePolicy` separates `requestedSandbox` and
+  `requestedApprovalPolicy` from the Plane's `effectiveSandbox` and
+  `effectiveApprovalPolicy`. A null effective value leaves that field to
+  Codex. Only `appliedSandbox` and `appliedApprovalPolicy` from the thread
+  reply named by `appliedSource` are confirmations; null is unknown.
+  A preflight refusal has no operation or applied policy. Check
+  `runner`, `last_failure` and the failure event instead. A refusal after
+  thread setup can include `reconciliationState.preTurnRejection` without
+  a model turn. See [setup](SETUP.md) for local override limits.
+- `control_plane.timing.createdAt`, `dispatchedAt` and `completedAt` are
+  operation timestamps. `turnStartedAt` and `turnCompletedAt` require a
+  matching turn; its end also needs trusted evidence. An absent timestamp
+  is not zero. Dispatch is not the start of generation.
+- `runtime.active_runtime_ms` is the Runner's claimed/running budget, not
+  pure model time. It can include queue or approval waits, excludes parked
+  user-input time and stops advancing at settlement. A communication outage
+  is not proof that execution stopped.
+- `control_plane.workerState` reports a recorded problem with the assigned
+  Worker, not the App Server's process state. Compare the Runner supervisor,
+  queue, execution observation and terminal evidence before attributing
+  an error. Use `repo_service_logs` where enabled for bounded host records.
 
 Both `runs[].last_failure` and `run.last_failure` report the most recent
 runner-to-Plane failure, or `null` when no failure was recorded (including
@@ -813,6 +857,9 @@ resend, switch runners, or fall back to a new turn.
 report, test observations, changed paths, diff snapshot, artifact hashes and
 warnings. This is not a review of today's checkout. Missing evidence stays
 missing; no acceptance decision or recovery instructions are generated.
+Use [repo_download_file](#repo_download_file) to query or retry an original
+artifact and [repo_git_operation](#repo_git_operation) for a tracked push.
+Neither outcome is implied by a completed model turn or a local commit.
 See [observations and outcomes](DELEGATION_ARTIFACTS.md#observations-and-outcomes).
 
 ## Recommended Prompt Patterns
