@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Minimal Codex/Pi child for the local CLI and Bridge smokes. Not an MCP server.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { createInterface } from "node:readline";
@@ -47,6 +48,14 @@ async function codex(workspace: string) {
       assert.equal(params.threadId, ids.threadId);
       const prompt = params.input[0].text;
       if (prompt === "stall before acceptance") continue;
+      if (ask && prompt.includes("/" + ask + "/PROMPT.md")) {
+        assert.deepEqual(sandbox, { type: "dangerFullAccess" });
+        assert.deepEqual(params.sandboxPolicy, sandbox);
+        assert.equal(params.approvalPolicy, "never");
+        const task = readFileSync(join(workspace, ".chatgpt", "codex-runs", ask, "PROMPT.md"), "utf8");
+        assert.match(task, /Allowed changes: \["README\.md"\]/);
+        assert.match(task, /Git writes: only ordinary commits/);
+      }
       reply({ turn: { id: ids.turnId } });
       if (prompt === "ask" || (ask && prompt.includes("/" + ask + "/PROMPT.md"))) {
         emit({ id: "question", method: "item/tool/requestUserInput",
@@ -72,6 +81,13 @@ async function codex(workspace: string) {
     } else if (id === "question") {
       if (ask) {
         assert.deepEqual(result.answers, { q: { answers: ["README.md"] } });
+        // This fixture stands in for the agent, not for Git or the Runner.
+        const readme = join(workspace, "README.md");
+        assert.equal(readFileSync(readme, "utf8"), "# Fixture\n");
+        appendFileSync(readme, "README.md\n");
+        const git = (...args: string[]) => execFileSync("git", args, { cwd: workspace });
+        git("add", "--", "README.md");
+        git("-c", "user.name=fixture", "-c", "user.email=fixture@example.org", "commit", "-qm", "scoped update", "--", "README.md");
         item({ type: "commandExecution", id: "test-1", command: "node --test", status: "completed", exitCode: 0 });
       }
       finish(result.answers.q.answers[0]);
