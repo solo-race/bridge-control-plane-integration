@@ -48,16 +48,16 @@
     "remove": "node dist/cli/connect-gpt.js remove",
     "list": "node dist/cli/connect-gpt.js list",
     "check:config": "node dist/cli/connect-gpt.js check",
-    "doctor": "pnpm run build && node dist/cli/connect-gpt.js doctor",
+    "doctor": "corepack pnpm run build && node dist/cli/connect-gpt.js doctor",
     "build": "tsup src/server.ts --format esm --dts --clean --external typescript && tsup src/cli/connect-gpt.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/local-tool.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/stdio-mcp.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/run-codex-task.ts --format esm --out-dir dist/cli --external typescript && tsup src/cli/run-codex-cancel.ts --format esm --out-dir dist/cli --external typescript && tsup src/runner/main.ts --format esm --out-dir dist/runner --external typescript && node ../scripts/build-info.mjs bridge",
-    "prepack": "pnpm run build",
+    "prepack": "corepack pnpm run build",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "check:public": "node scripts/check-public.mjs",
     "security:scan": "node scripts/oss-security-scan.mjs",
     "test": "vitest run",
-    "verify:dist": "pnpm run build && node scripts/smoke-dist-server.mjs && node scripts/smoke-dist-local.mjs && node scripts/smoke-dist-stdio.mjs && node scripts/smoke-dist-run-codex-task.mjs && node scripts/smoke-dist-run-codex-cancel.mjs && node scripts/smoke-dist-run-codex-runner.mjs"
+    "verify:dist": "corepack pnpm run build && node scripts/smoke-dist-server.mjs && node scripts/smoke-dist-local.mjs && node scripts/smoke-dist-stdio.mjs && node scripts/smoke-dist-run-codex-task.mjs && node scripts/smoke-dist-run-codex-cancel.mjs && node scripts/smoke-dist-run-codex-runner.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/node": "2.1.2",

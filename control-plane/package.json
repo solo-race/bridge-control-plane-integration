@@ -22,7 +22,7 @@
     "smoke": "node dist/scripts/mcp_live_smoke.js --scenario protocol",
     "check:public": "node dist/scripts/public_hygiene_check.js",
     "start": "node dist/server.js",
-    "prepack": "pnpm run build"
+    "prepack": "corepack pnpm run build"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.1",
