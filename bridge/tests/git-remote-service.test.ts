@@ -131,6 +131,17 @@ describe("GitRemoteService", { timeout: 15_000 }, () => {
     expect(await readFile(join(root, "local.txt"), "utf8")).toBe("private");
   });
 
+  test.each([true, false])("a pull can replace a clean tracked file with a directory (ff_only: %s)", async (ff_only) => {
+    const { root, peer, service, advanceRemote } = await setup();
+    await git(peer, "rm", "tracked.txt");
+    await mkdir(join(peer, "tracked.txt", "nested"), { recursive: true });
+    const path = "tracked.txt/nested/config.yml";
+    const tip = await advanceRemote("replacement", "main", path);
+    await expect(service.pull({ ...repo, ff_only })).resolves.toMatchObject({ fetched_sha: tip });
+    expect(await readFile(join(root, path), "utf8")).toBe("replacement\n");
+    expect(await git(root, "status", "--porcelain")).toBe("");
+  });
+
   test("a directory replacement cannot remove an ignored descendant beside tracked files", async () => {
     const { root, peer, service, advanceRemote } = await setup();
     await mkdir(join(peer, "dir"));

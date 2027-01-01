@@ -154,7 +154,10 @@ async function approvedRootPath(root: string): Promise<string> {
 
 // Check each parent before creating anything. Never follow an alias into a
 // different write glob, an internal run directory or a nested repository.
-export async function checkParents(approvedRoot: string, path: string, mode: "existing" | "allow_missing" | "create", createdParents?: CreatedParent[]) {
+export async function checkParents(
+  approvedRoot: string, path: string,
+  mode: "existing" | "allow_missing" | "create" | { deleted: ReadonlySet<string> }, createdParents?: CreatedParent[]
+) {
   const root = await approvedRootPath(approvedRoot);
   const sandbox = new PathSandbox(root);
   let parent = "";
@@ -165,7 +168,7 @@ export async function checkParents(approvedRoot: string, path: string, mode: "ex
       if (!isNotFoundError(error)) throw error;
     });
     if (!stat) {
-      if (mode === "allow_missing") return root;
+      if (mode === "allow_missing" || typeof mode === "object") return root;
       if (mode !== "create") {
         throw new RepoReaderError("WRITE_PARENT_MISSING", `Parent directory does not exist: ${parent}`);
       }
@@ -181,6 +184,9 @@ export async function checkParents(approvedRoot: string, path: string, mode: "ex
       });
     }
     if (stat && !stat.isDirectory()) {
+      // A clean Git merge can delete a regular file and put a new tree in
+      // its place. No directory (or alias) exists below that file yet.
+      if (stat.isFile() && typeof mode === "object" && mode.deleted.has(parent)) return root;
       throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Not a directory in this repository: ${parent}`);
     }
     if ((await sandbox.classifyBoundary(parent)).kind !== "normal") {

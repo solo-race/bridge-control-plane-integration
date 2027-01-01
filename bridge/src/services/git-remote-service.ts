@@ -202,10 +202,18 @@ export class GitRemoteService {
     if (!GitShaSchema.safeParse(tree).success) {
       throw new RepoReaderError("GIT_ERROR", "Cannot determine the prospective merge tree.");
     }
-    const incoming = await this.pathList([
-      "diff", "--no-ext-diff", "--ignore-submodules=none", "--no-renames", "--name-only", "-z", head, tree, "--"
+    const changes = await this.pathList([
+      "diff", "--no-ext-diff", "--ignore-submodules=none", "--no-renames", "--name-status", "-z", head, tree, "--"
     ]);
-    const paths = incoming.concat(conflicts);
+    // With rename detection disabled every status has exactly one path.
+    const paths = [...conflicts];
+    const deleted = new Set<string>();
+    for (let i = 0; i < changes.length; i += 2) {
+      const path = changes[i + 1];
+      if (!path) throw new RepoReaderError("GIT_ERROR", "Cannot determine the prospective merge paths.");
+      paths.push(path);
+      if (changes[i] === "D") deleted.add(path);
+    }
     const changed = new Set(paths.map(path => path.normalize().toLowerCase()));
     if (pathsOverlap(changed, new Set([AGENT_RUNNER_RUNS_DIR]))) {
       throw new RepoReaderError("INTERNAL_ARTIFACT_BLOCKED", "Pull cannot modify private delegation run state.");
@@ -219,7 +227,7 @@ export class GitRemoteService {
     }
     // Untracked directories may be separately owned checkouts even when
     // the incoming files do not yet exist, and will not show up as ignored.
-    await assertWorktreePaths(typeof this.root === "function" ? this.root() : this.root, paths);
+    await assertWorktreePaths(typeof this.root === "function" ? this.root() : this.root, paths, deleted);
   }
 
   private async pathList(args: string[], exitCodes = [0]): Promise<string[]> {

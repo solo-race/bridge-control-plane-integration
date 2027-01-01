@@ -26,10 +26,10 @@ export async function assertExistingParentWithinRoot(root: string, repoPath: str
 
 // Git can read or create files even after a directory becomes a separate
 // checkout. Check each prospective parent once, preserving filesystem case.
-export async function assertWorktreePaths(root: string, paths: readonly string[]) {
+export async function assertWorktreePaths(root: string, paths: readonly string[], deleted?: ReadonlySet<string>) {
   const parents = new Set(paths.map(path => posix.dirname(path)));
   for (const parent of parents) {
-    if (parent !== ".") await checkParents(root, validateRepoPath(parent) + "/_", "allow_missing");
+    if (parent !== ".") await checkParents(root, validateRepoPath(parent) + "/_", deleted ? { deleted } : "allow_missing");
   }
 }
 
