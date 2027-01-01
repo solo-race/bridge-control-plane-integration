@@ -124,7 +124,8 @@ function resolve_target(ctx: ToolService, args: Payload, operation_id: string, k
     chat_id = optional_string(target.chat_id) || thread_id;
     project_id = optional_string(target.project_id) || project_id;
     cwd = optional_string(target.project_path);
-    Object.assign(args, { chat_id, thread_id, expected_turn_id, _resolved_thread_id: thread_id });
+    Object.assign(args, { chat_id, thread_id, expected_turn_id, _resolved_thread_id: thread_id,
+      _steer_target_generation: target.process_generation });
   } else if (kind === "fork_thread") {
     const source_thread_id = required_string(args, "source_thread_id");
     const source = operations.targets.resolve_fork_source_context(source_thread_id, args.cwd, project_id);
@@ -296,6 +297,7 @@ export function submit_task(ctx: ToolService, input: Payload): Payload {
     const metadata = dedup?.action === "continue_existing_chat" ? dedup : null;
     const operation_type = metadata ? "send_message" : kind;
     const request = operation_request_payload(actual, { operation_type, message });
+    if (kind === "steer_turn") request._steer_target_generation = actual._steer_target_generation ?? null;
     if (actual._resolved_thread_id) request._resolved_thread_id = actual._resolved_thread_id;
     if (actual._resolved_project_path) request._resolved_project_path = actual._resolved_project_path;
     if (metadata) {

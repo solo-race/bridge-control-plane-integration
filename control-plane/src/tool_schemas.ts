@@ -513,6 +513,8 @@ const INPUT_SCHEMAS: Record<ToolName, InputSchema> = {
   }, ["operation_type"]),
   codex_get_operation_status: schema({
     operation_id: nonemptyString,
+    include_controls: { type: "boolean", default: false, description: "Include bounded delivery receipts for controls on this attempt." },
+    steer_operation_id: { type: "string", minLength: 1, description: "Select only this steer of the requested operation." },
     last_messages: { type: "integer", minimum: 1, maximum: 50, default: 10 },
     message_max_chars: messageChars,
     progress_events: { type: "integer", minimum: 0, maximum: 100, default: 10 },

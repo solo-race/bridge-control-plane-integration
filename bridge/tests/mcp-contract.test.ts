@@ -1394,6 +1394,33 @@ describe("MCP contract", () => {
           },
           {
             "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true,
+            },
+            "description": "Use this when checking steer, interrupt or answer receipts by operation ID. ACK is not execution.",
+            "inputKeys": [
+              "operation_id",
+              "repo_id",
+              "run_id",
+            ],
+            "name": "repo_agent_operation",
+            "outputKeys": [
+              "controls",
+              "interruptState",
+              "ok",
+              "operation_id",
+              "reconciliationState",
+              "repo_id",
+              "run_id",
+              "runtimePolicy",
+              "status",
+            ],
+            "title": "Inspect bound control receipts",
+          },
+          {
+            "annotations": {
               "destructiveHint": true,
               "idempotentHint": false,
               "openWorldHint": false,

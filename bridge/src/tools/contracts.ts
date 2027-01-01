@@ -1,4 +1,5 @@
 import type { z } from "zod";
+import { AgentOperationInputSchema, AgentOperationResultSchema } from "../contracts/agent-operation.contract.js";
 import { AgentRunsInputSchema, AgentRunsResultSchema } from "../contracts/agent-runs.contract.js";
 import { AgentReplyInputSchema, AgentReplyResultSchema } from "../contracts/agent-reply.contract.js";
 import { ChangePlanInputSchema, ChangePlanResultSchema } from "../contracts/change-plan.contract.js";
@@ -217,6 +218,10 @@ export const toolContracts = {
   repo_agent_runs: {
     input: AgentRunsInputSchema,
     output: AgentRunsResultSchema
+  },
+  repo_agent_operation: {
+    input: AgentOperationInputSchema,
+    output: AgentOperationResultSchema
   },
   repo_write_agent_reply: {
     input: AgentReplyInputSchema,

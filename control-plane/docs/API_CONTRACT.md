@@ -308,6 +308,25 @@ command is not proof of interruption. Check `result.requestAccepted`,
 `result.terminalConfirmed` and `result.interrupted`, then read the operation.
 See [command delivery evidence](EXECUTION_LIFECYCLE.md#command-delivery-evidence).
 
+Pass `include_controls: true` to `codex_get_operation_status` on a task to
+inspect its current attempt's most recent 20 steer operations and 20 directed
+commands. `controls.truncated` indicates an older page was omitted. To look
+up one steer (even outside the page), supply its `steer_operation_id` along
+with the task's `operation_id`. This selects only a matching steer; a foreign
+ID yields no receipt. The default poll does not collect this history.
+
+- `controls.steers[]` includes the operation ID, recorded status, enqueue,
+  claim and start times, and `steerState` below. The task status, not the
+  control row, is the current evidence for the targeted turn.
+- `controls.commands[]` contains only IDs, command type/status, timestamps,
+  `delivery` milestones/reason and boolean `result` evidence. An answer
+  also includes its interaction ID, current status and resolution time.
+  The server request response travels one way: a successful pipe write
+  does not generate a second app-server RPC acknowledgement.
+- No instructions, answers, command output or logs are copied into
+  `controls`. This read reconciles expired commands as above and never sends
+  a command. A missing milestone is not evidence that a write did not occur.
+
 ## External live-test client
 
 The [external client](EXTERNAL_MCP_CLIENT.md) is a checkout-only development
@@ -407,6 +426,9 @@ Status payloads for `steer_turn` include normal operation fields plus:
 - `steerState.targetThreadId`
 - `steerState.targetTurnId`
 - `steerState.clientUserMessageId`
+- `steerState.dispatchingAt`, `sentAt`, `acknowledgedAt`, `rejectedAt` when
+  recorded (otherwise null). Acceptance means the app-server confirmed
+  delivery; neither acceptance nor completion proves the model followed it.
 
 If the target turn is missing, MCP returns `CODEX_TURN_NOT_FOUND`. If the target
 turn is terminal or belongs to another thread, MCP returns `INVALID_ARGUMENT`.

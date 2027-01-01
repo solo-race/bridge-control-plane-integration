@@ -273,6 +273,15 @@ async function verifySteering(environment) {
       } while (Date.now() < deadline);
       assert.equal(steer.steerState?.accepted, true, JSON.stringify(steer));
       assert.equal(steer.steerState.targetTurnId, observed.operation.turnId);
+      const selected = invoke("repo_agent_operation", { ...ref, operation_id: receipt.operationId });
+      assert.equal(selected.operation_id, submitted.operation.operationId);
+      assert.equal(selected.controls.steers.length, 1);
+      const [delivery] = selected.controls.steers;
+      assert.equal(delivery.operationId, receipt.operationId);
+      assert.ok(delivery.claimedAt && delivery.steerState.dispatchingAt && delivery.steerState.sentAt);
+      assert.ok(delivery.steerState.accepted && delivery.steerState.acknowledgedAt);
+      assert.equal(delivery.steerState.targetTurnId, observed.operation.turnId);
+      assert.doesNotMatch(JSON.stringify(selected), /Finish now|agent_id|request_json/);
     } finally {
       await adapter.close();
     }
@@ -357,6 +366,15 @@ async function verifyCancellation(invoke, consumer, runner) {
   assert.equal(run.cancel.interrupt_attempts, 1);
   assert.equal(run.control_plane.reconciliationState.trustedTerminal, true);
   assert.ok(run.control_plane.interruptState.confirmedAt);
+  const observed = invoke("repo_agent_operation", { ...ref, operation_id: run.operation_id });
+  assert.equal(observed.status, "interrupted");
+  assert.equal(observed.reconciliationState.trustedTerminal, true);
+  assert.ok(observed.interruptState.confirmedAt);
+  assert.equal(observed.controls.commands.length, 1);
+  const [command] = observed.controls.commands;
+  assert.equal(command.commandType, "codex_interrupt_turn");
+  assert.ok(command.delivery.claimedAt && command.delivery.dispatchingAt && command.delivery.sentAt);
+  assert.ok(command.delivery.acknowledgedAt);
   assert.equal(invoke("repo_cancel_codex_task", ref).cancel_state, "already_terminal");
   process.stdout.write(`Verified ${runner} Bridge cancellation during ${waiting.control_plane.activity} and Plane interrupt confirmation.\n`);
 }
@@ -387,7 +405,7 @@ async function verifyQuestionRoundTrip(env) {
   assert.equal(call(run).status, "awaiting_input");
   const { interaction } = invoke("repo_agent_runs", ref).run;
   assert.deepEqual(interaction.questions, [{ question_id: "q-1", prompt: "Which file?" }]);
-  invoke("repo_write_agent_reply", {
+  const reply = invoke("repo_write_agent_reply", {
     ...ref, turn_index: interaction.turn_index, expected_question_sha256: interaction.question_sha256,
     answers: [{ question_id: "q-1", answer: "README.md" }]
   });
@@ -403,5 +421,15 @@ async function verifyQuestionRoundTrip(env) {
   assert.equal(commit, undefined);
   assert.equal(execution.trusted_terminal, true);
   assert.deepEqual(invoke("repo_codex_review", ref).execution, execution);
+  const { operation_id } = invoke("repo_agent_runs", ref).run;
+  assert.deepEqual(reply.next_tool_payloads.repo_agent_operation, { ...ref, operation_id });
+  const observed = invoke("repo_agent_operation", reply.next_tool_payloads.repo_agent_operation);
+  assert.equal(observed.controls.commands.length, 1);
+  const [command] = observed.controls.commands;
+  assert.equal(command.commandType, "codex_answer_pending_interaction");
+  assert.ok(command.delivery.claimedAt && command.delivery.dispatchingAt && command.delivery.sentAt);
+  assert.equal(command.interactionStatus, "answered");
+  assert.equal(command.result.answered, true);
+  assert.doesNotMatch(JSON.stringify(observed), /README\.md|Which file|raw_response/);
   process.stdout.write("Verified remote Codex question, worker reply and frozen execution evidence.\n");
 }

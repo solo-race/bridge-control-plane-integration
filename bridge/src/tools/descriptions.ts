@@ -41,6 +41,7 @@ export const descriptions = {
   repo_prepare_codex_task: "Use this when checking delegation permissions and paths without queuing a task.",
   repo_write_codex_task: "Use this when asked to queue a Codex or Pi task. Supply repo_id, original prompt and runner. Optional paths narrow policy; prompt text cannot grant permissions.",
   repo_agent_runs: "Use this when checking live activity, last failure, stale observations, runtime, questions or results.",
+  repo_agent_operation: "Use this when checking steer, interrupt or answer receipts by operation ID. ACK is not execution.",
   repo_write_agent_reply: "Use this when answering current structured questions. Replies must be complete.",
   repo_steer_codex_turn: "Use this when the user approves steering the bound Codex or Pi RPC turn within scope. Accepted is not delivered.",
   repo_cancel_codex_task: "Use this when canceling queued or active work. Confirm via repo_agent_runs.",

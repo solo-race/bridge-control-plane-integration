@@ -90,7 +90,7 @@ it("records a definitive steer refusal instead of reporting an ambiguous deliver
   await service.operations.run_operation(id);
   expect(dispatch).toHaveBeenCalledOnce();
   expect(status()).toMatchObject({
-    status: "failed", steerState: { accepted: false }, pollRecommended: false,
+    status: "failed", steerState: { accepted: false, rejectedAt: expect.any(String), acknowledgedAt: null }, pollRecommended: false,
     lastError: "Target turn is no longer steerable.",
   });
   expect(status().finalReport).toBeUndefined();
@@ -102,12 +102,24 @@ it("does not resend a steer after losing its in-flight RPC response", async () =
   await service.operations.run_operation(id);
   complete();
   expect(status()).toMatchObject({
-    status: "unknown_after_app_server_exit", steerState: { accepted: false }, pollRecommended: false,
+    status: "unknown_after_app_server_exit", steerState: { accepted: false, dispatchingAt: expect.any(String),
+      sentAt: null, acknowledgedAt: null, rejectedAt: null }, pollRecommended: false,
   });
   storage.recover_startup_operations({ now: now_iso() });
   await service.operations.run_operation(id);
   expect(dispatch).toHaveBeenCalledTimes(1);
   expect(status().finalReport).toBeUndefined();
+});
+
+it("never treats an acknowledgement for another turn as the requested steer", async () => {
+  const { service, id, status } = queuedSteer();
+  const dispatch = vi.spyOn(await service.app(), "turn_steer").mockResolvedValue({ turnId: "wrong" });
+  await service.operations.run_operation(id);
+  await service.operations.run_operation(id);
+  expect(dispatch).toHaveBeenCalledOnce();
+  expect(status()).toMatchObject({
+    turnId: "target", status: "unknown_after_app_server_exit", steerState: { accepted: false, acknowledgedAt: null },
+  });
 });
 
 it("repairs a legacy falsely-running steer while leaving an active worker's lease alone", () => {

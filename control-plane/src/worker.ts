@@ -344,6 +344,7 @@ export class CentralWorker {
     const runners = this.runners();
     const candidates = storage.list_startable_operations({
       ...options, limit: 50, pi_enabled: !!runners.pi_rpc, codex_enabled: runners.codex_app_server,
+      steer_generation: app_server?.process_generation ?? null,
     });
     for (const candidate of candidates) {
       const operation_id = candidate.operation_id;

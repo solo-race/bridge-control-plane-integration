@@ -319,13 +319,30 @@ it("a steer is durable and follows the existing turn without creating a second o
   await operations.run_operation(operationId);
   await vi.waitFor(() => expect(status(operationId)).toMatchObject({
     turnId: first.turnId, status: "completed", finalReport: { text: "applied" },
-    steerState: { accepted: true, clientUserMessageId: "mcp-steer:" + operationId },
+    steerState: { accepted: true, clientUserMessageId: "mcp-steer:" + operationId,
+      dispatchingAt: expect.any(String), sentAt: expect.any(String), acknowledgedAt: expect.any(String), rejectedAt: null },
   }));
   expect(submit(args)).toMatchObject({ operationId, idempotent: true });
   expect(() => submit({ ...args, client_request_id: "late" })).toThrow(/not active/);
   expect(storage.get_prompt_submission_by_operation(operationId)).toBeNull();
   expect(turns).toHaveBeenCalledTimes(1);
   expect(steer).toHaveBeenCalledTimes(1);
+});
+
+it("does not deliver a queued steer to a replacement process even when it reuses the thread and turn IDs", async () => {
+  const { service, run, submit, operations, status, storage } = worker();
+  const first = await run();
+  const { operationId } = submit({
+    operation_type: "steer_turn", thread_id: first.threadId, expected_turn_id: first.turnId, message: "private correction",
+  });
+  const client = await service.app();
+  const dispatch = vi.spyOn(client, "turn_steer");
+  storage.run("UPDATE tracked_turns SET process_generation = process_generation + 1 WHERE turn_id = ?", [first.turnId]);
+  await operations.run_operation(operationId);
+  expect(status(operationId)).toMatchObject({
+    status: "failed", steerState: { accepted: false, dispatchingAt: null, sentAt: null, acknowledgedAt: null },
+  });
+  expect(dispatch).not.toHaveBeenCalled();
 });
 
 it("binds a message-free fork to its original grant, and never repeats the fork on resume", async () => {

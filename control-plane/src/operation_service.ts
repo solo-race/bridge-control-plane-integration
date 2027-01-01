@@ -362,7 +362,11 @@ export class OperationService extends OperationStatus {
       });
     } else if (error instanceof CodexMcpError && (error.code === "CODEX_PERMISSION_DENIED" || error.details.rpcRejected
       || (operation_type === "steer_turn" && !error.retryable))) {
-      this.transition(operation_id, "failed", { last_error: safe, completed_at: now_iso(), next_attempt_at: null });
+      const at = now_iso();
+      this.transition(operation_id, "failed", { last_error: safe, completed_at: at, next_attempt_at: null,
+        ...(operation_type === "steer_turn" && error.details.rpcRejected && steer_delivery_uncertain(current)
+          ? { request_json: JSON.stringify({ ...operation_request_from_row(current), _steer_rejected_at: at }) } : {}),
+      });
     } else if (steer_delivery_uncertain(current)) {
       this.transition(operation_id, "unknown_after_app_server_exit", {
         last_error: UNKNOWN_STEER, completed_at: now_iso(), next_attempt_at: null,

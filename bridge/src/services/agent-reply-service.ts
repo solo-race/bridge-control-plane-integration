@@ -32,6 +32,8 @@ export class AgentReplyService {
       || status.run_id !== input.run_id
       || status.status !== "awaiting_input"
       || !session
+      || session.provider !== status.runner
+      || (run.runner.requested_runner !== undefined && status.runner !== run.runner.requested_runner)
       || session.turn_index !== input.turn_index
     ) {
       throw new RepoReaderError("RUNNER_REPLY_STALE", "The selected run is not awaiting a reply for this turn.");
@@ -53,14 +55,18 @@ export class AgentReplyService {
       answers: input.answers
     });
     const agentRun = await this.agentRuns.read({ repo_id: input.repo_id, run_id: input.run_id });
+    const ref = { repo_id: input.repo_id, run_id: input.run_id };
+    const operation_id = agentRun.run?.operation_id;
     return {
       ok: true,
-      repo_id: input.repo_id,
-      run_id: input.run_id,
+      ...ref,
       turn_index: input.turn_index,
       written_path: interactionPaths(input.run_id, input.turn_index).reply_path,
       agent_run: agentRun,
-      next_tool_payloads: { repo_agent_runs: { repo_id: input.repo_id, run_id: input.run_id } },
+      next_tool_payloads: {
+        repo_agent_runs: ref,
+        ...(operation_id ? { repo_agent_operation: { ...ref, operation_id } } : {})
+      },
       warnings: []
     };
   }

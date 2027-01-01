@@ -285,6 +285,9 @@ server.setRequestHandler(CallToolRequestSchema, (request, { requestId }) => {
           }
         });
       }
+      if (args.include_controls && scenario.startsWith("steer-controls-")) {
+        return toolSuccess(boundControls(operation, args));
+      }
       if (scenario.startsWith("steer-pi-") && operation.runner === "pi_rpc" && operation.operationType !== "steer_turn") {
         return toolSuccess(piSteerTarget(operation));
       }
@@ -511,6 +514,44 @@ function observedOperation(operation, poll) {
     },
     reconciliationState: { trustedTerminal: false, terminalEventAt: null },
     ...(poll > 3 ? { interruptState: { requestedAt: at, acknowledgedAt: at } } : {})
+  };
+}
+
+function boundControls(operation, args) {
+  const at = "2026-12-20T12:00:00.000000+00:00";
+  const stopped = scenario === "steer-controls-interrupted";
+  const delivery = { claimedAt: at, dispatchingAt: at, sentAt: at, acknowledgedAt: at };
+  const steer = {
+    operationId: "operation-2", status: "running", createdAt: at, claimedAt: at, startedAt: at,
+    steerState: {
+      ...delivery, accepted: true, targetThreadId: "thread-1",
+      targetTurnId: scenario === "steer-controls-turn-mismatch" ? "replacement-turn" : "turn-1",
+      clientUserMessageId: "mcp-steer:operation-2", message: "private-steer"
+    }
+  };
+  const commands = [
+    {
+      operationId: scenario === "steer-controls-command-mismatch" ? "foreign-operation" : operation.operationId,
+      commandId: "cmd-interrupt", commandType: "codex_interrupt_turn", status: "completed", delivery,
+      result: { requestAccepted: true, interrupted: false, terminalConfirmed: false, lastError: "private-error" }
+    },
+    {
+      operationId: operation.operationId, commandId: "cmd-answer", commandType: "codex_answer_pending_interaction",
+      status: "timed_out", delivery: { ...delivery, reason: "deadline_elapsed" },
+      interactionId: "int-reply", interactionStatus: "answered", resolvedAt: at,
+      result: { response: "private-answer" }, request: { args: "private-command" }
+    }
+  ];
+  const filter = args.steer_operation_id;
+  return {
+    ...operationWithStatus(operation, stopped ? "interrupted" : "running"),
+    threadId: "thread-1", turnId: "turn-1",
+    projectId: scenario === "steer-controls-project-mismatch" ? "foreign-project" : operation.projectId,
+    interruptState: { acknowledgedAt: at, confirmedAt: stopped ? at : null },
+    controls: {
+      commands: filter ? [] : commands, truncated: false,
+      steers: !filter || filter === steer.operationId || scenario === "steer-controls-filter-mismatch" ? [steer] : []
+    }
   };
 }
 

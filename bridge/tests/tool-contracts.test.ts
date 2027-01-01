@@ -107,6 +107,7 @@ describe("tool registry contracts", () => {
       "repo_prepare_codex_task",
       "repo_write_codex_task",
       "repo_agent_runs",
+      "repo_agent_operation",
       "repo_write_agent_reply",
       "repo_steer_codex_turn",
       "repo_cancel_codex_task",
@@ -335,7 +336,7 @@ describe("tool registry contracts", () => {
 
   test("internal registry composes exact packages without changing the canonical surface", () => {
     expect(toolRegistry.map((tool) => tool.name)).toEqual(CANONICAL_TOOL_ORDER);
-    expect(new Set(CANONICAL_TOOL_ORDER).size).toBe(57);
+    expect(new Set(CANONICAL_TOOL_ORDER).size).toBe(58);
     expect(new Set(toolRegistry.map((tool) => tool.handler)).size).toBe(toolRegistry.length);
     expect([...CANONICAL_TOOL_ORDER].sort()).toEqual(Object.keys(toolContracts).sort());
 
@@ -375,7 +376,7 @@ describe("tool registry contracts", () => {
       "repo_write_changes",
       "repo_write_handoff"
     ]);
-    expect(toolsForPackage("delegation")).toHaveLength(7);
+    expect(toolsForPackage("delegation")).toHaveLength(8);
     expect(toolsForPackage("patchsets")).toHaveLength(4);
     expect(toolsForPackage("advanced_operations")).toHaveLength(6);
     expect(toolsForPackage("diagnostics_and_discovery")).toHaveLength(6);
@@ -2273,6 +2274,33 @@ describe("tool registry contracts", () => {
             "warnings",
           ],
           "title": "Inspect agent runs",
+        },
+        {
+          "annotations": {
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false,
+            "readOnlyHint": true,
+          },
+          "description": "Use this when checking steer, interrupt or answer receipts by operation ID. ACK is not execution.",
+          "inputKeys": [
+            "operation_id",
+            "repo_id",
+            "run_id",
+          ],
+          "name": "repo_agent_operation",
+          "outputKeys": [
+            "controls",
+            "interruptState",
+            "ok",
+            "operation_id",
+            "reconciliationState",
+            "repo_id",
+            "run_id",
+            "runtimePolicy",
+            "status",
+          ],
+          "title": "Inspect bound control receipts",
         },
         {
           "annotations": {

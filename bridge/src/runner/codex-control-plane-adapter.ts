@@ -141,14 +141,29 @@ export class CodexControlPlaneAdapter {
     return response;
   }
 
-  async getStatus(operationId: string): Promise<ControlPlaneOperation> {
+  async getStatus(operationId: string, controls?: { steerOperationId?: string }): Promise<ControlPlaneOperation> {
     const parsedOperationId = parseId(operationId, "operation_id");
     const response = await this.callAndParse("codex_get_operation_status", {
-      operation_id: parsedOperationId
+      operation_id: parsedOperationId,
+      ...(controls ? { include_controls: true, last_messages: 1, progress_events: 0,
+        steer_operation_id: controls.steerOperationId } : {})
     }, ControlPlaneOperationResponseSchema);
     this.assertRunner(response, "codex_get_operation_status");
     if (response.operationId !== parsedOperationId) {
       throw malformedResponse("codex_get_operation_status", ["operationId"]);
+    }
+    if (controls) {
+      const receipts = response.controls;
+      if (!receipts || receipts.commands.some(command => command.operationId !== parsedOperationId)
+        || receipts.steers.some(steer => steer.operationId === parsedOperationId
+          || steer.steerState.targetThreadId !== response.threadId || steer.steerState.targetTurnId !== response.turnId
+          || (controls.steerOperationId && steer.operationId !== controls.steerOperationId))
+        || (controls.steerOperationId && (receipts.commands.length || receipts.steers.length > 1))) {
+        throw malformedResponse("codex_get_operation_status", ["controls"]);
+      }
+      if (controls.steerOperationId && receipts.steers.length === 0) {
+        throw new RepoReaderError("RUNNER_CONTROL_PLANE_NOT_FOUND", "No such steer is bound to the selected operation.");
+      }
     }
     return response;
   }
@@ -197,7 +212,7 @@ export class CodexControlPlaneAdapter {
     }).filter(([, mismatch]) => mismatch).map(([field]) => field);
     if (mismatches.length > 0) {
       throw new RepoReaderError("RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
-        `Control Plane returned a mismatched steer receipt (${mismatches.join(", ")}); delivery is not established. Inspect Control Plane before attempting another steer.`,
+        `Control Plane returned a mismatched steer receipt (${mismatches.join(", ")}); delivery is not established. Check repo_agent_operation with the main operation ID before attempting another steer.`,
         { diagnostics: { category: "receipt_identity", tool: "codex_submit_task", paths: mismatches } });
     }
     const pending = ["queued", "starting_app_server", "starting_turn"].includes(response.status);
@@ -212,7 +227,8 @@ export class CodexControlPlaneAdapter {
     return {
       operationId: response.operationId,
       status: response.status,
-      delivery: pending ? "accepted" : steerState?.accepted ? "delivered" : "unconfirmed"
+      delivery: pending ? "accepted" : steerState?.accepted ? "delivered" : "unconfirmed",
+      steerState: parsed.response.steerState!
     };
   }
 
@@ -229,7 +245,7 @@ export class CodexControlPlaneAdapter {
           throw new RepoReaderError("RUNNER_STEER_REJECTED", `Control Plane rejected the steer: the bound ${pi ? "Pi" : "Codex"} turn is no longer an eligible target.`);
         }
       }
-      throw new RepoReaderError("RUNNER_STEER_RECEIPT_UNKNOWN", "Steer receipt is unconfirmed. Inspect Control Plane before attempting another steer; the Bridge did not resend it.");
+      throw new RepoReaderError("RUNNER_STEER_RECEIPT_UNKNOWN", "Steer receipt is unconfirmed. Check repo_agent_operation with the main operation ID before attempting another steer; Bridge did not resend it.");
     }
   }
 
@@ -304,13 +320,15 @@ export class CodexControlPlaneAdapter {
   }
 
   async interrupt(operationId: string, target?: { threadId: string; turnId: string }): Promise<ControlPlaneCommandAck> {
-    return this.callAndParse("codex_interrupt_turn", {
+    const receipt = await this.callAndParse("codex_interrupt_turn", {
       operation_id: parseId(operationId, "operation_id"),
       ...(target === undefined ? {} : {
         thread_id: parseId(target.threadId, "thread_id"),
         turn_id: parseId(target.turnId, "turn_id")
       })
     }, ControlPlaneCommandAckSchema);
+    if (receipt.commandType !== "codex_interrupt_turn") throw malformedResponse("codex_interrupt_turn", ["commandType"]);
+    return receipt;
   }
 
   async close(): Promise<void> {

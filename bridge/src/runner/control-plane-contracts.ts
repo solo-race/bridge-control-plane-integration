@@ -297,16 +297,87 @@ export const ControlPlaneSessionResultSchema = z.object({
   source: z.enum(["assistant", "plan", "artifact", "tool"]).nullable()
 });
 
+const ReceiptId = z.string().max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/)
+  .refine(value => findSecretValues(value).length === 0);
+const SteerTargetId = z.string().max(256).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/)
+  .refine(value => findSecretValues(value).length === 0);
 const SteerTargetStateSchema = z.object({
   accepted: z.boolean(),
-  targetThreadId: BoundedIdSchema,
-  targetTurnId: BoundedIdSchema
+  targetThreadId: SteerTargetId,
+  targetTurnId: SteerTargetId
+});
+
+export const CodexSteerStateSchema = SteerTargetStateSchema.extend({
+  clientUserMessageId: SteerTargetId.nullish(),
+  dispatchingAt: ObservationTime,
+  sentAt: ObservationTime,
+  acknowledgedAt: ObservationTime,
+  rejectedAt: ObservationTime,
+  ...TimestampCorrection
 });
 
 export const PiSteerStateSchema = SteerTargetStateSchema.extend({
   outcome: z.enum(["pending", "accepted", "not_sent", "rejected", "unknown"]),
   disposition: z.enum(["queued", "handled"]).nullable(),
   clientUserMessageId: z.null()
+});
+
+const PendingInteractionStatusSchema = z.enum([
+  "pending", "receipt_pending", "answered", "auto_declined", "expired", "failed", "orphaned_after_app_server_exit"
+]);
+const CommandStatus = z.enum(["queued", "running", "completed", "failed", "canceled", "cancelled", "timed_out", "unknown"]);
+const CommandReceipt = z.object({
+  operationId: ReceiptId,
+  commandId: ReceiptId,
+  status: CommandStatus,
+  createdAt: ObservationTime,
+  completedAt: ObservationTime,
+  ...TimestampCorrection,
+  delivery: z.object({
+    claimedAt: ObservationTime,
+    dispatchingAt: ObservationTime,
+    sentAt: ObservationTime,
+    acknowledgedAt: ObservationTime,
+    rejectedAt: ObservationTime,
+    reason: z.enum([
+      "rpc_rejected", "deadline_elapsed", "already_requested", "dispatch_unconfirmed", "worker_stopped",
+      "command_failed", "worker_exited", "target_changed", "app_server_exited", "interaction_resolved",
+      "interaction_expired", "interaction_orphaned", "turn_terminal"
+    ]).optional().catch(undefined),
+    ...TimestampCorrection
+  })
+});
+
+// The command result is historical. Later terminal evidence belongs to the
+// target operation and must not be inferred from an ACK, pipe write or timer.
+export const ControlPlaneControlsSchema = z.object({
+  commands: z.array(z.discriminatedUnion("commandType", [
+    CommandReceipt.extend({
+      commandType: z.literal("codex_interrupt_turn"),
+      result: z.object({
+        requestAccepted: z.boolean().optional(),
+        interrupted: z.boolean().optional(),
+        terminalConfirmed: z.boolean().optional()
+      })
+    }),
+    CommandReceipt.extend({
+      commandType: z.literal("codex_answer_pending_interaction"),
+      interactionId: ReceiptId,
+      interactionStatus: PendingInteractionStatusSchema,
+      resolvedAt: ObservationTime,
+      result: z.object({ answered: z.boolean().optional() })
+    })
+  ])).max(20),
+  steers: z.array(z.object({
+    operationId: ReceiptId,
+    status: ControlPlaneOperationStatusValueSchema,
+    createdAt: ObservationTime,
+    claimedAt: ObservationTime,
+    startedAt: ObservationTime,
+    steerState: CodexSteerStateSchema,
+    ...TimestampCorrection
+  })).max(20),
+  truncated: z.boolean()
 });
 
 const ControlPlaneOperationFieldsSchema = z.object({
@@ -422,9 +493,11 @@ export function controlPlaneObservation(value: ControlPlaneObservation & { statu
 }
 
 export const ControlPlaneOperationResponseSchema = ControlPlaneOperationFieldsSchema.safeExtend({
-  steerState: SteerTargetStateSchema.optional()
+  steerState: CodexSteerStateSchema.optional(),
+  controls: ControlPlaneControlsSchema.optional()
 }).transform((value) => ({
   ...projectControlPlaneOperation(value),
+  ...(value.controls === undefined ? {} : { controls: value.controls }),
   ...(value.steerState === undefined ? {} : { steerState: value.steerState })
 }));
 
@@ -456,10 +529,6 @@ const StructuredApprovalDecisionSchema = z.record(
 ).refine((value) => Object.keys(value).length === 1, "A structured approval decision must contain one decision key.")
   .refine((value) => JSON.stringify(value).length <= 20_000, "A structured approval decision is too large.");
 const AvailableApprovalDecisionSchema = z.union([ScalarApprovalDecisionSchema, StructuredApprovalDecisionSchema]);
-
-const PendingInteractionStatusSchema = z.enum([
-  "pending", "receipt_pending", "answered", "auto_declined", "expired", "failed", "orphaned_after_app_server_exit"
-]);
 
 const PendingInteractionSchema = z.object({
   interactionId: BoundedIdSchema,
@@ -611,7 +680,7 @@ export const ControlPlaneAnswerCommandStatusSchema = z.object({
   ok: z.literal(true),
   commandId: BoundedIdSchema,
   commandType: z.literal("codex_answer_pending_interaction"),
-  status: z.enum(["queued", "running", "completed", "failed", "canceled", "cancelled", "timed_out", "unknown"]),
+  status: CommandStatus,
   result: z.unknown().optional(),
   resultIncluded: z.boolean().optional(),
   resultTruncated: z.boolean().optional(),

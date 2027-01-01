@@ -89,11 +89,38 @@ it("keeps an operation-only interrupt visible when the turn arrives before the w
   expect(await poll(commandId)).toMatchObject({
     status: "completed", result: { interrupted: true, operationId: operation_id, turnId: receipt.turn_id },
   });
+  const status = () => service.call("codex_get_operation_status", { operation_id, include_controls: true });
+  expect((await status()).controls).toMatchObject({ commands: [{
+    operationId: operation_id, commandId, status: "completed", result: { interrupted: true },
+  }] });
   storage.update_operation(operation_id, { app_server_generation: receipt.app_server_generation + 1 });
   await hidden(commandId);
+  expect((await status()).controls.commands).toEqual([]);
   storage.update_operation(operation_id, { app_server_generation: receipt.app_server_generation });
   config.bind_projects({ own: other });
   await hidden(commandId);
+  expect((await status()).controls).toBeUndefined();
+});
+
+it("limits the operation control projection and reconciles only commands on its own attempt", async () => {
+  const { service, storage, worker } = fixture();
+  const { operationId: operation_id } = worker.service.operations.codex_submit_task({
+    operation_type: "start_chat", project_id: "own", message: marker,
+  });
+  const commands = [];
+  for (let i = 0; i < 21; i++) commands.push((await service.call(interrupt, { operation_id })).commandId);
+  const last = commands.at(-1);
+  storage.run("UPDATE codex_worker_commands SET created_at = ? WHERE command_id = ?", [future_iso(-60), last]);
+  const status = () => service.call("codex_get_operation_status", { operation_id, include_controls: true });
+  expect((await service.call("codex_get_operation_status", { operation_id })).controls).toBeUndefined();
+  const { controls } = await status();
+  expect(controls.commands.map((c: Payload) => c.commandId)).toEqual(commands.slice(1).reverse());
+  expect(controls).toMatchObject({ truncated: true, steers: [] });
+  expect(controls.commands[0]).toMatchObject({ status: "timed_out", delivery: { reason: "deadline_elapsed" } });
+  expect(JSON.stringify(controls)).not.toContain(marker);
+  storage.update_operation(operation_id, { attempt_count: 2 });
+  expect((await status()).controls.commands).toEqual([]);
+  expect(storage.get_worker_command(commands[1])?.status).toBe("queued");
 });
 
 it("authorizes a Pi interruption using the operation even before a turn is allocated", async () => {

@@ -1,5 +1,6 @@
 import { isAbsoluteHostPath } from "../runtime/fs-helpers.js";
-import type { CodexSteerReceipt } from "../contracts/codex-steer.contract.js";
+import type { AgentOperationInput, AgentOperationResult } from "../contracts/agent-operation.contract.js";
+import type { CodexSteerInput, CodexSteerReceipt } from "../contracts/codex-steer.contract.js";
 import { CancelIntentStore } from "../delegation/cancel-intent-store.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationRunStore, runPaths } from "../delegation/run-store.js";
@@ -9,6 +10,7 @@ import type { RootRegistry } from "../services/root-registry.js";
 import { hasSecretValue } from "../policies/secret-patterns.js";
 import { WritePolicy } from "../services/write-policy.js";
 import { assertDelegationAuthorization } from "../services/codex-task-policy.js";
+import type { ControlPlaneOperation } from "./control-plane-contracts.js";
 import { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
 import { planeRouting, readSteeringRuntime, STEERING_WRITE_FAILED } from "./steering-runtime.js";
 import { matchesPlaneCwd } from "./control-plane-cwd.js";
@@ -21,7 +23,7 @@ const ACTIVE_TURN_STATUSES = new Set([
 
 export async function steerCodexRun(
   registry: RootRegistry,
-  { repo_id: repoId, run_id: runId, message }: { repo_id: string; run_id: string; message: string }
+  { repo_id: repoId, run_id: runId, message }: CodexSteerInput
 ): Promise<CodexSteerReceipt> {
   const repo = registry.get(repoId);
   new WritePolicy(repo.writes).assertAllowed({
@@ -30,13 +32,62 @@ export async function steerCodexRun(
   if (hasSecretValue(message)) {
     throw new RepoReaderError("SECRET_CANDIDATE_BLOCKED", "Secret content blocked in the steering message.");
   }
+  return withBoundOperation(registry, repoId, runId, undefined, async (adapter, operation) => {
+    const { threadId, turnId, runner: requestedRunner } = operation;
+    const pi = requestedRunner === "pi_rpc";
+    const active = pi
+      ? operation.status === "running" && operation.runnerState?.promptDisposition === "started"
+      : ACTIVE_TURN_STATUSES.has(operation.status);
+    if (!threadId || !turnId || !active) {
+      throw new RepoReaderError("RUNNER_STEER_REJECTED", `The bound ${pi ? "Pi" : "Codex"} turn has not started or is no longer active.`);
+    }
+    const target = { repo_id: repoId, run_id: runId, operation_id: operation.operationId, runner: requestedRunner };
+    serviceEvent("steer_send", target);
+    try {
+      const receipt = await adapter.steerTurn({ ...operation, threadId, turnId }, message);
+      serviceEvent("steer_receipt", {
+        ...target, steer_operation_id: receipt.operationId, delivery: receipt.delivery, status: receipt.status
+      });
+      return receipt;
+    } catch (error) {
+      serviceEvent("steer_failed", target, error);
+      throw error;
+    }
+  });
+}
+
+export async function readAgentOperation(
+  registry: RootRegistry, { repo_id, run_id, operation_id }: AgentOperationInput
+): Promise<AgentOperationResult> {
+  return withBoundOperation(registry, repo_id, run_id, operation_id, (_, operation) => ({
+    ok: true as const,
+    repo_id,
+    run_id,
+    operation_id: operation.operationId,
+    status: operation.status,
+    reconciliationState: operation.reconciliationState,
+    interruptState: operation.interruptState,
+    runtimePolicy: operation.runtimePolicy,
+    controls: operation.controls!
+  }));
+}
+
+// Always query the recorded parent. The user-supplied ID can only filter
+// controls of that operation; it can never select a different Plane target.
+async function withBoundOperation<T>(
+  registry: RootRegistry, repoId: string, runId: string, queryId: string | undefined,
+  use: (adapter: CodexControlPlaneAdapter, operation: ControlPlaneOperation & { projectId: string }) => T | Promise<T>
+): Promise<T> {
+  const steering = queryId === undefined;
+  const rejected = (message: string) => new RepoReaderError(steering ? "RUNNER_STEER_REJECTED" : "RUNNER_CONTROL_PLANE_INVALID_REQUEST", message);
+  const repo = registry.get(repoId);
   const runner = registry.delegationRunner;
   if (!runner?.enabled || !runner.repos.includes(repoId)) {
-    throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "This repository is not enabled for steering through a configured Delegation runner.");
+    throw new RepoReaderError("RUNNER_POLICY_BLOCKED", "This repository is not enabled for operation access through a configured Delegation runner.");
   }
   const controlPlane = runner.control_plane;
   if (!controlPlane || !isAbsoluteHostPath(controlPlane.executable)) {
-    throw new RepoReaderError("RUNNER_CONFIG_INVALID", "Steering requires an absolute delegation_runner.control_plane.executable.",
+    throw new RepoReaderError("RUNNER_CONFIG_INVALID", "Operation access requires an absolute delegation_runner.control_plane.executable.",
       { diagnostics: { field: "control_plane.executable", reason: controlPlane ? "not_absolute" : "missing_control_plane" } });
   }
 
@@ -48,20 +99,19 @@ export async function steerCodexRun(
   const requestedRunner = run.runner.requested_runner;
   if (run.manifest.schema_version !== 3 || run.runner.mode !== "queued"
     || (requestedRunner !== "codex_app_server" && requestedRunner !== "pi_rpc")) {
-    throw rejected("Only queued Delegation v3 Codex or Pi runs support steering.");
+    throw rejected("Only queued Delegation v3 Codex or Pi runs support this operation.");
   }
-  const pi = requestedRunner === "pi_rpc";
-  const backend = pi ? "Pi" : "Codex";
+  const backend = requestedRunner === "pi_rpc" ? "Pi" : "Codex";
 
   const [status, state, stopping] = await Promise.all([
     runs.readStatus(runId),
     new ControlPlaneStateStore(repo.root).read(repoId, runId),
-    new CancelIntentStore(repo.root).read(repoId, runId)
+    steering ? new CancelIntentStore(repo.root).read(repoId, runId) : undefined
   ]);
-  if (status && statusBindingMismatch({ repoId, runId }, run, status)) {
+  if (!status || statusBindingMismatch({ repoId, runId }, run, status)) {
     throw rejected(`Runner status does not match the selected ${backend} run.`);
   }
-  if (stopping || (status?.status !== "running" && status?.status !== "awaiting_input")) {
+  if (steering && (stopping || (status.status !== "running" && status.status !== "awaiting_input"))) {
     throw rejected(`The ${backend} run is not active: it has not started, is stopping, or has already ended.`);
   }
   if (!state?.operation_id || !state.project_id) {
@@ -70,12 +120,12 @@ export async function steerCodexRun(
   if (!matchesSubmissionMode(run, state)) {
     throw rejected(`Control Plane operation binding does not match the selected ${backend} run.`);
   }
-  await assertDelegationAuthorization(repo.root, run.manifest, repo.writes, repo.operations);
+  if (steering) await assertDelegationAuthorization(repo.root, run.manifest, repo.writes, repo.operations);
 
   // Same-environment deployments need no private binding.
   const routing = await readSteeringRuntime(registry, repoId, state.operation_id);
   if (!routing && status.warnings.includes(STEERING_WRITE_FAILED)) {
-    throw rejected("The runner could not save its Plane steering binding. No steer was sent.");
+    throw rejected("The runner could not save its Plane routing binding. No request was sent.");
   }
   const adapter = new CodexControlPlaneAdapter({
     executablePath: controlPlane.executable,
@@ -86,8 +136,11 @@ export async function steerCodexRun(
   });
   try {
     await adapter.connect();
-    const operation = await adapter.getStatus(state.operation_id).catch((error: unknown) => {
-      if (error instanceof RepoReaderError && error.code === "RUNNER_CONTROL_PLANE_NOT_FOUND") {
+    const controls = queryId === undefined ? undefined : {
+      steerOperationId: queryId === state.operation_id ? undefined : queryId
+    };
+    const operation = await adapter.getStatus(state.operation_id, controls).catch((error: unknown) => {
+      if (steering && error instanceof RepoReaderError && error.code === "RUNNER_CONTROL_PLANE_NOT_FOUND") {
         throw new RepoReaderError(error.code,
           "codex_get_operation_status could not find the bound operation. No steer was sent. Check that Bridge and the runner use the same Plane database and config.",
           { diagnostics: error.diagnostics });
@@ -105,30 +158,8 @@ export async function steerCodexRun(
       || (state.projection && (operation.threadId !== state.projection.thread_id || operation.turnId !== state.projection.turn_id))) {
       throw rejected(`Control Plane operation or turn identity does not match the selected ${backend} run.`);
     }
-    const { threadId, turnId } = operation;
-    const active = pi
-      ? operation.status === "running" && operation.runnerState?.promptDisposition === "started"
-      : ACTIVE_TURN_STATUSES.has(operation.status);
-    if (!threadId || !turnId || !active) {
-      throw rejected(`The bound ${backend} turn has not started or is no longer active.`);
-    }
-    const target = { repo_id: repoId, run_id: runId, operation_id: state.operation_id, runner: requestedRunner };
-    serviceEvent("steer_send", target);
-    try {
-      const receipt = await adapter.steerTurn({ ...operation, projectId: state.project_id, threadId, turnId }, message);
-      serviceEvent("steer_receipt", {
-        ...target, steer_operation_id: receipt.operationId, delivery: receipt.delivery, status: receipt.status
-      });
-      return receipt;
-    } catch (error) {
-      serviceEvent("steer_failed", target, error);
-      throw error;
-    }
+    return await use(adapter, { ...operation, projectId: state.project_id });
   } finally {
     await adapter.close();
   }
-}
-
-function rejected(message: string): RepoReaderError {
-  return new RepoReaderError("RUNNER_STEER_REJECTED", message);
 }

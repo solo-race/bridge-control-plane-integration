@@ -31,6 +31,8 @@ interface StatusOptions {
   progress_events?: number;
   progress_max_chars?: number;
   include_events?: boolean;
+  include_controls?: boolean;
+  steer_operation_id?: string | null;
 }
 interface ReportOptions {
   turn_status: Payload | null;
@@ -152,7 +154,9 @@ export class OperationStatus {
       this.ctx.operations.schedule_recoverable_operations();
       this.ctx.operations.schedule_operation_if_needed(operation);
     }
-    return this.operation_status_payload(operation, { ...turn_options(args), include_events: !!args.include_events });
+    const steer_operation_id = args.steer_operation_id == null ? null : required_string(args, "steer_operation_id");
+    return this.operation_status_payload(operation, { ...turn_options(args), include_events: !!args.include_events,
+      include_controls: args.include_controls === true || !!steer_operation_id, steer_operation_id });
   }
 
   operation_config_mismatch(operation: Payload): boolean {
@@ -162,6 +166,7 @@ export class OperationStatus {
 
   operation_status_payload(operation: Payload, {
     last_messages, message_max_chars, progress_events = 10, progress_max_chars = 2000, include_events = false,
+    include_controls, steer_operation_id,
   }: StatusOptions): Payload {
     const { storage, config } = this.ctx;
     const operation_id = String(operation.operation_id || "");
@@ -237,6 +242,7 @@ export class OperationStatus {
       }
     }
     response.reconciliationState = operation_reconciliation_state(latest, turn);
+    if (include_controls) response.controls = this.ctx.worker.operation_controls(latest, steer_operation_id);
     response.latestMessages = turn?.latestMessages ?? [];
     if (turn && "progressEvents" in turn) Object.assign(response, {
       progressEvents: turn.progressEvents ?? [], progressEventCount: turn.progressEventCount ?? 0,

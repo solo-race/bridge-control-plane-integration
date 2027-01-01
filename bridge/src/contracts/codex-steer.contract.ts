@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
-import { ControlPlaneOperationStatusValueSchema, PiSteerStateSchema } from "../runner/control-plane-contracts.js";
+import { CodexSteerStateSchema, ControlPlaneOperationStatusValueSchema, PiSteerStateSchema } from "../runner/control-plane-contracts.js";
 import { RepoInputSchema } from "./repo.contract.js";
 
 export const CodexSteerInputSchema = RepoInputSchema.extend({
@@ -13,7 +13,7 @@ export const CodexSteerResultSchema = z.object({
   operationId: z.string(),
   status: ControlPlaneOperationStatusValueSchema,
   delivery: z.enum(["accepted", "delivered", "unconfirmed"]),
-  steerState: PiSteerStateSchema.optional()
+  steerState: z.union([PiSteerStateSchema, CodexSteerStateSchema]).describe("Delivery to the runtime, not proof the model acted on the instruction.")
 }).strict();
 
 export type CodexSteerInput = z.infer<typeof CodexSteerInputSchema>;

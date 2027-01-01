@@ -2,6 +2,7 @@ import { bounded_int, canonical_json, isObject, now_iso, optional_string, requir
 import { canonical_existing_path, is_allowed_path, path_key, project_id_for_path } from "./config.js";
 import { redact_payload, redact_text } from "./diagnostics.js";
 import { busy, CodexMcpError, invalid_argument, permission_denied, project_not_found, send_failed, thread_not_found } from "./errors.js";
+import { worker_event } from "./logging_utils.js";
 import { extract_thread_id, extract_turn_id, operation_request_from_row } from "./operation_payloads.js";
 import { dedup_metadata_for_result } from "./operation_service_prompts.js";
 import {
@@ -332,17 +333,36 @@ export class OperationWrites {
     operations.targets.validate_steer_target(thread_id, expected_turn_id);
     const client = await this.ctx.app();
     this.signal(args)?.throwIfAborted();
-    operations.targets.validate_steer_target(thread_id, expected_turn_id);
+    const target = operations.targets.validate_steer_target(thread_id, expected_turn_id);
+    if ((args._steer_target_generation != null && args._steer_target_generation !== target.process_generation)
+      || (target.process_generation != null && target.process_generation !== client.process_generation)) {
+      throw invalid_argument("The steer target belongs to another app-server generation.");
+    }
+    const dispatchingAt = now_iso();
     if (operation_id) storage.update_dispatch(operation_id, this.ctx.worker_owner, {
       status: "starting_turn", phase: "starting_turn", chat_id: thread_id, thread_id, turn_id: expected_turn_id,
-      updated_at: now_iso(), app_server_generation: client.process_generation,
+      updated_at: dispatchingAt, app_server_generation: client.process_generation,
+      request_json: canonical_json({ ...operation_request_from_row(storage.get_operation(operation_id)!),
+        _steer_dispatching_at: dispatchingAt }, true),
     });
     const result = await client.turn_steer({
       thread_id, expected_turn_id, input_items: [{ type: "text", text: String(args.message || "") }],
       client_user_message_id, timeout_seconds: timeout(args),
+      // A successful pipe write is independent of the RPC reply. Never put
+      // either the reservation or the write alone in result_json: recovery
+      // treats that column as the durable turn/steer acknowledgement.
+      on_sent: operation_id ? () => {
+        const at = now_iso();
+        void storage.persist_receipt(() => storage.run(`UPDATE codex_operations
+          SET request_json = json_set(request_json, '$._steer_sent_at', ?)
+          WHERE operation_id = ? AND request_json ->> '_steer_dispatching_at' = ?`, [at, operation_id, dispatchingAt]))
+          .catch(error => worker_event("steer_receipt_failed", { operation_id }, error));
+      } : undefined,
     });
     const turn_id = extract_turn_id(result) || expected_turn_id;
-    const steerState = { accepted: true, targetThreadId: thread_id, targetTurnId: turn_id, clientUserMessageId: client_user_message_id };
+    if (turn_id !== expected_turn_id) throw new Error("turn/steer returned a different turn.");
+    const steerState = { accepted: true, targetThreadId: thread_id, targetTurnId: turn_id,
+      clientUserMessageId: client_user_message_id, acknowledgedAt: now_iso() };
     const appServerGeneration = result._processGeneration || client.process_generation;
     if (operation_id) await storage.persist_receipt(() => storage.update_dispatch(operation_id, this.ctx.worker_owner, {
       status: "running", phase: "running", chat_id: thread_id, thread_id, turn_id,

@@ -6,12 +6,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import * as steering from "../src/runner/steering-runtime.js";
+import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { createMcpServer } from "../src/register.js";
 import { matchesPlaneCwd } from "../src/runner/control-plane-cwd.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
 import { RootRegistry } from "../src/services/root-registry.js";
-import { steerCodexTurnHandler, writeCodexTaskHandler } from "../src/tools/handlers/delegation.js";
+import { agentOperationHandler, steerCodexTurnHandler, writeAgentReplyHandler, writeCodexTaskHandler } from "../src/tools/handlers/delegation.js";
 import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 import { createFakeControlPlane } from "./fixtures/fake-control-plane-executable.js";
 
@@ -71,7 +72,8 @@ test("steers only the bound turn; queued is not delivered and duplicate submissi
   const first = await steerCodexTurnHandler(request, fixture);
   const second = await steerCodexTurnHandler(request, fixture);
   expect(first.structuredContent).toEqual({
-    ok: true, operationId: "operation-2", status: "queued", delivery: "accepted"
+    ok: true, operationId: "operation-2", status: "queued", delivery: "accepted",
+    steerState: { accepted: false, targetThreadId: "thread-1", targetTurnId: "turn-1" }
   });
   expect(second.structuredContent).toEqual(first.structuredContent);
   const events = log.mock.calls.map(([line]) => JSON.parse(String(line)));
@@ -107,7 +109,91 @@ test.each([
 ])("reports the actual receipt for %s", async (scenario, status, delivery) => {
   const fixture = await prepare(scenario);
   const result = await steerCodexTurnHandler(request, fixture);
-  expect(result.structuredContent).toEqual({ ok: true, operationId: "operation-2", status, delivery });
+  expect(result.structuredContent).toEqual({
+    ok: true, operationId: "operation-2", status, delivery,
+    steerState: { accepted: delivery === "delivered", targetThreadId: "thread-1", targetTurnId: "turn-1" }
+  });
+}, planeTestTimeoutMs);
+
+const query = { repo_id: repoId, run_id: runId, operation_id: "operation-1" };
+
+test("MCP queries the bound parent or a specific steer without replay; ACKs do not imply terminal effect", async () => {
+  const fixture = await prepare("steer-controls-ack");
+  const before = await snapshotRun(fixture.root);
+  const server = createMcpServer({ registry: fixture.registry });
+  const client = new Client({ name: "control-test-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const name = "repo_agent_operation";
+    const at = "2026-12-20T12:00:00.000000+00:00";
+    const receipt = await client.callTool({ name, arguments: query });
+    expect(receipt.structuredContent).toMatchObject({
+      ok: true, operation_id: "operation-1", status: "running",
+      interruptState: { acknowledgedAt: at, confirmedAt: null },
+      controls: {
+        steers: [{ operationId: "operation-2", status: "running", claimedAt: at, steerState: {
+          accepted: true, dispatchingAt: at, sentAt: at, acknowledgedAt: at, clientUserMessageId: "mcp-steer:operation-2"
+        } }],
+        commands: [
+          { commandId: "cmd-interrupt", status: "completed", delivery: { acknowledgedAt: at },
+            result: { requestAccepted: true, interrupted: false, terminalConfirmed: false } },
+          { commandId: "cmd-answer", status: "timed_out", delivery: { reason: "deadline_elapsed", acknowledgedAt: at },
+            interactionId: "int-reply", interactionStatus: "answered", resolvedAt: at, result: {} }
+        ],
+        truncated: false
+      }
+    });
+    expect(JSON.stringify(receipt)).not.toMatch(/private-|executed|canonical-project|clientRequestId/);
+    const filtered = await client.callTool({ name, arguments: { ...query, operation_id: "operation-2" } });
+    expect(filtered.structuredContent).toMatchObject({
+      operation_id: "operation-1", controls: { commands: [], steers: [{ operationId: "operation-2" }] }
+    });
+    expect(await client.callTool({ name, arguments: { ...query, thread_id: "injected" } })).toMatchObject({ isError: true });
+    const args = { operation_id: "operation-1", include_controls: true, last_messages: 1, progress_events: 0 };
+    expect((await fixture.controlPlane.readCalls()).slice(fixture.priorCalls)).toEqual([
+      { name: "codex_get_operation_status", args },
+      { name: "codex_get_operation_status", args: { ...args, steer_operation_id: "operation-2" } }
+    ]);
+    expect(await snapshotRun(fixture.root)).toEqual(before);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+}, planeTestTimeoutMs);
+
+test("a settled target remains queryable after write revocation, independent of the earlier interrupt result", async () => {
+  const fixture = await prepare("steer-controls-interrupted");
+  const runs = new DelegationRunStore(fixture.root);
+  const status = (await runs.readStatus(runId))!;
+  await runs.writeStatus({ ...status, status: "interrupted", completed_at: status.updated_at });
+  const registry = await RootRegistry.fromConfig({
+    repos: [{ ...fixture.registry.get(repoId), writes: { enabled: false } }],
+    delegation_runner: fixture.registry.delegationRunner
+  });
+  const result = await agentOperationHandler(query, { registry });
+  expect(result.structuredContent).toMatchObject({
+    status: "interrupted", reconciliationState: { trustedTerminal: true },
+    interruptState: { confirmedAt: expect.any(String) },
+    controls: { commands: [{ result: { interrupted: false, terminalConfirmed: false } }, { interactionStatus: "answered" }] }
+  });
+}, planeTestTimeoutMs);
+
+test.each([
+  ["steer-controls-command-mismatch", "operation-1", "RUNNER_CONTROL_PLANE_RESPONSE_INVALID"],
+  ["steer-controls-turn-mismatch", "operation-1", "RUNNER_CONTROL_PLANE_RESPONSE_INVALID"],
+  ["steer-controls-project-mismatch", "operation-1", "RUNNER_CONTROL_PLANE_INVALID_REQUEST"],
+  ["steer-controls-filter-mismatch", "foreign-operation", "RUNNER_CONTROL_PLANE_RESPONSE_INVALID"],
+  ["steer-controls-ack", "foreign-operation", "RUNNER_CONTROL_PLANE_NOT_FOUND"],
+  ["steer-accepted", "operation-1", "RUNNER_CONTROL_PLANE_RESPONSE_INVALID"]
+])("rejects %s controls for %s without following a foreign ID", async (scenario, operation_id, code) => {
+  const fixture = await prepare(scenario);
+  const result = await agentOperationHandler({ ...query, operation_id }, fixture);
+  expect(result).toMatchObject({ isError: true, structuredContent: { error: { code } } });
+  expect(JSON.stringify(result)).not.toMatch(/private-|replacement-turn|foreign-/);
+  expect((await fixture.controlPlane.readCalls()).slice(fixture.priorCalls)).toMatchObject([
+    { name: "codex_get_operation_status", args: { operation_id: "operation-1", include_controls: true } }
+  ]);
 }, planeTestTimeoutMs);
 
 test("steers the bound Pi turn through MCP with a null top-level turnId and a stable retry identity", async () => {
@@ -314,6 +400,25 @@ test("blocks secret candidates without contacting Plane or echoing the message",
   const result = await steerCodexTurnHandler({ ...request, message: key }, fixture);
   expect(result).toMatchObject({ isError: true, structuredContent: { error: { code: "SECRET_CANDIDATE_BLOCKED" } } });
   expect(JSON.stringify(result)).not.toContain("ZmFrZS1wcml2YXRlLWtleQ==");
+  expect((await fixture.controlPlane.readCalls()).slice(fixture.priorCalls)).toEqual([]);
+}, planeTestTimeoutMs);
+
+test("a question hash alone cannot authorize a reply to a different provider's session", async () => {
+  const fixture = await prepare("steer-accepted");
+  const runs = new DelegationRunStore(fixture.root);
+  const status = (await runs.readStatus(runId))!;
+  await runs.writeStatus({ ...status, status: "awaiting_input" });
+  const store = new DelegationInteractionStore(fixture.root);
+  const turn = { repo_id: repoId, run_id: runId, turn_index: 1 };
+  await store.writeSession({
+    ...turn, provider: "pi_rpc", thread_id: "other", created_at: status.updated_at, last_consumed_reply_turn_index: null
+  });
+  const question = await store.writeQuestion({ ...turn, questions: [{ question_id: "q-1", prompt: "Ready?" }] });
+  const reply = await writeAgentReplyHandler({
+    ...turn, expected_question_sha256: question.sha256, answers: [{ question_id: "q-1", answer: "Yes" }]
+  }, fixture);
+  expect(reply).toMatchObject({ isError: true, structuredContent: { error: { code: "RUNNER_REPLY_STALE" } } });
+  expect(await store.readReply(repoId, runId, 1)).toBeUndefined();
   expect((await fixture.controlPlane.readCalls()).slice(fixture.priorCalls)).toEqual([]);
 }, planeTestTimeoutMs);
 

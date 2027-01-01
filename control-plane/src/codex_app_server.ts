@@ -953,13 +953,16 @@ export class CodexAppServerClient {
     }
   }
 
-  turn_steer({ thread_id, expected_turn_id, input_items, client_user_message_id, timeout_seconds = 60 }: Timed & {
+  async turn_steer({ thread_id, expected_turn_id, input_items, client_user_message_id, timeout_seconds = 60, on_sent }: Timed & {
     thread_id: string; expected_turn_id: string; input_items: Payload[]; client_user_message_id?: string | null;
+    on_sent?: () => void;
   }) {
-    return this.call("turn/steer", {
+    // A durable sender has already pinned this exact live process.
+    if (!on_sent) await this.start();
+    return as_object(await this.rpc("turn/steer", {
       threadId: thread_id, expectedTurnId: expected_turn_id, input: input_items,
       ...(client_user_message_id ? { clientUserMessageId: client_user_message_id } : {}),
-    }, timeout_seconds);
+    }, timeout_seconds, undefined, on_sent));
   }
 
   model_list({ limit = 100, include_hidden = false, cursor, timeout_seconds = 2 }: Paging & { include_hidden?: boolean | null } = {}) {

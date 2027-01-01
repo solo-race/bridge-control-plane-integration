@@ -1,6 +1,6 @@
 import { json_loads_dict, type Payload } from "./common.js";
 import { execution_json } from "./execution_observation.js";
-import { OPERATION_ACTIVE_STATUSES, OPERATION_STARTABLE_STATUSES, PROMPT_SUBMISSION_CLEANUP_STATUSES } from "./statuses.js";
+import { OPERATION_ACTIVE_STATUSES, OPERATION_STARTABLE_STATUSES, PROMPT_SUBMISSION_CLEANUP_STATUSES, TURN_ACTIVE_STATUSES } from "./statuses.js";
 import type { Limit, StorageConstructor, TurnFilter } from "./storage_database.js";
 
 interface WorkerConfig {
@@ -149,8 +149,8 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
     }
 
     list_startable_operations({
-      now, limit = 50, worker_config_fingerprint, allow_cross_config_recovery = false, pi_enabled = true, codex_enabled = true,
-    }: WorkerConfig & Limit & { now: string; pi_enabled?: boolean; codex_enabled?: boolean }): Payload[] {
+      now, limit = 50, worker_config_fingerprint, allow_cross_config_recovery = false, pi_enabled = true, codex_enabled = true, steer_generation,
+    }: WorkerConfig & Limit & { now: string; pi_enabled?: boolean; codex_enabled?: boolean; steer_generation?: number | null }): Payload[] {
       const check = !allow_cross_config_recovery && worker_config_fingerprint;
       const scope = [
         check ? compatible : "",
@@ -168,10 +168,16 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
           for (const row of this.all(`SELECT * ${where}`, args)) this.recover_unleased(row, now);
         });
       }
+      // Only the host of a live target can deliver its steer. Filter before
+      // LIMIT so a page of another worker's controls cannot starve this one.
+      const owner = steer_generation === undefined ? "" : `AND (operation_type != 'steer_turn' OR NOT EXISTS (
+        SELECT 1 FROM tracked_turns t WHERE t.turn_id = codex_operations.turn_id AND t.process_generation IS NOT NULL
+          AND t.process_generation IS NOT ? AND t.status IN (${placeholders([...TURN_ACTIVE_STATUSES])})))`;
       return this.all(`
         SELECT * FROM codex_operations
-        WHERE ${canStart} AND ${available} ${scope}
-        ORDER BY updated_at ASC LIMIT ?`, [...startable, now, now, ...params, limit]);
+        WHERE ${canStart} AND ${available} ${scope} ${owner}
+        ORDER BY updated_at ASC LIMIT ?`, [...startable, now, now, ...params,
+        ...(steer_generation === undefined ? [] : [steer_generation, ...TURN_ACTIVE_STATUSES]), limit]);
     }
 
     // Release a stopped executor, even when its final receipt is still pending.

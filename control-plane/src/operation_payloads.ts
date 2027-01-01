@@ -184,6 +184,10 @@ export function operation_row_to_tool(row: Payload): Payload {
       targetThreadId: state.targetThreadId || row.thread_id || (request.thread_id ?? null),
       targetTurnId: state.targetTurnId || row.turn_id || (request.expected_turn_id ?? null),
       clientUserMessageId: state.clientUserMessageId || request._client_user_message_id || (request.client_user_message_id ?? null),
+      dispatchingAt: request._steer_dispatching_at ?? null,
+      sentAt: request._steer_sent_at ?? null,
+      acknowledgedAt: state.acknowledgedAt ?? null,
+      rejectedAt: request._steer_rejected_at ?? null,
     };
   }
   if (row.operation_type === "fork_thread") {

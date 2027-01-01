@@ -1,6 +1,6 @@
 # Tools And Workflows
 
-GPT Repo MCP exposes 57 focused tools to ChatGPT. You normally do
+GPT Repo MCP exposes 58 focused tools to ChatGPT. You normally do
 not need to call them by name. Describe the outcome you want, and ChatGPT uses
 the connector's instructions and tool descriptions to choose an appropriate
 workflow.
@@ -79,7 +79,7 @@ automatic push, automatic deployment, blind force push, or branch deletion.
 | Sync Git | Fetch, pull, push, and tracked transfers | 5 |
 | Complete or recover | Local Git completion, recovery, cleanup, and operation history | 8 |
 | Transactional patchsets | Prepare, apply, review, and roll back a bounded change set | 4 |
-| External-agent coordination | Prepare tasks, inspect results, answer questions, steer a supported turn or cancel Codex or Pi | 7 |
+| External-agent coordination | Prepare tasks, inspect results and control receipts, answer questions, steer a supported turn or cancel Codex or Pi | 8 |
 
 ## Access And Policy
 
@@ -712,18 +712,45 @@ liveness, upstream worker status, heartbeat, last scan, and active run. It does
 not return raw logs, prompt text, source content, provider thread ids,
 environment values, or the daemon's publisher identity.
 
+### `repo_agent_operation`
+
+**Read-only.** Query `{repo_id, run_id, operation_id}` with the main
+`run.operation_id` from `repo_agent_runs`. Use a steer receipt's `operationId`
+instead to select that one steer. The returned `operation_id` and `status`
+always describe the bound **target**, not a command. Bridge checks the saved
+binding, runner, project, checkout and turn. It uses the same configured Plane
+as steering and requires the repository's runner grant, not a write grant.
+An older Plane without the controls projection cannot confirm delivery.
+
+- `controls.steers` gives each steer’s operation ID, status, claim and dispatch
+  times, and runtime acknowledgement in `steerState`. A runtime receipt does
+  **not** show that the model followed the instruction.
+- `controls.commands` gives interrupt and answer command IDs, status, delivery
+  timestamps and reason, and the original result flags. A late ACK can coexist
+  with a timeout. Check `interactionStatus` and `resolvedAt` for answers;
+  for interruption, check the target’s `interruptState` and a trusted
+  `reconciliationState.trustedTerminal` with the actual target status. An ACK
+  alone does not stop a turn.
+- The main query returns up to 20 recent records of each kind;
+  `controls.truncated` indicates older records. No prompts, answers, command
+  payloads, raw logs or worker identities are returned. Reads do not dispatch
+  or repeat any command. An absent receipt is not evidence of failure.
+
 ### `repo_write_agent_reply`
 
 **Writes a bounded local reply artifact.** Answers the exact current structured
 questions for an external run. It cannot change scope, supply commands, select
-models, or resume the external process.
+models, or resume the external process. A written reply is not a delivered
+answer; use `next_tool_payloads.repo_agent_operation` when available to query
+the worker receipt and interaction status.
 
 ### `repo_cancel_codex_task`
 
 Request cancellation by `repo_id` and `run_id`. The same binding and intent
 as the operator CLI are used. The runner owning the lease interrupts the bound
 Plane operation; `requested` does **not** mean stopped. Check `repo_agent_runs`
-for confirmation. Before submission, the lease holder closes a canceled queue
+for confirmation and `repo_agent_operation` for the dispatch and ACK. Before
+submission, the lease holder closes a canceled queue
 entry locally. `run.cancel` shows delivery separately from the observed outcome.
 Callers cannot choose a process or Plane operation ID.
 
@@ -743,7 +770,7 @@ or model settings. Pi requires a running turn whose prompt has started.
 Stale turns and mismatched bindings are rejected without starting another turn.
 
 The receipt contains the steer operation's own `operationId`, its native
-Control Plane `status`, and `delivery`. For Codex, `accepted` means queued or
+Control Plane `status`, `steerState`, and `delivery`. For Codex, `accepted` means queued or
 starting, and `delivered` requires acknowledgement from Codex. For Pi, the
 Bridge checks `steerState.targetThreadId` and `steerState.targetTurnId` in the native
 receipt because the steer operation's top-level `turnId` is null. The Bridge
@@ -752,8 +779,8 @@ with disposition `queued` or `handled` only counts as `accepted`, never
 `delivered`. In either case, `unconfirmed` means delivery is not established.
 
 Identical messages for the same bound turn use the same Control Plane
-idempotency key. If the receipt is unconfirmed, inspect the steer operation in
-Control Plane before trying again. The Bridge does not poll, automatically
+idempotency key. If the receipt is unconfirmed, check `repo_agent_operation`
+before trying again. The Bridge does not poll, automatically
 resend, switch runners, or fall back to a new turn.
 
 ### `repo_codex_review`
@@ -833,7 +860,7 @@ for the minimal client configuration.
 
 The built package also declares the `gpt-repo-stdio` bin for that entrypoint.
 The stdio adapter registers the reviewed default tier, optionally adding
-[five delegation tools](SETUP.md#local-pi-review-from-spinecodex) with
+[six delegation tools](SETUP.md#local-pi-review-from-spinecodex) with
 `--enable-delegation`, while the
 HTTP adapter registers the full registry; schemas are identical either way
 because both adapters register the same canonical contracts. Configuration is

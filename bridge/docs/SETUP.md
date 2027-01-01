@@ -294,13 +294,13 @@ Even a read-only review needs writes for task artifacts under
 `.chatgpt/codex-runs/`. Stdio uses that existing queue; only the separate
 runner and Control Plane execute work. The flag adds just
 `repo_prepare_codex_task`, `repo_write_codex_task`, `repo_agent_runs`,
-`repo_codex_review` and `repo_cancel_codex_task`
+`repo_agent_operation`, `repo_codex_review` and `repo_cancel_codex_task`
 to the default tools. It grants no permissions.
 
 Ubuntu acceptance, in one SpineCodex session:
 
 1. Stop the HTTP bridge and tunnel. Leave the local runner and Control Plane
-   worker running. Connect over stdio and check the five additional tools.
+   worker running. Connect over stdio and check the six additional tools.
 2. Preview a new review with `repo_prepare_codex_task` and
    `"runner":{"mode":"queued","requested_runner":"pi_rpc"}`. Name the files to
    inspect in the prompt, give a narrow `authorization_scope` and forbid edits.
@@ -684,7 +684,10 @@ Recording the request is the whole local effect:
 - Repeating the command is idempotent: the first request wins, so later requests
   return the same `requested_at` without a second artifact write.
 - `repo_agent_runs` shows delivery in `run.cancel` and Plane interruption
-  timestamps in `run.control_plane.interruptState`. The private stop record is
+  timestamps in `run.control_plane.interruptState`. Use
+  [`repo_agent_operation`](TOOL_SURFACE.md#repo_agent_operation) with
+  `run.operation_id` for Worker claim, dispatch, ACK and effect evidence.
+  The private stop record is
   hidden from generic read, search, tree, status and diff views.
 
 What the lease-holding runner does with a recorded intent:
