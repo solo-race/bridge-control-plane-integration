@@ -9,6 +9,7 @@ assert.deepEqual(process.argv.slice(2), ["app-server"]);
 let initialized = false;
 let questionId = "";
 let answers = 0;
+let lastAnswer: Payload | null = null;
 const errors: Payload[] = [];
 let turnId = "";
 let lateReceipt: (() => void) | undefined;
@@ -117,7 +118,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "clear question":
       emit({ method: "serverRequest/resolved", params: { threadId: "thread", requestId: questionId, ...params } });
       reply(); break;
-    case "answer count": reply({ answers, errors }); break;
+    case "answer count": reply({ answers, errors, lastAnswer }); break;
     case "repeat question":
       emit({ id: params.id ?? questionId, method: "item/commandExecution/requestApproval",
         params: { threadId: params.threadId ?? "thread", turnId: params.turnId ?? turnId } });
@@ -182,13 +183,13 @@ for await (const line of createInterface({ input: process.stdin })) {
         // Adjacent frames can arrive together, before register_turn.
         finish("already done");
         reply({ turn, params });
-      } else if (prompt.startsWith("approve command:") || prompt === "ask" || prompt === "approve" || prompt === "silent approval" || prompt === "approval before start") {
+      } else if (prompt.startsWith("approval:") || prompt === "ask" || prompt === "approve" || prompt === "silent approval" || prompt === "approval before start") {
         questionId = "q-" + id;
-        const question = {
-          id: questionId, method: prompt === "ask" ? "item/tool/requestUserInput" : "item/commandExecution/requestApproval",
-          params: { threadId: "thread", turnId, questions: [{ id: "q", isSecret: true, question: "Code?" }],
-            ...(prompt.startsWith("approve command:") && JSON.parse(prompt.slice("approve command:".length))) },
+        const { method, params: details } = prompt.startsWith("approval:") ? JSON.parse(prompt.slice("approval:".length)) : {
+          method: prompt === "ask" ? "item/tool/requestUserInput" : "item/commandExecution/requestApproval",
+          params: { questions: [{ id: "q", isSecret: true, question: "Code?" }] },
         };
+        const question = { id: questionId, method, params: { threadId: "thread", turnId, ...details } };
         if (prompt === "approval before start") {
           emit(question);
           event("turn/started");
@@ -244,25 +245,24 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply({ thread });
       break;
     }
-    case "custom": emit({ id: "unknown", method: "other", params: {} }); break;
+    case "custom": emit({ id: "unknown", method: "other", params: {} }); reply(); break;
     case "slow": setTimeout(() => reply({ params }), 60); break;
     case "thread/goal/clear": reply(true); break;
     case "model/list": reply([{ id: "fixture" }]); break;
-    case undefined:
+    case undefined: {
       if (error) {
         assert.equal(result, undefined);
         errors.push({ id, ...error });
         break;
       }
-      if (id === "unknown") { assert.deepEqual(result, {}); emit({ id: 2, result: {} }); }
-      else {
-        assert.equal(id, questionId);
-        answers++;
-        if (prompt === "silent approval") break;
-        const answer = result.answers?.q.answers[0];
-        finish(answer === "hidden-value" ? "verified" : result.decision || "no match");
-      }
+      assert.equal(id, questionId);
+      answers++;
+      lastAnswer = result;
+      if (prompt === "silent approval") break;
+      const answer = result.answers?.q.answers[0];
+      finish(answer === "hidden-value" ? "verified" : result.decision || "no match");
       break;
+    }
     default: reply({ method, params });
   }
 }

@@ -670,10 +670,11 @@ separate explicit Bridge operation.
 Create a branch with `repo_git_create_branch` **before** delegation if needed.
 Tasks, continuations and steering must stay in the selected checkout. Neither
 task text nor a commit grant authorizes creating or managing worktrees. A
-Bridge-configured Plane declines explicit Git worktree changes presented for
-Codex command approval. This does not intercept commands run without approval
-(for example under Full Access), commands hidden inside scripts or Pi shell
-execution. A separate runtime restriction is needed for an OS-level ban.
+Codex command, file, or permission approval goes to the live runtime approval
+flow; Bridge does not classify command text or treat missing command details as
+safe. To enforce the restriction, use the [managed Codex sandbox and user
+approvals](SETUP.md#set-permissions-for-a-queued-codex-task). Neither Full
+Access nor Pi execution inherits that protection.
 
 ```json
 {

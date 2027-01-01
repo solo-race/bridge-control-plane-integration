@@ -120,7 +120,8 @@ function interactionTypeFor(method: string, kind: string): PendingInteractionTyp
   ) return "elicitation";
   if (
     kind === "permissions"
-    && (method === "permissions/request" || method === "permissions" || method.endsWith("/permissions"))
+    && (method === "item/permissions/requestApproval" || method === "permissions/request"
+      || method === "permissions" || method.endsWith("/permissions"))
   ) return "permissions";
   return undefined;
 }

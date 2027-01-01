@@ -9,9 +9,7 @@ import { is_allowed_path, matches_project_root, type ServerConfig } from "./conf
 import { app_server_busy, app_server_unavailable, CodexMcpError, pending_interaction_unavailable, send_failed, timeout } from "./errors.js";
 import { execution_json, PROBE_AFTER_MS, PROBE_TIMEOUT_MS } from "./execution_observation.js";
 import { worker_event } from "./logging_utils.js";
-import {
-  COMMAND_APPROVAL_METHOD, default_response_for_method, is_supported_interaction_method, PendingInteractionManager,
-} from "./pending_interactions.js";
+import { is_supported_interaction_method, PendingInteractionManager } from "./pending_interactions.js";
 import { force_stop_runtime, WINDOWS_CMD } from "./runtime_process.js";
 import { TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
 import type { McpStorage } from "./storage.js";
@@ -49,46 +47,6 @@ const STOPPED = "Codex app-server was stopped by MCP server.";
 
 function rpc_refusal(reply: Payload) {
   return !("result" in reply) && Number.isInteger(reply.error?.code) && typeof reply.error?.message === "string";
-}
-
-// Only inspect commands presented for approval, never the user's free-form
-// task or the model's explanation. This is not a shell or OS sandbox.
-function requests_worktree_change(params: Payload) {
-  const actions = Array.isArray(params.commandActions) ? params.commandActions : [];
-  return [params.command, ...actions.map(action => action?.command)].some(worktree_command);
-}
-
-function worktree_command(command: unknown): boolean {
-  if (typeof command !== "string") return false;
-  // Unwrap the shell's command argument, not arbitrary arguments such as
-  // a commit message or a search pattern. Keep quoted arguments together.
-  // Adjacent fragments such as user.name="A B" form one Git option value.
-  const tokens = /(?:"[^"]*"|'[^']*'|[^\s"';&|()])+|[;&|()\n]/g;
-  let words = command.match(tokens) ?? [];
-  if (/(?:^|[\\/])(?:(?:ba|z)?sh|pwsh|powershell|cmd)(?:\.exe)?["']?$/i.test(words[0] ?? "")) {
-    const flag = words.findIndex(word => /^(?:-l?c|-command|\/c)$/i.test(word));
-    if (flag !== -1) {
-      const body = words.slice(flag + 1).join(" ").replace(/^(['"])([\s\S]*)\1$/, "$2");
-      words = body.match(tokens) ?? [];
-    }
-  }
-  let start = true;
-  for (let i = 0; i < words.length; i++) {
-    const word = words[i].replace(/^["']|["']$/g, "");
-    if (/^[;&|()\n]$/.test(words[i])) { start = true; continue; }
-    if (!start || /^(?:env|command|exec|[A-Za-z_]\w*=.*)$/.test(word)) continue;
-    start = false;
-    if (!/(?:^|[\\/])git(?:\.exe)?$/i.test(word)) continue;
-    let j = i + 1;
-    while (words[j]) {
-      const option = words[j].replace(/^["']|["']$/g, "");
-      if (!option.startsWith("-")) break;
-      j += /^(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env)$/.test(option) ? 2 : 1;
-    }
-    if (/^["']?worktree["']?$/i.test(words[j])
-        && /^["']?(?:add|move|remove|lock|unlock|prune|repair)["']?$/i.test(words[j + 1])) return true;
-  }
-  return false;
 }
 
 const RECEIPT_HIGH_WATER = 32;
@@ -447,7 +405,6 @@ export class CodexAppServerClient {
   }
 
   notify(method: string, params: Payload) { return this.send({ jsonrpc: "2.0", method, params }); }
-  respond_success(id: unknown, result: Payload) { return this.send({ jsonrpc: "2.0", id, result }); }
 
   private async send(payload: Payload, evidence = payload, before_write?: TurnOptions["before_write"], on_sent?: () => void): Promise<void> {
     const child = this.process;
@@ -733,11 +690,11 @@ export class CodexAppServerClient {
   }
 
   private async server_request(child: Child, method: string, id: unknown, params: Payload, received_at: string): Promise<void> {
-    if (!is_supported_interaction_method(method)) return this.respond_success(id, {});
-    if (this.config.bridge_project_ids !== null && method === COMMAND_APPROVAL_METHOD && requests_worktree_change(params)) {
-      worker_event("approval_declined", { reason: "bridge_worktree_change", generation: this.process_generation });
-      return this.respond_success(id, default_response_for_method(method, params));
-    }
+    // Codex owns sandbox enforcement. Command and action text are previews,
+    // not executable input we can authorize by parsing. Route every supported
+    // approval through its existing generation- and turn-bound resolver.
+    if (!is_supported_interaction_method(method))
+      return this.send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Unsupported app-server request." } });
     const timeout_seconds = this.config.approval_response_timeout_seconds;
     const process_generation = this.process_generation;
     const interactionId = await this.storage.persist_receipt(() => {

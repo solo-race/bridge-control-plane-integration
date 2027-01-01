@@ -1074,6 +1074,11 @@ function pendingInteractions(args) {
       questions: [{ id: "q-1", question: "Proceed?", isSecret: false, options: ["yes", "no"] }]
     })
   ];
+  if (scenario === "projection-with-permission") {
+    interactions[0] = pendingInteraction("interaction-permission", "item/permissions/requestApproval", "permissions", {
+      threadId, turnId
+    });
+  }
   if (scenario === "projection-two-interactions") {
     interactions.splice(0, interactions.length,
       pendingInteraction("interaction-b", "item/tool/requestUserInput", "user_input", {

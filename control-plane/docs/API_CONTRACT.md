@@ -166,11 +166,14 @@ changing mode, defaults, allowlists or worker version.
   Upgrade client and worker together: both permission modes now require a
   matching permission contract in the worker fingerprint.
 
-In Bridge mode (`CODEX_WORKSPACE_BRIDGE_CONFIG`), the worker declines explicit
-Git worktree changes in Codex command approval requests instead of offering
-an approval to the remote client. This applies to the command and its
-reported command actions, not to arbitrary shell execution. Standalone Plane
-approvals, inherited sandbox settings and local Git configuration are unchanged.
+In Bridge mode (`CODEX_WORKSPACE_BRIDGE_CONFIG`), Codex's sandbox and native
+approval policy govern Git and other execution. An authorized Plane operator
+reviews command, file and permission requests for the recorded turn; they are
+not answerable through Bridge's `repo_write_agent_reply`. To prevent unapproved
+worktree changes, protect the checkout's Git metadata (including the common Git
+directory) with a bounded host sandbox and require explicit authorization for
+expanded access. Full Access and unrestricted inherited policies do not provide
+that boundary.
 
 For example, requesting Full Access without an approval override in inheritance
 mode may produce this `codex_get_operation_status` block:
@@ -337,8 +340,11 @@ ID yields no receipt. The default poll does not collect this history.
   The server request response travels one way: a successful pipe write
   does not generate a second app-server RPC acknowledgement.
 - No instructions, answers, command output or logs are copied into
-  `controls`. This read reconciles expired commands as above and never sends
-  a command. A missing milestone is not evidence that a write did not occur.
+  `controls`. This history reports persisted command evidence; it neither
+  settles nor sends commands. If a command remains queued or running and
+  the Worker is unavailable, use `codex_get_worker_command_status` with its
+  ID for targeted recovery. A missing milestone is not evidence that a write
+  did not occur.
 
 ## External live-test client
 

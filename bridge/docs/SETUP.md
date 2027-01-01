@@ -464,6 +464,22 @@ An excluded setting or an unconfirmed explicit override fails before model input
 The App Server still enforces its local policy. Runtime permissions do not grant
 Bridge any new paths, Git capabilities or operating-system privileges.
 
+For a deployment that must prevent unapproved worktree changes, enforce the
+restriction in Codex, not by matching Git commands in approval prompts. Use a
+working OS sandbox with `workspace-write` or `read-only`, keep the Git
+metadata (including the common Git directory of a linked checkout) protected,
+and limit writable roots to the checkout and required scratch locations. Use
+`on-request` with `approvals_reviewer = "user"`; review the requested action
+and any expanded filesystem access before granting it. Decline requests that
+would manage worktrees or whose effects cannot be determined. Legitimate Git
+operations that need to write protected metadata can use a one-time approval.
+
+Use [Codex administrator requirements](https://developers.openai.com/codex/config-reference)
+to restrict sandbox modes and approval reviewers; make sure other enabled
+tools or MCP servers cannot write those paths outside that boundary. Full
+Access and inherited unrestricted policies do not provide this protection.
+Bridge does not attest the host sandbox or apply Codex permissions to Pi.
+
 ### Queue a new Pi task
 
 Use a Pi-capable Control Plane with Pi project lookup by working directory for both the

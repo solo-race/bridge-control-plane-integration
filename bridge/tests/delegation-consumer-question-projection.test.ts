@@ -389,6 +389,16 @@ describe("DelegationConsumer question projection", () => {
     expect(stopping.next_tool_payloads.repo_write_agent_reply).toBeUndefined();
   });
 
+  test("projects a user question while leaving the concurrent permission request to the Plane operator", async () => {
+    const fixture = await createFixture("projection-with-permission");
+    const runId = "2026-09-05T100002Z-projection-permission";
+    const consumer = await submit(fixture, runId);
+    await expect(consumer.observeAndMapSubmitted({ repoId: "fixture", runId })).resolves.toMatchObject({
+      status: { status: "awaiting_input" }
+    });
+    expect((await readControlPlaneState(fixture.root, runId))?.projection?.interaction_id).toBe("interaction-input");
+  });
+
   test("selects one stable interaction and does not advance from a local reply", async () => {
     const fixture = await createFixture("projection-two-interactions");
     const runId = "2026-09-05T100002Z-projection-two";

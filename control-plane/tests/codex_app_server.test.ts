@@ -6,6 +6,7 @@ import { CodexAppServerClient } from "../src/codex_app_server.js";
 import { command_delivery } from "../src/command_delivery.js";
 import { ServerConfig } from "../src/config.js";
 import { PROBE_AFTER_MS } from "../src/execution_observation.js";
+import { COMMAND_APPROVAL_METHOD, FILE_APPROVAL_METHOD, PERMISSIONS_APPROVAL_METHOD } from "../src/pending_interactions.js";
 import { McpStorage } from "../src/storage.js";
 import { fixture_executable, remove_fixture } from "./service_fixture.js";
 import { fixture_directory } from "./temp_fixture.js";
@@ -28,9 +29,9 @@ afterEach(async () => {
   await remove_fixture(root);
 });
 
-function start_turn(prompt: string) {
+function start_turn(prompt: string, approval_policy = overrides.approval_policy) {
   return client.turn_start({
-    ...overrides, thread_id: "thread", chat_id: "chat", cwd: root, effort: "high", summary: "auto",
+    ...overrides, approval_policy, thread_id: "thread", chat_id: "chat", cwd: root, effort: "high", summary: "auto",
     input_items: [{ type: "text", text: prompt }],
   });
 }
@@ -775,10 +776,19 @@ it("sends one generic registration error but never retries an uncertain wire res
     answers: 0, errors: [{ id: 0, code: -32603, message: "MCP failed to handle app-server request." }],
   }));
   // The original response may have reached the runtime even on a write error.
-  vi.spyOn(client, "respond_success").mockRejectedValueOnce(new Error("uncertain write"));
-  await expect(client.request("custom", {}, 0.1)).rejects.toMatchObject({ code: "CODEX_TIMEOUT" });
-  expect(client.respond_success).toHaveBeenCalledOnce();
-  expect(await client.request("answer count", {}, 2)).toMatchObject({ answers: 0, errors: [{ id: 0 }] });
+  const stdin: { write(line: string, callback: (error?: Error | null) => void): boolean } = client.process!.stdin;
+  const write = stdin.write.bind(stdin);
+  const writes = vi.spyOn(stdin, "write").mockImplementation((chunk, callback) => {
+    if (JSON.parse(chunk).id === "unknown")
+      return write(chunk, error => callback(error ?? new Error("uncertain write")));
+    return write(chunk, callback);
+  });
+  await client.request("custom", {}, 1);
+  await vi.waitFor(() => expect(client.last_error).toContain("uncertain write"));
+  expect(writes.mock.calls.filter(([chunk]) => JSON.parse(chunk).id === "unknown")).toHaveLength(1);
+  expect(await client.request("answer count", {}, 2)).toMatchObject({
+    answers: 0, errors: [{ id: 0 }, { id: "unknown", code: -32601, message: "Unsupported app-server request." }],
+  });
 });
 
 it("does not silently merge a string RPC id into a pending numeric id", async () => {
@@ -836,41 +846,23 @@ it("does not bind an old receipt from another request on the same connection", a
 });
 
 it.each([
-  [{ command: "git worktree add -b feature ../new" }, "decline"],
-  [{ command: "git status && git -c advice.detachedHead=false worktree add ../new" }, "decline"],
-  [{ command: 'git -c user.name="A B" worktree add ../new' }, "decline"],
-  [{ command: `/bin/sh -lc 'git -c user.name="A B" worktree add ../new'` }, "decline"],
-  [{ command: 'git "-C" "my repo" worktree add ../other' }, "decline"],
-  [{ command: 'pwsh -NoProfile -Command "git worktree prune"' }, "decline"],
-  [{ command: "cmd.exe /d /c git.exe worktree add feature" }, "decline"],
-  [{ command: '/bin/sh -lc \'git -C "repo path" worktree add ../other\'' }, "decline"],
-  [{ command: '& "C:\\Program Files\\Git\\bin\\git.exe" worktree remove other', availableDecisions: ["accept", "cancel"] }, "cancel"],
-  [{ commandActions: [{ type: "unknown", command: "git worktree move old new" }] }, "decline"],
-] as const)("declines Bridge worktree changes before presenting an approval: %j", async (params, decision) => {
+  { method: COMMAND_APPROVAL_METHOD, params: { command: "git worktree list --porcelain" }, answer: { decision: "accept" } },
+  { method: COMMAND_APPROVAL_METHOD, params: { command: "git commit -m 'Document git worktree add'" }, answer: { decision: "accept" } },
+  { method: COMMAND_APPROVAL_METHOD, params: { command: "git worktree add ../other" }, answer: { decision: "decline" } },
+  { method: COMMAND_APPROVAL_METHOD, params: { commandActions: [{ type: "unknown" }] }, answer: { decision: "decline" } },
+  { method: FILE_APPROVAL_METHOD, params: { reason: "Write protected files?" }, answer: { decision: "decline" } },
+  { method: PERMISSIONS_APPROVAL_METHOD, params: { reason: "Request filesystem access" }, answer: { permissions: {}, scope: "turn" } },
+])("routes $method ($params) through the native approval flow for a Bridge turn", async ({ method, params, answer }) => {
   config.bridge_project_ids = { demo: "project" };
   config.approval_response_timeout_seconds = 30;
-  const { turn } = await start_turn("approve command:" + JSON.stringify(params));
-  await vi.waitFor(() => expect(storage.get_tracked_turn(turn.id)?.final_message).toBe(decision), { timeout: 3000 });
-  expect(client.interactions.list_interactions()).toEqual([]);
-  expect(await client.request("answer count", {}, 2)).toMatchObject({ answers: 1, errors: [] });
-});
-
-it.each([
-  [true, "git switch -c feature/worktree"],
-  [true, "git commit -m 'Test git worktree support'"],
-  [true, "git commit -m 'Document git worktree add'"],
-  [true, 'git -c user.name="A B" commit -m "Document git worktree add"'],
-  [true, "rg 'git worktree add' docs"],
-  [true, "git -C . worktree list --porcelain"],
-  [true, `/bin/sh -lc 'git commit -m "Document git worktree add"'`],
-  [true, "git add -- src/worktree.ts"],
-  [false, "git worktree add ../other"],
-] as const)("leaves unrelated approvals pending (Bridge=%s, %s)", async (bridge, command) => {
-  if (bridge) config.bridge_project_ids = { demo: "project" };
-  config.approval_response_timeout_seconds = 30;
-  await start_turn("approve command:" + JSON.stringify({ command }));
+  const { turn } = await start_turn("approval:" + JSON.stringify({ method, params }), "on-request");
   await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
-  expect(await client.request("answer count", {}, 2)).toMatchObject({ answers: 0 });
+  const [interaction] = client.interactions.list_interactions();
+  expect(interaction).toMatchObject({ method, turnId: turn.id, status: "pending" });
+  expect(await client.request("answer count", {}, 2)).toMatchObject({ answers: 0, errors: [] });
+  expect(await client.interactions.answer(interaction.interactionId, answer,
+    { current_process_generation: client.process_generation })).toMatchObject({ answered: true });
+  expect(await client.request("answer count", {}, 2)).toMatchObject({ answers: 1, errors: [], lastAnswer: answer });
 });
 
 it("auto-declines an unanswered approval without blocking unrelated requests", async () => {
