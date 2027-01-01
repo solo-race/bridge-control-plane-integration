@@ -62,10 +62,10 @@ export class WorkerService {
     return commands;
   }
 
-  worker_admission(runner: string) {
+  worker_admission(runner: string, candidates = scheduling_workers(this.ctx.storage)) {
     if (runner !== "codex_app_server" && runner !== "pi_rpc") throw invalid_argument("Unsupported task runner.");
     const reason = runner === "pi_rpc" && !this.ctx.pi_runner ? "runner_unavailable"
-      : admission_reason(scheduling_workers(this.ctx.storage), this.ctx.config_fingerprint, runner);
+      : admission_reason(candidates, this.ctx.config_fingerprint, runner);
     return { ready: reason === "compatible_worker_available", reason };
   }
 
@@ -73,9 +73,15 @@ export class WorkerService {
     const limit = bounded_int(args.limit ?? 20, 1, 100);
     const workers = this.ctx.storage.list_workers({ limit }).map(worker_row_to_tool);
     const recentCommands = args.include_recent_commands ? this.recent_commands(limit) : [];
-    const admission = this.worker_admission(args.runner === undefined ? "codex_app_server" : args.runner);
+    // The public page can be full of unrelated or stopped workers. Use
+    // admission's complete snapshot for this configuration's live identities.
+    const candidates = scheduling_workers(this.ctx.storage);
+    const admission = this.worker_admission(args.runner === undefined ? "codex_app_server" : args.runner, candidates);
+    const liveWorkerBuilds = candidates
+      .filter(row => row.effectiveStatus === "running" && row.configFingerprint === this.ctx.config_fingerprint)
+      .map(row => row.build);
     return {
-      ok: true, serverBuild: BUILD, executionMode: this.ctx.config.execution_mode, workerOwner: this.ctx.worker_owner,
+      ok: true, serverBuild: BUILD, liveWorkerBuilds, executionMode: this.ctx.config.execution_mode, workerOwner: this.ctx.worker_owner,
       configFingerprint: this.ctx.config_fingerprint, startupRecovery: this.ctx.startup_recovery, workers, recentCommands, admission,
       nextRecommendedAction: admission.ready ? "none" : "inspect_worker_health", recommendedPollAfterSeconds: 10, pollRecommended: !admission.ready,
     };

@@ -1,3 +1,4 @@
+import { BUILD } from "../src/build.js";
 import { expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import { hostname } from "node:os";
@@ -100,7 +101,10 @@ it("checks the requested runner across the full worker set, not just the returne
   const status = (runner: string) => service.call("codex_get_worker_status", { runner, limit: 1 });
   addWorker(storage, service.config_fingerprint, 3);
   addWorker(storage, "unrelated");
+  storage.run("UPDATE codex_workers SET runners_json = ? WHERE worker_id = ?",
+    [JSON.stringify({ codex_app_server: true, build: BUILD }), service.config_fingerprint]);
   expect(await status("codex_app_server")).toMatchObject({
+    liveWorkerBuilds: [BUILD],
     workers: [{ workerId: "unrelated" }], admission: { ready: true, reason: "compatible_worker_available" },
   });
   expect((await status("pi_rpc")).admission).toEqual({ ready: false, reason: "runner_unavailable" });

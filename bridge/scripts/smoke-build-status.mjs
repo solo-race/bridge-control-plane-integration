@@ -5,6 +5,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/pr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
+import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, URL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -18,15 +19,15 @@ const plane = join(home, "control-plane/dist/server.js");
 const env = {
   HOME: home, USERPROFILE: home, TMPDIR: home, TEMP: home, TMP: home,
   PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT,
-  CODEX_WORKSPACE_BRIDGE_CONFIG: config, GPT_REPO_CONFIG: config,
+  GPT_REPO_CONFIG: config,
   CODEX_MCP_STATE_DB: join(home, "operations.sqlite3"),
   CODEX_CONTROL_PLANE_MCP_LOG: join(home, "plane.log"), PORT: "0"
 };
 const children = [];
-function start(file, ...args) {
-  const child = spawn(process.execPath, [file, ...args], { env, cwd: home, stdio: ["ignore", "ignore", "pipe"] });
-  child.stderr.on("data", chunk => {
-    const port = chunk.toString().match(/listening on http:\/\/127\.0\.0\.1:(\d+)/)?.[1];
+function start(file, environment, ...args) {
+  const child = spawn(process.execPath, [file, ...args], { env: environment, cwd: home, stdio: ["ignore", "ignore", "pipe"] });
+  createInterface({ input: child.stderr }).on("line", line => {
+    const port = line.match(/listening on http:\/\/127\.0\.0\.1:(\d+)/)?.[1];
     if (port) env.PORT = port;
   });
   children.push(child);
@@ -56,12 +57,13 @@ try {
     repos: [{ repo_id: "test", display_name: "test", root, allow_non_git: true, writes: { enabled: true, allowed_globs: ["**"] } }],
     delegation_runner: { enabled: true, repos: ["test"], scan_interval_ms: 1000, control_plane: { executable: plane } }
   }));
-  start(join(home, "bridge/dist/server.js"));
-  start(join(home, "bridge/dist/runner/main.js"), "--config", config);
-  start(join(home, "control-plane/dist/worker.js"));
+  start(join(home, "bridge/dist/server.js"), env);
+  start(join(home, "bridge/dist/runner/main.js"), env, "--config", config);
+  start(join(home, "control-plane/dist/worker.js"), { ...env, GPT_REPO_CONFIG: undefined, CODEX_WORKSPACE_BRIDGE_CONFIG: config });
   const roles = ["bridge", "runner", "worker"];
   let status;
-  for (let n = 0; n < 20; ++n) {
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
     await delay(250);
     for (const child of children) assert.equal(child.exitCode, null, "fixture process exited");
     if (env.PORT === "0") continue;

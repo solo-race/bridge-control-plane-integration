@@ -233,7 +233,9 @@ Neither cancels ongoing tasks. Restart long-lived processes after changes.
 
 `gpt-repo plane status` compares installed artifacts to the HTTP Bridge's
 health response, Runner supervisor and matching worker heartbeats. Run with
-the same config, PORT and service environment. Linux `plane status` also
+the same config, `PORT`, `GPT_REPO_HOST` and `GPT_REPO_ALLOW_EXTERNAL_BIND`
+as the service. The CLI does not source service environment files. Check
+`bridge.error` and `worker.error` for probe or protocol failures. Linux `plane status` also
 shows systemd status. For remote checks request `include_builds: true` on
 `repo_agent_runs` for an authorized repo. This queries the configured private
 Plane MCP server, not a model. A newly started MCP server is not the worker.
@@ -241,7 +243,8 @@ Plane MCP server, not a model. A newly started MCP server is not the worker.
 Compare each component's `running` and `installed`: `current`, `restart_required`,
 `mixed` or `unknown`. Missing evidence (e.g. old heartbeats or stdio-only
 Bridge from the HTTP probe) is not a successful match. Top-level `mixed`
-can be null when builds cannot be compared. Version queries alone describe
+compares revisions (SHA, dirty flag and version) across roles, not build times,
+and can be null when builds cannot be compared. Version queries alone describe
 the installed binaries and require no config, Git, worker or database.
 
 ### Private control-plane administration
