@@ -1,6 +1,6 @@
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { build_fixture } from "./build_fixture.js";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -18,15 +18,7 @@ const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) 
 let repo: string, home: string, state: string, remote: string;
 let env: NodeJS.ProcessEnv;
 
-beforeAll(() => {
-  // Exercise the real compiled entrypoint without requiring a previous build,
-  // or letting this test import stale files left behind in dist.
-  const tsc = createRequire(import.meta.url).resolve("typescript/bin/tsc");
-  execFileSync(process.execPath, [tsc, "-p", "tsconfig.build.json", "--noCheck", "--outDir", build], {
-    cwd: join(import.meta.dirname, ".."), timeout: 30_000,
-  });
-  writeFileSync(join(build, "package.json"), '{"type":"module"}');
-}, 35_000);
+beforeAll(() => build_fixture(build), 35_000);
 
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 

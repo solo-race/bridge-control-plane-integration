@@ -5,6 +5,7 @@ import {
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, normalize, parse, relative, sep, win32 } from "node:path";
 import { isObject, sha256, type Payload } from "./common.js";
+import { read_bridge_document } from "./bridge_document.js";
 import type { LocalWorktree } from "./local_workspace.js";
 
 // Durable worker identities use the spelling produced by pathlib.Path, not
@@ -52,7 +53,7 @@ const DEFAULT_REAL_CODEX = join(DEFAULT_LOCAL_CODEX_BIN, "codex.exe");
 const DEFAULT_SANDBOX_CODEX = join(DEFAULT_CODEX_HOME, ".sandbox-bin", "codex.exe");
 
 type ServerOptions = Partial<Omit<ServerConfig,
-  "bind_projects" | "bound_projects" | "bound_project_root" | "local_worktree" | "bridge_project_ids">>;
+  "bind_projects" | "bound_projects" | "bound_project_root" | "local_worktree" | "bridge_project_ids" | "bridge_executable">>;
 
 export class ServerConfig {
   codex_home = DEFAULT_CODEX_HOME;
@@ -106,6 +107,7 @@ export class ServerConfig {
   private bound_root_ids = new Map<string, string>();
   local_worktree: LocalWorktree | null = null;
   bridge_project_ids: Record<string, string> | null = null;
+  bridge_executable?: string;
 
   constructor(options: ServerOptions = {}) {
     Object.assign(this, options);
@@ -252,13 +254,15 @@ export class ServerConfig {
     for (const location of [this.codex_home, this.sessions_dir, this.archived_sessions_dir, this.codex_state_db, this.codex_logs_db]) {
       if (!is_absolute_path(location)) throw new Error("Bridge requires absolute Codex home and state paths.");
     }
-    const { projects, ids } = bridge_grants(JSON.parse(readFileSync(path, "utf8")), path);
+    const document = read_bridge_document(path);
+    const { projects, ids } = bridge_grants(document, path);
+    this.bridge_executable = document.delegation_runner.control_plane?.executable;
     this.bind_projects(projects);
     this.bridge_project_ids = ids;
 
     // The worker and its stdio clients may start in different directories.
     if (state === undefined) {
-      const id = sha256(normcase(realpathSync.native(path)));
+      const id = document.delegation_runner.state_id ?? sha256(normcase(realpathSync.native(path)));
       const dir = join(homedir(), ".local", "state", "codex-workspace", "bridge", id);
       mkdirSync(dir, { mode: 0o700, recursive: true });
       this.state_db_path = join(dir, "operations.sqlite3");
@@ -269,31 +273,18 @@ export class ServerConfig {
   }
 }
 
-// Bridge owns the full schema. Only runner membership and write-enabled roots
-// confer authority; neither the ambient registry nor an unrelated repo does.
-function bridge_grants(document: unknown, path: string) {
-  if (!isObject(document) || !Array.isArray(document.repos)) throw new Error("Bridge config requires a repos array.");
-  const runner = document.delegation_runner;
-  if (!isObject(runner) || runner.enabled !== true) throw new Error("Enable delegation_runner in the Bridge config first.");
-  if (runner.provider !== undefined && !["codex_app_server", "pi_rpc"].includes(runner.provider)) {
-    throw new Error("Unsupported Bridge runner provider.");
-  }
-  const members = runner.repos;
-  if (!Array.isArray(members) || !members.length
-    || !members.every(id => typeof id === "string" && id && Array.from(id).length <= 200)
-    || new Set(members).size !== members.length) {
-    throw new Error("Bridge runner requires a nonempty list of unique repository IDs.");
-  }
-
-  const repos = new Map<string, Payload>();
+// Bridge validates capabilities and membership. Plane still binds and verifies
+// the actual directories used for worker execution.
+function bridge_grants(document: ReturnType<typeof read_bridge_document>, path: string) {
+  const members = document.delegation_runner.repos;
+  const repos = new Map<string, typeof document.repos[number]>();
   const roots = new Set<string>();
   // Bridge replaces the selected directory entry during updates, so check
   // both the config target and its containing directory, including symlinks.
   const locations = [path, realpathSync.native(path), realpathSync.native(dirname(path))];
   for (const repo of document.repos) {
-    if (!isObject(repo) || typeof repo.root !== "string") throw new Error("Each Bridge repository requires an absolute root.");
     const id = repo.repo_id;
-    if (typeof id !== "string" || !id || id !== id.trim() || /[\0\r\n]/.test(id) || repos.has(id)) {
+    if (id !== id.trim() || /[\0\r\n]/.test(id) || repos.has(id)) {
       throw new Error("Bridge repository IDs must be nonempty and unique.");
     }
     if (!is_absolute_path(repo.root) || !is_directory(repo.root)) throw new Error("Bridge roots must be absolute directories.");
@@ -311,16 +302,8 @@ function bridge_grants(document: unknown, path: string) {
   // UTF-8 byte order matches the original code-point sort, including non-BMP
   // IDs. The ordered roots are part of the persisted worker fingerprint.
   for (const id of members.toSorted((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))) {
-    const repo = repos.get(id);
-    if (!repo || !isObject(repo.writes) || repo.writes.enabled !== true) {
-      throw new Error("Every Bridge runner repository must be registered with writes enabled.");
-    }
-    const value = Object.hasOwn(repo, "pi_project_id") ? repo.pi_project_id : id;
-    if (typeof value !== "string" || /[\0\r\n]/.test(value)) throw new Error("Invalid Bridge project ID.");
-    const project = value.trim();
-    if (!project || Array.from(project).length > 1024 || projects.has(project)) {
-      throw new Error("Bridge runner project IDs must be nonempty and unique.");
-    }
+    const repo = repos.get(id)!; // read_bridge_document requires every member to be registered.
+    const project = repo.pi_project_id ?? id;
     ids[id] = project;
     projects.set(project, repo.root);
   }

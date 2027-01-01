@@ -16,7 +16,7 @@
         "src/scripts/{external_mcp_client,external_mcp_client_daemon,mcp_live_smoke,public_hygiene_check}.ts!",
         "tests/**/*.test.{ts,mjs}"
       ],
-      "project": ["src/**/*.ts!", "tests/**/*.ts"]
+      "project": ["src/**/*.ts!", "src/bridge_document.js!", "!src/bridge_document.d.ts", "tests/**/*.ts"]
     }
   }
 }

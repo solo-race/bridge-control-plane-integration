@@ -168,7 +168,8 @@ export async function validateConfigDocument(document: unknown, configPath: stri
     // Legacy migration enables validation only when the original key was absent.
     const rawRepo = rawRepos[index];
     const rawOperations = isRecord(rawRepo) ? rawRepo.operations : undefined;
-    if (isRecord(rawOperations) && !rawOperations.validation_enabled) {
+    if (isRecord(rawOperations) && !rawOperations.validation_enabled
+      && (repo.mode !== "ship" || Object.hasOwn(rawOperations, "validation_enabled"))) {
       const explicitlyDisabled = Object.hasOwn(rawOperations, "validation_enabled");
       warnings.push({
         code: "VALIDATION_NOT_ENABLED",

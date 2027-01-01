@@ -15,7 +15,7 @@
     "codex-control-plane-mcp-local": "dist/local_cli.js"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && node ../scripts/build-info.mjs",
+    "build": "tsc -p tsconfig.build.json && esbuild src/bridge_document.js --bundle --platform=node --format=esm --outfile=dist/bridge_document.js && node ../scripts/build-info.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src tests",
     "test": "vitest run",
@@ -27,6 +27,7 @@
   "devDependencies": {
     "@eslint/js": "^9.39.1",
     "@types/node": "^24.10.1",
+    "esbuild": "0.27.2",
     "eslint": "^9.39.1",
     "smol-toml": "^1.9.1",
     "typescript": "^5.9.3",

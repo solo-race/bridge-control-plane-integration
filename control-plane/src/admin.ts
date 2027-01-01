@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { print_version } from "./build.js";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { isObject, type Payload } from "./common.js";
@@ -33,9 +32,8 @@ function standalone_server({ state_db, projects_root, allowed_root }: {
 
 function bridge_server(path: string, config: ServerConfig): ServerEntry {
   // Keep the binding live: do not copy Bridge grants into a second allowlist.
-  const { delegation_runner } = JSON.parse(readFileSync(path, "utf8"));
   const bin = process.env.CODEX_WORKSPACE_PLANE_BIN;
-  const executable = delegation_runner.control_plane?.executable
+  const executable = config.bridge_executable
     ?? (bin ? join(bin, SERVER_NAME + (process.platform === "win32" ? ".exe" : "")) : installedServer);
   if (typeof executable !== "string" || !is_absolute_path(executable) || !is_absolute_path(config.codex_home)) {
     throw new Error("Bridge requires an absolute MCP executable and Codex home.");

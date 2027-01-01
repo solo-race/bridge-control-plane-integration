@@ -59,20 +59,42 @@ export const OperationsPolicyConfigSchema = z.preprocess(
   OperationsPolicyConfigObjectSchema
 );
 
-export const PiProjectIdSchema = z.string().trim().min(1).max(1_024).refine(
+export const PiProjectIdSchema = z.string().refine(
   (value) => !hasControlCharacters(value),
   "pi_project_id must not contain NUL, CR, or LF"
-);
+).trim().min(1).max(1_024);
 
-const RepoConfigSchema = z.object({
+const RepoFields = z.object({
+  mode: z.enum(["read", "write", "ship"]).optional(),
   repo_id: z.string().min(1),
-  display_name: z.string().min(1),
+  display_name: z.string().min(1).optional(),
   root: z.string().min(1),
   pi_project_id: PiProjectIdSchema.optional(),
   allow_non_git: z.boolean().optional(),
   writes: WritePolicyConfigSchema.default(DEFAULT_WRITE_POLICY),
   operations: OperationsPolicyConfigSchema.default(DEFAULT_OPERATIONS_POLICY)
 }).strict();
+
+// Presets affect repository capabilities only. Delegation is an independent,
+// explicit membership in delegation_runner.repos, including after revocation.
+const RepoConfigSchema = z.preprocess((repo: z.input<typeof RepoFields>) => {
+  if (!isRecord(repo) || (repo.mode !== "ship" && repo.mode !== "write")) return repo;
+  const { writes, operations } = repo;
+  return {
+    ...repo,
+    writes: writes === undefined || isRecord(writes)
+      ? { enabled: true, allowed_globs: ["**"], ...writes }
+      : writes,
+    operations: repo.mode === "ship" && (operations === undefined || isRecord(operations))
+      ? {
+          enabled: true, git_branch_enabled: true, git_stage_enabled: true,
+          git_commit_enabled: true, cleanup_enabled: true, validation_enabled: true,
+          validation_test_path_globs: SHIP_VALIDATION_TEST_PATH_GLOBS,
+          ...operations
+        }
+      : operations
+  };
+}, RepoFields).transform(repo => ({ ...repo, display_name: repo.display_name ?? repo.repo_id }));
 
 export const LimitsConfigSchema = z.object({
   max_files: PositiveIntSchema.optional(),
@@ -104,6 +126,7 @@ const DelegationRunnerControlPlaneConfigSchema = z.object({
 }).strict();
 
 export const DelegationRunnerConfigSchema = z.object({
+  state_id: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   enabled: z.boolean().default(false),
   provider: ControlPlaneRunnerSchema.default("codex_app_server"),
   repos: z.array(DelegationRunnerRepoIdSchema).default([]),
@@ -125,6 +148,7 @@ export const RepoReaderConfigSchema = z.object({
 type WritePolicyConfigDocument = z.input<typeof WritePolicyConfigSchema>;
 type OperationsPolicyConfigDocument = z.input<typeof OperationsPolicyConfigObjectSchema>;
 export type RepoConfig = {
+  mode?: "read" | "write" | "ship";
   repo_id: string;
   display_name: string;
   root: string;
@@ -141,7 +165,9 @@ export type RepoReaderConfig = {
 };
 export type DelegationRunnerConfigDocument = z.input<typeof DelegationRunnerConfigSchema>;
 export type DelegationRunnerConfig = z.output<typeof DelegationRunnerConfigSchema>;
-export type RepoReaderConfigDocument = z.input<typeof RepoReaderConfigSchema>;
+export type RepoReaderConfigDocument = Omit<z.input<typeof RepoReaderConfigSchema>, "repos"> & {
+  repos?: z.input<typeof RepoFields>[];
+};
 /** Parsed project configuration with every schema default applied. */
 export type ValidatedRepoReaderConfig = z.output<typeof RepoReaderConfigSchema>;
 

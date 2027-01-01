@@ -41,7 +41,7 @@ describe("local tool protocol", () => {
       {},
       "file:///C:/package/dist/cli/local-tool.js",
       "C:/caller"
-    )).toBe(fileURLToPath(new URL("../../config.local.json", "file:///C:/package/dist/cli/local-tool.js")));
+    )).toBe(fileURLToPath(new URL("../../config.local.toml", "file:///C:/package/dist/cli/local-tool.js")));
   });
 
   test("shared bootstrap preserves registry state and optional code intelligence", async () => {

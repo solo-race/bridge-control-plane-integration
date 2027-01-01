@@ -6,8 +6,7 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import { createInterface } from "node:readline/promises";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_OPERATIONS_POLICY, SHIP_VALIDATION_TEST_PATH_GLOBS } from "../policies/operations-defaults.js";
-import { DEFAULT_WRITE_POLICY } from "../policies/write-defaults.js";
+import { withConfigLock } from "../config/lock.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { DelegationRunnerRepoIdSchema, RepoReaderConfigSchema, type RepoReaderConfigDocument } from "../config/schema.js";
 import {
@@ -60,6 +59,7 @@ const usage = [
   "",
   "Remote repository access (operator only):",
   "  gpt-repo mcp add <path> [--mode read|write|ship] [--id <repo_id>] [--name <display_name>] [--allow-non-git]",
+  "  gpt-repo mcp mode <repo_id> read|write|ship [--reset-overrides]",
   "  gpt-repo mcp remove <repo_id>",
   "  gpt-repo mcp list|check|doctor",
   "  gpt-repo mcp http",
@@ -67,7 +67,7 @@ const usage = [
   "  gpt-repo tools catalog",
   "  gpt-repo tools invoke <tool-name>   (reads a JSON object from stdin)",
   "",
-  "Remote execution (separate opt-in):",
+  "Remote execution (ship grants membership; global enable is separate):",
   ...runnerUsage,
   "  gpt-repo runner start [--control-plane <absolute-path>]",
   "  gpt-repo runner run --repo <repo_id> --run <run_id> [--call-timeout-ms <ms>]",
@@ -78,7 +78,7 @@ const usage = [
   "  gpt-repo plane admin init|doctor|print-config [--config <path>]   (requires an enabled runner)",
   "  gpt-repo plane hooks install|uninstall|status|doctor [options]   (--config selects the hooks file)",
   "",
-  "Remote config: --config <path>, GPT_REPO_CONFIG, REPO_READER_CONFIG, then the installed Bridge config.local.json.",
+  "Remote config: --config <path>, GPT_REPO_CONFIG, REPO_READER_CONFIG, then the installed Bridge config.local.toml.",
   "Use runner add --enable to enable ALL listed repositories. Restart services after config changes.",
   "Set CODEX_WORKSPACE_PLANE_BIN to an absolute bin directory for a separately installed control plane.",
   "",
@@ -106,7 +106,7 @@ export async function runConnectGptCli(argv: string[], io: CliIo = defaultIo()):
       cliConfigPath: configOverride,
       env: io.env,
       cwd: io.cwd,
-      defaultPath: join(io.installationRoot ?? io.cwd, "config.local.json")
+      defaultPath: join(io.installationRoot ?? io.cwd, "config.local.toml")
     });
     if (args[0] === "plane" && args[1] === "status") {
       if (args.length !== 2) throw new CliError("Usage: gpt-repo plane status [--config <path>]");
@@ -139,7 +139,11 @@ export async function runConnectGptCli(argv: string[], io: CliIo = defaultIo()):
     }
 
     if (command.name === "remove") {
-      return await handleRemove(command.args, configPath, io);
+      return await withConfigLock(configPath, () => handleRemove(command.args, configPath, io));
+    }
+
+    if (command.name === "mode") {
+      return await withConfigLock(configPath, () => handleMode(command.args, configPath, io));
     }
 
     if (command.name === "check") {
@@ -148,7 +152,8 @@ export async function runConnectGptCli(argv: string[], io: CliIo = defaultIo()):
     }
 
     if (command.name === "runner") {
-      return await handleRunner(command.args, configPath, io);
+      const run = () => handleRunner(command.args, configPath, io);
+      return command.args[0] === "list" ? await run() : await withConfigLock(configPath, run);
     }
 
     throw new CliError(`Unknown command "${command.name ?? ""}".\n${usage}`);
@@ -201,34 +206,84 @@ async function handleAdd(args: string[], configPath: string, io: CliIo): Promise
   }
   const displayName = options.displayNameOverride ?? inferredName;
 
-  const config = await readExposureConfig(configPath);
-  if (config.repos.some((repo) => repo.repo_id === inferredId)) {
-    throw new CliError(`Duplicate repo_id: "${inferredId}".`);
-  }
-  if (config.delegation_runner?.repos?.includes(inferredId)) {
-    throw new CliError(`Remove stale Runner membership with \`gpt-repo runner remove ${inferredId}\` before adding this repository.`);
-  }
+  const issue = await configExposureIssue(configPath, [candidateRoot]);
+  if (issue) throw new CliError(issue.message);
+  await withConfigLock(configPath, async () => {
+    const config = await readExposureConfig(configPath);
+    if (config.repos.some((repo) => repo.repo_id === inferredId)) {
+      throw new CliError(`Duplicate repo_id: "${inferredId}".`);
+    }
+    if (config.delegation_runner?.repos?.includes(inferredId)) {
+      throw new CliError(`Remove stale Runner membership with \`gpt-repo runner remove ${inferredId}\` before adding this repository.`);
+    }
 
-  const existingRoots = await Promise.all(config.repos.map(repo => canonicalizeForCompare(repo.root)));
-  if (existingRoots.includes(candidateRoot)) {
-    throw new CliError(`Duplicate root: "${candidateRoot}".`);
-  }
-  const exposure = await configExposureIssue(configPath, [...existingRoots, candidateRoot]);
-  if (exposure) throw new CliError(exposure.message);
+    const existingRoots = await Promise.all(config.repos.map(repo => canonicalizeForCompare(repo.root)));
+    if (existingRoots.includes(candidateRoot)) {
+      throw new CliError(`Duplicate root: "${candidateRoot}".`);
+    }
+    const exposure = await configExposureIssue(configPath, [...existingRoots, candidateRoot]);
+    if (exposure) throw new CliError(exposure.message);
 
-  config.repos.push({
-    repo_id: inferredId,
-    display_name: displayName,
-    root: candidateRoot,
-    ...createModeConfig(mode),
-    ...(options.allowNonGit ? { allow_non_git: true } : {})
+    config.repos.push({
+      repo_id: inferredId,
+      display_name: displayName,
+      root: candidateRoot,
+      mode,
+      ...(options.allowNonGit ? { allow_non_git: true } : {})
+    });
+    if (mode === "ship") grantShip(config, inferredId);
+    await writeConfigAtomic(configPath, config);
   });
-  await writeConfigAtomic(configPath, config);
 
   io.stdout(`Added repo_id=${inferredId}`);
   io.stdout(`display_name=${displayName}`);
   io.stdout(`mode=${mode}`);
   io.stdout(`root=${candidateRoot}`);
+  if (mode === "ship") io.stdout("Runner membership granted. Global enablement unchanged.");
+}
+
+function grantShip(config: RepoReaderConfigDocument, id: string) {
+  const runner = config.delegation_runner ??= {};
+  const ids = runner.repos ??= [];
+  if (!ids.includes(id)) ids.push(id);
+  const parsed = RepoReaderConfigSchema.parse(config);
+  const issue = runnerProjectIdIssue(parsed, ids) ?? runnerRepoIssue(parsed, id);
+  if (issue) throw new CliError(issue.message);
+}
+
+function revoke(config: RepoReaderConfigDocument, id: string) {
+  const runner = config.delegation_runner;
+  if (!runner?.repos?.includes(id)) return;
+  runner.repos = runner.repos.filter(member => member !== id);
+  if (runner.enabled && !runner.repos.length) runner.enabled = false;
+}
+
+async function handleMode(args: string[], configPath: string, io: CliIo) {
+  const [id, value, reset] = args;
+  if (args.length !== 2 && !(args.length === 3 && reset === "--reset-overrides")) {
+    throw new CliError("Usage: gpt-repo mcp mode <repo_id> read|write|ship [--reset-overrides]");
+  }
+  const mode = parsePermissionMode(value);
+  const config = await readExposureConfig(configPath);
+  const repo = config.repos.find(item => item.repo_id === id);
+  if (!repo) throw new CliError(`Unknown repo_id: ${id}`);
+  if ((repo.writes || repo.operations) && !reset) {
+    throw new CliError("Custom policy present. Review it and use --reset-overrides to replace it with this preset.");
+  }
+  if (repo.mode === mode && !reset) {
+    io.stdout("Mode unchanged. Use runner add/remove to change delegation.");
+    return 0;
+  }
+  delete repo.writes;
+  delete repo.operations;
+  repo.mode = mode;
+  if (mode === "ship") grantShip(config, id);
+  else revoke(config, id);
+  const result = await validateConfigDocument(config, configPath);
+  if (result.issues.length) throw new CliError(result.issues[0].message);
+  await writeConfigAtomic(configPath, config);
+  io.stdout(`Updated repo_id=${id} mode=${mode}. Restart services to apply.`);
+  return 0;
 }
 
 async function handleRemove(args: string[], configPath: string, io: CliIo): Promise<number> {
@@ -264,11 +319,7 @@ async function handleRemove(args: string[], configPath: string, io: CliIo): Prom
   }
 
   const [removed] = config.repos.splice(index, 1);
-  const runner = config.delegation_runner;
-  if (runner?.repos?.includes(removed.repo_id)) {
-    runner.repos = runner.repos.filter((id) => id !== removed.repo_id);
-    if (runner.enabled && !runner.repos.length) runner.enabled = false;
-  }
+  revoke(config, removed.repo_id);
   await writeConfigAtomic(configPath, config);
   io.stdout(`Removed repo_id=${removed.repo_id} display_name=${removed.display_name} root=${removed.root}`);
   io.stdout("Restart the MCP server, Runner and worker to apply the change.");
@@ -282,7 +333,7 @@ async function readExposureConfig(configPath: string) {
     document = await readConfigDocument(configPath);
   } catch (error) {
     if (!isNotFoundError(error)) throw error;
-    document = { repos: [], limits: {} };
+    document = { repos: [] };
   }
   RepoReaderConfigSchema.parse(document);
   const config = document as RepoReaderConfigDocument;
@@ -363,6 +414,7 @@ async function handleRunner(args: string[], configPath: string, io: CliIo): Prom
       } : {})
     }
   };
+  if (action === "remove" && !nextIds.length && next.delegation_runner?.enabled) next.delegation_runner.enabled = false;
   await writeConfigAtomic(configPath, next);
   io.stdout(action === "add"
     ? `Added repo_id=${repoId} to the Runner.`
@@ -375,7 +427,7 @@ async function handleRunner(args: string[], configPath: string, io: CliIo): Prom
 function normalizeCommand(args: string[]): { name?: string; args: string[] } {
   const grouped = args[0] === "config" || args[0] === "mcp";
   const [name, ...rest] = grouped ? args.slice(1) : args;
-  if (grouped && !["doctor", "list", "add", "remove", "check"].includes(name)) {
+  if (grouped && !["doctor", "list", "add", "mode", "remove", "check"].includes(name)) {
     throw new CliError(`Unknown ${args[0]} command "${name ?? ""}".\n${usage}`);
   }
   // pnpm forwards the separator in `pnpm run add/remove -- ...`.
@@ -493,37 +545,6 @@ async function resolvePermissionMode(options: AddOptions, io: CliIo): Promise<Pe
     }
   }
   return "read";
-}
-
-const SOLO_DEV_ALLOWED_GLOBS = ["**"];
-
-function createModeConfig(mode: PermissionMode) {
-  if (mode === "read") {
-    return {
-      writes: { enabled: false },
-      operations: { enabled: false }
-    };
-  }
-
-  const writes = {
-    ...DEFAULT_WRITE_POLICY,
-    enabled: true,
-    allowed_globs: SOLO_DEV_ALLOWED_GLOBS
-  };
-  const operations = mode === "ship"
-    ? {
-        ...DEFAULT_OPERATIONS_POLICY,
-        enabled: true,
-        git_branch_enabled: true,
-        git_stage_enabled: true,
-        git_commit_enabled: true,
-        cleanup_enabled: true,
-        validation_enabled: true,
-        validation_test_path_globs: SHIP_VALIDATION_TEST_PATH_GLOBS
-      }
-    : { enabled: false };
-
-  return { writes, operations };
 }
 
 async function inferDisplayName(root: string): Promise<string> {

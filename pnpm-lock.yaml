@@ -209,6 +209,9 @@ importers:
       saxes:
         specifier: 6.0.0
         version: 6.0.0
+      smol-toml:
+        specifier: ^1.9.1
+        version: 1.9.1
       typescript:
         specifier: ^5.9.3
         version: 5.9.3
@@ -255,6 +258,9 @@ importers:
       '@types/node':
         specifier: ^24.10.1
         version: 24.12.4
+      esbuild:
+        specifier: 0.27.2
+        version: 0.27.2
       eslint:
         specifier: ^9.39.1
         version: 9.39.4(jiti@2.7.0)(supports-color@7.2.0)

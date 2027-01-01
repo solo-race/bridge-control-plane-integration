@@ -1,3 +1,5 @@
+import { RepoReaderConfigSchema } from "../src/config/schema.js";
+import { parse } from "smol-toml";
 import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -33,7 +35,7 @@ describe("connect-gpt config CLI", () => {
     expect(result.code).toBe(1);
     expect(result.stdout).toContain("PASS Node.js");
     expect(result.stdout).toContain("INFO config path:");
-    expect(result.stdout).toContain("FAIL config.local.json missing");
+    expect(result.stdout).toContain("FAIL config.local.toml missing");
     expect(result.stdout).toMatch(/^(PASS|WARN|INFO|FAIL) /m);
   });
 
@@ -127,8 +129,7 @@ describe("connect-gpt config CLI", () => {
     expect(written.repos).toHaveLength(1);
     expect(written.repos[0]).toMatchObject({
       repo_id: "repo",
-      writes: { enabled: false },
-      operations: { enabled: false }
+      mode: "read"
     });
   });
 
@@ -275,12 +276,10 @@ describe("connect-gpt config CLI", () => {
     const added = await runCli(["add", repoRoot, "--id", "repo", "--mode", "read", "--config", configPath], sandbox);
     expect(added.code).toBe(0);
 
-    const written = JSON.parse(await readFile(configPath, "utf8")) as {
-      repos: Array<{ writes?: { enabled?: boolean }; operations?: { enabled?: boolean } }>;
-    };
+    const written = RepoReaderConfigSchema.parse(JSON.parse(await readFile(configPath, "utf8")));
     expect(written.repos[0]?.writes?.enabled).toBe(false);
     expect(written.repos[0]?.operations?.enabled).toBe(false);
-    expect(written.repos[0]?.operations).not.toHaveProperty("validation_enabled");
+    expect(written.repos[0]?.operations).toHaveProperty("validation_enabled", false);
   });
 
   test("add --mode write enables practical solo-dev write policy without operations", async () => {
@@ -293,12 +292,7 @@ describe("connect-gpt config CLI", () => {
     expect(added.code).toBe(0);
     expect(added.stdout).toContain("mode=write");
 
-    const written = JSON.parse(await readFile(configPath, "utf8")) as {
-      repos: Array<{
-        writes?: { enabled?: boolean; allowed_globs?: string[]; denied_globs?: string[] };
-        operations?: { enabled?: boolean };
-      }>;
-    };
+    const written = RepoReaderConfigSchema.parse(JSON.parse(await readFile(configPath, "utf8")));
     const repo = written.repos[0];
     expect(repo?.writes?.enabled).toBe(true);
     expect(repo?.writes?.allowed_globs).toEqual(["**"]);
@@ -310,7 +304,7 @@ describe("connect-gpt config CLI", () => {
     expect(repo?.writes?.denied_globs).toContain("**/.next/**");
     expect(repo?.writes?.denied_globs).toContain("**/coverage/**");
     expect(repo?.operations?.enabled).toBe(false);
-    expect(repo?.operations).not.toHaveProperty("validation_enabled");
+    expect(repo?.operations).toHaveProperty("validation_enabled", false);
   });
 
   test("add --ship enables write policy and local git operations", async () => {
@@ -323,19 +317,7 @@ describe("connect-gpt config CLI", () => {
     expect(added.code).toBe(0);
     expect(added.stdout).toContain("mode=ship");
 
-    const written = JSON.parse(await readFile(configPath, "utf8")) as {
-      repos: Array<{
-        writes?: { enabled?: boolean };
-        operations?: {
-          enabled?: boolean;
-          git_stage_enabled?: boolean;
-          git_commit_enabled?: boolean;
-          cleanup_enabled?: boolean;
-          validation_enabled?: boolean;
-          validation_test_path_globs?: string[];
-        };
-      }>;
-    };
+    const written = RepoReaderConfigSchema.parse(JSON.parse(await readFile(configPath, "utf8")));
     const repo = written.repos[0];
     expect(repo?.writes?.enabled).toBe(true);
     expect(repo?.operations).toMatchObject({
@@ -358,18 +340,7 @@ describe("connect-gpt config CLI", () => {
     const added = await runCli(["add", repoRoot, "--mode", "ship", "--id", "repo", "--config", configPath], sandbox);
     expect(added.code).toBe(0);
 
-    const written = JSON.parse(await readFile(configPath, "utf8")) as {
-      repos: Array<{
-        operations?: {
-          enabled?: boolean;
-          git_stage_enabled?: boolean;
-          git_commit_enabled?: boolean;
-          cleanup_enabled?: boolean;
-          validation_enabled?: boolean;
-          validation_test_path_globs?: string[];
-        };
-      }>;
-    };
+    const written = RepoReaderConfigSchema.parse(JSON.parse(await readFile(configPath, "utf8")));
     const repo = written.repos[0];
     expect(repo?.operations).toMatchObject({
       enabled: true,
@@ -591,17 +562,17 @@ describe("gpt-repo runner CLI", () => {
     await mkdir(join(cwd, "repo", ".git"), { recursive: true });
     expect((await runCli(["mcp", "add", "repo", "--mode", "write"], cwd)).code).toBe(0);
     expect((await runCli(["runner", "add", "repo", "--enable"], cwd)).code).toBe(0);
-    const config = JSON.parse(await readFile(join(cwd, "config.local.json"), "utf8"));
-    expect(config.delegation_runner.control_plane).toEqual({ executable: resolve("../control-plane/dist/server.js") });
+    const config = parse(await readFile(join(cwd, "config.local.toml"), "utf8"));
+    expect(config.delegation_runner).toHaveProperty("control_plane", { executable: resolve("../control-plane/dist/server.js") });
   });
 
   test("MCP exposure and runner access require separate grants and are revoked together", async ({ onTestFinished }) => {
     const cwd = await mkdtemp(join(tmpdir(), "gpt-repo-exposure-"));
     onTestFinished(() => rm(cwd, { recursive: true, force: true }));
-    const config = join(cwd, "config.local.json");
+    const config = join(cwd, "config.local.toml");
     const bin = join(cwd, "plane bin");
     const run = (...args: string[]) => runCli(args, cwd, undefined, { CODEX_WORKSPACE_PLANE_BIN: bin });
-    const read = async () => JSON.parse(await readFile(config, "utf8"));
+    const read = async () => parse(await readFile(config, "utf8")) as { repos: unknown[]; delegation_runner: { repos: string[] } };
     for (const name of ["writable", "reader"]) {
       await mkdir(join(cwd, name, ".git"), { recursive: true });
       expect(await run("mcp", "add", name, "--mode", name === "writable" ? "write" : "read")).toMatchObject({
@@ -641,6 +612,8 @@ describe("gpt-repo runner CLI", () => {
     expect((await runCli(["mcp", "add", "stale"], cwd)).stderr).toContain("Remove stale Runner membership");
     await expect(readFile(configPath, "utf8")).resolves.toBe(original);
     expect((await runCli(["runner", "remove", "stale"], cwd)).code).toBe(0);
+    expect((await runCli(["mcp", "check"], cwd)).code).toBe(0);
+    await writeFile(configPath, JSON.stringify({ delegation_runner: { enabled: true, repos: [] } }));
     expect((await runCli(["mcp", "check"], cwd)).stderr).toContain("RUNNER_MISSING_REPOS");
     expect((await runCli(["mcp", "add", "stale"], cwd)).code).toBe(0);
     const document = JSON.parse(await readFile(configPath, "utf8"));
@@ -747,7 +720,7 @@ describe("gpt-repo runner CLI", () => {
 
     const removed = await runCli(["runner", "remove", "My_Repo", "--config", "selected.json"], sandbox);
     expect(removed).toMatchObject({ code: 0, stdout: expect.stringMatching(/restart.*runner/i), stderr: "" });
-    expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual(config);
+    expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual({ ...config, delegation_runner: { ...config.delegation_runner, enabled: false } });
     await expect(readFile(historyPath, "utf8")).resolves.toBe("{\"run\":\"existing\"}\n");
 
     const empty = await runCli(["runner", "list", "--config", "selected.json"], sandbox);

@@ -67,6 +67,7 @@
     "pdfjs-dist": "4.10.38",
     "re2js": "2.13.1",
     "saxes": "6.0.0",
+    "smol-toml": "^1.9.1",
     "typescript": "^5.9.3",
     "yauzl": "3.4.0",
     "zod": "^4.1.12"

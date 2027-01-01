@@ -1,6 +1,9 @@
+import { lstatSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { atomicWriteJson, isNotFoundError } from "../runtime/fs-helpers.js";
+import { parseConfigDocument } from "./document.js";
+import { writeConfig } from "./writer.js";
+import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { isPathWithinRoot } from "../services/path-sandbox.js";
 import { RepoReaderConfigSchema, type RepoReaderConfig, type RepoReaderConfigDocument } from "./schema.js";
 
@@ -12,16 +15,21 @@ export function resolveConfigPath(options: {
 }): string {
   const selected = options.cliConfigPath
     ?? options.env.GPT_REPO_CONFIG
-    ?? options.env.REPO_READER_CONFIG
-    ?? options.defaultPath
-    ?? "./config.local.json";
-  return resolve(options.cwd, selected);
+    ?? options.env.REPO_READER_CONFIG;
+  if (selected !== undefined) return resolve(options.cwd, selected);
+  const path = resolve(options.cwd, options.defaultPath ?? "./config.local.toml");
+  if (!path.endsWith("config.local.toml")) return path;
+  const legacy = path.slice(0, -4) + "json";
+  if (!lstatSync(legacy, { throwIfNoEntry: false })) return path;
+  if (lstatSync(path, { throwIfNoEntry: false })) {
+    throw new Error("Both config.local.toml and config.local.json exist. Select one with --config or GPT_REPO_CONFIG.");
+  }
+  return legacy;
 }
 
 export async function loadConfig(configPath: string): Promise<RepoReaderConfig> {
   try {
-    const raw = await readFile(configPath, "utf8");
-    return RepoReaderConfigSchema.parse(JSON.parse(raw));
+    return RepoReaderConfigSchema.parse(await readConfigDocument(configPath));
   } catch (error) {
     if (isNotFoundError(error)) {
       return RepoReaderConfigSchema.parse({});
@@ -32,7 +40,7 @@ export async function loadConfig(configPath: string): Promise<RepoReaderConfig> 
 
 export async function readConfigDocument(configPath: string): Promise<unknown> {
   const raw = await readFile(configPath, "utf8");
-  return JSON.parse(raw);
+  return parseConfigDocument(configPath, raw);
 }
 
 /** Protect both the file we read and the directory where an atomic update writes it. */
@@ -59,5 +67,5 @@ export async function configExposureIssue(configPath: string, canonicalRoots: It
 }
 
 export async function writeConfigAtomic(configPath: string, config: RepoReaderConfigDocument): Promise<void> {
-  await atomicWriteJson(configPath, config);
+  await writeConfig(configPath, config);
 }

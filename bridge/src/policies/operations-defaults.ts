@@ -25,7 +25,7 @@ export const DEFAULT_OPERATIONS_POLICY = {
 export const SHIP_VALIDATION_TEST_PATH_GLOBS = ["tests/**", "**/*.test.ts", "**/*.spec.ts"];
 export const GIT_PUSH_MODES = ["disabled", "normal", "force-with-lease"] as const;
 
-// The CLI persists capabilities, not a mode name. Validation can be opted out of independently.
+// Presets expand before policy checks. Validation can be opted out of independently.
 export function hasShipOperations(operations?: Partial<Record<
   "enabled" | "git_stage_enabled" | "git_commit_enabled" | "cleanup_enabled", unknown
 >>): boolean {

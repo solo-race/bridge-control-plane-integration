@@ -2,7 +2,7 @@ import { CodeIntelligenceService } from "../services/code-intelligence-service.j
 import { createCodebaseMemoryClientFactory } from "../services/codebase-memory-client.js";
 import { RootRegistry } from "../services/root-registry.js";
 import { ServiceLogsService } from "../services/service-logs-service.js";
-import { resolve } from "node:path";
+import { resolveConfigPath } from "../config/store.js";
 import { fileURLToPath } from "node:url";
 import type { RuntimeContext } from "./context.js";
 
@@ -45,9 +45,5 @@ export function resolveLocalConfigPath(
   moduleUrl: string,
   cwd = process.cwd()
 ): string {
-  const configured = resolveServerConfigPath(env);
-  if (configured) {
-    return resolve(cwd, configured);
-  }
-  return fileURLToPath(new URL("../../config.local.json", moduleUrl));
+  return resolveConfigPath({ env, cwd, defaultPath: fileURLToPath(new URL("../../config.local.toml", moduleUrl)) });
 }

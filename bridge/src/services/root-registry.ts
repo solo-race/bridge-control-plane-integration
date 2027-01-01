@@ -1,11 +1,11 @@
 import { lstatSync } from "node:fs";
-import { lstat, readFile, realpath } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import { z } from "zod";
 import { directoryId, isAbsoluteHostPath } from "../runtime/fs-helpers.js";
 import { DEFAULT_LIMITS } from "../policies/limits.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { configExposureIssue } from "../config/store.js";
-import { CodeIntelligenceConfigSchema, DelegationRunnerConfigSchema, OperationsPolicyConfigSchema, PiProjectIdSchema, WritePolicyConfigSchema, type DelegationRunnerConfig } from "../config/schema.js";
+import { configExposureIssue, readConfigDocument } from "../config/store.js";
+import { RepoReaderConfigSchema, CodeIntelligenceConfigSchema, DelegationRunnerConfigSchema, OperationsPolicyConfigSchema, PiProjectIdSchema, WritePolicyConfigSchema, type DelegationRunnerConfig } from "../config/schema.js";
 
 const RepoConfigSchema = z.object({
   repo_id: z.string().min(1),
@@ -86,8 +86,9 @@ export class RootRegistry {
   }
 
   static async fromFile(configPath: string): Promise<RootRegistry> {
-    const raw = await readFile(configPath, "utf8");
-    return RootRegistry.fromConfig(JSON.parse(raw), configPath);
+    // Keep runner validation lazy for unrelated tools, but always normalize policies.
+    const schema = RepoReaderConfigSchema.extend({ delegation_runner: z.unknown().optional() });
+    return RootRegistry.fromConfig(schema.parse(await readConfigDocument(configPath)), configPath);
   }
 
   get delegationRunner(): DelegationRunnerConfig | undefined {

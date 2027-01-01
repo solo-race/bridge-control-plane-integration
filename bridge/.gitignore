@@ -32,6 +32,8 @@ playwright-report/
 .env.*
 !.env.example
 config.local.json
+*.local.toml
+*.local.toml.*
 *.local.json
 *.local.json.*
 secrets*

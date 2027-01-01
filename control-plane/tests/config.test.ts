@@ -3,6 +3,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
+import { stringify } from "smol-toml";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sha256, type Payload } from "../src/common.js";
 import { config_fingerprint, config_fingerprint_summary } from "../src/diagnostic_payloads.js";
@@ -372,6 +373,57 @@ describe("Bridge configuration", () => {
     expect(ServerConfig.load().state_db_path).not.toBe(first.state_db_path);
   });
 
+  it("binds a migrated TOML snapshot to the same grants, fingerprint and SQLite history", () => {
+    const original = ServerConfig.load();
+    const fingerprint = config_fingerprint(original);
+    const db = new McpStorage(original.state_db_path);
+    const now = "2026-03-01T00:00:00+00:00";
+    try {
+      db.create_operation({
+        operation_id: "historical", operation_type: "start_chat", status: "completed", phase: "completed",
+        request_json: "{}", created_at: now, updated_at: now, submitter_config_fingerprint: fingerprint,
+      });
+    } finally {
+      db.close();
+    }
+    runner.state_id = sha256(normcase(realpathSync.native(path)));
+    runner.control_plane = { executable: join(home, "plane #1") };
+    for (const repo of repos) {
+      delete repo.writes;
+      repo.mode = repo.repo_id === "beta" ? "write" : "ship";
+    }
+    const toml = join(home, "管理.toml");
+    writeFileSync(toml, "\uFEFF" + stringify(document).replaceAll("\n", "\r\n"));
+    vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", toml);
+    const migrated = ServerConfig.load();
+    expect(migrated.bridge_executable).toBe(runner.control_plane.executable);
+    expect(migrated.state_db_path).toBe(original.state_db_path);
+    expect(migrated.bound_projects).toEqual(original.bound_projects);
+    expect(migrated.bridge_project_ids).toEqual(original.bridge_project_ids);
+    expect(config_fingerprint(migrated)).toBe(fingerprint);
+    const reopened = new McpStorage(migrated.state_db_path);
+    try {
+      expect(reopened.get_operation("historical")?.status).toBe("completed");
+      expect(reopened.list_startable_operations({ now, worker_config_fingerprint: fingerprint })).toEqual([]);
+    } finally {
+      reopened.close();
+    }
+    vi.stubEnv("CODEX_MCP_STATE_DB", join(home, "custom.sqlite"));
+    expect(ServerConfig.load().state_db_path).toBe(join(home, "custom.sqlite"));
+  });
+
+  it("rejects TOML authorization typos and denied artifact paths before creating state", () => {
+    const toml = join(home, "bridge.toml");
+    vi.stubEnv("CODEX_WORKSPACE_BRIDGE_CONFIG", toml);
+    repos[0].mode = "ship";
+    for (const policy of [{ enabledd: true }, { allowed_globs: ["docs/**"] }]) {
+      repos[0].writes = policy;
+      writeFileSync(toml, stringify(document));
+      expect(() => ServerConfig.load()).toThrow();
+    }
+    expect(existsSync(join(home, ".local"))).toBe(false);
+  });
+
   it("handles numeric and object-property IDs without aliases or reordering roots", () => {
     repos[0].repo_id = "__proto__";
     repos[0].pi_project_id = "2";
@@ -446,10 +498,10 @@ describe("Bridge configuration", () => {
     expect(() => ServerConfig.load()).toThrow();
     const changes: [Payload, string, unknown[]][] = [
       [document, "delegation_runner", [null, {}]], [document, "repos", [null, {}, [], [null]]],
-      [runner, "enabled", [false, 1, "true"]], [runner, "provider", ["unknown", null]],
+      [runner, "state_id", ["../elsewhere", "A".repeat(64)]], [runner, "enabled", [false, 1, "true"]], [runner, "provider", ["unknown", null]],
       [runner, "repos", [[], "alpha", [false], ["missing"], ["alpha", "alpha"], ["x".repeat(201)]]],
       [repos[0], "writes", [null, {}, { enabled: false }, { enabled: 1 }]],
-      [repos[1], "pi_project_id", [null, " ", "x\ny", "alpha", repos[0].root, "x".repeat(1025)]],
+      [repos[1], "pi_project_id", [null, " ", "x\ny", "x\n", "alpha", repos[0].root, "x".repeat(1025)]],
       [repos[2], "repo_id", ["", "alpha", 1, " other", "x\0y"]],
       [repos[2], "root", [null, "other", join(home, "missing"), repos[0].root]],
     ];

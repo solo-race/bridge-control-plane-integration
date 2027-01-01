@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { loadConfig } from "../src/config/store.js";
+import { loadConfig, resolveConfigPath } from "../src/config/store.js";
 
 describe("config store", () => {
   test.each([
@@ -130,3 +130,52 @@ describe("config store", () => {
     });
   });
 });
+
+test("prefer the single existing default; require explicit selection on conflict", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "config-path-"));
+  const toml = join(cwd, "config.local.toml");
+  const json = join(cwd, "config.local.json");
+  const options = { cwd, env: {} };
+  expect(resolveConfigPath(options)).toBe(toml);
+  await writeFile(json, "{}");
+  expect(resolveConfigPath(options)).toBe(json);
+  await writeFile(toml, "");
+  expect(() => resolveConfigPath(options)).toThrow(/Both.*--config/);
+  const env = { REPO_READER_CONFIG: json, GPT_REPO_CONFIG: toml };
+  expect(resolveConfigPath({ cwd, env })).toBe(toml);
+  expect(resolveConfigPath({ cwd, env, cliConfigPath: json })).toBe(json);
+});
+
+test("TOML and JSON expand mode presets without inferring runner membership", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "config-mode-"));
+  const toml = join(cwd, "config.local.toml");
+  const json = join(cwd, "config.local.json");
+  const root = String.raw`C:\目录\# "test"`;
+  const repos = ["read", "write", "ship"].map(mode => ({
+    repo_id: mode, root, mode,
+    ...(mode === "ship" ? { operations: { validation_enabled: false, git_branch_enabled: false } } : {})
+  }));
+  await writeFile(json, JSON.stringify({ repos, delegation_runner: { repos: ["write"] } }));
+  await writeFile(toml, "\uFEFF" + repos.map(({ mode }) => [
+    "[[repos]]", `repo_id = "${mode}"`, `mode = "${mode}" # preset`, `root = '${root}'`
+  ].join("\r\n")).join("\r\n") + [
+    "", "[repos.operations]", "validation_enabled = false", "git_branch_enabled = false",
+    "[delegation_runner]", "repos = ['write']"
+  ].join("\r\n"));
+  const parsed = await loadConfig(toml);
+  expect(parsed).toEqual(await loadConfig(json));
+  expect(parsed.delegation_runner).toMatchObject({ enabled: false, repos: ["write"] });
+  expect(parsed.repos).toMatchObject([
+    { display_name: "read", writes: { enabled: false }, operations: { enabled: false } },
+    { writes: { enabled: true, allowed_globs: ["**"] }, operations: { enabled: false } },
+    { writes: { enabled: true }, operations: { git_commit_enabled: true, git_branch_enabled: false, validation_enabled: false } }
+  ]);
+});
+
+test.each(["typo = true", "writes = 2026-01-01", "operations = 1", "mode = 'unknown'", "writes = ['bad']"])(
+  "rejects invalid TOML fields: %s", async field => {
+    const file = join(await mkdtemp(join(tmpdir(), "config-invalid-")), "config.toml");
+    await writeFile(file, `[[repos]]\nrepo_id = "demo"\nroot = "."\n${field}\n`);
+    await expect(loadConfig(file)).rejects.toThrow();
+  }
+);

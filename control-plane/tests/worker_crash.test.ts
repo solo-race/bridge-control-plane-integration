@@ -1,7 +1,7 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { build_fixture } from "./build_fixture.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, expect, it, onTestFinished, vi } from "vitest";
@@ -11,14 +11,7 @@ import { ToolService } from "../src/tools.js";
 import { fixture_executable, service_fixture } from "./service_fixture.js";
 
 const build = mkdtempSync(join(tmpdir(), "plane-crash-"));
-beforeAll(() => {
-  // Exercise the real worker entry point, never a possibly stale dist tree.
-  const tsc = createRequire(import.meta.url).resolve("typescript/bin/tsc");
-  execFileSync(process.execPath, [tsc, "-p", "tsconfig.build.json", "--noCheck", "--outDir", build], {
-    cwd: join(import.meta.dirname, ".."), timeout: 30_000,
-  });
-  writeFileSync(join(build, "package.json"), '{"type":"module"}');
-}, 35_000);
+beforeAll(() => build_fixture(build), 35_000);
 afterAll(() => rmSync(build, { recursive: true, force: true }));
 
 function setup() {
