@@ -38,6 +38,24 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer submitClaimed", () => {
+  test.each([
+    ["legacy-policy", { sandbox: "danger-full-access" }, "sandbox"],
+    ["legacy-policy", { approval_policy: "never" }, "approval_policy"],
+    ["downgrade-policy", { sandbox: "workspace-write" }, "sandbox"]
+  ] as const)("does not dispatch to a Plane that cannot confirm the requested policy (%s, %j)", async (scenario, request, field) => {
+    const fixture = await createFixture(scenario);
+    const input = { repoId: "fixture", runId: "2026-08-28T130100Z-old-policy" };
+    await writeQueuedV3Run(fixture.root, input.runId, request);
+    const consumer = createConsumer(fixture);
+    await consumer.claim(input);
+    expect(await consumer.submitClaimed(input)).toMatchObject({ submissionStopReason: "terminal", status: { status: "failed" } });
+    expect((await readCalls(fixture.callLogPath)).map(call => call.name)).toEqual(["codex_health_summary", "codex_preflight_project_run"]);
+    expect((await readEvents(fixture.root, input.runId)).at(-1)?.summary).toBe("RUNNER_PERMISSION_UNCONFIRMED: " + field);
+    expect(await new DelegationAttemptStore(fixture.root).read(input.repoId, input.runId)).toBeUndefined();
+    expect(await new ControlPlaneStateStore(fixture.root).read(input.repoId, input.runId))
+      .toMatchObject({ project_id: null, operation_id: null });
+  });
+
   test.each(["never", "on-request"] as const)("checks explicit permissions instead of disallowed defaults (%s)", async approval_policy => {
     const fixture = await createFixture("preflight-allowlist");
     const input = { repoId: "fixture", runId: "2026-08-28T130100Z-preflight-policy" };

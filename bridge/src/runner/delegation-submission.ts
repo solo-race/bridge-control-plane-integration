@@ -67,6 +67,7 @@ type SubmitRejectionCode = "CODEX_PROJECT_NOT_FOUND" | "INVALID_ARGUMENT" | "COD
 type SubmissionRejectionCode = SubmitRejectionCode
   | "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
   | "RUNNER_WORKER_CHECK_FAILED"
+  | "RUNNER_PERMISSION_UNCONFIRMED"
   | "PI_BASELINE_CHANGED_BEFORE_SUBMISSION"
   | "CODEX_BASELINE_CHANGED_BEFORE_SUBMISSION"
   | "RUNNER_HANDOFF_CHANGED_BEFORE_SUBMISSION";
@@ -342,7 +343,24 @@ export async function reconcileOwnedSubmission(
       } else {
         // A checkpointed submission is a lookup only. Reapplying today's
         // defaults could hide yesterday's accepted operation after a lost ACK.
-        projectId = state.project_id ?? (await readReadyPreflight(adapter, selected.run)).projectId;
+        if (state.project_id !== null) {
+          projectId = state.project_id;
+        } else {
+          const preflight = await readReadyPreflight(adapter, selected.run);
+          // A legacy Plane and its matching legacy worker can both be healthy
+          // while silently dropping explicit permissions. Require a resolution
+          // for each requested field before checkpointing any new dispatch.
+          const policy = preflight.runtimePolicy;
+          const { sandbox, approval_policy } = selected.run.runner;
+          const missing = sandbox && (policy?.requestedSandbox !== sandbox || policy.effectiveSandbox !== sandbox)
+            ? "sandbox" : approval_policy && (policy?.requestedApprovalPolicy !== approval_policy
+              || policy.effectiveApprovalPolicy !== approval_policy) ? "approval_policy" : undefined;
+          if (missing) {
+            await recordLastFailure(consumer, selected, { tool: "codex_preflight_project_run", category: "configuration" });
+            return await closeRejectedSubmission(consumer, selected, status, "RUNNER_PERMISSION_UNCONFIRMED", missing);
+          }
+          projectId = preflight.projectId;
+        }
       }
     } catch (error) {
       // A missing executable or account can fail these checks even when

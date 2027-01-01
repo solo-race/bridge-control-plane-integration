@@ -85,6 +85,23 @@ export const ControlPlaneHealthResponseSchema = z.object({
   pollRecommended: value.pollRecommended
 }));
 
+const Sandbox = z.enum(["read-only", "workspace-write", "danger-full-access"]);
+const Approval = z.enum(["never", "on-request", "on-failure", "untrusted"]);
+// Null effective means native defaults; null applied means no confirmation.
+// Never turn a requested value or an echoed config object into a receipt.
+const RuntimePolicy = z.object({
+  mode: z.enum(["default", "plan"]),
+  source: z.enum(["codex", "configured"]),
+  requestedSandbox: Sandbox.or(z.literal("respect_existing")).nullable(),
+  requestedApprovalPolicy: Approval.or(z.enum(["respect_existing", "never_auto_approve"])).nullable(),
+  effectiveSandbox: Sandbox.nullable(),
+  effectiveApprovalPolicy: Approval.nullable(),
+  appliedSandbox: Sandbox.nullable(),
+  appliedApprovalPolicy: Approval.nullable(),
+  appliedSource: z.enum(["thread/start", "thread/resume", "thread/fork"]).nullable(),
+  runtimePolicyAdjusted: z.boolean()
+}).refine(p => p.appliedSource !== null || (p.appliedSandbox === null && p.appliedApprovalPolicy === null));
+
 const PreflightCheckSchema = z.object({
   name: z.string().min(1).max(200),
   status: z.enum(["ok", "warning", "error", "skipped"]),
@@ -96,6 +113,7 @@ export const ControlPlanePreflightResponseSchema = z.object({
   status: z.enum(["ok", "warning", "error", "ready", "degraded", "failed"]),
   cwd: z.string().min(1).max(32_768),
   projectId: BoundedIdSchema,
+  runtimePolicy: RuntimePolicy.optional().catch(undefined),
   checks: z.array(PreflightCheckSchema).max(100),
   nextRecommendedAction: z.string().min(1).max(200),
   pollRecommended: z.boolean()
@@ -104,6 +122,7 @@ export const ControlPlanePreflightResponseSchema = z.object({
   status: value.status,
   cwd: value.cwd,
   projectId: value.projectId,
+  ...(value.runtimePolicy ? { runtimePolicy: value.runtimePolicy } : {}),
   checks: value.checks.map(({ name, status, message }) => ({ name, status, message })),
   nextRecommendedAction: value.nextRecommendedAction,
   pollRecommended: value.pollRecommended
@@ -182,23 +201,6 @@ const WorkerIssue = z.object({
   lastHeartbeatAt: ObservationTime,
   ...TimestampCorrection
 });
-
-const Sandbox = z.enum(["read-only", "workspace-write", "danger-full-access"]);
-const Approval = z.enum(["never", "on-request", "on-failure", "untrusted"]);
-// Null effective means native defaults; null applied means no confirmation.
-// Never turn a requested value or an echoed config object into a receipt.
-const RuntimePolicy = z.object({
-  mode: z.enum(["default", "plan"]),
-  source: z.enum(["codex", "configured"]),
-  requestedSandbox: Sandbox.or(z.literal("respect_existing")).nullable(),
-  requestedApprovalPolicy: Approval.or(z.enum(["respect_existing", "never_auto_approve"])).nullable(),
-  effectiveSandbox: Sandbox.nullable(),
-  effectiveApprovalPolicy: Approval.nullable(),
-  appliedSandbox: Sandbox.nullable(),
-  appliedApprovalPolicy: Approval.nullable(),
-  appliedSource: z.enum(["thread/start", "thread/resume", "thread/fork"]).nullable(),
-  runtimePolicyAdjusted: z.boolean()
-}).refine(p => p.appliedSource !== null || (p.appliedSandbox === null && p.appliedApprovalPolicy === null));
 
 // Queue capacity, submitter/worker compatibility and query/operation mismatch
 // are independent signals. Keep the codes, not worker identities or fingerprints.

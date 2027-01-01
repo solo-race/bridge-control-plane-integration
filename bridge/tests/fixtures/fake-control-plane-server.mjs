@@ -171,6 +171,13 @@ server.setRequestHandler(CallToolRequestSchema, (request, { requestId }) => {
         checks: [{ name: "allowed_root", status: "ok", message: "Allowed." }],
         nextRecommendedAction: "start_workflow",
         pollRecommended: false,
+        ...(scenario === "legacy-policy" ? {} : { runtimePolicy: {
+          mode: "default", source: "codex", runtimePolicyAdjusted: false,
+          requestedSandbox: args.sandbox ?? null, requestedApprovalPolicy: args.approval_policy ?? null,
+          effectiveSandbox: scenario === "downgrade-policy" ? "read-only" : args.sandbox ?? null,
+          effectiveApprovalPolicy: args.approval_policy ?? null,
+          appliedSandbox: null, appliedApprovalPolicy: null, appliedSource: null
+        } }),
         futurePreflightField: { accepted: true }
       });
     case "codex_get_worker_status": {
