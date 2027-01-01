@@ -274,6 +274,47 @@ test("queries and retries a pinned binary range after drift without changing the
   expect(await plane.readCalls()).toEqual(calls);
 }, 30_000);
 
+test("keeps delivery receipts separate when two runs produce identical bytes at one path", async () => {
+  const { run, root, input, sandbox, writes, plane, registry, write } = await setup("execution-ok");
+  const path = "src/shared.png";
+  const output = () => write(path, "same bytes");
+  await run(output);
+  await unlink(join(root, path));
+  const second = await new DelegationV3TaskService(root, sandbox, new WritePolicy(writes)).write({
+    repo_id: input.repo_id, prompt: "Rebuild the same output.", authorization_scope: ["src/**"],
+    runner: { requested_runner: "codex_app_server" }
+  });
+  const consumer = new DelegationConsumer({ registry, controlPlane: { executablePath: plane.executablePath } });
+  const selection = { repoId: input.repo_id, runId: second.run_id };
+  try {
+    await consumer.claim(selection);
+    await consumer.submitClaimed(selection);
+    await output();
+    await consumer.pollSubmitted(selection);
+  } finally {
+    await consumer.close();
+  }
+  useDeliveryHome(dirname(root));
+  const service = new FileTransferService(registry);
+  const first = { ...input, path };
+  const other = { ...first, run_id: second.run_id };
+  const calls = await plane.readCalls();
+  await service.download({ ...first, max_bytes: 3 });
+  expect(await service.download({ ...other, max_bytes: 0 })).toMatchObject({
+    sha256: sha256("same bytes"), delivery: { last_prepared_chunk: null, last_error: null }
+  });
+  await write(path, "different");
+  await expect(service.download(other)).rejects.toMatchObject({ diagnostics: { reason: "FILE_CHANGED" } });
+  await output();
+  expect((await service.download({ ...first, max_bytes: 0 })).delivery).toMatchObject({
+    last_prepared_chunk: { next_offset: 3 }, last_error: null
+  });
+  expect((await service.download({ ...other, max_bytes: 0 })).delivery).toMatchObject({
+    last_prepared_chunk: null, last_error: { code: "FILE_CHANGED" }
+  });
+  expect(await plane.readCalls()).toEqual(calls);
+}, 30_000);
+
 test("run binding never grants new paths, trusts a foreign status, or skips the transfer scan", async () => {
   const { run, root, input, registry, paths, write } = await setup("execution-ok");
   const path = "src/output.txt";
