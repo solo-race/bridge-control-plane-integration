@@ -318,6 +318,25 @@ describe("DelegationConsumer answer consumption", () => {
     expect(delivery?.state).not.toBe("consumed");
   });
 
+  test("waits for a delivered answer receipt without consuming or resending it", async () => {
+    const fixture = await createFixture("answer-receipt-pending");
+    const runId = "2026-09-05T150004Z-answer-receipt";
+    const input = { repoId: "fixture", runId };
+    const consumer = await prepareWaiting(fixture, runId);
+    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+    const delivery = new AnswerDeliveryStore(fixture.root);
+    for (let i = 0; i < 2; i++) {
+      await expect(consumer.reconcileSubmission(input)).rejects.toMatchObject({
+        retryable: true, diagnostics: { category: "answer_receipt_pending" }
+      });
+      expect((await delivery.read("fixture", runId))?.state).toBe("intent");
+    }
+    await setScenario(fixture, "answer-valid");
+    expect((await consumer.reconcileSubmission(input)).status.status).toBe("running");
+    expect((await delivery.read("fixture", runId))?.state).toBe("consumed");
+    expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
+  }, 30_000);
+
   test("reconciles an acknowledgement lost after upstream applies it without a replacement answer", async () => {
     const fixture = await createFixture("answer-lost-ack-after-upstream");
     const runId = "2026-09-05T150004Z-answer-lost-ack";

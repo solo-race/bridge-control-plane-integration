@@ -387,7 +387,9 @@ const StructuredApprovalDecisionSchema = z.record(
   .refine((value) => JSON.stringify(value).length <= 20_000, "A structured approval decision is too large.");
 const AvailableApprovalDecisionSchema = z.union([ScalarApprovalDecisionSchema, StructuredApprovalDecisionSchema]);
 
-const PendingInteractionStatusSchema = z.enum(["pending", "answered", "auto_declined", "expired", "failed", "orphaned_after_app_server_exit"]);
+const PendingInteractionStatusSchema = z.enum([
+  "pending", "receipt_pending", "answered", "auto_declined", "expired", "failed", "orphaned_after_app_server_exit"
+]);
 
 const PendingInteractionSchema = z.object({
   interactionId: BoundedIdSchema,

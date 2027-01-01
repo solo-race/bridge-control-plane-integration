@@ -235,7 +235,7 @@ export class CodexControlPlaneAdapter {
 
   async listPendingInteractions(
     operationId: string,
-    status: ControlPlanePendingInteractionStatus = "pending"
+    status: ControlPlanePendingInteractionStatus | null = "pending"
   ): Promise<ControlPlanePendingInteractions> {
     return this.callAndParse("codex_list_pending_interactions", {
       operation_id: parseId(operationId, "operation_id"),

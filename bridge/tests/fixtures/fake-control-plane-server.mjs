@@ -875,6 +875,7 @@ function isAnswerScenario(value) {
 
 function lostAnswerAckScenario(value) {
   return value === "answer-lost-ack-after-upstream"
+    || value === "answer-receipt-pending"
     || value === "answer-lost-ack"
     || value === "answer-lost-ack-conflict"
     || value === "answer-lost-ack-redacted"
@@ -1148,7 +1149,10 @@ function pendingInteractions(args) {
           }
         : undefined;
     const answered = externalAnswered ?? answeredInteractions.get(answerInteractionIdForScenario(scenario));
-    if (args.status === "answered") {
+    if (answered && scenario === "answer-receipt-pending") {
+      if (args.status === null) Object.assign(interactions[0], { status: "receipt_pending", terminal: false });
+      else interactions.length = 0;
+    } else if (args.status === "answered") {
       interactions.splice(0, interactions.length, ...(answered
         ? [answeredInteraction(answered.interactionId, answered.response)]
         : []));
