@@ -1,3 +1,4 @@
+import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 import { RepoReaderConfigSchema } from "../src/config/schema.js";
 import { parse } from "smol-toml";
 import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
@@ -13,6 +14,24 @@ type CliResult = {
 };
 
 describe("connect-gpt config CLI", () => {
+  test("migration blocks a pending Bridge run before Plane submission", async ({ onTestFinished }) => {
+    const sandbox = await mkdtemp(join(tmpdir(), "bridge-drain-"));
+    onTestFinished(() => rm(sandbox, { recursive: true, force: true }));
+    const root = join(sandbox, "repo");
+    await mkdir(root);
+    await writeQueuedV3Run(root, "2026-08-28T120000Z-discovery-queued");
+    const path = join(sandbox, "legacy.json");
+    await writeFile(path, JSON.stringify({ repos: [{ repo_id: "fixture", root, mode: "ship" }] }));
+    const result = await runCli(["config", "migrate", "--config", path, "--write", "--confirm-idle"], sandbox,
+      undefined, { CODEX_WORKSPACE_PLANE_BIN: sandbox });
+    expect(result.stderr).toContain("Drain queued Bridge runs");
+    await expect(stat(join(sandbox, "legacy.toml"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  test.each([" other", "other\n"])("rejects invalid nonmember ID %j across bindings", id => {
+    expect(RepoReaderConfigSchema.safeParse({ repos: [{ repo_id: id, root: "/repo" }] }).success).toBe(false);
+  });
+
   test("usage includes doctor and runner registration commands", async () => {
     const sandbox = await mkdtemp(join(tmpdir(), "connect-gpt-cli-"));
 

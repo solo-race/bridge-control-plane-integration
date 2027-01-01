@@ -69,6 +69,12 @@ try {
     if (roles.every(role => status[role].state === "current")) break;
   }
   for (const role of roles) assert.equal(status?.[role].state, "current", JSON.stringify(status));
+  const original = await readFile(config, "utf8");
+  const changed = JSON.parse(original);
+  changed.repos[0].pi_project_id = "other";
+  await writeFile(config, JSON.stringify(changed));
+  assert.equal(invoke(cli, "plane", "status").worker.state, "unknown");
+  await writeFile(config, original);
   // Re-run the actual build metadata stage in a source archive without Git,
   // while the three original processes keep publishing their startup builds.
   const generator = join(home, "scripts/build-info.mjs");

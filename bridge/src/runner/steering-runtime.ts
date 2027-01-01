@@ -52,6 +52,23 @@ export async function recordSteeringRuntime(
   await atomicWriteFile(path, JSON.stringify({ operationId, routing }), 0o600);
 }
 
+/** Check the last known service selectors without adopting a path from a task. */
+export async function checkMigrationRouting(registry: RootRegistry, env: NodeJS.ProcessEnv) {
+  if (!registry.delegationRunner?.enabled) return;
+  for (const id of registry.delegationRunner.repos) {
+    const path = await routingPath(registry, id);
+    if (!path) throw new Error("Cannot verify the private steering binding.");
+    try {
+      const { routing } = BindingSchema.parse(JSON.parse(await readFile(path, "utf8")));
+      for (const key of ["CODEX_MCP_STATE_DB", "CODEX_CONTROL_PLANE_MCP_CONFIG"] as const) {
+        if (routing[key] !== env[key]) throw new Error("Migration must use the Runner's state environment: " + key);
+      }
+    } catch (error) {
+      if (!isNotFoundError(error)) throw error;
+    }
+  }
+}
+
 export async function readSteeringRuntime(
   registry: RootRegistry, repoId: string, operationId: string
 ): Promise<PlaneRouting | undefined> {

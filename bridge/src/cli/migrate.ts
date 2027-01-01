@@ -10,6 +10,10 @@ import { RepoReaderConfigSchema, type RepoReaderConfigDocument } from "../config
 import { readConfigDocument } from "../config/store.js";
 import { validateConfigDocument } from "../config/validation.js";
 import { DelegationSupervisorStore, isOwnedProcessLive } from "../delegation/supervisor-store.js";
+import { DelegationRunStore } from "../delegation/run-store.js";
+import { TERMINAL_RUNNER_STATUSES } from "../delegation/artifact-contracts.js";
+import { checkMigrationRouting } from "../runner/steering-runtime.js";
+import { RootRegistry } from "../services/root-registry.js";
 import { hasShipOperations } from "../policies/operations-defaults.js";
 import { isNotFoundError } from "../runtime/fs-helpers.js";
 import { sha256 } from "../runtime/sha256.js";
@@ -31,7 +35,7 @@ export async function migrateConfig(source: string, args: string[], io: Io) {
     const raw = await readConfigDocument(source);
     const original = await validateConfigDocument(raw, source);
     if (original.issues.length) throw new Error(original.issues[0].message);
-    const document = raw as RepoReaderConfigDocument;
+    const document = structuredClone(raw) as RepoReaderConfigDocument;
     const runner = document.delegation_runner ??= {};
     const canonical = realpathSync.native(source);
     runner.state_id ??= sha256(process.platform === "win32" ? canonical.replaceAll("/", "\\").toLowerCase() : canonical);
@@ -72,7 +76,18 @@ export async function migrateConfig(source: string, args: string[], io: Io) {
       io.stdout("Validated preview only. Drain and stop services before --write --confirm-idle.");
       return 0;
     }
-    for (const repo of expected.repos) {
+    const registry = await RootRegistry.fromConfig(RepoReaderConfigSchema.parse(raw), source, true);
+    await checkMigrationRouting(registry, io.env);
+    for (const repo of registry.list()) {
+      const store = new DelegationRunStore(repo.root);
+      for (const runId of await store.discoverRunIds()) {
+        const run = await store.readRun(runId);
+        if (run.manifest.schema_version !== 3 || run.runner.mode !== "queued") continue;
+        const status = await store.readStatus(runId);
+        if (!status || status.repo_id !== run.repo_id || status.run_id !== runId || !TERMINAL_RUNNER_STATUSES.has(status.status)) {
+          throw new Error("Drain queued Bridge runs before migration: " + runId);
+        }
+      }
       const state = await new DelegationSupervisorStore(repo.root).read();
       if (state && isOwnedProcessLive(state, Date.now())) throw new Error("Runner still active; stop it before conversion.");
     }

@@ -66,7 +66,7 @@ export const PiProjectIdSchema = z.string().refine(
 
 const RepoFields = z.object({
   mode: z.enum(["read", "write", "ship"]).optional(),
-  repo_id: z.string().min(1),
+  repo_id: z.string().min(1).refine(id => id === id.trim() && !hasControlCharacters(id), "Invalid repository ID"),
   display_name: z.string().min(1).optional(),
   root: z.string().min(1),
   pi_project_id: PiProjectIdSchema.optional(),

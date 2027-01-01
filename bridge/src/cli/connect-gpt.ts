@@ -277,11 +277,14 @@ async function handleMode(args: string[], configPath: string, io: CliIo) {
     io.stdout("Mode unchanged. Use runner add/remove to change delegation.");
     return 0;
   }
+  const changed = repo.mode !== mode;
   delete repo.writes;
   delete repo.operations;
   repo.mode = mode;
-  if (mode === "ship") grantShip(config, id);
-  else revoke(config, id);
+  if (changed) {
+    if (mode === "ship") grantShip(config, id);
+    else revoke(config, id);
+  }
   const result = await validateConfigDocument(config, configPath);
   if (result.issues.length) throw new CliError(result.issues[0].message);
   await writeConfigAtomic(configPath, config);

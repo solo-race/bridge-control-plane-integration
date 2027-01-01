@@ -17,8 +17,10 @@ async function runnerBuild(registry: RootRegistry, repoId: string) {
 }
 
 const WorkerStatus = z.object({
+  configFingerprint: z.string().min(1),
   serverBuild: BuildSchema.optional(),
   workers: z.array(z.object({
+    configFingerprint: z.string().nullish(),
     effectiveStatus: z.string(),
     role: z.string(),
     build: BuildSchema.nullish()
@@ -39,7 +41,8 @@ async function workerBuilds(registry: RootRegistry) {
     const result = WorkerStatus.safeParse(await client.call("codex_get_worker_status", { runner: runner.provider, limit: 100 }));
     if (!result.success) return;
     // Never substitute the freshly launched MCP client's build for a heartbeat.
-    const workers = result.data.workers.filter(row => row.role === "worker" && row.effectiveStatus === "running");
+    const workers = result.data.workers.filter(row => row.role === "worker" && row.effectiveStatus === "running"
+      && row.configFingerprint === result.data.configFingerprint);
     return { installed: result.data.serverBuild, live: workers.map(row => row.build ?? null) };
   } catch (error) {
     if (!(error instanceof RepoReaderError)) throw error;

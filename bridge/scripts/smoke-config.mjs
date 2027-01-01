@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
@@ -41,8 +42,14 @@ try {
   const config = parse(read(toml).slice(1));
   assert.deepEqual(config.repos.map(repo => repo.mode), ["read", "write", "ship"]);
   assert.equal(config.delegation_runner.enabled, undefined);
+  mkdirSync(toml + ".lock");
+  const before = read(toml);
+  assert.match(command(toml, "runner", "remove", "ship").stderr, /busy/);
+  assert.equal(read(toml), before);
+  rmSync(toml + ".lock", { recursive: true });
   run(toml, "runner", "remove", "ship");
   run(toml, "mcp", "mode", "ship", "ship");
+  run(toml, "mcp", "mode", "ship", "ship", "--reset-overrides");
   assert.doesNotMatch(run(toml, "runner", "list"), /ship/);
   assert.equal(command(toml, "runner", "add", "read").status, 1);
   run(toml, "runner", "add", "write", "--enable");
@@ -73,6 +80,14 @@ try {
     assert.equal(existsSync(migrated), false);
     db.exec("UPDATE codex_operations SET status='completed'");
   } finally { db.close(); }
+  const steering = join(home, ".local", "state", "codex-workspace", "steering");
+  mkdirSync(steering, { recursive: true });
+  const key = createHash("sha256").update(JSON.stringify([realpathSync(json), "write"])).digest("hex");
+  const binding = join(steering, key + ".json");
+  writeFileSync(binding, JSON.stringify({ operationId: "fixture", routing: { CODEX_MCP_STATE_DB: state } }));
+  assert.match(command(json, ...apply).stderr, /Runner's state environment/);
+  assert.equal(existsSync(migrated), false);
+  writeFileSync(binding, JSON.stringify({ operationId: "fixture", routing: {} }));
   run(json, ...apply);
   assert.match(run(json, ...apply), /Already migrated/);
   assert.equal(command(json, ...apply, "--grant-ship").status, 1);

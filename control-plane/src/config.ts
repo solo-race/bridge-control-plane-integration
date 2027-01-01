@@ -278,7 +278,7 @@ function bridge_grants(document: ReturnType<typeof read_bridge_document>, path: 
   const locations = [path, realpathSync.native(path), realpathSync.native(dirname(path))];
   for (const repo of document.repos) {
     const id = repo.repo_id;
-    if (id !== id.trim() || /[\0\r\n]/.test(id) || repos.has(id)) {
+    if (repos.has(id)) {
       throw new Error("Bridge repository IDs must be nonempty and unique.");
     }
     if (!is_absolute_path(repo.root) || !is_directory(repo.root)) throw new Error("Bridge roots must be absolute directories.");
