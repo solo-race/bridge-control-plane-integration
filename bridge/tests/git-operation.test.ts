@@ -1,6 +1,6 @@
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { GitStartInputSchema, type GitOperationInput } from "../src/contracts/git-remote.contract.js";
 import { readGitOperation, startGitOperation } from "../src/services/git-operation.js";
@@ -93,17 +93,30 @@ describe("tracked Git transfers", { timeout: 20_000 }, () => {
   });
 
   test("kills a long push, reports uncertainty, and does not execute a second write", async () => {
-    const { registry, root, remote } = await setup();
+    const { registry, root, remote, sandbox } = await setup();
     const marker = join(root, ".git", "attempts");
     await writeFile(join(root, ".git", "hooks", "pre-push"), [
       "#!/bin/sh", "echo attempt >> .git/attempts", "sleep 30"
     ].join("\n"), { mode: 0o755 });
     const input = { ...id, timeout_ms: 3_000, request: { action: "push", branch: "timed-out" } } as const;
-    await startGitOperation(registry, input);
+    const start = await startGitOperation(registry, input);
     await vi.waitFor(async () => expect((await readFile(marker, "utf8")).trim()).toBe("attempt"), { timeout: 4_000 });
-    expect(await finished(registry, id)).toMatchObject({
-      status: "unknown", error: { code: "GIT_TIMEOUT", retryable: false }
-    });
+    const dir = join(sandbox, ".local", "state", "codex-workspace", "git");
+    const [claim] = await readdir(dir);
+    // A pending query may hold the claim open while the worker finishes.
+    // On Windows, replacing an open destination can lose the terminal receipt.
+    const reader = await open(join(dir, claim), "r");
+    try {
+      const results = await Promise.all([finished(registry, id), finished(registry, id)]);
+      expect(results[0]).toMatchObject({
+        status: "unknown", error: { code: "GIT_TIMEOUT", retryable: false }
+      });
+      expect(results[1]).toEqual(results[0]);
+      expect(JSON.parse(await reader.readFile("utf8"))).toEqual(start);
+      expect(JSON.parse(await readFile(join(dir, claim), "utf8"))).toEqual(start);
+    } finally {
+      await reader.close();
+    }
     await expect(startGitOperation(registry, input)).rejects.toThrow(/already reserved/);
     expect((await readFile(marker, "utf8")).trim()).toBe("attempt");
     expect(await git(remote, "for-each-ref", "refs/heads/timed-out")).toBe("");
@@ -119,9 +132,15 @@ describe("tracked Git transfers", { timeout: 20_000 }, () => {
     expect(error).toMatchObject({ status: "unknown", error: { code: "GIT_ERROR", retryable: false } });
     expect(JSON.stringify(error)).not.toContain("not-a-remote-private");
     const dir = join(sandbox, ".local", "state", "codex-workspace", "git");
-    const [filename] = await readdir(dir);
+    const [claim, result] = (await readdir(dir)).sort();
+    expect(result).toMatch(/\.result\.json$/);
+    // Either record is enough to prevent replay, even if the other is lost.
+    await rm(join(dir, claim));
+    expect(await readGitOperation(registry, id)).toEqual(error);
+    await expect(startGitOperation(registry, input)).rejects.toThrow(/already reserved/);
     // A Bridge crash leaves the original durable claim but no terminal update.
-    await writeFile(join(dir, filename), JSON.stringify({ ...start, deadline_at: new Date(0).toISOString() }));
+    await writeFile(join(dir, claim), JSON.stringify({ ...start, deadline_at: new Date(0).toISOString() }));
+    await rm(join(dir, result));
     expect(await readGitOperation(registry, id)).toMatchObject({
       status: "unknown", error: { code: "GIT_RECEIPT_MISSING", retryable: false }
     });

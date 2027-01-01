@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { configExposureIssue } from "../config/store.js";
@@ -7,7 +7,7 @@ import {
 } from "../contracts/git-remote.contract.js";
 import { hasShipOperations } from "../policies/operations-defaults.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { atomicWriteFile, isAlreadyExistsError } from "../runtime/fs-helpers.js";
+import { atomicWriteFile, isAlreadyExistsError, isNotFoundError } from "../runtime/fs-helpers.js";
 import { sha256 } from "../runtime/sha256.js";
 import { serviceEvent } from "../runtime/telemetry.js";
 import { GitRemoteService } from "./git-remote-service.js";
@@ -15,15 +15,23 @@ import { OperationsPolicy } from "./operations-policy.js";
 import type { RootRegistry } from "./root-registry.js";
 
 const UNCONFIRMED = "Check local and remote state before any new action. Do not retry blindly.";
+const RESERVED = "Git operation ID already reserved. Use repo_git_operation; no new action started.";
 
-async function receiptPath(registry: RootRegistry, { repo_id, operation_id }: GitOperationInput) {
+function ignoreMissing(error: unknown) {
+  if (!isNotFoundError(error)) throw error;
+}
+
+async function receiptPaths(registry: RootRegistry, { repo_id, operation_id }: GitOperationInput) {
   // Never put receipts inside the checkout: a pull must not replace its own evidence.
   const key = sha256(JSON.stringify([registry.get(repo_id).root, repo_id, operation_id]));
-  const path = join(homedir(), ".local", "state", "codex-workspace", "git", key + ".json");
-  if (await configExposureIssue(path, registry.list().map(repo => repo.root))) {
+  const base = join(homedir(), ".local", "state", "codex-workspace", "git", key);
+  const claim = base + ".json";
+  const result = base + ".result.json";
+  const roots = registry.list().map(repo => repo.root);
+  if (await configExposureIssue(claim, roots) || await configExposureIssue(result, roots)) {
     throw new RepoReaderError("GIT_ERROR", "Git receipts must be outside all registered repositories.");
   }
-  return path;
+  return { claim, result };
 }
 
 export async function startGitOperation(registry: RootRegistry, input: GitStartInput): Promise<GitOperationResult> {
@@ -31,8 +39,9 @@ export async function startGitOperation(registry: RootRegistry, input: GitStartI
   if (!hasShipOperations(registry.get(repo_id).operations)) {
     throw new RepoReaderError("OPERATIONS_DISABLED", "Git remote actions require ship mode.");
   }
-  const path = await receiptPath(registry, input);
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const { claim, result } = await receiptPaths(registry, input);
+  if (await lstat(result).catch(ignoreMissing)) throw new RepoReaderError("GIT_ERROR", RESERVED);
+  await mkdir(dirname(claim), { recursive: true, mode: 0o700 });
   const started = Date.now();
   const receipt: GitOperationResult = {
     repo_id, operation_id, request, status: "running",
@@ -41,20 +50,18 @@ export async function startGitOperation(registry: RootRegistry, input: GitStartI
   // Exclusive creation is the claim, including across independent Bridge processes.
   // Never delete or overwrite an existing claim to recover from an ambiguous write.
   try {
-    await writeFile(path, JSON.stringify(receipt), { mode: 0o600, flag: "wx", flush: true });
+    await writeFile(claim, JSON.stringify(receipt), { mode: 0o600, flag: "wx", flush: true });
   } catch (error) {
-    if (isAlreadyExistsError(error)) {
-      throw new RepoReaderError("GIT_ERROR", "Git operation ID already reserved. Use repo_git_operation; no new action started.");
-    }
+    if (isAlreadyExistsError(error)) throw new RepoReaderError("GIT_ERROR", RESERVED);
     throw new RepoReaderError("GIT_ERROR", "Could not reserve a Git operation ID. No action started.");
   }
   // This opt-in operation outlives the initiating MCP request, not the Bridge.
-  void execute(registry, path, receipt).catch(error =>
+  void execute(registry, result, receipt).catch(error =>
     serviceEvent("git_receipt_write_failed", { repo_id, operation_id }, error));
   return receipt;
 }
 
-async function execute(registry: RootRegistry, path: string, receipt: GitOperationResult): Promise<void> {
+async function execute(registry: RootRegistry, result: string, receipt: GitOperationResult): Promise<void> {
   const { repo_id, request } = receipt;
   const remaining = Date.parse(receipt.deadline_at) - Date.now();
   const signal = AbortSignal.timeout(Math.max(0, remaining));
@@ -79,14 +86,17 @@ async function execute(registry: RootRegistry, path: string, receipt: GitOperati
     };
   }
   finished.completed_at = new Date().toISOString();
-  await atomicWriteFile(path, JSON.stringify(finished), 0o600);
+  // Publish once to a new name: Windows can refuse to replace the claim
+  // while a concurrent status query holds it open.
+  await atomicWriteFile(result, JSON.stringify(finished), 0o600);
 }
 
 export async function readGitOperation(registry: RootRegistry, input: GitOperationInput): Promise<GitOperationResult> {
-  const path = await receiptPath(registry, input);
+  const { claim, result } = await receiptPaths(registry, input);
   let receipt: GitOperationResult;
   try {
-    receipt = GitOperationResultSchema.parse(JSON.parse(await readFile(path, "utf8")));
+    const raw = await readFile(result, "utf8").catch(ignoreMissing) ?? await readFile(claim, "utf8");
+    receipt = GitOperationResultSchema.parse(JSON.parse(raw));
     if (receipt.repo_id !== input.repo_id || receipt.operation_id !== input.operation_id) throw new Error();
   } catch {
     throw new RepoReaderError("GIT_ERROR", "No verifiable Git receipt for this repository and operation ID. " + UNCONFIRMED);
