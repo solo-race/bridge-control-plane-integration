@@ -33,6 +33,13 @@ export class PathSandbox {
     if (isDelegationControlArtifact(realRepoPath)) {
       throw internalArtifactBlocked();
     }
+    // Git's linked-checkout pointers and private records are not part of
+    // this checkout's read grant, even with default excludes overridden.
+    if ([normalized, realRepoPath].some(path =>
+      /^\.git\/worktrees(?:\/|$)/i.test(path) || (!stat.isDirectory() && /^\.git$/i.test(path))
+    )) {
+      throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", "Use registered worktree IDs, not Git worktree metadata.");
+    }
     await assertRepoParents(rootReal, absolutePath, targetReal);
     if (stat.isBlockDevice() || stat.isCharacterDevice() || stat.isFIFO() || stat.isSocket()) {
       throw new RepoReaderError("UNSUPPORTED_FILE_TYPE", `Unsupported file type: ${normalized}`);

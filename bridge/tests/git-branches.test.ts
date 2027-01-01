@@ -1,5 +1,5 @@
 import { mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { describe, expect, onTestFinished, test } from "vitest";
 import { GitService } from "../src/services/git-service.js";
 import { GitReviewService } from "../src/services/git-review-service.js";
@@ -90,6 +90,23 @@ describe("registered Git worktrees", { timeout: 15_000 }, () => {
       ])
     });
     expect((await gitBranchesHandler({ repo_id: "docs" }, { registry: onlyLinked })).structuredContent?.worktrees).toHaveLength(2);
+  });
+
+  test("read overrides do not disclose linked checkout pointers or private Git records", async () => {
+    const { root, outside, registry } = await fixture();
+    const admin = await git(outside, "rev-parse", "--absolute-git-dir");
+    const privateDir = relative(root, admin).replaceAll("\\", "/");
+    expect(privateDir).toMatch(/^\.git\/worktrees\//);
+    await symlink(admin, join(root, "admin-alias"), process.platform === "win32" ? "junction" : "dir");
+    for (const path of [".git/worktrees", privateDir, "admin-alias"]) {
+      const tree = await treeHandler({ repo_id: "main", path, respect_default_excludes: false }, { registry });
+      expect(tree.structuredContent).toMatchObject({ entries: [], excluded_summary: { UNSUPPORTED_FILE_TYPE: 1 } });
+    }
+    for (const [repo_id, path] of [["main", privateDir + "/gitdir"], ["main", "admin-alias/gitdir"], ["docs", ".git"]]) {
+      const response = await fetchFileHandler({ repo_id, path, override_default_excludes: true }, { registry });
+      expect(response.structuredContent).toMatchObject({ error: { code: "UNSUPPORTED_FILE_TYPE" } });
+      expect(JSON.stringify(response)).not.toContain("private location");
+    }
   });
 
   test("nested worktrees require their own grant even through aliases and direct tree starts", async () => {
