@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 import {
   ControlPlaneOperationResponseSchema,
   ControlPlanePendingInteractionsResponseSchema,
+  ControlPlanePreflightResponseSchema,
   controlPlaneObservation
 } from "../src/runner/control-plane-contracts.js";
 import { validatePendingInteractions } from "../src/runner/pending-interaction-observation.js";
@@ -69,15 +70,20 @@ describe("Plane operation status observations", () => {
     expect(timing(turn)).toEqual({
       createdAt: at, dispatchedAt: null, completedAt: at, turnStartedAt: at, turnCompletedAt: null, timestampCorrected: true
     });
-    for (const change of [{ threadId: "other" }, { turnId: "other" }, { startedAt: "not a date" }]) {
-      expect(timing({ ...turn, ...change })).toEqual({
+    for (const unbound of [null, { ...turn, threadId: "other" }, { ...turn, turnId: "other" }, { ...turn, turnId: null }]) {
+      expect(timing(unbound)).toEqual({
         createdAt: at, dispatchedAt: null, completedAt: at, turnStartedAt: null, turnCompletedAt: null
       });
     }
+    expect(ControlPlaneOperationResponseSchema.parse({
+      ...metadata, runner: "pi_rpc", threadId: null, turnId: null,
+      turnStatus: { threadId: null, turnId: null, startedAt: at }
+    })).not.toHaveProperty("timing");
+    expect(() => timing({ ...turn, startedAt: "not a date" })).toThrow();
   });
 
   test("reports problems only for the assigned worker, never its identity or a false live turn", () => {
-    const observed = (workerId: string, effectiveStatus: string, trustedTerminal = false) =>
+    const observed = (workerId: string | null, effectiveStatus: string | null | undefined, trustedTerminal = false) =>
       controlPlaneObservation(ControlPlaneOperationResponseSchema.parse({
         ...metadata, status: trustedTerminal ? "completed" : "queued", createdAt: at,
         workerState: { workerId, effectiveStatus, lastHeartbeatAt: at, hostname: "private" },
@@ -89,8 +95,14 @@ describe("Plane operation status observations", () => {
     expect(JSON.stringify(stalled)).not.toContain("private");
     expect(publicAgentRunObservation("queued", stalled, new Date(at)).activity).toBe("not_started");
     expect(observed("private-worker", "running").workerState).toBeUndefined();
+    expect(observed("private-worker", null).workerState).toBeUndefined();
+    expect(observed(null, undefined).workerState).toBeUndefined();
     expect(observed("other", "stopped").workerState).toBeUndefined();
     expect(observed("private-worker", "exited", true).workerState).toBeUndefined();
+    expect(() => observed("private-worker", "future_worker_status")).toThrow();
+    expect(ControlPlaneOperationResponseSchema.safeParse({
+      ...metadata, workerState: { workerId: null, effectiveStatus: null, lastHeartbeatAt: "not a date" }
+    }).success).toBe(false);
   });
 
   test("preserves explicit, resolved and confirmed permissions separately through terminal reads", async () => {
@@ -121,9 +133,46 @@ describe("Plane operation status observations", () => {
       expect(run?.runner.sandbox).toBe("danger-full-access");
       expect(JSON.stringify(run)).not.toContain("/private/dir");
     }
-    expect(policy({ ...applied, appliedSource: null })).toEqual({});
-    expect(policy({ ...applied, appliedApprovalPolicy: "/private/dir" })).toEqual({});
+    expect(() => policy({ ...applied, appliedSource: null })).toThrow();
+    expect(() => policy({ ...applied, appliedApprovalPolicy: "/private/dir" })).toThrow();
     expect(policy(applied, "pi_rpc")).toEqual({});
+  });
+
+  test("accepts old Plan-only policy and preflight shapes without inferring grants", () => {
+    const preflight = {
+      ok: true, status: "ok", cwd: "/fixture", projectId: metadata.projectId,
+      checks: [], nextRecommendedAction: "none", pollRecommended: false
+    };
+    const request = {
+      mode: "plan", requestedSandbox: "read-only", effectiveSandbox: "workspace-write",
+      requestedApprovalPolicy: "on-request", effectiveApprovalPolicy: "on-request", runtimePolicyAdjusted: true
+    };
+    const legacy = {
+      ...request, sandboxFloor: "workspace-write", sandboxPolicyAdjusted: true, approvalPolicyAdjusted: false,
+      adjustmentReason: "plan_mode_requires_workspace_write"
+    };
+    const normalized = {
+      ...request, source: "configured", appliedSandbox: null, appliedApprovalPolicy: null, appliedSource: null
+    };
+    const inherited = {
+      mode: "plan", source: "codex", requestedSandbox: null, effectiveSandbox: null,
+      requestedApprovalPolicy: null, effectiveApprovalPolicy: null, runtimePolicyAdjusted: false
+    };
+    expect(ControlPlaneOperationResponseSchema.parse({
+      ...metadata, runtimePolicy: {
+        ...inherited, sandboxFloor: null, sandboxPolicyAdjusted: false, approvalPolicyAdjusted: false, adjustmentReason: null
+      }
+    }).runtimePolicy).toEqual({ ...inherited, appliedSandbox: null, appliedApprovalPolicy: null, appliedSource: null });
+    expect(ControlPlanePreflightResponseSchema.parse(preflight)).not.toHaveProperty("runtimePolicy");
+    expect(ControlPlaneOperationResponseSchema.parse({ ...metadata, runtimePolicy: legacy }).runtimePolicy).toEqual(normalized);
+    expect(ControlPlanePreflightResponseSchema.parse({ ...preflight, runtimePolicy: normalized }).runtimePolicy).toEqual(normalized);
+    for (const runtimePolicy of [
+      null, {}, { ...legacy, effectiveSandbox: "future_sandbox" }, { ...legacy, appliedSandbox: "read-only" },
+      { ...legacy, ...normalized, appliedSource: undefined }
+    ]) {
+      expect(ControlPlanePreflightResponseSchema.safeParse({ ...preflight, runtimePolicy }).success).toBe(false);
+      expect(ControlPlaneOperationResponseSchema.safeParse({ ...metadata, runtimePolicy }).success).toBe(false);
+    }
   });
 
   test("separates query mismatch, worker compatibility and slot pressure without publishing identities", () => {
@@ -152,6 +201,27 @@ describe("Plane operation status observations", () => {
         workerCompatibility: { compatibleWorkerAvailable: false, reason: "config_fingerprint_mismatch" }
       }
     });
+  });
+
+  test("keeps actual queue and command diagnostics without dropping invalid known evidence", () => {
+    const queueState = { queueStatus: "queued", queuedReason: "retry_after_worker_error" };
+    const receipt = {
+      operationId: metadata.operationId, commandId: "command", status: "failed", commandType: "codex_interrupt_turn",
+      delivery: { reason: "target_changed" }, result: { requestAccepted: false }
+    };
+    const operation = { ...metadata, queueState, controls: { commands: [receipt], steers: [], truncated: false } };
+    expect(ControlPlaneOperationResponseSchema.parse(operation)).toMatchObject({
+      queueState, controls: operation.controls
+    });
+    for (const change of [
+      { queueState: { ...queueState, queueStatus: "unrecognized" } },
+      { queueState: { ...queueState, queuedReason: "unrecognized" } },
+      { queueState: { ...queueState, workerCompatibility: { compatibleWorkerAvailable: "yes", reason: "compatible_worker_available" } } },
+      { queueState: { ...queueState, workerCompatibility: { compatibleWorkerAvailable: true, reason: "no_live_worker" } } },
+      { configRecoveryState: { state: "unrecognized" } },
+      { controls: { ...operation.controls, commands: [{ ...receipt, delivery: { reason: "unrecognized" } }] } },
+      { sessionResult: { produced: "yes", source: "assistant" } }
+    ]) expect(ControlPlaneOperationResponseSchema.safeParse({ ...operation, ...change }).success).toBe(false);
   });
 
   test("binds normalized pending identities without accepting incomplete or uncounted questions", () => {
@@ -190,7 +260,7 @@ describe("Plane operation status observations", () => {
     const terminal = {
       ...metadata, status: "completed",
       sessionResult: { produced: true, source: "assistant" },
-      executionEvidence: { truncated: false, actions: [{ ...action, command: "private command", output: "private" }] },
+      executionEvidence: { truncated: false, actions: [{ ...action, output: "private" }] },
       finalReport: { threadId: metadata.threadId, turnId: metadata.turnId, text: "Done.", truncated: false, structured: { private: true } }
     };
     const projected = ControlPlaneOperationResponseSchema.parse(terminal);
@@ -199,12 +269,17 @@ describe("Plane operation status observations", () => {
     expect(projected.executionEvidence).toEqual({ truncated: false, actions: [action] });
     expect(ControlPlaneOperationResponseSchema.parse({
       ...terminal, executionEvidence: { truncated: false, actions: [
-        { ...action, command: "git diff", test: "cat secrets" },
-        { ...action, command: "git show private", test: "corepack pnpm test" }
+        { ...action, command: "git diff", test: null },
+        { ...action, command: null, test: "corepack pnpm test" }
       ] }
     }).executionEvidence?.actions).toEqual([
-      { ...action, command: "git diff", test: null }, { ...action, test: "corepack pnpm test" }
+      { ...action, command: "git diff", test: null }, { ...action, command: null, test: "corepack pnpm test" }
     ]);
+    for (const invalid of [{ command: "git show private" }, { test: "cat secrets" }]) {
+      expect(ControlPlaneOperationResponseSchema.safeParse({
+        ...terminal, executionEvidence: { truncated: false, actions: [{ ...action, ...invalid }] }
+      }).success).toBe(false);
+    }
     for (const change of [{ threadId: "other" }, { turnId: "other" }, { status: "running" }]) {
       expect(ControlPlaneOperationResponseSchema.parse({ ...terminal, ...change })).not.toHaveProperty("finalReport");
     }

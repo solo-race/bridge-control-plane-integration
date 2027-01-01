@@ -87,20 +87,50 @@ export const ControlPlaneHealthResponseSchema = z.object({
 
 const Sandbox = z.enum(["read-only", "workspace-write", "danger-full-access"]);
 const Approval = z.enum(["never", "on-request", "on-failure", "untrusted"]);
-// Null effective means native defaults; null applied means no confirmation.
-// Never turn a requested value or an echoed config object into a receipt.
-const RuntimePolicy = z.object({
-  mode: z.enum(["default", "plan"]),
-  source: z.enum(["codex", "configured"]),
+const RuntimePolicyRequest = z.object({
   requestedSandbox: Sandbox.or(z.literal("respect_existing")).nullable(),
   requestedApprovalPolicy: Approval.or(z.enum(["respect_existing", "never_auto_approve"])).nullable(),
   effectiveSandbox: Sandbox.nullable(),
   effectiveApprovalPolicy: Approval.nullable(),
+  runtimePolicyAdjusted: z.boolean()
+});
+// Null effective means native defaults; null applied means no confirmation.
+// Never turn a requested value or an echoed config object into a receipt.
+const RuntimePolicy = RuntimePolicyRequest.extend({
+  mode: z.enum(["default", "plan"]),
+  source: z.enum(["codex", "configured"]),
   appliedSandbox: Sandbox.nullable(),
   appliedApprovalPolicy: Approval.nullable(),
-  appliedSource: z.enum(["thread/start", "thread/resume", "thread/fork"]).nullable(),
-  runtimePolicyAdjusted: z.boolean()
+  appliedSource: z.enum(["thread/start", "thread/resume", "thread/fork"]).nullable()
 }).refine(p => p.appliedSource !== null || (p.appliedSandbox === null && p.appliedApprovalPolicy === null));
+
+// Only the old Plan-only shape lacked applied evidence. In particular, a
+// partial modern receipt must not fall back to the old shape.
+const LegacyPlanPolicy = RuntimePolicyRequest.extend({
+  mode: z.literal("plan"),
+  source: z.literal("codex").optional(),
+  appliedSandbox: z.never().optional(),
+  appliedApprovalPolicy: z.never().optional(),
+  appliedSource: z.never().optional(),
+  sandboxFloor: Sandbox.nullable(),
+  sandboxPolicyAdjusted: z.boolean(),
+  approvalPolicyAdjusted: z.boolean(),
+  adjustmentReason: z.enum([
+    "plan_mode_requires_workspace_write", "plan_mode_uses_configured_sandbox_floor",
+    "plan_mode_uses_configured_runtime_policy", "plan_mode_uses_configured_approval_policy"
+  ]).nullable()
+}).refine(p => p.source !== "codex" || (
+  p.requestedSandbox === null && p.requestedApprovalPolicy === null && p.effectiveSandbox === null
+  && p.effectiveApprovalPolicy === null && p.sandboxFloor === null && !p.runtimePolicyAdjusted
+)).transform((p): z.infer<typeof RuntimePolicy> => ({
+  ...RuntimePolicyRequest.parse(p),
+  mode: p.mode,
+  source: p.source ?? "configured",
+  appliedSandbox: null,
+  appliedApprovalPolicy: null,
+  appliedSource: null
+}));
+const WireRuntimePolicy = z.union([RuntimePolicy, LegacyPlanPolicy]);
 
 const PreflightCheckSchema = z.object({
   name: z.string().min(1).max(200),
@@ -113,7 +143,7 @@ export const ControlPlanePreflightResponseSchema = z.object({
   status: z.enum(["ok", "warning", "error", "ready", "degraded", "failed"]),
   cwd: z.string().min(1).max(32_768),
   projectId: BoundedIdSchema,
-  runtimePolicy: RuntimePolicy.optional().catch(undefined),
+  runtimePolicy: WireRuntimePolicy.optional(),
   checks: z.array(PreflightCheckSchema).max(100),
   nextRecommendedAction: z.string().min(1).max(200),
   pollRecommended: z.boolean()
@@ -205,22 +235,20 @@ const WorkerIssue = z.object({
 // Queue capacity, submitter/worker compatibility and query/operation mismatch
 // are independent signals. Keep the codes, not worker identities or fingerprints.
 const QueueDiagnosticsSchema = z.object({
-  queueStatus: z.string().min(1).max(100).pipe(
-    z.enum([...ControlPlaneOperationStatusValueSchema.options, "legacy_inline", "scheduled"]).catch("unknown")
-  ),
-  queuedReason: z.string().max(200).nullable().pipe(z.enum([
+  queueStatus: z.enum([...ControlPlaneOperationStatusValueSchema.options, "legacy_inline", "scheduled"]),
+  queuedReason: z.enum([
     ...WorkerUnavailableReasonSchema.options, "waiting_for_worker", "global_slot_limit", "project_slot_limit",
     "agent_slot_limit", "thread_slot_limit", "write_project_slot_limit", "resource_lock_conflict",
-    "app_server_backpressure", "idempotent_existing_operation"
-  ]).nullable().catch(null)).optional(),
+    "app_server_backpressure", "idempotent_existing_operation", "retry_after_worker_error"
+  ]).nullable().optional(),
   workerCompatibility: z.object({
     compatibleWorkerAvailable: z.boolean(),
     reason: z.enum([...WorkerUnavailableReasonSchema.options, "compatible_worker_available", "unknown_submitter_config"])
-  }).optional().catch(undefined)
+  }).refine(value => value.compatibleWorkerAvailable === (value.reason === "compatible_worker_available")).optional()
 });
 
 export const ControlPlaneObservationSchema = z.object({
-  runtimePolicy: RuntimePolicy.optional().catch(undefined),
+  runtimePolicy: RuntimePolicy.optional(),
   timing: z.object({
     createdAt: ObservationTime,
     dispatchedAt: ObservationTime,
@@ -231,7 +259,7 @@ export const ControlPlaneObservationSchema = z.object({
   }).optional(),
   workerState: WorkerIssue.optional(),
   queueState: QueueDiagnosticsSchema.optional(),
-  configRecoveryState: z.object({ state: z.literal("mismatch") }).optional().catch(undefined),
+  configRecoveryState: z.object({ state: z.literal("mismatch") }).optional(),
   executionObservation: z.object({
     state: z.enum(["not_started", "current", "unknown", "terminal"]),
     recordedStatus: ControlPlaneOperationStatusValueSchema.optional(),
@@ -276,8 +304,8 @@ export const ControlPlaneObservationSchema = z.object({
 
 type ControlPlaneObservation = z.infer<typeof ControlPlaneObservationSchema>;
 
-// Plane sends labels, not command lines. Ignore unfamiliar labels rather
-// than treating arbitrary text as a safe display value or a test receipt.
+// Plane sends labels, not command lines. Unknown invocations have a null label;
+// an arbitrary string is not a safe display value or a test receipt.
 const CommandLabel = z.string().max(64).regex(
   /^(?:git (?:status|diff|log|show|add|commit|restore|switch|branch|fetch|pull|push)|(?:corepack )?(?:pnpm|npm|yarn|bun)(?: run)? (?:build|lint|typecheck|install)|(?:cargo|go|dotnet) build|tsc|eslint|rg|grep|cat|ls|find|sed|apply_patch)$/
 );
@@ -290,8 +318,8 @@ export const ControlPlaneExecutionEvidenceSchema = z.object({
   actions: z.array(z.object({
     kind: z.enum(["command", "read", "write", "search", "image", "agent", "tool"]),
     outcome: z.enum(["succeeded", "failed", "unknown"]),
-    command: CommandLabel.nullish().catch(undefined),
-    test: TestLabel.nullable().catch(null),
+    command: CommandLabel.nullish(),
+    test: TestLabel.nullable(),
     exitCode: z.number().int().nullable(),
     durationMs: z.number().int().nonnegative().nullable(),
     observedAt: z.string().max(64).datetime({ offset: true })
@@ -349,7 +377,7 @@ const CommandReceipt = z.object({
       "rpc_rejected", "deadline_elapsed", "already_requested", "dispatch_unconfirmed", "worker_stopped",
       "command_failed", "worker_exited", "target_changed", "app_server_exited", "interaction_resolved",
       "interaction_expired", "interaction_orphaned", "turn_terminal"
-    ]).optional().catch(undefined),
+    ]).optional(),
     ...TimestampCorrection
   })
 });
@@ -403,18 +431,22 @@ const ControlPlaneOperationFieldsSchema = z.object({
   ...TurnIdentity.shape,
   workflowId: NullableIdSchema,
   ...ControlPlaneObservationSchema.omit({ timing: true }).shape,
+  runtimePolicy: WireRuntimePolicy.optional(),
   createdAt: ObservationTime,
   startedAt: ObservationTime,
   completedAt: ObservationTime,
   ...TimestampCorrection,
   turnStatus: z.object({
-    threadId: BoundedIdSchema,
-    turnId: BoundedIdSchema,
+    threadId: NullableIdSchema,
+    turnId: NullableIdSchema,
     startedAt: ObservationTime,
     completedAt: ObservationTime,
     ...TimestampCorrection
-  }).optional().catch(undefined),
-  workerState: WorkerIssue.extend({ workerId: BoundedIdSchema }).optional().catch(undefined),
+  }).nullish(),
+  workerState: WorkerIssue.extend({
+    workerId: NullableIdSchema,
+    effectiveStatus: WorkerIssue.shape.effectiveStatus.or(z.literal("running")).nullish()
+  }).optional(),
   queueState: QueueDiagnosticsSchema.extend({ workerId: NullableIdSchema.optional() }).optional(),
   sessionResult: ControlPlaneSessionResultSchema.nullish(),
   executionEvidence: ControlPlaneExecutionEvidenceSchema.nullish(),
@@ -441,8 +473,9 @@ const ControlPlaneOperationFieldsSchema = z.object({
 // Plane starts the operation clock on its first dispatch, before the App
 // Server starts a turn. Neither wall interval measures active model time.
 function operationTiming(value: z.output<typeof ControlPlaneOperationFieldsSchema>) {
-  const turn = value.turnStatus && value.turnStatus.threadId === value.threadId
-    && value.turnStatus.turnId === (value.turnId ?? value.turn_id) ? value.turnStatus : undefined;
+  const turn = value.turnStatus?.threadId && value.turnStatus.turnId
+    && value.turnStatus.threadId === value.threadId && value.turnStatus.turnId === (value.turnId ?? value.turn_id)
+    ? value.turnStatus : undefined;
   if (!value.createdAt && !value.startedAt && !value.completedAt && !turn?.startedAt && !turn?.completedAt
     && !value.timestampCorrected && !turn?.timestampCorrected) return;
   return {
@@ -476,7 +509,8 @@ const projectControlPlaneOperation = (value: z.output<typeof ControlPlaneOperati
     ...value, timing: operationTiming(value),
     // A worker heartbeat is not turn liveness. Only report an observed issue
     // with the worker assigned to this operation, never an identity.
-    workerState: value.workerState && value.workerState.workerId === value.queueState?.workerId
+    workerState: value.workerState?.workerId && value.workerState.workerId === value.queueState?.workerId
+      && value.workerState.effectiveStatus && value.workerState.effectiveStatus !== "running"
       && !value.reconciliationState?.trustedTerminal ? WorkerIssue.parse(value.workerState) : undefined
   }),
   ...(value.queueState === undefined ? {} : { queueState: value.queueState }),
