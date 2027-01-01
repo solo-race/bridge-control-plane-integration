@@ -6,7 +6,7 @@ import { isPathWithinRoot } from "./path-sandbox.js";
 import type { RootRegistry } from "./root-registry.js";
 
 export class ReceiptError extends Error {
-  constructor(readonly issue: "PATH_REJECTED" | "INVALID") {
+  constructor(readonly issue: "PATH_REJECTED" | "INVALID" | "UNAVAILABLE") {
     super(issue);
   }
 }
@@ -36,14 +36,24 @@ export async function receiptDirectory(registry: RootRegistry, kind: "delivery" 
     }
     const projected = join(canonical, relative(ancestor, selected));
     assertPrivate(projected);
+    // A realpath can resolve to a regular file. Windows can return ENOENT
+    // below it, which would otherwise look like a missing optional receipt.
+    await assertDirectory(canonical);
     if (ancestor === selected) return projected;
     if (!create) return undefined;
     // Create using the checked canonical ancestor, not an alias that may have moved.
     await mkdir(projected, { recursive: true, mode: 0o700 });
     const directory = await realpath(projected);
     assertPrivate(directory);
+    await assertDirectory(directory);
     return directory;
   }
+}
+
+async function assertDirectory(path: string) {
+  const stat = await lstat(path);
+  if (stat.isSymbolicLink()) throw new ReceiptError("PATH_REJECTED");
+  if (!stat.isDirectory()) throw new ReceiptError("UNAVAILABLE");
 }
 
 // Receipts are generated regular files. Never follow a link or junction in an

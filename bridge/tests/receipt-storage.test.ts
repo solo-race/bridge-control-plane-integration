@@ -51,11 +51,17 @@ test("delivery checks both slots independently after validating one directory", 
 
 test("delivery reports expected I/O separately from a redacted internal defect", async () => {
   const { artifact, parent, registry } = await setup();
-  await mkdir(parent, { recursive: true });
-  await writeFile(join(parent, "delivery"), "not a directory");
   const warnings: string[] = [];
   await queryDelivery(artifact, null, warnings);
+  expect(warnings).toEqual([]);
+  await mkdir(parent, { recursive: true });
+  const blocked = join(parent, "delivery");
+  await writeFile(blocked, "not a directory");
+  await queryDelivery(artifact, null, warnings);
   expect(warnings).toEqual(["DELIVERY_RECEIPT_UNAVAILABLE"]);
+  await expect(recordDelivery(artifact, { at: new Date().toISOString(), offset: 0, code: "FILE_CHANGED" }))
+    .resolves.toBe("DELIVERY_RECEIPT_UNAVAILABLE");
+  await expect(readFile(blocked, "utf8")).resolves.toBe("not a directory");
   vi.spyOn(registry, "list").mockImplementation(() => { throw new TypeError("secret=internal-private-value"); });
   const log = vi.spyOn(console, "error").mockImplementation(() => {});
   await queryDelivery(artifact, null, warnings);
