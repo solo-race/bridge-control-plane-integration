@@ -71,8 +71,8 @@ type SubmissionRejectionCode = SubmitRejectionCode
   | "CODEX_BASELINE_CHANGED_BEFORE_SUBMISSION"
   | "RUNNER_HANDOFF_CHANGED_BEFORE_SUBMISSION";
 
-async function readReadyPreflight(adapter: CodexControlPlaneAdapter) {
-  const preflight = await adapter.preflight();
+async function readReadyPreflight(adapter: CodexControlPlaneAdapter, run: EligibleDelegationRun["run"]) {
+  const preflight = await adapter.preflight(run.runner);
   if (!preflight.ok || !["ok", "ready", "warning"].includes(preflight.status)) {
     const accountBlocked = preflight.checks.some(({ name, status }) => name === "account" && status === "error");
     throw controlPlaneCallFailed("preflight", accountBlocked
@@ -300,7 +300,7 @@ export async function reconcileOwnedSubmission(
       if (expectedProjectId === null) {
         // Pi bindings always carry a project ID (enforced by the state schema),
         // so a null one here can only be a Codex state awaiting preflight.
-        const preflight = await readReadyPreflight(adapter);
+        const preflight = await readReadyPreflight(adapter, selected.run);
         expectedProjectId = preflight.projectId;
       }
 
@@ -340,7 +340,9 @@ export async function reconcileOwnedSubmission(
           projectId = state.project_id ?? consumer.registry.get(selected.repoId).pi_project_id;
         }
       } else {
-        projectId = (await readReadyPreflight(adapter)).projectId;
+        // A checkpointed submission is a lookup only. Reapplying today's
+        // defaults could hide yesterday's accepted operation after a lost ACK.
+        projectId = state.project_id ?? (await readReadyPreflight(adapter, selected.run)).projectId;
       }
     } catch (error) {
       // A missing executable or account can fail these checks even when
@@ -356,12 +358,16 @@ export async function reconcileOwnedSubmission(
       if (
         status.status !== "claimed"
         || mayHaveSubmitted
-        || attempt !== undefined
         || !(error instanceof RepoReaderError)
         || error.code !== "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
         || error.diagnostics.tool !== "codex_preflight_project_run"
-        || error.diagnostics.upstream_code !== "INVALID_ARGUMENT"
       ) throw error;
+      const { upstream_code: code, field } = error.diagnostics;
+      if (code === "CODEX_PERMISSION_DENIED") {
+        await recordLastFailure(consumer, selected, error.diagnostics);
+        return await closeRejectedSubmission(consumer, selected, status, code, typeof field === "string" ? field : undefined);
+      }
+      if (attempt !== undefined || code !== "INVALID_ARGUMENT") throw error;
       await recordLastFailure(consumer, selected, error.diagnostics);
       return await closeRejectedSubmission(consumer, selected, status, error.code);
     }

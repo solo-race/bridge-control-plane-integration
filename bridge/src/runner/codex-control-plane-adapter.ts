@@ -77,15 +77,17 @@ export class CodexControlPlaneAdapter {
     return parseResponse(tool, response, ControlPlaneWorkerStatusSchema).admission;
   }
 
-  async preflight(): Promise<ControlPlanePreflight> {
+  async preflight(
+    { sandbox, approval_policy }: Pick<AgentRunnerMetadata, "sandbox" | "approval_policy"> = {}
+  ): Promise<ControlPlanePreflight> {
     const root = this.requireApprovedRoot();
-    const response = await this.callAndParse("codex_preflight_project_run", {
+    return this.callAndParse("codex_preflight_project_run", {
       project_id: root,
       cwd: root,
       workflow_kind: "write",
+      sandbox, approval_policy,
       live_probe: false
     }, ControlPlanePreflightResponseSchema);
-    return response;
   }
 
   async submit(

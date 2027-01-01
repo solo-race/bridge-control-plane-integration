@@ -96,6 +96,11 @@ it("verifies an inline review's existing source and rejects unattested detached 
   });
   await service.operations.run_operation(started.reviewOperationId);
   expect(review).not.toHaveBeenCalled();
+  expect(service.operations.codex_get_operation_status({ operation_id: started.reviewOperationId })).toMatchObject({
+    status: "failed", turnId: null, reconciliationState: {
+      trustedTerminal: true, preTurnRejection: { code: "CODEX_PERMISSION_DENIED", field: "sandbox" },
+    },
+  });
   expect(service.workflows.codex_get_workflow_status({ workflow_id: started.workflowId })).toMatchObject({
     status: "failed", runtimePolicy: {
       appliedSource: "thread/resume", requestedSandbox: "danger-full-access", appliedSandbox: "read-only", appliedApprovalPolicy: "never",
@@ -173,6 +178,37 @@ it("creates a source once, records uncertainty before review/start, and never re
   expect(review).toHaveBeenCalledExactlyOnceWith({
     thread_id: "thread", target: { type: "uncommittedChanges" }, delivery: "inline", timeout_seconds: 300,
     before_write: expect.any(Function),
+  });
+});
+
+it.each(["immediate", "late"])("holds an inline review on a mismatched %s thread receipt without replay", async timing => {
+  const { service, storage, project_id } = service_fixture({ execution_mode: "worker" });
+  const { reviewOperationId: id, workflowId: workflow_id } = service.reviews.codex_start_review_workflow({
+    project_id, target_type: "custom", instructions: "hold review receipt", delivery: "inline",
+    sandbox: "read-only", timeout_seconds: 1,
+  });
+  const app = await service.app();
+  const review = vi.spyOn(app, "review_start");
+  if (timing === "immediate") review.mockImplementation(async options => {
+    options.before_write!(47, app.process_generation);
+    return {
+      reviewThreadId: "detached", turn: { id: "review-turn" },
+      _processGeneration: app.process_generation, _requestId: 47,
+    };
+  });
+  await service.operations.run_operation(id);
+  if (timing === "late") await app.request("release/receipt", {}, 2);
+  await service.operations.run_operation(id);
+  expect(review).toHaveBeenCalledOnce();
+  expect(storage.get_operation(id)).toMatchObject({
+    chat_id: "thread", turn_id: null, status: "running", phase: "recovery_pending", attempt_count: 1,
+  });
+  expect(storage.get_tracked_turn("review-turn")).toBeNull();
+  expect(storage.get_workflow(workflow_id)).toMatchObject({
+    review_source_thread_id: "thread", review_thread_id: null, review_turn_id: null,
+  });
+  expect(service.workflows.codex_get_workflow_status({ workflow_id })).toMatchObject({
+    phase: "recovery_pending", finalReport: null, runtimePolicy: { appliedSandbox: "read-only" },
   });
 });
 

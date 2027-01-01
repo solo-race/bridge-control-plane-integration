@@ -158,6 +158,13 @@ changing mode, defaults, allowlists or worker version.
   A replay with changed permission inputs is rejected, not resubmitted.
   App Server rejection, missing required evidence or a policy mismatch fails
   the operation before model input. Inspect `lastError` and `runtimePolicy`.
+  For a failed operation with no turn, `reconciliationState.preTurnRejection`
+  distinguishes a local or attestation refusal (`CODEX_PERMISSION_DENIED`)
+  from a matched thread RPC error (`CODEX_SEND_FAILED`, with its method).
+  Only the former establishes a policy refusal. A timeout, malformed reply
+  or error text alone is not authoritative. Neither code implies a turn ran.
+  Upgrade client and worker together: both permission modes now require a
+  matching permission contract in the worker fingerprint.
 
 For example, requesting Full Access without an approval override in inheritance
 mode may produce this `codex_get_operation_status` block:

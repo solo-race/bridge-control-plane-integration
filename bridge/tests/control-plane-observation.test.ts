@@ -41,6 +41,25 @@ const current = {
 } as const;
 
 describe("Plane operation status observations", () => {
+  test("requires explicit pre-turn evidence bound to a failed operation, not message text", () => {
+    const rejection = { code: "CODEX_SEND_FAILED", method: "thread/resume" };
+    const state = { trustedTerminal: true, terminalEvidenceSource: "operation.pre_turn_rejection", terminalEventAt: at,
+      preTurnRejection: rejection };
+    const operation = { ...metadata, phase: "failed", status: "failed", turnId: null, reconciliationState: state };
+    expect(ControlPlaneOperationResponseSchema.parse(operation).reconciliationState).toEqual(state);
+    for (const change of [
+      { runner: "pi_rpc" }, { status: "completed" }, { turnId: metadata.turnId },
+      { reconciliationState: { ...state, preTurnRejection: undefined } },
+      { reconciliationState: { ...state, preTurnRejection: { ...rejection, method: "turn/start" } } },
+      { reconciliationState: { ...state, trustedTerminal: false } },
+      { reconciliationState: { ...state, terminalEvidenceSource: null } }
+    ]) expect(ControlPlaneOperationResponseSchema.safeParse({ ...operation, ...change }).success).toBe(false);
+    const generic = ControlPlaneOperationResponseSchema.parse({
+      ...operation, reconciliationState: { trustedTerminal: false }, lastError: "CODEX_PERMISSION_DENIED"
+    });
+    expect(publicAgentRunObservation("failed", controlPlaneObservation(generic), new Date(at)).activity).toBe("outcome_unknown");
+  });
+
   test("keeps dispatch, bound turn and settlement clocks distinct without trusting a supplied timing projection", () => {
     const timing = (turnStatus: unknown) => ControlPlaneOperationResponseSchema.parse({
       ...metadata, status: "completed", createdAt: at, startedAt: null, completedAt: at,

@@ -118,6 +118,12 @@ server.setRequestHandler(CallToolRequestSchema, (request, { requestId }) => {
       }
       return toolSuccess(validHealth());
     case "codex_preflight_project_run":
+      if (scenario === "preflight-allowlist" || (scenario === "submit-db-unlocked-lost-ack" && lostAckEmitted)) {
+        if (args.sandbox !== "workspace-write" || args.approval_policy !== "never") {
+          const field = args.sandbox !== "workspace-write" ? "sandbox" : "approval_policy";
+          return toolError("CODEX_PERMISSION_DENIED", "Untrusted path /private/config.", false, { field });
+        }
+      }
       if (scenario === "preflight-disallowed-root") {
         return toolError("INVALID_ARGUMENT", "cwd is outside configured allowed roots.");
       }
@@ -270,6 +276,21 @@ server.setRequestHandler(CallToolRequestSchema, (request, { requestId }) => {
         const poll = countCalls(name);
         if (poll === 3) return toolError("CODEX_STATE_BUSY", "State DB is busy.", true);
         return toolSuccess(observedOperation(operation, poll));
+      }
+      if (scenario === "observation-setup-denied") {
+        const at = "2026-12-20T12:01:00.000000+00:00";
+        return toolSuccess({
+          ...operationWithStatus(operation, "failed"), turnStatus: null, completedAt: at,
+          lastError: "private App Server error", runtimePolicy: {
+            mode: "default", source: "codex", requestedSandbox: "danger-full-access", effectiveSandbox: "danger-full-access",
+            requestedApprovalPolicy: null, effectiveApprovalPolicy: null, appliedSource: "thread/start",
+            appliedSandbox: "read-only", appliedApprovalPolicy: "on-request", runtimePolicyAdjusted: false
+          },
+          reconciliationState: {
+            trustedTerminal: true, terminalEvidenceSource: "operation.pre_turn_rejection", terminalEventAt: at,
+            preTurnRejection: { code: "CODEX_PERMISSION_DENIED", field: "sandbox", debug: "private RPC details" }
+          }
+        });
       }
       if (scenario === "observation-late-trusted" || scenario === "observation-late-untrusted") {
         return toolSuccess({

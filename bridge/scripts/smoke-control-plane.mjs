@@ -63,6 +63,7 @@ try {
   assert.equal(startup.enabled, true);
   assert.deepEqual(startup.settings.repoIds, ["approved"]);
   assert.deepEqual(startup.registry.list().map(repo => repo.repo_id), ["approved", "exposed-only"]);
+  await verifyPermissionPreflight();
   const queued = [];
   for (const [runner, label] of [["codex_app_server", "codex"], ["pi_rpc", "pi"]]) {
     const runId = `2026-12-16T120000Z-contract-${label}`;
@@ -123,6 +124,39 @@ try {
 
 function rejectedByPolicy(error) {
   return ["CODEX_PROJECT_NOT_FOUND", "INVALID_ARGUMENT"].includes(error.diagnostics?.upstream_code);
+}
+
+// Implicit configured defaults (read-only / on-request) are both disallowed.
+// Exercise real Plane validation without scheduling work on the shared worker.
+async function verifyPermissionPreflight() {
+  const adapter = new CodexControlPlaneAdapter({
+    executablePath, runner: "codex_app_server", repository: { repoId: "approved", root: repos[0].root },
+    routing: {
+      CODEX_WORKSPACE_BRIDGE_CONFIG: configPath, CODEX_MCP_STATE_DB: join(home, "permissions.sqlite3"),
+      CODEX_MCP_PERMISSION_MODE: "configured", CODEX_MCP_ALLOWED_SANDBOXES: "workspace-write",
+      CODEX_MCP_ALLOWED_APPROVAL_POLICIES: "never"
+    }
+  });
+  const denied = field => error => error.diagnostics?.upstream_code === "CODEX_PERMISSION_DENIED"
+    && error.diagnostics.field === field && !error.retryable;
+  const request = { sandbox: "workspace-write", approval_policy: "never" };
+  const runId = "2026-12-16T120000Z-contract-permission";
+  try {
+    await adapter.connect();
+    await assert.rejects(adapter.preflight(), denied("sandbox"));
+    await assert.rejects(adapter.preflight({ sandbox: request.sandbox }), denied("approval_policy"));
+    await assert.rejects(adapter.submit(runId), denied("sandbox"));
+    assert.equal((await adapter.preflight(request)).ok, true);
+    const queued = await adapter.submit(runId, request);
+    assert.equal(queued.status, "queued");
+    assert.equal(queued.runtimePolicy.effectiveSandbox, request.sandbox);
+    assert.equal(queued.runtimePolicy.effectiveApprovalPolicy, request.approval_policy);
+    assert.equal(queued.runtimePolicy.appliedSandbox, null);
+    assert.equal(queued.runtimePolicy.appliedApprovalPolicy, null);
+    process.stdout.write("Verified explicit permission overrides and definitive preflight/submit denials.\n");
+  } finally {
+    await adapter.close();
+  }
 }
 
 async function verifyWorker(queued, environment) {

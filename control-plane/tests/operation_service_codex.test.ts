@@ -217,10 +217,17 @@ it.each([
   const failed = await run({ sandbox: "danger-full-access", approval_policy: "never" });
   expect(failed).toMatchObject({
     status: "failed", turnId: null, attemptCount: 1, lastError: expect.stringContaining("App Server thread/start"),
+    turnStatus: null, reconciliationState: {
+      trustedTerminal: true, terminalEvidenceSource: "operation.pre_turn_rejection", terminalEventAt: failed.completedAt,
+      preTurnRejection: { code: "CODEX_PERMISSION_DENIED", field: appliedSandbox === "danger-full-access" ? "approval_policy" : "sandbox" },
+    },
     runtimePolicy: { requestedSandbox: "danger-full-access", effectiveSandbox: "danger-full-access", appliedSandbox,
       appliedApprovalPolicy, appliedSource: "thread/start" },
   });
   expect(JSON.stringify(failed.runtimePolicy)).not.toContain("private");
+  expect(JSON.stringify(failed.reconciliationState)).not.toContain("private");
+  expect(await service.call("codex_get_operation_status", { operation_id: failed.operationId, include_controls: true }))
+    .toMatchObject({ turnStatus: null, reconciliationState: failed.reconciliationState, runtimePolicy: failed.runtimePolicy });
   expect(storage.get_prompt_submission_by_operation(failed.operationId)?.status).toBe("failed");
   await operations.run_operation(failed.operationId);
   expect(start).toHaveBeenCalledTimes(1);
@@ -234,7 +241,10 @@ it("rechecks local authorization on dispatch and on inherited receipts", async (
   const queued = submit({ sandbox: "danger-full-access" });
   config.allowed_sandboxes = ["read-only"];
   await operations.run_operation(queued.operationId);
-  expect(status(queued.operationId)).toMatchObject({ status: "failed", lastError: expect.stringContaining("Local policy denies sandbox") });
+  expect(status(queued.operationId)).toMatchObject({
+    status: "failed", lastError: expect.stringContaining("Local policy denies sandbox"),
+    reconciliationState: { trustedTerminal: true, preTurnRejection: { code: "CODEX_PERMISSION_DENIED", field: "sandbox" } },
+  });
   expect(start).not.toHaveBeenCalled();
   expect(await run({ message: "inherit" })).toMatchObject({
     status: "failed", runtimePolicy: { appliedSandbox: "workspace-write", requestedSandbox: null },
@@ -251,10 +261,27 @@ it.each(["start_chat", "fork_thread"])("does not retry an explicit %s permission
     ...(operation_type === "fork_thread" && { source_thread_id: "source", cwd: project }) });
   expect(failed).toMatchObject({
     status: "failed", turnId: null, lastError: "Managed sandbox denies Full Access.",
+    reconciliationState: {
+      trustedTerminal: true, terminalEvidenceSource: "operation.pre_turn_rejection", terminalEventAt: failed.completedAt,
+      preTurnRejection: { code: "CODEX_SEND_FAILED", method: operation_type === "start_chat" ? "thread/start" : "thread/fork" },
+    },
     runtimePolicy: { effectiveSandbox: "danger-full-access", appliedSandbox: null, appliedSource: null },
   });
   await operations.run_operation(failed.operationId);
   expect(request).toHaveBeenCalledTimes(1);
+  expect(turns).not.toHaveBeenCalled();
+});
+
+it.each(["untyped-error", "conflicting-error"])("does not infer a trusted refusal from %s", async model => {
+  const { service, run } = worker();
+  const turns = vi.spyOn(await service.app(), "turn_start");
+  const failed = await run({ model, sandbox: "danger-full-access" });
+  expect(failed).toMatchObject({
+    status: "failed", turnId: null, lastError: "CODEX_PERMISSION_DENIED",
+    reconciliationState: { trustedTerminal: false, terminalEventAt: null },
+    runtimePolicy: { effectiveSandbox: "danger-full-access", appliedSandbox: null, appliedSource: null },
+  });
+  expect(failed.reconciliationState.preTurnRejection).toBeUndefined();
   expect(turns).not.toHaveBeenCalled();
 });
 
@@ -266,7 +293,10 @@ it("requires the resumed thread's own confirmation, not the previous turn's poli
   vi.spyOn(client, "thread_resume").mockResolvedValueOnce({ thread: { id: "thread" }, sandbox: { type: "readOnly" } });
   const turns = vi.spyOn(client, "turn_start");
   expect(await run({ message: "resume", operation_type: "send_message", chat_id: "thread", sandbox: "danger-full-access" }))
-    .toMatchObject({ status: "failed", runtimePolicy: { appliedSandbox: "read-only", appliedSource: "thread/resume" } });
+    .toMatchObject({
+      status: "failed", runtimePolicy: { appliedSandbox: "read-only", appliedSource: "thread/resume" },
+      reconciliationState: { trustedTerminal: true, preTurnRejection: { code: "CODEX_PERMISSION_DENIED", field: "sandbox" } },
+    });
   expect(turns).not.toHaveBeenCalled();
 });
 

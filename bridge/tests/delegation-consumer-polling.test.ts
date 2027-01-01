@@ -30,6 +30,36 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer polling", () => {
+  test("settles a bound permission refusal without claiming a turn started or leaking RPC text", async () => {
+    const fixture = await createFixture("observation-setup-denied");
+    const runId = "2026-12-20T120000Z-setup-denied";
+    const input = { repoId: "fixture", runId };
+    await writeQueuedV3Run(fixture.root, runId, { sandbox: "danger-full-access" });
+    const consumer = createConsumer(fixture);
+    await consumer.claim(input);
+    await consumer.submitClaimed(input);
+    const before = await readCalls(fixture.callLogPath);
+    const observed = await pollSubmitted(consumer, runId);
+    expect(observed).toMatchObject({
+      stopReason: "failed", observations: 1, operation: { turnId: null },
+      status: { status: "failed", execution: { trusted_terminal: true, outcome: "failed", report: null } }
+    });
+    expectPollCalls(await readCalls(fixture.callLogPath), before.length, 1);
+    const service = new AgentRunsService(fixture.root, new PathSandbox(fixture.root));
+    const { run } = await service.read({ repo_id: "fixture", run_id: runId });
+    expect(run?.events.at(-1)?.summary).toBe("control_plane_status=failed: CODEX_PERMISSION_DENIED sandbox");
+    expect(run?.control_plane).toMatchObject({
+      activity: "settled", timing: { turnStartedAt: null, turnCompletedAt: null },
+      reconciliationState: { trustedTerminal: true, terminalEvidenceSource: "operation.pre_turn_rejection",
+        preTurnRejection: { code: "CODEX_PERMISSION_DENIED", field: "sandbox" } },
+      runtimePolicy: {
+        requestedSandbox: "danger-full-access", effectiveSandbox: "danger-full-access",
+        appliedSandbox: "read-only", appliedSource: "thread/start"
+      }
+    });
+    expect(JSON.stringify(run)).not.toContain("private");
+  });
+
   test.each([
     ["observation-late-trusted", "pollSubmitted", 2],
     ["observation-late-trusted", "observeAndMapSubmitted", 2],

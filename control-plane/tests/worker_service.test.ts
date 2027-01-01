@@ -1,7 +1,8 @@
 import { expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import { hostname } from "node:os";
-import { future_iso, now_iso, type Payload } from "../src/common.js";
+import { canonical_json, future_iso, now_iso, sha256, type Payload } from "../src/common.js";
+import { config_fingerprint_summary } from "../src/diagnostic_payloads.js";
 import { COMMAND_APPROVAL_METHOD, PendingInteractionManager } from "../src/pending_interactions.js";
 import type { McpStorage } from "../src/storage.js";
 import { service_fixture } from "./service_fixture.js";
@@ -25,6 +26,32 @@ function addEntry(storage: McpStorage, id: string, queue_status: string, row: Pa
     priority: "normal", estimated_cost_class: "normal", created_at: now, updated_at: now,
   });
 }
+
+it.each([false, true])("rejects admission and claims from pre-receipt workers (inherit=%s)", async inherit_permissions => {
+  const { config, service, storage, project_id } = service_fixture({ execution_mode: "client", inherit_permissions });
+  // Reproduce the old worker's identity with the exact same paths and defaults.
+  const { codexHome, sessionsDir, codexStateDb, stateDbPath, allowedRoots } = config_fingerprint_summary(config);
+  const legacy = {
+    codexHome, sessionsDir, codexStateDb, stateDbPath, allowedRoots,
+    ...(inherit_permissions && { permissionMode: "inherit" }),
+  };
+  const worker_config_fingerprint = sha256(canonical_json(legacy, true));
+  addWorker(storage, worker_config_fingerprint);
+  const request = {
+    project_id, operation_type: "start_chat", message: "read only", sandbox: "read-only", collaboration_mode: "plan",
+  };
+  expect((await service.call("codex_submit_task", { ...request, worker_admission: "require_compatible" })).error)
+    .toMatchObject({ code: "CODEX_WORKER_UNAVAILABLE", details: { reason: "config_fingerprint_mismatch" } });
+  expect(storage.list_operations()).toEqual([]);
+  const { operationId } = await service.call("codex_submit_task", request);
+  const now = now_iso();
+  expect(storage.list_startable_operations({ now, worker_config_fingerprint })).toEqual([]);
+  const lease = { now, lease_owner: "legacy", lease_expires_at: future_iso(60), worker_config_fingerprint };
+  expect(storage.acquire_operation_lease(operationId, lease)).toBeNull();
+  expect(storage.acquire_operation_lease(operationId, {
+    ...lease, lease_owner: "current", worker_config_fingerprint: service.config_fingerprint,
+  })).toMatchObject({ lease_owner: "current" });
+});
 
 it("distinguishes stale and observe heartbeats from a live worker", () => {
   const { service, storage } = service_fixture({ execution_mode: "client" });

@@ -6,7 +6,7 @@ import {
 import { canonical_existing_path, is_allowed_path, project_id_for_path } from "./config.js";
 import { invalid_argument, permission_denied, project_not_found, send_failed } from "./errors.js";
 import {
-  extract_review_thread_id, extract_review_turn_id, extract_thread_id, operation_request_from_row,
+  extract_review_thread_id, extract_review_turn_id, extract_thread_id, operation_request_from_row, pre_turn_rejection,
   review_target_from_args, review_target_label, review_turn_initial_status, turn_status_has_trusted_terminal_evidence,
 } from "./operation_payloads.js";
 import { OPERATION_TERMINAL_STATUSES, TURN_TERMINAL_STATUSES } from "./statuses.js";
@@ -123,7 +123,9 @@ export class ReviewService {
         this.update_operation_request_fields(operation_id, {
           _review_source_thread_id: source, thread_id: source, _review_source_known: true, _runtime_policy: policy,
         });
-        storage.update_dispatch(operation_id, this.ctx.worker_owner, { chat_id: source, ...fields });
+        storage.update_dispatch(operation_id, this.ctx.worker_owner, {
+          chat_id: source, ...fields, ...(denial && pre_turn_rejection(denial)),
+        });
         if (workflow_id) {
           storage.update_workflow(workflow_id, { review_source_thread_id: source, ...fields });
           if (!resume) storage.record_workflow_event(workflow_id, {
@@ -177,6 +179,11 @@ export class ReviewService {
       const { workflow_id, project_id, cwd, chat_id: source, app_server_generation: generation } = row;
       const { _review_target: target, _review_delivery: delivery, model, approval_policy } = operation_request_from_row(row);
       const thread_id = optional_string(extract_review_thread_id(response)) || (delivery === "inline" ? source : null);
+      // Only the inline source carries an applied permission receipt. A
+      // different thread is not an ACK, nor evidence that dispatch failed.
+      if (delivery === "inline" && thread_id !== source) {
+        throw send_failed("review/start did not confirm the inline review source.");
+      }
       if (!thread_id || (delivery === "detached" && thread_id === source)) {
         throw send_failed("review/start did not identify the detached review thread.");
       }

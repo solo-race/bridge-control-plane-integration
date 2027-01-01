@@ -38,6 +38,32 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer submitClaimed", () => {
+  test.each(["never", "on-request"] as const)("checks explicit permissions instead of disallowed defaults (%s)", async approval_policy => {
+    const fixture = await createFixture("preflight-allowlist");
+    const input = { repoId: "fixture", runId: "2026-08-28T130100Z-preflight-policy" };
+    const request = { sandbox: "workspace-write", approval_policy } as const;
+    await writeQueuedV3Run(fixture.root, input.runId, request);
+    const consumer = createConsumer(fixture);
+    await consumer.claim(input);
+    const result = await consumer.submitClaimed(input);
+    const calls = await readCalls(fixture.callLogPath);
+    expect(calls[1]).toMatchObject({ name: "codex_preflight_project_run", args: { ...request, live_probe: false } });
+    if (approval_policy === "never") {
+      expect(result.status.status).toBe("running");
+      expect(calls.at(-1)).toMatchObject({ name: "codex_submit_task", args: request });
+    } else {
+      expect(result).toMatchObject({ submissionStopReason: "terminal", status: { status: "failed" } });
+      expect(calls).toHaveLength(2);
+      expect((await readEvents(fixture.root, input.runId)).at(-1)?.summary).toBe("CODEX_PERMISSION_DENIED: approval_policy");
+      expect((await new DelegationFailureStore(fixture.root).read(input.repoId, input.runId))?.last_failure).toMatchObject({
+        tool: "codex_preflight_project_run", category: "permission_denied", upstream_code: "CODEX_PERMISSION_DENIED", retry_count: 0
+      });
+      expect(await new DelegationAttemptStore(fixture.root).read(input.repoId, input.runId)).toBeUndefined();
+      expect(await new ControlPlaneStateStore(fixture.root).read(input.repoId, input.runId))
+        .toMatchObject({ project_id: null, operation_id: null });
+    }
+  });
+
   test.each([false, true])("does not retry a denied permission or settle a prior uncertain submit (replay=%s)", async replay => {
     const fixture = await createFixture("submit-denied");
     const input = { repoId: "fixture", runId: "2026-08-28T130100Z-denied" };
@@ -334,7 +360,7 @@ describe("DelegationConsumer submitClaimed", () => {
       retryable: true, diagnostics: { tool: "codex_get_worker_status", category: "sqlite_busy" }
     });
     expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
-      "codex_health_summary", "codex_preflight_project_run", "codex_get_worker_status"
+      "codex_health_summary", "codex_get_worker_status"
     ]);
     expect(await readStatus(fixture.root, input.runId)).toMatchObject({ status: "claimed", completed_at: null });
     expect(await new ControlPlaneStateStore(fixture.root).read(input.repoId, input.runId))
@@ -380,7 +406,7 @@ describe("DelegationConsumer submitClaimed", () => {
     expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", completed_at: null });
   });
 
-  test("a lost acknowledgement on the busy retry permits only a read of the original operation", async () => {
+  test("recovers a lost acknowledgement on the busy retry despite newly denied defaults", async () => {
     const fixture = await createFixture("submit-db-unlocked-lost-ack");
     const runId = "2026-08-28T130001Z-busy-lost-ack";
     const consumer = await claimRun(fixture, runId);
@@ -388,7 +414,9 @@ describe("DelegationConsumer submitClaimed", () => {
     await expect(consumer.submitClaimed(input)).rejects.toMatchObject({ code: "RUNNER_CONTROL_PLANE_PROCESS_EXITED" });
     expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", completed_at: null });
     await expect(consumer.reconcileSubmission(input)).resolves.toMatchObject({ operation: { operationId: "operation-1" } });
-    const calls = (await readCalls(fixture.callLogPath)).filter(call => call.name === "codex_submit_task");
+    const history = await readCalls(fixture.callLogPath);
+    expect(history.filter(call => call.name === "codex_preflight_project_run")).toHaveLength(1);
+    const calls = history.filter(call => call.name === "codex_submit_task");
     expect(calls.map(call => call.args.worker_admission)).toEqual(["require_compatible", "require_compatible", "existing_only"]);
     expect(calls[1]!.args).toEqual(calls[0]!.args);
     expect(calls[2]!.args).toEqual({ ...calls[0]!.args, worker_admission: "existing_only" });
@@ -659,8 +687,14 @@ describe("DelegationConsumer submitClaimed", () => {
     await consumer.claim({ repoId: "fixture", runId });
     await consumer.submitClaimed({ repoId: "fixture", runId });
 
-    const submit = (await readCalls(fixture.callLogPath)).find(({ name }) => name === "codex_submit_task");
+    const calls = await readCalls(fixture.callLogPath);
+    const submit = calls.find(({ name }) => name === "codex_submit_task");
     expect(submit?.args).toMatchObject({ operation_type: "start_chat", thread_mode: "new_thread", ...runnerOptions });
+    const preflight = calls.find(({ name }) => name === "codex_preflight_project_run");
+    for (const key of ["sandbox", "approval_policy"]) {
+      if (key in runnerOptions) expect(preflight?.args[key]).toBe(submit?.args[key]);
+      else expect(preflight?.args).not.toHaveProperty(key);
+    }
     for (const key of ["model", "reasoning_effort", "sandbox", "approval_policy"]) {
       if (!(key in runnerOptions)) expect(submit?.args).not.toHaveProperty(key);
     }

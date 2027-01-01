@@ -14,15 +14,15 @@ import { configure_logging, diagnostic_log_path, get_logger, rotated_log_paths, 
 
 afterEach(() => { vi.unstubAllEnvs(); vi.useRealTimers(); });
 
-test("existing queue fingerprints preserve spaced UTF-8, optional grants and permission mode", () => {
+test("versioned queue fingerprints preserve spaced UTF-8, optional grants and permission mode", () => {
   const config = new ServerConfig({
     inherit_permissions: false, codex_home: "/home/猫", sessions_dir: "/home/猫/sessions", codex_state_db: "/home/猫/state",
     state_db_path: "/var/db", allowed_roots: ["/a", "/β"],
   });
   const fingerprint = config_fingerprint(config);
   expect(fingerprint).toBe(process.platform === "win32"
-    ? "e9802fcdd6df4e9a9149b7c204481f6a45b597d20b6ecc25014d5f2439340559"
-    : "dc9ac32a90675a18e34acee7881ba5d0d98b65d4a16ee1144fca2095d28b313e");
+    ? "d3dd8973c44fc2f2b58164aae563ad893b1e798c85fa3b07ac35c8fbcd566876"
+    : "c276941d757ebaf33639fb40cf4910483e83331b2143b7152cf167522b07e448");
   config.codex_binary_path = "elsewhere";
   config.execution_mode = "client";
   expect(config_fingerprint_summary(config).codexBinaryPath).toBe("elsewhere");
@@ -31,8 +31,8 @@ test("existing queue fingerprints preserve spaced UTF-8, optional grants and per
   config.bridge_project_ids = { other: "β", repo: "alice" };
   config.bound_projects = { β: "/β", alice: "/a" };
   expect(config_fingerprint(config)).toBe(process.platform === "win32"
-    ? "a71a28594c70c62e107607c2f0c4eea7028da8b178c1ac4cba10b5585367356e"
-    : "6d5aa957169399e90d6878fd446d56f0f7239bfc37d941e65a9f92e4026a22ee");
+    ? "5a8915b0b4edc02ea383ecbdfda18892ea1c5547dad373722d80135fa73cd631"
+    : "ade35beade8e6268d87abfd34f56a6f8ba73821f801db6bbad5d087b09c71c88");
   config.bridge_project_ids = {};
   expect(config_fingerprint(config)).not.toBe(fingerprint);
   expect(config_fingerprint_summary(config)).toMatchObject({ bridgeProjectIds: {} });

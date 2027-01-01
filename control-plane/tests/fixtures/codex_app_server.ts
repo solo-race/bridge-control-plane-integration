@@ -76,6 +76,12 @@ for await (const line of createInterface({ input: process.stdin })) {
         emit({ id, error: { code: -32602, message: "Managed sandbox denies Full Access." } });
         break;
       }
+      if (params.model === "untyped-error" || params.model === "conflicting-error") {
+        emit({ id, error: { message: "CODEX_PERMISSION_DENIED",
+          ...(params.model === "conflicting-error" && { code: -32602 }) },
+          ...(params.model === "conflicting-error" && { result: { thread: { id: "thread" } } }) });
+        break;
+      }
       const type = params.sandbox === "danger-full-access" ? "dangerFullAccess"
         : params.sandbox === "read-only" ? "readOnly" : "workspaceWrite";
       const thread = { id: method === "thread/fork" ? "branch" : params.threadId ?? "thread" };

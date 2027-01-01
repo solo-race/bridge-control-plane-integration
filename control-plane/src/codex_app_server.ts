@@ -105,7 +105,7 @@ export class CodexAppServerClient {
   last_error: string | null = null;
   initialize_result: Payload | null = null;
   private request_id = 0;
-  private readonly pending = new Map<number, PromiseWithResolvers<unknown>>();
+  private readonly pending = new Map<number, PromiseWithResolvers<unknown> & { method: string }>();
   private readonly server_requests = new Set<string>();
   private readonly probes = new Map<number, Payload>();
   private readonly interrupts = new Map<number, { turn_id: string; reply(rejected: boolean): void }>();
@@ -381,7 +381,7 @@ export class CodexAppServerClient {
     const id = ++this.request_id;
     const generation = this.process_generation;
     const future = Promise.withResolvers<unknown>();
-    this.pending.set(id, future);
+    this.pending.set(id, { ...future, method });
     const timer = timeout_seconds == null ? null : setTimeout(() => {
       this.last_error = "request timeout: " + method;
       future.reject(timeout("Codex app-server request timed out: " + method, { method }));
@@ -635,7 +635,13 @@ export class CodexAppServerClient {
       if (future) {
         // A matched RPC error is a refusal, unlike a timeout or lost pipe:
         // the caller has a definite answer about this request.
-        if ("error" in payload) future.reject(send_failed(String(payload.error?.message || "Codex app-server error"), { rpcRejected: true }));
+        if ("error" in payload) future.reject(send_failed(String(payload.error?.message || "Codex app-server error"), {
+          rpcRejected: true,
+          // Only a well-formed, unambiguous RPC error is terminal evidence
+          // for thread setup. Its message is not a permission diagnosis.
+          ...(!("result" in payload) && Number.isInteger(payload.error?.code)
+            && typeof payload.error?.message === "string" && { method: future.method }),
+        }));
         else {
           const result = payload.result ?? null;
           this.best_effort("thread snapshot write", () => this.tracker.record_thread_snapshot(result, { received_at }));

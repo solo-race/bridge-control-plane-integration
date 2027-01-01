@@ -3,7 +3,7 @@ import { canonical_existing_path, is_allowed_path, path_key, project_id_for_path
 import { redact_payload, redact_text } from "./diagnostics.js";
 import { busy, CodexMcpError, invalid_argument, permission_denied, project_not_found, send_failed, thread_not_found } from "./errors.js";
 import { worker_event } from "./logging_utils.js";
-import { extract_thread_id, extract_turn_id, operation_request_from_row } from "./operation_payloads.js";
+import { extract_thread_id, extract_turn_id, operation_request_from_row, pre_turn_rejection } from "./operation_payloads.js";
 import { dedup_metadata_for_result } from "./operation_service_prompts.js";
 import {
   collaboration_mode, DEFAULT_TOOL_START_TIMEOUT_SECONDS, record_applied_policy, runtime_policy,
@@ -47,7 +47,10 @@ export class OperationWrites {
     const request = operation_request_from_row(this.ctx.storage.get_operation(operation_id)!);
     return {
       request_json: canonical_json({ ...request, _runtime_policy: policy }, true),
-      ...(denial && { status: "failed", phase: "failed", last_error: denial.message, completed_at: now_iso(), next_attempt_at: null }),
+      ...(denial && {
+        status: "failed", phase: "failed", last_error: denial.message, completed_at: now_iso(), next_attempt_at: null,
+        ...pre_turn_rejection(denial),
+      }),
     };
   }
 

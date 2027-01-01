@@ -65,6 +65,11 @@ export function buildObservedLifecycleStatus(
 
 export function controlPlaneStateSummary(operation: ControlPlaneOperation): string {
   const status = `control_plane_status=${operation.status}`;
+  const rejection = operation.reconciliationState?.preTurnRejection;
+  if (rejection) {
+    const detail = rejection.code === "CODEX_PERMISSION_DENIED" ? rejection.field : rejection.method;
+    return `${status}: ${rejection.code}${detail ? " " + detail : ""}`;
+  }
   return operation.runner === "pi_rpc" && operation.status === "failed" && operation.lastError
     ? `${status}: ${operation.lastError}` : status;
 }

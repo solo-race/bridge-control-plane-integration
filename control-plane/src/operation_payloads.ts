@@ -2,7 +2,7 @@ import {
   isObject, json_loads_dict, optional_string, parse_iso, required_string, safe_codex_timestamp,
   truncate_text, type Payload,
 } from "./common.js";
-import { invalid_argument } from "./errors.js";
+import { type CodexMcpError, invalid_argument } from "./errors.js";
 import { plan_quality_payload } from "./plan_quality.js";
 import {
   OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES,
@@ -72,7 +72,36 @@ export function merge_turn_messages(live: Payload, fallback: Payload, { source }
   };
 }
 
+// Thread setup can fail authoritatively before there is a turn to observe.
+// Keep only a typed policy refusal or an explicit thread RPC rejection; a
+// timeout, an error string or a failed operation label alone proves nothing.
+function rejection_receipt({ code, field, method }: Payload): Payload | null {
+  if (code === "CODEX_PERMISSION_DENIED") {
+    return { code, ...((field === "sandbox" || field === "approval_policy") && { field }) };
+  }
+  if (code === "CODEX_SEND_FAILED" && ["thread/start", "thread/resume", "thread/fork"].includes(method)) {
+    return { code, method };
+  }
+  return null;
+}
+
+export function pre_turn_rejection(error: CodexMcpError): Payload {
+  const receipt = rejection_receipt({
+    code: error.code, field: error.details.field, method: error.details.rpcRejected === true && error.details.method,
+  });
+  return receipt ? { execution_json: JSON.stringify({ preTurnRejection: receipt }) } : {};
+}
+
 export function operation_reconciliation_state(operation: Payload, turn_status: Payload | null): Payload {
+  if (!turn_status && !operation.turn_id && operation.status === "failed" && operation.phase === "failed"
+    && parse_iso(operation.completed_at) != null) {
+    const stored = json_loads_dict(operation.execution_json).preTurnRejection;
+    const rejection = isObject(stored) && rejection_receipt(stored);
+    if (rejection) return {
+      trustedTerminal: true, terminalEvidenceSource: "operation.pre_turn_rejection", terminalEvidenceRecovered: false,
+      terminalEventAt: operation.completed_at, statusCorrected: false, preTurnRejection: rejection,
+    };
+  }
   const evidence = turn_status?.terminalEvidence;
   return {
     trustedTerminal: turn_status_has_trusted_terminal_evidence(turn_status),

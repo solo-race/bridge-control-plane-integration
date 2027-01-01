@@ -3,7 +3,7 @@ import { redact_text } from "./diagnostics.js";
 import { CodexMcpError, invalid_argument } from "./errors.js";
 import { execution_json, type ExecutionEvent } from "./execution_observation.js";
 import { get_logger, worker_event } from "./logging_utils.js";
-import { operation_request_from_row, operation_review_start_attempted, operation_tool_args } from "./operation_payloads.js";
+import { operation_request_from_row, operation_review_start_attempted, operation_tool_args, pre_turn_rejection } from "./operation_payloads.js";
 import { OperationPrompts } from "./operation_service_prompts.js";
 import { OperationStatus } from "./operation_service_status.js";
 import { submit_task, type SchedulingOptions } from "./operation_service_submission.js";
@@ -214,8 +214,9 @@ export class OperationService extends OperationStatus {
         await this.run_codex_operation(operation, payload, signal);
       } catch (error) {
         const record = () => this.handle_codex_error(storage.get_operation(operation_id)!, error, signal.aborted);
-        if (error instanceof CodexMcpError && error.details.rpcRejected) await storage.persist_receipt(record);
-        else storage.transaction(record);
+        if (error instanceof CodexMcpError && (error.details.rpcRejected || error.code === "CODEX_PERMISSION_DENIED")) {
+          await storage.persist_receipt(record);
+        } else storage.transaction(record);
       }
     } finally {
       clearInterval(heartbeat);
@@ -364,6 +365,7 @@ export class OperationService extends OperationStatus {
       || (operation_type === "steer_turn" && !error.retryable))) {
       const at = now_iso();
       this.transition(operation_id, "failed", { last_error: safe, completed_at: at, next_attempt_at: null,
+        ...(!current.turn_id && pre_turn_rejection(error)),
         ...(operation_type === "steer_turn" && error.details.rpcRejected && steer_delivery_uncertain(current)
           ? { request_json: JSON.stringify({ ...operation_request_from_row(current), _steer_rejected_at: at }) } : {}),
       });

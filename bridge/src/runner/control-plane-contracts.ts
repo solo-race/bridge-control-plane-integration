@@ -253,6 +253,10 @@ export const ControlPlaneObservationSchema = z.object({
   reconciliationState: z.object({
     trustedTerminal: z.boolean(),
     terminalEvidenceSource: ObservationCode,
+    preTurnRejection: z.discriminatedUnion("code", [
+      z.object({ code: z.literal("CODEX_PERMISSION_DENIED"), field: z.enum(["sandbox", "approval_policy"]).optional() }),
+      z.object({ code: z.literal("CODEX_SEND_FAILED"), method: z.enum(["thread/start", "thread/resume", "thread/fork"]) })
+    ]).optional(),
     terminalEvidenceRecovered: z.boolean().optional(),
     terminalEventAt: ObservationTime,
     statusCorrected: z.boolean().optional(),
@@ -422,7 +426,15 @@ const ControlPlaneOperationFieldsSchema = z.object({
   nextRecommendedAction: z.string().min(1).max(200),
   recommendedPollAfterSeconds: z.number().int().nonnegative().max(86_400),
   pollRecommended: z.boolean()
-}).passthrough().superRefine(checkTurnIdentity);
+}).passthrough().superRefine(checkTurnIdentity).refine(value => {
+  const state = value.reconciliationState;
+  const rejected = state?.terminalEvidenceSource === "operation.pre_turn_rejection";
+  if (!rejected && !state?.preTurnRejection) return true;
+  // A thread refusal settles the operation, not a turn or an interruption.
+  return rejected && state?.trustedTerminal && !!state.preTurnRejection && !!state.terminalEventAt
+    && value.runner !== "pi_rpc" && value.status === "failed" && value.phase === "failed"
+    && value.turnId == null && value.turn_id == null;
+}, "Invalid pre-turn rejection receipt.");
 
 // Plane starts the operation clock on its first dispatch, before the App
 // Server starts a turn. Neither wall interval measures active model time.
