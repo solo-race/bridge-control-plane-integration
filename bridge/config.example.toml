@@ -1,0 +1,20 @@
+# Empty starter for NEW installations. Use gpt-repo mcp add.
+# [[repos]]
+# repo_id = "app"
+# root = '/srv/app' # On Windows: 'D:\Projects\app'
+# mode = "ship"
+# [repos.operations]
+# git_push_mode = "disabled"
+
+[delegation_runner]
+enabled = false
+repos = [] # Only these IDs can delegate. CLI ship registration adds its ID.
+max_concurrent_tasks = 1
+
+# [delegation_runner.control_plane]
+# executable = '/opt/workspace/control-plane/dist/server.js'
+
+[limits]
+max_files = 50
+max_bytes_per_file = 128000
+max_total_bytes = 750000

@@ -53,6 +53,7 @@ The CLI provides three practical presets:
 | `write` | Implementation | Read capabilities plus policy-checked file changes |
 | `ship` | Reviewed completion and Git sync | Write capabilities plus approved validation, recovery, staging, local commits, and explicit fetch, pull, and push |
 
+CLI ship registration also grants Runner membership. The global enable switch remains separate.
 Choose `write` instead of `ship` if you want file edits without Git mutations.
 Changing modes never enables arbitrary shell commands or deployment tools.
 
@@ -234,7 +235,7 @@ object from stdin and writes one structured result to stdout; it does not start
 the HTTP server, create an MCP session, or accept a caller-supplied repository
 root, working directory, or environment map as tool input. Configuration is
 selected at process bootstrap from the supported environment binding or the
-package-root `config.local.json` fallback.
+package-root `config.local.toml` fallback.
 
 This preserves GPT Repo policy for the configured repositories, but it is not
 an operating-system sandbox against a hostile local process owner. A process
@@ -246,7 +247,7 @@ over the same canonical registry, handlers, services, and policy boundary. It
 serves the reviewed default tool tier as MCP JSON-RPC on stdout with
 diagnostics on stderr, and it starts no HTTP listener, session manager, or
 tunnel path. Its configuration is operator bootstrap state resolved from the
-launching environment or the package-root `config.local.json` fallback, never
+launching environment or the package-root `config.local.toml` fallback, never
 a tool argument, so a client cannot supply a repository root or widen policy
 through a call. The same limits on hostile local process owners apply to that
 adapter as well.

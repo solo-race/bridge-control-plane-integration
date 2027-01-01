@@ -12,14 +12,14 @@ documentation, and other policy-approved one-file changes.
 
 `repo_write_handoff` is the dedicated handoff tool. Handoff and resume-context intent should route there, not to generic file or edit-pack writes.
 
-Writes are disabled by default. A repository must opt in through `config.local.json`, and every request still has to pass path, glob, size, secret-candidate, sandbox, unsupported-file-type, and resulting-content secret checks.
+Writes are disabled by default. A repository must opt in through `config.local.toml`, and every request still has to pass path, glob, size, secret-candidate, sandbox, unsupported-file-type, and resulting-content secret checks.
 
 ## Enable Writes
 
-Copy `config.example.json` to `config.local.json` to create a valid empty starter config, then add repositories and opt in only where writes are intended:
+Copy `config.example.toml` to `config.local.toml` to create a valid empty starter config, then add repositories and opt in only where writes are intended:
 
 ```bash
-cp config.example.json config.local.json
+cp config.example.toml config.local.toml
 ```
 
 For normal local setup, prefer the CLI modes:
@@ -32,13 +32,13 @@ pnpm run add -- /path/to/repo --mode ship
 
 - `read` keeps writes and operations disabled.
 - `write` enables broad repo-local writes guarded by hard denied paths, secret checks, path sandboxing, resulting-content secret scans, and size limits.
-- `ship` adds validation, staging, commits, recovery, cleanup, and explicit [Git fetch, pull, and push](TOOL_SURFACE.md#sync-git).
+- `ship` registration grants Runner membership and adds validation, staging, commits, recovery, cleanup, and explicit [Git fetch, pull, and push](TOOL_SURFACE.md#sync-git).
 
 `write` and `ship` use the same file-edit policy. For clone-based solo-dev setup, that policy allows repo-local paths broadly with `allowed_globs: ["**"]` while the hard deny list still blocks `.env*`, private keys, Git internals, root and nested dependency directories, common generated/cache directories, coverage, test results, and virtual environments.
 
 File edits, review, and local commits never push. [Remote Git actions](SECURITY.md#git-remote-actions) operate on commits and branches rather than file-edit globs.
 
-Manual config remains supported. The following is a full policy-shape example for documentation; replace `/absolute/path/to/repo` with a real local repository path before using it:
+Manual config remains supported. The following legacy JSON is a full policy-shape example for documentation; replace `/absolute/path/to/repo` with a real local repository path before using it:
 
 ```json
 {

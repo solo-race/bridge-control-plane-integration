@@ -195,7 +195,7 @@ describe("package startup scripts", () => {
     const workflows = await readFile(join(process.cwd(), "docs", "WRITE_WORKFLOWS.md"), "utf8");
 
     for (const doc of [readme, setup]) {
-      expect(doc).toContain("cp config.example.json config.local.json");
+      expect(doc).toContain("cp config.example.toml config.local.toml");
       expect(doc).toContain("empty");
       expect(doc).toContain("pnpm run add -- /path/to/your/repo");
     }

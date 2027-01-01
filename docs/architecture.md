@@ -29,8 +29,8 @@ resolving the scripts from the installation, not the target worktree.
 
 ## Bind by origin, not request data
 
-- **Remote:** the operator supplies the config. Exposing a repository does not
-  enable its runner. Use the same canonical paths for the unified worker and
+- **Remote:** the operator supplies the config. Ship registration grants membership but does not
+  enable the global runner. Only `delegation_runner.repos` grants delegation. Use the same canonical paths for the unified worker and
   runner; no second hand-maintained project list. Revoking exposure also
   removes runner membership. Restart long-lived services after config changes.
   Standalone control-plane deployments keep their existing configuration.

@@ -1,5 +1,8 @@
 # Migrating from 0.1.x to 0.2.0
 
+For JSON → TOML, follow the [offline switch and rollback guide](../../docs/config-migration.md).
+Existing JSON grants remain supported.
+
 Version 0.2.0 expands the public capability set and removes five overlapping
 tool names. Existing repository configuration remains supported, but unknown
 configuration fields are now rejected.

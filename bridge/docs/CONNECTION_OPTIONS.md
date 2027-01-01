@@ -68,7 +68,7 @@ Create `.env` with `cp .env.example .env`, then fill in your local tunnel settin
 CONTROL_PLANE_API_KEY=
 TUNNEL_CLIENT_BIN=/path/to/tunnel-client
 TUNNEL_CLIENT_PROFILE=gpt-repo-local
-GPT_REPO_CONFIG=./config.local.json
+GPT_REPO_CONFIG=./config.local.toml
 GPT_REPO_HOST=127.0.0.1
 PORT=8787
 GPT_REPO_LOG_FORMAT=pretty
@@ -105,7 +105,7 @@ In ChatGPT connector settings, choose Tunnel as the connection type and select o
 - The random `/t/<token>/mcp` path is guess-resistance only, not authentication.
 - Repository policy still applies: ChatGPT supplies `repo_id`, approved roots are enforced, path sandboxing and secret checks remain active, and mutating tools stay disabled unless the repo explicitly opts in.
 - Stop temporary public tunnels when done.
-- Do not commit `.env`, `config.local.json`, tunnel runtime API keys, or local tunnel profiles.
+- Do not commit `.env`, `config.local.toml`, tunnel runtime API keys, or local tunnel profiles.
 
 ## Troubleshooting
 

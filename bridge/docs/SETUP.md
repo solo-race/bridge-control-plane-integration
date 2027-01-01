@@ -87,7 +87,7 @@ project that will call the CLI, for example:
 
 ```bash
 npm install /absolute/path/to/gpt-repo-mcp-0.2.0.tgz
-npm exec -- gpt-repo list --config /absolute/path/to/config.local.json
+npm exec -- gpt-repo list --config /absolute/path/to/config.local.toml
 ```
 
 Keep your actual config outside the archive and pass its path explicitly.
@@ -98,7 +98,7 @@ recipe below.
 
 ## Create Local Config
 
-Run `cp config.example.json config.local.json`. This creates a valid empty local config with no approved repositories. `config.local.json` is ignored by git and should stay uncommitted.
+For a new installation only, run `cp config.example.toml config.local.toml`. This creates a valid empty local config with no approved repositories. `config.local.toml` is ignored by git and should stay uncommitted.
 
 ## Add A Repository
 
@@ -106,7 +106,7 @@ Run `cp config.example.json config.local.json`. This creates a valid empty local
 pnpm run add -- /path/to/your/repo
 ```
 
-The CLI adds the first approved local repository root to the empty `config.local.json`. It prompts for a permission mode when stdin is interactive: `read`, `write`, or `ship`. Non-interactive runs default to read mode.
+The CLI adds the first approved local repository root to the empty `config.local.toml`. It prompts for a permission mode when stdin is interactive: `read`, `write`, or `ship`. Non-interactive runs default to read mode.
 
 Use explicit mode flags when you want predictable setup:
 
@@ -123,6 +123,11 @@ Permission mode summary:
 | `read` | Read-only repository tools; writes and local operations stay disabled. |
 | `write` | Read tools plus broad repo-local writes guarded by hard denied paths, secret checks, path sandboxing, and size limits. |
 | `ship` | Same write policy as `write`, plus validation, local branch creation, stage, commit, recover, cleanup, and explicit Git fetch, pull, and push. |
+
+New CLI ship registrations also add Runner membership without enabling
+the global switch. Read/write do not. See [modes and overrides](../../docs/cli.md#presets-and-delegation).
+A lone `config.local.json` still works; if both files exist, specify one
+explicitly. [Switch only while idle](../../docs/config-migration.md).
 
 New `ship` registrations set `operations.git_branch_enabled` to allow creating a
 branch at the current tip in the registered checkout. Existing registrations
@@ -254,7 +259,7 @@ when stdin ends.
 Run the built entrypoint directly to check that it bootstraps:
 
 ```bash
-GPT_REPO_CONFIG=./config.local.json node dist/cli/stdio-mcp.js
+GPT_REPO_CONFIG=./config.local.toml node dist/cli/stdio-mcp.js
 ```
 
 Point a local MCP client at the same entrypoint, or at the `gpt-repo-stdio` bin
@@ -266,14 +271,14 @@ when the package is linked or installed:
     "gpt-repo-mcp": {
       "command": "node",
       "args": ["<install-root>/dist/cli/stdio-mcp.js"],
-      "env": { "GPT_REPO_CONFIG": "<path-to-config.local.json>" }
+      "env": { "GPT_REPO_CONFIG": "<path-to-config.local.toml>" }
     }
   }
 }
 ```
 
 Without `GPT_REPO_CONFIG` or `REPO_READER_CONFIG`, the process falls back to
-`config.local.json` beside the installed package. Approved roots, permission
+`config.local.toml` beside the installed package. Approved roots, permission
 modes, and all path, secret, write, validation, and Git policy checks apply
 exactly as they do over HTTP. See
 [Inspect exact schemas](TOOL_SURFACE.md#inspect-exact-schemas) for the full
@@ -288,12 +293,12 @@ For **MCP delegation** from a local client, use
 {
   "command": "node",
   "args": ["/opt/bridge/dist/cli/connect-gpt.js", "mcp", "stdio", "--enable-delegation"],
-  "env": { "GPT_REPO_CONFIG": "/opt/bridge/config.local.json" }
+  "env": { "GPT_REPO_CONFIG": "/opt/bridge/config.local.toml" }
 }
 ```
 
 Use the **same absolute config file** for both `gpt-repo runner start` and
-`gpt-repo plane worker` via `--config /opt/bridge/config.local.json`.
+`gpt-repo plane worker` via `--config /opt/bridge/config.local.toml`.
 [Enable the runner](#run-the-delegation-runner-daemon)
 for the same repo ID and checkout and [configure Pi](#queue-a-new-pi-task).
 Even a read-only review needs writes for task artifacts under
@@ -331,37 +336,26 @@ to grant access and start both processes. In a checkout, replace `gpt-repo`
 with `node dist/cli/connect-gpt.js` from `bridge/`. The runner configuration
 can also be edited directly:
 
-```jsonc
-{
-  "repos": [
-    {
-      "repo_id": "my-repo",
-      "display_name": "My Repo",
-      "root": "/absolute/path/to/my-repo",
-      "writes": { "enabled": true }
-    }
-  ],
-  "delegation_runner": {
-    "enabled": true,
-    "provider": "codex_app_server",
-    "repos": ["my-repo"],
-    "max_concurrent_tasks": 1,
-    "control_plane": {
-      "executable": "/absolute/path/to/codex-workspace/control-plane/dist/server.js",
-      "call_timeout_ms": 30000
-    },
-    "scan_interval_ms": 15000,
-    "poll_interval_ms": 5000,
-    "heartbeat_interval_ms": 30000,
-    "supervisor_stale_after_ms": 120000
-  }
-}
+```toml
+[[repos]]
+repo_id = "my-repo"
+root = '/absolute/path/to/my-repo'
+mode = "write"
+
+[delegation_runner]
+enabled = true
+repos = ["my-repo"]
+max_concurrent_tasks = 1
+
+[delegation_runner.control_plane]
+executable = '/absolute/path/to/codex-workspace/control-plane/dist/server.js'
+call_timeout_ms = 30000
 ```
 
 ```bash
 # Separate terminals, same config:
-gpt-repo plane worker --config ./config.local.json
-gpt-repo runner start --config ./config.local.json
+gpt-repo plane worker --config ./config.local.toml
+gpt-repo runner start --config ./config.local.toml
 ```
 
 `run-codex-runner --config` (or `node dist/runner/main.js --config`) uses the
@@ -517,14 +511,14 @@ After building, use the installed `gpt-repo` CLI to manage the opt-in list. Pass
 the same config file the Runner uses:
 
 ```bash
-gpt-repo runner add my-repo --config ./config.local.json
-gpt-repo runner list --config ./config.local.json
-gpt-repo runner remove my-repo --config ./config.local.json
+gpt-repo runner add my-repo --config ./config.local.toml
+gpt-repo runner list --config ./config.local.toml
+gpt-repo runner remove my-repo --config ./config.local.toml
 ```
 
 From a checkout, replace `gpt-repo` with `node dist/cli/connect-gpt.js`. Without
 `--config`, the CLI checks `GPT_REPO_CONFIG`, then `REPO_READER_CONFIG`, then
-`config.local.json` in the Bridge installation.
+`config.local.toml` in the Bridge installation.
 
 Register the repository first (see [Add A Repository](#add-a-repository)). It
 must have `writes.enabled: true` and a write policy that allows the prompt and
@@ -541,8 +535,7 @@ before restarting an existing installation.
 `runner remove` does not unregister the repository from GPT Repo MCP, cancel
 runs, or delete task history. These commands never start or restart services.
 After a change, restart the runner, worker and MCP server. An enabled runner
-needs at least one ID; set `delegation_runner.enabled` to `false` if removing
-the last member with `runner remove`.
+needs at least one ID; removing the last member disables it.
 
 
 ### Ubuntu: short local service commands
@@ -580,7 +573,7 @@ systemd could not manage the units, not that the runner configuration failed.
    binding in both units after loading the env file. Put the worker on PATH or set
    `GPT_REPO_PLANE_WORKER` to its installed absolute executable path.
    The config comes from `GPT_REPO_CONFIG`, its legacy alias, or
-   `bridge/config.local.json`. The installer links `~/.local/bin/plane`; ensure that
+   `bridge/config.local.toml`. The installer links `~/.local/bin/plane`; ensure that
    directory is on your shell PATH. The service uses the Node executable and
    PATH captured at install time (unless the environment file overrides PATH);
    it does not source interactive shell startup files.
@@ -599,7 +592,7 @@ Daily commands:
 | --- | --- |
 | `plane start` | Start worker, then runner |
 | `plane stop` | Stop runner, then worker |
-| `plane status` | Inspect both systemd units |
+| `plane status` | Compare running builds and inspect both systemd units |
 | `plane logs` | Read the last 100 combined journal entries |
 | `plane enable` / `plane disable` | Enable/disable login startup, without changing current runtime state |
 
@@ -650,7 +643,7 @@ redirected, instead of starting a second instance:
 
 ```powershell
 New-Item -ItemType Directory -Force .runtime | Out-Null
-Start-Process node -ArgumentList 'dist/runner/main.js --config config.local.json' `
+Start-Process node -ArgumentList 'dist/runner/main.js --config config.local.toml' `
   -RedirectStandardError .runtime/runner.stderr.log
 ```
 
@@ -674,9 +667,9 @@ permission to write stop intent. They also cover unclaimed queue entries.
 The separate legacy entrypoint remains available:
 
 ```bash
-node dist/cli/run-codex-cancel.js --config ./config.local.json --repo my-repo --run 2026-09-16T090000Z-my-run
+node dist/cli/run-codex-cancel.js --config ./config.local.toml --repo my-repo --run 2026-09-16T090000Z-my-run
 # or, when the package is linked or installed:
-run-codex-cancel --config ./config.local.json --repo my-repo --run 2026-09-16T090000Z-my-run
+run-codex-cancel --config ./config.local.toml --repo my-repo --run 2026-09-16T090000Z-my-run
 ```
 
 The command prints exactly one JSON line describing what it did:
@@ -779,7 +772,7 @@ admits work against that repository. Reconcile it once you have established what
 happened upstream with the same entrypoint:
 
 ```bash
-run-codex-cancel --config ./config.local.json --repo my-repo --run 2026-09-16T090000Z-my-run --clear-admission-block
+run-codex-cancel --config ./config.local.toml --repo my-repo --run 2026-09-16T090000Z-my-run --clear-admission-block
 ```
 
 It removes that one run's id from the repository's supervisor record and prints
@@ -825,43 +818,28 @@ Use GPT Repo MCP. Which repositories can you access?
 
 The default setup is read-mostly. Mutating tools are disabled by default and should only be enabled for trusted repositories.
 
-Enable them per repo in `config.local.json`:
+Enable them per repo in `config.local.toml`:
 
-```json
-{
-  "repos": [
-    {
-      "repo_id": "example-repo",
-      "writes": {
-        "enabled": true
-      },
-      "operations": {
-        "enabled": true,
-        "git_branch_enabled": true,
-        "git_stage_enabled": true,
-        "git_commit_enabled": true,
-        "validation_enabled": true,
-        "validation_test_path_globs": ["tests/**", "**/*.test.ts", "**/*.spec.ts"],
-        "cleanup_enabled": true
-      }
-    }
-  ]
-}
+```toml
+[[repos]]
+repo_id = "example-repo"
+root = '/absolute/path/to/example-repo'
+mode = "ship"
+
+[repos.operations]
+git_push_mode = "disabled"
 ```
 
 Write, validation, git, and cleanup actions are still policy-limited. The ChatGPT host approval UI is the normal confirmation point for mutating tool calls unless you choose to remember approval for the conversation.
 
 Codebase Memory is an optional local add-on rather than a package dependency. To enable graph enrichment, add a global block with the absolute path to an already installed `codebase-memory-mcp` binary:
 
-```json
-{
-  "code_intelligence": {
-    "provider": "codebase_memory",
-    "executable": "/absolute/path/to/codebase-memory-mcp",
-    "query_timeout_ms": 3000,
-    "index_timeout_ms": 1800000
-  }
-}
+```toml
+[code_intelligence]
+provider = "codebase_memory"
+executable = '/absolute/path/to/codebase-memory-mcp'
+query_timeout_ms = 3000
+index_timeout_ms = 1800000
 ```
 
 If an approved repository has no matching index, `repo_symbol_context` returns native evidence with `provider.status: "index_required"`. ChatGPT asks before calling `repo_code_index` with `action: "start"`; index status is then monitored with `action: "status"`.
@@ -870,7 +848,7 @@ If a read, write, or cleanup path is unexpectedly blocked, ask ChatGPT to run `r
 
 ## Common Failure Modes
 
-- `config.local.json` is missing: run `cp config.example.json config.local.json`.
+- `config.local.toml` is missing: run `cp config.example.toml config.local.toml`.
 - Unknown `repo_id`: run `pnpm run list`.
 - ChatGPT cannot connect through Secure MCP Tunnel: confirm `pnpm run connect:secure` is still running, refresh connector metadata, and verify the connector uses Tunnel.
 - ChatGPT cannot connect through a public tunnel: confirm the URL is public HTTPS and exactly matches the current `/t/<token>/mcp` URL.

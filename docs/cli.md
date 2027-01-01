@@ -122,12 +122,12 @@ does not certify correctness or bypass Bridge's repository review.
 Only the operator adds roots to MCP. No remote tool can register a path.
 Keep the active Bridge config **outside every exposed root**, even a read-only
 one. To expose this workspace, use an external config instead of the default
-`bridge/config.local.json`. If an old grant overlaps the config, remove it
+`bridge/config.local.toml`. If an old grant overlaps the config, remove it
 with `mcp remove` or move the config before restarting. For example, set
 the following in every Bash terminal:
 
 ```bash
-export GPT_REPO_CONFIG="$HOME/.config/gpt-repo/config.local.json"
+export GPT_REPO_CONFIG="$HOME/.config/gpt-repo/config.local.toml"
 ```
 
 Then grant read access to a specific checkout, validate, and check what a
@@ -150,6 +150,41 @@ For [resumable file delivery](../bridge/docs/WRITE_WORKFLOWS.md#resumable-file-d
 use `repo_download_file` and `repo_upload_file` directly through MCP or
 `gpt-repo tools invoke`. They use the repository's existing read and write
 permissions. No runner or worker is needed.
+
+### Presets and delegation
+
+```toml
+[[repos]]
+repo_id = "app"
+root = '/srv/app' # Windows literal: 'D:\Projects\app'
+mode = "ship"
+
+[repos.operations]
+git_push_mode = "disabled"
+
+[delegation_runner]
+enabled = false
+repos = ["app"]
+max_concurrent_tasks = 1
+```
+
+`display_name` defaults to the ID. Explicit `writes` and `operations` fields
+override preset defaults. Keep IDs, canonical roots and delegated project
+IDs unique. CLI edits preserve comments in ordinary table layouts; if an
+inline or unusual layout cannot be edited safely, edit manually and run
+`mcp check`. Retry busy edits after the other writer finishes. After a crash,
+verify no writer is running before removing a stale empty `<config>.lock` directory.
+
+- `mcp add PATH --mode ship` registers the repo **and** grants delegation
+  atomically. Read and write do not grant it. An already enabled Runner
+  will include new members on restart.
+- `mcp mode app ship` grants on a transition to ship; switching to read or
+  write revokes. Review custom policies first: `--reset-overrides` discards
+  explicit write and operations settings, including Git restrictions.
+  Reapplying the same preset does not undo revocation.
+- Only `delegation_runner.repos` confers membership. Hand-editing a mode
+  never adds an ID. `runner remove app` revokes even for ship. `runner add app`
+  explicitly enrolls a writable repo without changing its other permissions.
 
 ### Opt in to remote execution
 
@@ -188,11 +223,26 @@ To let one runner handle two independent repositories at once, set
 the runner. The default is `1`. Tasks in the same checkout still run one at a
 time. The worker's execution limits and project-wide locks still apply.
 
-`gpt-repo runner remove app` removes execution access only; if the list becomes
-empty, set `delegation_runner.enabled` to `false` before restarting.
+`gpt-repo runner remove app` removes execution access only and disables the
+runner if the list becomes empty.
 `gpt-repo mcp remove app`
 removes both grants and disables the runner when removing its last member.
 Neither cancels ongoing tasks. Restart long-lived processes after changes.
+
+### Running builds
+
+`gpt-repo plane status` compares installed artifacts to the HTTP Bridge's
+health response, Runner supervisor and matching worker heartbeats. Run with
+the same config, PORT and service environment. Linux `plane status` also
+shows systemd status. For remote checks request `include_builds: true` on
+`repo_agent_runs` for an authorized repo. This queries the configured private
+Plane MCP server, not a model. A newly started MCP server is not the worker.
+
+Compare each component's `running` and `installed`: `current`, `restart_required`,
+`mixed` or `unknown`. Missing evidence (e.g. old heartbeats or stdio-only
+Bridge from the HTTP probe) is not a successful match. Top-level `mixed`
+can be null when builds cannot be compared. Version queries alone describe
+the installed binaries and require no config, Git, worker or database.
 
 ### Private control-plane administration
 
@@ -210,6 +260,9 @@ the Bridge config. Standalone administrators can still use
 
 ## Migration
 
+[JSON → TOML: preview, drain, convert, verify and roll back](config-migration.md).
+Do not switch live operations; steer routing depends on the config realpath.
+
 | Previous entrypoint | Unified action |
 | --- | --- |
 | `gpt-repo add/remove/list/check/doctor` | `gpt-repo mcp add/remove/list/check/doctor` |
@@ -224,12 +277,13 @@ the Bridge config. Standalone administrators can still use
   Bridge run, not a new prompt. `runner cancel` records a stop request for the
   lease holder. For a new local prompt use `delegate run`.
 - Remote config precedence: `--config PATH`, `GPT_REPO_CONFIG`, legacy
-  `REPO_READER_CONFIG`, then `bridge/config.local.json` in the installation.
+  `REPO_READER_CONFIG`, then `bridge/config.local.toml` in the installation.
+  A lone `config.local.json` remains supported. If both exist, select one explicitly.
   Keep absolute, unique repo roots. Use `mcp check` before restarting.
 - The unified runner and worker use the enabled subset of Bridge repos,
   not a second registry. Their default database is
   `~/.local/state/codex-workspace/bridge/<config-path-digest>/operations.sqlite3`.
-  Moving the config changes the default. Finish live work before switching;
+  Without a migrated `state_id`, moving the config changes the default. Finish live work before switching;
   to reuse an existing compatible database set the same absolute
   `CODEX_MCP_STATE_DB` and `CODEX_HOME` on both sides. Do not assume queued
   work from different grants will replay.

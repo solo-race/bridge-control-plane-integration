@@ -72,10 +72,13 @@ Use `corepack pnpm` in place of `pnpm` if the pnpm shim is not on your PATH.
 corepack pnpm install --frozen-lockfile
 cd bridge
 pnpm run build
-cp config.example.json config.local.json
+cp config.example.toml config.local.toml
 ```
 
-The copied starter config is valid and empty.
+The starter config is empty. Copy only on a new installation. A lone `config.local.json` is still read;
+if both exist, explicitly select one. See [offline migration](../docs/config-migration.md).
+Ship registration grants Runner membership as well as Git capabilities;
+the global enable switch is separate.
 
 ### 2. Approve a repository
 
@@ -125,7 +128,7 @@ printf '{}\n' | gpt-repo tools invoke repo_list_roots
 `catalog` and `invoke` emit one JSON document on stdout. `invoke` reads one
 bounded JSON object from stdin. The runtime resolves configuration from
 `GPT_REPO_CONFIG` or `REPO_READER_CONFIG` relative to the caller's current
-directory; without either variable it looks for `config.local.json` beside the
+directory; without either variable it looks for `config.local.toml` beside the
 installed package. The selected `repo_id` still comes only from that approved
 configuration, and all existing path, secret, write, validation, and Git
 policies remain in force.

@@ -781,6 +781,10 @@ the stored operation, not the Worker.
 Recovery does not erase it. A successful status call reporting a failed
 operation is not a tool failure. Use the lifecycle fields for the current state.
 
+Set `include_builds: true` to compare Bridge, Runner and Worker builds
+[using runtime evidence](../../docs/cli.md#running-builds). For enabled members
+this queries the configured private Plane MCP server.
+
 When a local runner daemon publishes
 supervisor evidence for the repository, the same response reports its readiness,
 liveness, upstream worker status, heartbeat, last scan, and active run. It does
@@ -916,7 +920,7 @@ surface locally.
 Start the server:
 
 ```bash
-GPT_REPO_CONFIG=./config.local.json pnpm run dev
+GPT_REPO_CONFIG=./config.local.toml pnpm run dev
 ```
 
 Then open the Streamable HTTP endpoint in MCP Inspector:
@@ -943,6 +947,6 @@ The stdio adapter registers the reviewed default tier, optionally adding
 HTTP adapter registers the full registry; schemas are identical either way
 because both adapters register the same canonical contracts. Configuration is
 process bootstrap state supplied by the launching client through the
-environment or the package-root `config.local.json` fallback, never a tool
+environment or the package-root `config.local.toml` fallback, never a tool
 argument. An environment binding is resolved relative to the launching
 process's working directory.
