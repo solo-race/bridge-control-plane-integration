@@ -254,7 +254,7 @@ export function worker_row_to_tool(row: Payload): Payload {
   };
 }
 
-function command_status(row: Payload): string {
+export function command_status(row: Payload): string {
   const legacyTimeout = row.status === "running" && !row.delivery_json &&
     (json_loads_dict(row.result_json).commandTimedOut === true || String(row.last_error || "").toLowerCase().includes("timed out"));
   return legacyTimeout ? "timed_out" : row.status;

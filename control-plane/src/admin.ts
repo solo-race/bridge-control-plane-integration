@@ -112,15 +112,19 @@ async function execute({ command, values }: ReturnType<typeof parse_options>, pa
       return { ok: true, database: "absent" };
     }
     const { DatabaseSync } = await import("node:sqlite");
-    const { worker_row_to_tool } = await import("./worker_service.js");
+    const { command_status, worker_row_to_tool } = await import("./worker_service.js");
     const db = new DatabaseSync(database, { readOnly: true });
     try {
       db.exec("BEGIN"); // One read-only snapshot across all queues.
       const terminal = [...OPERATION_TERMINAL_STATUSES];
       const active = db.prepare(`SELECT 1 FROM codex_operations WHERE status NOT IN (${terminal.map(() => "?")}) LIMIT 1`).get(...terminal);
       const pending = db.prepare("SELECT 1 FROM pending_interactions WHERE status = 'pending' LIMIT 1").get();
-      const commands = db.prepare("SELECT 1 FROM codex_worker_commands WHERE status IN ('queued', 'running') LIMIT 1").get();
-      if (pending || commands) throw new Error("Drain pending interactions and Worker commands before migration.");
+      const commands = db.prepare(`SELECT status, delivery_json, result_json, last_error FROM codex_worker_commands
+        WHERE status IN ('queued', 'running')`).iterate();
+      if (pending) throw new Error("Drain pending interactions before migration.");
+      for (const row of commands) {
+        if (command_status(row) !== "timed_out") throw new Error("Drain Worker commands before migration.");
+      }
       const workers = db.prepare("SELECT * FROM codex_workers WHERE status = 'running'").all();
       if (active || workers.some(row => worker_row_to_tool(row).effectiveStatus === "running")) {
         throw new Error("Drain pending operations and stop the Worker before migration.");

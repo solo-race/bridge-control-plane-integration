@@ -170,6 +170,10 @@ test("check-idle requires an existing DB unless explicitly uninitialized, and ch
     expect((await invoke(args, 1)).error.message).toContain("Worker commands");
     db.exec("UPDATE codex_worker_commands SET status='running'");
     expect((await invoke([...args, "--allow-missing-db"], 1)).error.message).toContain("Worker commands");
+    db.exec("UPDATE codex_worker_commands SET last_error='Timed out'");
+    expect(await invoke(args)).toEqual({ ok: true, idle: true });
+    db.exec("UPDATE codex_worker_commands SET delivery_json='{}'");
+    expect((await invoke(args, 1)).error.message).toContain("Worker commands");
     db.exec("UPDATE codex_worker_commands SET status='completed'");
     expect(await invoke(args)).toEqual({ ok: true, idle: true });
     vi.stubEnv("CODEX_MCP_STATE_DB", join(home, "other.sqlite"));
