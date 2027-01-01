@@ -7,20 +7,22 @@ import {
 import { AgentSafeRedactor } from "./agent_safe_redactor.js";
 import { ProjectChatCatalog } from "./catalog.js";
 import { ChatService } from "./chat_service.js";
-import { CodexAppServerClient } from "./codex_app_server.js";
+import { CodexAppServerClient, recover_app_server_exits } from "./codex_app_server.js";
 import { isObject, new_id, now_iso, optional_string, type Payload } from "./common.js";
 import { ServerConfig } from "./config.js";
 import { config_fingerprint } from "./diagnostic_payloads.js";
 import { DiagnosticService } from "./diagnostic_service.js";
 import { redact_payload } from "./diagnostics.js";
-import { CodexMcpError, invalid_argument, send_failed } from "./errors.js";
+import { CodexMcpError, invalid_argument, send_failed, state_busy } from "./errors.js";
 import { get_logger } from "./logging_utils.js";
 import { OperationService } from "./operation_service.js";
+import { PendingInteractionManager } from "./pending_interactions.js";
 import { PiRpcRunner } from "./pi_rpc.js";
 import { ReviewService } from "./review_service.js";
 import { RuntimeService } from "./runtime_service.js";
 import { normalize_public_status_payload } from "./status_assembler.js";
 import { McpStorage } from "./storage.js";
+import { is_sqlite_busy, sqlite_busy_details } from "./storage_database.js";
 import { ThreadLifecycleService } from "./thread_lifecycle_service.js";
 import { ThreadResolver } from "./thread_resolver.js";
 import {
@@ -51,6 +53,7 @@ export class ToolService {
   readonly thread_resolver: ThreadResolver;
   readonly agent_safe_redactor = new AgentSafeRedactor();
   app_server: CodexAppServerClient | null = null;
+  readonly interactions?: PendingInteractionManager;
   readonly pi_runner: PiRpcRunner | null;
   readonly operation_tasks = new Map<string, { controller: AbortController; promise: Promise<void> }>();
   runtime_capabilities_cache: Payload | null = null;
@@ -72,9 +75,20 @@ export class ToolService {
       && process.env.CODEX_MCP_ALLOW_CROSS_CONFIG_RECOVERY === "1";
     this.storage = new McpStorage(config.state_db_path);
     this.storage.connect();
-    this.startup_recovery = this.can_execute_operations()
-      ? this.storage.recover_startup_operations({ now: now_iso() })
-      : { skipped: true, executionMode: config.execution_mode, reason: "This MCP process is not allowed to execute durable operations." };
+    try {
+      if (this.can_execute_operations()) {
+        this.interactions = new PendingInteractionManager(this.storage);
+        recover_app_server_exits(this.storage);
+        this.operations.restore_pi_outcomes();
+        this.startup_recovery = this.storage.recover_startup_operations({ now: now_iso() });
+      } else {
+        this.startup_recovery = { skipped: true, executionMode: config.execution_mode, reason: "This MCP process is not allowed to execute durable operations." };
+      }
+    } catch (error) {
+      // A failed startup cannot dispatch until recovery has run successfully.
+      this.storage.close();
+      throw error;
+    }
     this.catalog = new ProjectChatCatalog(config, this.storage);
     this.thread_resolver = new ThreadResolver({ catalog: this.catalog, storage: this.storage });
     this.pi_runner = config.pi_binary_path
@@ -88,7 +102,7 @@ export class ToolService {
 
   async app(): Promise<CodexAppServerClient> {
     this.app_server ??= new CodexAppServerClient(this.config, this.storage, this.catalog,
-      (id, response) => this.reviews.record_review_receipt(id, response));
+      (id, response) => this.reviews.record_review_receipt(id, response), this.interactions);
     await this.app_server.start();
     return this.app_server;
   }
@@ -100,7 +114,12 @@ export class ToolService {
     // pipes must unblock even when their regular deadline is minutes away.
     await Promise.allSettled([this.app_server?.stop(), this.pi_runner?.close(), ...tasks.map(t => t.promise)]);
     this.operation_tasks.clear();
-    this.storage.close();
+    this.app_server?.flush_exit_before_close();
+    try { this.operations.flush_pi_outcomes(); }
+    catch (error) {
+      if (!is_sqlite_busy(error)) throw error;
+      log.warning("Pi outcome still blocked at shutdown; keeping the operation unconfirmed.");
+    } finally { this.storage.close(); }
   }
 
   private delegated_compatibility_write_payload(name: string, args: Payload): Payload {
@@ -124,12 +143,12 @@ export class ToolService {
   }
 
   enqueue_worker_command(tool_name: string, args: Payload): Payload {
-    args = this.lifecycle.worker_arguments(tool_name, args);
+    const request = this.lifecycle.worker_request(tool_name, args);
     const commandId = new_id("cmd_");
     const now = now_iso();
     this.storage.create_worker_command({
       command_id: commandId, command_type: tool_name, status: "queued",
-      request: { toolName: tool_name, arguments: args }, created_at: now, updated_at: now,
+      request, created_at: now, updated_at: now,
     });
     const payload: Payload = {
       ok: true, commandId, commandType: tool_name, status: "queued", executionMode: this.config.execution_mode,
@@ -178,6 +197,13 @@ export class ToolService {
 
   attach_error_guidance(payload: Payload, { tool_name }: { tool_name: string }): Payload {
     if (!isObject(payload.error)) return payload;
+    // The retry-same-id guidance is not valid for a control command or a
+    // non-SQLite state conflict. Don't query a locked DB to build the error.
+    if (payload.error.code === "CODEX_STATE_BUSY") {
+      const details = payload.error.details;
+      if (details?.category !== "sqlite_busy" || !details.client_request_id) return payload;
+      return this.with_guidance(payload, build_guidance_for_error(payload.error, { tool_name }));
+    }
     return this.with_guidance(payload, build_guidance_for_error(payload.error, {
       tool_name, attempt_lookup: key => this.storage.get_agent_guidance_attempt(key),
     }));
@@ -250,7 +276,8 @@ export class ToolService {
     // Runtime-only fields are passed directly between services. An MCP caller
     // cannot use them to skip deduplication or bypass client mode.
     if (Object.keys(args).some(key => key.startsWith("_"))) throw invalid_argument("Private tool argument");
-    if (this.can_schedule_inline() && name !== "codex_get_agent_contract" && name !== "codex_get_operation_status") {
+    if (this.can_schedule_inline() && name !== "codex_get_agent_contract" && name !== "codex_get_operation_status"
+        && !(name === "codex_submit_task" && args.worker_admission === "existing_only")) {
       this.operations.schedule_recoverable_operations();
     }
     if (this.delegates_control_to_worker()) {
@@ -276,9 +303,13 @@ export class ToolService {
       }
       return this.finalize_public_result(name, result);
     } catch (error) {
-      const failure = error instanceof CodexMcpError
-        ? error : send_failed(error instanceof Error ? error.message : String(error));
-      log.warning("call failed name=%s code=%s retryable=%s", name, failure.code, failure.retryable);
+      const failure = error instanceof CodexMcpError ? error
+        : is_sqlite_busy(error) ? state_busy("MCP state DB is busy.", sqlite_busy_details(error))
+          : send_failed(error instanceof Error ? error.message : String(error));
+      // Storage already logs contended waits, with rate limiting.
+      if (failure.details.category !== "sqlite_busy") {
+        log.warning("call failed name=%s code=%s retryable=%s", name, failure.code, failure.retryable);
+      }
       return this.finalize_public_result(name, this.attach_error_guidance(failure.to_dict(), { tool_name: name }));
     }
   }

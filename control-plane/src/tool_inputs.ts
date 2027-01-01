@@ -13,6 +13,7 @@ export const DEFAULT_TOOL_START_TIMEOUT_SECONDS = 300;
 export const PI_SELECTION_FIELDS = ["provider", "model_id", "thinking_level"];
 export const PI_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 export const OPERATION_LEASE_TTL_SECONDS = 120;
+export const RESOURCE_LOCK_TTL_SECONDS = 6 * 60 * 60;
 export const OPERATION_HEARTBEAT_SECONDS = 30;
 const OUTPUT_SCHEMA_MAX_CHARS = 50_000;
 const IMAGE_INPUT_URL_MAX_CHARS = 8192;

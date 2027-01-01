@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import process from "node:process";
+import { DatabaseSync } from "node:sqlite";
 import { clearTimeout, setTimeout } from "node:timers";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, URL } from "node:url";
@@ -83,6 +84,12 @@ try {
         const preflight = await adapter.preflight();
         assert.equal(preflight.ok, true);
         assert.equal(preflight.projectId, repoId);
+        assert.deepEqual(await adapter.workerAdmission(3000), { ready: false, reason: "no_live_worker" });
+        await assert.rejects(adapter.submit(runId, { workerAdmission: "require_compatible" }),
+          error => error.diagnostics?.category === "worker_admission" && error.diagnostics.worker_reason === "no_live_worker");
+        await assert.rejects(adapter.submit(runId, { workerAdmission: "existing_only" }),
+          error => error.diagnostics?.upstream_code === "CODEX_SUBMISSION_UNCONFIRMED");
+        // Explicitly exercise the lower-level offline queue, not Runner admission.
         const operation = await adapter.submit(runId);
         assert.equal(operation.status, "queued");
         assert.equal(operation.projectId, repoId);
@@ -96,6 +103,7 @@ try {
         assert.equal(status.status, "queued");
         assert.equal(status.clientRequestId, operation.clientRequestId);
         assert.equal((await adapter.submit(runId)).operationId, operation.operationId);
+        assert.equal((await adapter.submit(runId, { workerAdmission: "existing_only" })).operationId, operation.operationId);
         queued.push({ adapter, operation });
         process.stdout.write(`Verified MCP contract ${health.contractVersion}, ${health.serverName} ${health.serverVersion}: ${runner} preflight and durable submission.\n`);
       } finally {
@@ -150,6 +158,7 @@ async function verifyWorker(queued, environment) {
           await delay(200);
         } while (Date.now() < deadline);
         assert.equal(status.status, "completed", JSON.stringify(status));
+        assert.equal((await adapter.workerAdmission(3000)).ready, true);
         assert.equal(status.clientRequestId, operation.clientRequestId);
         assert.equal(status.projectId, "approved");
         assert.ok(status.threadId && status.turnId && status.queueState?.workerId);
@@ -159,6 +168,29 @@ async function verifyWorker(queued, environment) {
       }
     }
     assert.equal(workers.size, 1, "both tasks must be delivered by the same central worker");
+    for (const { routing, reason } of [
+      { routing: { CODEX_MCP_PERMISSION_MODE: "inherit" }, reason: "config_fingerprint_mismatch" },
+      { routing: { CODEX_MCP_STATE_DB: join(home, "empty.sqlite3") }, reason: "no_live_worker" }
+    ]) {
+      const other = new CodexControlPlaneAdapter({
+        executablePath, runner: "codex_app_server", repository: { repoId: "approved", root: repos[0].root },
+        routing: { CODEX_WORKSPACE_BRIDGE_CONFIG: configPath, ...routing }
+      });
+      try {
+        await other.connect();
+        assert.deepEqual(await other.workerAdmission(3000), { ready: false, reason });
+        if (reason === "config_fingerprint_mismatch") {
+          const status = await other.getStatus(queued[0].operation.operationId);
+          assert.equal(status.configRecoveryState?.state, "mismatch");
+          assert.equal(status.queueState.workerCompatibility.compatibleWorkerAvailable, true);
+        } else {
+          await assert.rejects(other.submit("2026-12-16T120000Z-contract-codex", { workerAdmission: "existing_only" }),
+            error => error.diagnostics?.upstream_code === "CODEX_SUBMISSION_UNCONFIRMED");
+        }
+      } finally {
+        await other.close();
+      }
+    }
     process.stdout.write("Verified central worker delivery for Codex and Pi with the shared default database.\n");
     await verifyQuestionRoundTrip(environment);
   } catch (error) {
@@ -210,7 +242,11 @@ async function verifySteering(environment) {
     runner: { mode: "queued", requested_runner: "codex_app_server" }
   });
   process.env.CODEX_MCP_STATE_DB = environment.CODEX_MCP_STATE_DB;
+  delete process.env.CODEX_WORKSPACE_BRIDGE_CONFIG;
   const { registry, settings } = await resolveRunnerStartup({ configPath });
+  // Neither provider may re-select an ambient DB after resolving --config.
+  process.env.CODEX_WORKSPACE_BRIDGE_CONFIG = configPath;
+  delete process.env.CODEX_MCP_STATE_DB;
   const consumer = new DelegationConsumer({ registry, controlPlane: settings.controlPlane });
   try {
     await consumer.claim(selection);
@@ -224,7 +260,9 @@ async function verifySteering(environment) {
     assert.equal(invoke("repo_agent_runs", ref).run.control_plane_status, "running");
     const receipt = invoke("repo_steer_codex_turn", { ...ref, message: "Finish now." });
     assert.notEqual(receipt.operationId, submitted.operation.operationId);
-    const adapter = new CodexControlPlaneAdapter({ executablePath, runner: "codex_app_server", repository: { repoId: repo_id, root } });
+    const adapter = new CodexControlPlaneAdapter({
+      executablePath, runner: "codex_app_server", repository: { repoId: repo_id, root }, routing: settings.controlPlane.routing
+    });
     try {
       await adapter.connect();
       let steer;
@@ -241,10 +279,49 @@ async function verifySteering(environment) {
     process.stdout.write("Verified separate Bridge steering reaches the runner's live Codex turn.\n");
     await verifyCancellation(invoke, consumer, "codex_app_server");
     await verifyCancellation(invoke, consumer, "pi_rpc");
+    await verifyPiReceipt(invoke, consumer, environment.CODEX_MCP_STATE_DB);
   } finally {
     await consumer.close();
     delete process.env.CODEX_MCP_STATE_DB;
   }
+}
+
+async function verifyPiReceipt(invoke, consumer, path) {
+  const ref = { repo_id: repos[0].repo_id, run_id: "2026-12-16T120004Z-contract-pi-receipt" };
+  const selection = { repoId: ref.repo_id, runId: ref.run_id };
+  invoke("repo_write_codex_task", {
+    ...ref, prompt: "Report the result.", authorization_scope: ["README.md"],
+    runner: { mode: "queued", requested_runner: "pi_rpc" }
+  });
+  await consumer.claim(selection);
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(`PRAGMA busy_timeout=5000;
+      CREATE TRIGGER reject_pi BEFORE UPDATE ON codex_operations
+      WHEN NEW.request_json ->> 'runner' = 'pi_rpc' AND NEW.completed_at IS NOT NULL
+      BEGIN SELECT RAISE(ROLLBACK, 'reject final receipt'); END`);
+    const { operation } = await consumer.submitClaimed(selection);
+    // Synchronize on executor release, not elapsed time. Keep rejecting the
+    // receipt until the real Runner has made a lifecycle decision.
+    const released = db.prepare("SELECT 1 FROM codex_operations WHERE operation_id = ? AND attempt_count > 0 AND lease_owner IS NULL");
+    const deadline = Date.now() + 30_000;
+    while (!released.get(operation.operationId)) {
+      assert.ok(Date.now() < deadline, "Pi did not release its claim");
+      await delay(100);
+    }
+    const pending = await consumer.reconcileSubmission(selection);
+    assert.equal(pending.operation.status, "running");
+    assert.equal(pending.operation.pollRecommended, true);
+    assert.equal(pending.status.status, "running");
+  } finally {
+    db.exec("DROP TRIGGER IF EXISTS reject_pi");
+    db.close();
+  }
+  const result = await consumer.pollSubmitted(selection, { signal: globalThis.AbortSignal.timeout(30_000) });
+  assert.equal(result.operation.reconciliationState.trustedTerminal, true);
+  assert.match(result.operation.finalReport.text, /^Pi: /);
+  assert.equal(result.status.status, "completed");
+  process.stdout.write("Verified Runner waits for the trusted Pi receipt across SQLite rollback.\n");
 }
 
 async function verifyCancellation(invoke, consumer, runner) {

@@ -1,6 +1,6 @@
 import { readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import { sha256 } from "../runtime/sha256.js";
 import { configExposureIssue } from "../config/store.js";
@@ -13,7 +13,9 @@ import type { RootRegistry } from "../services/root-registry.js";
 // Never use an environment or a database path supplied by a repository artifact.
 export const PLANE_ROUTING_KEYS = [
   "CODEX_WORKSPACE_BRIDGE_CONFIG", "CODEX_CONTROL_PLANE_MCP_CONFIG", "CODEX_MCP_STATE_DB",
-  "CODEX_HOME", "CODEX_MCP_PERMISSION_MODE", "CODEX_ALLOWED_ROOTS", "CODEX_PROJECTS_ROOT"
+  "CODEX_HOME", "CODEX_MCP_PERMISSION_MODE", "CODEX_ALLOWED_ROOTS", "CODEX_PROJECTS_ROOT",
+  "CODEX_MCP_DEFAULT_APPROVAL_POLICY", "CODEX_MCP_DEFAULT_SANDBOX", "CODEX_MCP_DEFAULT_SANDBOX_POLICY",
+  "CODEX_MCP_PI_BINARY"
 ] as const;
 const BindingSchema = z.object({
   operationId: z.string().min(1),
@@ -21,6 +23,16 @@ const BindingSchema = z.object({
 });
 export type PlaneRouting = z.infer<typeof BindingSchema>["routing"];
 export const STEERING_WRITE_FAILED = "RUNNER_STEERING_RUNTIME_WRITE_FAILED";
+
+export function planeRouting(configPath?: string): PlaneRouting {
+  const routing: PlaneRouting = {};
+  for (const key of PLANE_ROUTING_KEYS) {
+    const value = process.env[key];
+    if (value !== undefined) routing[key] = value;
+  }
+  if (configPath) routing.CODEX_WORKSPACE_BRIDGE_CONFIG = resolve(configPath);
+  return routing;
+}
 
 async function routingPath(registry: RootRegistry, repoId: string) {
   if (!registry.configPath || !registry.delegationRunner?.enabled) return;
@@ -30,10 +42,11 @@ async function routingPath(registry: RootRegistry, repoId: string) {
   if (!await configExposureIssue(path, registry.list().map(repo => repo.root))) return path;
 }
 
-export async function recordSteeringRuntime(registry: RootRegistry, repoId: string, operationId: string) {
+export async function recordSteeringRuntime(
+  registry: RootRegistry, repoId: string, operationId: string, routing = planeRouting(registry.configPath)
+) {
   const path = await routingPath(registry, repoId);
   if (!path) return;
-  const routing = Object.fromEntries(PLANE_ROUTING_KEYS.map(key => [key, process.env[key]]));
   // One active run per checkout. Replace the previous binding, not a history of environments.
   await atomicWriteFile(path, JSON.stringify({ operationId, routing }), 0o600);
 }
@@ -46,7 +59,10 @@ export async function readSteeringRuntime(
     path = await routingPath(registry, repoId);
     if (!path) return;
     const binding = BindingSchema.parse(JSON.parse(await readFile(path, "utf8")));
-    if (binding.operationId === operationId) return binding.routing;
+    if (binding.operationId !== operationId) return;
+    // Older runners saved only environment overrides (sometimes {}). The
+    // registry that keyed this file still owns the workspace grant.
+    return { ...binding.routing, CODEX_WORKSPACE_BRIDGE_CONFIG: resolve(registry.configPath!) };
   } catch (error) {
     if (path && isNotFoundError(error)) return;
     throw new RepoReaderError("RUNNER_CONFIG_INVALID", "The private Plane steering binding is invalid or unreadable.");

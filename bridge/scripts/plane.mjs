@@ -55,8 +55,8 @@ function isNodeEntry(path) {
   return /\.[cm]?js$/i.test(path);
 }
 
-export function renderPlaneUnits({ root, node, worker, config, envFile, path, unified = false }) {
-  const workspace = unified ? ["CODEX_WORKSPACE_BRIDGE_CONFIG=" + config] : [];
+export function renderPlaneUnits({ root, node, worker, config, envFile, path }) {
+  const workspace = ["/usr/bin/env", "CODEX_WORKSPACE_BRIDGE_CONFIG=" + config];
   const workerCommand = isNodeEntry(worker) ? [node, worker] : [worker];
   const header = "[Unit]\n";
   const common = [
@@ -76,9 +76,9 @@ export function renderPlaneUnits({ root, node, worker, config, envFile, path, un
   return {
     // Keep SIGINT for compatibility with independently installed workers.
     [workerUnit]: header + "Description=Codex control-plane worker" + limits + "\n" + common + "\nKillSignal=SIGINT\nExecStart="
-      + execCommand("/usr/bin/env", ...workspace, "CODEX_MCP_EXECUTION_MODE=worker", ...workerCommand) + install,
+      + execCommand(...workspace, "CODEX_MCP_EXECUTION_MODE=worker", ...workerCommand) + install,
     [runnerUnit]: header + "Description=GPT Repo delegation runner\nAfter=" + workerUnit + limits + "\n" + common
-      + "\nExecStart=" + execCommand(...(unified ? ["/usr/bin/env", ...workspace] : []), node, posix.join(root, "dist/runner/main.js"), "--config", config) + install
+      + "\nExecStart=" + execCommand(...workspace, node, posix.join(root, "dist/runner/main.js"), "--config", config) + install
   };
 }
 
@@ -126,8 +126,7 @@ function install(envPath) {
   accessSync(join(root, "dist/runner/main.js"), constants.R_OK);
   const worker = locateWorker();
   const rendered = renderPlaneUnits({
-    root, node: process.execPath, worker, config: configPath, envFile, path: process.env.PATH || "",
-    unified: process.env.CODEX_WORKSPACE_BRIDGE_CONFIG === configPath
+    root, node: process.execPath, worker, config: configPath, envFile, path: process.env.PATH || ""
   });
   const unitDir = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "systemd", "user");
   const cli = join(homedir(), ".local", "bin", "plane");

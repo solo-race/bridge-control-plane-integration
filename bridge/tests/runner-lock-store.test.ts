@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +12,8 @@ import {
   RunnerLockStore
 } from "../src/delegation/runner-lock-store.js";
 import { runPaths } from "../src/delegation/run-store.js";
+
+vi.mock("node:fs/promises", { spy: true });
 
 const REPO_ID = "fixture";
 const RUN_ID = "2026-08-28T120000Z-runner-lock-store";
@@ -88,6 +90,60 @@ describe("RunnerLockStore", () => {
     });
     expect(refreshed.updated_at).not.toBe(first.updated_at);
     expect(await store.read(REPO_ID, fixture.runId)).toEqual(refreshed);
+  });
+
+  test.each(["unchanged", "deleted", "replaced", "expired", "marker changed"])(
+    "rechecks lease and marker after a blocked refresh rename: %s", async (race) => {
+      const { root, runId } = await createFixture();
+      const clock = fakeClock();
+      const store = createStore(root, clock);
+      const first = await acquire(store, runId, "owner-a");
+      clock.advance(1_000);
+      const path = lockPath(root, runId);
+      const marker = replacementPath(root, runId);
+      const peer = makeLock({ owner_id: "owner-b" });
+      vi.mocked(rename).mockImplementationOnce(async (source, destination) => {
+        expect([source, destination]).toEqual([marker, path]);
+        if (race === "deleted") await rm(path);
+        if (race === "replaced") writeLockSync(path, peer);
+        if (race === "expired") clock.advance(RUNNER_LOCK_STALE_AFTER_MS);
+        if (race === "marker changed") writeLockSync(marker, peer);
+        throw Object.assign(new Error("sharing violation"), { code: "EPERM", syscall: "rename" });
+      });
+
+      if (race === "unchanged") {
+        await expect(store.refresh(first)).resolves.toMatchObject({ ...first, updated_at: clock.now().toISOString() });
+      } else {
+        await expect(store.refresh(first)).rejects.toMatchObject({ code: "RUNNER_LOCK_LOST" });
+        const expected = race === "deleted" ? undefined : race === "replaced" ? peer : first;
+        expect(await store.read(REPO_ID, runId)).toEqual(expected);
+      }
+      if (race === "marker changed") expect(JSON.parse(await readFile(marker, "utf8"))).toEqual(peer);
+      else expect(await readOptional(marker)).toBeUndefined();
+    }
+  );
+
+  test("propagates a persistent lease sharing conflict and releases only its own marker", async () => {
+    const { root, runId } = await createFixture();
+    const store = createStore(root, fakeClock());
+    const owned = await acquire(store, runId, "owner-a");
+    const busy = Object.assign(new Error("sharing violation"), { code: "EBUSY", syscall: "rename" });
+    vi.mocked(rename).mockRejectedValueOnce(busy).mockRejectedValueOnce(busy).mockRejectedValueOnce(busy);
+    await expect(store.refresh(owned)).rejects.toBe(busy);
+    expect(await store.read(REPO_ID, runId)).toEqual(owned);
+    expect(await readOptional(replacementPath(root, runId))).toBeUndefined();
+  });
+
+  test("releases the replacement marker after a transient sharing violation on cleanup", async () => {
+    const { root, runId } = await createFixture();
+    const store = createStore(root, fakeClock());
+    const owned = await acquire(store, runId, "owner-a");
+    vi.mocked(rename).mockRejectedValueOnce(Object.assign(new Error("sharing violation"), {
+      code: "EACCES", syscall: "rename"
+    }));
+    await store.release(owned);
+    expect(await readOptional(replacementPath(root, runId))).toBeUndefined();
+    await expect(acquire(store, runId, "owner-b")).resolves.toMatchObject({ owner_id: "owner-b" });
   });
 
   test("a completed refresh does not unlink a new contender's replacement marker", async () => {

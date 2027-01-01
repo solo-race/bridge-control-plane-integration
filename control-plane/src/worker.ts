@@ -1,10 +1,12 @@
 #!/usr/bin/env node
+import { accessSync, constants, statSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, parse, sep } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { worker_active_turns_snapshot } from "./active_work.js";
-import { future_iso, isObject, json_loads_dict, now_iso, optional_string, parse_iso, stored_resource_keys, type Payload } from "./common.js";
+import { command_delivery, command_target_changed } from "./command_delivery.js";
+import { bounded_int, future_iso, json_loads_dict, now_iso, optional_string, stored_resource_keys, type Payload } from "./common.js";
 import { clean_windows_path, is_absolute_path, path_key, ServerConfig } from "./config.js";
 import { redact_payload, redact_text } from "./diagnostics.js";
 import { CodexMcpError } from "./errors.js";
@@ -12,14 +14,27 @@ import { operation_consumes_turn_slot, operation_is_write_turn, operation_thread
 import { configure_logging, get_logger, worker_event } from "./logging_utils.js";
 import { operation_request_from_row } from "./operation_payloads.js";
 import { ACTIVE_QUEUE_STATUSES, OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES } from "./statuses.js";
-import { apply_operation_policy, OPERATION_LEASE_TTL_SECONDS } from "./tool_inputs.js";
+import { is_sqlite_busy, sqlite_busy_details } from "./storage_database.js";
+import { apply_operation_policy, OPERATION_LEASE_TTL_SECONDS, RESOURCE_LOCK_TTL_SECONDS } from "./tool_inputs.js";
 import { WORKER_COMMAND_TOOLS } from "./tool_schemas.js";
 import { ToolService } from "./tools.js";
+import {
+  command_lane, command_target, delivery_hooks, finish_command, owns_target, reconcile_command,
+  timeout_result, worker_command, type WorkerCommand,
+} from "./worker_commands.js";
 import { active_turn_operations, command_signal } from "./worker_service.js";
 
 const log = get_logger("worker");
-const RESOURCE_LOCK_TTL_SECONDS = 6 * 60 * 60;
 const message = (error: unknown) => redact_text(error instanceof Error ? error.message : String(error));
+
+function executable(path: string): boolean {
+  if (process.platform === "win32" && (!/\.(exe|com|cmd|bat)$/i.test(path)
+    || (/\.(cmd|bat)$/i.test(path) && /["%\r\n]/.test(path)))) return false;
+  try {
+    accessSync(path, constants.X_OK);
+    return statSync(path).isFile();
+  } catch { return false; }
+}
 
 function log_claim(operation_id: string, client_request_id: unknown): void {
   // Only the Delegation run suffix is public. The repo label may contain colons.
@@ -40,12 +55,10 @@ function deny(reason: string): Decision {
   return { allowed: false, reason, locks: [], slotClaim: { claimed: false, reason } };
 }
 
-export function worker_command_timeout_seconds(args: Payload): number {
-  const raw = args.timeout_seconds;
-  const timeout = typeof raw === "number" || (typeof raw === "string" && /^[+-]?\d+$/.test(raw.trim()))
-    ? Math.trunc(Number(raw)) : 30;
-  return Math.max(1, Math.min(timeout, 7200));
-}
+export { worker_command_timeout_seconds } from "./worker_commands.js";
+
+const COMMAND_CONCURRENCY = 4;
+const COMMAND_SCAN_PAGE = 64;
 
 export class CentralWorker {
   readonly worker_id: string;
@@ -54,6 +67,9 @@ export class CentralWorker {
   readonly observe: boolean;
   readonly interval_seconds: number;
   private readonly shutdown = new AbortController();
+  private readonly commands = new Map<string, Promise<void>>();
+  private scan_after = 0;
+  private scan_end = 0;
 
   constructor(readonly service: ToolService, { observe = false, interval_seconds = 1 } = {}) {
     this.worker_id = service.worker_owner;
@@ -76,10 +92,17 @@ export class CentralWorker {
     catch (error) { if (!signal.aborted) throw error; }
   }
 
+  private runners() {
+    const { config, pi_runner } = this.service;
+    // Report what this worker can launch without starting either runtime.
+    // null distinguishes a disabled Pi backend from a broken launcher.
+    return { codex_app_server: executable(config.codex_binary_path), pi_rpc: pi_runner && executable(pi_runner.executable) };
+  }
+
   heartbeat({ status, role, last_error }: { status: string; role: string; last_error: string | null }): void {
     const { storage, operation_tasks, app_server, config_fingerprint } = this.service;
     storage.upsert_worker({
-      worker_id: this.worker_id, role, status, pid: process.pid, hostname: this.hostname, config_fingerprint,
+      worker_id: this.worker_id, role, status, pid: process.pid, hostname: this.hostname, config_fingerprint, runners: this.runners(),
       started_at: this.started_at, last_heartbeat_at: now_iso(), active_operation_count: operation_tasks.size,
       active_turn_count: worker_active_turns_snapshot(storage).activeTurnCount,
       app_server_generation: app_server?.process_generation ?? null, last_error,
@@ -87,6 +110,9 @@ export class CentralWorker {
   }
 
   private degraded(role: string, error: unknown): void {
+    // Storage already logged the wait. A second write here would spend
+    // another full lock budget on the same tick and delay the heartbeat.
+    if (is_sqlite_busy(error)) return;
     const last_error = message(error);
     worker_event("degraded", { role }, error);
     try { this.heartbeat({ status: "degraded", role, last_error }); }
@@ -95,7 +121,7 @@ export class CentralWorker {
 
   private async command_loop(role: string): Promise<void> {
     while (!this.shutdown.signal.aborted) {
-      try { await this.process_worker_commands(); }
+      try { this.tick_worker_commands(); }
       catch (error) { this.degraded(role, error); }
       await this.wait(Math.max(0.25, Math.min(1, this.interval_seconds)));
     }
@@ -107,14 +133,26 @@ export class CentralWorker {
     const running = { role, status: "running", last_error: null };
     let commands: Promise<void> | undefined;
     let heartbeat: NodeJS.Timeout | undefined;
+    const pulse = () => {
+      try { this.heartbeat(running); }
+      catch (error) {
+        if (is_sqlite_busy(error)) return false;
+        if (!heartbeat) throw error;
+        worker_event("heartbeat_failed", { role }, error);
+      }
+      return true;
+    };
     try {
-      this.heartbeat(running);
+      // Register before dispatching any work. Retry on a later tick, never
+      // synchronously, and refresh promptly once another writer releases.
+      while (!pulse()) {
+        await this.wait(1);
+        if (this.shutdown.signal.aborted) return;
+      }
       log.info("central worker started worker_id=%s role=%s", this.worker_id, role);
       worker_event("started");
-      heartbeat = setInterval(() => {
-        try { this.heartbeat(running); }
-        catch (error) { worker_event("heartbeat_failed", { role }, error); }
-      }, 5000);
+      const tick = () => { heartbeat = setTimeout(tick, pulse() ? 5000 : 1000); };
+      heartbeat = setTimeout(tick, 5000);
       // Control commands must progress even if no turn slot is free.
       if (!this.observe) commands = this.command_loop(role);
       while (!this.shutdown.signal.aborted) {
@@ -129,11 +167,12 @@ export class CentralWorker {
         await this.wait(this.interval_seconds);
       }
     } finally {
-      clearInterval(heartbeat);
+      clearTimeout(heartbeat);
       this.stop();
       try {
         await commands;
-        this.heartbeat({ role, status: "stopped", last_error: null });
+        await this.drain_worker_commands();
+        if (heartbeat) this.heartbeat({ role, status: "stopped", last_error: null });
       } finally {
         await this.service.close();
         log.info("central worker stopped worker_id=%s", this.worker_id);
@@ -142,110 +181,138 @@ export class CentralWorker {
     }
   }
 
-  private owns_command(type: string, args: Payload): boolean {
-    const { storage, app_server, operation_tasks } = this.service;
-    if (type === "codex_answer_pending_interaction") {
-      const row = args.interaction_id && storage.get_pending_interaction(args.interaction_id);
-      return row?.status !== "pending" || row.process_generation == null || row.process_generation === app_server?.process_generation;
+  // Daemon and foreground ticks never join a slow command. Bound each scan
+  // and rotate through the current queue, including pages of foreign claims.
+  tick_worker_commands(limit = COMMAND_CONCURRENCY): Promise<void>[] {
+    const { storage } = this.service;
+    const started: Promise<void>[] = [];
+    if (this.observe || !this.service.can_execute_operations() || this.shutdown.signal.aborted
+        || this.commands.size >= COMMAND_CONCURRENCY) return started;
+    this.check_checkout();
+    if (!this.scan_end) this.scan_end = storage.get("SELECT MAX(rowid) AS id FROM codex_worker_commands")?.id ?? 0;
+    const page = storage.all(`SELECT rowid AS sequence, * FROM codex_worker_commands
+      WHERE rowid > ? AND rowid <= ? AND (status = 'queued' OR
+        (status = 'running' AND command_type IN ('codex_interrupt_turn','codex_answer_pending_interaction')))
+      ORDER BY rowid LIMIT ?`, [this.scan_after, this.scan_end, COMMAND_SCAN_PAGE]);
+    for (const row of page) {
+      if (this.shutdown.signal.aborted || this.commands.size >= COMMAND_CONCURRENCY || started.length >= limit) return started;
+      this.scan_after = row.sequence;
+      const command = worker_command(row);
+      if (reconcile_command(this.service, command).status !== "queued") continue;
+      const target = command_target(storage, command);
+      const lane = command_lane(command, target);
+      if (this.commands.has(lane) || (command.directed && !owns_target(this.service, target))) continue;
+      const claimed = storage.transaction(() => {
+        if (command.directed) {
+          // Re-resolve any receipt or lease acquired since the initial scan.
+          const current = command_target(storage, command);
+          if (!owns_target(this.service, current) || lane !== command_lane(command, current)
+              || command_target_changed(storage, command.request)) return false;
+          if (storage.has_prior_control(row.sequence, current.operation?.operation_id,
+            current.turn?.turn_id ?? current.interaction?.turn_id, current.interaction?.interaction_id)) return false;
+        }
+        const now = now_iso();
+        return storage.run(`UPDATE codex_worker_commands SET status = 'running', worker_id = ?, updated_at = ?,
+          delivery_json = json_object('claimedAt', ?) WHERE command_id = ? AND status = 'queued'`,
+        [this.worker_id, now, now, row.command_id]).changes;
+      });
+      if (!claimed) continue;
+      const task = this.execute_command(command).catch(error => this.degraded("worker", error))
+        .finally(() => this.commands.delete(lane));
+      this.commands.set(lane, task);
+      started.push(task);
     }
-    const operation_id = optional_string(args.operation_id);
-    const operation = operation_id ? storage.get_operation(operation_id) : null;
-    if (operation) {
-      // A queued, unclaimed prompt can be cancelled atomically by any worker.
-      if (OPERATION_TERMINAL_STATUSES.has(operation.status) || (operation.status === "queued" && !operation.lease_owner)) return true;
-      if (operation_request_from_row(operation).runner === "pi_rpc") return operation_tasks.has(operation.operation_id);
-      if (!operation.turn_id) return false; // wait for its receipt, never pick the thread's latest turn
-    }
-    const id = optional_string(args.turn_id) || operation?.turn_id;
-    const turn = id && storage.get_tracked_turn(id);
-    return !turn || !TURN_ACTIVE_STATUSES.has(turn.status) || turn.process_generation == null
-      || turn.process_generation === app_server?.process_generation;
+    if (page.length < COMMAND_SCAN_PAGE || this.scan_after === this.scan_end) this.scan_after = this.scan_end = 0;
+    return started;
   }
 
+  async drain_worker_commands(): Promise<void> {
+    await Promise.all(this.commands.values());
+  }
+
+  // One-shot callers expect up to ten commands to have finished on return.
   async process_worker_commands(): Promise<void> {
+    let remaining = 10;
+    const batch = new Set<Promise<void>>();
+    do {
+      for (const task of this.tick_worker_commands(remaining)) {
+        remaining--;
+        batch.add(task);
+        void task.then(() => batch.delete(task));
+      }
+      if (!batch.size) break;
+      await Promise.race(batch);
+    } while (remaining > 0);
+    await Promise.all(batch);
+  }
+
+  private async execute_command(command: WorkerCommand): Promise<void> {
     const { storage } = this.service;
-    if (this.observe || !this.service.can_execute_operations()) return;
-    // A stopped owner must not strand its command or block the next owner's
-    // commands behind the first page. Expire the command, not the operation.
-    const commands = storage.all(`SELECT * FROM codex_worker_commands WHERE status = 'queued'
-      OR (status = 'running' AND command_type IN ('codex_interrupt_turn','codex_answer_pending_interaction'))
-      ORDER BY updated_at`);
-    let claimed = 0;
-    for (const command of commands) {
-      if (this.shutdown.signal.aborted) return;
-      this.check_checkout();
-      const { command_id, command_type } = command;
-      const request = json_loads_dict(command.request_json);
-      const args = isObject(request.arguments) ? request.arguments : {};
-      const duration = worker_command_timeout_seconds(args) * 1000;
-      const directed = command_type === "codex_interrupt_turn" || command_type === "codex_answer_pending_interaction";
-      const expire = (status: string, updated_at: string) => {
-        // The authorized turn lookup can read history. Don't hold a write
-        // lock over it; the guarded update cannot replace a concurrent reply.
-        const settled = status === "running" && command_type === "codex_interrupt_turn"
-          ? this.service.lifecycle.settled_interrupt(args) : null;
-        const now = now_iso();
-        const result = settled ?? {
-          ok: true, commandId: command_id, commandType: command_type, status: "timed_out", commandTimedOut: true,
-          nextRecommendedAction: "inspect_worker_command", recommendedPollAfterSeconds: 0, pollRecommended: false,
-        };
-        storage.execute_write_with_retry(`UPDATE codex_worker_commands SET status = ?, result_json = ?, completed_at = ?, updated_at = ?, last_error = ?
-          WHERE command_id = ? AND status = ? AND updated_at = ?`,
-        [settled ? "completed" : "timed_out", JSON.stringify(redact_payload(result)), now, now,
-          settled ? null : "Worker command timed out before completion.", command_id, status, updated_at]);
-      };
-      if (directed) {
-        if (Date.now() - (parse_iso(command.updated_at) ?? Date.now()) >= duration) {
-          expire(command.status, command.updated_at);
-          continue;
-        }
-        if (command.status === "running") continue;
-      }
-      if (claimed === 10) break;
-      // The prompt may have been leased since the request was enqueued.
-      const claimed_at = now_iso();
-      const claim = storage.transaction(() => {
-        if (directed && !this.owns_command(command_type, args)) return false;
-        return storage.run(`UPDATE codex_worker_commands SET status = 'running', worker_id = ?, updated_at = ?
-          WHERE command_id = ? AND status = 'queued'`, [this.worker_id, claimed_at, command_id]).changes;
+    const { row: { command_id, command_type }, args, directed, answer, deadline } = command;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([this.shutdown.signal, controller.signal]);
+    const abort = Promise.withResolvers<never>();
+    const cancel = () => abort.reject(signal.reason);
+    const timer = setTimeout(() => controller.abort(new DOMException("Worker command timed out.", "TimeoutError")),
+      Math.max(0, deadline - Date.now()));
+    signal.addEventListener("abort", cancel, { once: true });
+    let result: Payload;
+    try {
+      if (!WORKER_COMMAND_TOOLS.has(command_type)) throw new Error("Unsupported worker command: " + command_type);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new DOMException("Worker command timed out.", "TimeoutError");
+      // Also bound the runtime's own pending request; the worker timer above
+      // remains exact if less than one whole RPC timeout second remains.
+      const timeout = directed && !answer ? {
+        timeout_seconds: Math.min(bounded_int(args.timeout_seconds ?? 30, 1, 120), Math.ceil(remaining / 1000)),
+      } : {};
+      const call = this.service.call(command_type, {
+        ...args, ...timeout, [command_signal]: signal,
+        [command_delivery]: directed ? delivery_hooks(this.service, command, signal) : undefined,
       });
-      if (!claim) continue;
-      claimed++;
-      const finish = (status: string, result: Payload, last_error: string | null) => {
-        const now = now_iso();
-        storage.execute_write_with_retry(`UPDATE codex_worker_commands SET status = ?, result_json = ?,
-          updated_at = ?, completed_at = ?, last_error = ?
-          WHERE command_id = ? AND worker_id = ? AND status = 'running'`,
-        [status, JSON.stringify(redact_payload(result)), now, now, last_error, command_id, this.worker_id]);
-      };
-      let timer: NodeJS.Timeout | undefined;
-      const controller = new AbortController();
-      const signal = AbortSignal.any([this.shutdown.signal, controller.signal]);
-      const deadline = Promise.withResolvers<never>();
-      const cancel = () => deadline.reject(signal.reason);
-      signal.addEventListener("abort", cancel, { once: true });
-      try {
-        if (!WORKER_COMMAND_TOOLS.has(command_type)) throw new Error("Unsupported worker command: " + command_type);
-        timer = setTimeout(() => controller.abort(new DOMException("Worker command timed out.", "TimeoutError")), duration);
-        const call = this.service.call(command_type, { ...args, [command_signal]: signal });
-        const result = await Promise.race([call, deadline.promise]);
-        this.store_command_status_snapshot(command_type, result);
-        if (result.ok !== false && !result.error) finish("completed", result, null);
-        else finish("failed", result, result.error?.message || "Worker command failed.");
-      } catch (error) {
-        if (this.shutdown.signal.aborted) {
-          finish("cancelled", { ok: false, status: "cancelled" }, "Worker stopped before command completion.");
-        } else if (error instanceof DOMException && error.name === "TimeoutError") {
-          expire("running", claimed_at);
-        } else {
-          worker_event("command_failed", { command_id }, error);
-          finish("failed", { ok: false, error: message(error) }, message(error));
-        }
-      } finally {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", cancel);
-      }
+      result = await Promise.race([call, abort.promise]);
+      this.store_command_status_snapshot(command_type, result);
+    } catch (error) {
+      result = { ok: false, error: message(error) };
+      if (!signal.aborted && Date.now() < deadline) worker_event("command_failed", { command_id }, error);
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
     }
+    const failed = result.ok === false || result.error;
+    // An interrupt can exhaust its remaining RPC time just before the
+    // worker's wall-clock timer fires. That is still a command timeout.
+    const expired = controller.signal.aborted || (failed && Date.now() >= deadline)
+      || (command_type === "codex_interrupt_turn" && result.error?.code === "CODEX_TIMEOUT");
+    // Turn history can involve filesystem reads. Never retain a SQLite write
+    // lock across them, and never accept a different attempt's evidence.
+    const settled = failed && directed && !answer && !command_target_changed(storage, command.request)
+      ? this.service.lifecycle.settled_interrupt(args) : null;
+    await storage.persist_receipt(() => {
+      const row = storage.get_worker_command(command_id);
+      if (row?.worker_id !== this.worker_id || row.status !== "running") return;
+      const delivery = json_loads_dict(row.delivery_json);
+      const duplicate = result.alreadyRequested || result.appServerResult?.alreadyRequested;
+      const unconfirmed = delivery.dispatchingAt && !delivery.rejectedAt;
+      if (delivery.rejectedAt) finish_command(storage, row, "failed", settled ?? result,
+        "Runtime rejected the worker command.", "rpc_rejected");
+      else if (settled) finish_command(storage, row, "completed", settled, null);
+      else if (expired) finish_command(storage, row, "timed_out", timeout_result(row),
+        "Worker command timed out before completion.", "deadline_elapsed");
+      else if (duplicate && !result.terminalConfirmed && !result.requestAccepted) {
+        finish_command(storage, row, "unknown", result, "An earlier interrupt is still unconfirmed.", "already_requested");
+      } else if (!failed && directed && !answer && unconfirmed && !delivery.acknowledgedAt && !result.terminalConfirmed) {
+        finish_command(storage, row, "unknown", result, "Interrupt delivery is unconfirmed.", "dispatch_unconfirmed");
+      } else if (!failed) finish_command(storage, row, "completed", result, null, duplicate ? "already_requested" : null);
+      else if (this.shutdown.signal.aborted) {
+        const status = unconfirmed ? "unknown" : "cancelled";
+        finish_command(storage, row, status, { ok: false, status }, "Worker stopped before command completion.", "worker_stopped");
+      } else {
+        const error = result.error?.message || (typeof result.error === "string" && result.error) || "Worker command failed.";
+        finish_command(storage, row, unconfirmed ? "unknown" : "failed", result, error,
+          unconfirmed ? "dispatch_unconfirmed" : "command_failed");
+      }
+    });
   }
 
   private store_command_status_snapshot(command_type: string, result: Payload): void {
@@ -263,13 +330,21 @@ export class CentralWorker {
     const { storage, operations, config, pi_runner, app_server, operation_tasks } = this.service;
     this.check_checkout();
     const now = now_iso();
-    if (pi_runner) storage.recover_expired_pi_operations({ now });
+    if (pi_runner) operations.recover_pi_operations(now);
+    // The live monitor is absent after exit and before the first launch.
+    if (!app_server?.running) {
+      app_server?.flush_exit();
+      this.service.interactions?.flush_responses();
+    }
     const pressure = (app_server?.status_snapshot().pendingRequests || 0) >= config.max_app_server_pending_requests;
     const options = {
       now, worker_config_fingerprint: this.service.config_fingerprint,
       allow_cross_config_recovery: this.service.allow_cross_config_recovery,
     };
-    const candidates = storage.list_startable_operations({ ...options, limit: 50, pi_enabled: !!pi_runner });
+    const runners = this.runners();
+    const candidates = storage.list_startable_operations({
+      ...options, limit: 50, pi_enabled: !!runners.pi_rpc, codex_enabled: runners.codex_app_server,
+    });
     for (const candidate of candidates) {
       const operation_id = candidate.operation_id;
       if (!operation_id || operation_tasks.has(operation_id)) continue;
@@ -306,8 +381,14 @@ export class CentralWorker {
       try { operations.schedule_operation_if_needed(claimed); }
       finally {
         const task = operation_tasks.get(operation_id);
-        if (task) task.controller.signal.addEventListener("abort", () => this.release_unstarted(claimed), { once: true });
-        else this.release_unstarted(claimed);
+        if (task) {
+          task.controller.signal.addEventListener("abort", () => this.release_unstarted(claimed), { once: true });
+          // Renewal can fail before the executor owns cleanup. The guard
+          // below excludes any Pi attempt that could have sent a prompt.
+          if (operation_request_from_row(claimed).runner === "pi_rpc") {
+            void task.promise.catch(() => this.release_unstarted(claimed));
+          }
+        } else this.release_unstarted(claimed);
       }
     }
   }
@@ -518,7 +599,7 @@ async function async_main(argv = process.argv.slice(2)): Promise<number> {
     config.execution_mode = values.observe ? "observe" : "worker";
     worker = new CentralWorker(new ToolService(config), { observe: values.observe, interval_seconds: Math.max(0.25, interval) });
   } catch (error) {
-    worker_event("startup_failed", {}, error);
+    worker_event("startup_failed", is_sqlite_busy(error) ? sqlite_busy_details(error) : {}, error);
     return 2;
   }
   const stop = () => worker.stop();

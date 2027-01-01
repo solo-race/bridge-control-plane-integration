@@ -60,7 +60,7 @@ function normalize_status(raw: unknown): string {
   }
 }
 
-function event_status(method: string, params: Payload): string | null {
+export function event_status(method: string, params: Payload): string | null {
   const status = params.status ?? params.turn?.status;
   switch (method) {
     case "turn/completed": return normalize_status(status || "completed");
@@ -86,6 +86,24 @@ function item_matches(item: Payload, thread_id: string, turn_id: string): boolea
   return (!("threadId" in item) || item.threadId === thread_id) && (!("turnId" in item) || item.turnId === turn_id);
 }
 
+export function event_thread(params: Payload): string {
+  return String(params.threadId || params.reviewThreadId || params.sourceThreadId || params.thread?.id || "");
+}
+
+function matching_items(params: Payload, thread_id: string, turn_id: string): boolean {
+  for (const item of [params.turn, params.item, params.plan]) {
+    if (isObject(item) && !item_matches(item, thread_id, turn_id)) return false;
+  }
+  return !isObject(params.turn) || !("id" in params.turn) || params.turn.id === turn_id;
+}
+
+// Use the same binding for unpersisted activity as for tracked events.
+export function matches_activity(method: string, params: Payload, turn: Payload): boolean {
+  const thread_id = event_thread(params);
+  return (!thread_id || thread_id === turn.thread_id) && matching_items(params, turn.thread_id, turn.turn_id)
+    && !!(event_status(method, params) || progress_preview(method, params, null));
+}
+
 function incomplete(item: Payload): boolean {
   const status = normalize_status(item.status);
   return ACTIVE_STATUSES.has(status) || TURN_FAILURE_STATUSES.has(status);
@@ -96,6 +114,17 @@ function ms_to_iso(value: unknown): string | null {
   if (!Number.isFinite(n) || n <= 0) return null;
   const ms = n > 1e17 ? n / 1e6 : n > 1e14 ? n / 1e3 : n > 1e11 ? n : n * 1e3;
   return ms < Date.UTC(10000, 0, 1) ? now_iso(ms).replace(".000000+", "+") : null;
+}
+
+// Use the same evidence rules even if the snapshot cannot be persisted.
+export function snapshot_status(raw: Payload, thread_id: string, turn_id: string, method: string): string | null {
+  if (!item_matches(raw, thread_id, turn_id)) return null;
+  const status = normalize_status(raw.status);
+  // Generic idle alone does not settle a read. Older snapshots can carry
+  // that alias alongside an actual completion time.
+  if (method === "thread/read" && status === "completed" && raw.status !== "completed"
+    && raw.status?.type !== "completed" && !ms_to_iso(raw.completedAt)) return null;
+  return status === "completed" && raw.error ? "failed" : status;
 }
 
 function stable_hash(value: unknown) { return sha256(canonical_json(value)); }
@@ -381,7 +410,7 @@ export class TurnTracker {
   record_event(payload: Payload, { received_at = now_iso() } = {}): void {
     const params = isObject(payload.params) ? payload.params : isObject(payload.result) ? payload.result : {};
     const method = String(payload.method || "");
-    let thread_id = String(params.threadId || params.reviewThreadId || params.sourceThreadId || params.thread?.id || "");
+    let thread_id = event_thread(params);
     const explicit = String(params.turnId || params.reviewTurnId || params.turn?.id || "");
     const active_id = this.active.get(thread_id);
     let turn_id = explicit || active_id;
@@ -396,11 +425,8 @@ export class TurnTracker {
     }
     thread_id ||= current?.thread_id || "";
     if (!thread_id || (current && current.thread_id !== thread_id)) return;
-    for (const item of [params.turn, params.item, params.plan]) {
-      if (isObject(item) && !item_matches(item, thread_id, turn_id)) return;
-    }
+    if (!matching_items(params, thread_id, turn_id)) return;
     const raw_turn = isObject(params.turn) ? params.turn : {};
-    if ("id" in raw_turn && raw_turn.id !== turn_id) return;
     let status = event_status(method, params);
     if (status === "completed" && (raw_turn.error || params.error)) status = "failed";
     const evidence = method === "item/completed" ? [params.item] : status === "completed" ? raw_turn.items : null;
@@ -465,13 +491,8 @@ export class TurnTracker {
     for (const raw of thread.turns) {
       if (!isObject(raw)) continue;
       const turn_id = String(raw.id || raw.turnId || "");
-      if (!turn_id || !item_matches(raw, thread_id, turn_id)) continue;
-      let status = normalize_status(raw.status);
-      // A generic idle indication alone does not settle an attempt. Older
-      // snapshots can carry that alias alongside an actual completion time.
-      if (method === "thread/read" && status === "completed" && raw.status !== "completed"
-        && raw.status?.type !== "completed" && !ms_to_iso(raw.completedAt)) continue;
-      if (status === "completed" && raw.error) status = "failed";
+      if (!turn_id) continue;
+      let status = snapshot_status(raw, thread_id, turn_id, method) ?? "";
       const terminal = COMPLETION_OBSERVED_STATUSES.has(status);
       if (!terminal && !ACTIVE_STATUSES.has(status)) continue;
       const current = this.storage.get_tracked_turn(turn_id);

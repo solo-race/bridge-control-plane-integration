@@ -6,7 +6,7 @@ import { basename, dirname, join } from "node:path";
 import { setTimeout } from "node:timers";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequestSchema, InitializeRequestSchema, ListToolsRequestSchema, McpError } from "@modelcontextprotocol/sdk/types.js";
 
 const scenarioFilePath = process.env.FAKE_CONTROL_PLANE_SCENARIO_FILE;
 const scenario = scenarioFilePath && existsSync(scenarioFilePath)
@@ -29,6 +29,7 @@ const operations = new Map(durableIdempotency.operations.map((operation) => [ope
 const answeredInteractions = new Map((durableIdempotency.answers || []).map((answer) => [answer.interactionId, answer]));
 let operationSequence = durableIdempotency.operationSequence;
 let lostAckEmitted = durableIdempotency.lostAckEmitted;
+let expiredWorkerRequestId;
 
 if (launchLogPath) appendFileSync(launchLogPath, `${process.pid}\n`, "utf8");
 if (environmentLogPath) {
@@ -46,6 +47,7 @@ if (environmentLogPath) {
 
 const stableTools = [
   "codex_health_summary",
+  "codex_get_worker_status",
   "codex_preflight_project_run",
   "codex_submit_task",
   "codex_get_operation_status",
@@ -59,11 +61,20 @@ const server = new Server(
   { capabilities: { tools: {} } }
 );
 
+if (scenario === "startup-sqlite-busy") {
+  server.setRequestHandler(InitializeRequestSchema, () => {
+    throw new McpError(-32010, "Untrusted DB failure.", { category: "sqlite_busy", lockWaitMs: 315, retryCount: 2 });
+  });
+}
+if (scenario === "startup-exit") {
+  server.setRequestHandler(InitializeRequestSchema, () => process.exit(23));
+}
+
 server.setRequestHandler(ListToolsRequestSchema, () => ({
   tools: stableTools.map((name) => ({ name, inputSchema: { type: "object" } }))
 }));
 
-server.setRequestHandler(CallToolRequestSchema, (request) => {
+server.setRequestHandler(CallToolRequestSchema, (request, { requestId }) => {
   const name = request.params.name;
   const args = request.params.arguments || {};
   if (callLogPath) appendFileSync(callLogPath, `${JSON.stringify({ name, args })}\n`, "utf8");
@@ -72,6 +83,13 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
   }
   switch (name) {
     case "codex_health_summary":
+      if (scenario === "bad-worker-frames") process.stdout.write("{Untrusted unrelated frame\n");
+      if (scenario === "late-protocol-error") {
+        // A response for an expired request. The SDK includes the entire
+        // body of unexpected responses in the protocol error message.
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 9999, result: { text: "Untrusted late receipt." } }) + "\n");
+        throw new McpError(-32602, "Untrusted RPC error.");
+      }
       if (piProject) return toolSuccess({ ...validHealth(), overallStatus: "broken" });
       if (scenario === "health-tool-error") {
         return toolError("CODEX_STATE_BUSY", "Raw upstream detail must not be logged.", true);
@@ -84,7 +102,7 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
           nextRecommendedAction: "inspect_health"
         });
       }
-      if (scenario === "broken-health") {
+      if (scenario === "broken-health" || scenario === "broken-health-no-worker") {
         return toolSuccess({
           ...validHealth(),
           overallStatus: "broken",
@@ -107,7 +125,7 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
       if (args.project_id !== args.cwd || args.workflow_kind !== "write" || args.live_probe !== false) {
         return toolError("INVALID_ARGUMENT", "Preflight translation was invalid.");
       }
-      if (piProject || scenario === "preflight-not-ready" || scenario === "degraded-preflight-not-ready") {
+      if (piProject || scenario === "preflight-not-ready" || scenario === "preflight-no-worker" || scenario === "degraded-preflight-not-ready") {
         return { ...toolSuccess({
           ok: false,
           status: "failed",
@@ -149,6 +167,37 @@ server.setRequestHandler(CallToolRequestSchema, (request) => {
         pollRecommended: false,
         futurePreflightField: { accepted: true }
       });
+    case "codex_get_worker_status": {
+      if (!["codex_app_server", "pi_rpc"].includes(args.runner)) return toolError("INVALID_ARGUMENT", "Missing runner.");
+      if (scenario === "worker-legacy") return toolSuccess({ ok: true, workers: [] });
+      if (scenario === "worker-contradiction") return toolSuccess({
+        ok: true, admission: { ready: true, reason: "no_live_worker" }
+      });
+      if (scenario === "worker-timeout" || (scenario === "worker-timeout-once" && countCalls(name) === 1)) return new Promise(() => {});
+      if (scenario === "worker-db-locked" || (scenario === "worker-db-unlocked" && countCalls(name) === 1)) {
+        return toolError("CODEX_STATE_BUSY", "Untrusted path /private/db.", true, {
+          category: "sqlite_busy", lockWaitMs: 315, retryCount: 2
+        });
+      }
+      if (scenario === "bad-worker-frames") {
+        const call = countCalls(name);
+        if (call === 1) process.stdout.write("{Untrusted invalid JSON\n");
+        if (call === 2) {
+          expiredWorkerRequestId = requestId;
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: requestId, result: null }) + "\n");
+        }
+        if (call === 3) process.stdout.write(JSON.stringify({
+          jsonrpc: "2.0", id: expiredWorkerRequestId, result: toolSuccess({ text: "Untrusted late receipt." })
+        }) + "\n");
+        return new Promise(() => {});
+      }
+      const unavailable = scenario.startsWith("worker-deny-") ? scenario.slice("worker-deny-".length)
+        : ["broken-health-no-worker", "preflight-no-worker"].includes(scenario) || (scenario === "worker-starting" && countCalls(name) === 1)
+          ? "no_live_worker" : null;
+      return toolSuccess({
+        ok: true, admission: { ready: !unavailable, reason: unavailable ?? "compatible_worker_available" }
+      });
+    }
     case "codex_submit_task":
       return submit(args);
     case "codex_get_operation_status": {
@@ -344,6 +393,7 @@ function submit(args) {
   if (args.operation_type === "steer_turn") return submitSteer(args);
   const pi = args.runner === "pi_rpc";
   const allowedKeys = new Set([
+    "worker_admission",
     "operation_type",
     "thread_mode",
     "chat_id",
@@ -391,11 +441,24 @@ function submit(args) {
   if (args.message !== expectedMessage) {
     return toolError("INVALID_ARGUMENT", "Submit message did not reference only the authoritative prompt artifact.");
   }
+  if (scenario === "submit-db-locked" || scenario === "submit-db-unknown"
+    || (scenario.startsWith("submit-db-unlocked") && countCalls("codex_submit_task") === 1)) {
+    return toolError("CODEX_STATE_BUSY", "Untrusted path /private/db.", true, {
+      category: "sqlite_busy", lockWaitMs: 315, retryCount: 2,
+      ...(scenario === "submit-db-unknown" ? {} : { submissionState: "not_committed" })
+    });
+  }
   if (scenario === "submit-failure") {
     return toolError("CODEX_STATE_BUSY", "State DB is busy.", true);
   }
   let operation = [...operations.values()].find((candidate) => candidate.clientRequestId === identity);
   if (!operation) {
+    if (args.worker_admission === "existing_only") {
+      return toolError("CODEX_SUBMISSION_UNCONFIRMED", "The original operation could not be confirmed.", true);
+    }
+    if (args.worker_admission === "require_compatible" && scenario === "worker-lost-at-submit") {
+      return toolError("CODEX_WORKER_UNAVAILABLE", "Untrusted upstream message.", true, { reason: "stale_heartbeat" });
+    }
     if (scenario === "submit-project-not-found") {
       return toolError("CODEX_PROJECT_NOT_FOUND", "Codex project was not found.");
     }
@@ -599,6 +662,7 @@ function writeDurableIdempotencyState() {
 
 function lostAckScenario(value) {
   return value === "submit-lost-ack"
+    || value === "submit-db-unlocked-lost-ack"
     || value === "submit-lost-ack-after-upstream"
     || value === "lost-submit-ack"
     || value === "submit-lost-ack-project-mismatch";
@@ -742,7 +806,7 @@ function answerWorkerStatus(args) {
   const interaction = answeredInteraction("interaction-input", response);
   if (scenario === "answer-worker-foreign") interaction.operationId = "other-operation";
   if (scenario === "answer-worker-redacted") interaction.responseRedacted = true;
-  if (scenario === "answer-worker-delivered" || scenario === "answer-worker-truncated") {
+  if (["answer-worker-delivered", "answer-worker-truncated", "answer-worker-unknown-delivered"].includes(scenario)) {
     answeredInteractions.set(interaction.interactionId, { interactionId: interaction.interactionId, response });
     writeDurableIdempotencyState();
   }
@@ -750,7 +814,8 @@ function answerWorkerStatus(args) {
     ok: true,
     commandId: scenario === "answer-worker-wrong-id" ? "cmd-other" : commandId,
     commandType: scenario === "answer-worker-wrong-type" ? "codex_interrupt_turn" : commandType,
-    status: pending ? "running" : scenario === "answer-worker-failed" ? "failed" : "completed",
+    status: pending ? "running" : scenario === "answer-worker-failed" ? "failed"
+      : scenario.startsWith("answer-worker-unknown") ? "unknown" : scenario === "answer-worker-timed_out" ? "timed_out" : "completed",
     recommendedPollAfterSeconds: 0,
     pollRecommended: pending,
     resultTruncated: scenario === "answer-worker-truncated",
@@ -810,6 +875,7 @@ function isAnswerScenario(value) {
 
 function lostAnswerAckScenario(value) {
   return value === "answer-lost-ack-after-upstream"
+    || value === "answer-receipt-pending"
     || value === "answer-lost-ack"
     || value === "answer-lost-ack-conflict"
     || value === "answer-lost-ack-redacted"
@@ -1083,7 +1149,10 @@ function pendingInteractions(args) {
           }
         : undefined;
     const answered = externalAnswered ?? answeredInteractions.get(answerInteractionIdForScenario(scenario));
-    if (args.status === "answered") {
+    if (answered && scenario === "answer-receipt-pending") {
+      if (args.status === null) Object.assign(interactions[0], { status: "receipt_pending", terminal: false });
+      else interactions.length = 0;
+    } else if (args.status === "answered") {
       interactions.splice(0, interactions.length, ...(answered
         ? [answeredInteraction(answered.interactionId, answered.response)]
         : []));
@@ -1230,8 +1299,8 @@ function interruptTurn(name) {
   return commandAck(name, status || "queued");
 }
 
-function toolError(code, message, retryable = false) {
-  const payload = { ok: false, error: { code, message, retryable } };
+function toolError(code, message, retryable = false, details) {
+  const payload = { ok: false, error: { code, message, retryable, details } };
   return {
     isError: true,
     content: [{ type: "text", text: JSON.stringify(payload) }],

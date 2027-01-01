@@ -7,7 +7,7 @@ import {
   AgentRunnerLockSchema,
   type AgentRunnerLock
 } from "./artifact-contracts.js";
-import { recoverStaleMarker, removeClaimedMarker } from "./marker.js";
+import { recoverStaleMarker, removeClaimedMarker, retrySharedRename } from "./marker.js";
 import { assertSafeRunDirectory, createExclusiveRunJson, readSafeRunArtifact } from "./safe-artifact.js";
 import { runPaths } from "../services/codex-run-paths.js";
 import { clockDate } from "./clock.js";
@@ -183,9 +183,9 @@ export class RunnerLockStore {
     }
   }
 
-  private async releaseReplacement(relativePath: string, marker: AgentRunnerLock): Promise<void> {
-    await removeClaimedMarker(this.root, relativePath, marker,
-      (path) => readLockArtifact(this.root, path, marker.repo_id, marker.run_id));
+  private releaseReplacement(relativePath: string, marker: AgentRunnerLock): Promise<void> {
+    return retrySharedRename(() => removeClaimedMarker(this.root, relativePath, marker,
+      (path) => readLockArtifact(this.root, path, marker.repo_id, marker.run_id)));
   }
 
   private async replaceViaMarker(
@@ -201,14 +201,20 @@ export class RunnerLockStore {
     }
 
     try {
-      // Recheck the observed lease under the replacement mutex, just before rename.
-      const latest = await this.read(replacement.repo_id, replacement.run_id);
-      if (latest === undefined || !isDeepStrictEqual(latest, observed)
-        || mode === "takeover" && !this.isStale(latest)) {
-        if (mode === "refresh") throw lockLost("refresh", "Runner lease changed before refresh.");
-        throw lockActive("lock_changed", "Delegation run is already owned by a runner.");
-      }
-      await rename(join(this.root, markerPath), join(this.root, lockPath));
+      await retrySharedRename(async (retry) => {
+        // The original lease or the replacement marker can disappear while
+        // a Windows sharing violation clears. Never recreate a lost lease.
+        const marker = retry
+          ? await readLockArtifact(this.root, markerPath, replacement.repo_id, replacement.run_id)
+          : replacement;
+        const latest = await this.read(replacement.repo_id, replacement.run_id);
+        if (!isDeepStrictEqual(marker, replacement) || !isDeepStrictEqual(latest, observed)
+          || this.isStale(observed) !== (mode === "takeover")) {
+          if (mode === "refresh") throw lockLost("refresh", "Runner lease changed before refresh.");
+          throw lockActive("lock_changed", "Delegation run is already owned by a runner.");
+        }
+        await rename(join(this.root, markerPath), join(this.root, lockPath));
+      });
     } catch (error) {
       await this.releaseReplacement(markerPath, replacement);
       if (mode === "takeover" && isAlreadyExistsOrLoop(error)) {

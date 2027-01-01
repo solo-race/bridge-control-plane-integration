@@ -15,6 +15,7 @@ import { RepoReaderError } from "../runtime/errors.js";
 import type { RootRegistry } from "../services/root-registry.js";
 import { AgentRunRuntimeReader } from "../services/agent-run-runtime-reader.js";
 import { CodexControlPlaneAdapter } from "./codex-control-plane-adapter.js";
+import { planeRouting } from "./steering-runtime.js";
 import {
   matchesSubmissionMode,
   runnerFor,
@@ -47,7 +48,11 @@ export class ConsumerSession {
 
   constructor(options: DelegationConsumerOptions) {
     this.registry = options.registry;
-    this.controlPlane = options.controlPlane;
+    const { controlPlane, registry } = options;
+    this.controlPlane = controlPlane && {
+      ...controlPlane,
+      routing: controlPlane.routing ?? planeRouting(registry.delegationRunner?.enabled ? registry.configPath : undefined)
+    };
     this.now = options.now ?? (() => new Date());
   }
 
@@ -177,12 +182,9 @@ export class ConsumerSession {
     controlPlane: DelegationConsumerControlPlaneOptions
   ): CodexControlPlaneAdapter {
     return new CodexControlPlaneAdapter({
-      executablePath: controlPlane.executablePath,
+      ...controlPlane,
       runner: runnerFor(selected.run),
-      repository: { repoId: selected.repoId, root: selected.root },
-      ...(controlPlane.callTimeoutMs === undefined
-        ? {}
-        : { callTimeoutMs: controlPlane.callTimeoutMs })
+      repository: { repoId: selected.repoId, root: selected.root }
     });
   }
 

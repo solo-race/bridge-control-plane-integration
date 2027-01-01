@@ -185,6 +185,27 @@ In `client` mode, `codex_submit_task` creates a durable operation and returns a
 fast ACK. `codex_get_operation_status` remains passive and does not schedule
 recoverable work.
 
+For attended submissions, call `codex_get_worker_status` with the intended
+`runner` (`codex_app_server` or `pi_rpc`). The `admission` check uses **all**
+scheduling Workers in the selected DB, not just the displayed page:
+
+| `admission.reason` | Interpretation |
+| --- | --- |
+| `no_live_worker` | No running/degraded worker registration here. Check the DB and launch configuration, not only the service PID. |
+| `stale_heartbeat` | No current Worker; the reported heartbeat is missing, in the future or at least 20 seconds old. |
+| `worker_unavailable` | Degraded, exited or not reporting capabilities. |
+| `config_fingerprint_mismatch` | Live Workers exist but do not match this client. |
+| `runner_unavailable` | Requested runtime disabled or unavailable. |
+| `compatible_worker_available` | `ready=true`; slot and resource limits still apply. |
+
+Set `worker_admission="require_compatible"` on `codex_submit_task` to recheck
+before insertion. Omit it for offline queueing. After an ambiguous submit,
+`"existing_only"` looks up the same `client_request_id` without inserting
+anything, even if a Worker is available. Use the original request and DB.
+For an existing operation, `queueState.workerCompatibility` compares the
+**submitter** to Workers; `configRecoveryState.state="mismatch"` compares
+the **reader** to the stored operation. Either may occur without the other.
+
 Worker commands persist in SQLite. In `client` mode,
 `codex_answer_pending_interaction` rejects sensitive payloads and requests
 with secret questions before queueing, including `raw_response`. Only the
@@ -263,12 +284,15 @@ before treating a recorded `status` as current.
 See [execution lifecycle](EXECUTION_LIFECYCLE.md) for the status fields,
 recovery decisions, interrupt examples and Runner/Bridge migration.
 
-Worker control commands run on a separate command lane from turn scheduling.
-`codex_get_worker_command_status` is a bounded SQLite read. Pass
+Worker control commands run separately from turn scheduling.
+`codex_get_worker_command_status` can conditionally close an expired or
+undeliverable command even when no Worker is available. It does not dispatch
+commands or settle the underlying operation. Pass
 `include_result=false` for the command envelope alone. Otherwise the result
 is included subject to `max_result_chars`. A completed `codex_interrupt_turn`
 command is not proof of interruption. Check `result.requestAccepted`,
 `result.terminalConfirmed` and `result.interrupted`, then read the operation.
+See [command delivery evidence](EXECUTION_LIFECYCLE.md#command-delivery-evidence).
 
 ## External live-test client
 

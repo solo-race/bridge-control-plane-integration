@@ -23,6 +23,10 @@ export function queued_reason_action(reason: string | null): string | null {
       return "wait_for_resource_lock";
     case "app_server_backpressure":
     case "config_fingerprint_mismatch":
+    case "no_live_worker":
+    case "stale_heartbeat":
+    case "runner_unavailable":
+    case "worker_unavailable":
       return "inspect_worker_health";
     case "global_slot_limit":
     case "project_slot_limit":

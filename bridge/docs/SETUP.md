@@ -358,9 +358,14 @@ gpt-repo plane worker --config ./config.local.json
 gpt-repo runner start --config ./config.local.json
 ```
 
-For a standalone deployment, `run-codex-runner` (or `node dist/runner/main.js`)
-still accepts `--config`. Unlike the unified CLI, standalone commands do not
-automatically bind the worker to the Bridge config.
+`run-codex-runner --config` (or `node dist/runner/main.js --config`) uses the
+same Bridge binding as `gpt-repo runner start`. An explicitly conflicting
+`CODEX_WORKSPACE_BRIDGE_CONFIG` is an error. Start the worker with
+`gpt-repo plane worker --config` or set that variable to the same absolute
+config path for the worker binary. Use absolute repository roots and enable
+artifact writes for each runner member. Both processes must use the same
+`CODEX_HOME`, runtime config and state DB overrides (absolute paths); without
+a DB override the Plane uses a database specific to the Bridge config.
 
 Behavior worth knowing before you start it:
 
@@ -383,6 +388,23 @@ Behavior worth knowing before you start it:
   session history. Set the same value for the worker, and switch modes only
   after pending work is finished.
 - Configuration is read once at startup; restart the process to apply changes.
+- Start the matching Worker before the Runner. For each new Codex or Pi task,
+  the Runner waits up to three seconds (less for short runtime budgets) for
+  a fresh, compatible Worker. Each read-only probe gets at most one second.
+  Retryable timeouts and SQLite contention share the original three-second
+  limit with all other probes and poll delays. A recorded stop takes priority,
+  including during a failed probe or between attempts. If no compatible Worker
+  appears, the **unsubmitted** run fails with `CODEX_WORKER_UNAVAILABLE`;
+  if the probe itself keeps failing, it reports `RUNNER_WORKER_CHECK_FAILED`.
+  A full Worker is still compatible: its slot and resource queues apply.
+  After a lost submission receipt, the Runner looks up the original request
+  only. A missing record in another database is not proof that work stopped.
+- For a local failure, inspect `last_failure.category`: `sqlite_busy` reports
+  state DB contention (with `lock_wait_ms` and `db_retry_count` when measured),
+  `timeout` a call deadline, `mcp_protocol` a protocol error, and
+  `process_exit` a lost MCP process. The Runner retries a new submission once
+  with the same ID only when the Plane confirms it did not commit. An
+  interrupted call, even one that timed out, is not that confirmation.
 - `delegation_runner.max_concurrent_tasks` limits active tasks across the
   daemon. It must be a positive safe integer and defaults to `1`. Set it to
   `2`, for example, to let two independent repositories progress at once.
@@ -528,8 +550,8 @@ systemd could not manage the units, not that the runner configuration failed.
    to install both units with the same Bridge binding. The unified CLI locates
    the worker at `control-plane/dist/worker.js` or in `CODEX_WORKSPACE_PLANE_BIN`,
    unless `GPT_REPO_PLANE_WORKER` specifies an absolute worker path.
-   For the standalone `node scripts/plane.mjs install` command instead, supply
-   the separate project registry/roots and put the worker on PATH or set
+   The standalone `node scripts/plane.mjs install` command also pins this
+   binding in both units after loading the env file. Put the worker on PATH or set
    `GPT_REPO_PLANE_WORKER` to its installed absolute executable path.
    The config comes from `GPT_REPO_CONFIG`, its legacy alias, or
    `bridge/config.local.json`. The installer links `~/.local/bin/plane`; ensure that

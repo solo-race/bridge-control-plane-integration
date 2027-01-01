@@ -2,10 +2,11 @@
 // Minimal Codex/Pi child for the local CLI and Bridge smokes. Not an MCP server.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { createInterface } from "node:readline";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { Payload } from "../../src/common.js";
 
 function under(path: string, parent: string): boolean {
@@ -86,6 +87,12 @@ async function pi(path: string) {
       respond({});
       emit({ type: "agent_settled", aborted: true });
     } else if (command === "prompt") {
+      if (message === "handled behind writer") {
+        appendFileSync(join(env.XDG_STATE_HOME!, "pi-prompts"), "prompt\n");
+        while (!existsSync(join(env.XDG_STATE_HOME!, "writer-ready"))) await sleep(10);
+        respond({ disposition: "handled" });
+        continue;
+      }
       respond({ disposition: message === "handled" ? "handled" : "started" });
       if (message === "handled") continue;
       const header = { type: "session", id: basename(path, ".jsonl"), cwd: process.cwd() };

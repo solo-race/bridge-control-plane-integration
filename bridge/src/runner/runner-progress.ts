@@ -123,7 +123,10 @@ export async function progressAdmittedRun(
 
   const result = await driveOwnedRun(consumer, selected, options);
   if ("submissionStopReason" in result) {
-    return { kind: "terminal", status: result.status.status };
+    return {
+      kind: "terminal", status: result.status.status,
+      ...(result.admissionFailure && { warnings: [result.admissionFailure] })
+    };
   }
   const warnings = [...new Set(result.warnings)].filter((code) => PASS_THROUGH_WARNINGS.has(code));
   const outcome = (value: RunProgressOutcome): RunProgressOutcome =>

@@ -10,7 +10,7 @@ import {
   type AgentRunnerSupervisorState
 } from "./artifact-contracts.js";
 import { atomicWriteJson, hasFsErrorCode } from "../runtime/fs-helpers.js";
-import { recoverStaleMarker, removeClaimedMarker } from "./marker.js";
+import { recoverStaleMarker, removeClaimedMarker, retrySharedRename } from "./marker.js";
 import { assertSafeRunDirectory, createExclusiveRunJson, readSafeRunArtifact, resolveRunsDirectory } from "./safe-artifact.js";
 import { RepoReaderError } from "../runtime/errors.js";
 
@@ -251,9 +251,11 @@ export class DelegationSupervisorStore {
    * publication and the operator's block clear write the same bytes through the
    * same path.
    */
-  private async writeState(state: AgentRunnerSupervisorState): Promise<void> {
-    await assertSafeRunDirectory(this.root, AGENT_RUNNER_RUNS_DIR);
-    await atomicWriteJson(join(this.root, AGENT_RUNNER_SUPERVISOR_STATE_PATH), state);
+  private writeState(state: AgentRunnerSupervisorState): Promise<void> {
+    return retrySharedRename(async () => {
+      await assertSafeRunDirectory(this.root, AGENT_RUNNER_RUNS_DIR);
+      await atomicWriteJson(join(this.root, AGENT_RUNNER_SUPERVISOR_STATE_PATH), state);
+    });
   }
 
   /**
@@ -315,8 +317,9 @@ export class DelegationSupervisorStore {
   }
 
   /** Release only the mutex this call acquired; anything else is left alone. */
-  private async releaseMutex(held: SupervisorMutex): Promise<void> {
-    await removeClaimedMarker(this.root, SUPERVISOR_MUTEX_RELATIVE_PATH, held, (path) => this.readMutexFile(path));
+  private releaseMutex(held: SupervisorMutex): Promise<void> {
+    return retrySharedRename(() =>
+      removeClaimedMarker(this.root, SUPERVISOR_MUTEX_RELATIVE_PATH, held, (path) => this.readMutexFile(path)));
   }
 
   /**

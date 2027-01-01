@@ -149,12 +149,13 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
     }
 
     list_startable_operations({
-      now, limit = 50, worker_config_fingerprint, allow_cross_config_recovery = false, pi_enabled = true,
-    }: WorkerConfig & Limit & { now: string; pi_enabled?: boolean }): Payload[] {
+      now, limit = 50, worker_config_fingerprint, allow_cross_config_recovery = false, pi_enabled = true, codex_enabled = true,
+    }: WorkerConfig & Limit & { now: string; pi_enabled?: boolean; codex_enabled?: boolean }): Payload[] {
       const check = !allow_cross_config_recovery && worker_config_fingerprint;
       const scope = [
         check ? compatible : "",
         pi_enabled ? "" : "AND (request_json ->> 'runner') IS NOT 'pi_rpc'",
+        codex_enabled ? "" : "AND (request_json ->> 'runner') = 'pi_rpc'",
       ].join(" ");
       const params = check ? [worker_config_fingerprint] : [];
       if (worker_config_fingerprint) {
@@ -173,7 +174,7 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
         ORDER BY updated_at ASC LIMIT ?`, [...startable, now, now, ...params, limit]);
     }
 
-    // Run in the transaction that established the terminal status.
+    // Release a stopped executor, even when its final receipt is still pending.
     release_terminal_claim(operation_id: string, status: string, now: string, worker_id: string | null = null): void {
       this.run("DELETE FROM codex_resource_locks WHERE operation_id = ?", [operation_id]);
       this.run(`UPDATE codex_operation_scheduling SET queue_status = ?, queued_reason = NULL,
@@ -185,7 +186,8 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
       // A lease is not a process handle. Even an unacknowledged prompt may
       // have run. Keep its slot until that attempt produces actual evidence.
       const eligible = `status IN ('queued', 'starting_turn', 'running')
-        AND phase != 'recovery_pending' AND attempt_count > 0 AND ${available} AND request_json ->> 'runner' = 'pi_rpc'`;
+        AND phase NOT IN ('recovery_pending', 'receipt_pending') AND attempt_count > 0
+        AND ${available} AND request_json ->> 'runner' = 'pi_rpc'`;
       if (!this.get(`SELECT 1 FROM codex_operations WHERE ${eligible} LIMIT 1`, [now])) return;
       this.transaction(() => {
         for (const row of this.all(`SELECT * FROM codex_operations WHERE ${eligible}`, [now])) this.recover_unleased(row, now);
@@ -278,6 +280,8 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
     }
 
     recover_startup_operations({ now }: { now: string }): Payload {
+      // A rollback-journal reader must block startup before recovery runs,
+      // not at COMMIT where retrying the open would repeat recovery.
       return this.transaction(() => {
         this.recover_expired_pi_operations({ now });
         const rows = this.all(`
@@ -287,7 +291,7 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
             AND ${available}`, [...startable, ...active, now]);
         const { failedOperationIds, ...ids } = recovery_ids(rows, row => this.recover_unleased(row, now, { preserve_delay: true }));
         return failedOperationIds.length ? { ...ids, failedOperationIds } : ids;
-      });
+      }, "EXCLUSIVE");
     }
 
     get_operation(operation_id: string): Payload | null {

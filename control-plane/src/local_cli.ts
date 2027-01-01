@@ -5,11 +5,11 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { isObject, now_iso, type Payload } from "./common.js";
-import { project_id_for_path } from "./config.js";
+import { project_id_for_path, type ServerConfig } from "./config.js";
 import { CodexMcpError, invalid_argument, state_busy, timeout } from "./errors.js";
 import { local_config } from "./local_workspace.js";
 import { OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES } from "./statuses.js";
-import { is_sqlite_busy } from "./storage_database.js";
+import { is_sqlite_busy, LOCK_BUDGET_MS, sqlite_busy_details } from "./storage_database.js";
 import { ToolService } from "./tools.js";
 import { CentralWorker } from "./worker.js";
 
@@ -159,7 +159,7 @@ function execution_owner(path: string): DatabaseSync | null {
   }
 }
 
-async function foreground_tick(worker: CentralWorker, operation_id: string): Promise<void> {
+function foreground_tick(worker: CentralWorker, operation_id: string): void {
   // Only start the foreground operation and steering messages for its turn.
   const { storage, operations } = worker.service;
   const row = storage.get_operation(operation_id);
@@ -172,7 +172,7 @@ async function foreground_tick(worker: CentralWorker, operation_id: string): Pro
       }
     }
   }
-  await worker.process_worker_commands();
+  worker.tick_worker_commands();
 }
 
 async function wait(service: ToolService, operationId: string, seconds: number, signal: AbortSignal,
@@ -180,6 +180,16 @@ async function wait(service: ToolService, operationId: string, seconds: number, 
   const deadline = performance.now() + seconds * 1000;
   for (;;) {
     signal.throwIfAborted();
+    // A pending Pi outcome belongs to this attempt. If the writer is still
+    // busy, poll again rather than scheduling the stale starting_turn row.
+    let blocked = false;
+    if (worker && performance.now() < deadline) {
+      try { service.operations.flush_pi_outcomes(operationId); }
+      catch (error) {
+        if (!is_sqlite_busy(error)) throw error;
+        blocked = true;
+      }
+    }
     const state = status(service, operationId);
     if (OPERATION_TERMINAL_STATUSES.has(state.status)) {
       const ok = state.status === "completed";
@@ -189,7 +199,7 @@ async function wait(service: ToolService, operationId: string, seconds: number, 
     if (remaining <= 0) return [124, {
       ...summary(state), ok: false, ...timeout("Timed out waiting for local delegation.", { operationId }).to_dict(),
     }];
-    if (worker) await foreground_tick(worker, operationId);
+    if (worker && !blocked) foreground_tick(worker, operationId);
     await sleep(Math.min(remaining, 250), undefined, { signal });
   }
 }
@@ -207,7 +217,10 @@ async function stop_foreground(service: ToolService, operation_id: string): Prom
   task?.controller.abort();
   await Promise.allSettled([service.app_server?.stop(), task?.promise]);
   // Only a request known not to have been dispatched may be canceled locally.
-  service.storage.cancel_queued_operation(operation_id, { now: now_iso() });
+  const latest = service.storage.get_operation(operation_id);
+  if (latest?.status === "queued" && !latest.lease_owner) {
+    service.storage.cancel_queued_operation(operation_id, { now: now_iso() });
+  }
 }
 
 async function run(service: ToolService, operation_id: string, seconds: number, signal: AbortSignal): Promise<Result> {
@@ -220,6 +233,8 @@ async function run(service: ToolService, operation_id: string, seconds: number, 
     result = await wait(service, operation_id, seconds, signal, worker);
   } finally {
     signal.removeEventListener("abort", stop);
+    worker.stop();
+    await worker.drain_worker_commands();
     await stop_foreground(service, operation_id);
   }
   if (result[0] === 124) return [124, { ...result[1], ...summary(status(service, operation_id)), ok: false }];
@@ -239,6 +254,11 @@ async function send_control(service: ToolService, action: string, args: Payload,
   for (;;) {
     const command = service.worker.codex_get_worker_command_status({ command_id: commandId });
     if (command.status === "completed") return { ok: true, commandId, status: "completed" };
+    if (command.status === "unknown" || command.status === "timed_out") {
+      throw new CodexMcpError("LOCAL_CONTROL_UNCONFIRMED", "Control effect is not confirmed.", {
+        commandId, status: command.status, delivery: command.delivery,
+      });
+    }
     if (!["queued", "running"].includes(command.status)) {
       throw new CodexMcpError("LOCAL_CONTROL_FAILED", command.lastError || "Control failed.", { commandId });
     }
@@ -326,6 +346,27 @@ async function dispatch(service: ToolService, args: Arguments, signal: AbortSign
   }
 }
 
+// A foreground run and its first reader can race to initialize the same DB.
+// Yield between failed opens. Never retry dispatch, even for a read command.
+async function open_service(config: ServerConfig, signal: AbortSignal): Promise<ToolService> {
+  const start = performance.now();
+  const latestRetry = start + 1500 - LOCK_BUDGET_MS;
+  for (let retries = 0; ; retries++) {
+    signal.throwIfAborted();
+    try { return new ToolService(config); }
+    catch (error) {
+      if (!is_sqlite_busy(error)) throw error;
+      if (performance.now() + 50 <= latestRetry) {
+        await sleep(50, undefined, { signal });
+        if (performance.now() <= latestRetry) continue;
+      }
+      throw state_busy("Local state DB is busy during startup.", {
+        ...sqlite_busy_details(error), startupRetries: retries, startupMs: Math.round(performance.now() - start),
+      });
+    }
+  }
+}
+
 async function execute(args: Arguments, signal: AbortSignal): Promise<Result> {
   const ownsRuntime = args.action === "worker" || args.action === "run";
   const config = local_config({ execution_mode: ownsRuntime ? "worker" : "client" });
@@ -336,7 +377,7 @@ async function execute(args: Arguments, signal: AbortSignal): Promise<Result> {
   try {
     // Even a globally installed Codex journal hook must use this local DB.
     process.env.CODEX_MCP_STATE_DB = config.state_db_path;
-    const service = new ToolService(config);
+    const service = await open_service(config, signal);
     try { return await dispatch(service, args, signal); }
     finally { if (args.action !== "worker") await service.close(); } // run_forever closes its own service.
   } finally {

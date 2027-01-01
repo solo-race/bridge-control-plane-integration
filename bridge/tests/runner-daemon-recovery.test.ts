@@ -61,6 +61,7 @@ const REPO_ID = "fixture";
 const CONTROL_PLANE_TOOLS: Record<string, true> = {
   codex_health_summary: true,
   codex_preflight_project_run: true,
+  codex_get_worker_status: true,
   codex_submit_task: true,
   codex_get_operation_status: true,
   codex_list_pending_interactions: true,
@@ -479,10 +480,12 @@ describe("runner daemon bounded recovery", () => {
     // the ended run's id. The replacement run is admitted on the next pass while
     // the ended run keeps its single operation.
     const lines: string[] = [];
+    const errors: string[] = [];
     const code = await runCodexCancelCli(
       ["--config", fixture.configPath, "--repo", REPO_ID, "--run", exhaustedRunId, "--clear-admission-block"],
-      { cwd: fixture.tempRoot, stdout: (line) => lines.push(line), stderr: () => undefined }
+      { cwd: fixture.tempRoot, stdout: (line) => lines.push(line), stderr: (line) => errors.push(line) }
     );
+    expect(errors).toEqual([]);
     expect(code).toBe(0);
     expect(lines).toHaveLength(1);
     expect(JSON.parse(lines[0]!)).toEqual({
@@ -611,7 +614,9 @@ describe("runner daemon bounded recovery", () => {
     // upstream surface stays inside the approved tool set.
     const calls = await fixture.controlPlane.readCalls();
     expect(calls.filter(({ name }) => CONTROL_PLANE_TOOLS[name] !== true)).toEqual([]);
-    expect(calls.map(({ name }) => name).filter((name) => /repair|restart|worker|autostart/i.test(name))).toEqual([]);
+    expect(calls.filter(({ name }) => /repair|restart|worker|autostart/i.test(name))).toEqual([
+      { name: "codex_get_worker_status", args: { runner: "codex_app_server" } }
+    ]);
     // Guidance never becomes a lifecycle decision either: the run it describes
     // is still running exactly as upstream reported it.
     expect(await readStatus(root, runId)).toMatchObject({ status: "running", completed_at: null });

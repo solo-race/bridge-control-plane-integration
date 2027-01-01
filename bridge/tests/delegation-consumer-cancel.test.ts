@@ -22,6 +22,7 @@ import { DelegationFailureStore } from "../src/delegation/failure-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
+import { CodexControlPlaneAdapter } from "../src/runner/codex-control-plane-adapter.js";
 import { progressAdmittedRun } from "../src/runner/runner-progress.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import {
@@ -398,27 +399,27 @@ describe("DelegationConsumer stop interlock", () => {
     [undefined, "failed"],
     ["cancel_requested", "interrupted"],
     ["runtime_budget_exhausted", "timed_out"]
-  ] as const)("closes a rejected submission with %s intent as %s", async (reason, expectedStatus) => {
+  ] as const)("closes a first rejection with %s intent as %s", async (reason, expectedStatus) => {
     const fixture = await createFixture({ scenario: "submit-project-not-found" });
     const runId = runIdFor("unbound", `project-not-found-${expectedStatus}`);
     await writeQueuedV3Run(fixture.root, runId, { runner: "codex_app_server" });
     const consumer = createConsumer(fixture);
     const input = { repoId: REPO_ID, runId };
-    const claimed = await consumer.claim(input);
-    if (reason !== undefined) {
-      // A checkpoint from an earlier submit blocks blind local cancellation.
-      await new ControlPlaneStateStore(fixture.root).create({
-        repo_id: REPO_ID, run_id: runId, provider: "codex_app_server", project_id: "canonical-project"
+    await consumer.claim(input);
+    const submit = CodexControlPlaneAdapter.prototype.submit;
+    const spy = vi.spyOn(CodexControlPlaneAdapter.prototype, "submit")
+      .mockImplementationOnce(async function (this: CodexControlPlaneAdapter, ...args) {
+        // The stop arrives inside the first submit, which conclusively rejects it.
+        if (reason !== undefined) await recordStopIntent(fixture, runId, reason);
+        return submit.apply(this, args);
       });
-      await new DelegationAttemptStore(fixture.root).beginStart(REPO_ID, runId, claimed.status.started_at ?? undefined, "codex_app_server");
-      await recordStopIntent(fixture, runId, reason);
+    try {
+      await expect(progressAdmittedRun(consumer, input, {
+        signal: new AbortController().signal, onIdle: async () => undefined
+      })).resolves.toMatchObject({ kind: "terminal", status: expectedStatus });
+    } finally {
+      spy.mockRestore();
     }
-
-    const result = await progressAdmittedRun(consumer, input, {
-      signal: new AbortController().signal, onIdle: async () => undefined
-    });
-
-    expect(result).toMatchObject({ kind: "terminal", status: expectedStatus });
     const events = await readEvents(fixture.root, runId);
     expect(events.map(event => event.event_type)).toEqual(["claimed", expectedStatus]);
     if (expectedStatus === "failed") expect(events.at(-1)?.summary).toBe("CODEX_PROJECT_NOT_FOUND");
@@ -429,6 +430,57 @@ describe("DelegationConsumer stop interlock", () => {
     expect((await new ControlPlaneStateStore(fixture.root).read(REPO_ID, runId))?.operation_id).toBeNull();
     expect((await readCalls(fixture.controlPlane.callLogPath)).filter(call => call.name === "codex_submit_task")).toHaveLength(1);
     expect(await interruptCalls(fixture)).toHaveLength(0);
+  });
+
+  test.each(["cancel_requested", "runtime_budget_exhausted"] as const)(
+    "keeps %s pending when the original submission cannot be confirmed in this DB", async (reason) => {
+      const fixture = await createFixture({ scenario: "worker-deny-no_live_worker" });
+      const runId = runIdFor("unbound", "lost-" + reason.replaceAll("_", "-"));
+      await writeQueuedV3Run(fixture.root, runId);
+      const consumer = createConsumer(fixture);
+      const input = { repoId: REPO_ID, runId };
+      const claimed = await consumer.claim(input);
+      await new ControlPlaneStateStore(fixture.root).create({
+        repo_id: REPO_ID, run_id: runId, provider: "codex_app_server", project_id: "canonical-project"
+      });
+      await new DelegationAttemptStore(fixture.root).beginStart(REPO_ID, runId, claimed.status.started_at ?? undefined, "codex_app_server");
+      await recordStopIntent(fixture, runId, reason);
+      await expect(consumer.reconcileSubmission(input)).rejects.toMatchObject({
+        retryable: true, diagnostics: { category: "submission_unconfirmed", upstream_code: "CODEX_SUBMISSION_UNCONFIRMED" }
+      });
+      expect(await readStatus(fixture.root, runId)).toEqual(claimed.status);
+      expect((await readEvents(fixture.root, runId)).map(event => event.event_type)).toEqual(["claimed"]);
+      expect(await readIntent(fixture.root, runId)).toMatchObject({ reason, state: "requested", interrupt_attempts: 0 });
+      const calls = await readCalls(fixture.controlPlane.callLogPath);
+      expect(calls.filter(call => call.name === "codex_get_worker_status")).toHaveLength(1);
+      expect(calls.filter(call => call.name === "codex_submit_task").map(call => call.args.worker_admission)).toEqual(["existing_only"]);
+      expect(await interruptCalls(fixture)).toHaveLength(0);
+      await expect(readFile(fixture.controlPlane.idempotencyStatePath)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+  );
+
+  test("cancellation while waiting for a worker wins over startup failure", async () => {
+    const fixture = await createFixture({ scenario: "worker-deny-no_live_worker" });
+    const runId = runIdFor("unbound", "stop-admission");
+    await writeQueuedV3Run(fixture.root, runId);
+    const consumer = createConsumer(fixture);
+    const input = { repoId: REPO_ID, runId };
+    await consumer.claim(input);
+    const probe = CodexControlPlaneAdapter.prototype.workerAdmission;
+    const spy = vi.spyOn(CodexControlPlaneAdapter.prototype, "workerAdmission")
+      .mockImplementationOnce(async function (this: CodexControlPlaneAdapter, timeoutMs) {
+        const response = await probe.call(this, timeoutMs);
+        await recordStopIntent(fixture, runId, "cancel_requested");
+        return response;
+      });
+    try {
+      await expect(consumer.submitClaimed(input)).resolves.toMatchObject({ status: { status: "interrupted" } });
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await readCalls(fixture.controlPlane.callLogPath)).map(call => call.name))
+      .toEqual(["codex_health_summary", "codex_preflight_project_run", "codex_get_worker_status"]);
+    expect(await new DelegationAttemptStore(fixture.root).read(REPO_ID, runId)).toBeUndefined();
   });
 
   test("closes a first preflight rejection without submitting", async () => {

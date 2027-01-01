@@ -38,6 +38,19 @@ test("existing queue fingerprints preserve spaced UTF-8, optional grants and per
   expect(config_fingerprint_summary(config)).toMatchObject({ bridgeProjectIds: {} });
 });
 
+test("only effective sandbox and approval overrides change queue identity", () => {
+  const config = new ServerConfig();
+  const stock = config_fingerprint(config);
+  config.default_approval_policy = "never";
+  const approval = config_fingerprint(config);
+  config.default_sandbox_policy = { type: "dangerFullAccess" };
+  const both = config_fingerprint(config);
+  config.default_approval_policy = "on-request";
+  expect(new Set([stock, approval, both, config_fingerprint(config)]).size).toBe(4);
+  config.inherit_permissions = true;
+  expect(config_fingerprint(config)).toBe(config_fingerprint(new ServerConfig({ inherit_permissions: true })));
+});
+
 test("summaries expose only public fields, normalize stale waits and preserve nulls", () => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date("2026-05-01T01:30:00.000Z"));

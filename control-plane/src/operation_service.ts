@@ -12,9 +12,11 @@ import { OperationWrites } from "./operation_service_writes.js";
 import { PiTransportError } from "./pi_rpc.js";
 import { session_result } from "./session_result.js";
 import { OPERATION_STARTABLE_STATUSES, OPERATION_TERMINAL_STATUSES } from "./statuses.js";
+import { is_sqlite_busy } from "./storage_database.js";
 import { has_turn_receipt, steer_delivery_uncertain, UNKNOWN_STEER } from "./storage_operations.js";
 import {
-  DEFAULT_TOOL_START_TIMEOUT_SECONDS, OPERATION_HEARTBEAT_SECONDS, OPERATION_LEASE_TTL_SECONDS, stored_final_report_json,
+  DEFAULT_TOOL_START_TIMEOUT_SECONDS, OPERATION_HEARTBEAT_SECONDS, OPERATION_LEASE_TTL_SECONDS,
+  RESOURCE_LOCK_TTL_SECONDS, stored_final_report_json,
 } from "./tool_inputs.js";
 
 const log = get_logger("operations");
@@ -28,6 +30,7 @@ export class OperationService extends OperationStatus {
   readonly targets = new OperationTargets(this.ctx);
   readonly prompts = new OperationPrompts(this.ctx);
   readonly writes = new OperationWrites(this.ctx);
+  private readonly pending_pi_outcomes = new Map<string, () => void>();
 
   codex_submit_task(args: Payload): Payload { return submit_task(this.ctx, args); }
 
@@ -75,10 +78,54 @@ export class OperationService extends OperationStatus {
     if (!this.ctx.can_execute_operations()) return;
     const { storage, pi_runner, config_fingerprint, allow_cross_config_recovery } = this.ctx;
     const now = now_iso();
-    if (pi_runner) storage.recover_expired_pi_operations({ now });
+    if (pi_runner) this.recover_pi_operations(now);
     for (const row of storage.list_startable_operations({
       now, limit, worker_config_fingerprint: config_fingerprint, allow_cross_config_recovery, pi_enabled: !!pi_runner,
     })) this.schedule_operation_if_needed(row);
+  }
+
+  recover_pi_operations(now: string): void {
+    this.flush_pi_outcomes();
+    this.ctx.storage.recover_expired_pi_operations({ now });
+  }
+
+  restore_pi_outcomes(): void {
+    const { storage } = this.ctx;
+    for (const { operation_id, payload_json } of storage.all(`
+      SELECT op.operation_id, s.payload_json FROM codex_status_snapshots s
+      JOIN codex_operations op ON op.operation_id = s.payload_json ->> 'operation_id'
+      WHERE s.snapshot_type = 'pi_receipt' AND op.phase = 'receipt_pending'`)) {
+      const { thread_id, attempt_count, status, fields } = JSON.parse(payload_json);
+      this.pending_pi_outcomes.set(operation_id, () => storage.transaction(() => {
+        const row = storage.get_operation(operation_id);
+        if (row?.phase === "receipt_pending" && !row.lease_owner && row.thread_id === thread_id
+          && row.attempt_count === attempt_count) this.publish_pi_outcome(row, status, fields);
+      }));
+    }
+  }
+
+  private publish_pi_outcome(row: Payload, status: string, fields: Payload): void {
+    const { storage } = this.ctx;
+    if (!this.transition(row.operation_id, status, fields, row.lease_owner)) return;
+    storage.release_terminal_claim(row.operation_id, status, fields.completed_at);
+    if (row.phase === "receipt_pending") {
+      storage.run("DELETE FROM codex_status_snapshots WHERE snapshot_key = ?", ["pi_receipt:" + row.operation_id]);
+    }
+  }
+
+  flush_pi_outcomes(operation_id?: string): void {
+    for (const id of operation_id ? [operation_id] : this.pending_pi_outcomes.keys()) {
+      const save = this.pending_pi_outcomes.get(id);
+      if (!save) continue;
+      try {
+        save();
+        this.pending_pi_outcomes.delete(id);
+      } catch (error) {
+        // A rejected row must not block recovery of unrelated attempts.
+        if (is_sqlite_busy(error)) throw error;
+        worker_event("pi_receipt_failed", { operation_id: id }, error);
+      }
+    }
   }
 
   private fail_if_exhausted(operation_id: string): void {
@@ -114,6 +161,7 @@ export class OperationService extends OperationStatus {
     }
     const payload = operation_request_from_row(operation);
     const is_pi = payload.runner === "pi_rpc";
+    let pi_attempt = false;
     const heartbeat = setInterval(() => {
       try {
         if (!storage.heartbeat_operation_lease(operation_id, lease())) clearInterval(heartbeat);
@@ -146,6 +194,12 @@ export class OperationService extends OperationStatus {
       if (!storage.increment_operation_attempt(operation_id, {
         lease_owner, now: now_iso(), attempt_count: operation.attempt_count,
       })) return;
+      if (is_pi) {
+        // Pi settles its lease, locks and outcome in one transaction.
+        pi_attempt = true;
+        await this.run_pi_operation(operation, payload, signal);
+        return;
+      }
       if (this.ctx.config.bound_projects !== null) {
         try {
           this.targets.check_bound_dispatch(operation, payload);
@@ -155,21 +209,22 @@ export class OperationService extends OperationStatus {
           return;
         }
       }
-      if (is_pi) await this.run_pi_operation(operation, payload, signal);
-      else {
-        payload._operation_id = operation_id;
-        try {
-          await this.run_codex_operation(operation, payload, signal);
-        } catch (error) {
-          storage.transaction(() => this.handle_codex_error(storage.get_operation(operation_id)!, error, signal.aborted));
-        }
+      payload._operation_id = operation_id;
+      try {
+        await this.run_codex_operation(operation, payload, signal);
+      } catch (error) {
+        const record = () => this.handle_codex_error(storage.get_operation(operation_id)!, error, signal.aborted);
+        if (error instanceof CodexMcpError && error.details.rpcRejected) await storage.persist_receipt(record);
+        else storage.transaction(record);
       }
     } finally {
       clearInterval(heartbeat);
-      try {
-        storage.transaction(() => this.finish_scheduling(operation_id));
-      } finally {
-        storage.release_operation_lease(operation_id, { lease_owner, updated_at: now_iso() });
+      if (!pi_attempt) {
+        try {
+          storage.transaction(() => this.finish_scheduling(operation_id));
+        } finally {
+          storage.release_operation_lease(operation_id, { lease_owner, updated_at: now_iso() });
+        }
       }
     }
   }
@@ -246,7 +301,7 @@ export class OperationService extends OperationStatus {
       else if (kind === "execute_plan") result = await this.writes.codex_execute_plan(args);
       else throw invalid_argument("Unsupported operation_type", { operation_type: kind });
     }
-    this.record_accepted(operation, kind, payload, result);
+    await this.ctx.storage.persist_receipt(() => this.record_accepted(operation, kind, payload, result));
   }
 
   private record_accepted(operation: Payload, kind: string, payload: Payload, result: Payload): void {
@@ -341,32 +396,84 @@ export class OperationService extends OperationStatus {
       if (row && row.attempt_count === operation.attempt_count + 1 && row.thread_id === thread_id
         && (!row.lease_owner || row.lease_owner === this.ctx.worker_owner) && !OPERATION_TERMINAL_STATUSES.has(row.status)) {
         change(row);
+        return true;
       }
+      return false;
     });
+    // Keep consuming the original stream even if a prompt/abort receipt
+    // cannot be stored immediately. Only these one-shot events and the
+    // actual outcome belong in the ordered queue, not streaming deltas.
+    const receipts: Promise<void>[] = [];
+    let writeError: unknown;
+    const receipt = (change: (row: Payload) => void, recover?: () => void) => {
+      receipts.push(storage.persist_receipt(() => { update(change); }).catch(error => {
+        if (recover) this.pending_pi_outcomes.set(operation_id, recover);
+        if (!is_sqlite_busy(error)) writeError ??= error;
+      }));
+    };
+    let nextObservation = 0;
+    const observe = (change: (row: Payload) => void) => {
+      if (performance.now() < nextObservation) return;
+      try {
+        update(row => {
+          if (!state.promptAcceptedAt || row.turn_id) change(row);
+        });
+      } catch (error) {
+        // A failed observation isn't an RPC failure. Keep reading through
+        // settlement and report storage errors after settling the claim.
+        if (!is_sqlite_busy(error)) writeError ??= error;
+        // Don't consume a full synchronous lock budget per progress frame.
+        nextObservation = performance.now() + 1000;
+      }
+    };
     const finish = (status: string, error: string | null, text = "") => {
+      const observedExit = exit;
       const report: Payload = {};
       if (status === "completed" && text) {
         [report.latest_report_hash, report.final_report_json] = stored_final_report_json({
           final_text: text, thread_id, turn_id, source: "pi_rpc", schema_hash: null, read_full_via: "codex_get_operation_status",
         });
       }
-      update(row => {
-        const completed_at = now_iso();
-        if (status === "interrupted" && state.interrupt) state.interrupt.confirmedAt = completed_at;
-        this.transition(operation_id, status, {
-          last_error: error ? redact_text(error, { max_chars: 500 }) : null, result_json: JSON.stringify(state),
-          execution_json: exit ? execution_json(row, exit, completed_at) : state.settledAt
-            ? execution_json(row, { kind: "progress", method: "agent_settled" }, state.settledAt) : row.execution_json,
-          completed_at, ...report,
-        }, row.lease_owner);
-        storage.release_terminal_claim(operation_id, status, completed_at);
+      const completed_at = now_iso();
+      const result_json = JSON.stringify(status === "interrupted" && state.interrupt
+        ? { ...state, interrupt: { ...state.interrupt, confirmedAt: completed_at } } : state);
+      const release = { lease_owner: null, lease_expires_at: null, last_heartbeat_at: null };
+      const fields = (row: Payload) => ({
+        ...release, turn_id: state.promptAcceptedAt ? turn_id : row.turn_id,
+        last_error: error ? redact_text(error, { max_chars: 500 }) : null, result_json,
+        execution_json: observedExit ? execution_json(row, observedExit, completed_at) : state.settledAt
+          ? execution_json(row, { kind: "progress", method: "agent_settled" }, state.settledAt) : row.execution_json,
+        completed_at, ...report,
+      });
+      const settle = (row: Payload) => this.publish_pi_outcome(row, status, fields(row));
+      receipt(settle, () => {
+        // A receipt constraint may roll back the entire transaction. Free
+        // the stopped executor, but keep consumers polling until status and
+        // the matching evidence can commit together.
+        update(row => {
+          if (row.phase === "receipt_pending") return;
+          storage.upsert_status_snapshot({
+            snapshot_key: "pi_receipt:" + operation_id, snapshot_type: "pi_receipt", created_at: completed_at,
+            payload: { operation_id, thread_id, attempt_count: row.attempt_count, status, fields: fields(row) },
+          });
+          this.transition(operation_id, "running", { ...release, phase: "receipt_pending" }, row.lease_owner);
+          storage.release_terminal_claim(operation_id, "running", completed_at);
+        });
+        update(settle);
       });
     };
-    let result;
     try {
-      if (!this.transition(operation_id, "starting_turn")) return;
+      if (config.bound_projects !== null) this.targets.check_bound_dispatch(operation, payload);
+      // Foreground and inline execution skip the central scheduler. Own
+      // the session before sending, not on the first successful status poll.
+      storage.transaction(() => {
+        if (!this.transition(operation_id, "starting_turn")) throw new Error("Pi lease lost before setup.");
+        if (!storage.ensure_thread_active_lock_for_operation(operation_id, {
+          thread_id, project_id, worker_id: this.ctx.worker_owner, created_at: now_iso(), expires_at: future_iso(RESOURCE_LOCK_TTL_SECONDS),
+        })) throw new Error("Pi session is locked by another operation.");
+      });
       const cwd = this.targets.registered_pi_project_path(project_id, operation.cwd);
-      result = await pi_runner!.run({
+      const result = await pi_runner!.run({
         session_id: thread_id.replace(/^pi:/, ""), operation_id, cwd, resume: operation.operation_type === "send_message",
         message: payload.message, timeout: payload.timeout_seconds ?? DEFAULT_TOOL_START_TIMEOUT_SECONDS,
         provider: payload.provider, model_id: payload.model_id, thinking_level: payload.thinking_level, signal,
@@ -378,8 +485,15 @@ export class OperationService extends OperationStatus {
         on_selection: selection => { state.prePromptSelection = selection; },
         on_interrupt: stage => {
           const updated_at = now_iso();
-          state.interrupt = { ...state.interrupt, [stage + "At"]: updated_at };
-          update(() => storage.update_operation(operation_id, { result_json: JSON.stringify(state), updated_at }));
+          const interrupt = { ...state.interrupt, [stage + "At"]: updated_at };
+          const result_json = JSON.stringify({ ...state, interrupt });
+          // Don't act on an obsolete in-memory session if its attempt or
+          // lease was replaced while we were waiting for a prompt receipt.
+          const save = () => storage.update_operation(operation_id, { result_json, updated_at });
+          if (stage === "requested") {
+            if (!update(save)) throw new Error("Pi attempt changed before interrupt.");
+          } else receipt(save);
+          state.interrupt = interrupt;
         },
         on_settled: settled => {
           state.settledAt = now_iso();
@@ -389,9 +503,13 @@ export class OperationService extends OperationStatus {
         on_accepted: disposition => {
           state.promptAcceptedAt = now_iso();
           state.promptDisposition = disposition;
-          update(row => {
+          const accepted = { ...state };
+          receipt(row => {
+            // A synchronous abort intent may already have arrived since the
+            // acknowledgement. Never expose a queued settlement as running.
+            const result_json = JSON.stringify({ ...accepted, interrupt: state.interrupt });
             this.transition(operation_id, "running", {
-              turn_id, result_json: JSON.stringify(state), last_error: null, phase: row.lease_owner ? "running" : "recovery_pending",
+              turn_id, result_json, last_error: null, phase: row.lease_owner ? "running" : "recovery_pending",
               execution_json: execution_json(row, { kind: "progress", method: "prompt" }, state.promptAcceptedAt),
             }, row.lease_owner);
             storage.update_operation_scheduling(operation_id, {
@@ -401,7 +519,7 @@ export class OperationService extends OperationStatus {
         },
         on_progress: text => {
           state.progress = { kind: "assistant_text", text, observedAt: now_iso() };
-          update(row => storage.update_operation(operation_id, {
+          observe(row => storage.update_operation(operation_id, {
             result_json: JSON.stringify(state), updated_at: state.progress.observedAt,
             phase: row.lease_owner ? row.status : "recovery_pending",
             execution_json: execution_json(row, { kind: "progress", method: "text_delta", stage: "waiting_for_model" }, state.progress.observedAt),
@@ -413,7 +531,7 @@ export class OperationService extends OperationStatus {
             exit = event;
             return;
           }
-          update(row => {
+          observe(row => {
             const updated_at = now_iso();
             storage.update_operation(operation_id, {
               updated_at, execution_json: execution_json(row, event, updated_at),
@@ -422,6 +540,8 @@ export class OperationService extends OperationStatus {
           });
         },
       });
+      // Native handled commands and pre-dispatch cancellation have no agent.
+      if (!result.settled) finish(result.status, result.error, result.text);
     } catch (error) {
       // Never recast a storage/cleanup error as a second business outcome.
       if (state.settledAt) throw error;
@@ -433,11 +553,15 @@ export class OperationService extends OperationStatus {
       // A protocol error is not proof of process exit either. A failed
       // Windows tree kill can leave the executor running behind its launcher.
       if (dispatched && !exit) {
-        update(row => storage.hold_uncertain_operation(row, now_iso(), "pi_exit_unconfirmed", detail));
+        const hold = (row: Payload) => storage.hold_uncertain_operation(row, now_iso(), "pi_exit_unconfirmed", detail);
+        receipt(hold, () => update(hold));
       } else finish(uncertain ? "unknown_after_app_server_exit" : "failed", detail);
-      return;
+    } finally {
+      await Promise.all(receipts);
+      // On a storage error try the guarded outcome directly once; if
+      // blocked it stays pending. Busy receipts already had a lock budget.
+      if (writeError) this.flush_pi_outcomes(operation_id);
     }
-    // Native handled commands and pre-dispatch cancellation have no agent.
-    if (!result.settled) finish(result.status, result.error, result.text);
+    if (writeError) throw writeError;
   }
 }

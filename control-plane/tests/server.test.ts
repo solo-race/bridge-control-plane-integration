@@ -1,12 +1,15 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Readable, Writable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { VERSION, type Payload } from "../src/common.js";
+import { ServerConfig } from "../src/config.js";
 import { invalid_argument } from "../src/errors.js";
 import { StdioMcpServer } from "../src/server.js";
 import { codex_get_agent_contract } from "../src/tool_schemas.js";
+import { ToolService } from "../src/tools.js";
 
 function server() {
   const service = {
@@ -23,6 +26,37 @@ function server() {
 
 describe("MCP initialization", () => {
   afterEach(() => vi.unstubAllEnvs());
+
+  it("reports a blocked first migration as a typed initialize error and reconnects after unlock", async () => {
+    const home = await mkdtemp(join(tmpdir(), "plane-init-"));
+    const config = new ServerConfig({ state_db_path: join(home, "state.db"), execution_mode: "client" });
+    const start = () => new StdioMcpServer(() => new ToolService(config));
+    const initialize = '{"jsonrpc":"2.0","id":"boot","method":"initialize"}\n';
+    const frames: Payload[] = [];
+    const output = new Writable({ write(chunk, _, done) { frames.push(JSON.parse(chunk.toString())); done(); } });
+    try {
+      const writer = new DatabaseSync(config.state_db_path);
+      try {
+        writer.exec("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE");
+        const began = performance.now();
+        await start().run(Readable.from([initialize, initialize]), output);
+        expect(performance.now() - began).toBeLessThan(2_000);
+        expect(frames).toHaveLength(1);
+        expect(frames[0]).toMatchObject({
+          id: "boot", error: { code: -32010, data: {
+            category: "sqlite_busy", lockWaitMs: expect.any(Number), retryCount: expect.any(Number),
+          } },
+        });
+        expect(JSON.stringify(frames[0])).not.toContain("state.db");
+      } finally {
+        writer.close();
+      }
+      await start().run(Readable.from([initialize]), output);
+      expect(frames[1]).toMatchObject({ id: "boot", result: { serverInfo: { version: VERSION } } });
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
 
   it("reads optional instructions from home and honors explicit overrides", async () => {
     const home = await mkdtemp(join(tmpdir(), "plane-mcp-"));

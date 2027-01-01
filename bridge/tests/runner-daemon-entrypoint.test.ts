@@ -338,7 +338,7 @@ async function createFakeExecutable(directory: string, name: string, launchLogPa
 }
 
 function repoSections(sandbox: Sandbox): Array<Record<string, unknown>> {
-  return [{ repo_id: "fixture", display_name: "Runner fixture", root: sandbox.root }];
+  return [{ repo_id: "fixture", display_name: "Runner fixture", root: sandbox.root, writes: { enabled: true } }];
 }
 
 function runnerDocument(sandbox: Sandbox, runner: Record<string, unknown>): Record<string, unknown> {

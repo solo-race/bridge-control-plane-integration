@@ -1,8 +1,10 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { McpStorage } from "../src/storage.js";
+import { sqlite_busy_details } from "../src/storage_database.js";
 
 let root: string;
 let db: McpStorage;
@@ -111,6 +113,26 @@ it("enforces attempt limits, delayed eligibility, cancellation and prompt status
   db.connection.exec("DROP TRIGGER fail_prompt");
   expect(db.cancel_queued_operation("two", { now })).toBe(true);
   expect(db.get_prompt_submission("ps-two")?.status).toBe("interrupted");
+});
+
+it("waits for rollback readers before entering startup recovery, not at COMMIT", () => {
+  db.create_operation(op("queued"));
+  db.connection.exec("PRAGMA journal_mode=DELETE");
+  const reader = new DatabaseSync(db.path);
+  const recover = vi.spyOn(db, "recover_expired_pi_operations");
+  try {
+    reader.exec("BEGIN; SELECT * FROM codex_operations");
+    let error;
+    try { db.recover_startup_operations({ now }); } catch (cause) { error = cause; }
+    expect(error).toMatchObject({ errcode: 5 });
+    expect(recover).not.toHaveBeenCalled();
+    expect(sqlite_busy_details(error)).toMatchObject({ lockWaitMs: expect.any(Number), retryCount: expect.any(Number) });
+    expect(db.connection.isTransaction).toBe(false);
+    reader.exec("ROLLBACK");
+    expect(db.recover_startup_operations({ now })).toMatchObject({ resetOperationIds: ["queued"] });
+    expect(recover).toHaveBeenCalledTimes(1);
+    expect(db.get_operation("queued")).toMatchObject({ status: "queued", attempt_count: 0 });
+  } finally { reader.close(); }
 });
 
 it("restores only startable, unleased work after restart and never replays uncertain reviews or forks", () => {

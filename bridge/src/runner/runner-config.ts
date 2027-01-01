@@ -12,6 +12,7 @@ import { RUNNER_LOCK_STALE_AFTER_MS } from "../delegation/runner-lock-store.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { hasFsErrorCode, isAbsoluteHostPath, isNotFoundError } from "../runtime/fs-helpers.js";
 import { RootRegistry } from "../services/root-registry.js";
+import { planeRouting, type PlaneRouting } from "./steering-runtime.js";
 
 /** Mirrors the control-plane client default for one request/response exchange. */
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
@@ -42,7 +43,7 @@ export type DelegationRunnerSettings = {
   provider: DelegationRunnerConfig["provider"];
   repoIds: string[];
   maxConcurrentTasks: number;
-  controlPlane: { executablePath: string; callTimeoutMs: number };
+  controlPlane: { executablePath: string; callTimeoutMs: number; routing?: PlaneRouting };
   scanIntervalMs: number;
   pollIntervalMs: number;
   heartbeatIntervalMs: number;
@@ -102,15 +103,18 @@ export async function resolveRunnerStartup(source: RunnerStartupSource): Promise
 
   const registry = await buildRegistry(config, configPath);
   const settings = resolveSettings(runner, source.controlPlaneExecutablePath, registry);
-  if (workspaceConfig !== undefined) {
-    if (runnerProjectIdIssue(config, settings.repoIds)) {
-      throw invalidConfiguration("repos", "duplicate_project_id");
-    }
-    // A registered root can be downgraded after it joined the runner.
-    if (settings.repoIds.some(id => runnerRepoIssue(config, id))) {
-      throw invalidConfiguration("repos", "artifact_writes_denied");
-    }
+  if (runnerProjectIdIssue(config, settings.repoIds)) {
+    throw invalidConfiguration("repos", "duplicate_project_id");
   }
+  // A registered root can be downgraded after it joined the runner.
+  if (settings.repoIds.some(id => runnerRepoIssue(config, id))) {
+    throw invalidConfiguration("repos", "artifact_writes_denied");
+  }
+  const routing = planeRouting(configPath);
+  for (const path of [routing.CODEX_MCP_STATE_DB, routing.CODEX_CONTROL_PLANE_MCP_CONFIG, routing.CODEX_HOME]) {
+    if (path !== undefined && !isAbsoluteHostPath(path)) throw invalidConfiguration("control_plane", "not_absolute");
+  }
+  settings.controlPlane.routing = routing;
   return { enabled: true, configPath, registry, settings };
 }
 
@@ -127,7 +131,7 @@ function parseConfigDocument(document: unknown): ValidatedRepoReaderConfig {
 
 async function buildRegistry(config: ValidatedRepoReaderConfig, configPath: string): Promise<RootRegistry> {
   try {
-    return await RootRegistry.fromConfig(config, configPath);
+    return await RootRegistry.fromConfig(config, configPath, true);
   } catch (error) {
     if (error instanceof RepoReaderError && error.diagnostics.reason === "CONFIG_IN_EXPOSED_ROOT") {
       throw invalidConfiguration("config", "config_in_exposed_root");

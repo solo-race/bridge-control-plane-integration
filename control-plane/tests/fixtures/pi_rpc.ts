@@ -84,6 +84,14 @@ for await (const line of createInterface({ input: process.stdin })) {
     thinkingLevel = model.id === "limited" && level === "xhigh" ? "medium" : level;
     respond();
   } else if (command === "abort") {
+    if (abortMode === "exit without ack") process.exit(23);
+    if (abortMode === "invalid ack") {
+      emit("response", { id: id + "-old", command, success: true });
+      emit("response", { id, command: "prompt", success: true });
+      emit("response", { id, command });
+      emit("message_start");
+      await gate("invalid-ack-sent", "allow-valid-ack");
+    }
     if (abortMode === "lost ack") {
       emit("agent_settled", { aborted: true });
       await gate("settled-without-ack", "release-settlement");
@@ -107,13 +115,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       respond();
       process.exit(23);
     }
+    if (abortMode === "gated") await gate("abort-ready", "finish-ack");
     respond();
     await gate("abort-received", "finish-abort");
     emit("agent_end");
     emit("agent_settled", { aborted: true });
   } else if (command === "prompt") {
     if (message === "exit before ack") process.exit(17);
-    if (message === "late ack") await gate("prompt-sent", "release-ack");
+    if (message === "late ack" || message === "cancel delayed") await gate("prompt-sent", "release-ack");
     if (message === "early settlement") {
       assistant("original result");
       emit("agent_settled", { aborted: false });
@@ -148,6 +157,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       continue;
     }
     emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "fixture progress" } });
+    if (message === "gated exit") {
+      await gate("exit-ready", "finish-exit");
+      process.exit(19);
+    }
     if (message.startsWith("cancel ")) {
       abortMode = message.slice(7);
       continue;

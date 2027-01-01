@@ -277,7 +277,10 @@ describe("stdio MCP adapter", () => {
       }
     });
     expect(outcome).toEqual({ kind: "terminal", status: "completed" });
-    expect((await plane.readCalls())[0]).toMatchObject({ name: "codex_submit_task", args: { runner: "pi_rpc" } });
+    expect((await plane.readCalls()).slice(0, 2)).toMatchObject([
+      { name: "codex_get_worker_status", args: { runner: "pi_rpc" } },
+      { name: "codex_submit_task", args: { runner: "pi_rpc", worker_admission: "require_compatible" } }
+    ]);
 
     const status = await client.callTool({
       name: "repo_agent_runs", arguments: written.next_tool_payloads!.repo_agent_runs

@@ -189,13 +189,16 @@ export class OperationWrites {
       }
       // Persist the created thread before naming it or sending any input. A
       // retry after this point must resume this thread, not create another.
-      storage.transaction(() => {
+      const generation = client.process_generation;
+      await storage.persist_receipt(() => {
         const starting = { status: "starting_turn", chat_id, thread_id, project_id, updated_at: now_iso() };
         if (operation_id) storage.update_dispatch(operation_id, this.ctx.worker_owner, {
-          ...starting, phase: "starting_turn", cwd, app_server_generation: client.process_generation,
+          ...starting, phase: "starting_turn", cwd, app_server_generation: generation,
         });
         if (prompt_id) storage.update_prompt_submission(prompt_id, starting);
       });
+      signal?.throwIfAborted();
+      if (!client.running || generation !== client.process_generation) throw send_failed("The thread owner is no longer running.");
       if (!resume && args.title) await client.thread_name_set(thread_id, String(args.title));
       signal?.throwIfAborted();
       // A checkout can be replaced while the runtime is setting up the thread.
@@ -334,11 +337,11 @@ export class OperationWrites {
     const turn_id = extract_turn_id(result) || expected_turn_id;
     const steerState = { accepted: true, targetThreadId: thread_id, targetTurnId: turn_id, clientUserMessageId: client_user_message_id };
     const appServerGeneration = result._processGeneration || client.process_generation;
-    if (operation_id) storage.update_dispatch(operation_id, this.ctx.worker_owner, {
+    if (operation_id) await storage.persist_receipt(() => storage.update_dispatch(operation_id, this.ctx.worker_owner, {
       status: "running", phase: "running", chat_id: thread_id, thread_id, turn_id,
       result_json: JSON.stringify({ turnId: turn_id, steerState, appServerResult: result }), last_error: null,
       updated_at: now_iso(), next_attempt_at: null, app_server_generation: appServerGeneration,
-    });
+    }));
     return {
       ok: true, accepted: true, status: "running", phase: "running", thread_id, threadId: thread_id, turn_id, turnId: turn_id,
       targetThreadId: thread_id, targetTurnId: turn_id, steerState, appServerGeneration, pollRecommended: true,
@@ -425,11 +428,11 @@ export class OperationWrites {
       effectiveSandbox: sandbox, effectiveCwd: result_cwd, effectiveModel: model, appServerGeneration: generation, forkResult,
     };
     const status = forkState.hasInitialMessage ? "starting_turn" : "completed";
-    if (operation_id) storage.update_dispatch(operation_id, this.ctx.worker_owner, {
+    if (operation_id) await storage.persist_receipt(() => storage.update_dispatch(operation_id, this.ctx.worker_owner, {
       status, phase: status, chat_id: thread_id, thread_id, project_id, cwd: result_cwd, result_json: JSON.stringify(base),
       last_error: null, completed_at: forkState.hasInitialMessage ? null : now_iso(), updated_at: now_iso(),
       next_attempt_at: null, app_server_generation: generation,
-    });
+    }));
     if (!forkState.hasInitialMessage) return {
       ...base, status, phase: status, pollRecommended: false, nextRecommendedAction: "read_forked_thread", recommendedPollAfterSeconds: 0,
     };

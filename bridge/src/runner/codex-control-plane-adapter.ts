@@ -19,6 +19,7 @@ import {
   ControlPlanePendingInteractionsResponseSchema,
   ControlPlanePiSteerResponseSchema,
   ControlPlanePreflightResponseSchema,
+  ControlPlaneWorkerStatusSchema,
   type ControlPlaneCommandAck,
   type ControlPlaneAnswerAcknowledgement,
   type ControlPlaneHealth,
@@ -70,6 +71,12 @@ export class CodexControlPlaneAdapter {
     return this.callAndParse("codex_health_summary", {}, ControlPlaneHealthResponseSchema);
   }
 
+  async workerAdmission(timeoutMs: number) {
+    const tool = "codex_get_worker_status";
+    const response = await this.client.call(tool, { runner: this.runner }, timeoutMs);
+    return parseResponse(tool, response, ControlPlaneWorkerStatusSchema).admission;
+  }
+
   async preflight(): Promise<ControlPlanePreflight> {
     const root = this.requireApprovedRoot();
     const response = await this.callAndParse("codex_preflight_project_run", {
@@ -85,7 +92,7 @@ export class CodexControlPlaneAdapter {
     runId: string,
     {
       resumeThreadId, threadName, model, reasoning_effort, sandbox, approval_policy,
-      piProjectId, timeout_seconds, provider, model_id, thinking_level
+      piProjectId, timeout_seconds, provider, model_id, thinking_level, workerAdmission
     }: {
       resumeThreadId?: string;
       threadName?: string;
@@ -98,6 +105,7 @@ export class CodexControlPlaneAdapter {
       provider?: string;
       model_id?: string;
       thinking_level?: string;
+      workerAdmission?: "require_compatible" | "existing_only";
     } = {}
   ): Promise<ControlPlaneOperation> {
     const root = this.requireApprovedRoot();
@@ -110,6 +118,7 @@ export class CodexControlPlaneAdapter {
       : { operation_type: "send_message", thread_mode: "continue_thread", chat_id: parseId(resumeThreadId, "chat_id") };
     const response = await this.callAndParse("codex_submit_task", {
       ...request,
+      ...(workerAdmission === undefined ? {} : { worker_admission: workerAdmission }),
       ...(pi
         ? { runner: "pi_rpc", timeout_seconds, provider, model_id, thinking_level }
         : { model, reasoning_effort, sandbox, approval_policy }),
@@ -226,7 +235,7 @@ export class CodexControlPlaneAdapter {
 
   async listPendingInteractions(
     operationId: string,
-    status: ControlPlanePendingInteractionStatus = "pending"
+    status: ControlPlanePendingInteractionStatus | null = "pending"
   ): Promise<ControlPlanePendingInteractions> {
     return this.callAndParse("codex_list_pending_interactions", {
       operation_id: parseId(operationId, "operation_id"),
@@ -272,6 +281,14 @@ export class CodexControlPlaneAdapter {
         return parseResponse(tool, command.result, ControlPlaneAnswerAcknowledgementSchema);
       }
       if (command.status !== "queued" && command.status !== "running") {
+        // A deadline or a lost worker after dispatch is not evidence that
+        // the answer failed. Reconcile the exact interaction, never resend.
+        if (command.status === "unknown" || command.status === "timed_out") {
+          const category = command.status === "unknown" ? "answer_command_unknown" : "answer_command_timed_out";
+          throw new RepoReaderError("RUNNER_CONTROL_PLANE_CALL_FAILED", "The worker could not confirm answer delivery.", {
+            diagnostics: { category, tool }
+          });
+        }
         throw new RepoReaderError("RUNNER_CONTROL_PLANE_CALL_FAILED", "The worker could not deliver the answer.", {
           diagnostics: { category: "answer_command_failed", tool }
         });

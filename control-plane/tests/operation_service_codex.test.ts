@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
 import { future_iso, type Payload } from "../src/common.js";
 import { operation_request_from_row } from "../src/operation_payloads.js";
@@ -26,6 +27,40 @@ function worker() {
   };
   return { ...fixture, operations, submit, status, run, settle };
 }
+
+it.each(["thread", "rejection"])("persists the %s receipt after a competing writer releases, without repeating the RPC", async kind => {
+  const { service, operations, submit, storage } = worker();
+  const client = await service.app();
+  const { operationId } = submit({ message: kind === "rejection" ? "reject start" : "hold" });
+  const lock = new DatabaseSync(storage.path);
+  const original = client.thread_start.bind(client);
+  const start = vi.spyOn(client, "thread_start").mockImplementation(async args => {
+    const result = await original(args);
+    if (kind === "thread") lock.exec("BEGIN IMMEDIATE");
+    return result;
+  });
+  const send = client.turn_start.bind(client);
+  const turns = vi.spyOn(client, "turn_start").mockImplementation(args => send({
+    ...args, before_write: (id, generation) => {
+      args.before_write!(id, generation);
+      if (kind === "rejection") lock.exec("BEGIN IMMEDIATE");
+    },
+  }));
+  const task = operations.run_operation(operationId);
+  try {
+    await vi.waitFor(() => expect(lock.isTransaction).toBe(true));
+    expect(storage.get_operation(operationId)?.turn_id).toBeNull();
+  } finally {
+    lock.close();
+    await task;
+  }
+  expect(storage.get_operation(operationId)).toMatchObject({
+    thread_id: "thread", attempt_count: 1, lease_owner: null,
+    ...(kind === "rejection" ? { status: "failed", last_error: "Rejected prompt." } : { status: "running", turn_id: expect.any(String) }),
+  });
+  expect(start).toHaveBeenCalledOnce();
+  expect(turns).toHaveBeenCalledOnce();
+});
 
 it("dispatches an inline operation only once and preserves adjacent completion frames before registration", async () => {
   const { service, project_id, storage } = service_fixture();

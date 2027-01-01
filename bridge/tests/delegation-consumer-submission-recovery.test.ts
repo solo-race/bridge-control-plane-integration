@@ -17,6 +17,7 @@ import { DelegationAttemptStore, attemptPath } from "../src/delegation/attempt-s
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
+import { CodexControlPlaneAdapter } from "../src/runner/codex-control-plane-adapter.js";
 import type { DelegationSubmissionResult, SubmittedDelegationRun } from "../src/runner/delegation-consumer-types.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { runnerWrites, writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
@@ -121,6 +122,7 @@ describe("DelegationConsumer submission recovery", () => {
     const fixture = await createFixture();
     const runId = "2026-09-19T140030Z-legacy-project-drift";
     await prepareLegacyInFlightRun(fixture, runId);
+    await seedLegacySubmission(fixture, runId);
     await makeStaleLock(fixture.root, runId);
 
     const recovered = requireBoundSubmission(
@@ -143,7 +145,9 @@ describe("DelegationConsumer submission recovery", () => {
       "claimed",
       "started"
     ]);
-    expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task")).toHaveLength(1);
+    const submissions = (await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task");
+    expect(submissions.map(({ args }) => args.worker_admission)).toEqual([undefined, "existing_only"]);
+    await expectOneLogicalOperation(fixture, runId);
   });
 
   test("keeps legacy provisional project evidence when submit fails", async () => {
@@ -169,9 +173,8 @@ describe("DelegationConsumer submission recovery", () => {
   test("fails closed when lost-ACK recovery returns an operation from another project", async () => {
     const fixture = await createFixture("submit-lost-ack-project-mismatch");
     const runId = "2026-09-19T140032Z-legacy-project-lost-ack-conflict";
-    const owner = await prepareLegacyInFlightRun(fixture, runId);
-
-    await expect(owner.reconcileSubmission({ repoId: "fixture", runId })).rejects.toBeDefined();
+    await prepareLegacyInFlightRun(fixture, runId);
+    await expect(seedLegacySubmission(fixture, runId)).rejects.toMatchObject({ code: "RUNNER_CONTROL_PLANE_PROCESS_EXITED" });
     const beforeRetryState = await readState(fixture.root, runId);
     await makeStaleLock(fixture.root, runId);
 
@@ -694,6 +697,20 @@ async function prepareLegacyInFlightRun(fixture: Fixture, runId: string): Promis
     "codex_app_server"
   );
   return owner;
+}
+
+// A legacy target checkpoint alone is not proof that an operation exists.
+// Persist the old client's submit, without binding it in the Runner.
+async function seedLegacySubmission(fixture: Fixture, runId: string) {
+  const adapter = new CodexControlPlaneAdapter({
+    executablePath: fixture.executablePath, runner: "codex_app_server", repository: { repoId: "fixture", root: fixture.root }
+  });
+  try {
+    await adapter.connect();
+    await adapter.submit(runId);
+  } finally {
+    await adapter.close();
+  }
 }
 
 async function submitOnce(fixture: Fixture, runId: string): Promise<DelegationConsumer> {

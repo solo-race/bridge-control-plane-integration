@@ -2,6 +2,7 @@ import { optional_string, type Payload } from "./common.js";
 import { path_key } from "./config.js";
 
 export function operation_consumes_turn_slot(operation: Payload, request: Payload): boolean {
+  if (operation.phase === "receipt_pending") return false;
   const type = operation.operation_type || operation.operationType;
   return type !== "steer_turn" && !(type === "fork_thread" && !optional_string(request.message));
 }

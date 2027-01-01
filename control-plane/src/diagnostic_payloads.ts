@@ -78,6 +78,13 @@ export function config_fingerprint_summary(config: ServerConfig): Payload {
     codexBinaryPath: config_path(config.codex_binary_path),
     allowedRoots: config.allowed_roots.map(path => config_path(path)),
     ...(config.inherit_permissions && { permissionMode: "inherit" }),
+    // Preserve the durable identity for stock defaults and inherited policy.
+    // Only effective overrides participate; neither process can silently
+    // resolve a missing permission against a different default.
+    ...(!config.inherit_permissions && config.default_approval_policy !== "on-request"
+      && { defaultApproval: config.default_approval_policy }),
+    ...(!config.inherit_permissions && config.default_sandbox_policy.type !== "readOnly"
+      && { defaultSandbox: config.default_sandbox_policy.type }),
     ...(config.bound_projects !== null && {
       boundProjects: Object.fromEntries(Object.entries(config.bound_projects).map(([id, path]) => [id, config_path(path)])),
     }),

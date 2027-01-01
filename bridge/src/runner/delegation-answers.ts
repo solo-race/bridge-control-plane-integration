@@ -43,6 +43,7 @@ type AnswerDeliveryEvidence =
   | "answered_conflict"
   | "answered_unverifiable"
   | "pending"
+  | "receipt_pending"
   | "missing"
   | "auto_declined"
   | "expired"
@@ -304,6 +305,7 @@ export async function consumePendingReply(
         projection,
         answers
       );
+      if (evidence === "receipt_pending") throw answerReceiptPending();
       if (evidence !== "answered_exact") {
         if (evidence !== "pending" && evidence !== "missing") {
           return await markAnswerDeliveryUncertain(consumer, deliveryStore, answerEvidenceDiagnostic(evidence), observed);
@@ -381,11 +383,17 @@ async function observeAnswerDeliveryEvidence(
   }
   const pending = await readAnswerDeliveryInteraction(adapter, operation, projection, "pending");
   if (pending !== undefined) return "pending";
-  for (const status of ["auto_declined", "expired", "failed", "orphaned_after_app_server_exit"] as const) {
-    const resolved = await readAnswerDeliveryInteraction(adapter, operation, projection, status);
-    if (resolved !== undefined) return status;
-  }
-  return "missing";
+  // The all-status view includes delivered answers awaiting persistence.
+  // The receipt can also have committed since the first filtered lookup.
+  const current = await readAnswerDeliveryInteraction(adapter, operation, projection, null);
+  if (!current) return "missing";
+  return current.status === "answered" ? classifyAnsweredInteraction(current, expectedAnswers) : current.status;
+}
+
+function answerReceiptPending(): RepoReaderError {
+  return new RepoReaderError("RUNNER_CONTROL_PLANE_CALL_FAILED", "The delivered answer is awaiting reconciliation.", {
+    retryable: true, diagnostics: { category: "answer_receipt_pending", tool: "codex_list_pending_interactions" }
+  });
 }
 
 async function deliverAnswer(
@@ -444,6 +452,7 @@ async function deliverAnswer(
     );
   }
   if (evidence === "answered_exact") return;
+  if (evidence === "receipt_pending") throw answerReceiptPending();
   await markAnswerDeliveryUncertain(
     consumer,
     deliveryStore,

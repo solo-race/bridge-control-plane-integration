@@ -83,6 +83,16 @@ async function fixture(
 }
 
 const progressOptions = () => ({ signal: new AbortController().signal, onIdle: async () => {} });
+const workerProbe = { name: "codex_get_worker_status", args: { runner: "pi_rpc" } };
+
+test("does not admit Pi against a Codex-only worker or fallback to Codex", async () => {
+  const f = await fixture({ scenario: "worker-deny-runner_unavailable" }, { max_runtime_ms: 1_000 }, "by-cwd");
+  await expect(progressAdmittedRun(f.consumer(), target, progressOptions()))
+    .resolves.toEqual({ kind: "terminal", status: "failed", warnings: ["CODEX_WORKER_UNAVAILABLE"] });
+  expect(await f.controlPlane.readCalls()).toEqual([workerProbe]);
+  expect(await f.state.read(repoId, runId)).not.toHaveProperty("pi_cwd_submission");
+  expect((await f.runs.readEvents(runId, repoId)).at(-1)?.summary).toBe("CODEX_WORKER_UNAVAILABLE: runner_unavailable");
+});
 
 test.each([
   {},
@@ -105,7 +115,9 @@ test.each([
 
   const calls = await f.controlPlane.readCalls();
   expect(calls).toEqual([
+    workerProbe,
     { name: "codex_submit_task", args: {
+      worker_admission: "require_compatible",
       runner: "pi_rpc", operation_type: "start_chat", thread_mode: "new_thread",
       title: `${runId} [2026-07-19 00:00:00Z]`,
       client_request_id: `gpt-repo:${repoId}:${runId}`, cwd: f.root,
@@ -146,6 +158,7 @@ test.each([
   });
 
   expect(await f.controlPlane.readCalls()).toEqual([
+    workerProbe,
     { name: "codex_submit_task", args: expect.objectContaining({ timeout_seconds: seconds }) }
   ]);
 });
@@ -191,7 +204,7 @@ test("does not submit after a queued Pi baseline changes only in the index", asy
   execFileSync("git", ["add", "--", "src/preexisting.ts"], { cwd: f.root });
   await expect(progressAdmittedRun(f.consumer(), target, progressOptions()))
     .resolves.toEqual({ kind: "terminal", status: "failed" });
-  expect(await f.controlPlane.readCalls()).toEqual([]);
+  expect(await f.controlPlane.readCalls()).toEqual([workerProbe]);
 });
 
 test("rejects a persisted Pi baseline missing index evidence even if its hash matches", async () => {
@@ -216,9 +229,9 @@ test.each([
   expect(outcome).toEqual({ kind: "terminal", status: "failed" });
   const calls = await f.controlPlane.readCalls();
   expect(calls.map(({ name }) => name)).toEqual(submitted
-    ? ["codex_submit_task", "codex_get_operation_status"]
-    : ["codex_submit_task"]);
-  expect(calls[0]?.args.runner).toBe("pi_rpc");
+    ? ["codex_get_worker_status", "codex_submit_task", "codex_get_operation_status"]
+    : ["codex_get_worker_status", "codex_submit_task"]);
+  expect(calls[1]?.args.runner).toBe("pi_rpc");
   expect(await f.runs.readEvents(runId, repoId)).toContainEqual(expect.objectContaining({
     event_type: "failed", summary: expect.stringContaining(message)
   }));
@@ -229,8 +242,8 @@ test("does not invent a Pi mapping when the directory is not registered", async 
   await expect(progressAdmittedRun(f.consumer(), target, progressOptions()))
     .resolves.toEqual({ kind: "terminal", status: "failed" });
   const calls = await f.controlPlane.readCalls();
-  expect(calls.map(({ name }) => name)).toEqual(["codex_submit_task"]);
-  expect(calls[0]?.args).not.toHaveProperty("project_id");
+  expect(calls.map(({ name }) => name)).toEqual(["codex_get_worker_status", "codex_submit_task"]);
+  expect(calls[1]?.args).not.toHaveProperty("project_id");
   expect(await f.runs.readEvents(runId, repoId)).toContainEqual(expect.objectContaining({
     event_type: "failed", summary: expect.stringContaining("CODEX_PROJECT_NOT_FOUND")
   }));
@@ -259,6 +272,7 @@ test.each(["explicit", "by-cwd"] as const)(
   await first.close();
   // A live operation may have edited the workspace before the receipt arrived.
   await writeFile(join(f.root, "src/app.ts"), "export const value = 3;\n");
+  await f.controlPlane.setScenario("worker-deny-no_live_worker");
   const second = f.consumer();
   await expect(second.reconcileSubmission(target)).resolves.toMatchObject({
     operation: { operationId: "operation-1", runner: "pi_rpc" }
@@ -269,9 +283,10 @@ test.each(["explicit", "by-cwd"] as const)(
   });
   const calls = await f.controlPlane.readCalls();
   expect(calls.map(({ name }) => name)).toEqual([
-    "codex_submit_task", "codex_submit_task", "codex_get_operation_status"
+    "codex_get_worker_status", "codex_submit_task", "codex_get_worker_status", "codex_submit_task", "codex_get_operation_status"
   ]);
-  expect(calls[1]).toEqual(calls[0]);
+  expect(calls[1]?.args.worker_admission).toBe("require_compatible");
+  expect(calls[3]?.args).toEqual({ ...calls[1]?.args, worker_admission: "existing_only" });
   expect(JSON.parse(await readFile(f.controlPlane.idempotencyStatePath, "utf8")).operations).toHaveLength(1);
 });
 
@@ -403,7 +418,7 @@ test.each([
   });
   expect(submissions[0]?.args).not.toHaveProperty("title");
   expect(submissions[0]?.args).not.toHaveProperty("timeout_seconds");
-  if (lostAck) expect(submissions[1]).toEqual(submissions[0]);
+  if (lostAck) expect(submissions[1]?.args).toEqual({ ...submissions[0]?.args, worker_admission: "existing_only" });
   expect(JSON.parse(await readFile(f.controlPlane.idempotencyStatePath, "utf8")).operations).toHaveLength(2);
   expect(await f.state.read(repoId, runId)).toEqual(sourceState);
   expect(await f.runs.readStatus(runId)).toEqual(sourceStatus);

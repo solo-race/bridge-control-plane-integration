@@ -1,4 +1,5 @@
 import { build_post_repair_guidance, guidance_text } from "./agent_guidance.js";
+import { command_binding, command_delivery, command_target_changed } from "./command_delivery.js";
 import {
   bounded_int, canonical_json, isObject, json_loads_dict, new_id, now_iso, optional_string, required_string, type Payload,
 } from "./common.js";
@@ -9,6 +10,7 @@ import {
 import { operation_request_from_row } from "./operation_payloads.js";
 import { interaction_row_to_tool, response_for_worker } from "./pending_interactions.js";
 import { OPERATION_TERMINAL_STATUSES, TURN_ACTIVE_STATUSES, TURN_COMPLETION_OBSERVED_STATUSES } from "./statuses.js";
+import { INTERACTION_ROWS } from "./storage_diagnostics.js";
 import { has_turn_receipt } from "./storage_operations.js";
 import type { ToolService } from "./tools.js";
 import { command_signal, type CommandArgs } from "./worker_service.js";
@@ -34,6 +36,17 @@ const terminal = new Set([
   "completed", "partial_success", "failed", "timed_out", "ambiguous_after_timeout", "unknown_after_app_server_exit",
 ]);
 
+// Inline callers have no worker command row, but a delayed prompt or receipt
+// must not cause a new interrupt to go out after their own deadline either.
+function interrupt_delivery(args: CommandArgs, timeoutMs: number) {
+  if (args[command_delivery]) return args[command_delivery];
+  const deadline = performance.now() + timeoutMs;
+  const check = () => {
+    if (performance.now() >= deadline) throw send_failed("Interrupt deadline elapsed before dispatch.");
+  };
+  return { check, before_send: check, mark() {} };
+}
+
 export class ThreadLifecycleService {
   constructor(readonly ctx: ToolService) {}
 
@@ -55,8 +68,9 @@ export class ThreadLifecycleService {
     const { catalog, config, storage } = this.ctx;
     if (config.bound_projects === null) return true;
     const type = row.command_type;
-    const args = json_loads_dict(row.request_json).arguments;
-    if (!isObject(args)) return false;
+    const request = json_loads_dict(row.request_json);
+    const args = request.arguments;
+    if (!isObject(args) || (request.binding && command_target_changed(storage, request))) return false;
     try {
       if (type === "codex_answer_pending_interaction") {
         const interaction = storage.get_pending_interaction(required_string(args, "interaction_id"));
@@ -122,7 +136,7 @@ export class ThreadLifecycleService {
     if (thread_id && !turn_id) project_id ??= storage.get_latest_tracked_turn_for_thread(thread_id)?.project_id;
     // Apply the limit after filtering, without materializing the full history.
     const candidates = storage.connection.prepare(`
-      SELECT * FROM pending_interactions
+      SELECT * FROM ${INTERACTION_ROWS}
       WHERE (:thread_id IS NULL OR thread_id = :thread_id)
         AND (:turn_id IS NULL OR turn_id = :turn_id)
         AND (:status IS NULL OR status = :status)
@@ -187,17 +201,43 @@ export class ThreadLifecycleService {
 
   // A client can share its queue with a worker that has broader grants. Bind
   // the target before enqueueing, and check it again at worker dispatch.
-  worker_arguments(tool_name: string, args: Payload): Payload {
-    if (tool_name === "codex_answer_pending_interaction") return this.worker_answer(args);
-    if (tool_name === "codex_interrupt_turn") {
-      const bound = this.ctx.config.bound_projects !== null;
-      // Bind even in standalone mode: a newer turn may start before dispatch.
-      if (!bound && args.turn_id && args.thread_id && !args.operation_id && !args.workflow_id) return args;
-      const { turn, operation } = this.resolve_interrupt_target(args);
-      if (!turn) return bound ? { ...args, project_id: operation.project_id, cwd: operation.cwd } : args;
-      return { ...args, thread_id: turn.thread_id, turn_id: turn.turn_id,
-        ...(bound ? { project_id: turn.project_id, cwd: turn.project_path } : {}) };
+  worker_request(toolName: string, args: Payload): Payload {
+    const request = { toolName, arguments: args };
+    if (toolName === "codex_answer_pending_interaction") {
+      const interaction_id = required_string(args, "interaction_id");
+      const row = this.ctx.storage.get_pending_interaction(interaction_id);
+      if (!row || !this.can_access_interaction(row)) {
+        // An ID-only lookup contains no answer and can receive the normal
+        // missing-interaction error from the worker.
+        if (this.ctx.config.bound_projects === null && Object.keys(args).length === 1) return request;
+        throw pending_interaction_not_found(interaction_id);
+      }
+      return { toolName, arguments: { interaction_id, raw_response: response_for_worker(row, args) },
+        binding: command_binding(null, row) };
     }
+    if (toolName === "codex_interrupt_turn") {
+      const bound = this.ctx.config.bound_projects !== null;
+      // SQL checks older commands by their stored aliases. Use precisely the
+      // resolver's IDs: a blank turn must not hide a later operation receipt.
+      args = { ...args };
+      for (const field of ["operation_id", "thread_id", "turn_id", "workflow_id"]) {
+        args[field] = optional_string(args[field]) ?? undefined;
+      }
+      // Preserve the missing-target diagnostic, without binding an absent ID.
+      const direct = args.turn_id;
+      if (!bound && direct && args.thread_id && !args.operation_id && !args.workflow_id
+          && !this.ctx.storage.get_tracked_turn(direct)) return { toolName, arguments: args };
+      const { turn, operation } = this.resolve_interrupt_target(args);
+      if (operation) args.operation_id = operation.operation_id;
+      const binding = command_binding(operation, turn);
+      if (!turn) return { toolName, binding, arguments: bound ? { ...args, project_id: operation.project_id, cwd: operation.cwd } : args };
+      return { toolName, binding, arguments: { ...args, thread_id: turn.thread_id, turn_id: turn.turn_id,
+        ...(bound ? { project_id: turn.project_id, cwd: turn.project_path } : {}) } };
+    }
+    return { toolName, arguments: this.worker_arguments(toolName, args) };
+  }
+
+  private worker_arguments(tool_name: string, args: Payload): Payload {
     if (this.ctx.config.bound_projects === null) return args;
     if (lifecycleActions.has(tool_name)) {
       const thread_id = required_string(args, "thread_id");
@@ -212,19 +252,8 @@ export class ThreadLifecycleService {
     return args;
   }
 
-  private worker_answer(args: Payload): Payload {
-    const interaction_id = required_string(args, "interaction_id");
-    const row = this.ctx.storage.get_pending_interaction(interaction_id);
-    if (!row || !this.can_access_interaction(row)) {
-      // An ID-only command contains no answer and can still receive the
-      // normal missing-interaction error from the central worker.
-      if (this.ctx.config.bound_projects === null && Object.keys(args).length === 1) return { interaction_id };
-      throw pending_interaction_not_found(interaction_id);
-    }
-    return { interaction_id, raw_response: response_for_worker(row, args) };
-  }
-
-  async codex_answer_pending_interaction(args: Payload): Promise<Payload> {
+  async codex_answer_pending_interaction(args: CommandArgs): Promise<Payload> {
+    args[command_delivery]?.check();
     const interaction_id = required_string(args, "interaction_id");
     if (this.ctx.config.bound_projects !== null) {
       const row = this.ctx.storage.get_pending_interaction(interaction_id);
@@ -253,6 +282,7 @@ export class ThreadLifecycleService {
 
   async codex_interrupt_turn(args: CommandArgs): Promise<Payload> {
     args[command_signal]?.throwIfAborted();
+    args[command_delivery]?.check();
     const { target, turn, operation } = this.resolve_interrupt_target(args);
     if (!turn) return this.interrupt_operation(operation, args);
     const { threadId: thread_id, turnId: turn_id, operationId, workflowId } = target;
@@ -262,7 +292,9 @@ export class ThreadLifecycleService {
       if (!app_server) throw send_failed("The target turn is not live on this worker.");
       const timeout_seconds = bounded_int(args.timeout_seconds ?? 30, 1, 120);
       try {
-        appServerResult = await app_server.turn_interrupt({ thread_id, turn_id, timeout_seconds });
+        appServerResult = await app_server.turn_interrupt({
+          thread_id, turn_id, timeout_seconds, delivery: interrupt_delivery(args, timeout_seconds * 1000),
+        });
       } catch (error) {
         // A terminal event can win even when its RPC acknowledgement is lost.
         if (!OPERATION_TERMINAL_STATUSES.has(storage.get_tracked_turn(turn_id)?.status)) throw error;
@@ -304,19 +336,28 @@ export class ThreadLifecycleService {
     return result;
   }
 
-  private async interrupt_operation(operation: Payload, args: Payload): Promise<Payload> {
+  private async interrupt_operation(operation: Payload, args: CommandArgs): Promise<Payload> {
     const operation_id = String(operation.operation_id);
     let canceled = false;
+    const delivery = args[command_delivery];
     if (!OPERATION_TERMINAL_STATUSES.has(operation.status)) {
-      canceled = operation.status === "queued" && this.ctx.storage.cancel_queued_operation(operation_id, { now: now_iso() });
+      canceled = operation.status === "queued" && this.ctx.storage.transaction(() => {
+        delivery?.check();
+        return this.ctx.storage.cancel_queued_operation(operation_id, { now: now_iso() });
+      });
       if (!canceled) {
         if (operation_request_from_row(operation).runner !== "pi_rpc") {
           throw send_failed("The operation has no confirmed turn to interrupt.", { operation_id });
         }
         const task = this.ctx.operation_tasks.get(operation_id);
         const timeout = bounded_int(args.timeout_seconds ?? 30, 1, 120) * 1000;
-        if (!task || !this.ctx.pi_runner?.interrupt(operation_id)) {
+        const requested = task && this.ctx.pi_runner?.interrupt(operation_id, interrupt_delivery(args, timeout));
+        if (!task || !requested) {
           throw send_failed("The Pi turn is not live on this worker.", { operation_id });
+        }
+        if (requested !== true) {
+          const prior = json_loads_dict(operation.result_json).interrupt;
+          return { ...this.interrupt_receipt(operation, operation_id, prior), alreadyRequested: true };
         }
         // Wait for the executor to persist the interruption, not just receipt
         // of the RPC. A timeout must not abort the executor's cleanup.
@@ -496,6 +537,15 @@ export class ThreadLifecycleService {
     };
   }
 
+  private lifecycle_events(action: Payload, limit: number): Payload[] {
+    // A missing legacy generation cannot identify an owner. Passing null to
+    // the journal would instead match every process that reused this thread.
+    if (!action.app_server_generation) return [];
+    return this.ctx.storage.list_app_server_events({
+      thread_id: action.thread_id, since: action.created_at, process_generation: action.app_server_generation, limit,
+    });
+  }
+
   private thread_lifecycle_action_to_tool(action: Payload, include_events = false): Payload {
     const result = json_loads_dict(action.result_json);
     const { action_type, thread_id, project_id } = action;
@@ -512,7 +562,7 @@ export class ThreadLifecycleService {
     };
     if (result.appServerResult != null) response.appServerResult = strip_raw_paths(redact_payload(result.appServerResult));
     if (include_events) {
-      response.events = this.ctx.storage.list_app_server_events({ thread_id, since: action.created_at, limit: 50 })
+      response.events = this.lifecycle_events(action, 50)
         .map(row => event_to_tool(row, { include_payload: false }));
     }
     return response;
@@ -580,7 +630,7 @@ export class ThreadLifecycleService {
   private reconcile_thread_compaction_action(action: Payload): Payload {
     if (action.action_type !== "compact" || action.status !== "running") return action;
     const { storage, app_server } = this.ctx;
-    const events = storage.list_app_server_events({ thread_id: action.thread_id, since: action.created_at, limit: 500 });
+    const events = this.lifecycle_events(action, 500);
     const complete = (changes: Payload) => {
       const now = now_iso();
       storage.update_thread_lifecycle_action(action.action_id, { ...changes, updated_at: now, completed_at: now });
@@ -598,12 +648,11 @@ export class ThreadLifecycleService {
           : "PostCompact hook failed after compaction turn completed.",
       });
     }
-    const generation = Number(action.app_server_generation || 0);
-    // A client has no process of its own. Don't declare the worker's action
-    // lost simply because this read happened in a different process.
-    const worker = this.ctx.delegates_control_to_worker() || this.ctx.config.execution_mode === "observe"
-      ? this.ctx.runtime.worker_runtime_snapshot_for_client() : null;
-    if (generation && !worker && (!app_server?.running || app_server.process_generation !== generation)) {
+    const generation = action.app_server_generation;
+    // A closed pipe or missing heartbeat is not an exit. Allow the owner's
+    // final stdout frames to drain before concluding no completion was seen.
+    if (app_server && generation && app_server.process_generation === generation
+      && (!app_server.process || app_server.process.stdout.destroyed) && app_server.status_snapshot().lastExit) {
       return complete({
         status: "unknown_after_app_server_exit",
         last_error: "Codex app-server exited before thread/compacted was observed.",

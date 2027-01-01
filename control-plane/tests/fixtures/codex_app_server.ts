@@ -8,6 +8,8 @@ import type { Payload } from "../../src/common.js";
 assert.deepEqual(process.argv.slice(2), ["app-server"]);
 let initialized = false;
 let questionId = "";
+let answers = 0;
+const errors: Payload[] = [];
 let turnId = "";
 let lateReceipt: (() => void) | undefined;
 let lateProbe: (() => void) | undefined;
@@ -25,7 +27,7 @@ function finish(text: string) {
 }
 
 for await (const line of createInterface({ input: process.stdin })) {
-  const { id, method, params, result, jsonrpc } = JSON.parse(line);
+  const { id, method, params, result, error, jsonrpc } = JSON.parse(line);
   assert.equal(jsonrpc, "2.0");
   const reply = (value: unknown = {}) => emit({ id, result: value });
   if (method === "initialize") {
@@ -85,12 +87,37 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply(); break;
     case "release/probe": lateProbe?.(); reply(); break;
     case "finish": finish("late completion"); reply(); break;
+    case "turn progress": event("turn/updated", { status: "inProgress", ...params }); reply(); break;
+    case "progress burst": {
+      const delta = { method: "item/agentMessage/delta", params: { threadId: "thread", turnId, delta: "x" } };
+      process.stdout.write((JSON.stringify(delta) + "\n").repeat(6));
+      finish("after burst");
+      reply();
+      break;
+    }
+    case "clear question":
+      emit({ method: "serverRequest/resolved", params: { threadId: "thread", requestId: questionId, ...params } });
+      reply(); break;
+    case "answer count": reply({ answers, errors }); break;
+    case "repeat question":
+      emit({ id: params.id ?? questionId, method: "item/commandExecution/requestApproval",
+        params: { threadId: params.threadId ?? "thread", turnId: params.turnId ?? turnId } });
+      reply(); break;
     case "confirm interrupt":
       event("turn/interrupted");
       reply(); break;
     case "turn/interrupt": {
       if (prompt === "interrupt exit") process.exit(19);
       if (prompt === "interrupt rejected") { emit({ id, error: { message: "not interruptible" } }); break; }
+      if (prompt === "interrupt late ack") {
+        emit({ id, error: {} }); // Malformed response must not authorize a retry.
+        emit({ id, result: null });
+        lateReceipt = () => {
+          reply();
+          emit({ id, error: { message: "duplicate contradicts first reply" } });
+        };
+        break;
+      }
       if (prompt === "interrupt empty completion" || prompt === "interrupt tool completion") {
         if (prompt === "interrupt tool completion") {
           event("item/completed", { item: { type: "commandExecution", exitCode: 0, aggregatedOutput: "render complete" } });
@@ -136,13 +163,17 @@ for await (const line of createInterface({ input: process.stdin })) {
         // Adjacent frames can arrive together, before register_turn.
         finish("already done");
         reply({ turn, params });
-      } else if (prompt === "ask" || prompt === "approve") {
+      } else if (prompt === "ask" || prompt === "approve" || prompt === "silent approval" || prompt === "approval before start") {
         questionId = "q-" + id;
         const question = {
           id: questionId, method: prompt === "ask" ? "item/tool/requestUserInput" : "item/commandExecution/requestApproval",
           params: { threadId: "thread", turnId, questions: [{ id: "q", isSecret: true, question: "Code?" }] },
         };
-        process.stdout.write(JSON.stringify({ id, result: { turn } }) + "\n" + JSON.stringify(question) + "\n");
+        if (prompt === "approval before start") {
+          emit(question);
+          event("turn/started");
+          reply({ turn });
+        } else process.stdout.write(JSON.stringify({ id, result: { turn } }) + "\n" + JSON.stringify(question) + "\n");
       } else reply({ turn, params });
       break;
     }
@@ -170,10 +201,19 @@ for await (const line of createInterface({ input: process.stdin })) {
         lateProbe = () => { turns.push(completed); reply({ thread }); reply({ thread }); };
         break;
       }
+      if (prompt === "bad method") {
+        emit({ method: 42, params: { threadId: "thread", turnId } });
+        emit({ id: "bad-request", method: 42, params: { threadId: "thread", turnId } });
+      }
       if (prompt === "out of order") event("item/started", { item: { type: "commandExecution" } });
+      if (prompt === "foreign progress") event("item/started", { item: { type: "commandExecution", threadId: "other" } });
       if (["render", "background", "ask", "approve"].includes(prompt)) turns.push({ id: turnId, status: "inProgress" });
       else if (prompt === "unrecognized") turns.push({ ...completed, status: "unknownFutureState" });
       else if (prompt === "idle") turns.push({ ...completed, status: { type: "idle" } });
+      else if (prompt === "probe error") turns.push({ ...completed, status: "error" });
+      else if (prompt === "probe canceled") turns.push({ ...completed, status: { state: "canceled" } });
+      else if (prompt === "duplicate turns") turns.push(completed, completed);
+      else if (prompt === "foreign item") turns.push({ ...completed, threadId: "other" });
       else if (prompt !== "missing") turns.push(completed);
       reply({ thread });
       break;
@@ -183,9 +223,16 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "thread/goal/clear": reply(true); break;
     case "model/list": reply([{ id: "fixture" }]); break;
     case undefined:
+      if (error) {
+        assert.equal(result, undefined);
+        errors.push({ id, ...error });
+        break;
+      }
       if (id === "unknown") { assert.deepEqual(result, {}); emit({ id: 2, result: {} }); }
       else {
         assert.equal(id, questionId);
+        answers++;
+        if (prompt === "silent approval") break;
         const answer = result.answers?.q.answers[0];
         finish(answer === "hidden-value" ? "verified" : result.decision || "no match");
       }

@@ -118,6 +118,10 @@ async function call(name, input) {
 
 async function submit(run_id) {
   const ref = { repo_id: "fixture", run_id };
+  // Each status poll adds a matching audit line. Read the first entry after
+  // this cursor, not a bounded tail that can lose the submission.
+  const bridgeQuery = { service: "bridge", run_id, limit: 1 };
+  const { next_cursor: beforeSubmit } = await logs(bridgeQuery);
   await call("repo_write_codex_task", {
     ...ref, prompt: "Report the current state.", authorization_scope: ["README.md"],
     runner: { mode: "queued", requested_runner: "codex_app_server" }
@@ -138,7 +142,7 @@ async function submit(run_id) {
   assert.ok(workerLogs.lines.some(line => line.message.includes("worker_claimed")));
   const runnerLogs = await logs({ service: "runner", run_id, operation_id });
   assert.ok(runnerLogs.lines.some(line => line.message.includes("runner_bound")));
-  const bridgeLogs = await logs({ service: "bridge", run_id });
+  const bridgeLogs = await logs({ ...bridgeQuery, cursor: beforeSubmit });
   assert.ok(bridgeLogs.lines.some(line => line.message.includes("repo_write_codex_task")));
   return { ref, execution: run.status.execution };
 }
@@ -164,7 +168,13 @@ try {
       control_plane: { executable: resolve("../../control-plane/dist/server.js") }
     }
   }));
-  for (const service of ["worker", "runner", "bridge"]) await start(service);
+  await start("worker");
+  // A direct runner invocation only has --config. After restart it also
+  // receives the service's explicit binding. Both must reach this worker.
+  delete env.CODEX_WORKSPACE_BRIDGE_CONFIG;
+  await start("runner");
+  env.CODEX_WORKSPACE_BRIDGE_CONFIG = config;
+  await start("bridge");
   const prior = await submit("2026-12-16T120000Z-before-restarts");
   const { next_cursor } = await logs({ service: "runner" });
   for (const service of ["bridge", "runner", "worker"]) {

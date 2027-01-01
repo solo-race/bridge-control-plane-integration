@@ -536,9 +536,45 @@ CREATE VIRTUAL TABLE IF NOT EXISTS codex_hook_messages_fts USING fts5(
   text,
   tokenize = 'unicode61'
 );
+
+CREATE TABLE IF NOT EXISTS codex_worker_commands(
+  command_id TEXT PRIMARY KEY,
+  command_type TEXT NOT NULL,
+  status TEXT NOT NULL,
+  request_json TEXT NOT NULL,
+  result_json TEXT,
+  delivery_json TEXT,
+  worker_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT,
+  last_error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS codex_workers(
+  worker_id TEXT PRIMARY KEY,
+  role TEXT NOT NULL,
+  status TEXT NOT NULL,
+  pid INTEGER,
+  hostname TEXT,
+  config_fingerprint TEXT,
+  runners_json TEXT,
+  started_at TEXT NOT NULL,
+  last_heartbeat_at TEXT NOT NULL,
+  active_operation_count INTEGER NOT NULL DEFAULT 0,
+  active_turn_count INTEGER NOT NULL DEFAULT 0,
+  app_server_generation INTEGER,
+  last_error TEXT
+);
 `;
 
 const additions: Record<string, Record<string, string>> = {
+  codex_worker_commands: {
+    delivery_json: "TEXT",
+  },
+  codex_workers: {
+    runners_json: "TEXT",
+  },
   // The thread's cwd can change. A legacy turn has no provable root.
   codex_hook_turns: {
     project_path: "TEXT",
@@ -619,21 +655,6 @@ ON codex_workflows(review_thread_id);
 CREATE INDEX IF NOT EXISTS idx_codex_operations_lease
 ON codex_operations(status, next_attempt_at, lease_expires_at);
 
-CREATE TABLE IF NOT EXISTS codex_workers(
-  worker_id TEXT PRIMARY KEY,
-  role TEXT NOT NULL,
-  status TEXT NOT NULL,
-  pid INTEGER,
-  hostname TEXT,
-  config_fingerprint TEXT,
-  started_at TEXT NOT NULL,
-  last_heartbeat_at TEXT NOT NULL,
-  active_operation_count INTEGER NOT NULL DEFAULT 0,
-  active_turn_count INTEGER NOT NULL DEFAULT 0,
-  app_server_generation INTEGER,
-  last_error TEXT
-);
-
 CREATE INDEX IF NOT EXISTS idx_codex_workers_status
 ON codex_workers(status, last_heartbeat_at);
 
@@ -672,19 +693,6 @@ ON codex_resource_locks(operation_id);
 CREATE INDEX IF NOT EXISTS idx_codex_resource_locks_expires
 ON codex_resource_locks(expires_at);
 
-CREATE TABLE IF NOT EXISTS codex_worker_commands(
-  command_id TEXT PRIMARY KEY,
-  command_type TEXT NOT NULL,
-  status TEXT NOT NULL,
-  request_json TEXT NOT NULL,
-  result_json TEXT,
-  worker_id TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  completed_at TEXT,
-  last_error TEXT
-);
-
 CREATE INDEX IF NOT EXISTS idx_codex_worker_commands_status
 ON codex_worker_commands(status, updated_at);
 
@@ -703,10 +711,30 @@ ON codex_status_snapshots(snapshot_type, created_at);
 DROP INDEX IF EXISTS idx_codex_status_snapshots_type;
 `;
 
+// Derive the expected objects from the DDL so adding an index or table to
+// either phase invalidates the fast path, even for a partially migrated DB.
+const requiredObjects = Array.from((SCHEMA + afterMigration).matchAll(
+  /CREATE (?:VIRTUAL )?(?:TABLE|INDEX) IF NOT EXISTS (\w+)/g), match => match[1]);
+
+function columns_of(db: DatabaseSync, table: string) {
+  return new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name));
+}
+
+export function schema_is_current(db: DatabaseSync): boolean {
+  const names = new Set(db.prepare("SELECT name FROM sqlite_schema").all().map(row => row.name));
+  if (names.has("idx_codex_status_snapshots_type") || requiredObjects.some(name => !names.has(name))) return false;
+  for (const [table, fields] of Object.entries(additions)) {
+    const columns = columns_of(db, table);
+    if (Object.keys(fields).some(field => !columns.has(field))) return false;
+  }
+  return !db.prepare(`SELECT 1 FROM codex_workflows WHERE COALESCE(workflow_kind, '') = ''
+    OR COALESCE(goal_completion_action, '') = '' OR COALESCE(goal_sync_state, '') = '' LIMIT 1`).get();
+}
+
 export function initialize_schema(db: DatabaseSync): void {
   db.exec(SCHEMA);
   for (const [table, additionsForTable] of Object.entries(additions)) {
-    const columns = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name));
+    const columns = columns_of(db, table);
     for (const [name, declaration] of Object.entries(additionsForTable)) {
       if (columns.has(name)) continue;
       db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${declaration}`);

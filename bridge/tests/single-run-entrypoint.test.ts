@@ -183,6 +183,7 @@ describe("single-run entrypoint", () => {
     expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
       "codex_health_summary",
       "codex_preflight_project_run",
+      "codex_get_worker_status",
       "codex_submit_task",
       "codex_health_summary",
       "codex_get_operation_status",
@@ -484,6 +485,7 @@ describe("single-run entrypoint", () => {
     expect(calls.every(({ name }) => [
       "codex_health_summary",
       "codex_preflight_project_run",
+      "codex_get_worker_status",
       "codex_submit_task",
       "codex_get_operation_status",
       "codex_list_pending_interactions",
@@ -921,6 +923,7 @@ describe("single-run entrypoint", () => {
     expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
       "codex_health_summary",
       "codex_preflight_project_run",
+      "codex_get_worker_status",
       "codex_submit_task"
     ]);
   });
@@ -975,6 +978,7 @@ describe("single-run entrypoint", () => {
     expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
       "codex_health_summary",
       "codex_preflight_project_run",
+      "codex_get_worker_status",
       "codex_submit_task",
       "codex_health_summary",
       "codex_get_operation_status",

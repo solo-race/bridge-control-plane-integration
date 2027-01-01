@@ -12,11 +12,15 @@ import {
   type AgentRunnerStatus
 } from "../src/delegation/artifact-contracts.js";
 import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
+import * as artifacts from "../src/delegation/safe-artifact.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationFailureStore } from "../src/delegation/failure-store.js";
+import { CancelIntentStore } from "../src/delegation/cancel-intent-store.js";
 import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
+import { requestLocalCancellation } from "../src/runner/cancel-codex-run.js";
 import { CodexControlPlaneAdapter } from "../src/runner/codex-control-plane-adapter.js";
 import { DelegationConsumer } from "../src/runner/delegation-consumer.js";
+import { ConsumerSession } from "../src/runner/delegation-session.js";
 import { RepoReaderError } from "../src/runtime/errors.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { RootRegistry } from "../src/services/root-registry.js";
@@ -32,6 +36,373 @@ afterEach(async () => {
 });
 
 describe("DelegationConsumer submitClaimed", () => {
+  test.each(["no_live_worker", "stale_heartbeat", "config_fingerprint_mismatch", "worker_unavailable"])(
+    "rejects %s before creating a submit target, without spending a research attempt", async (reason) => {
+      const fixture = await createFixture("worker-deny-" + reason);
+      const runId = "2026-08-28T130100Z-no-compatible-worker";
+      await writeQueuedV3Run(fixture.root, runId, { max_runtime_ms: 1_000 });
+      const consumer = createConsumer(fixture);
+      const input = { repoId: "fixture", runId };
+      await consumer.claim(input);
+      await expect(consumer.submitClaimed(input)).resolves.toMatchObject({
+        submissionStopReason: "terminal", status: { status: "failed" }
+      });
+      const calls = await readCalls(fixture.callLogPath);
+      expect(calls.slice(2)).toEqual([{ name: "codex_get_worker_status", args: { runner: "codex_app_server" } }]);
+      expect(await new ControlPlaneStateStore(fixture.root).read("fixture", runId))
+        .toMatchObject({ project_id: null, operation_id: null });
+      expect(await new DelegationAttemptStore(fixture.root).read("fixture", runId)).toBeUndefined();
+      expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure).toMatchObject({
+        tool: "codex_get_worker_status", category: "worker_admission", worker_reason: reason, retry_count: 0
+      });
+      expect((await readEvents(fixture.root, runId)).at(-1)?.summary).toBe("CODEX_WORKER_UNAVAILABLE: " + reason);
+    }
+  );
+
+  test.each([
+    ["cancel_requested", "interrupted"],
+    ["runtime_budget_exhausted", "timed_out"]
+  ] as const)("a %s recorded during terminal rejection wins the status and event", async (reason, expected) => {
+    const fixture = await createFixture("submit-project-not-found");
+    const input = { repoId: "fixture", runId: "2026-08-28T130100Z-reject-stop" };
+    const consumer = await claimRun(fixture, input.runId);
+    // Finish the real intent write during the terminal writer's lease/status
+    // validation, after Plane rejected the request and before status publication.
+    const read = ConsumerSession.prototype.readSelectedStatus;
+    const spy = vi.spyOn(ConsumerSession.prototype, "readSelectedStatus")
+      .mockImplementation(async function (this: ConsumerSession, selected, allowTerminal) {
+        const current = await read.call(this, selected, allowTerminal);
+        if (!allowTerminal) {
+          await new CancelIntentStore(fixture.root).requestCancel({ ...input, reason });
+        }
+        return current;
+      });
+    try {
+      const result = await consumer.submitClaimed(input);
+      expect(await new CancelIntentStore(fixture.root).read(input.repoId, input.runId)).toMatchObject({ reason });
+      expect(result).toMatchObject({ submissionStopReason: "stopped", status: { status: expected } });
+      expect(result).not.toHaveProperty("admissionFailure");
+      expect(await readStatus(fixture.root, input.runId)).toMatchObject({ status: expected, revision: 2 });
+      const events = await readEvents(fixture.root, input.runId);
+      expect(events.map(event => event.event_type)).toEqual(["claimed", expected]);
+      expect(events.at(-1)?.summary).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test("a cancellation that read claimed before terminal rejection cannot publish a late intent", async () => {
+    const fixture = await createFixture("submit-project-not-found");
+    const input = { repoId: "fixture", runId: "2026-08-28T130100Z-reject-first" };
+    const consumer = await claimRun(fixture, input.runId);
+    // Start the CLI after the decision, but hold the actual status write
+    // until the CLI has tried to publish. No sleeps or race-by-retry.
+    let contended!: () => void;
+    const waiting = new Promise<void>(resolve => { contended = resolve; });
+    const create = artifacts.createExclusiveRunJson;
+    const marker = vi.spyOn(artifacts, "createExclusiveRunJson").mockImplementation(async (...args) => {
+      const created = await create(...args);
+      if (!created && args[1].endsWith(".tmp-lock")) contended();
+      return created;
+    });
+    let cancellation: ReturnType<typeof requestLocalCancellation> | undefined;
+    const write = DelegationRunStore.prototype.writeStatus;
+    const writer = vi.spyOn(DelegationRunStore.prototype, "writeStatus")
+      .mockImplementationOnce(async function (this: DelegationRunStore, next) {
+        cancellation = requestLocalCancellation(fixture.root, { repo_id: input.repoId, run_id: input.runId });
+        await Promise.race([waiting, cancellation]);
+        return write.call(this, next);
+      });
+    try {
+      await expect(consumer.submitClaimed(input)).resolves.toMatchObject({
+        submissionStopReason: "terminal", status: { status: "failed" }
+      });
+      await expect(cancellation).resolves.toMatchObject({ status: "failed", cancel_state: "already_terminal" });
+      expect(await new CancelIntentStore(fixture.root).read(input.repoId, input.runId)).toBeUndefined();
+      expect((await readEvents(fixture.root, input.runId)).map(event => event.event_type)).toEqual(["claimed", "failed"]);
+    } finally {
+      writer.mockRestore();
+      marker.mockRestore();
+    }
+  });
+
+  test("allows a worker starting up during admission and submits exactly once", async () => {
+    const fixture = await createFixture("worker-starting");
+    const runId = "2026-08-28T130100Z-worker-arrives";
+    const consumer = await claimRun(fixture, runId);
+    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).resolves.toMatchObject({
+      operation: { status: "queued", queueState: { queuedReason: "waiting_for_worker" } }
+    });
+    expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
+      "codex_health_summary", "codex_preflight_project_run", "codex_get_worker_status", "codex_get_worker_status", "codex_submit_task"
+    ]);
+    expect(await new DelegationFailureStore(fixture.root).read("fixture", runId)).toBeUndefined();
+  });
+
+  test("honors a cancellation during a timed-out worker probe before recording a failure", async () => {
+    const fixture = await createFixture("worker-timeout");
+    const input = { repoId: "fixture", runId: "2026-08-28T130100Z-cancel-admission" };
+    const consumer = await claimRun(fixture, input.runId);
+    const submission = consumer.submitClaimed(input);
+    await vi.waitFor(async () => {
+      expect((await readCalls(fixture.callLogPath)).at(-1)?.name).toBe("codex_get_worker_status");
+    }, { timeout: 10_000 });
+    await new CancelIntentStore(fixture.root).requestCancel({ ...input, reason: "cancel_requested" });
+    await expect(submission).resolves.toMatchObject({
+      submissionStopReason: "stopped", status: { status: "interrupted" }
+    });
+    expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
+      "codex_health_summary", "codex_preflight_project_run", "codex_get_worker_status"
+    ]);
+    expect(await new DelegationAttemptStore(fixture.root).read(input.repoId, input.runId)).toBeUndefined();
+    expect(await new DelegationFailureStore(fixture.root).read(input.repoId, input.runId)).toBeUndefined();
+  });
+
+  test("honors cancellation during admission backoff before probing a recovered worker", async () => {
+    const fixture = await createFixture("worker-db-unlocked");
+    const input = { repoId: "fixture", runId: "2026-08-28T130100Z-stop-between-probes" };
+    const consumer = await claimRun(fixture, input.runId);
+    const submission = consumer.submitClaimed(input);
+    const failures = new DelegationFailureStore(fixture.root);
+    await vi.waitFor(async () => {
+      expect((await failures.read(input.repoId, input.runId))?.last_failure).toMatchObject({
+        category: "sqlite_busy", retry_count: 0
+      });
+    }, { timeout: 10_000, interval: 10 });
+    await new CancelIntentStore(fixture.root).requestCancel({ ...input, reason: "cancel_requested" });
+    await expect(submission).resolves.toMatchObject({
+      submissionStopReason: "stopped", status: { status: "interrupted" }
+    });
+    expect((await readCalls(fixture.callLogPath)).slice(2).map(call => call.name)).toEqual(["codex_get_worker_status"]);
+    expect(await new DelegationAttemptStore(fixture.root).read(input.repoId, input.runId)).toBeUndefined();
+  });
+
+  test.each([["worker-timeout-once", "timeout"], ["worker-db-unlocked", "sqlite_busy"]])(
+    "retries the read-only worker probe after %s and submits just once", async (scenario, category) => {
+      const fixture = await createFixture(scenario);
+      const runId = "2026-08-28T130100Z-admission-retry";
+      const consumer = await claimRun(fixture, runId);
+      await expect(consumer.submitClaimed({ repoId: "fixture", runId })).resolves.toMatchObject({
+        operation: { operationId: "operation-1" }
+      });
+      expect((await readCalls(fixture.callLogPath)).slice(2).map(({ name }) => name)).toEqual([
+        "codex_get_worker_status", "codex_get_worker_status", "codex_submit_task"
+      ]);
+      expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure).toMatchObject({
+        tool: "codex_get_worker_status", category, retry_count: 0,
+        ...(category === "sqlite_busy" ? { lock_wait_ms: 315, db_retry_count: 2 } : {})
+      });
+    }
+  );
+
+  test.each([["worker-timeout", "timeout"], ["worker-db-locked", "sqlite_busy"], ["worker-legacy", "schema"]])(
+    "bounds admission retries for %s without a submission checkpoint", async (scenario, category) => {
+      const fixture = await createFixture(scenario);
+      const input = { repoId: "fixture", runId: "2026-08-28T130100Z-admission-limit" };
+      await writeQueuedV3Run(fixture.root, input.runId, { max_runtime_ms: 4_000 });
+      const consumer = createConsumer(fixture);
+      await consumer.claim(input);
+      const probe = vi.spyOn(CodexControlPlaneAdapter.prototype, "workerAdmission");
+      try {
+        await expect(consumer.submitClaimed(input)).resolves.toMatchObject({
+          submissionStopReason: "terminal", admissionFailure: "RUNNER_WORKER_CHECK_FAILED", status: { status: "failed" }
+        });
+        const calls = probe.mock.calls;
+        if (category === "schema") expect(calls).toHaveLength(1);
+        else expect(calls.length).toBeGreaterThan(1);
+        if (category === "timeout") {
+          // Polling and recording the first failure leave less than a full
+          // second for the next call under the same two-second deadline.
+          expect(calls).toHaveLength(2);
+          expect(calls[0]![0]).toBe(1_000);
+          expect(calls[1]![0]).toBeLessThan(1_000);
+        }
+        expect((await new DelegationFailureStore(fixture.root).read(input.repoId, input.runId))?.last_failure).toMatchObject({
+          tool: "codex_get_worker_status", category, retry_count: calls.length - 1
+        });
+        expect((await readCalls(fixture.callLogPath)).slice(2).map(({ name }) => name))
+          .toEqual(calls.map(() => "codex_get_worker_status"));
+      } finally {
+        probe.mockRestore();
+      }
+      expect(await new ControlPlaneStateStore(fixture.root).read(input.repoId, input.runId))
+        .toMatchObject({ project_id: null, operation_id: null });
+      expect(await new DelegationAttemptStore(fixture.root).read(input.repoId, input.runId)).toBeUndefined();
+    }
+  );
+
+  test("reports a worker lost at the transactional recheck, not the raw error message", async () => {
+    const fixture = await createFixture("worker-lost-at-submit");
+    const runId = "2026-08-28T130100Z-worker-lost";
+    const consumer = await claimRun(fixture, runId);
+    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).resolves.toMatchObject({
+      submissionStopReason: "terminal", status: { status: "failed" }
+    });
+    expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure).toMatchObject({
+      tool: "codex_submit_task", category: "worker_admission", worker_reason: "stale_heartbeat", upstream_code: "CODEX_WORKER_UNAVAILABLE"
+    });
+    expect((await readEvents(fixture.root, runId)).at(-1)?.summary).toBe("CODEX_WORKER_UNAVAILABLE: stale_heartbeat");
+    expect(await readOptional(fixture.idempotencyStatePath)).toBeUndefined();
+  });
+
+  test.each([["worker-legacy", "schema"], ["worker-contradiction", "schema"], ["worker-timeout", "timeout"]])(
+    "fails a new submission closed on %s without reporting worker incompatibility", async (scenario, category) => {
+      const fixture = await createFixture(scenario);
+      const runId = "2026-08-28T130100Z-worker-protocol";
+      await writeQueuedV3Run(fixture.root, runId, { max_runtime_ms: 1_000 });
+      const consumer = createConsumer(fixture);
+      await consumer.claim({ repoId: "fixture", runId });
+      const probe = vi.spyOn(CodexControlPlaneAdapter.prototype, "workerAdmission");
+      try {
+        await expect(consumer.submitClaimed({ repoId: "fixture", runId })).resolves.toMatchObject({
+          submissionStopReason: "terminal", status: { status: "failed" }
+        });
+        expect(probe.mock.calls[0]![0]).toBeLessThanOrEqual(500);
+      } finally {
+        probe.mockRestore();
+      }
+      const failure = (await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure;
+      expect(failure).toMatchObject({ tool: "codex_get_worker_status", category, retry_count: 0 });
+      expect(failure).not.toHaveProperty("worker_reason");
+      expect((await readCalls(fixture.callLogPath)).some(({ name }) => name === "codex_submit_task")).toBe(false);
+    }
+  );
+
+  test("does not replay an uncertain checkpoint on a legacy server that ignores existing_only", async () => {
+    const fixture = await createFixture("worker-legacy");
+    const runId = "2026-08-28T130100Z-worker-old-server";
+    const consumer = await claimRun(fixture, runId);
+    const state = await new ControlPlaneStateStore(fixture.root).create({
+      repo_id: "fixture", run_id: runId, provider: "codex_app_server", project_id: "canonical-project"
+    });
+    await expect(consumer.reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID", diagnostics: { tool: "codex_get_worker_status", category: "schema" }
+    });
+    expect((await readCalls(fixture.callLogPath)).some(({ name }) => name === "codex_submit_task")).toBe(false);
+    expect(await new ControlPlaneStateStore(fixture.root).read("fixture", runId)).toEqual(state);
+    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", completed_at: null });
+  });
+
+  test("a busy probe cannot settle a cancellation against an uncertain submit checkpoint", async () => {
+    const fixture = await createFixture("worker-db-unlocked");
+    const input = { repoId: "fixture", runId: "2026-08-28T130100Z-admission-uncertain" };
+    const consumer = await claimRun(fixture, input.runId);
+    await new ControlPlaneStateStore(fixture.root).create({
+      repo_id: input.repoId, run_id: input.runId, provider: "codex_app_server", project_id: "canonical-project"
+    });
+    await new CancelIntentStore(fixture.root).requestCancel({ ...input, reason: "cancel_requested" });
+    await expect(consumer.reconcileSubmission(input)).rejects.toMatchObject({
+      retryable: true, diagnostics: { tool: "codex_get_worker_status", category: "sqlite_busy" }
+    });
+    expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
+      "codex_health_summary", "codex_preflight_project_run", "codex_get_worker_status"
+    ]);
+    expect(await readStatus(fixture.root, input.runId)).toMatchObject({ status: "claimed", completed_at: null });
+    expect(await new ControlPlaneStateStore(fixture.root).read(input.repoId, input.runId))
+      .toMatchObject({ project_id: "canonical-project", operation_id: null });
+  });
+
+  test.each(["submit-db-unlocked", "submit-db-locked"])("limits a proven rolled-back submit to one identical retry (%s)", async scenario => {
+    const fixture = await createFixture(scenario);
+    const runId = "2026-08-28T130001Z-busy-submit";
+    const consumer = await claimRun(fixture, runId);
+    const result = await consumer.submitClaimed({ repoId: "fixture", runId });
+    const calls = (await readCalls(fixture.callLogPath)).filter(call => call.name === "codex_submit_task");
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.args).toEqual(calls[0]!.args);
+    expect(calls[1]!.args.worker_admission).toBe("require_compatible");
+    const locked = scenario === "submit-db-locked";
+    expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure).toEqual({
+      tool: "codex_submit_task", category: "sqlite_busy", upstream_code: "CODEX_STATE_BUSY",
+      lock_wait_ms: 315, db_retry_count: 2, occurred_at: expect.any(String), retry_count: locked ? 1 : 0
+    });
+    if (locked) {
+      expect(result).toMatchObject({ submissionStopReason: "terminal", status: { status: "failed" } });
+      expect((await readEvents(fixture.root, runId)).at(-1)?.summary).toBe("CODEX_STATE_BUSY: not_committed");
+      expect(await readOptional(fixture.idempotencyStatePath)).toBeUndefined();
+    } else {
+      expect(result).toMatchObject({ operation: { operationId: "operation-1" } });
+    }
+  });
+
+  test.each(["submit-db-unknown", "submit-db-locked"])("never retries without rollback evidence for every attempt (%s)", async scenario => {
+    const fixture = await createFixture(scenario);
+    const runId = "2026-08-28T130001Z-busy-uncertain";
+    const consumer = await claimRun(fixture, runId);
+    const recovering = scenario === "submit-db-locked";
+    if (recovering) await new ControlPlaneStateStore(fixture.root).create({
+      repo_id: "fixture", run_id: runId, provider: "codex_app_server", project_id: "canonical-project"
+    });
+    await expect(consumer.submitClaimed({ repoId: "fixture", runId })).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED", diagnostics: { category: "sqlite_busy" }
+    });
+    const calls = (await readCalls(fixture.callLogPath)).filter(call => call.name === "codex_submit_task");
+    expect(calls.map(call => call.args.worker_admission)).toEqual([recovering ? "existing_only" : "require_compatible"]);
+    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", completed_at: null });
+  });
+
+  test("a lost acknowledgement on the busy retry permits only a read of the original operation", async () => {
+    const fixture = await createFixture("submit-db-unlocked-lost-ack");
+    const runId = "2026-08-28T130001Z-busy-lost-ack";
+    const consumer = await claimRun(fixture, runId);
+    const input = { repoId: "fixture", runId };
+    await expect(consumer.submitClaimed(input)).rejects.toMatchObject({ code: "RUNNER_CONTROL_PLANE_PROCESS_EXITED" });
+    expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", completed_at: null });
+    await expect(consumer.reconcileSubmission(input)).resolves.toMatchObject({ operation: { operationId: "operation-1" } });
+    const calls = (await readCalls(fixture.callLogPath)).filter(call => call.name === "codex_submit_task");
+    expect(calls.map(call => call.args.worker_admission)).toEqual(["require_compatible", "require_compatible", "existing_only"]);
+    expect(calls[1]!.args).toEqual(calls[0]!.args);
+    expect(calls[2]!.args).toEqual({ ...calls[0]!.args, worker_admission: "existing_only" });
+    expect(JSON.parse(await readFile(fixture.idempotencyStatePath, "utf8")).operations).toHaveLength(1);
+  });
+
+  test("a cancellation during a proven failed write prevents the busy retry", async () => {
+    const fixture = await createFixture("submit-db-unlocked");
+    const runId = "2026-08-28T130001Z-busy-stop";
+    const consumer = await claimRun(fixture, runId);
+    const input = { repoId: "fixture", runId };
+    const submit = CodexControlPlaneAdapter.prototype.submit;
+    const spy = vi.spyOn(CodexControlPlaneAdapter.prototype, "submit")
+      .mockImplementationOnce(async function (this: CodexControlPlaneAdapter, ...args) {
+        try {
+          return await submit.apply(this, args);
+        } finally {
+          await new CancelIntentStore(fixture.root).requestCancel({ ...input, reason: "cancel_requested" });
+        }
+      });
+    try {
+      await expect(consumer.submitClaimed(input)).resolves.toMatchObject({
+        submissionStopReason: "stopped", status: { status: "interrupted" }
+      });
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(await readOptional(fixture.idempotencyStatePath)).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test.each(["process_exit", "not_connected"])("rejects only a first submission known not to have been dispatched (%s)", async category => {
+    const fixture = await createFixture();
+    const runId = "2026-08-28T130001Z-before-dispatch";
+    const consumer = await claimRun(fixture, runId);
+    const error = new RepoReaderError(category === "process_exit" ? "RUNNER_CONTROL_PLANE_PROCESS_EXITED" : "RUNNER_CONTROL_PLANE_CALL_FAILED",
+      "Untrusted process error.", {
+        diagnostics: { tool: "codex_submit_task", category, ...(category === "process_exit" ? { dispatched: false } : {}) }
+      });
+    const spy = vi.spyOn(CodexControlPlaneAdapter.prototype, "submit").mockRejectedValueOnce(error);
+    try {
+      await expect(consumer.submitClaimed({ repoId: "fixture", runId })).resolves.toMatchObject({
+        submissionStopReason: "terminal", status: { status: "failed" }
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await readEvents(fixture.root, runId)).at(-1)?.summary).toBe("RUNNER_SUBMIT_NOT_DISPATCHED: " + error.code);
+    expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure)
+      .toMatchObject({ category, tool: "codex_submit_task", retry_count: 0 });
+    expect((await readCalls(fixture.callLogPath)).some(call => call.name === "codex_submit_task")).toBe(false);
+  });
+
   test("records a first-contact failure without inventing a tool or storing the executable path", async () => {
     const fixture = await createFixture();
     const runId = "2026-08-28T130001Z-startup-failure";
@@ -276,6 +647,7 @@ describe("DelegationConsumer submitClaimed", () => {
     expect(calls.map(({ name }) => name)).toEqual([
       "codex_health_summary",
       "codex_preflight_project_run",
+      "codex_get_worker_status",
       "codex_submit_task"
     ]);
     expect(preflight?.args).toEqual({
@@ -286,6 +658,7 @@ describe("DelegationConsumer submitClaimed", () => {
     });
     expect(submit?.args).toEqual({
       operation_type: "start_chat",
+      worker_admission: "require_compatible",
       thread_mode: "new_thread",
       client_request_id: `gpt-repo:fixture:${runId}`,
       project_id: canonicalRoot,
@@ -368,6 +741,7 @@ describe("DelegationConsumer submitClaimed", () => {
     expect(calls.map(({ name }) => name)).toEqual([
       "codex_health_summary",
       "codex_preflight_project_run",
+      "codex_get_worker_status",
       "codex_submit_task"
     ]);
     expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "running", revision: 2 });
@@ -387,10 +761,52 @@ describe("DelegationConsumer submitClaimed", () => {
       diagnostics: { category: "health" }
     });
 
-    expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual(["codex_health_summary"]);
+    expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
+      "codex_health_summary", "codex_get_worker_status"
+    ]);
     expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", revision: 1 });
     expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual(["claimed"]);
   });
+
+  test.each(["broken-health-no-worker", "preflight-no-worker"])("%s rejects only unsubmitted work within the admission budget", async scenario => {
+    const fixture = await createFixture(scenario);
+    const runId = "2026-08-28T130006Z-no-binary";
+    await writeQueuedV3Run(fixture.root, runId, { max_runtime_ms: 1_000 });
+    const consumer = createConsumer(fixture);
+    const input = { repoId: "fixture", runId };
+    await consumer.claim(input);
+    await expect(consumer.submitClaimed(input)).resolves.toMatchObject({
+      submissionStopReason: "terminal", admissionFailure: "CODEX_WORKER_UNAVAILABLE", status: { status: "failed" }
+    });
+    expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
+      "codex_health_summary", ...(scenario === "preflight-no-worker" ? ["codex_preflight_project_run"] : []), "codex_get_worker_status"
+    ]);
+    expect(await new ControlPlaneStateStore(fixture.root).read("fixture", runId))
+      .toMatchObject({ project_id: null, operation_id: null });
+    expect(await new DelegationAttemptStore(fixture.root).read("fixture", runId)).toBeUndefined();
+    expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure).toMatchObject({
+      tool: "codex_get_worker_status", category: "worker_admission", worker_reason: "no_live_worker", retry_count: 0
+    });
+  });
+
+  test.each([{ project_id: "canonical-project" }, { operation_id: "legacy-bound-operation" }])(
+    "broken health with no worker cannot reject a potentially live checkpoint (%j)", async checkpoint => {
+      const fixture = await createFixture("broken-health-no-worker");
+      const runId = "2026-08-28T130006Z-no-binary-recovery";
+      const consumer = await claimRun(fixture, runId);
+      const state = await new ControlPlaneStateStore(fixture.root).create({
+        repo_id: "fixture", run_id: runId, provider: "codex_app_server", ...checkpoint
+      });
+      await expect(consumer.reconcileSubmission({ repoId: "fixture", runId })).rejects.toMatchObject({
+        code: "RUNNER_CONTROL_PLANE_CALL_FAILED", diagnostics: { category: "health" }
+      });
+      expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual(["codex_health_summary"]);
+      expect(await new ControlPlaneStateStore(fixture.root).read("fixture", runId)).toEqual({
+        ...state, observation: { communicationFailureAt: expect.any(String) }, observation_revision: 1, updated_at: expect.any(String)
+      });
+      expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", completed_at: null });
+    }
+  );
 
   test("C6c allows degraded health but preserves the preflight readiness gate", async () => {
     const fixture = await createFixture("degraded-preflight-not-ready");
@@ -404,7 +820,8 @@ describe("DelegationConsumer submitClaimed", () => {
 
     expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
       "codex_health_summary",
-      "codex_preflight_project_run"
+      "codex_preflight_project_run",
+      "codex_get_worker_status"
     ]);
     expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", revision: 1 });
     expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual(["claimed"]);
@@ -459,7 +876,8 @@ describe("DelegationConsumer submitClaimed", () => {
 
     expect((await readCalls(fixture.callLogPath)).map(({ name }) => name)).toEqual([
       "codex_health_summary",
-      "codex_preflight_project_run"
+      "codex_preflight_project_run",
+      "codex_get_worker_status"
     ]);
     expect(await readStatus(fixture.root, runId)).toMatchObject({ status: "claimed", revision: 1 });
     expect((await readEvents(fixture.root, runId)).map(({ event_type }) => event_type)).toEqual(["claimed"]);
@@ -573,6 +991,7 @@ describe("DelegationConsumer submitClaimed", () => {
     expect(calls.map(({ name }) => name)).toEqual([
       "codex_health_summary",
       "codex_preflight_project_run",
+      "codex_get_worker_status",
       "codex_submit_task"
     ]);
     expect(calls.some(({ name }) => name === "codex_get_operation_status")).toBe(false);

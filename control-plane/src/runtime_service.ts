@@ -16,24 +16,18 @@ import {
   compact_permission_profiles, compact_provider_capabilities, compact_rate_limits, compact_sandbox_readiness,
   compact_skills, RUNTIME_CAPABILITIES_CACHE_TTL_SECONDS, runtime_health_subset, schema_methods_block,
 } from "./runtime_capabilities.js";
-import type { McpStorage } from "./storage.js";
 import { sandbox_value_from_policy } from "./tool_inputs.js";
 import type { ToolService } from "./tools.js";
-import { command_signal, type CommandArgs } from "./worker_service.js";
+import { command_signal, scheduling_workers, type CommandArgs } from "./worker_service.js";
 
 const INVENTORY_METHODS = [
   "model/list", "permissionProfile/list", "windowsSandbox/readiness", "hooks/list", "skills/list",
   "modelProvider/capabilities/read", "account/read", "account/usage/read", "account/rateLimits/read",
 ];
 
-function heartbeat_age(row: Payload | undefined): number | null {
-  const heartbeat = parse_iso(row?.last_heartbeat_at);
-  return heartbeat == null ? null : Math.trunc((Date.now() - heartbeat) / 1000);
-}
-
-function runtime_workers(storage: McpStorage) {
-  const workers = storage.list_workers({ limit: 20 }).filter(row => row.role === "worker");
-  const live = workers.find(row => row.status === "running" && (heartbeat_age(row) ?? Infinity) < 120);
+function runtime_workers(ctx: ToolService) {
+  const workers = scheduling_workers(ctx.storage).filter(row => row.configFingerprint === ctx.config_fingerprint);
+  const live = workers.find(row => row.effectiveStatus === "running" && row.runners?.codex_app_server);
   return { live, latest: live ?? workers[0] };
 }
 
@@ -49,7 +43,7 @@ export class RuntimeService {
         ok: true, restarted: false, started: false, before_pid: null, after_pid: null,
         active_work: { pending_requests: 0, active_turns: [] }, activeWork: { pendingRequests: 0, activeTurns: [] },
       };
-      this.ctx.app_server = new CodexAppServerClient(this.ctx.config, this.ctx.storage, this.ctx.catalog);
+      this.ctx.app_server = new CodexAppServerClient(this.ctx.config, this.ctx.storage, this.ctx.catalog, undefined, this.ctx.interactions);
     }
     const result = await this.ctx.app_server.restart({ start_after_restart, timeout_seconds, force });
     const signal = args[command_signal];
@@ -76,19 +70,19 @@ export class RuntimeService {
     const binary = { codexBinaryPath: config.codex_binary_path, codexBinaryExists: existsSync(config.codex_binary_path) };
     if (config.execution_mode === "client" || config.execution_mode === "observe") {
       const snapshot = worker_active_turns_snapshot(storage);
-      const { live, latest } = runtime_workers(storage);
-      const age = heartbeat_age(latest);
-      const stale = age !== null && age >= 120;
+      const { live, latest } = runtime_workers(this.ctx);
+      const stale = latest?.effectiveStatus === "stale";
       const local = app_server?.status_snapshot();
       return {
         ok: true, running: !!live, started: false, scope: "worker_managed", workerManaged: true,
         runningMeaning: "worker_heartbeat", pidMeaning: "worker",
-        pid: latest?.pid ?? null, workerId: latest?.worker_id ?? null, processGeneration: latest?.app_server_generation || 0,
+        pid: latest?.pid ?? null, workerId: latest?.workerId ?? null, processGeneration: latest?.appServerGeneration || 0,
         pendingRequests: 0, activeTurns: snapshot.activeTurns, activeTurnCount: snapshot.activeTurns.length,
         workerDerivedActiveTurns: snapshot.activeTurns, appServerReportedActiveTurns: [],
-        appServerLiveState: live ? "worker_live" : latest ? "unknown_stale_worker" : "unknown_no_worker",
+        appServerLiveState: live ? "worker_live" : stale ? "unknown_stale_worker" : "unknown_no_worker",
         workerState: {
-          workerId: latest?.worker_id ?? null, status: latest?.status ?? null, heartbeatAgeSeconds: age, heartbeatStale: stale,
+          workerId: latest?.workerId ?? null, status: latest?.effectiveStatus ?? null,
+          heartbeatAgeSeconds: latest?.stalenessSeconds ?? null, heartbeatStale: stale,
         },
         workerHeartbeatStale: stale, staleActiveRecordsExcluded: snapshot.staleActiveRecordsExcluded, ...binary,
         ...(!live && { warning: "No live worker is registered for this client-mode MCP process." }),
@@ -104,13 +98,13 @@ export class RuntimeService {
   }
 
   worker_runtime_snapshot_for_client(): Payload | null {
-    const { live } = runtime_workers(this.ctx.storage);
+    const { live } = runtime_workers(this.ctx);
     if (!live) return null;
     return {
-      workerId: live.worker_id, role: live.role, status: live.status, pid: live.pid, hostname: live.hostname,
-      lastHeartbeatAt: live.last_heartbeat_at, heartbeatAgeSeconds: heartbeat_age(live),
-      activeOperationCount: live.active_operation_count, activeTurnCount: live.active_turn_count,
-      appServerGeneration: live.app_server_generation,
+      workerId: live.workerId, role: live.role, status: live.status, pid: live.pid, hostname: live.hostname,
+      lastHeartbeatAt: live.lastHeartbeatAt, heartbeatAgeSeconds: live.stalenessSeconds,
+      activeOperationCount: live.activeOperationCount, activeTurnCount: live.activeTurnCount,
+      appServerGeneration: live.appServerGeneration,
     };
   }
 

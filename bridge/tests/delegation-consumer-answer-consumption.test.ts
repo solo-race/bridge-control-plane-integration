@@ -204,23 +204,25 @@ describe("DelegationConsumer answer consumption", () => {
     expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
   });
 
-  test("reconciles a truncated worker result using the exact answered interaction", async () => {
-    const fixture = await createFixture("answer-worker-truncated");
-    const runId = "2026-09-05T150000Z-answer-truncated";
-    const consumer = await prepareWaiting(fixture, runId);
-    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
-    const consumed = await consumer.consumePendingReply({ repoId: "fixture", runId });
-    expect(consumed.status.status).toBe("running");
-    expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({ state: "consumed" });
-    expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure)
-      .toMatchObject({ tool: "codex_get_worker_command_status", category: "schema", upstream_code: null });
-    const calls = await readCalls(fixture.callLogPath);
-    expect(calls.filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
-    expect(calls.slice(calls.findIndex(({ name }) => name === "codex_get_worker_command_status")))
-      .toContainEqual({ name: "codex_list_pending_interactions", args: { operation_id: "operation-1", status: "answered" } });
-  });
+  test.each([["truncated", "schema"], ["unknown-delivered", "answer_command_unknown"]])(
+    "reconciles a %s worker result using the exact answered interaction", async (scenario, category) => {
+      const fixture = await createFixture(`answer-worker-${scenario}`);
+      const runId = "2026-09-05T150000Z-answer-truncated";
+      const consumer = await prepareWaiting(fixture, runId);
+      await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+      const consumed = await consumer.consumePendingReply({ repoId: "fixture", runId });
+      expect(consumed.status.status).toBe("running");
+      expect(await new AnswerDeliveryStore(fixture.root).read("fixture", runId)).toMatchObject({ state: "consumed" });
+      expect((await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure)
+        .toMatchObject({ tool: "codex_get_worker_command_status", category, upstream_code: null });
+      const calls = await readCalls(fixture.callLogPath);
+      expect(calls.filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
+      expect(calls.slice(calls.findIndex(({ name }) => name === "codex_get_worker_command_status")))
+        .toContainEqual({ name: "codex_list_pending_interactions", args: { operation_id: "operation-1", status: "answered" } });
+    }
+  );
 
-  test.each(["wrong-receipt", "wrong-id", "wrong-type", "failed", "foreign", "conflict", "redacted"])(
+  test.each(["wrong-receipt", "wrong-id", "wrong-type", "failed", "unknown", "timed_out", "foreign", "conflict", "redacted"])(
     "never consumes a worker answer on %s evidence",
     async (scenario) => {
       const fixture = await createFixture(`answer-worker-${scenario}`);
@@ -239,7 +241,7 @@ describe("DelegationConsumer answer consumption", () => {
         .toHaveLength(scenario === "wrong-receipt" ? 0 : 1);
       const failure = (await new DelegationFailureStore(fixture.root).read("fixture", runId))?.last_failure;
       expect(failure?.tool).toBe(scenario === "wrong-receipt" ? "codex_answer_pending_interaction" : "codex_get_worker_command_status");
-      if (scenario === "failed") expect(failure?.category).toBe("answer_command_failed");
+      if (["failed", "unknown", "timed_out"].includes(scenario)) expect(failure?.category).toBe(`answer_command_${scenario}`);
     }
   );
 
@@ -315,6 +317,25 @@ describe("DelegationConsumer answer consumption", () => {
     expect(delivery).toBeDefined();
     expect(delivery?.state).not.toBe("consumed");
   });
+
+  test("waits for a delivered answer receipt without consuming or resending it", async () => {
+    const fixture = await createFixture("answer-receipt-pending");
+    const runId = "2026-09-05T150004Z-answer-receipt";
+    const input = { repoId: "fixture", runId };
+    const consumer = await prepareWaiting(fixture, runId);
+    await writeReply(fixture, runId, [{ question_id: "q-1", answer: "yes" }]);
+    const delivery = new AnswerDeliveryStore(fixture.root);
+    for (let i = 0; i < 2; i++) {
+      await expect(consumer.reconcileSubmission(input)).rejects.toMatchObject({
+        retryable: true, diagnostics: { category: "answer_receipt_pending" }
+      });
+      expect((await delivery.read("fixture", runId))?.state).toBe("intent");
+    }
+    await setScenario(fixture, "answer-valid");
+    expect((await consumer.reconcileSubmission(input)).status.status).toBe("running");
+    expect((await delivery.read("fixture", runId))?.state).toBe("consumed");
+    expect((await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_answer_pending_interaction")).toHaveLength(1);
+  }, 30_000);
 
   test("reconciles an acknowledgement lost after upstream applies it without a replacement answer", async () => {
     const fixture = await createFixture("answer-lost-ack-after-upstream");

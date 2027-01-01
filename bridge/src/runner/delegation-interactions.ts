@@ -278,7 +278,7 @@ export async function readAnswerDeliveryInteraction(
   adapter: CodexControlPlaneAdapter,
   operation: ControlPlaneOperation,
   projection: AgentRunnerControlPlaneProjection,
-  status: ControlPlanePendingInteractionStatus
+  status: ControlPlanePendingInteractionStatus | null
 ): Promise<ControlPlanePendingInteraction | undefined> {
   let listed: ControlPlanePendingInteractions;
   try {
@@ -306,8 +306,8 @@ export async function readAnswerDeliveryInteraction(
   const match = matches[0];
   if (match === undefined) return undefined;
   if (
-    match.status !== status
-    || match.terminal !== (status !== "pending")
+    status !== null && match.status !== status
+    || match.terminal !== (match.status !== "pending" && match.status !== "receipt_pending")
     || match.operationId !== undefined && match.operationId !== operation.operationId
     || match.kind !== "user_input"
     || match.threadId !== projection.thread_id

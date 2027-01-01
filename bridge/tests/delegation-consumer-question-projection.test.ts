@@ -437,6 +437,7 @@ describe("DelegationConsumer question projection", () => {
     const beforeStatus = await readOptional(join(fixture.root, runPaths(runId).status_path));
     const beforeEvents = await readOptional(join(fixture.root, runPaths(runId).events_path));
     const beforeState = await readControlPlaneState(fixture.root, runId);
+    expect(beforeState?.observation).toEqual({ queueState: { queueStatus: "queued", queuedReason: "waiting_for_worker" } });
 
     const method = scenario === "projection-approval" ? "projectPendingInteractions" : "observeAndMapSubmitted";
     await expect(consumer[method]({ repoId: "fixture", runId })).rejects.toMatchObject({
@@ -447,6 +448,7 @@ describe("DelegationConsumer question projection", () => {
     expect(await readOptional(join(fixture.root, runPaths(runId).events_path))).toBe(beforeEvents);
     expect(await readControlPlaneState(fixture.root, runId)).toEqual({
       ...beforeState,
+      observation: {},
       observation_revision: beforeState!.observation_revision! + 1,
       last_external_status: scenario === "projection-approval" ? "waiting_for_approval" : "waiting_for_user_input",
       updated_at: expect.any(String)
@@ -553,6 +555,7 @@ describe("DelegationConsumer question projection", () => {
     });
     expect(await readControlPlaneState(fixture.root, runId)).toEqual({
       ...beforeState,
+      observation: {},
       observation_revision: beforeState!.observation_revision! + 1,
       last_external_status: "waiting_for_user_input",
       updated_at: expect.any(String)

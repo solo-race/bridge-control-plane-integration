@@ -64,7 +64,8 @@ not deadlines for the work:
   can confirm activity. Idle without `agent_settled` is `pi_settlement_missing`,
   not success. Pi's untagged events rely on an ordered stream and an idle
   session check before the next prompt. A native command with disposition
-  `handled` can complete without a model run.
+  `handled` has already received the prompt but can complete without a model
+  run. Cancellation during setup, before dispatch, sends no prompt.
 
 An inconclusive probe does not trigger a retry loop. Later matching evidence
 can still resolve the operation. Without new evidence, active observations
@@ -115,6 +116,14 @@ polls are not new deliveries. Late evidence from that attempt can fill an
 empty result or correct generic completion to failure; late text does not
 override an explicit runtime failure or interruption.
 
+SQLite contention can delay a recorded outcome. If the five-second receipt
+window expires, the live owner keeps an observed Pi outcome or a redacted
+Codex answer for a later local write. It rechecks the original attempt or
+interaction before updating storage, without repeating the runtime call.
+If the owner dies before that write, a replacement cannot recover evidence
+that existed only in memory. A stale `starting_turn` or `pending` row is
+not permission to resend.
+
 ## Interrupts and budgets
 
 Use `codex_interrupt_turn` with `operation_id`. If supplying Codex `thread_id`
@@ -136,6 +145,34 @@ At the deadline of a running interrupt command, Plane checks for a recorded
 request and matching settlement. A `timed_out` command does not settle the
 operation. An ordinary completion or an exit without settlement racing a stop
 request is not an interruption.
+
+### Command delivery evidence
+
+Each Worker runs at most four commands concurrently. Interrupts and answers
+for the same turn are serialized, including operation and interaction aliases.
+They target the original attempt and process generation; a newer process
+cannot take over an older process's live interaction. Time in the queue and
+time waiting for evidence about the target count against the command deadline.
+A command does not wait for unrelated turns to finish recording their events.
+
+`codex_get_worker_command_status` separates command status from `delivery`:
+
+- `claimedAt`: a Worker took the command. `dispatchingAt` records its
+  reservation **before** writing; a crash here leaves delivery uncertain.
+- `sentAt`: the frame was handed off, not necessarily applied.
+  `acknowledgedAt` or `rejectedAt` records a matching RPC response. An
+  interaction answer is itself a response and has no separate RPC ACK.
+- `reason` explains outcomes such as `worker_exited`, `target_changed`,
+  `interaction_resolved`, `already_requested` or `deadline_elapsed`.
+  A successful local cancellation of unclaimed work needs no RPC.
+
+Poll `queued` and `running`. For `unknown` or `timed_out`, inspect the
+original operation and its exact turn/interaction. Do not send a replacement
+because a receipt is missing. Even `failed` or `cancelled` describes the
+**command**, not a failed or cancelled turn. A stale heartbeat alone is not
+exit evidence. Late evidence can update the operation independently.
+For answers, a resolved server request alone does not identify the reply;
+Bridge checks the recorded answer against the intended response.
 
 ## Runner and Bridge
 

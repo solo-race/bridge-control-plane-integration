@@ -53,8 +53,8 @@ it("queues idempotent plan starts with the selected runtime policy and does not 
     ok: true, idempotent: false, phase: "planning", threadId: null, planTurnId: null, workflowKind: "plan_then_execute",
     effectiveSandbox: "workspace-write", requestedSandbox: "read-only", runtimePolicyAdjusted: true,
     threadGoal: { configured: true, desiredObjective: "deliver", syncState: "pending_thread" },
-    workflowOperationQueueState: { available: true, queueStatus: "queued", queuedReason: "waiting_for_worker" },
-    nextRecommendedAction: "wait_for_worker_slot",
+    workflowOperationQueueState: { available: true, queueStatus: "queued", queuedReason: "no_live_worker" },
+    nextRecommendedAction: "inspect_worker_health",
   });
   expect(first.planOperationId).toEqual(first.currentOperationId);
   const request = operation_request_from_row(storage.get_operation(first.planOperationId)!);
@@ -71,6 +71,11 @@ it("queues idempotent plan starts with the selected runtime policy and does not 
 it("reports the same scheduling action in the queue, operation and workflow", async () => {
   const { service, storage, project_id } = service_fixture({ execution_mode: "client" });
   const { workflowId, planOperationId } = await service.workflows.codex_start_plan_workflow({ project_id, message: "plan" });
+  storage.upsert_worker({
+    worker_id: "fixture", role: "worker", status: "running", hostname: "host", pid: 101,
+    config_fingerprint: service.config_fingerprint, runners: { codex_app_server: true, pi_rpc: null },
+    started_at: now_iso(), last_heartbeat_at: now_iso(),
+  });
   for (const [queued_reason, nextRecommendedAction] of [
     ["waiting_for_worker", "wait_for_worker_slot"],
     ["write_project_slot_limit", "wait_for_worker_slot"],
@@ -85,6 +90,48 @@ it("reports the same scheduling action in the queue, operation and workflow", as
     expect(await service.call("codex_get_operation_status", { operation_id: planOperationId })).toMatchObject({ nextRecommendedAction });
     expect(await service.call("codex_get_workflow_status", { workflow_id: workflowId })).toMatchObject({ nextRecommendedAction });
   }
+});
+
+it("does not keep recommending capacity waits after losing the compatible worker", async () => {
+  const { service, storage, project_id } = service_fixture({ execution_mode: "client" });
+  const { workflowId, planOperationId } = await service.workflows.codex_start_plan_workflow({ project_id, message: "plan" });
+  const worker = {
+    worker_id: "fixture", role: "worker", status: "running", hostname: "host", pid: 101,
+    config_fingerprint: service.config_fingerprint, runners: { codex_app_server: true, pi_rpc: null },
+    started_at: now_iso(Date.now() - 180_000), last_heartbeat_at: now_iso(),
+  };
+  const pressure = (queued_reason: string) => storage.update_operation_scheduling(planOperationId, {
+    queue_status: "queued", queued_reason, updated_at: now_iso(),
+  });
+  const check = (queuedReason: string, nextRecommendedAction: string) => {
+    expect(service.worker.codex_get_queue_status({})).toMatchObject({
+      nextRecommendedAction, queuedOperations: [{ queuedReason }], queueReasons: { [queuedReason]: 1 },
+    });
+    expect(service.operations.codex_get_operation_status({ operation_id: planOperationId })).toMatchObject({
+      nextRecommendedAction, queueState: { queuedReason }, slotState: { claimed: false }, status: "queued",
+    });
+    expect(service.workflows.codex_get_workflow_status({ workflow_id: workflowId })).toMatchObject({
+      nextRecommendedAction, workflowOperationQueueState: { queuedReason },
+    });
+  };
+  storage.upsert_worker(worker);
+  pressure("global_slot_limit");
+  check("global_slot_limit", "wait_for_worker_slot");
+  storage.upsert_worker({ ...worker, status: "stopped" });
+  check("no_live_worker", "inspect_worker_health");
+  storage.upsert_worker({ ...worker, last_heartbeat_at: now_iso(Date.now() - 130_000) });
+  check("stale_heartbeat", "inspect_worker_health");
+  storage.upsert_worker({ ...worker, config_fingerprint: "different" });
+  check("config_fingerprint_mismatch", "inspect_worker_health");
+  expect(storage.get_operation_scheduling(planOperationId)?.queued_reason).toBe("global_slot_limit");
+  storage.upsert_worker(worker);
+  check("global_slot_limit", "wait_for_worker_slot");
+  storage.upsert_worker({ ...worker, status: "stopped" });
+  pressure("app_server_backpressure");
+  check("no_live_worker", "inspect_worker_health");
+  pressure("resource_lock_conflict");
+  check("resource_lock_conflict", "wait_for_resource_lock");
+  expect(storage.get_operation(planOperationId)).toMatchObject({ lease_owner: null, attempt_count: 0 });
 });
 
 it("does not leak explicit permissions into an inherited-permission plan", async () => {

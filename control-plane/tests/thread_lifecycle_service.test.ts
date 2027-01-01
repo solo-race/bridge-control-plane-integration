@@ -1,6 +1,8 @@
 import { expect, it, vi } from "vitest";
 import { now_iso, type Payload } from "../src/common.js";
+import { ServerConfig } from "../src/config.js";
 import { COMMAND_APPROVAL_METHOD } from "../src/pending_interactions.js";
+import { ToolService } from "../src/tools.js";
 import { TurnTracker } from "../src/turn_tracker.js";
 import { service_fixture } from "./service_fixture.js";
 import { lifecycle_actions } from "./storage_fixture.js";
@@ -100,7 +102,7 @@ it("requires confirmation from the live Pi executor when a lease is held", async
     });
     service.operation_tasks.set(operation_id, { controller: new AbortController(), promise: executor.promise });
     expect(await service.call("codex_interrupt_turn", { operation_id })).toMatchObject({ status: "interrupted" });
-    expect(interrupt).toHaveBeenCalledWith(operation_id);
+    expect(interrupt).toHaveBeenCalledWith(operation_id, expect.objectContaining({ before_send: expect.any(Function) }));
   }
   expect(cancel).toHaveBeenCalledOnce();
 });
@@ -226,9 +228,64 @@ it.each(["thread/compacted", "item/completed", "turn/completed"])("reconciles co
   for (const event of finished.events) expect(event.payload).toBeNull();
 });
 
+it("does not use a replacement process's completion or hook for an older compaction", async () => {
+  const { service, storage, config } = fixture();
+  const action = await service.call("codex_start_thread_compaction", { thread_id: "thread" });
+  const args = { action_id: action.actionId, include_events: true };
+  const client = service.app_server!;
+  const owner = client.process_generation;
+  await client.stop();
+  await service.app();
+  expect(client.process_generation).not.toBe(owner);
+  const event = (process_generation: number, method: string, extra: Payload = {}) => storage.record_app_server_event("inbound", {
+    method, params: { threadId: "thread", turnId: "compact", ...extra },
+  }, now_iso(), { process_generation });
+  event(client.process_generation, "thread/compacted");
+  event(client.process_generation, "hook/completed", { message: "PostCompact hook failed" });
+  const reader = new ToolService(new ServerConfig({ ...config, execution_mode: "client" }));
+  try {
+    for (const poller of [service, reader]) {
+      const pending = await poller.call("codex_get_thread_compaction_status", args);
+      expect(pending).toMatchObject({ status: "running", observedEventId: null, pollRecommended: true });
+      for (const row of pending.events) expect(row.processGeneration).toBe(owner);
+    }
+    event(owner, "thread/compacted");
+    const result = await reader.call("codex_get_thread_compaction_status", args);
+    expect(result).toMatchObject({ status: "completed", targetTurnId: "compact" });
+    expect(result.events).toContainEqual(expect.objectContaining({ id: result.observedEventId, processGeneration: owner }));
+  } finally {
+    await reader.close();
+  }
+});
+
+it("does not treat a missing legacy compaction generation as a wildcard", async () => {
+  const { service, storage, project_id } = fixture();
+  const created_at = now_iso();
+  storage.create_thread_lifecycle_action({
+    action_id: "legacy", action_type: "compact", thread_id: "thread", project_id, status: "running",
+    created_at, updated_at: created_at, request_json: "{}",
+  });
+  storage.record_app_server_event("inbound", { method: "thread/compacted", params: { threadId: "thread" } },
+    now_iso(), { process_generation: 1 });
+  expect(await service.call("codex_get_thread_compaction_status", { action_id: "legacy", include_events: true }))
+    .toMatchObject({ status: "running", events: [], observedEventId: null });
+});
+
 it("does not report completion if the app server exits without evidence", async () => {
-  const { service } = fixture();
+  const { service, config } = fixture();
   const result = await service.call("codex_start_thread_compaction", { thread_id: "thread" });
+  // A polling client has no owned app server and may have no fresh heartbeat.
+  const reader = new ToolService(new ServerConfig({ ...config, execution_mode: "client" }));
+  try {
+    expect(await reader.call("codex_get_thread_compaction_status", { action_id: result.actionId }))
+      .toMatchObject({ status: "running", pollRecommended: true });
+  } finally {
+    await reader.close();
+  }
+  const unavailable = vi.spyOn(service.app_server!, "running", "get").mockReturnValue(false);
+  expect(await service.call("codex_get_thread_compaction_status", { action_id: result.actionId }))
+    .toMatchObject({ status: "running", pollRecommended: true });
+  unavailable.mockRestore();
   await service.app_server!.stop();
   expect(await service.call("codex_get_thread_compaction_status", { action_id: result.actionId }))
     .toMatchObject({ status: "unknown_after_app_server_exit", pollRecommended: false, nextRecommendedAction: "inspect_diagnostics" });

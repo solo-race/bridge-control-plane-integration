@@ -2,7 +2,12 @@ import { z } from "zod";
 import { runDirectory } from "../services/codex-run-paths.js";
 import { clockDate } from "./clock.js";
 import { RepoReaderError } from "../runtime/errors.js";
-import { AgentRunnerRunIdSchema, BoundedControlPlaneIdentitySchema, BoundedControlPlaneRepositoryIdSchema } from "./artifact-contracts.js";
+import {
+  AgentRunnerRunIdSchema, BoundedControlPlaneIdentitySchema, BoundedControlPlaneRepositoryIdSchema,
+  TERMINAL_RUNNER_STATUSES, type AgentRunnerStatus
+} from "./artifact-contracts.js";
+import { withRunUpdateMutex } from "./control-plane-state-store.js";
+import { DelegationRunStore } from "./run-store.js";
 import { assertSafeRunDirectory, createExclusiveRunJson, readSafeRunArtifact, writeSafeRunJson } from "./safe-artifact.js";
 
 const MAX_CANCEL_INTENT_BYTES = 16 * 1024;
@@ -74,9 +79,24 @@ type CancelIntentAcknowledgementInput = {
   commandId: string;
 };
 
+export class CancellationAlreadyTerminal extends RepoReaderError {
+  constructor(readonly status: AgentRunnerStatus["status"]) {
+    super("RUNNER_POLICY_BLOCKED", "The run is already terminal.");
+  }
+}
+
 /** Private, content-free cancel checkpoint for one Delegation run. */
 export class CancelIntentStore {
   constructor(private readonly root: string, private readonly now: () => Date = () => new Date()) {}
+
+  // Both the lease holder and a separate cancel CLI use this private marker.
+  // Only the intent/status publication belongs here, never a Plane call.
+  async withSubmissionDecision<T>(
+    runId: string, decide: () => Promise<T>, authorizeWrite?: (path: string, bytes: number) => void
+  ): Promise<T> {
+    await assertSafeRunDirectory(this.root, runDirectory(runId));
+    return withRunUpdateMutex(this.root, cancelIntentPath(runId) + ".tmp-lock", decide, { waitMs: 1_000, authorizeWrite });
+  }
 
   async read(repoId: string, runId: string): Promise<CancelIntentRecord | undefined> {
     return (await this.readActive(repoId, runId))?.record;
@@ -143,18 +163,20 @@ export class CancelIntentStore {
       interrupt_attempts: 0,
       acknowledged_at: null
     });
-    await assertSafeRunDirectory(this.root, runDirectory(record.run_id));
     // A manual retry may create a different private file. Apply the caller's
     // grant to the actual path and serialized bytes before either write.
-    const create = (path: string) => {
-      authorizeWrite?.(path, Buffer.byteLength(JSON.stringify(record, null, 2)) + 1);
-      return this.createOrRead(record, path);
-    };
-    const existing = await create(cancelIntentPath(record.run_id));
-    if (input.reason === "cancel_requested" && existing.single_attempt && existing.state === "unresolved") {
-      return await create(manualCancelIntentPath(record.run_id));
-    }
-    return existing;
+    const bytes = Buffer.byteLength(JSON.stringify(record, null, 2)) + 1;
+    const path = cancelIntentPath(record.run_id);
+    authorizeWrite?.(path, bytes);
+    return this.withSubmissionDecision(input.runId, async () => {
+      const status = await new DelegationRunStore(this.root).readStatus(input.runId);
+      if (status && TERMINAL_RUNNER_STATUSES.has(status.status)) throw new CancellationAlreadyTerminal(status.status);
+      const existing = await this.createOrRead(record, path);
+      if (input.reason !== "cancel_requested" || !existing.single_attempt || existing.state !== "unresolved") return existing;
+      const manual = manualCancelIntentPath(record.run_id);
+      authorizeWrite?.(manual, bytes);
+      return this.createOrRead(record, manual);
+    }, authorizeWrite);
   }
 
   private async createOrRead(record: CancelIntentRecord, path: string): Promise<CancelIntentRecord> {

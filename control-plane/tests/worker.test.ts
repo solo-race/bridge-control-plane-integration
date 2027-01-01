@@ -1,10 +1,13 @@
 import { once } from "node:events";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { future_iso, now_iso, type Payload } from "../src/common.js";
 import { ServerConfig } from "../src/config.js";
 import { LocalWorktree } from "../src/local_workspace.js";
+import { COMMAND_APPROVAL_METHOD } from "../src/pending_interactions.js";
+import { sqlite_busy_details } from "../src/storage_database.js";
 import { ToolService } from "../src/tools.js";
 import { CentralWorker, worker_command_timeout_seconds } from "../src/worker.js";
 import { service_fixture } from "./service_fixture.js";
@@ -42,7 +45,8 @@ it("submits on a client and dispatches exactly once under competing workers and 
   const operation_id = submit("isolated worker task", { sandbox: "read-only", approval_policy: "never" });
   expect(client.app_server).toBeNull();
   const queued = await client.call("codex_get_operation_status", { operation_id });
-  expect(queued).toMatchObject({ status: "queued", queueState: { queuedReason: "waiting_for_worker" } });
+  expect(queued).toMatchObject({ status: "queued", queueState: { queuedReason: "no_live_worker" } });
+  expect(storage.get_operation_scheduling(operation_id)?.queued_reason).toBe("waiting_for_worker");
   incompatible.schedule_startable_operations();
   expect(incompatible.service.operation_tasks.size).toBe(0);
   expect(storage.get_operation(operation_id)).toMatchObject({ status: "queued", lease_owner: null });
@@ -61,6 +65,78 @@ it("submits on a client and dispatches exactly once under competing workers and 
   expect((await client.call("codex_get_operation_status", { operation_id })).turnId).toBe(row.turn_id);
   expect(client.app_server).toBeNull();
   expect(peer.service.app_server).toBeNull();
+});
+
+it("keeps a delivered answer if the writer outlasts even the app-server exit cleanup", async () => {
+  const { worker, storage, submit, join } = setup({ approval_response_timeout_seconds: 30 });
+  const operation_id = submit("silent approval", { sandbox: "workspace-write", resource_keys: ["edit.ts"] });
+  worker.schedule_startable_operations();
+  await join();
+  const app = worker.service.app_server!;
+  await vi.waitFor(() => expect(storage.count_pending_interactions()).toBe(1));
+  const [{ interactionId }] = app.interactions.list_interactions();
+  vi.spyOn(worker.service.storage, "persist_receipt").mockRejectedValueOnce(new Error("database is locked"));
+  await expect(app.interactions.answer(interactionId, { decision: "decline" },
+    { current_process_generation: app.process_generation })).rejects.toThrow("database is locked");
+  expect(await app.request("answer count", {}, 2)).toMatchObject({ answers: 1 });
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    await app.stop();
+    expect(storage.get_pending_interaction(interactionId)?.status).toBe("pending");
+    expect(storage.list_resource_locks({ operation_id }).length).toBeGreaterThan(0);
+  } finally { writer.close(); }
+  worker.schedule_startable_operations();
+  expect(storage.get_pending_interaction(interactionId)?.status).toBe("answered");
+  expect(storage.get_operation(operation_id)).toMatchObject({ status: "unknown_after_app_server_exit", attempt_count: 1 });
+  expect(storage.list_resource_locks({ operation_id })).toEqual([]);
+  expect(app.running).toBe(false);
+}, 15_000);
+
+it("reports executable runners, and only schedules operations those runners can start", () => {
+  const { makeWorker, add, storage, root } = setup();
+  const worker = makeWorker({ codex_binary_path: root, pi_binary_path: join(root, "missing") });
+  worker.heartbeat({ status: "running", role: "worker", last_error: null });
+  expect(JSON.parse(storage.get_worker(worker.worker_id)?.runners_json)).toEqual({ codex_app_server: false, pi_rpc: false });
+  add("codex");
+  add("pi", {}, { runner: "pi_rpc" });
+  worker.schedule_startable_operations();
+  expect(storage.list_operations()).toHaveLength(2);
+  expect(storage.list_operations().every(op => !op.lease_owner && !op.attempt_count)).toBe(true);
+  expect(worker.service.operation_tasks.size).toBe(0);
+
+  // A Pi-only worker can make progress despite an unavailable Codex launcher.
+  const pi = makeWorker({ codex_binary_path: root, pi_binary_path: process.execPath });
+  pi.heartbeat({ status: "running", role: "worker", last_error: null });
+  expect(JSON.parse(storage.get_worker(pi.worker_id)?.runners_json)).toEqual({ codex_app_server: false, pi_rpc: true });
+  const dispatch = vi.spyOn(pi.service.operations, "schedule_operation_if_needed").mockImplementation(() => {});
+  pi.schedule_startable_operations();
+  expect(dispatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ operation_id: "pi" }));
+});
+
+it("separates query-side configuration mismatch from incompatible worker admission", async () => {
+  const { worker, client, makeWorker, storage, project_id } = setup();
+  const other = makeWorker({ default_approval_policy: "never" });
+  const beat = { status: "running", role: "worker", last_error: null };
+  other.heartbeat(beat);
+  const request = { operation_type: "start_chat", project_id, client_request_id: "once", message: "request" };
+  const guarded = { ...request, worker_admission: "require_compatible" };
+  expect((await client.call("codex_submit_task", guarded)).error).toMatchObject({
+    code: "CODEX_WORKER_UNAVAILABLE", details: { reason: "config_fingerprint_mismatch" },
+  });
+  expect(storage.list_operations()).toEqual([]);
+  const operation_id = (await client.call("codex_submit_task", request)).operationId;
+  other.schedule_startable_operations();
+  expect(other.service.operation_tasks.size).toBe(0);
+  const home = await client.call("codex_get_operation_status", { operation_id });
+  expect(home.configRecoveryState).toBeUndefined();
+  expect(home.queueState.workerCompatibility.reason).toBe("config_fingerprint_mismatch");
+  worker.heartbeat(beat);
+  expect(await other.service.call("codex_get_operation_status", { operation_id })).toMatchObject({
+    configRecoveryState: { state: "mismatch", queryConfigFingerprint: other.service.config_fingerprint },
+    queueState: { queuedReason: "waiting_for_worker", workerCompatibility: { reason: "compatible_worker_available" } },
+  });
+  expect(storage.get_operation(operation_id)).toMatchObject({ status: "queued", lease_owner: null, attempt_count: 0 });
 });
 
 it("publishes a receipt and its operation atomically even before the dispatch continuation runs", async () => {
@@ -249,9 +325,14 @@ it("counts scheduled slots before RPC acceptance and permits steering the one ac
   const { worker, storage, submit, join, client } = setup({ max_active_turns_global: 1 });
   const first = submit("original");
   worker.schedule_startable_operations();
-  const other = submit("concurrent");
+  worker.heartbeat({ status: "running", role: "worker", last_error: null });
+  const other = submit("concurrent", { worker_admission: "require_compatible" });
   worker.schedule_startable_operations();
   expect(storage.get_operation_scheduling(other)).toMatchObject({ queue_status: "queued", queued_reason: "global_slot_limit" });
+  expect(client.operations.codex_get_operation_status({ operation_id: other })).toMatchObject({
+    queueState: { queuedReason: "global_slot_limit", workerCompatibility: { compatibleWorkerAvailable: true } },
+    nextRecommendedAction: "wait_for_worker_slot", slotState: { claimed: false },
+  });
   await join();
   expect(worker.active_operations().map(row => row.operation_id)).toEqual([first]);
   const target = storage.get_operation(first)!;
@@ -515,7 +596,7 @@ it("skips disabled Pi, reserves expired Pi slots and bypasses Codex backpressure
   worker.schedule_startable_operations();
   expect(storage.get_operation_scheduling("codex")?.queued_reason).toBe("app_server_backpressure");
   expect(storage.get_operation("pi")?.lease_owner).toBeNull();
-  const enabled = makeWorker({ pi_binary_path: "unused" });
+  const enabled = makeWorker({ pi_binary_path: process.execPath });
   vi.spyOn(await enabled.service.app(), "status_snapshot").mockReturnValue({ pendingRequests: 1 });
   const dispatch = vi.spyOn(enabled.service.operations, "schedule_operation_if_needed").mockImplementation(() => {});
   enabled.schedule_startable_operations();
@@ -661,7 +742,7 @@ it("expires a lost owner's queued or claimed interruption without replaying it o
   const call = vi.spyOn(worker.service.app_server!, "turn_interrupt");
   for (const status of ["queued", "running"]) {
     const { commandId } = await client.call("codex_interrupt_turn", { operation_id, timeout_seconds: 1 });
-    storage.run("UPDATE codex_worker_commands SET status = ?, updated_at = ?, worker_id = ? WHERE command_id = ?",
+    storage.run("UPDATE codex_worker_commands SET status = ?, created_at = ?, worker_id = ? WHERE command_id = ?",
       [status, future_iso(-5), status === "running" ? worker.worker_id : null, commandId]);
     await peer.process_worker_commands();
     await worker.process_worker_commands();
@@ -674,6 +755,198 @@ it("expires a lost owner's queued or claimed interruption without replaying it o
   }
   expect(call).not.toHaveBeenCalled();
   expect(peer.service.app_server).toBeNull();
+});
+
+it("does not claim a control in the gap between a Pi lease and startup, or after a lease transfer", async () => {
+  const { worker, client, storage, add } = setup();
+  const operation_id = "before-pi-start";
+  add(operation_id, { lease_owner: worker.worker_id }, { runner: "pi_rpc" });
+  worker.service.operation_tasks.set(operation_id, { controller: new AbortController(), promise: Promise.resolve() });
+  const { commandId } = await client.call("codex_interrupt_turn", { operation_id });
+  expect(worker.tick_worker_commands()).toEqual([]);
+  storage.update_operation(operation_id, { status: "starting_turn", attempt_count: 1, lease_owner: "successor" });
+  expect(worker.tick_worker_commands()).toEqual([]);
+  expect(storage.get_worker_command(commandId)).toMatchObject({ status: "queued", worker_id: null });
+  expect(storage.get_operation(operation_id)).toMatchObject({ status: "starting_turn", lease_owner: "successor" });
+});
+
+it("keeps daemon controls moving on later ticks while an independent interrupt is still on the wire", async () => {
+  const { client, worker, submit, join, storage } = setup({ max_active_turns_global: 1 });
+  const operation_id = submit("interrupt timeout");
+  worker.schedule_startable_operations();
+  await join();
+  const app = worker.service.app_server!;
+  const { commandId: slow } = await client.call("codex_interrupt_turn", { operation_id, timeout_seconds: 60 });
+  const daemon = new CentralWorker(worker.service, { interval_seconds: 0.1 });
+  const state = (command_id: string) => client.worker.codex_get_worker_command_status({ command_id });
+  const running = daemon.run_forever();
+  try {
+    await vi.waitFor(() => expect(state(slow).delivery.sentAt).toBeTruthy(), { timeout: 3000 });
+    const second = submit("queued behind the occupied slot");
+    const { commandId: fast } = await client.call("codex_interrupt_turn", { operation_id: second });
+    const { interaction_id } = app.interactions.create({
+      method: COMMAND_APPROVAL_METHOD, params: {}, app_server_request_id: 42,
+      timeout_seconds: 30, process_generation: app.process_generation,
+    });
+    const { commandId: reply } = await client.call("codex_answer_pending_interaction", { interaction_id, decision: "decline" });
+    await vi.waitFor(() => {
+      expect(state(fast)).toMatchObject({ status: "completed", result: { interrupted: true } });
+      expect(state(reply)).toMatchObject({ status: "completed", result: { answered: true } });
+    }, { timeout: 5000 });
+    expect(await app.interactions.wait_for_response(interaction_id, { timeout_seconds: 2 })).toEqual({ decision: "decline" });
+    expect(state(slow)).toMatchObject({ status: "running", delivery: {
+      claimedAt: expect.any(String), dispatchingAt: expect.any(String), sentAt: expect.any(String),
+    } });
+    expect(storage.get_operation(operation_id)?.status).toBe("running");
+  } finally {
+    daemon.stop();
+    await running;
+  }
+  expect(state(slow)).toMatchObject({ status: "unknown", pollRecommended: false, delivery: { reason: "worker_stopped" } });
+  expect(state(slow).delivery.acknowledgedAt).toBeUndefined();
+});
+
+it("limits live command RPCs even when many different turns are eligible", async () => {
+  const { client, worker, submit, join, storage, project, project_id } = setup();
+  submit("interrupt timeout");
+  worker.schedule_startable_operations();
+  await join();
+  const app = worker.service.app_server!;
+  for (let i = 0; i < 7; i++) {
+    const ids = { thread_id: "thread-" + i, turn_id: "synthetic-" + i };
+    storage.upsert_tracked_turn({ ...ids, status: "running", project_id, project_path: project,
+      process_generation: app.process_generation, started_at: now_iso(), updated_at: now_iso() });
+    await client.call("codex_interrupt_turn", ids);
+  }
+  try {
+    expect(worker.tick_worker_commands()).toHaveLength(4);
+    expect(worker.tick_worker_commands()).toHaveLength(0);
+    await vi.waitFor(() => {
+      expect(storage.list_app_server_events().filter(row => row.method === "turn/interrupt")).toHaveLength(4);
+    }, { timeout: 3000 });
+    expect(storage.list_worker_commands({ status: "running" })).toHaveLength(4);
+    expect(storage.list_worker_commands({ status: "queued" })).toHaveLength(3);
+  } finally {
+    worker.stop();
+    await worker.drain_worker_commands();
+  }
+  expect(storage.list_worker_commands({ status: "unknown" })).toHaveLength(4);
+});
+
+it.each([
+  { operation_id: "first" },
+  { operation_id: " \tfirst\n" },
+  { operation_id: "first", turn_id: "" },
+])("preserves FIFO across scan pages and operation-to-turn aliases for %j, then discards a terminal turn's answer", async args => {
+  const { client, worker, storage, add, project, project_id } = setup();
+  const app = await worker.service.app();
+  const generation = app.process_generation;
+  const ids = { thread_id: "thread", turn_id: "live" };
+  const register = (turn_id: string, process_generation: number) => storage.upsert_tracked_turn({
+    thread_id: "thread", turn_id, process_generation, project_id, project_path: project,
+    status: "running", started_at: now_iso(), updated_at: now_iso(),
+  });
+  add("first");
+  const first = await client.call("codex_interrupt_turn", args);
+  storage.update_operation("first", { lease_owner: worker.worker_id });
+  register("foreign", generation + 1);
+  for (let i = 0; i < 63; i++) await client.call("codex_interrupt_turn", { ...ids, turn_id: "foreign" });
+  register("live", generation);
+  const { interaction_id } = app.interactions.create({
+    method: COMMAND_APPROVAL_METHOD, params: { threadId: ids.thread_id, turnId: ids.turn_id },
+    app_server_request_id: 1, process_generation: generation, timeout_seconds: 30,
+  });
+  const second = await client.call("codex_answer_pending_interaction", { interaction_id, decision: "decline" });
+  const independent = await client.call("codex_answer_pending_interaction", { interaction_id: "missing" });
+  expect(worker.tick_worker_commands()).toEqual([]);
+  // The first page didn't own a receipt yet. It must now serialize with
+  // the approval even though that command is on a different scan page.
+  storage.update_operation("first", { ...ids, status: "running", phase: "running", attempt_count: 1,
+    app_server_generation: generation, lease_owner: null });
+  await Promise.all(worker.tick_worker_commands());
+  expect(storage.get_worker_command(independent.commandId)?.status).toBe("failed");
+  expect(storage.get_worker_command(second.commandId)?.status).toBe("queued");
+  await Promise.all(worker.tick_worker_commands());
+  await Promise.all(worker.tick_worker_commands());
+  const state = (command_id: string) => client.worker.codex_get_worker_command_status({ command_id });
+  expect(state(first.commandId)).toMatchObject({ status: "completed", result: { interrupted: true } });
+  expect(state(second.commandId)).toMatchObject({ status: "failed", delivery: { reason: "turn_terminal" } });
+  expect(storage.get_pending_interaction(interaction_id)?.response_json).toBeNull();
+  expect(storage.list_worker_commands({ status: "queued", limit: 100 })).toHaveLength(63);
+});
+
+it("uses only the remaining deadline and retains late matching ACK evidence without dispatching a duplicate", async () => {
+  const { client, worker, submit, join, storage } = setup();
+  const operation_id = submit("interrupt late ack");
+  worker.schedule_startable_operations();
+  await join();
+  const app = worker.service.app_server!;
+  const state = (command_id: string) => client.worker.codex_get_worker_command_status({ command_id });
+  const { commandId: original } = await client.call("codex_interrupt_turn", { operation_id, timeout_seconds: 60 });
+  storage.run("UPDATE codex_worker_commands SET created_at = ? WHERE command_id = ?", [future_iso(-50), original]);
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    const running = worker.process_worker_commands();
+    await vi.waitFor(() => expect(state(original).delivery.sentAt).toBeTruthy(), { timeout: 3000 });
+    await vi.advanceTimersByTimeAsync(10_100);
+    await running;
+    expect(state(original)).toMatchObject({ status: "timed_out", delivery: { reason: "deadline_elapsed" } });
+    expect(state(original).delivery.acknowledgedAt).toBeUndefined();
+    expect(app.status_snapshot().pendingRequests).toBe(0);
+  } finally { vi.useRealTimers(); }
+  const { commandId: duplicate } = await client.call("codex_interrupt_turn", { operation_id });
+  await worker.process_worker_commands();
+  expect(state(duplicate)).toMatchObject({ status: "unknown", delivery: { reason: "already_requested" } });
+  expect(state(duplicate).delivery.dispatchingAt).toBeUndefined();
+  await app.request("release/receipt", {}, 2);
+  expect(state(original)).toMatchObject({ status: "timed_out", delivery: { acknowledgedAt: expect.any(String) } });
+  expect(state(original).delivery.rejectedAt).toBeUndefined();
+  expect(state(duplicate).delivery.acknowledgedAt).toBeUndefined();
+  expect(storage.list_app_server_events().filter(row => row.method === "turn/interrupt")).toHaveLength(1);
+  expect(client.operations.codex_get_operation_status({ operation_id })).toMatchObject({
+    status: "running", slotState: { claimed: true }, reconciliationState: { trustedTerminal: false },
+  });
+});
+
+it.each([["exit", "unknown"], ["rejected", "failed"]])("distinguishes a real interrupt %s from a timeout or confirmation",
+  async (mode, expected) => {
+    const { client, worker, submit, join } = setup();
+    const operation_id = submit("interrupt " + mode);
+    worker.schedule_startable_operations();
+    await join();
+    const { commandId } = await client.call("codex_interrupt_turn", { operation_id });
+    await worker.process_worker_commands();
+    const command = client.worker.codex_get_worker_command_status({ command_id: commandId });
+    expect(command).toMatchObject({ status: expected, commandTimedOut: false, delivery: { sentAt: expect.any(String) } });
+    expect(command.delivery.acknowledgedAt).toBeUndefined();
+    expect(!!command.delivery.rejectedAt).toBe(mode === "rejected");
+  });
+
+it("persists a matching command ACK after a real writer unlocks without replaying the interrupt", async () => {
+  const { client, worker, submit, join, storage } = setup();
+  const operation_id = submit("interrupt late ack");
+  worker.schedule_startable_operations();
+  await join();
+  const app = worker.service.app_server!;
+  const { commandId } = await client.call("codex_interrupt_turn", { operation_id });
+  const state = () => client.worker.codex_get_worker_command_status({ command_id: commandId });
+  const running = worker.process_worker_commands();
+  const writer = new DatabaseSync(storage.path);
+  try {
+    await vi.waitFor(() => expect(state().delivery.sentAt).toBeTruthy(), { timeout: 3000 });
+    writer.exec("BEGIN IMMEDIATE");
+    await app.request("release/receipt", {}, 4);
+    expect(app.has_pending_receipts).toBe(true);
+    expect(state().status).toBe("running");
+    expect(state().delivery.acknowledgedAt).toBeUndefined();
+  } finally {
+    writer.close();
+    await running;
+  }
+  expect(state()).toMatchObject({ status: "completed", result: { terminalConfirmed: false, requestAccepted: true },
+    delivery: { sentAt: expect.any(String), acknowledgedAt: expect.any(String) } });
+  expect(state().delivery.rejectedAt).toBeUndefined();
+  expect(storage.list_app_server_events().filter(row => row.method === "turn/interrupt")).toHaveLength(1);
 });
 
 it("records an unambiguous terminal timeout and ignores a late result", async () => {
@@ -735,6 +1008,104 @@ it("does not restart inventory RPCs after a worker shutdown", async () => {
   expect(next).not.toHaveBeenCalled();
   expect(storage.get_worker_command(commandId)?.status).toBe("cancelled");
   expect(storage.get_latest_status_snapshot("runtime_capabilities")).toBeNull();
+});
+
+it("bounds worker startup recovery before registration and retries safely on restart", () => {
+  const { storage, makeWorker, submit } = setup();
+  const operation = submit("waiting for startup recovery");
+  const writer = new DatabaseSync(storage.path);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    const start = performance.now();
+    let failure: unknown;
+    try { makeWorker(); } catch (error) { failure = error; }
+    expect(performance.now() - start).toBeLessThan(2_000);
+    expect(sqlite_busy_details(failure)).toMatchObject({
+      category: "sqlite_busy", lockWaitMs: expect.any(Number), retryCount: expect.any(Number),
+    });
+    expect(storage.list_workers()).toEqual([]);
+    expect(storage.get_operation(operation)).toMatchObject({ status: "queued", lease_owner: null });
+  } finally {
+    writer.close();
+  }
+  const restarted = makeWorker();
+  expect(restarted.service.startup_recovery.resetOperationIds).toEqual([operation]);
+  expect(storage.get_operation(operation)).toMatchObject({ status: "queued", lease_owner: null, attempt_count: 0 });
+});
+
+it("yields on a busy heartbeat and registers after unlock before scheduling work", async () => {
+  const { worker, storage } = setup();
+  const beat = vi.spyOn(worker, "heartbeat");
+  const schedule = vi.spyOn(worker, "schedule_startable_operations");
+  const writer = new DatabaseSync(storage.path);
+  writer.exec("BEGIN IMMEDIATE");
+  const start = performance.now();
+  const task = worker.run_forever();
+  try {
+    expect(performance.now() - start).toBeLessThan(2_000);
+    expect(beat).toHaveBeenCalledTimes(1);
+    expect(schedule).not.toHaveBeenCalled();
+    expect(storage.get_worker(worker.worker_id)).toBeNull();
+    writer.exec("ROLLBACK");
+    await vi.waitFor(() => expect(storage.get_worker(worker.worker_id)?.status).toBe("running"), { timeout: 3_000 });
+    expect(schedule).toHaveBeenCalled();
+    expect(beat.mock.calls.map(([row]) => row.status)).toEqual(["running", "running"]);
+  } finally {
+    writer.close();
+    worker.stop();
+    await task;
+  }
+  expect(storage.get_worker(worker.worker_id)?.status).toBe("stopped");
+});
+
+it("does not write a second degraded heartbeat after a failed schedule lock", async () => {
+  const { worker, storage, submit } = setup();
+  const operation = submit("waiting for writer");
+  const writer = new DatabaseSync(storage.path);
+  const beat = vi.spyOn(worker, "heartbeat");
+  const schedule = worker.schedule_startable_operations.bind(worker);
+  vi.spyOn(worker, "schedule_startable_operations").mockImplementationOnce(() => {
+    writer.exec("BEGIN IMMEDIATE");
+    schedule();
+  });
+  const task = worker.run_forever();
+  try {
+    expect(writer.isTransaction).toBe(true);
+    expect(beat).toHaveBeenCalledTimes(1);
+    expect(storage.get_operation(operation)).toMatchObject({ status: "queued", lease_owner: null });
+  } finally {
+    writer.close();
+    worker.stop();
+    await task;
+  }
+});
+
+it("retries a blocked periodic heartbeat promptly without stacking timers", async () => {
+  const { worker, storage } = setup();
+  const observer = new CentralWorker(worker.service, { observe: true, interval_seconds: 3600 });
+  const beat = vi.spyOn(observer, "heartbeat");
+  const writer = new DatabaseSync(storage.path);
+  // Advance only the timer between pulses; the SQLite lock and wait are real.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const task = observer.run_forever();
+  try {
+    const original = storage.get_worker(observer.worker_id)!.last_heartbeat_at;
+    writer.exec("BEGIN IMMEDIATE");
+    vi.advanceTimersByTime(5_000);
+    expect(beat).toHaveBeenCalledTimes(2);
+    expect(storage.get_worker(observer.worker_id)?.last_heartbeat_at).toBe(original);
+    writer.exec("ROLLBACK");
+    vi.advanceTimersByTime(1_000);
+    expect(beat).toHaveBeenCalledTimes(3);
+    expect(storage.get_worker(observer.worker_id)?.last_heartbeat_at).not.toBe(original);
+    vi.advanceTimersByTime(4_999);
+    expect(beat).toHaveBeenCalledTimes(3);
+  } finally {
+    writer.close();
+    observer.stop();
+    await task;
+    vi.useRealTimers();
+  }
 });
 
 it("observes passively and stops promptly even while waiting on a long scheduling interval", async () => {

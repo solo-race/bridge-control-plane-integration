@@ -61,12 +61,13 @@ export async function recordLastFailure(
 ): Promise<void> {
   const fields = AgentRunFailureSchema.shape;
   const category = fields.category.safeParse(diagnostics.category).data ?? "unknown";
+  const workerReason = fields.worker_reason.safeParse(diagnostics.worker_reason).data;
   const tool = fields.tool.safeParse(diagnostics.tool).data
     ?? (category === "pending_interaction" ? "codex_list_pending_interactions" : null);
   // A local checkpoint or reconciliation error isn't another failed tool.
   // Startup failures, on the other hand, occur before a tool can be called.
   if (!tool && ![
-    "spawn", "permission_denied", "process_exit", "timeout", "not_connected", "mcp_protocol", "approved_root", "configuration"
+    "spawn", "permission_denied", "process_exit", "timeout", "not_connected", "mcp_protocol", "approved_root", "configuration", "sqlite_busy"
   ].includes(category)) return;
   const occurred_at = consumer.now().toISOString();
   await consumer.refreshOwnedLease(target);
@@ -83,6 +84,11 @@ export async function recordLastFailure(
       provider,
       last_failure: {
         tool, category, occurred_at, retry_count,
+        ...(workerReason ? { worker_reason: workerReason } : {}),
+        ...(category === "sqlite_busy" ? {
+          lock_wait_ms: fields.lock_wait_ms.safeParse(diagnostics.lock_wait_ms).data,
+          db_retry_count: fields.db_retry_count.safeParse(diagnostics.db_retry_count).data
+        } : {}),
         upstream_code: fields.upstream_code.safeParse(diagnostics.upstream_code).data ?? null
       }
     });

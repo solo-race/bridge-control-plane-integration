@@ -29,15 +29,19 @@ function setup() {
   config.pi_binary_path = fixture_executable(root, "pi_rpc");
   writeFileSync(config.projects_registry_path, JSON.stringify([{ project_id: "own", root_path: project }]));
   const file = join(root, "worker.json");
+  const log = join(root, "worker.log");
   writeFileSync(file, JSON.stringify(config));
   const connect = () => {
     const client = new ToolService(config);
     onTestFinished(() => client.close());
     return client;
   };
-  const start = async (env: NodeJS.ProcessEnv = {}) => {
+  const start = async (journal = false) => {
     const worker = spawn(process.execPath, [join(build, "worker.js"), "--interval-seconds", "0.25"], {
-      cwd: root, env: { PATH: process.env.PATH, HOME: root, CODEX_CONTROL_PLANE_MCP_CONFIG: file, ...env },
+      cwd: root, env: {
+        PATH: process.env.PATH, HOME: root, CODEX_CONTROL_PLANE_MCP_CONFIG: file,
+        CODEX_CONTROL_PLANE_MCP_LOG: log, JOURNAL_STREAM: journal ? "8:123" : undefined,
+      },
       stdio: ["ignore", "ignore", "pipe"],
     });
     let errors = "";
@@ -63,7 +67,7 @@ function setup() {
       },
     };
   };
-  return { storage, root, project, start, connect };
+  return { storage, root, project, log, start, connect };
 }
 
 const runId = "2026-12-29T153000Z-one-run";
@@ -73,12 +77,11 @@ it.skipIf(process.platform === "win32").each([
   { journal: true, id: `gpt-repo:private:repo:${runId}/other`, claimed: false },
   { journal: true, id: `private:${runId}`, claimed: false },
 ])("logs the operation and only a validated run ID on claim (journal=$journal, id=$id)", async ({ journal, id, claimed }) => {
-  const { root, start, connect, storage } = setup();
+  const { root, log, start, connect, storage } = setup();
   const { operationId } = connect().operations.codex_submit_task({
     operation_type: "start_chat", project_id: "own", message: "private prompt", client_request_id: id,
   });
-  const log = join(root, "worker.log");
-  const worker = await start({ CODEX_CONTROL_PLANE_MCP_LOG: log, JOURNAL_STREAM: journal ? "8:123" : undefined });
+  const worker = await start(journal);
   await vi.waitFor(() => expect(storage.get_operation(operationId)?.turn_id).toBeTruthy(), { timeout: 5000 });
   const stderr = await worker.stop();
   const file = readFileSync(log, "utf8");
@@ -99,7 +102,7 @@ it.skipIf(process.platform === "win32").each([
 
 it.skipIf(process.platform !== "linux")("keeps rejected worker arguments out of the journal", () => {
   const { status, stderr } = spawnSync(process.execPath, [join(build, "worker.js"), "--private-argument"], {
-    env: { JOURNAL_STREAM: "8:123" }, encoding: "utf8",
+    env: { JOURNAL_STREAM: "8:123", CODEX_CONTROL_PLANE_MCP_LOG: join(build, "invalid-args.log") }, encoding: "utf8",
   });
   expect(status).toBe(2);
   expect(JSON.parse(stderr.split("\n").find(line => line.startsWith("{"))!)).toEqual(expect.objectContaining({
@@ -109,12 +112,11 @@ it.skipIf(process.platform !== "linux")("keeps rejected worker arguments out of 
 });
 
 it.skipIf(process.platform === "win32")("keeps a failed RPC distinct from a normal worker shutdown", async () => {
-  const { root, start, connect, storage } = setup();
+  const { log, start, connect, storage } = setup();
   const { operationId } = connect().operations.codex_submit_task({
     operation_type: "start_chat", project_id: "own", message: "reject start", client_request_id: "reject",
   });
-  const log = join(root, "worker.log");
-  const worker = await start({ CODEX_CONTROL_PLANE_MCP_LOG: log, JOURNAL_STREAM: "8:123" });
+  const worker = await start(true);
   await vi.waitFor(() => expect(storage.get_operation(operationId)?.status).toBe("failed"), { timeout: 5000 });
   const stderr = await worker.stop();
   for (const text of [readFileSync(log, "utf8"), ...(process.platform === "linux" ? [stderr] : [])]) {

@@ -73,6 +73,26 @@ describe("CodexControlPlaneAdapter", () => {
     } satisfies Partial<RepoReaderError>);
   });
 
+  it.each(["worker-legacy", "worker-contradiction"])("fails closed on %s admission reports", async scenario => {
+    const { adapter } = await createAdapter(scenario);
+    await adapter.connect();
+    await expect(adapter.workerAdmission(2_000)).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_RESPONSE_INVALID",
+      diagnostics: { category: "schema", tool: "codex_get_worker_status" }
+    });
+  });
+
+  it("caps the admission RPC by the remaining wait, not the normal call timeout", async () => {
+    const { adapter } = await createAdapter("worker-timeout");
+    await adapter.connect();
+    const started = performance.now();
+    await expect(adapter.workerAdmission(100)).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_CALL_FAILED",
+      diagnostics: { category: "timeout", tool: "codex_get_worker_status" }
+    });
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
   it("preflights only the configured approved repository root", async () => {
     const { adapter, root } = await createAdapter("valid");
     await adapter.connect();
@@ -159,6 +179,7 @@ describe("CodexControlPlaneAdapter", () => {
     const [firstCall, retryCall] = (await readFile(callLogPath, "utf8")).trim().split("\n").map(line => JSON.parse(line));
     expect(firstCall).toMatchObject({ name: "codex_submit_task" });
     expect(firstCall.args).not.toHaveProperty("timeout_seconds");
+    expect(firstCall.args).not.toHaveProperty("worker_admission");
     // Keep the worker's project-wide write lock on both submit and retry.
     expect(firstCall.args).not.toHaveProperty("resource_keys");
     expect(retryCall.args).toEqual(firstCall.args);
@@ -232,6 +253,59 @@ describe("CodexControlPlaneAdapter", () => {
     await expect(adapter.getStatus("invalid")).rejects.toMatchObject({
       code: "RUNNER_CONTROL_PLANE_INVALID_REQUEST"
     } satisfies Partial<RepoReaderError>);
+  });
+
+  it("distinguishes database contention during initialization from an SDK timeout", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { adapter } = await createAdapter("startup-sqlite-busy");
+    await expect(adapter.connect()).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_STARTUP_FAILED", retryable: true,
+      diagnostics: { category: "sqlite_busy", upstream_code: "CODEX_STATE_BUSY", lock_wait_ms: 315, db_retry_count: 2 }
+    });
+    expect(JSON.stringify(log.mock.calls)).not.toContain("Untrusted");
+    expect(log.mock.calls.map(([line]) => JSON.parse(line).event)).not.toContain("plane_process_exit");
+  });
+
+  it("retains evidence of a child exiting during initialization", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { adapter } = await createAdapter("startup-exit");
+    await expect(adapter.connect()).rejects.toMatchObject({
+      code: "RUNNER_CONTROL_PLANE_STARTUP_FAILED", diagnostics: { category: "process_exit" }
+    });
+    expect(log.mock.calls.map(([line]) => JSON.parse(line))).toContainEqual(
+      expect.objectContaining({ event: "plane_process_exit", phase: "connecting" })
+    );
+  });
+
+  it("reports invalid stdio frames without attributing late or ambiguous frames to other calls", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { adapter } = await createAdapter("bad-worker-frames");
+    await adapter.connect();
+    for (const category of ["mcp_protocol", "mcp_protocol", "timeout"]) {
+      await expect(adapter.workerAdmission(250)).rejects.toMatchObject({
+        code: "RUNNER_CONTROL_PLANE_CALL_FAILED", diagnostics: { category }
+      });
+    }
+    await Promise.all([
+      expect(adapter.workerAdmission(250)).rejects.toMatchObject({ diagnostics: { category: "timeout" } }),
+      expect(adapter.health()).resolves.toMatchObject({ overallStatus: "healthy" })
+    ]);
+    expect(JSON.stringify(log.mock.calls)).not.toContain("Untrusted");
+  });
+
+  it("reports protocol failures without logging SDK error messages or late responses", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { adapter } = await createAdapter("late-protocol-error");
+    await adapter.connect();
+    for (let call = 0; call < 2; call++) {
+      await expect(adapter.health()).rejects.toMatchObject({
+        code: "RUNNER_CONTROL_PLANE_CALL_FAILED", diagnostics: { category: "mcp_protocol" }
+      });
+    }
+    const logs = log.mock.calls.map(([line]) => JSON.parse(line));
+    expect(logs.filter(row => row.event === "plane_protocol_error")).toHaveLength(1);
+    expect(logs.at(-1)).toMatchObject({ event: "plane_rpc_failed", category: "mcp_protocol" });
+    expect(JSON.stringify(logs)).not.toContain("Untrusted");
   });
 
   it("classifies other upstream MCP tool failures without exposing their message", async () => {
