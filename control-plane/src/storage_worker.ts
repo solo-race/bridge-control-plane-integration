@@ -116,7 +116,7 @@ export function withWorkers<T extends StorageConstructor>(Base: T) {
 
     list_operation_scheduling({ limit = 100 }: Limit = {}): Payload[] {
       return this.all(`
-        SELECT sched.*, ops.status AS operation_status, ops.thread_id, ops.turn_id,
+        SELECT sched.*, ops.status AS operation_status, ops.phase, ops.thread_id, ops.turn_id,
                ops.project_id, ops.cwd, ops.operation_type, ops.request_json,
                ops.submitter_config_fingerprint, ops.updated_at AS operation_updated_at
         FROM codex_operation_scheduling AS sched
@@ -186,7 +186,7 @@ export function withWorkers<T extends StorageConstructor>(Base: T) {
           lock_key, operation_id, thread_id, project_id, lock_mode, worker_id, expires_at, created_at
         ) SELECT ?, ?, ?, ?, 'exclusive', ?, ?, ?
           WHERE NOT EXISTS (SELECT 1 FROM codex_operations WHERE operation_id = ?
-            AND status IN (${[...OPERATION_TERMINAL_STATUSES].map(() => "?")}))`, [
+            AND (phase = 'receipt_pending' OR status IN (${[...OPERATION_TERMINAL_STATUSES].map(() => "?")})))`, [
         key, operation_id, lock.thread_id, lock.project_id,
         lock.worker_id || "unknown", lock.expires_at, lock.created_at, operation_id, ...OPERATION_TERMINAL_STATUSES,
       ]).changes > 0;

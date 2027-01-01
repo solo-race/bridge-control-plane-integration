@@ -89,6 +89,30 @@ export class OperationService extends OperationStatus {
     this.ctx.storage.recover_expired_pi_operations({ now });
   }
 
+  restore_pi_outcomes(): void {
+    const { storage } = this.ctx;
+    for (const { operation_id, payload_json } of storage.all(`
+      SELECT op.operation_id, s.payload_json FROM codex_status_snapshots s
+      JOIN codex_operations op ON op.operation_id = s.payload_json ->> 'operation_id'
+      WHERE s.snapshot_type = 'pi_receipt' AND op.phase = 'receipt_pending'`)) {
+      const { thread_id, attempt_count, status, fields } = JSON.parse(payload_json);
+      this.pending_pi_outcomes.set(operation_id, () => storage.transaction(() => {
+        const row = storage.get_operation(operation_id);
+        if (row?.phase === "receipt_pending" && !row.lease_owner && row.thread_id === thread_id
+          && row.attempt_count === attempt_count) this.publish_pi_outcome(row, status, fields);
+      }));
+    }
+  }
+
+  private publish_pi_outcome(row: Payload, status: string, fields: Payload): void {
+    const { storage } = this.ctx;
+    if (!this.transition(row.operation_id, status, fields, row.lease_owner)) return;
+    storage.release_terminal_claim(row.operation_id, status, fields.completed_at);
+    if (row.phase === "receipt_pending") {
+      storage.run("DELETE FROM codex_status_snapshots WHERE snapshot_key = ?", ["pi_receipt:" + row.operation_id]);
+    }
+  }
+
   flush_pi_outcomes(operation_id?: string): void {
     for (const id of operation_id ? [operation_id] : this.pending_pi_outcomes.keys()) {
       const save = this.pending_pi_outcomes.get(id);
@@ -413,31 +437,29 @@ export class OperationService extends OperationStatus {
       const completed_at = now_iso();
       const result_json = JSON.stringify(status === "interrupted" && state.interrupt
         ? { ...state, interrupt: { ...state.interrupt, confirmedAt: completed_at } } : state);
-      const settle = (row: Payload) => {
-        this.transition(operation_id, status, {
-          turn_id: state.promptAcceptedAt ? turn_id : row.turn_id,
-          lease_owner: null, lease_expires_at: null, last_heartbeat_at: null,
-        }, row.lease_owner);
-        storage.release_terminal_claim(operation_id, status, completed_at);
-      };
-      const record = (row: Payload) => storage.update_operation(operation_id, {
+      const release = { lease_owner: null, lease_expires_at: null, last_heartbeat_at: null };
+      const fields = (row: Payload) => ({
+        ...release, turn_id: state.promptAcceptedAt ? turn_id : row.turn_id,
         last_error: error ? redact_text(error, { max_chars: 500 }) : null, result_json,
         execution_json: observedExit ? execution_json(row, observedExit, completed_at) : state.settledAt
           ? execution_json(row, { kind: "progress", method: "agent_settled" }, state.settledAt) : row.execution_json,
         completed_at, ...report,
       });
-      receipt(row => {
-        settle(row);
-        record(row);
-      }, () => {
-        // A failed receipt can roll back the entire transaction, even a
-        // savepoint. Commit the proven outcome before retrying its details.
-        update(settle);
-        storage.transaction(() => {
-          const current = storage.get_operation(operation_id);
-          if (current?.status === status && current.attempt_count === operation.attempt_count + 1
-            && current.thread_id === thread_id && !current.lease_owner && !current.completed_at) record(current);
+      const settle = (row: Payload) => this.publish_pi_outcome(row, status, fields(row));
+      receipt(settle, () => {
+        // A receipt constraint may roll back the entire transaction. Free
+        // the stopped executor, but keep consumers polling until status and
+        // the matching evidence can commit together.
+        update(row => {
+          if (row.phase === "receipt_pending") return;
+          storage.upsert_status_snapshot({
+            snapshot_key: "pi_receipt:" + operation_id, snapshot_type: "pi_receipt", created_at: completed_at,
+            payload: { operation_id, thread_id, attempt_count: row.attempt_count, status, fields: fields(row) },
+          });
+          this.transition(operation_id, "running", { ...release, phase: "receipt_pending" }, row.lease_owner);
+          storage.release_terminal_claim(operation_id, "running", completed_at);
         });
+        update(settle);
       });
     };
     try {

@@ -565,29 +565,51 @@ it.each([
   ["setup", "failed", "ABORT"], ["answer", "completed", "ABORT"],
   ["exit before ack", "unknown_after_app_server_exit", "ABORT"], ["answer", "completed", "ROLLBACK"],
 ])("reconciles a rejected Pi final write after %s (%s, %s) without replay", async (message, expected, action) => {
-  const { worker, storage, submit, commands, root, touch, status } = pi();
+  const { worker, storage, submit, commands, root, touch, status, connection } = pi();
   if (message === "setup") touch("startup-approval");
-  const id = submit(message).operationId;
+  const { operationId: id, threadId } = submit(message);
   storage.connection.exec(`CREATE TRIGGER reject_final BEFORE UPDATE ON codex_operations
     WHEN NEW.completed_at IS NOT NULL BEGIN SELECT RAISE(${action}, 'reject final'); END`);
   worker.schedule_startable_operations();
   try {
     await expect(worker.service.operation_tasks.get(id)!.promise).rejects.toMatchObject({ errcode: 1811 });
-    // A row-specific constraint must not stop every scheduler pass.
+    // Poll through a separate client while the constraint still rejects
+    // settlement. Runner seals even an untrusted terminal as unknown.
+    const pending = {
+      status: "running", pollRecommended: true, reconciliationState: { trustedTerminal: false },
+      slotState: { claimed: false }, resourceLockState: { locks: [] },
+    };
+    expect(status(id)).toMatchObject(pending);
+    expect(worker.service.worker.codex_get_queue_status({}).queueSummary.activeTurnSlots).toBe(0);
+    // A status read begun before the receipt failure must not recreate the lock.
+    expect(storage.ensure_thread_active_lock_for_operation(id, {
+      thread_id: threadId, project_id: "own", worker_id: worker.worker_id, created_at: future_iso(-1), expires_at: future_iso(60),
+    })).toBe(false);
+    // Neither a recovery sweep nor a status read may reclaim the slot.
+    storage.recover_startup_operations({ now: future_iso(3600) });
     worker.schedule_startable_operations();
-    expect(storage.get_operation(id)).toMatchObject({ status: expected, lease_owner: null });
-    expect(storage.get_operation_scheduling(id)).toMatchObject({ queue_status: expected, slot_claim_json: null });
+    expect(status(id)).toMatchObject(pending);
+    expect(storage.get_operation(id)).toMatchObject({
+      status: "running", phase: "receipt_pending", lease_owner: null, completed_at: null,
+    });
+    expect(storage.get_operation_scheduling(id)).toMatchObject({ queue_status: "running", slot_claim_json: null });
     expect(storage.list_resource_locks({ operation_id: id })).toEqual([]);
     expect(worker.active_operations().some(row => row.operation_id === id)).toBe(false);
+    if (action === "ROLLBACK") await worker.service.close();
   } finally {
     storage.connection.exec("DROP TRIGGER reject_final");
   }
-  worker.schedule_startable_operations();
+  const owner = action === "ROLLBACK" ? new CentralWorker(connection("worker")) : worker;
+  owner.schedule_startable_operations();
+  expect(storage.get_latest_status_snapshot("pi_receipt")).toBeNull();
   expect(storage.get_operation(id)).toMatchObject({
     status: expected, attempt_count: 1, lease_owner: null, completed_at: expect.any(String),
   });
   expect(storage.get_operation_scheduling(id)).toMatchObject({ queue_status: expected, slot_claim_json: null });
   expect(storage.list_resource_locks({ operation_id: id })).toEqual([]);
+  expect(status(id)).toMatchObject({
+    status: expected, pollRecommended: false, reconciliationState: { trustedTerminal: message === "answer" },
+  });
   if (message === "answer") expect(status(id).finalReport.text).toMatch(/:answer$/);
   const sent = existsSync(join(root, "commands")) ? commands().filter(command => command.type === "prompt") : [];
   expect(sent).toHaveLength(message === "setup" ? 0 : 1);

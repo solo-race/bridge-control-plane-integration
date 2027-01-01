@@ -76,6 +76,7 @@ export class ToolService {
     try {
       if (this.can_execute_operations()) {
         recover_app_server_exits(this.storage);
+        this.operations.restore_pi_outcomes();
         this.startup_recovery = this.storage.recover_startup_operations({ now: now_iso() });
       } else {
         this.startup_recovery = { skipped: true, executionMode: config.execution_mode, reason: "This MCP process is not allowed to execute durable operations." };

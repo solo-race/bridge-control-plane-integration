@@ -174,7 +174,7 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
         ORDER BY updated_at ASC LIMIT ?`, [...startable, now, now, ...params, limit]);
     }
 
-    // Run in the transaction that established the terminal status.
+    // Release a stopped executor, even when its final receipt is still pending.
     release_terminal_claim(operation_id: string, status: string, now: string, worker_id: string | null = null): void {
       this.run("DELETE FROM codex_resource_locks WHERE operation_id = ?", [operation_id]);
       this.run(`UPDATE codex_operation_scheduling SET queue_status = ?, queued_reason = NULL,
@@ -186,7 +186,8 @@ export function withOperations<T extends StorageConstructor>(Base: T) {
       // A lease is not a process handle. Even an unacknowledged prompt may
       // have run. Keep its slot until that attempt produces actual evidence.
       const eligible = `status IN ('queued', 'starting_turn', 'running')
-        AND phase != 'recovery_pending' AND attempt_count > 0 AND ${available} AND request_json ->> 'runner' = 'pi_rpc'`;
+        AND phase NOT IN ('recovery_pending', 'receipt_pending') AND attempt_count > 0
+        AND ${available} AND request_json ->> 'runner' = 'pi_rpc'`;
       if (!this.get(`SELECT 1 FROM codex_operations WHERE ${eligible} LIMIT 1`, [now])) return;
       this.transaction(() => {
         for (const row of this.all(`SELECT * FROM codex_operations WHERE ${eligible}`, [now])) this.recover_unleased(row, now);
