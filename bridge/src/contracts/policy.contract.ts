@@ -26,6 +26,7 @@ export const PolicyExplainResultSchema = z.object({
   validation: PolicyDecisionSchema.describe("Validation policy decision for this repository."),
   operations: z.object({
     enabled: z.boolean().describe("Whether local repository operations are enabled."),
+    git_branch_enabled: z.boolean().describe("Can create a new local branch at HEAD in this checkout. Never permits creating worktrees."),
     git_stage_enabled: z.boolean().describe("Whether local git stage and unstage operations are enabled."),
     git_commit_enabled: z.boolean().describe("Whether local git commit operations are enabled."),
     git_remote_available: z.boolean().describe("Ship mode permits explicit fetch, pull and push. Git/gh handles remote authorization."),

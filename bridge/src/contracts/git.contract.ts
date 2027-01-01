@@ -22,6 +22,17 @@ export const GitBranchesResultSchema = z.object({
 });
 export type GitBranchesResult = z.infer<typeof GitBranchesResultSchema>;
 
+export const GitCreateBranchInputSchema = RepoInputSchema.extend({
+  branch: GitBranchSchema.describe("New local branch to create and switch to in the registered checkout."),
+  expected_head_sha: GitShaSchema.describe("Current commit from repo_git_status. No other starting point is accepted.")
+}).strict();
+export type GitCreateBranchInput = z.infer<typeof GitCreateBranchInputSchema>;
+export const GitCreateBranchResultSchema = z.object({
+  ok: z.literal(true),
+  branch: GitBranchSchema,
+  head_sha: GitShaSchema
+});
+
 export const GitAheadBehindInputSchema = RepoInputSchema.extend({
   source_ref: GitSourceRefSchema.optional(),
   remote: RemoteSchema.optional().describe("Cached remote name. Defaults to origin."),

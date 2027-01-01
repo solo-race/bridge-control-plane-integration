@@ -21,7 +21,11 @@ import { DownloadFileInputSchema, DownloadFileResultSchema, UploadFileInputSchem
 import { FetchFileInputSchema, FileContentSchema, ReadManyInputSchema, ReadManyResultSchema } from "../contracts/file.contract.js";
 import { FailureDiagnoseInputSchema, FailureDiagnoseResultSchema } from "../contracts/failure-diagnose.contract.js";
 import { GitCommitInputSchema, GitCommitResultSchema, GitRecoverInputSchema, GitRecoverResultSchema, GitRestorePathsInputSchema, GitRestorePathsResultSchema, GitStageCommitInputSchema, GitStageCommitResultSchema, GitStageInputSchema, GitStageResultSchema, GitUnstageInputSchema, GitUnstageResultSchema } from "../contracts/git-operations.contract.js";
-import { GitAheadBehindInputSchema, GitAheadBehindResultSchema, GitBranchesInputSchema, GitBranchesResultSchema, GitDiffInputSchema, GitDiffResultSchema, GitStatusInputSchema, GitStatusResultSchema } from "../contracts/git.contract.js";
+import {
+  GitAheadBehindInputSchema, GitAheadBehindResultSchema, GitBranchesInputSchema, GitBranchesResultSchema,
+  GitCreateBranchInputSchema, GitCreateBranchResultSchema, GitDiffInputSchema, GitDiffResultSchema,
+  GitStatusInputSchema, GitStatusResultSchema
+} from "../contracts/git.contract.js";
 import {
   GitFetchInputSchema, GitFetchResultSchema, GitPullInputSchema, GitPullResultSchema, GitPushInputSchema, GitPushResultSchema,
   GitOperationInputSchema, GitOperationResultSchema, GitStartInputSchema
@@ -130,6 +134,10 @@ export const toolContracts = {
   repo_git_branches: {
     input: GitBranchesInputSchema,
     output: GitBranchesResultSchema
+  },
+  repo_git_create_branch: {
+    input: GitCreateBranchInputSchema,
+    output: GitCreateBranchResultSchema
   },
   repo_git_ahead_behind: {
     input: GitAheadBehindInputSchema,

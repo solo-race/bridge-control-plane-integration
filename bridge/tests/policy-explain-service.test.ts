@@ -16,6 +16,7 @@ describe("PolicyExplainService", () => {
       },
       operations: {
         enabled: true,
+        git_branch_enabled: false,
         git_stage_enabled: true,
         git_commit_enabled: true,
         validation_enabled: true,
@@ -55,6 +56,7 @@ describe("PolicyExplainService", () => {
       },
       operations: {
         enabled: false,
+        git_branch_enabled: false,
         git_stage_enabled: false,
         git_commit_enabled: false,
         validation_enabled: false,
@@ -94,6 +96,7 @@ describe("PolicyExplainService", () => {
       },
       operations: {
         enabled: false,
+        git_branch_enabled: false,
         git_stage_enabled: false,
         git_commit_enabled: false,
         validation_enabled: false,
@@ -138,6 +141,7 @@ describe("PolicyExplainService", () => {
       },
       operations: {
         enabled: true,
+        git_branch_enabled: false,
         git_stage_enabled: true,
         git_commit_enabled: true,
         validation_enabled: true,
@@ -171,6 +175,7 @@ describe("PolicyExplainService", () => {
       },
       operations: {
         enabled: true,
+        git_branch_enabled: false,
         git_stage_enabled: true,
         git_commit_enabled: true,
         validation_enabled: false,
@@ -185,6 +190,7 @@ describe("PolicyExplainService", () => {
 
     expect(result.requested_operation).toBe("validation");
     expect(result.operations.git_remote_available).toBe(true);
+    expect(result.operations.git_branch_enabled).toBe(false);
     expect(result.summary).toContain("validation policy for this repository");
     expect(result.validation).toMatchObject({
       allowed: false,

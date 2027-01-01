@@ -340,6 +340,7 @@ describe("connect-gpt config CLI", () => {
     expect(repo?.writes?.enabled).toBe(true);
     expect(repo?.operations).toMatchObject({
       enabled: true,
+      git_branch_enabled: true,
       git_stage_enabled: true,
       git_commit_enabled: true,
       cleanup_enabled: true,

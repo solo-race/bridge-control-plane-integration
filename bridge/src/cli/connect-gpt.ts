@@ -502,6 +502,7 @@ function createModeConfig(mode: PermissionMode) {
     ? {
         ...DEFAULT_OPERATIONS_POLICY,
         enabled: true,
+        git_branch_enabled: true,
         git_stage_enabled: true,
         git_commit_enabled: true,
         cleanup_enabled: true,

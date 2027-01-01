@@ -7,7 +7,7 @@ import { writeQueuedV3Run } from "./fixtures/delegation-v3-run-fixture.js";
 import { RootRegistry } from "../src/services/root-registry.js";
 import { toolContracts } from "../src/tools/contracts.js";
 import {
-  fetchFileHandler, gitBranchesHandler, gitDiffHandler, gitStatusHandler, treeHandler, writeFileHandler, writeStageCommitHandler
+  fetchFileHandler, gitBranchesHandler, gitCreateBranchHandler, gitDiffHandler, gitStatusHandler, treeHandler, writeFileHandler, writeStageCommitHandler
 } from "../src/tools/handlers/developer.js";
 import { commitFile, createGitRemoteFixture, git } from "./fixtures/git-remote-fixture.js";
 import { createTempDirectory } from "./fixtures/repo-fixture.js";
@@ -32,6 +32,41 @@ async function fixture() {
 }
 
 describe("registered Git worktrees", { timeout: 15_000 }, () => {
+  test("creates only a new local branch at the reviewed tip in the same registered directory", async () => {
+    const { root, rootGrant, base, registry, outside } = await fixture();
+    const request = { repo_id: "main", branch: "feature/文档", expected_head_sha: base };
+    const context = { registry: await RootRegistry.fromConfig({ repos: [
+      { ...rootGrant, operations: { enabled: true, git_branch_enabled: true } }
+    ] }) };
+    const worktrees = () => git(root, "worktree", "list", "--porcelain", "-z").then(text =>
+      text.split("\0").filter(field => field.startsWith("worktree ")));
+    const before = await worktrees();
+    const branch = () => git(root, "symbolic-ref", "--short", "HEAD");
+    for (const repo_id of ["main", "docs"]) {
+      // Neither a read-only registration nor stage+commit implies branch permission.
+      expect((await gitCreateBranchHandler({ ...request, repo_id }, { registry })).structuredContent)
+        .toMatchObject({ error: { code: "OPERATIONS_DISABLED" } });
+    }
+    for (const extra of [{ path: outside }, { worktree: true }, { force: true }, { branch: "-C" },
+      { branch: "../elsewhere" }, { branch: "refs/heads/new" }, { source_ref: "main" }]) {
+      expect((await gitCreateBranchHandler({ ...request, ...extra }, context)).structuredContent)
+        .toMatchObject({ error: { code: "VALIDATION_ERROR" } });
+    }
+    expect((await gitCreateBranchHandler({ ...request, expected_head_sha: "a".repeat(40) }, context)).structuredContent)
+      .toMatchObject({ error: { code: "GIT_HEAD_MISMATCH" } });
+    expect(await branch()).toBe("main");
+    await writeFile(join(root, "tracked.txt"), "uncommitted\n");
+    const created = await gitCreateBranchHandler(request, context);
+    expect(created.structuredContent).toEqual({ ok: true, branch: request.branch, head_sha: base });
+    expect(await branch()).toBe(request.branch);
+    expect(await readFile(join(root, "tracked.txt"), "utf8")).toBe("uncommitted\n");
+    expect(await git(root, "rev-parse", "main")).toBe(base);
+    expect(await git(root, "for-each-ref", "--format=%(upstream)", "refs/heads/" + request.branch)).toBe("");
+    expect((await gitCreateBranchHandler({ ...request, branch: "main" }, context)).isError).toBe(true);
+    expect(await branch()).toBe(request.branch);
+    expect(await worktrees()).toEqual(before);
+  });
+
   test("exposes checkout identities, not paths, and uses the selected checkout's own diff and commit policy", async () => {
     const { root, base, linked, outside, registry } = await fixture();
     const context = { registry };

@@ -28,6 +28,7 @@ export const CANONICAL_TOOL_ORDER = [
   "repo_semantic_review",
   "repo_git_status",
   "repo_git_branches",
+  "repo_git_create_branch",
   "repo_git_ahead_behind",
   "repo_git_fetch",
   "repo_git_pull",

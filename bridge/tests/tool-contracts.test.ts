@@ -85,6 +85,7 @@ describe("tool registry contracts", () => {
       "repo_semantic_review",
       "repo_git_status",
       "repo_git_branches",
+      "repo_git_create_branch",
       "repo_git_ahead_behind",
       "repo_git_fetch",
       "repo_git_pull",
@@ -182,6 +183,7 @@ describe("tool registry contracts", () => {
     expect(MUTATING_TOOL_NAMES).toEqual([
       "repo_upload_file",
       "repo_code_index",
+      "repo_git_create_branch",
       "repo_git_fetch",
       "repo_git_pull",
       "repo_git_push",
@@ -336,7 +338,7 @@ describe("tool registry contracts", () => {
 
   test("internal registry composes exact packages without changing the canonical surface", () => {
     expect(toolRegistry.map((tool) => tool.name)).toEqual(CANONICAL_TOOL_ORDER);
-    expect(new Set(CANONICAL_TOOL_ORDER).size).toBe(58);
+    expect(new Set(CANONICAL_TOOL_ORDER).size).toBe(59);
     expect(new Set(toolRegistry.map((tool) => tool.handler)).size).toBe(toolRegistry.length);
     expect([...CANONICAL_TOOL_ORDER].sort()).toEqual(Object.keys(toolContracts).sort());
 
@@ -357,6 +359,7 @@ describe("tool registry contracts", () => {
       "repo_symbol_context",
       "repo_git_status",
       "repo_git_branches",
+      "repo_git_create_branch",
       "repo_git_fetch",
       "repo_git_pull",
       "repo_git_push",
@@ -846,6 +849,7 @@ describe("tool registry contracts", () => {
       limits: {}
     }).repos[0]?.operations).toEqual({
       enabled: false,
+      git_branch_enabled: false,
       git_stage_enabled: false,
       git_commit_enabled: false,
       max_paths_per_operation: 50,
@@ -1646,6 +1650,27 @@ describe("tool registry contracts", () => {
             "worktrees",
           ],
           "title": "List branches and authorized worktrees",
+        },
+        {
+          "annotations": {
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": false,
+            "readOnlyHint": false,
+          },
+          "description": "Use this when asked to create and switch to a new branch at HEAD. Never creates a worktree.",
+          "inputKeys": [
+            "branch",
+            "expected_head_sha",
+            "repo_id",
+          ],
+          "name": "repo_git_create_branch",
+          "outputKeys": [
+            "branch",
+            "head_sha",
+            "ok",
+          ],
+          "title": "Create local branch at HEAD",
         },
         {
           "annotations": {

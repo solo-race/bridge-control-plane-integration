@@ -3,6 +3,7 @@ import { RepoReaderError } from "../runtime/errors.js";
 
 export type OperationsPolicyConfig = {
   enabled?: boolean;
+  git_branch_enabled?: boolean;
   git_stage_enabled?: boolean;
   git_commit_enabled?: boolean;
   validation_enabled?: boolean;
@@ -15,6 +16,7 @@ export type OperationsPolicyConfig = {
 
 type EffectiveOperationsPolicy = {
   enabled: boolean;
+  git_branch_enabled: boolean;
   git_stage_enabled: boolean;
   git_commit_enabled: boolean;
   validation_enabled: boolean;
@@ -31,6 +33,7 @@ export class OperationsPolicy {
   constructor(config: OperationsPolicyConfig = {}) {
     this.config = {
       enabled: config.enabled ?? DEFAULT_OPERATIONS_POLICY.enabled,
+      git_branch_enabled: config.git_branch_enabled ?? DEFAULT_OPERATIONS_POLICY.git_branch_enabled,
       git_stage_enabled: config.git_stage_enabled ?? DEFAULT_OPERATIONS_POLICY.git_stage_enabled,
       git_commit_enabled: config.git_commit_enabled ?? DEFAULT_OPERATIONS_POLICY.git_commit_enabled,
       validation_enabled: config.validation_enabled ?? DEFAULT_OPERATIONS_POLICY.validation_enabled,

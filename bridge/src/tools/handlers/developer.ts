@@ -4,7 +4,7 @@ import { reviewDocument } from "../../services/document-review/index.js";
 import { FileReader } from "../../services/file-reader.js";
 import { FileTransferService } from "../../services/file-transfer-service.js";
 import { FileWriter } from "../../services/file-writer.js";
-import { gitBranches } from "../../services/git-branches.js";
+import { createGitBranch, gitBranches } from "../../services/git-branches.js";
 import { readGitOperation, startGitOperation } from "../../services/git-operation.js";
 import { GitOperationsService } from "../../services/git-operations-service.js";
 import { GitRemoteService } from "../../services/git-remote-service.js";
@@ -32,7 +32,7 @@ import type { ContextMapInput } from "../../contracts/context-map.contract.js";
 import type { DocumentReviewInput } from "../../contracts/document-review.contract.js";
 import type { FetchFileInput, ReadManyInput } from "../../contracts/file.contract.js";
 import type { DownloadFileInput, UploadFileInput } from "../../contracts/file-transfer.contract.js";
-import type { GitDiffInput } from "../../contracts/git.contract.js";
+import type { GitCreateBranchInput, GitDiffInput } from "../../contracts/git.contract.js";
 import type { GitRecoverInput, GitStageCommitInput } from "../../contracts/git-operations.contract.js";
 import type { GitFetchInput, GitOperationInput, GitPullInput, GitPushInput, GitStartInput } from "../../contracts/git-remote.contract.js";
 import type { GitReviewInput } from "../../contracts/git-review.contract.js";
@@ -169,6 +169,12 @@ export const gitBranchesHandler: ToolHandler = async (input, context) => safeToo
   const counts = { branches: result.branches.length, worktrees: result.worktrees.length };
   audit({ tool: "repo_git_branches", repo_id: args.repo_id, counts, truncated: result.truncated });
   return createSuccessEnvelope(result, `Listed ${counts.branches} branches and ${counts.worktrees} registered worktrees.`);
+});
+
+export const gitCreateBranchHandler: ToolHandler = async (input, context) => safeTool<GitCreateBranchInput>("repo_git_create_branch", input, async (args) => {
+  const result = await createGitBranch(context.registry, args);
+  audit({ tool: "repo_git_create_branch", repo_id: args.repo_id });
+  return createSuccessEnvelope(result, `Created and switched to local branch ${result.branch} at ${result.head_sha}.`);
 });
 
 export const gitFetchHandler: ToolHandler = async (input, context, signal) => safeTool<GitFetchInput>("repo_git_fetch", input, async (args) => {

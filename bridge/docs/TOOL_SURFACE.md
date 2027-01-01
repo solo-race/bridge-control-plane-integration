@@ -1,6 +1,6 @@
 # Tools And Workflows
 
-GPT Repo MCP exposes 58 focused tools to ChatGPT. You normally do
+GPT Repo MCP exposes 59 focused tools to ChatGPT. You normally do
 not need to call them by name. Describe the outcome you want, and ChatGPT uses
 the connector's instructions and tool descriptions to choose an appropriate
 workflow.
@@ -431,8 +431,17 @@ the local operator must separately register its exact root as a repository.
 Use the returned `repo_id` with `repo_git_status`, `repo_git_diff` and, only
 with the selected checkout's own permission, `repo_write_stage_commit`. The
 primary checkout does not grant access to the files or index of a linked
-checkout. Branch history is shared by Git. Bridge never creates a worktree
-or switches branches.
+checkout. Branch history is shared by Git. Bridge does not create or manage
+worktrees. Do not use a parent registration to inspect a nested checkout.
+
+### `repo_git_create_branch`
+
+**Explicit local write.** Pass `repo_id`, a new short `branch` name and
+`expected_head_sha` from `repo_git_status`. Creates and switches to the
+branch at the same tip in the same registered directory. Use before queuing
+a task, not while a task is working in the checkout. No path, force, replacement,
+other starting point, upstream or push. Requires `operations.enabled` and
+`operations.git_branch_enabled`. Creating a branch does not grant commits.
 
 ### `repo_git_ahead_behind`
 

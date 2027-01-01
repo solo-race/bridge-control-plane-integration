@@ -122,7 +122,11 @@ Permission mode summary:
 | --- | --- |
 | `read` | Read-only repository tools; writes and local operations stay disabled. |
 | `write` | Read tools plus broad repo-local writes guarded by hard denied paths, secret checks, path sandboxing, and size limits. |
-| `ship` | Same write policy as `write`, plus validation, stage, commit, recover, cleanup, and explicit Git fetch, pull, and push. |
+| `ship` | Same write policy as `write`, plus validation, local branch creation, stage, commit, recover, cleanup, and explicit Git fetch, pull, and push. |
+
+New `ship` registrations set `operations.git_branch_enabled` to allow creating a
+branch at the current tip in the registered checkout. Existing registrations
+do not gain this permission on upgrade. No mode grants worktree creation.
 
 ### Git remote setup
 
@@ -815,6 +819,7 @@ Enable them per repo in `config.local.json`:
       },
       "operations": {
         "enabled": true,
+        "git_branch_enabled": true,
         "git_stage_enabled": true,
         "git_commit_enabled": true,
         "validation_enabled": true,

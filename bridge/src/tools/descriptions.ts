@@ -19,6 +19,7 @@ export const descriptions = {
   repo_semantic_review: "Use this when current changes need standalone evidence-based semantic risk review.",
   repo_git_status: "Use this when checking branch, HEAD or changed paths.",
   repo_git_branches: "Use this when listing branches and upstreams. Use registered worktree IDs for status, diff or commit.",
+  repo_git_create_branch: "Use this when asked to create and switch to a new branch at HEAD. Never creates a worktree.",
   repo_git_ahead_behind: "Use this when comparing HEAD or a local branch to a cached remote branch without fetching.",
   repo_git_fetch: "Use this when refreshing remote-tracking branches without merging (ship mode).",
   repo_git_pull: "Use this when pulling into the current branch (ship mode). Defaults to --no-ff; stop on conflicts.",

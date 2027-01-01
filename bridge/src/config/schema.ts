@@ -42,6 +42,7 @@ const ValidationProfilesSchema = z.object({
 
 const OperationsPolicyConfigObjectSchema = z.object({
   enabled: z.boolean().default(DEFAULT_OPERATIONS_POLICY.enabled),
+  git_branch_enabled: z.boolean().default(DEFAULT_OPERATIONS_POLICY.git_branch_enabled),
   git_stage_enabled: z.boolean().default(DEFAULT_OPERATIONS_POLICY.git_stage_enabled),
   git_commit_enabled: z.boolean().default(DEFAULT_OPERATIONS_POLICY.git_commit_enabled),
   validation_enabled: z.boolean().default(DEFAULT_OPERATIONS_POLICY.validation_enabled),

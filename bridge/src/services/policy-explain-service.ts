@@ -40,6 +40,7 @@ export class PolicyExplainService {
     const validation = this.explainValidation(operationsPolicy);
     const operations = {
       enabled: operationsPolicy.config.enabled,
+      git_branch_enabled: operationsPolicy.config.enabled && operationsPolicy.config.git_branch_enabled,
       git_stage_enabled: operationsPolicy.config.git_stage_enabled,
       git_commit_enabled: operationsPolicy.config.git_commit_enabled,
       git_remote_available: hasShipOperations(operationsPolicy.config),

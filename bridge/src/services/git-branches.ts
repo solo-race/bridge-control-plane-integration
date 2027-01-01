@@ -1,5 +1,5 @@
 import { relative } from "node:path";
-import type { GitBranchesResult } from "../contracts/git.contract.js";
+import type { GitBranchesResult, GitCreateBranchInput } from "../contracts/git.contract.js";
 import { GitShaSchema } from "../contracts/git-remote.contract.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { isAbsoluteHostPath } from "../runtime/fs-helpers.js";
@@ -65,4 +65,24 @@ export async function gitBranches(registry: RootRegistry, repoId: string): Promi
     });
   }
   return { branches, truncated: lines.length > MAX_BRANCHES, worktrees };
+}
+
+// Create at the current tip only. No arbitrary start point, other checkout,
+// forced replacement, submodule checkout, upstream configuration or push.
+export async function createGitBranch(registry: RootRegistry, { repo_id, branch, expected_head_sha }: GitCreateBranchInput) {
+  const { root, operations } = registry.get(repo_id);
+  if (!operations?.enabled || !operations.git_branch_enabled) {
+    throw new RepoReaderError("OPERATIONS_DISABLED", "Local branch creation requires operations.enabled and git_branch_enabled.");
+  }
+  await commonDir(root);
+  const head = async () => (await inspect(root, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
+  if (await head() !== expected_head_sha) {
+    throw new RepoReaderError("GIT_HEAD_MISMATCH", "Current HEAD does not match expected_head_sha.");
+  }
+  await inspect(registry.get(repo_id).root, ["switch", "--no-track", "--no-recurse-submodules", "-c", branch])
+    .catch(() => { throw new RepoReaderError("GIT_ERROR", "Git could not confirm branch creation. Check repo_git_branches and repo_git_status."); });
+  if ((await inspect(root, ["symbolic-ref", "HEAD"])).trim() !== `refs/heads/${branch}` || await head() !== expected_head_sha) {
+    throw new RepoReaderError("GIT_HEAD_MISMATCH", "The checkout changed during branch creation. Check repo_git_status.");
+  }
+  return { ok: true as const, branch, head_sha: expected_head_sha };
 }

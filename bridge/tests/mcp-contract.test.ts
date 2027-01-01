@@ -766,6 +766,27 @@ describe("MCP contract", () => {
           },
           {
             "annotations": {
+              "destructiveHint": true,
+              "idempotentHint": false,
+              "openWorldHint": false,
+              "readOnlyHint": false,
+            },
+            "description": "Use this when asked to create and switch to a new branch at HEAD. Never creates a worktree.",
+            "inputKeys": [
+              "branch",
+              "expected_head_sha",
+              "repo_id",
+            ],
+            "name": "repo_git_create_branch",
+            "outputKeys": [
+              "branch",
+              "head_sha",
+              "ok",
+            ],
+            "title": "Create local branch at HEAD",
+          },
+          {
+            "annotations": {
               "destructiveHint": false,
               "idempotentHint": true,
               "openWorldHint": false,

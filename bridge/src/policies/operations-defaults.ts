@@ -2,6 +2,7 @@ import { AGENT_RUNNER_RUNS_DIR } from "./delegation-control-artifacts.js";
 
 export const DEFAULT_OPERATIONS_POLICY = {
   enabled: false,
+  git_branch_enabled: false,
   git_stage_enabled: false,
   git_commit_enabled: false,
   validation_enabled: false,

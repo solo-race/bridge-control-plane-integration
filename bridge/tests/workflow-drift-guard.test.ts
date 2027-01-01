@@ -62,8 +62,8 @@ const REMOVED_SOURCE_FILES = [
 ] as const;
 
 describe("canonical workflow drift guards", () => {
-  test("locks the intentional 58-tool surface and removed public names", () => {
-    expect(toolRegistry).toHaveLength(58);
+  test("locks the intentional 59-tool surface and removed public names", () => {
+    expect(toolRegistry).toHaveLength(59);
     const names = toolRegistry.map(({ name }) => name);
     for (const removed of REMOVED_TOOLS) expect(names).not.toContain(removed);
   });
