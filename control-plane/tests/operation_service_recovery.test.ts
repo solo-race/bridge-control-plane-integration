@@ -96,6 +96,23 @@ it("records a definitive steer refusal instead of reporting an ambiguous deliver
   expect(status().finalReport).toBeUndefined();
 });
 
+it.each(["null steer error", "untyped steer error", "conflicting steer reply"])(
+  "leaves %s unconfirmed after recovery without dispatching twice", async message => {
+    const { service, id, storage, complete, status } = queuedSteer(message);
+    const dispatch = vi.spyOn(await service.app(), "turn_steer");
+    await service.operations.run_operation(id);
+    complete();
+    storage.recover_startup_operations({ now: now_iso() });
+    await service.operations.run_operation(id);
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(status()).toMatchObject({
+      status: "unknown_after_app_server_exit", pollRecommended: false,
+      steerState: { accepted: false, sentAt: expect.any(String), acknowledgedAt: null, rejectedAt: null },
+      reconciliationState: { trustedTerminal: false },
+    });
+  },
+);
+
 it("does not resend a steer after losing its in-flight RPC response", async () => {
   const { service, id, storage, complete, status } = queuedSteer();
   const dispatch = vi.spyOn(await service.app(), "turn_steer").mockRejectedValue(new Error("stdout closed"));

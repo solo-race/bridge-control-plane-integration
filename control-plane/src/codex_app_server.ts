@@ -47,6 +47,10 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
 const as_object = (value: unknown, key = "result"): Payload => isObject(value) ? value : { [key]: value };
 const STOPPED = "Codex app-server was stopped by MCP server.";
 
+function rpc_refusal(reply: Payload) {
+  return !("result" in reply) && Number.isInteger(reply.error?.code) && typeof reply.error?.message === "string";
+}
+
 // Only inspect commands presented for approval, never the user's free-form
 // task or the model's explanation. This is not a shell or OS sandbox.
 function requests_worktree_change(params: Payload) {
@@ -675,13 +679,8 @@ export class CodexAppServerClient {
       if (future) {
         // A matched RPC error is a refusal, unlike a timeout or lost pipe:
         // the caller has a definite answer about this request.
-        if ("error" in payload) future.reject(send_failed(String(payload.error?.message || "Codex app-server error"), {
-          rpcRejected: true,
-          // Only a well-formed, unambiguous RPC error is terminal evidence
-          // for thread setup. Its message is not a permission diagnosis.
-          ...(!("result" in payload) && Number.isInteger(payload.error?.code)
-            && typeof payload.error?.message === "string" && { method: future.method }),
-        }));
+        if ("error" in payload) future.reject(send_failed(String(payload.error?.message || "Codex app-server error"),
+          rpc_refusal(payload) ? { rpcRejected: true, method: future.method } : { rpcMalformed: true }));
         else {
           const result = payload.result ?? null;
           this.best_effort("thread snapshot write", () => this.tracker.record_thread_snapshot(result, { received_at }));
@@ -707,6 +706,7 @@ export class CodexAppServerClient {
       if (!row) return;
       const { operation_id, thread_id, chat_id, cwd, project_id } = row;
       const failed = "error" in reply;
+      if (failed && !rpc_refusal(reply)) return;
       if (!failed && row.operation_type === "review_start") {
         this.late_review?.(operation_id, { ...reply.result, _processGeneration: process_generation, _requestId: reply.id });
         return;

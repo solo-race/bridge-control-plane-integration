@@ -200,6 +200,12 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "turn/steer":
       if (params.input[0].text === "refuse steering") {
         emit({ id, error: { code: -32602, message: "Target turn is no longer steerable." } });
+      } else if (params.input[0].text === "null steer error") {
+        emit({ id, error: null });
+      } else if (params.input[0].text === "conflicting steer reply") {
+        emit({ id, result: { turnId: params.expectedTurnId }, error: { code: -32602, message: "refused" } });
+      } else if (params.input[0].text === "untyped steer error") {
+        emit({ id, error: { message: "refused" } });
       } else {
         reply({ turnId, params });
         finish(params.input[0].text);

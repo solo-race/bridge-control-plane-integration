@@ -361,17 +361,17 @@ export class OperationService extends OperationStatus {
           : "Worker failed after turn/start; poll tracked turn status: " + detail,
         next_attempt_at: null,
       });
-    } else if (error instanceof CodexMcpError && (error.code === "CODEX_PERMISSION_DENIED" || error.details.rpcRejected
+    } else if (steer_delivery_uncertain(current) && !(error instanceof CodexMcpError && error.details.rpcRejected)) {
+      this.transition(operation_id, "unknown_after_app_server_exit", {
+        last_error: UNKNOWN_STEER, completed_at: now_iso(), next_attempt_at: null,
+      });
+    } else if (error instanceof CodexMcpError && (error.code === "CODEX_PERMISSION_DENIED" || error.details.rpcRejected || error.details.rpcMalformed
       || (operation_type === "steer_turn" && !error.retryable))) {
       const at = now_iso();
       this.transition(operation_id, "failed", { last_error: safe, completed_at: at, next_attempt_at: null,
         ...(!current.turn_id && pre_turn_rejection(error)),
         ...(operation_type === "steer_turn" && error.details.rpcRejected && steer_delivery_uncertain(current)
           ? { request_json: JSON.stringify({ ...operation_request_from_row(current), _steer_rejected_at: at }) } : {}),
-      });
-    } else if (steer_delivery_uncertain(current)) {
-      this.transition(operation_id, "unknown_after_app_server_exit", {
-        last_error: UNKNOWN_STEER, completed_at: now_iso(), next_attempt_at: null,
       });
     } else if (operation_type === "fork_thread" && operation_request_from_row(current)._fork_start_attempted && !current.thread_id) {
       this.writes.mark_fork_start_unknown_after_attempt(current, operation_request_from_row(current),
