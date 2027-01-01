@@ -20,7 +20,7 @@ const StructuredErrorSchema = z.object({
 function registrationOutputSchema(tool: ToolDefinition) {
   const success = z.object(tool.outputSchema.shape);
   if (tool.package !== "delegation" && ![
-    "repo_git_fetch", "repo_git_pull", "repo_git_push",
+    "repo_git_fetch", "repo_git_pull", "repo_git_push", "repo_git_start", "repo_git_operation", "repo_git_branches", "repo_git_ahead_behind",
     "repo_download_file", "repo_upload_file", "repo_service_logs", "repo_search"
   ].includes(tool.name)) return success;
 

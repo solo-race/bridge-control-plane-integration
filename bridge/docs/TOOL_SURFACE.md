@@ -1,6 +1,6 @@
 # Tools And Workflows
 
-GPT Repo MCP exposes 54 focused tools to ChatGPT. You normally do
+GPT Repo MCP exposes 57 focused tools to ChatGPT. You normally do
 not need to call them by name. Describe the outcome you want, and ChatGPT uses
 the connector's instructions and tool descriptions to choose an appropriate
 workflow.
@@ -42,7 +42,7 @@ review, and an approved local commit.
 | Validate | Runs a repository-approved check | `repo_validate` |
 | Review | Examines Git state, the real diff, and validation evidence | `repo_git_review` |
 | Finish | Creates one reviewed local commit | `repo_write_stage_commit` |
-| Sync on request | Fetches branches, pulls changes, or publishes HEAD to one named branch | `repo_git_fetch`, `repo_git_pull`, `repo_git_push` |
+| Sync on request | Fetches branches, pulls changes, or publishes HEAD or a local branch to one named branch | `repo_git_fetch`, `repo_git_pull`, `repo_git_push` |
 | Recover | Reverses only the reviewed affected paths | `repo_write_recover` |
 
 Specialist tools for code indexing, transactional patchsets, work continuity,
@@ -75,8 +75,8 @@ automatic push, automatic deployment, blind force push, or branch deletion.
 | Access and policy | Repository discovery and effective-policy explanation | 2 |
 | Understand and plan | Tree, search, reads, context, indexing, briefs, inventory, decisions, and planning | 14 |
 | Edit and continue | Direct writes, work sessions, handoffs, and latest-write evidence | 8 |
-| Validate and review | Approved checks, diagnosis, service logs, semantic review, and Git evidence | 8 |
-| Sync Git | Fetch, pull, or push one designated branch | 3 |
+| Validate and review | Approved checks, diagnosis, service logs, semantic review, and Git evidence | 9 |
+| Sync Git | Fetch, pull, push, and tracked transfers | 5 |
 | Complete or recover | Local Git completion, recovery, cleanup, and operation history | 8 |
 | Transactional patchsets | Prepare, apply, review, and roll back a bounded change set | 4 |
 | External-agent coordination | Prepare tasks, inspect results, answer questions, steer a supported turn or cancel Codex or Pi | 7 |
@@ -422,14 +422,26 @@ completion review. Invalid or oversized saved validation evidence reports
 **Read-only.** Shows bounded repository status, branch, HEAD, staged paths,
 unstaged paths, and untracked paths without changing Git.
 
+### `repo_git_branches`
+
+**Read-only.** Lists the first 200 local branches with their commit IDs and
+configured upstream refs, plus **already registered** worktrees of the same
+repository. `truncated` indicates more branches. A worktree is not a path grant:
+the local operator must separately register its exact root as a repository.
+Use the returned `repo_id` with `repo_git_status`, `repo_git_diff` and, only
+with the selected checkout's own permission, `repo_write_stage_commit`. The
+primary checkout does not grant access to the files or index of a linked
+checkout. Branch history is shared by Git. Bridge never creates a worktree
+or switches branches.
+
 ### `repo_git_ahead_behind`
 
-**Read-only; HTTP MCP only.** Counts commits unique to local `HEAD` (`ahead`)
-and to the cached `refs/remotes/origin/<branch>` (`behind`). Pass `repo_id`
-and optionally `origin_branch` (for example, `main`). The default is the
-current local branch name; detached HEAD requires an explicit branch.
-A missing cached ref returns an error. The tool never fetches or uses GitHub
-credentials, so the result can differ from the live remote.
+**Read-only; HTTP MCP or local CLI.** Counts commits unique to `source_ref`
+(default `HEAD`) and to a cached remote branch. Supply `remote` (default
+`origin`) and `origin_branch` (default: selected local branch name; required
+for detached HEAD). Returns both commit IDs, `ahead` and `behind`. A missing
+cached ref returns an error. No network request is made; counts can differ
+from the live remote.
 
 ### `repo_git_diff`
 
@@ -480,14 +492,44 @@ instead of creating a merge commit.
 
 ### `repo_git_push`
 
-**Publishes local HEAD to one required destination `branch`.** For example,
-`{"repo_id":"app","branch":"review/fix"}` asks Git to create or fast-forward
-only `refs/heads/review/fix`. Choose a trusted remote with a single push URL
+**Publishes one local source to one required destination `branch`.** For example,
+`{"repo_id":"app","source_ref":"feature/fix","branch":"review/fix"}` publishes
+the local `feature/fix` tip without checking it out. Only `HEAD` (the default),
+a short branch name, or its exact `refs/heads/...` spelling is accepted.
+`expected_source_sha` pins the source independently of `expected_head_sha`;
+the result records the actual `source_sha`. Choose a trusted remote with a single push URL
 and normal same-name tracking mappings. Bridge sends no other branch or tag
 updates. The remote server controls its own symbolic refs and hooks.
 Only set `force: true` on explicit user request. This uses a branch-specific
 `--force-with-lease` against the cached remote tip. A missing or stale tip
 blocks the rewrite; fetch and review new work before reconsidering it.
+
+### `repo_git_start`
+
+**Starts one tracked ship-mode transfer.** Prefer this over a synchronous
+tool for large transfers. Pick a unique `operation_id` **before** sending the
+request. Put `action` and the same Git options as above in `request`, for example:
+
+```json
+{"repo_id":"app","operation_id":"review-fix-01","request":{"action":"push","source_ref":"feature/fix","branch":"review/fix"}}
+```
+
+The whole action defaults to 15 minutes (`timeout_ms`: 1,000–1,800,000).
+The Bridge process must stay alive; cancelling the MCP request does not
+cancel a tracked transfer. Reusing a reserved ID for the same repository
+is rejected, including after failure or restart. Bridge never retries Git.
+
+### `repo_git_operation`
+
+**Read-only.** Query the same `repo_id` and `operation_id`, including after a
+lost response. Returns the original request, start and deadline, and either
+`running`, `succeeded` with the Git result, `failed` with an error, or `unknown`
+if the outcome cannot be confirmed. A crash may leave a running receipt
+until the deadline. Failure does not roll back partial changes. For an
+unknown or missing receipt inspect the checkout and remote before considering
+a new write. Receipts are local to the Bridge account and repository root
+in `~/.local/state/codex-workspace/git`, outside registered checkouts. Keep
+them to preserve duplicate protection; they contain no Git transport output.
 
 ## Complete Or Recover
 

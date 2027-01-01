@@ -1,17 +1,41 @@
 import { z } from "zod";
 import { RepoInputSchema } from "./repo.contract.js";
+import { GitBranchSchema, GitShaSchema, GitSourceRefSchema, RemoteSchema } from "./git-remote.contract.js";
 
 export const GitStatusInputSchema = RepoInputSchema;
 
-export const GitAheadBehindInputSchema = RepoInputSchema.extend({
-  origin_branch: z.string().min(1).optional().describe("Branch name on origin, such as main. Defaults to the current local branch name; required for detached HEAD.")
+export const GitBranchesInputSchema = RepoInputSchema.strict();
+export const GitBranchesResultSchema = z.object({
+  branches: z.array(z.object({
+    branch: z.string(),
+    sha: GitShaSchema,
+    upstream_ref: z.string().optional().describe("Configured upstream ref, not a live remote observation.")
+  })),
+  truncated: z.boolean(),
+  worktrees: z.array(z.object({
+    repo_id: z.string().describe("Use this separately registered ID for status, diff or authorized commits."),
+    branch: z.string().optional(),
+    head_sha: GitShaSchema.optional(),
+    detached: z.boolean(),
+    stage_commit_enabled: z.boolean()
+  }))
 });
+export type GitBranchesResult = z.infer<typeof GitBranchesResultSchema>;
+
+export const GitAheadBehindInputSchema = RepoInputSchema.extend({
+  source_ref: GitSourceRefSchema.optional(),
+  remote: RemoteSchema.optional().describe("Cached remote name. Defaults to origin."),
+  origin_branch: GitBranchSchema.optional().describe("Branch on the selected remote. Defaults to the selected local branch; required for detached HEAD.")
+}).strict();
 export type GitAheadBehindInput = z.infer<typeof GitAheadBehindInputSchema>;
 
 export const GitAheadBehindResultSchema = z.object({
   origin_ref: z.string().describe("Cached local remote-tracking ref used for comparison."),
-  ahead: z.number().int().nonnegative().describe("Commits reachable only from local HEAD."),
-  behind: z.number().int().nonnegative().describe("Commits reachable only from the cached origin ref.")
+  source_ref: GitSourceRefSchema,
+  source_sha: GitShaSchema,
+  remote_sha: GitShaSchema,
+  ahead: z.number().int().nonnegative().describe("Commits reachable only from the selected local source."),
+  behind: z.number().int().nonnegative().describe("Commits reachable only from the cached remote ref.")
 });
 
 export const GitDiffInputSchema = RepoInputSchema.extend({

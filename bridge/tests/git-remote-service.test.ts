@@ -203,11 +203,54 @@ describe("GitRemoteService", { timeout: 15_000 }, () => {
     await git(root, "config", "remote.origin.push", "+refs/heads/*:refs/heads/*");
     const branch = "team/only";
     expect(await service.push({ ...repo, branch, expected_head_sha: head })).toEqual({
-      ok: true, remote: "origin", branch, head_sha: head, force_with_lease: false
+      ok: true, remote: "origin", branch, head_sha: head, source_ref: "HEAD", source_sha: head, force_with_lease: false
     });
     expect(await git(remote, "for-each-ref", "--format=%(refname) %(objectname)")).toBe(
       `refs/heads/main ${base}\nrefs/heads/team/only ${head}`
     );
+  });
+
+  test("compares and publishes an exact non-current local branch, independently of checkout HEAD", async () => {
+    const { root, remote, service, base } = await setup();
+    const source = "topic/选定";
+    await git(root, "branch", source);
+    const head = await commitFile(root, "not selected");
+    await git(root, "tag", source, head);
+    await git(root, "remote", "rename", "origin", "upstream");
+    const input = { ...repo, remote: "upstream", branch: "published", source_ref: source };
+    await expect(service.push({ ...input, expected_head_sha: base })).rejects.toMatchObject({ code: "GIT_HEAD_MISMATCH" });
+    await expect(service.push({ ...input, expected_source_sha: head })).rejects.toMatchObject({
+      code: "GIT_HEAD_MISMATCH", diagnostics: { source_sha: base, expected_source_sha: head }
+    });
+    expect(await git(remote, "for-each-ref", "refs/heads/published")).toBe("");
+    expect(await service.push({ ...input, expected_head_sha: head, expected_source_sha: base })).toEqual({
+      ok: true, remote: "upstream", branch: "published", head_sha: head,
+      source_ref: `refs/heads/${source}`, source_sha: base, force_with_lease: false
+    });
+    expect(await git(remote, "rev-parse", "published")).toBe(base);
+    expect(await git(root, "rev-parse", "HEAD")).toBe(head);
+    const cached = new GitService(root);
+    expect(await cached.aheadBehind("published", `refs/heads/${source}`, "upstream")).toEqual({
+      source_ref: `refs/heads/${source}`, source_sha: base, origin_ref: "refs/remotes/upstream/published", remote_sha: base,
+      ahead: 0, behind: 0
+    });
+    expect(await cached.aheadBehind("published", "main", "upstream")).toMatchObject({ ahead: 1, behind: 0 });
+  });
+
+  test("explicit source does not require checkout HEAD, nor follow a symbolic or lookalike ref", async () => {
+    const { root, service, base, remote } = await setup();
+    const input = { ...repo, branch: "published" };
+    await git(root, "symbolic-ref", "refs/heads/alias", "refs/heads/main");
+    await git(root, "branch", "refs/heads/missing");
+    await git(root, "symbolic-ref", "HEAD", "refs/heads/unborn");
+    for (const source_ref of ["alias", "missing", "HEAD"]) {
+      await expect(service.push({ ...input, source_ref })).rejects.toMatchObject({ code: "GIT_ERROR" });
+    }
+    expect(await git(remote, "for-each-ref", "refs/heads/published")).toBe("");
+    expect(await service.push({ ...input, source_ref: "refs/heads/main" })).toMatchObject({
+      source_sha: base, source_ref: "refs/heads/main", head_sha: undefined
+    });
+    expect(await git(remote, "rev-parse", "published")).toBe(base);
   });
 
   test.each(["refs/heads", "refs/tags"])("named actions never substitute a lookalike under %s", async (namespace) => {

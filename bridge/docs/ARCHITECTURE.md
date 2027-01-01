@@ -36,7 +36,7 @@ path.
 - `src/tools/contracts.ts` is the single tool-name to contract map; `ToolName` is derived from its keys.
 - `src/tools/tool-definition.ts` defines internal package, tier, capability, contract, annotation, and handler metadata.
 - `src/tools/packages/*` owns each tool definition exactly once in one of six internal packages.
-- `src/tools/registry.ts` validates package completeness and duplicates, then composes the canonical 54-tool order.
+- `src/tools/registry.ts` validates package completeness and duplicates, then composes the canonical 57-tool order.
 - `src/tools/define-tool.ts` converts registry contract objects to MCP SDK schemas and registers metadata.
 - `src/tools/handlers/*` contains package-scoped thin adapters from tool input to services.
 - `src/tools/handler-support.ts` centralizes input parsing, error envelopes, legacy delegation migration guidance, and HEAD guards shared by handlers.
@@ -71,8 +71,8 @@ result envelopes.
 
 Contracts define schemas. `toolContracts` assigns exactly one input and output contract to each tool and supplies the derived `ToolName` type. Package modules assign title, annotation, package, tier, optional capability requirements, and handler exactly once. The central registry rejects duplicate or missing definitions and restores the canonical public order before registration. `define-tool` is the only layer that turns Zod objects into MCP SDK `inputSchema` and `outputSchema` shapes. Package handlers resolve approved repos and call services.
 
-The HTTP runtime registers the complete 54-tool surface. The native stdio
-adapter registers the 31-tool default tier of that same registry, plus five
+The HTTP runtime registers the complete 57-tool surface. The native stdio
+adapter registers the 33-tool default tier of that same registry, plus five
 tools only with [`--enable-delegation`](SETUP.md#local-pi-review-from-spinecodex).
 Other specialist tools remain available through HTTP and `gpt-repo-local`. The
 registry keeps each definition unique, preserves a stable public order, and

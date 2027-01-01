@@ -64,7 +64,9 @@ This indicates client-side pre-approval blocking, not necessarily a server polic
 separate Bridge approval. Check `repo_policy_explain` for
 `operations.git_remote_available`, then check the [Git credentials and remote](SETUP.md#git-remote-setup)
 for the account running Bridge. Inspect local and remote state before retrying
-a failed call. Never escalate a rejected push to force automatically.
+a failed call. For a tracked transfer (`repo_git_start`), query
+`repo_git_operation` with the original ID instead of repeating the write.
+Never escalate a rejected push to force automatically.
 
 ## Canonical Git Tool Names
 

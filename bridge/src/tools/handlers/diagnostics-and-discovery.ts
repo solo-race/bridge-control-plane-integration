@@ -41,9 +41,9 @@ export const semanticReviewHandler: ToolHandler = async (input, context) => safe
 
 export const gitAheadBehindHandler: ToolHandler = async (input, context) => safeTool<GitAheadBehindInput>("repo_git_ahead_behind", input, async (args) => {
   const repo = context.registry.get(args.repo_id);
-  const result = await new GitService(repo.root).aheadBehind(args.origin_branch);
+  const result = await new GitService(repo.root).aheadBehind(args.origin_branch, args.source_ref, args.remote);
   audit({ tool: "repo_git_ahead_behind", repo_id: args.repo_id, counts: { ahead: result.ahead, behind: result.behind } });
-  return createSuccessEnvelope(result, `HEAD is ${result.ahead} ahead and ${result.behind} behind cached ${result.origin_ref}.`);
+  return createSuccessEnvelope(result, `${result.source_ref} is ${result.ahead} ahead and ${result.behind} behind cached ${result.origin_ref}.`);
 });
 
 export const taskInventoryHandler: ToolHandler = async (input, context) => safeTool<TaskInventoryInput>("repo_task_inventory", input, async (args) => {

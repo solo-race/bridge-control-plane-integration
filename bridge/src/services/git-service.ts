@@ -9,6 +9,7 @@ import { RepoReaderError } from "../runtime/errors.js";
 import { hasFsErrorCode } from "../runtime/fs-helpers.js";
 import { validateRepoPath } from "./path-sandbox.js";
 import { runGitBounded } from "./git-exec.js";
+import { exactBranchSha, localSourceRef } from "./git-refs.js";
 
 const STATUS_LIMIT = 16 * 1024 * 1024;
 const SMALL_GIT_LIMIT = 1024 * 1024;
@@ -72,19 +73,25 @@ export class GitService {
     return [...new Set(paths.split("\0").filter(Boolean))].sort();
   }
 
-  async aheadBehind(originBranch?: string) {
+  async aheadBehind(originBranch?: string, sourceRef = "HEAD", remote = "origin") {
     // Partial clones must not fetch missing objects to answer this local query.
     const env = { PATH: process.env.PATH ?? "", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" };
-    const branch = originBranch ?? (await this.gitText(["branch", "--show-current"], SMALL_GIT_LIMIT, env)).replace(/\n$/, "");
+    const git = (args: string[]) => this.gitText(args, SMALL_GIT_LIMIT, env);
+    const source_ref = localSourceRef(sourceRef);
+    const branch = originBranch ?? (source_ref === "HEAD"
+      ? (await git(["branch", "--show-current"])).trimEnd() : source_ref.slice("refs/heads/".length));
     if (!branch) {
       throw new RepoReaderError("GIT_ERROR", "HEAD is detached; specify origin_branch to compare against.");
     }
 
-    const originRef = `refs/remotes/origin/${branch}`;
-    const originSha = (await this.gitText(["show-ref", "--verify", "--hash", "--", originRef], SMALL_GIT_LIMIT, env)).trim();
-    const counts = await this.gitText(["rev-list", "--left-right", "--count", `HEAD...${originSha}`, "--"], SMALL_GIT_LIMIT, env);
+    const originRef = `refs/remotes/${remote}/${branch}`;
+    const source_sha = source_ref === "HEAD"
+      ? (await git(["rev-parse", "--verify", "HEAD^{commit}"])).trim()
+      : await exactBranchSha(source_ref, git);
+    const remote_sha = await exactBranchSha(originRef, git);
+    const counts = await git(["rev-list", "--left-right", "--count", `${source_sha}...${remote_sha}`, "--"]);
     const [ahead, behind] = counts.trim().split(/\s+/).map(Number);
-    return { origin_ref: originRef, ahead, behind };
+    return { source_ref, source_sha, origin_ref: originRef, remote_sha, ahead, behind };
   }
 
   async diff(options: {
@@ -230,7 +237,10 @@ export class GitService {
   }
 
   private diffArgs(options: { base?: string; compare?: string; staged?: boolean; context_lines?: number }, namesOnly: boolean): string[] {
-    const args = ["diff", "--find-renames"];
+    if (options.base?.startsWith("-") || options.compare?.startsWith("-")) {
+      throw new RepoReaderError("VALIDATION_ERROR", "Expected Git revisions, not command options.");
+    }
+    const args = ["diff", "--no-ext-diff", "--no-textconv", "--find-renames"];
     if (namesOnly) args.push("--name-only", "-z");
     else args.push(`--unified=${options.context_lines ?? 3}`);
     if (options.staged) args.push("--cached");

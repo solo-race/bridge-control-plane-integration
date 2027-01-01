@@ -8,6 +8,7 @@ import { AGENT_RUNNER_RUNS_DIR } from "../policies/delegation-control-artifacts.
 import { hasShipOperations } from "../policies/operations-defaults.js";
 import { RepoReaderError } from "../runtime/errors.js";
 import { gitOperationEnv } from "./git-operation-safety.js";
+import { exactBranchSha, localSourceRef } from "./git-refs.js";
 import type { OperationsPolicy } from "./operations-policy.js";
 import { runProcessWithTail } from "./process-exec.js";
 
@@ -32,9 +33,10 @@ function pathsOverlap(left: Set<string>, right: Set<string>): boolean {
 
 export class GitRemoteService {
   constructor(
-    private readonly root: string,
+    private readonly root: string | (() => string),
     private readonly policy: OperationsPolicy,
-    private readonly signal?: AbortSignal
+    private readonly signal?: AbortSignal,
+    private readonly timeoutMs = 120_000
   ) {}
 
   async fetch({ remote = "origin", branch }: GitFetchInput): Promise<GitFetchResult> {
@@ -76,10 +78,19 @@ export class GitRemoteService {
     return { ok: true, remote, branch, local_branch, fetched_sha, head_before, head_after: await this.head(), strategy };
   }
 
-  async push({ remote = "origin", branch, expected_head_sha, force = false }: GitPushInput): Promise<GitPushResult> {
+  async push({ remote = "origin", branch, source_ref, expected_source_sha, expected_head_sha, force = false }: GitPushInput): Promise<GitPushResult> {
     await this.checkRemote(remote, true);
     await this.checkTrackingRef(remote, branch);
-    const head_sha = await this.head(expected_head_sha);
+    const source = localSourceRef(source_ref);
+    const head_sha = source === "HEAD" || expected_head_sha
+      ? await this.head(expected_head_sha)
+      : (await this.git(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], undefined, { exitCodes: [0, 1] })).trim() || undefined;
+    const source_sha = source === "HEAD" ? head_sha! : await exactBranchSha(source, args => this.git(args));
+    if (expected_source_sha && expected_source_sha !== source_sha) {
+      throw new RepoReaderError("GIT_HEAD_MISMATCH", "The selected Git source does not match the expected commit.", {
+        diagnostics: { source_ref: source, expected_source_sha, source_sha }
+      });
+    }
     const destination = `refs/heads/${branch}`;
     const update = force
       ? `--force-with-lease=${destination}:${await this.trackingSha(remote, branch)}`
@@ -87,13 +98,14 @@ export class GitRemoteService {
     // ^{commit} forces object resolution even if a local branch is named exactly like the SHA.
     const status = await this.git([
       "-c", `remote.${remote}.mirror=false`, "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
-      update, "--", remote, `${head_sha}^{commit}:${destination}`, ...EXCLUDE_REF_ALIASES
+      update, "--", remote, `${source_sha}^{commit}:${destination}`, ...EXCLUDE_REF_ALIASES
     ], "Git push failed. Check access and review the remote branch before retrying.", { transport: true });
     // Skipping an excluded alias also exits zero. Require an actual push status for this branch.
     if (!status.split("\n").some(line => /^[ *+=]\t/.test(line) && line.split("\t")[1].endsWith(`:${destination}`))) {
-      throw new RepoReaderError("GIT_ERROR", "Git did not confirm the exact push destination. Check the remote before retrying.");
+      throw new RepoReaderError("GIT_ERROR", "Git did not confirm the exact push destination. Check the remote before retrying.",
+        { diagnostics: { outcome_unknown: true } });
     }
-    return { ok: true, remote, branch, head_sha, force_with_lease: force };
+    return { ok: true, remote, branch, head_sha, source_ref: source, source_sha, force_with_lease: force };
   }
 
   private async checkRemote(remote: string, push = false): Promise<void> {
@@ -144,7 +156,8 @@ export class GitRemoteService {
       const [, sha, ref] = line.slice(2).split(" ");
       if (ref === `refs/remotes/${remote}/${branch}` && GitShaSchema.safeParse(sha).success) return sha;
     }
-    throw new RepoReaderError("GIT_ERROR", "Git did not confirm a fetch of the exact remote branch.");
+    throw new RepoReaderError("GIT_ERROR", "Git did not confirm a fetch of the exact remote branch.",
+      { diagnostics: { outcome_unknown: true } });
   }
 
   private async checkTrackingRef(remote: string, branch: string): Promise<void> {
@@ -233,18 +246,23 @@ export class GitRemoteService {
         if (process.env[key]) env[key] = process.env[key];
       }
     }
+    const cwd = typeof this.root === "function" ? this.root() : this.root;
+    const diagnostics = { outcome_unknown: Boolean(options.transport) };
     const result = await runProcessWithTail({
-      executable: "git", args, cwd: this.root, env, signal: this.signal, timeout_ms: 120_000,
+      executable: "git", args, cwd, env, signal: this.signal, timeout_ms: this.timeoutMs,
       tail_bytes: options.tailBytes ?? TAIL_BYTES
     }).catch(() => {
       throw new RepoReaderError("GIT_ERROR", this.signal?.aborted
         ? "Git action cancelled. Check local and remote state before retrying."
-        : failure);
+        : failure, { diagnostics });
     });
     // Git and its helpers can include credential-bearing URLs in either stream.
-    if (result.timed_out) throw new RepoReaderError("GIT_ERROR", "Git timed out. Check repository state before retrying.");
+    if (result.timed_out) {
+      throw new RepoReaderError("GIT_ERROR", "Git timed out. Check repository state before retrying.",
+        { diagnostics: { timed_out: true } });
+    }
     if (result.exit_code === undefined || !(options.exitCodes ?? [0]).includes(result.exit_code)) {
-      throw new RepoReaderError("GIT_ERROR", failure);
+      throw new RepoReaderError("GIT_ERROR", failure, { diagnostics });
     }
     return result.stdout_tail;
   }
