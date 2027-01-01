@@ -147,7 +147,7 @@ export async function terminalEvidence(
     }
     const initial = new Set(baseline.initial_changed_paths);
     const added = status.files.flatMap(({ original_path, path }) => original_path ? [original_path, path] : [path])
-      .filter((path) => !initial.has(path) && !isRunMetadata(path));
+      .filter((path) => !path.endsWith("/") && !initial.has(path) && !isRunMetadata(path));
     const paths = uniqueSorted([...added, ...indexedBaselineDrift(run.manifest, current), ...committed]);
     fields.changed_paths = snapshotPaths(run.manifest, paths, warnings);
     warning = "RUNNER_DIFF_UNAVAILABLE";

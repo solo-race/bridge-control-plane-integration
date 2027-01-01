@@ -36,7 +36,7 @@ function useDeliveryHome(home: string) {
   return join(home, ".local", "state", "codex-workspace", "delivery");
 }
 
-async function setup(scenario: string, runner: "pi_rpc" | "codex_app_server" = "codex_app_server", revoked = false) {
+async function setup(scenario: string, runner: "pi_rpc" | "codex_app_server" = "codex_app_server", revoked = false, nested = false) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "runner-receipt-")));
   dirs.push(directory);
   const root = join(directory, "repo");
@@ -48,6 +48,7 @@ async function setup(scenario: string, runner: "pi_rpc" | "codex_app_server" = "
   await write("src/app.ts", "initial\n");
   git("add", ".");
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "initial");
+  if (nested) git("worktree", "add", "--detach", "nested", "HEAD");
   await write("src/old.ts", "untouched dirty file\n");
   await write("src/app.ts", "already dirty\n");
   const plane = await createFakeControlPlane({
@@ -88,6 +89,20 @@ async function setup(scenario: string, runner: "pi_rpc" | "codex_app_server" = "
   };
   return { root, sandbox, input, git, write, read, run, paths, plane, registry, writes };
 }
+
+test.for([0, 1])("counts only %i actual changes alongside an existing nested checkout", async (count) => {
+  const { run, write } = await setup("execution-ok", "codex_app_server", false, true);
+  const status = await run(async () => {
+    await write("nested/private.txt", "not part of this run");
+    if (count) await write("src/new.ts", "part of the run");
+  });
+  expect(status).toMatchObject({
+    status: "completed", changed_paths: count ? ["src/new.ts"] : [],
+    execution: { git_diff: { truncated: false, changed_count: count } }
+  });
+  expect(status.warnings).not.toContain("RUNNER_PATHS_FILTERED");
+  expect(status.warnings).not.toContain("RUNNER_DIFF_TRUNCATED");
+});
 
 test.for(["index", "worktree", "prompt", "permission"])("rejects a changed %s before attributing a queued Codex task", { timeout: 30_000 }, async (kind) => {
   const { root, run, plane, paths, git, write, input } = await setup("execution-ok", "codex_app_server", kind === "permission");
