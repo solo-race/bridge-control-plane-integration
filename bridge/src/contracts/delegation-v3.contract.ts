@@ -75,6 +75,7 @@ const ManifestFields = {
   manifest_path: RepoPath,
   baseline: z.object({
     head_sha: z.string().regex(/^[a-f0-9]{40}$/),
+    branch: z.string().min(1).max(1024).optional(),
     worktree_fingerprint: z.string().min(1).max(128),
     initial_changed_paths: z.array(RepoPath).max(10_000),
     initial_path_states: z.array(PathState).max(10_000).optional()

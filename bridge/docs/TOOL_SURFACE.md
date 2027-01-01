@@ -443,6 +443,9 @@ branch at the same tip in the same registered directory. Use before queuing
 a task, not while a task is working in the checkout. No path, force, replacement,
 other starting point, upstream or push. Requires `operations.enabled` and
 `operations.git_branch_enabled`. Creating a branch does not grant commits.
+New queued tasks bind both the branch and HEAD. Switching branches even at
+the same commit blocks a fresh submission. A different branch observed at
+completion yields a warning instead of attributing its files to the task.
 
 ### `repo_git_ahead_behind`
 

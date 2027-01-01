@@ -10,7 +10,7 @@ import { evaluateCodexRunIntegrity } from "../src/services/codex-run-integrity.j
 import { parseCodexRunManifest } from "../src/services/codex-run-manifest.js";
 import { codexRunPaths } from "../src/services/codex-run-paths.js";
 import { assertDelegationAuthorization, createDelegationPathFilter } from "../src/services/codex-task-policy.js";
-import { delegationTaskSha256V3 } from "../src/services/delegation-v3-normalizer.js";
+import { delegationBaselineSha256V3, delegationTaskSha256V3 } from "../src/services/delegation-v3-normalizer.js";
 import { DelegationV3TaskService } from "../src/services/delegation-v3-task-service.js";
 import type { OperationsPolicyConfig } from "../src/services/operations-policy.js";
 import { PathSandbox } from "../src/services/path-sandbox.js";
@@ -114,6 +114,27 @@ test("ordinary commits require explicit caller and repository grants, never file
   }
   await expect(assertDelegationAuthorization(root, manifest, writes, { ...commits, max_paths_per_operation: 2 }))
     .rejects.toMatchObject({ code: "RUNNER_POLICY_BLOCKED" });
+});
+
+test.for([true, false])("retains exact pre-branch prompts for queued git_commit=%s tasks", async (git_commit) => {
+  const { root, service, store } = await fixture();
+  const written = await service(writes, commits).write({ ...input, git_commit });
+  const { manifest } = await store.readRun(written.run_id);
+  if (manifest.schema_version !== 3 || manifest.historical) throw new Error("Expected a queued manifest.");
+  const baseline = { ...manifest.baseline };
+  delete baseline.branch;
+  const baseline_sha256 = delegationBaselineSha256V3(baseline);
+  const text = await readFile(join(root, written.prompt_path), "utf8");
+  const withoutRule = text.replace(/^Work only on the branch in this checkout\..*\n/m, "");
+  const paths = codexRunPaths(written.run_id);
+  const check = (record: typeof manifest, prompt: string) => evaluateCodexRunIntegrity({
+    ...record, prompt_sha256: sha256(prompt), prompt_byte_count: Buffer.byteLength(prompt)
+  }, prompt, paths).integrity.manifest_bound;
+  const legacy = { ...manifest, baseline, baseline_sha256 };
+  const prompt = withoutRule.replace(manifest.baseline_sha256, baseline_sha256);
+  expect(check(legacy, prompt)).toBe(true);
+  expect(check(legacy, prompt.replace("Do not push", "Push"))).toBe(false);
+  expect(check(manifest, withoutRule)).toBe(false);
 });
 
 test("queued tasks from before git_commit retain their exact prompt and task hash", async () => {

@@ -128,6 +128,7 @@ export class DelegationV3TaskService {
     ]);
     return {
       head_sha: status.head_sha,
+      branch: status.branch,
       worktree_fingerprint: worktreeFingerprint,
       initial_changed_paths: paths,
       initial_path_states: initialPathStates

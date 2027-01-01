@@ -134,6 +134,11 @@ export async function terminalEvidence(
   try {
     const status = await git.status();
     fields.head_after = status.head_sha;
+    if (baseline.branch !== undefined && baseline.branch !== status.branch) {
+      // Another checkout selection can have the same HEAD but unrelated files.
+      warnings.push("CODEX_BASELINE_BRANCH_MISMATCH");
+      return { fields, warnings };
+    }
     const [fingerprint, committed, current] = await Promise.all([
       git.worktreeFingerprint(status.files),
       git.committedPathsSince(baseline.head_sha, status.head_sha),

@@ -104,16 +104,30 @@ test.for([0, 1])("counts only %i actual changes alongside an existing nested che
   expect(status.warnings).not.toContain("RUNNER_DIFF_TRUNCATED");
 });
 
-test.for(["index", "worktree", "prompt", "permission"])("rejects a changed %s before attributing a queued Codex task", { timeout: 30_000 }, async (kind) => {
+test.for(["index", "worktree", "branch", "prompt", "permission"])("rejects a changed %s before attributing a queued Codex task", { timeout: 30_000 }, async (kind) => {
   const { root, run, plane, paths, git, write, input } = await setup("execution-ok", "codex_app_server", kind === "permission");
   if (kind === "index") git("add", "src/app.ts");
+  if (kind === "branch") git("switch", "-c", "same-tip");
   if (kind === "worktree") await write("src/other.ts", "changed before execution");
   if (kind === "prompt") await write(paths.prompt_path, "replaced");
   expect(await run()).toMatchObject({ status: "failed", result_found: false, changed_paths: [] });
   const events = await new DelegationRunStore(root).readEvents(input.run_id, input.repo_id);
-  expect(events.at(-1)?.summary).toBe(kind === "index" || kind === "worktree"
+  expect(events.at(-1)?.summary).toBe(kind === "index" || kind === "worktree" || kind === "branch"
     ? "CODEX_BASELINE_CHANGED_BEFORE_SUBMISSION" : "RUNNER_HANDOFF_CHANGED_BEFORE_SUBMISSION");
   expect((await plane.readCalls()).some(({ name }) => name === "codex_submit_task")).toBe(false);
+});
+
+test("branch drift after dispatch preserves completion without attributing the other branch's files", async () => {
+  const { run, git, write } = await setup("execution-ok");
+  const status = await run(async () => {
+    git("switch", "-c", "other");
+    await write("src/unrelated.ts", "not from this task");
+  });
+  expect(status).toMatchObject({
+    status: "completed", warnings: ["CODEX_BASELINE_BRANCH_MISMATCH"],
+    changed_paths: [], execution: { artifacts: [], git_diff: null }
+  });
+  expect(status.head_before).toBe(status.head_after);
 });
 
 test.for(["pi_rpc", "codex_app_server"] as const)("records %s completion from observation, not model JSON", { timeout: 30_000 }, async (runner) => {

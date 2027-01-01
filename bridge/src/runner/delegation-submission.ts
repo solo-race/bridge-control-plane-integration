@@ -180,6 +180,7 @@ async function validateSubmissionInputs(
     ]);
     const changedPaths = indexedBaselineDrift(manifest, currentPathStates);
     if (gitStatus.head_sha !== manifest.baseline.head_sha
+      || (manifest.baseline.branch !== undefined && gitStatus.branch !== manifest.baseline.branch)
       || fingerprint !== manifest.baseline.worktree_fingerprint
       || changedPaths.length > 0) {
       return runnerFor(selected.run) === "pi_rpc" ? "PI_BASELINE_CHANGED_BEFORE_SUBMISSION" : "CODEX_BASELINE_CHANGED_BEFORE_SUBMISSION";
