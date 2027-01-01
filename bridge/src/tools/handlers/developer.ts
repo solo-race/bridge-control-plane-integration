@@ -95,8 +95,10 @@ export const fetchFileHandler: ToolHandler = async (input, context) => safeTool<
 
 export const downloadFileHandler: ToolHandler = async (input, context) => safeTool<DownloadFileInput>("repo_download_file", input, async (args) => {
   const result = await new FileTransferService(context.registry).download(args);
-  audit({ tool: "repo_download_file", repo_id: args.repo_id, paths: [result.path], counts: { bytes: result.next_offset - result.offset }, warnings: result.warnings });
-  return createSuccessEnvelope(result, `Download: ${result.next_offset}/${result.size_bytes} bytes.`, { warnings: result.warnings });
+  audit({ tool: "repo_download_file", repo_id: args.repo_id, run_id: args.run_id, paths: [result.path], counts: { bytes: result.next_offset - result.offset }, warnings: result.warnings });
+  const summary = result.delivery?.source_error ? `Original file unavailable: ${result.delivery.source_error}. Read delivery receipts.`
+    : `Download: ${result.next_offset}/${result.size_bytes} bytes.`;
+  return createSuccessEnvelope(result, summary, { warnings: result.warnings });
 });
 
 export const uploadFileHandler: ToolHandler = async (input, context) => safeTool<UploadFileInput>("repo_upload_file", input, async (args) => {

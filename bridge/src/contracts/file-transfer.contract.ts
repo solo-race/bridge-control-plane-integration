@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { AgentRunnerRunIdSchema } from "../delegation/artifact-contracts.js";
 import { RepoInputSchema } from "./repo.contract.js";
 
 export const MAX_TRANSFER_BYTES = 32 * 1024 * 1024;
@@ -15,6 +16,7 @@ const Base64Chunk = z.string().max(4 * Math.ceil(MAX_CHUNK_BYTES / 3), { abort: 
 const FileInput = RepoInputSchema.extend({ path: z.string().min(1) }).strict();
 
 export const DownloadFileInputSchema = FileInput.extend({
+  run_id: AgentRunnerRunIdSchema.optional().describe("Pin to this run's recorded path and SHA-256. Use max_bytes: 0 to query delivery."),
   offset: ByteCount.optional().describe("Byte offset, default 0."),
   max_bytes: z.number().int().min(0).max(MAX_CHUNK_BYTES).optional().describe("Up to 65536 bytes. Use 0 for metadata only."),
   expected_sha256: Sha256.optional().describe("Full file SHA-256 from the first response; required for nonzero offsets."),
@@ -55,7 +57,22 @@ const TransferProgress = z.object({
   warnings: z.array(z.string())
 });
 
+const DeliveryErrorCode = z.enum([
+  "FILE_CHANGED", "SECRET_CANDIDATE_BLOCKED", "DEFAULT_EXCLUDE_BLOCKED", "INTERNAL_ARTIFACT_BLOCKED",
+  "SYMLINK_ESCAPE_REJECTED", "UNSUPPORTED_FILE_TYPE", "SIZE_LIMIT_EXCEEDED", "VALIDATION_ERROR", "INTERNAL_ERROR"
+]);
+const Receipt = z.object({ at: z.string().datetime(), offset: ByteCount });
+export const FileDeliverySchema = z.object({
+  source_error: DeliveryErrorCode.nullable(),
+  last_prepared_chunk: Receipt.extend({ next_offset: ByteCount, chunk_sha256: Sha256 }).nullable()
+    .describe("Bytes prepared by Bridge, not proof of receipt or persistence by the client."),
+  last_error: Receipt.extend({ code: DeliveryErrorCode }).nullable()
+}).strict();
+
 export const DownloadFileResultSchema = TransferProgress.extend({
+  run_id: AgentRunnerRunIdSchema.optional(),
+  delivery: FileDeliverySchema.optional(),
+  size_bytes: ByteCount.nullable().describe("Null only for a run metadata query when the original file is unavailable."),
   offset: ByteCount,
   data_base64: Base64Chunk,
   chunk_sha256: Sha256
