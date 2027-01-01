@@ -46,7 +46,7 @@ import {
   controlPlaneCallFailed,
   controlPlaneOperationIdentityInvalid
 } from "./delegation-observation.js";
-import { projectWaitingForUserInput } from "./delegation-interactions.js";
+import { projectWaitingForUserInput, recoverProjectedPause } from "./delegation-interactions.js";
 import { mapObservedOperation, applyLifecycleStatus } from "./delegation-lifecycle.js";
 import {
   STOP_INTENT_STATUS,
@@ -245,6 +245,9 @@ export async function reconcileOwnedSubmission(
   let state = await stateStore.read(selected.repoId, selected.runId);
   if (state !== undefined) assertSubmissionMode(selected, state);
   const attempt = await attemptStore.readStart(selected.repoId, selected.runId, runner);
+  if (state?.projection) {
+    status = await recoverProjectedPause(consumer, selected, status, state.projection);
+  }
 
   // A recorded stop intent outranks every submission decision. Closing the
   // run locally with the intent as its evidence is only safe when the run
@@ -584,6 +587,8 @@ async function closeRejectedSubmission(
 ): Promise<DelegationSubmissionStop> {
   const subject = { repoId: selected.repoId, runId: selected.runId, root: selected.root, run: selected.run, status };
   const summary = detail ? `${code}: ${detail}` : code;
+  await consumer.refreshOwnedLease(selected);
+  await consumer.accrueRuntimeCharge(selected, status);
   const written = await applyLifecycleStatus(consumer, subject, { submissionRejection: summary });
   if (written.status !== "failed") return { ...subject, status: written, submissionStopReason: "stopped" };
   return {
@@ -600,6 +605,8 @@ async function closeStoppedUnboundRun(
   intent: CancelIntentRecord
 ): Promise<DelegationSubmissionStop> {
   const statusValue = STOP_INTENT_STATUS[intent.reason];
+  await consumer.refreshOwnedLease(selected);
+  await consumer.accrueRuntimeCharge(selected, status);
   const written = await applyLifecycleStatus(
     consumer,
     {

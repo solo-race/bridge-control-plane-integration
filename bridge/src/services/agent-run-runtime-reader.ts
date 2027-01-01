@@ -29,6 +29,7 @@ export class AgentRunRuntimeReader {
     let activeRuntimeMs = 0;
     let persistedMaxRuntimeMs: number | undefined;
     let sessionFound = false;
+    let checkpointRevision: number | undefined;
     const provider = status?.runner ?? record.runner.requested_runner;
     try {
       const session = await this.interactions.readSession(record.repo_id, record.run_id);
@@ -36,6 +37,7 @@ export class AgentRunRuntimeReader {
         warnings.push("AGENT_RUN_RUNTIME_INVALID");
       } else if (session) {
         sessionFound = true;
+        checkpointRevision = session.runtime_checkpoint_revision;
         activeRuntimeMs = session.active_runtime_ms;
         persistedMaxRuntimeMs = session.max_runtime_ms;
       }
@@ -48,7 +50,9 @@ export class AgentRunRuntimeReader {
       const attempt = await this.attempts.read(record.repo_id, record.run_id);
       if (attempt && attempt.provider !== provider) {
         warnings.push("AGENT_RUN_RUNTIME_INVALID");
-      } else if (attempt && status) {
+      } else if (attempt && status && status.revision !== checkpointRevision) {
+        // The session is published before the attempt reset and awaiting_input
+        // status. Until that status advances, the old attempt is already paid.
         if (CHARGEABLE_RUNTIME_STATUSES[status.status] === true) {
           // The contract total: the session checkpoint plus the attempt charge.
           // The anchor never rewinds past `started_at`, so a retry, restart, or

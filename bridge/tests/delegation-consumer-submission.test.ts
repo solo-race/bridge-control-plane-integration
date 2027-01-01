@@ -87,8 +87,10 @@ describe("DelegationConsumer submitClaimed", () => {
     const input = { repoId: "fixture", runId: "2026-08-28T130100Z-denied" };
     const request = { sandbox: "danger-full-access", approval_policy: "never" } as const;
     await writeQueuedV3Run(fixture.root, input.runId, request);
-    const consumer = createConsumer(fixture);
+    let clock = Date.now();
+    const consumer = createConsumer(fixture, () => new Date(clock));
     await consumer.claim(input);
+    clock += 12_345;
     if (replay) {
       await new ControlPlaneStateStore(fixture.root).create({
         repo_id: input.repoId, run_id: input.runId, provider: "codex_app_server", project_id: "canonical-project"
@@ -111,6 +113,7 @@ describe("DelegationConsumer submitClaimed", () => {
       last_failure: { tool: "codex_submit_task", category: "permission_denied", upstream_code: "CODEX_PERMISSION_DENIED", retry_count: 0 }
     });
     expect(summary).not.toHaveProperty("operation_id");
+    if (!replay) expect(summary?.runtime?.active_runtime_ms).toBe(12_345);
     expect(summary?.control_plane?.runtimePolicy).toBeUndefined();
     expect(JSON.stringify(summary)).not.toContain("/private/config");
     const submits = (await readCalls(fixture.callLogPath)).filter(call => call.name === "codex_submit_task");
@@ -1137,8 +1140,9 @@ async function createFixture(scenario = "valid"): Promise<Fixture> {
   return { root, registry, ...executable };
 }
 
-function createConsumer(fixture: Fixture): DelegationConsumer {
+function createConsumer(fixture: Fixture, now?: () => Date): DelegationConsumer {
   const consumer = new DelegationConsumer({
+    now,
     registry: fixture.registry,
     controlPlane: {
       executablePath: fixture.executablePath,

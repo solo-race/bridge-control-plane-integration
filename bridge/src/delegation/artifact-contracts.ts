@@ -300,6 +300,8 @@ export const AgentRunnerSessionSchema = z.object({
   turn_index: z.number().int().min(0).max(32),
   max_runtime_ms: z.number().int().positive().optional(),
   active_runtime_ms: z.number().int().nonnegative().default(0),
+  // The running/claimed status whose charge this pause already includes.
+  runtime_checkpoint_revision: z.number().int().nonnegative().optional(),
   last_consumed_reply_turn_index: z.number().int().min(1).max(32).nullable(),
   created_at: BoundedIsoTimestampSchema,
   updated_at: BoundedIsoTimestampSchema

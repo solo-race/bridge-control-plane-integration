@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import type { AgentRunnerControlPlaneProjection, AgentRunnerSession } from "../delegation/artifact-contracts.js";
+import type { AgentRunnerControlPlaneProjection, AgentRunnerSession, AgentRunnerStatus } from "../delegation/artifact-contracts.js";
 import { ControlPlaneStateStore } from "../delegation/control-plane-state-store.js";
 import { DelegationInteractionStore } from "../delegation/interaction-store.js";
 import { DelegationRunStore } from "../delegation/run-store.js";
@@ -21,7 +21,7 @@ import {
 } from "./pending-interaction-observation.js";
 import { normalizePendingInteractionProjection } from "./question-artifact-projection.js";
 import type { ConsumerSession } from "./delegation-session.js";
-import type { SubmittedDelegationRun } from "./delegation-consumer-types.js";
+import type { EligibleDelegationRun, SubmittedDelegationRun } from "./delegation-consumer-types.js";
 import { buildObservedLifecycleStatus, lifecycleEventIndex } from "./delegation-observation.js";
 
 export function answerDeliveryInvalid(reason: string): RepoReaderError {
@@ -343,6 +343,30 @@ export async function projectNextPendingInteraction(
   return projectInteraction(consumer, observed, supported[0]!, previousTurnIndex + 1);
 }
 
+/** Complete a pause interrupted after publishing the session but before
+ * clearing the attempt or advancing the lifecycle. Never reapply it to a
+ * later running revision (even if the clock stayed at the same instant). */
+export async function recoverProjectedPause(
+  consumer: ConsumerSession,
+  selected: EligibleDelegationRun,
+  status: AgentRunnerStatus,
+  projection: AgentRunnerControlPlaneProjection
+): Promise<AgentRunnerStatus> {
+  if (status.status !== "running" && status.status !== "claimed") return status;
+  const session = await new DelegationInteractionStore(selected.root).readSession(selected.repoId, selected.runId);
+  if (!session || session.turn_index !== projection.turn_index || session.runtime_checkpoint_revision !== status.revision) {
+    return status;
+  }
+  assertProjectionSessionCompatibility(session, projection);
+  await consumer.refreshOwnedLease(selected);
+  await reanchorAttemptRuntime(consumer.attemptsFor(selected.root), selected.repoId, selected.runId, {
+    now: new Date(session.updated_at), absorbed: true
+  });
+  return new DelegationRunStore(selected.root).writeStatus(
+    buildObservedLifecycleStatus(status, "awaiting_input", session.updated_at)
+  );
+}
+
 async function ensureProjectionSession(
   consumer: ConsumerSession,
   observed: SubmittedDelegationRun,
@@ -366,6 +390,7 @@ async function ensureProjectionSession(
     provider: "codex_app_server" as const,
     thread_id: projection.thread_id,
     turn_index: projection.turn_index,
+    runtime_checkpoint_revision: observed.status.revision,
     // The durable checkpoint never records more than the effective budget:
     // a conservative offline charge keeps the run exhausted, not over-booked.
     active_runtime_ms: runtime.effective_max_runtime_ms === null
@@ -373,6 +398,7 @@ async function ensureProjectionSession(
       : Math.min(runtime.active_runtime_ms, runtime.effective_max_runtime_ms),
     last_consumed_reply_turn_index: existing?.last_consumed_reply_turn_index ?? null,
     created_at: existing?.created_at ?? projection.created_at,
+    updated_at: checkpoint.toISOString(),
     ...(maxRuntime === undefined ? {} : { max_runtime_ms: maxRuntime })
   };
   await consumer.refreshOwnedLease(observed);

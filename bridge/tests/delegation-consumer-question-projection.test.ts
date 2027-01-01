@@ -6,7 +6,7 @@ import { createTempDirectory } from "./fixtures/repo-fixture.js";
 import { ControlPlaneStateStore } from "../src/delegation/control-plane-state-store.js";
 import { DelegationAttemptStore } from "../src/delegation/attempt-store.js";
 import { DelegationInteractionStore } from "../src/delegation/interaction-store.js";
-import { runPaths } from "../src/delegation/run-store.js";
+import { DelegationRunStore, runPaths } from "../src/delegation/run-store.js";
 import { ObservingConsumer as DelegationConsumer } from "./fixtures/observing-consumer.js";
 import { normalizePendingInteractionProjection } from "../src/runner/question-artifact-projection.js";
 import { AgentRunsService } from "../src/services/agent-runs-service.js";
@@ -608,6 +608,36 @@ describe("DelegationConsumer question projection", () => {
     }
   });
 
+  test.each([false, true])("a crash after session publication cannot double charge or interrupt a parked run (reset=%s)", async reset => {
+    const fixture = await createFixture("projection-valid");
+    const runId = "2026-09-05T100012Z-projection-clock";
+    const input = { repoId: "fixture", runId };
+    let clock = Date.now();
+    const now = () => new Date(clock);
+    await writeQueuedV3Run(fixture.root, runId, { runner: "codex_app_server", max_runtime_ms: 60_000 });
+    const consumer = await restartConsumer(fixture, now);
+    await consumer.claim(input);
+    const running = await consumer.submitClaimed(input);
+    const attempts = new DelegationAttemptStore(fixture.root);
+    clock += 40_000;
+    const projected = await consumer.observeAndMapSubmitted(input);
+    expect(projected.status.status).toBe("awaiting_input");
+    await consumer.close();
+    // Recreate the two durable write boundaries: session is published, but
+    // the attempt reset and the lifecycle transition are separate writes.
+    await new DelegationRunStore(fixture.root).writeStatus(running.status);
+    if (!reset) await attempts.write({ ...(await attempts.read("fixture", runId))!, runtime_active_ms: 40_000 });
+    clock += 3_600_000;
+    const runs = new AgentRunsService(fixture.root, new PathSandbox(fixture.root), { now });
+    const budget = async () => (await runs.read({ repo_id: "fixture", run_id: runId })).run?.runtime;
+    expect(await budget()).toMatchObject({ active_runtime_ms: 40_000, remaining_runtime_ms: 20_000 });
+    const restarted = await restartConsumer(fixture, now);
+    expect((await restarted.reconcileSubmission(input)).status.status).toBe("awaiting_input");
+    expect(await new CancelIntentStore(fixture.root).read("fixture", runId)).toBeUndefined();
+    expect((await attempts.read("fixture", runId))?.runtime_active_ms).toBe(0);
+    expect(await budget()).toMatchObject({ active_runtime_ms: 40_000, remaining_runtime_ms: 20_000 });
+  });
+
   test("does not write projection artifacts after the run lease is lost", async () => {
     const fixture = await createFixture("projection-valid");
     const runId = "2026-09-05T100012Z-projection-lease-loss";
@@ -685,8 +715,9 @@ async function submit(fixture: { root: string; registry: RootRegistry; executabl
   return consumer;
 }
 
-async function restartConsumer(fixture: { registry: RootRegistry; executablePath: string }): Promise<DelegationConsumer> {
+async function restartConsumer(fixture: { registry: RootRegistry; executablePath: string }, now?: () => Date): Promise<DelegationConsumer> {
   const consumer = new DelegationConsumer({
+    now,
     registry: fixture.registry,
     controlPlane: { executablePath: fixture.executablePath, callTimeoutMs: 5_000 }
   });
