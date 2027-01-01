@@ -1,7 +1,8 @@
 import { realpath } from "node:fs/promises";
 import { z } from "zod";
 import { DelegationSupervisorStore, isOwnedProcessLive } from "../delegation/supervisor-store.js";
-import { BUILD, BuildSchema, buildReport } from "../runtime/build.js";
+import { BUILD, buildReport } from "../runtime/build.js";
+import { BuildSchema } from "../runtime/build-schema.js";
 import { ignoreArtifactReadError, RepoReaderError } from "../runtime/errors.js";
 import { resolveServerHost } from "../runtime/network-boundary.js";
 import { sha256 } from "../runtime/sha256.js";

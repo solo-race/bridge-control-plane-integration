@@ -2,11 +2,11 @@
 // parser or policy module from a configured checkout at runtime.
 import { readFileSync } from "node:fs";
 import { parseConfigDocument } from "../../bridge/src/config/document.mjs";
-import { bridgeStateId } from "../../bridge/src/config/state-id.ts";
-import { RepoReaderConfigSchema } from "../../bridge/src/config/schema.ts";
-import { runnerProjectIdIssue, runnerRepoIssue } from "../../bridge/src/config/validation.ts";
+import { bridgeStateId } from "../../bridge/src/config/state-id.js";
+import { RepoReaderConfigSchema } from "../../bridge/src/config/schema.js";
+import { runnerProjectIdIssue, runnerRepoIssue } from "../../bridge/src/config/validation.js";
 
-export function read_bridge_document(path) {
+export function read_bridge_document(path: string) {
   const document = RepoReaderConfigSchema.parse(parseConfigDocument(path, readFileSync(path, "utf8")));
   const runner = document.delegation_runner;
   if (!runner?.enabled) throw new Error("Enable delegation_runner in the Bridge config first.");
