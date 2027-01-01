@@ -11,9 +11,13 @@ import type { ToolService } from "./tools.js";
 
 const localHost = hostname();
 
+export function has_local_pid(row: Payload): boolean {
+  return row.hostname === localHost && Number.isInteger(row.pid) && row.pid > 0;
+}
+
 // Only positive local evidence: an absent or stale heartbeat is not an exit.
 export function local_process_exited(row: Payload): boolean {
-  if (row.hostname !== localHost || !Number.isInteger(row.pid) || row.pid <= 0) return false;
+  if (!has_local_pid(row)) return false;
   try { process.kill(row.pid, 0); return false; }
   catch (error) { return isObject(error) && error.code === "ESRCH"; }
 }

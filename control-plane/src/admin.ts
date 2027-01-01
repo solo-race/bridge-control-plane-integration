@@ -5,9 +5,9 @@ import { OPERATION_TERMINAL_STATUSES } from "./statuses.js";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { isObject, type Payload } from "./common.js";
+import { isObject, parse_iso, type Payload } from "./common.js";
 import { is_absolute_path, migration_state_path, ServerConfig } from "./config.js";
-import { SERVER_NAME } from "./tool_schemas.js";
+import { SERVER_NAME, WORKER_COMMAND_TOOLS } from "./tool_schemas.js";
 
 const installedServer = join(import.meta.dirname, "server.js");
 
@@ -113,20 +113,38 @@ async function execute({ command, values }: ReturnType<typeof parse_options>, pa
     }
     const { DatabaseSync } = await import("node:sqlite");
     const { command_status, worker_row_to_tool } = await import("./worker_service.js");
+    const { has_local_pid, local_process_exited, worker_command } = await import("./worker_commands.js");
+    const { INTERACTION_ROWS } = await import("./storage_diagnostics.js");
     const db = new DatabaseSync(database, { readOnly: true });
     try {
       db.exec("BEGIN"); // One read-only snapshot across all queues.
       const terminal = [...OPERATION_TERMINAL_STATUSES];
       const active = db.prepare(`SELECT 1 FROM codex_operations WHERE status NOT IN (${terminal.map(() => "?")}) LIMIT 1`).get(...terminal);
-      const pending = db.prepare("SELECT 1 FROM pending_interactions WHERE status = 'pending' LIMIT 1").get();
-      const commands = db.prepare(`SELECT status, delivery_json, result_json, last_error FROM codex_worker_commands
-        WHERE status IN ('queued', 'running')`).iterate();
-      if (pending) throw new Error("Drain pending interactions before migration.");
+      const now = Date.now();
+      const pending = db.prepare(`SELECT status, expires_at FROM ${INTERACTION_ROWS}
+        WHERE status IN ('pending', 'receipt_pending')`).iterate();
+      for (const row of pending) {
+        // A deferred receipt still needs reconciliation even after expiry.
+        if (row.status === "pending" && (parse_iso(row.expires_at) ?? Infinity) <= now) continue;
+        throw new Error("Drain pending interactions before migration.");
+      }
+      const commands = db.prepare(`SELECT c.*, w.hostname, w.pid, w.status AS owner_status
+        FROM codex_worker_commands c LEFT JOIN codex_workers w ON w.worker_id = c.worker_id
+        WHERE c.status IN ('queued', 'running')`).iterate();
       for (const row of commands) {
-        if (command_status(row) !== "timed_out") throw new Error("Drain Worker commands before migration.");
+        if (command_status(row) === "timed_out") continue;
+        // The Worker never reclaims running maintenance commands. Directed
+        // controls still need reconciliation; a stale heartbeat is not exit.
+        const command = worker_command(row);
+        if (row.status === "running" && WORKER_COMMAND_TOOLS.has(command.request.toolName) && !command.directed
+          && parse_iso(row.created_at) !== null && command.deadline <= now
+          && (row.owner_status === "stopped" || local_process_exited(row))) continue;
+        throw new Error("Drain Worker commands before migration.");
       }
       const workers = db.prepare("SELECT * FROM codex_workers WHERE status = 'running'").all();
-      if (active || workers.some(row => worker_row_to_tool(row).effectiveStatus === "running")) {
+      const live = workers.some(row => has_local_pid(row)
+        ? !local_process_exited(row) : worker_row_to_tool(row).effectiveStatus === "running");
+      if (active || live) {
         throw new Error("Drain pending operations and stop the Worker before migration.");
       }
       return { ok: true, idle: true };

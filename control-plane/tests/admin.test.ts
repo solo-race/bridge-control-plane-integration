@@ -1,11 +1,12 @@
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { initialize_schema } from "../src/storage_schema.js";
-import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { main } from "../src/admin.js";
-import type { Payload } from "../src/common.js";
+import { future_iso, type Payload } from "../src/common.js";
 import { ServerConfig } from "../src/config.js";
 import { config_fingerprint } from "../src/diagnostic_payloads.js";
 
@@ -178,5 +179,59 @@ test("check-idle requires an existing DB unless explicitly uninitialized, and ch
     expect(await invoke(args)).toEqual({ ok: true, idle: true });
     vi.stubEnv("CODEX_MCP_STATE_DB", join(home, "other.sqlite"));
     expect((await invoke(args, 1)).error.message).toContain(ServerConfig.load().state_db_path);
+  } finally { db.close(); }
+});
+
+const checkIdle = ["check-idle", "--state-id", "a".repeat(64)];
+
+function idleFixture() {
+  const path = join(home, "idle.sqlite");
+  vi.stubEnv("CODEX_MCP_STATE_DB", path);
+  const db = new DatabaseSync(path);
+  initialize_schema(db);
+  return db;
+}
+
+test("check-idle ignores expired questions but not deferred answer receipts, without updating either", async () => {
+  const db = idleFixture();
+  try {
+    db.prepare(`INSERT INTO pending_interactions(interaction_id,app_server_request_id,process_generation,method,
+      status,params_json,created_at,expires_at) VALUES ('q','r',7,'answer','pending','{}',?,?)`)
+      .run(future_iso(-90), future_iso(-30));
+    expect(await invoke(checkIdle)).toEqual({ ok: true, idle: true });
+    db.exec(`INSERT INTO codex_status_snapshots(snapshot_key,snapshot_type,payload_json,created_at)
+      VALUES ('interaction_receipt:q','interaction_receipt','{"generation":7,"requestId":"r"}','now')`);
+    expect((await invoke(checkIdle, 1)).error.message).toContain("pending interactions");
+    expect(db.prepare("SELECT status FROM pending_interactions").get()?.status).toBe("pending");
+  } finally { db.close(); }
+});
+
+test("check-idle does not mistake a stale local heartbeat for process exit", async () => {
+  const db = idleFixture();
+  try {
+    db.prepare(`INSERT INTO codex_workers(worker_id,role,status,pid,hostname,started_at,last_heartbeat_at)
+      VALUES ('w','worker','running',?,?,?,?)`).run(process.pid, hostname(), future_iso(-120), future_iso(-90));
+    expect((await invoke(checkIdle, 1)).error.message).toContain("stop the Worker");
+  } finally { db.close(); }
+});
+
+test("only expired maintenance claims with a confirmed exited owner cease blocking migration", async () => {
+  const db = idleFixture();
+  try {
+    const exited = spawnSync(process.execPath, ["-e", ""]);
+    expect(exited.status).toBe(0);
+    db.prepare(`INSERT INTO codex_workers(worker_id,role,status,pid,hostname,started_at,last_heartbeat_at)
+      VALUES ('w','worker','running',?,?,?,?)`).run(exited.pid, hostname(), future_iso(-120), future_iso(-90));
+    db.prepare(`INSERT INTO codex_worker_commands(command_id,command_type,status,request_json,delivery_json,
+      worker_id,created_at,updated_at) VALUES ('c','codex_restart_app_server','running','{}',?,'w',?,?)`)
+      .run(JSON.stringify({ claimedAt: future_iso(-90) }), future_iso(-100), future_iso(-90));
+    expect(await invoke(checkIdle)).toEqual({ ok: true, idle: true });
+    expect(db.prepare("SELECT status FROM codex_worker_commands").get()?.status).toBe("running");
+    db.exec(`UPDATE codex_worker_commands SET request_json='{"arguments":{"timeout_seconds":600}}'`);
+    expect((await invoke(checkIdle, 1)).error.message).toContain("Worker commands");
+    db.exec("UPDATE codex_worker_commands SET request_json='{}', command_type='codex_interrupt_turn'");
+    expect((await invoke(checkIdle, 1)).error.message).toContain("Worker commands");
+    db.exec("UPDATE codex_worker_commands SET command_type='codex_restart_app_server',worker_id=NULL");
+    expect((await invoke(checkIdle, 1)).error.message).toContain("Worker commands");
   } finally { db.close(); }
 });

@@ -32,8 +32,12 @@ at a new empty database.
    interactions and queued/running Worker commands. Only dispatchable runs
    need draining; historical manifests are read-only. The final check is a
    snapshot, not a service lock. It cannot rule
-   out a concurrent restart or missing service overrides in your shell. Allow
-   stale heartbeats to expire if necessary.
+   out a concurrent restart or missing service overrides in your shell.
+   A stale heartbeat does not clear a live local Worker PID. Expired questions
+   without deferred receipts and expired running maintenance commands whose
+   owner stopped or demonstrably exited locally do not block conversion.
+   These rows are not modified. Reconcile outstanding delivery receipts,
+   interrupts and answers using the original installation before switching.
 
    ```sh
    gpt-repo config migrate --config /private/config.local.json --write --confirm-idle
