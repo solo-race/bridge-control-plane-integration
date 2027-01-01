@@ -138,13 +138,25 @@ describe("runtime policy", () => {
     expect(args).toMatchObject({ sandbox: "workspace-write", approval_policy: "on-request" });
     expect(runtime_policy_public_fields(args._runtime_policy)).toMatchObject({
       requestedSandbox: null, effectiveSandbox: "workspace-write", runtimePolicyAdjusted: true,
-      runtimePolicy: { adjustmentReason: "plan_mode_requires_workspace_write" },
     });
+    const historical = {
+      mode: "plan", requestedSandbox: "read-only", effectiveSandbox: "workspace-write",
+      requestedApprovalPolicy: "on-request", effectiveApprovalPolicy: "on-request",
+      runtimePolicyAdjusted: true, sandboxFloor: "workspace-write", sandboxPolicyAdjusted: true,
+      approvalPolicyAdjusted: false, adjustmentReason: "plan_mode_requires_workspace_write",
+    };
+    for (const key of ["sandboxFloor", "sandboxPolicyAdjusted", "approvalPolicyAdjusted", "adjustmentReason"]) {
+      expect(args._runtime_policy).not.toHaveProperty(key);
+    }
+    expect(runtime_policy_public_fields(historical).runtimePolicy).toEqual(historical);
     config.default_sandbox_policy = { type: "dangerFullAccess" };
     config.default_approval_policy = "never";
     expect(runtime_policy({ collaboration_mode: "plan", sandbox: "read-only", approval_policy: "on-request" }, config)).toMatchObject({
       requestedSandbox: "read-only", effectiveSandbox: "read-only", effectiveApprovalPolicy: "on-request",
-      runtimePolicyAdjusted: false, adjustmentReason: null,
+      runtimePolicyAdjusted: false,
+    });
+    expect(runtime_policy({ collaboration_mode: "plan" }, config)).toMatchObject({
+      effectiveSandbox: "danger-full-access", runtimePolicyAdjusted: false,
     });
   });
 

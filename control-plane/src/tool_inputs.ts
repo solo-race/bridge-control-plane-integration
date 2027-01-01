@@ -301,8 +301,8 @@ export function runtime_policy(args: Payload, config: ServerConfig, for_locks = 
   const fallback = configured ? sandbox_value_from_policy(config.default_sandbox_policy) : null;
   // The Windows Plan Mode floor is a configured default only, never a grant
   // to raise a caller's explicit read-only request.
-  const sandboxFloor = plan && configured ? (fallback === "danger-full-access" ? fallback : "workspace-write") : null;
-  const effectiveSandbox = requestedSandbox === "respect_existing" ? null : requestedSandbox ?? sandboxFloor ?? fallback;
+  const plan_default = plan && configured ? (fallback === "danger-full-access" ? fallback : "workspace-write") : null;
+  const effectiveSandbox = requestedSandbox === "respect_existing" ? null : requestedSandbox ?? plan_default ?? fallback;
   const effectiveApprovalPolicy = requestedApprovalPolicy === "respect_existing" ? null
     : requestedApprovalPolicy === "never_auto_approve" ? "never"
     : requestedApprovalPolicy ?? (configured ? config.default_approval_policy : null);
@@ -313,8 +313,6 @@ export function runtime_policy(args: Payload, config: ServerConfig, for_locks = 
     requestedSandbox, requestedApprovalPolicy, effectiveSandbox, effectiveApprovalPolicy,
     appliedSandbox: null, appliedApprovalPolicy: null, appliedSource: null,
     runtimePolicyAdjusted: adjusted,
-    ...(plan && { sandboxFloor, sandboxPolicyAdjusted: adjusted, approvalPolicyAdjusted: false,
-      adjustmentReason: adjusted ? "plan_mode_requires_workspace_write" : null }),
   };
 }
 
@@ -362,6 +360,7 @@ export function require_same_permissions(request: Payload, args: Payload): void 
 
 export function runtime_policy_public_fields(state: unknown): Payload {
   if (!isObject(state)) return {};
+  // Historical Plan receipts predate applied* and retain their original shape.
   return {
     runtimePolicy: { ...state }, runtimePolicyAdjusted: !!state.runtimePolicyAdjusted,
     requestedSandbox: state.requestedSandbox ?? null, effectiveSandbox: state.effectiveSandbox ?? null,

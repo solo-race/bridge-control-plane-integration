@@ -551,6 +551,12 @@ for Plan Mode. `runtimePolicyAdjusted` marks a raised default. Explicit
 `read-only` is never raised. The workflow reports the current operation's
 `runtimePolicy`; use `planOperation` and `executionOperation` for each phase.
 
+New policy receipts omit the legacy Plan-only fields `sandboxFloor`,
+`sandboxPolicyAdjusted`, `approvalPolicyAdjusted`, and `adjustmentReason`.
+Use `runtimePolicyAdjusted` and the requested, effective, and applied policy
+fields instead. Historical receipts can still include the legacy fields; an
+older receipt without applied values does not confirm the runtime's policy.
+
 `latestPlan` includes quality fields:
 
 - `planQuality`: `valid_plan`, `blocker`, `question`, `partial`,
