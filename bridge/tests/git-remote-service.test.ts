@@ -10,7 +10,7 @@ import { commitFile, createGitRemoteFixture, git } from "./fixtures/git-remote-f
 const repo = { repo_id: "fixture" };
 const ship = { enabled: true, git_stage_enabled: true, git_commit_enabled: true, cleanup_enabled: true };
 
-async function setup() {
+async function setup(pushMode?: "disabled" | "force-with-lease") {
   const sandbox = await mkdtemp(join(tmpdir(), "bridge-git-sync-"));
   onTestFinished(async () => {
     vi.unstubAllEnvs();
@@ -19,7 +19,8 @@ async function setup() {
   vi.stubEnv("HOME", sandbox);
   vi.stubEnv("XDG_CONFIG_HOME", sandbox);
   const fixture = await createGitRemoteFixture(sandbox);
-  return { ...fixture, peer: join(sandbox, "peer"), service: new GitRemoteService(fixture.root, new OperationsPolicy(ship)) };
+  const policy = new OperationsPolicy({ ...ship, git_push_mode: pushMode });
+  return { ...fixture, peer: join(sandbox, "peer"), service: new GitRemoteService(fixture.root, policy) };
 }
 
 describe("GitRemoteService", { timeout: 15_000 }, () => {
@@ -33,6 +34,24 @@ describe("GitRemoteService", { timeout: 15_000 }, () => {
       await expect(disabled.push({ ...repo, branch: "main" })).rejects.toMatchObject(error);
     }
     await expect(service.fetch(repo)).resolves.toEqual({ ok: true, remote: "origin" });
+  });
+
+  test("ship can disable pushes independently, and normal push never grants a rewrite", async () => {
+    const { root, remote, service, base } = await setup("disabled");
+    const input = { ...repo, branch: "main" };
+    await expect(service.fetch(input)).resolves.toMatchObject({ fetched_sha: base });
+    await commitFile(root, "allowed local commit");
+    const commits = new GitRemoteService(root, new OperationsPolicy({
+      enabled: true, git_stage_enabled: true, git_commit_enabled: true, git_push_mode: "force-with-lease"
+    }));
+    await expect(commits.push(input)).rejects.toMatchObject({ code: "OPERATIONS_DISABLED" });
+    for (const force of [false, true]) {
+      await expect(service.push({ ...input, force })).rejects.toMatchObject({ code: "OPERATIONS_DISABLED" });
+    }
+    const ordinary = new GitRemoteService(root, new OperationsPolicy(ship));
+    await expect(ordinary.push({ ...input, force: true })).rejects.toMatchObject({ code: "OPERATIONS_DISABLED" });
+    expect(await git(remote, "rev-parse", "main")).toBe(base);
+    await expect(ordinary.push(input)).resolves.toMatchObject({ force_with_lease: false });
   });
 
   test("refreshes one or all cached branches, never tags, local branches or worktree files", async () => {
@@ -280,7 +299,7 @@ describe("GitRemoteService", { timeout: 15_000 }, () => {
   });
 
   test.each(["refs/heads", "refs/tags"])("named actions never substitute a lookalike under %s", async (namespace) => {
-    const { root, remote, service, base } = await setup();
+    const { root, remote, service, base } = await setup("force-with-lease");
     const input = { ...repo, branch: "release" };
     const alias = `${namespace}/refs/heads/release`;
     await git(remote, "update-ref", alias, base);
@@ -308,7 +327,7 @@ describe("GitRemoteService", { timeout: 15_000 }, () => {
   });
 
   test("force cannot overwrite a branch without a cached tip; an ordinary push can create one", async () => {
-    const { root, remote, service, advanceRemote } = await setup();
+    const { root, remote, service, advanceRemote } = await setup("force-with-lease");
     const branch = "unseen";
     const other = await advanceRemote("other", branch);
     const head = await commitFile(root, "local");
@@ -319,7 +338,7 @@ describe("GitRemoteService", { timeout: 15_000 }, () => {
   });
 
   test("neither a stale lease nor a normal push can overwrite a diverged branch; a fresh explicit lease can", async () => {
-    const { root, remote, service, advanceRemote } = await setup();
+    const { root, remote, service, advanceRemote } = await setup("force-with-lease");
     const head = await commitFile(root, "local");
     const other = await advanceRemote();
     const input = { ...repo, branch: "main" };

@@ -2,7 +2,7 @@ import { isAbsoluteHostPath } from "../runtime/fs-helpers.js";
 import { isRecord } from "../runtime/is-record.js";
 import { z } from "zod";
 import { ControlPlaneRunnerSchema } from "../runner/control-plane-contracts.js";
-import { DEFAULT_OPERATIONS_POLICY, hasShipOperations, SHIP_VALIDATION_TEST_PATH_GLOBS } from "../policies/operations-defaults.js";
+import { DEFAULT_OPERATIONS_POLICY, GIT_PUSH_MODES, hasShipOperations, SHIP_VALIDATION_TEST_PATH_GLOBS } from "../policies/operations-defaults.js";
 import { DEFAULT_WRITE_POLICY } from "../policies/write-defaults.js";
 
 const PositiveIntSchema = z.number().int().positive();
@@ -45,6 +45,7 @@ const OperationsPolicyConfigObjectSchema = z.object({
   git_branch_enabled: z.boolean().default(DEFAULT_OPERATIONS_POLICY.git_branch_enabled),
   git_stage_enabled: z.boolean().default(DEFAULT_OPERATIONS_POLICY.git_stage_enabled),
   git_commit_enabled: z.boolean().default(DEFAULT_OPERATIONS_POLICY.git_commit_enabled),
+  git_push_mode: z.enum(GIT_PUSH_MODES).optional(),
   validation_enabled: z.boolean().default(DEFAULT_OPERATIONS_POLICY.validation_enabled),
   validation_test_path_globs: z.array(z.string()).default([]),
   validation_profiles: ValidationProfilesSchema.optional(),

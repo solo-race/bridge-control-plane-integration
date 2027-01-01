@@ -58,7 +58,7 @@ repository work.
 | Service diagnostics | Explicit host-wide opt-in | Reads bounded, redacted logs for Bridge, Runner, or Worker |
 | File or local-note write | `write` or `ship` | Changes approved files or creates approved local working metadata |
 | Validation or local Git mutation | `ship` | Runs an approved profile, recovers paths, stages files, or creates a local commit |
-| Git remote action | `ship` | Contacts a configured remote using Git/gh credentials, without a separate Bridge grant |
+| Git remote action | `ship` | Contacts a configured remote using Git/gh credentials; pushes also check `git_push_mode` |
 | Optional code indexing | Explicit approval and configured provider | Starts or checks bounded indexing for the approved repository |
 
 The ChatGPT host may present an approval prompt for calls with side effects.
@@ -94,6 +94,7 @@ does not scan repository contents.
 **Read-only.** Explains what ChatGPT may read, write, validate, recover, clean,
 stage, or commit for a repository and optional path. `operations.git_remote_available`
 indicates ship-mode access, not whether the Git host will accept a request.
+`operations.git_push_mode` separately reports the effective push permission.
 
 ## Understand And Plan
 
@@ -467,8 +468,8 @@ validation evidence. Use `mode: "commit_plan"` for explicit commit payloads;
 
 These are explicit **ship-mode** actions over HTTP, stdio, or the local CLI.
 Provide `repo_id` and optionally a configured `remote` name (default `origin`).
-Git uses [existing credentials](SETUP.md#git-remote-setup). No separate Bridge
-approval is required. Do not send URLs, tokens, refspecs or command-line flags.
+Git uses [existing credentials](SETUP.md#git-remote-setup). Do not send URLs,
+tokens, refspecs or command-line flags.
 For pull and push, `expected_head_sha` optionally pins the starting local commit.
 Cancellation is best effort. A stateless HTTP client may stop waiting while
 Git continues. After a timeout or cancellation, verify the outcome locally and
@@ -509,7 +510,10 @@ a short branch name, or its exact `refs/heads/...` spelling is accepted.
 the result records the actual `source_sha`. Choose a trusted remote with a single push URL
 and normal same-name tracking mappings. Bridge sends no other branch or tag
 updates. The remote server controls its own symbolic refs and hooks.
-Only set `force: true` on explicit user request. This uses a branch-specific
+The local `operations.git_push_mode` applies to both direct and tracked pushes:
+`disabled` rejects all pushes, `normal` (ship default) rejects force, and
+`force-with-lease` permits it only with a separate explicit `force: true`.
+Only set that flag on user request. This uses a branch-specific
 `--force-with-lease` against the cached remote tip. A missing or stale tip
 blocks the rewrite; fetch and review new work before reconsidering it.
 

@@ -44,6 +44,7 @@ export class PolicyExplainService {
       git_stage_enabled: operationsPolicy.config.git_stage_enabled,
       git_commit_enabled: operationsPolicy.config.git_commit_enabled,
       git_remote_available: hasShipOperations(operationsPolicy.config),
+      git_push_mode: operationsPolicy.config.git_push_mode,
       validation_enabled: operationsPolicy.config.validation_enabled,
       cleanup_enabled: operationsPolicy.config.cleanup_enabled,
       max_paths_per_operation: operationsPolicy.config.max_paths_per_operation

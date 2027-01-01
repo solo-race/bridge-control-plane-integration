@@ -137,14 +137,16 @@ Use a configured remote (default `origin`) and make sure Git can authenticate
 non-interactively as the account running Bridge.
 For GitHub over HTTPS, for example, sign in locally with `gh auth login` and
 configure the helper with `gh auth setup-git`. Do not send credentials in
-tool calls. Git and the remote host handle access; no extra Bridge grant is
-required.
+tool calls. Git and the remote host handle authentication.
 
 Existing `ship` configurations already enable [Git sync](TOOL_SURFACE.md#sync-git).
 For manual configurations, this means `enabled`, `git_stage_enabled`,
 `git_commit_enabled`, and `cleanup_enabled` are all true under `operations`. Check
-`repo_policy_explain` → `operations.git_remote_available`; this is a reported
-capability, not a configuration key.
+`repo_policy_explain` → `operations.git_remote_available` (reported capability)
+and `operations.git_push_mode`. In a ship repository the latter defaults to
+`normal`. Set it to `disabled` to keep fetch, pull and local commits without
+push, or to `force-with-lease` to additionally permit a separately requested,
+lease-checked rewrite. It never grants remote access outside ship mode.
 
 ## List Repositories
 

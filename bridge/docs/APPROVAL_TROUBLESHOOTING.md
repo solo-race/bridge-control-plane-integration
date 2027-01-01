@@ -62,7 +62,8 @@ This indicates client-side pre-approval blocking, not necessarily a server polic
 
 `repo_git_fetch`, `repo_git_pull`, and `repo_git_push` have no dry run or
 separate Bridge approval. Check `repo_policy_explain` for
-`operations.git_remote_available`, then check the [Git credentials and remote](SETUP.md#git-remote-setup)
+`operations.git_remote_available` and, for pushes, `operations.git_push_mode`,
+then check the [Git credentials and remote](SETUP.md#git-remote-setup)
 for the account running Bridge. Inspect local and remote state before retrying
 a failed call. For a tracked transfer (`repo_git_start`), query
 `repo_git_operation` with the original ID instead of repeating the write.

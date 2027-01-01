@@ -36,9 +36,11 @@ async function receiptPaths(registry: RootRegistry, { repo_id, operation_id }: G
 
 export async function startGitOperation(registry: RootRegistry, input: GitStartInput): Promise<GitOperationResult> {
   const { repo_id, operation_id, request, timeout_ms = 900_000 } = input;
-  if (!hasShipOperations(registry.get(repo_id).operations)) {
+  const { operations } = registry.get(repo_id);
+  if (!hasShipOperations(operations)) {
     throw new RepoReaderError("OPERATIONS_DISABLED", "Git remote actions require ship mode.");
   }
+  if (request.action === "push") new OperationsPolicy(operations).assertPushAllowed(request.force);
   const { claim, result } = await receiptPaths(registry, input);
   if (await lstat(result).catch(ignoreMissing)) throw new RepoReaderError("GIT_ERROR", RESERVED);
   await mkdir(dirname(claim), { recursive: true, mode: 0o700 });

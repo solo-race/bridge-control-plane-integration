@@ -79,6 +79,7 @@ export class GitRemoteService {
   }
 
   async push({ remote = "origin", branch, source_ref, expected_source_sha, expected_head_sha, force = false }: GitPushInput): Promise<GitPushResult> {
+    this.policy.assertPushAllowed(force);
     await this.checkRemote(remote, true);
     await this.checkTrackingRef(remote, branch);
     const source = localSourceRef(source_ref);

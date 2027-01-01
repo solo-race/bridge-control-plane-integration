@@ -122,6 +122,7 @@ describe("PolicyExplainService", () => {
       code: "OPERATIONS_DISABLED"
     });
     expect(result.operations.git_remote_available).toBe(false);
+    expect(result.operations.git_push_mode).toBe("disabled");
     expect(result.guidance).toContain("Use --mode ship for trusted repositories to enable validation, stage, commit, recover, cleanup and explicit Git fetch, pull and push.");
     const overview = service.explain({});
     expect(overview.cleanup.notes).toContainEqual(expect.stringContaining("Git fetch, pull and push"));
@@ -190,6 +191,7 @@ describe("PolicyExplainService", () => {
 
     expect(result.requested_operation).toBe("validation");
     expect(result.operations.git_remote_available).toBe(true);
+    expect(result.operations.git_push_mode).toBe("normal");
     expect(result.operations.git_branch_enabled).toBe(false);
     expect(result.summary).toContain("validation policy for this repository");
     expect(result.validation).toMatchObject({

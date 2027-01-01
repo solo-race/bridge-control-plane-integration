@@ -39,6 +39,20 @@ async function finished(registry: RootRegistry, input: GitOperationInput) {
 }
 
 describe("tracked Git transfers", { timeout: 20_000 }, () => {
+  test("denies unauthorized push modes before reserving a tracked action", async () => {
+    const { registry, repos, remote, base, root } = await setup();
+    const noPush = await RootRegistry.fromConfig({ repos: [
+      { ...repos[0], operations: { ...ship, git_push_mode: "disabled" } }
+    ] });
+    const request = { action: "push", branch: "main" } as const;
+    await commitFile(root, "local only");
+    await expect(startGitOperation(noPush, { ...id, request })).rejects.toMatchObject({ code: "OPERATIONS_DISABLED" });
+    await expect(startGitOperation(registry, { ...id, request: { ...request, force: true } }))
+      .rejects.toMatchObject({ code: "OPERATIONS_DISABLED" });
+    await expect(readGitOperation(registry, id)).rejects.toThrow(/No verifiable/);
+    expect(await git(remote, "rev-parse", "main")).toBe(base);
+  });
+
   test("one claim across two registries, independent of MCP cancellation, with a durable pinned source and destination", async () => {
     const { registry, root, remote, base, repos } = await setup();
     const other = await RootRegistry.fromConfig({ repos });

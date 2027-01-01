@@ -162,7 +162,9 @@ reachable history to the designated branch, not just the last reviewed diff.
 File-edit globs and secret scans do not filter this history. Before pushing,
 check both the history and any workflows the push could trigger on the host.
 
-Push defaults to no force. Only an explicit `force: true` requests a
+Set `operations.git_push_mode` to `disabled` to prohibit pushes. The ship
+default `normal` forbids force. Only local `force-with-lease` permission
+and an explicit `force: true` together request a
 branch-specific lease against the cached remote tip. It can replace remote
 history if the lease matches. There is no blind force or branch deletion tool.
 

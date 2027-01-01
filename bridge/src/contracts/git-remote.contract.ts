@@ -36,7 +36,7 @@ export const GitPushInputSchema = RemoteInputSchema.extend({
   source_ref: GitSourceRefSchema.optional(),
   expected_source_sha: GitShaSchema.optional().describe("Reject if the selected local source has moved."),
   expected_head_sha: ExpectedHeadSchema,
-  force: z.boolean().optional().describe("Only when explicitly requested by the user: use --force-with-lease for this branch. Defaults to false.")
+  force: z.boolean().optional().describe("Only on user request with local git_push_mode=force-with-lease. Uses this branch's cached tip. Defaults to false.")
 });
 
 const RemoteResultSchema = z.object({ ok: z.literal(true), remote: RemoteSchema });
