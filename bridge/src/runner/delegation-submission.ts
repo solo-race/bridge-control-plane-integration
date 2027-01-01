@@ -493,6 +493,13 @@ export async function reconcileOwnedSubmission(
         return await closeRejectedSubmission(consumer, selected, status, code, typeof detail === "string" ? detail : undefined);
       }
     }
+    // Legacy starts saved a provisional project ID before canonicalization.
+    // Only a root-bound preflight can confirm a different ID on lookup;
+    // never change a named start, continuation or an already bound operation.
+    if (mayHaveSubmitted && !pi && state.operation_type === "start_chat"
+      && state.thread_name === undefined && operation.projectId !== projectId) {
+      projectId = (await readReadyPreflight(adapter, selected.run)).projectId;
+    }
     assertSubmittedOperation(operation, projectId, state);
 
     state = await stateStore.bindSubmission({

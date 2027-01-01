@@ -145,7 +145,9 @@ describe("DelegationConsumer submission recovery", () => {
       "claimed",
       "started"
     ]);
-    const submissions = (await readCalls(fixture.callLogPath)).filter(({ name }) => name === "codex_submit_task");
+    const calls = await readCalls(fixture.callLogPath);
+    expect(calls.at(-1)).toMatchObject({ name: "codex_preflight_project_run", args: { cwd: fixture.root } });
+    const submissions = calls.filter(({ name }) => name === "codex_submit_task");
     expect(submissions.map(({ args }) => args.worker_admission)).toEqual([undefined, "existing_only"]);
     await expectOneLogicalOperation(fixture, runId);
   });
